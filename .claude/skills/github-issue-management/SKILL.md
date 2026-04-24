@@ -104,7 +104,7 @@ gh project item-edit --project-id PVT_kwDODxjmQM4BUxjb --id <item-id> --field-id
 
 | Field | Field ID | Options |
 |-------|----------|---------|
-| Status | `PVTSSF_lADODxjmQM4BUxjbzhDzQv0` | Backlog: `20ffce46`, Ready: `8db14bcc`, In Progress: `e7df9e58`, In Review: `080030d6`, Done: `298f5e13` |
+| Status | `PVTSSF_lADODxjmQM4BUxjbzhDzQv0` | Backlog: `230488b9`, Todo: `32c30124`, In Progress: `9f8d4e33`, In Review: `099b7674`, Done: `58fb1205` |
 | Component | `PVTSSF_lADODxjmQM4BUxjbzhDzQ6A` | Core: `d966ae20`, Sync: `81d4f2b2`, Cloud: `314427eb`, Docs: `af9aacb9`, Website: `b76e44db` |
 | Feature | `PVTSSF_lADODxjmQM4BUxjbzhDzQ-k` | Cloud Sync: `c470da26`, Billing: `3f589624`, Team Management: `f29710c6`, Onboarding: `a6d26bca`, Infrastructure: `7458bcdb` |
 | Priority | `PVTSSF_lADODxjmQM4BUxjbzhDzRAU` | High: `9b3b4156`, Medium: `3fb39f09`, Low: `9b0a839e` |
