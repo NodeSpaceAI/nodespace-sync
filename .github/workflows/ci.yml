@@ -18,6 +18,11 @@ jobs:
   rust:
     name: Rust CI (fmt + clippy + test)
     runs-on: ubuntu-latest
+    # Cold build (llama-cpp-sys + surrealdb + nodespace-core tree) measured at
+    # ~22 min on a 2-vCPU runner. Warm Swatinem cache hits land in ~3–5 min.
+    # The 30-min cap leaves headroom for the cold case without blocking the
+    # legitimate slow path; runaway jobs are still bounded.
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
