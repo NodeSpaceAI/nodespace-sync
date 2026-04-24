@@ -16,12 +16,14 @@ env:
 
 jobs:
   rust:
-    name: Rust CI (fmt + clippy + test)
+    name: Rust CI (fmt + clippy)
     runs-on: ubuntu-latest
     # Cold build (llama-cpp-sys + surrealdb + nodespace-core tree) measured at
-    # ~22 min on a 2-vCPU runner. Warm Swatinem cache hits land in ~3–5 min.
-    # The 30-min cap leaves headroom for the cold case without blocking the
-    # legitimate slow path; runaway jobs are still bounded.
+    # ~22 min on a 2-vCPU runner for `cargo clippy --all-targets`. Warm
+    # Swatinem cache hits land in ~3–5 min. `cargo test` is deliberately
+    # omitted until the `nodespace-core` dep is feature-gated to skip the NLP
+    # tree; see the tracking issue referenced in the commit message. The
+    # 30-min cap leaves headroom for the cold clippy path.
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -45,6 +47,3 @@ jobs:
       # so we don't run a separate `cargo check`.
       - name: cargo clippy -- -D warnings
         run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: cargo test
-        run: cargo test --all-targets --all-features
