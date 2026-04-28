@@ -51,7 +51,8 @@ pub struct SyncErrorContext {
 }
 
 /// A sync operation error with classification metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
+#[error("[{category:?}/{code}] {message}")]
 pub struct SyncError {
     /// Error classification for retry/routing decisions
     pub category: SyncErrorCategory,
@@ -86,21 +87,13 @@ impl SyncError {
     }
 
     /// Convenience constructor for network errors.
-    pub fn network(message: impl Into<String>) -> Self {
-        Self::new(
-            SyncErrorCategory::Network,
-            error_codes::WEBSOCKET_CLOSED,
-            message,
-        )
+    pub fn network(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(SyncErrorCategory::Network, code, message)
     }
 
     /// Convenience constructor for timeout errors.
-    pub fn timeout(message: impl Into<String>) -> Self {
-        Self::new(
-            SyncErrorCategory::Timeout,
-            error_codes::WRITE_TIMEOUT,
-            message,
-        )
+    pub fn timeout(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(SyncErrorCategory::Timeout, code, message)
     }
 
     /// Convenience constructor for auth errors.
@@ -108,31 +101,44 @@ impl SyncError {
         Self::new(SyncErrorCategory::Auth, code, message)
     }
 
-    /// Convenience constructor for OCC conflict errors.
-    pub fn conflict(node_id: impl Into<String>, message: impl Into<String>) -> Self {
+    /// Convenience constructor for conflict errors.
+    pub fn conflict(
+        code: impl Into<String>,
+        node_id: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         let node_id = node_id.into();
-        Self::new(
-            SyncErrorCategory::Conflict,
-            error_codes::OCC_CONFLICT,
-            message,
-        )
-        .with_node_id(node_id)
+        Self::new(SyncErrorCategory::Conflict, code, message).with_node_id(node_id)
     }
 
     /// Convenience constructor for permanent (non-retryable) errors.
-    pub fn permanent(node_id: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn permanent(
+        code: impl Into<String>,
+        node_id: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         let node_id = node_id.into();
-        Self::new(
-            SyncErrorCategory::Permanent,
-            error_codes::NODE_DELETED_REMOTE,
-            message,
-        )
-        .with_node_id(node_id)
+        Self::new(SyncErrorCategory::Permanent, code, message).with_node_id(node_id)
     }
 
-    /// Builder method to attach full context to the error.
+    /// Builder method to attach context to the error, merging with any existing context.
+    /// Fields set to `Some` in the incoming context overwrite existing values; `None` fields
+    /// leave existing values intact.
     pub fn with_context(mut self, context: SyncErrorContext) -> Self {
-        self.context = Some(context);
+        match &mut self.context {
+            Some(existing) => {
+                if context.node_id.is_some() {
+                    existing.node_id = context.node_id;
+                }
+                if context.http_status.is_some() {
+                    existing.http_status = context.http_status;
+                }
+                if context.surreal_code.is_some() {
+                    existing.surreal_code = context.surreal_code;
+                }
+            }
+            None => self.context = Some(context),
+        }
         self
     }
 
@@ -258,17 +264,33 @@ mod tests {
 
     #[test]
     fn convenience_constructor_network() {
-        let err = SyncError::network("ws closed");
+        let err = SyncError::network(error_codes::WEBSOCKET_CLOSED, "ws closed");
         assert_eq!(err.category, SyncErrorCategory::Network);
         assert_eq!(err.code, error_codes::WEBSOCKET_CLOSED);
         assert!(err.retryable);
     }
 
     #[test]
+    fn convenience_constructor_network_with_specific_code() {
+        let err = SyncError::network(error_codes::DNS_TIMEOUT, "dns lookup failed");
+        assert_eq!(err.category, SyncErrorCategory::Network);
+        assert_eq!(err.code, error_codes::DNS_TIMEOUT);
+        assert!(err.retryable);
+    }
+
+    #[test]
     fn convenience_constructor_timeout() {
-        let err = SyncError::timeout("no ack received");
+        let err = SyncError::timeout(error_codes::WRITE_TIMEOUT, "no ack received");
         assert_eq!(err.category, SyncErrorCategory::Timeout);
         assert_eq!(err.code, error_codes::WRITE_TIMEOUT);
+        assert!(err.retryable);
+    }
+
+    #[test]
+    fn convenience_constructor_timeout_with_specific_code() {
+        let err = SyncError::timeout(error_codes::QUERY_TIMEOUT, "query stalled");
+        assert_eq!(err.category, SyncErrorCategory::Timeout);
+        assert_eq!(err.code, error_codes::QUERY_TIMEOUT);
         assert!(err.retryable);
     }
 
@@ -282,7 +304,7 @@ mod tests {
 
     #[test]
     fn convenience_constructor_conflict() {
-        let err = SyncError::conflict("node:abc", "version mismatch");
+        let err = SyncError::conflict(error_codes::OCC_CONFLICT, "node:abc", "version mismatch");
         assert_eq!(err.category, SyncErrorCategory::Conflict);
         assert_eq!(err.code, error_codes::OCC_CONFLICT);
         assert!(!err.retryable);
@@ -293,8 +315,16 @@ mod tests {
     }
 
     #[test]
+    fn convenience_constructor_conflict_with_rls_code() {
+        let err = SyncError::conflict(error_codes::RLS_REJECTION, "node:abc", "access denied");
+        assert_eq!(err.category, SyncErrorCategory::Conflict);
+        assert_eq!(err.code, error_codes::RLS_REJECTION);
+    }
+
+    #[test]
     fn convenience_constructor_permanent() {
-        let err = SyncError::permanent("node:xyz", "node deleted");
+        let err =
+            SyncError::permanent(error_codes::NODE_DELETED_REMOTE, "node:xyz", "node deleted");
         assert_eq!(err.category, SyncErrorCategory::Permanent);
         assert_eq!(err.code, error_codes::NODE_DELETED_REMOTE);
         assert!(!err.retryable);
@@ -302,6 +332,14 @@ mod tests {
             err.context.as_ref().and_then(|c| c.node_id.as_deref()),
             Some("node:xyz")
         );
+    }
+
+    #[test]
+    fn convenience_constructor_permanent_with_schema_violation() {
+        let err =
+            SyncError::permanent(error_codes::SCHEMA_VIOLATION, "node:xyz", "schema mismatch");
+        assert_eq!(err.category, SyncErrorCategory::Permanent);
+        assert_eq!(err.code, error_codes::SCHEMA_VIOLATION);
     }
 
     #[test]
@@ -361,11 +399,12 @@ mod tests {
 
     #[test]
     fn sync_error_serializes_and_deserializes() {
-        let err = SyncError::conflict("node:test", "occ conflict").with_context(SyncErrorContext {
-            node_id: Some("node:test".to_string()),
-            http_status: Some(409),
-            surreal_code: None,
-        });
+        let err = SyncError::conflict(error_codes::OCC_CONFLICT, "node:test", "occ conflict")
+            .with_context(SyncErrorContext {
+                node_id: Some("node:test".to_string()),
+                http_status: Some(409),
+                surreal_code: None,
+            });
 
         let json = serde_json::to_string(&err).expect("serialization failed");
         let deserialized: SyncError = serde_json::from_str(&json).expect("deserialization failed");
@@ -389,7 +428,10 @@ mod tests {
             last_synced_cloud_version: 42,
             pending_confirmation: Some(43),
             idempotency_key: Some("op-uuid-here".to_string()),
-            last_error: Some(SyncError::timeout("query stalled")),
+            last_error: Some(SyncError::timeout(
+                error_codes::QUERY_TIMEOUT,
+                "query stalled",
+            )),
         };
 
         let json = serde_json::to_string(&state).expect("serialization failed");
@@ -407,6 +449,57 @@ mod tests {
         );
         assert_eq!(deserialized.idempotency_key, state.idempotency_key);
         assert!(deserialized.last_error.is_some());
+    }
+
+    #[test]
+    fn sync_error_implements_display_and_std_error() {
+        let err = SyncError::auth(error_codes::TOKEN_EXPIRED, "token expired");
+        let display = format!("{err}");
+        assert!(display.contains("Auth"), "Display should include category");
+        assert!(
+            display.contains("TOKEN_EXPIRED"),
+            "Display should include code"
+        );
+        assert!(
+            display.contains("token expired"),
+            "Display should include message"
+        );
+        // std::error::Error is implemented — source() is accessible
+        let _: &dyn std::error::Error = &err;
+    }
+
+    #[test]
+    fn with_context_merge_preserves_existing_node_id() {
+        // conflict() sets node_id; with_context({node_id: None, http_status: 409}) must not drop it
+        let err = SyncError::conflict(error_codes::OCC_CONFLICT, "node:abc", "version mismatch")
+            .with_context(SyncErrorContext {
+                node_id: None,
+                http_status: Some(409),
+                surreal_code: None,
+            });
+
+        let c = err.context.expect("context should be set");
+        assert_eq!(
+            c.node_id.as_deref(),
+            Some("node:abc"),
+            "node_id set by conflict() must survive with_context merge"
+        );
+        assert_eq!(c.http_status, Some(409));
+    }
+
+    #[test]
+    fn with_context_merge_overwrites_some_fields() {
+        // with_context({node_id: Some("node:new")}) must overwrite existing node_id
+        let err = SyncError::conflict(error_codes::OCC_CONFLICT, "node:old", "version mismatch")
+            .with_context(SyncErrorContext {
+                node_id: Some("node:new".to_string()),
+                http_status: Some(409),
+                surreal_code: None,
+            });
+
+        let c = err.context.expect("context should be set");
+        assert_eq!(c.node_id.as_deref(), Some("node:new"));
+        assert_eq!(c.http_status, Some(409));
     }
 
     #[test]
