@@ -1,1 +1,347 @@
-//! Echo prevention for bidirectional sync. See cloud-sync.md § Echo Prevention.
+//! Echo prevention for bidirectional sync.
+//!
+//! Prevents infinite loops when the sync service writes to both local and cloud databases.
+//! Two independent layers are used:
+//!
+//! - **Layer 1 (origin tagging):** The sync service stamps all local writes with
+//!   `source_client_id = "sync-service"`. Domain events carrying that ID are skipped
+//!   immediately — no cache lookup needed.
+//!
+//! - **Layer 2 (version comparison):** After each write the exact `(node_id, version)`
+//!   is recorded in a TTL cache. If the same pair arrives via LIVE SELECT (push echo)
+//!   or a domain event (pull echo) it is skipped.
+//!
+//! The two layers are independent safety nets. Even if an entry ages out of the TTL
+//! cache (5-minute default), the OCC version check in the write path detects the
+//! duplicate and the write becomes a no-op — no data corruption is possible.
+//!
+//! See `cloud-sync.md § Echo Prevention` and ADR-027 for full rationale.
+
+use moka::sync::Cache;
+use std::time::Duration;
+
+/// Source client ID the sync service uses for all local writes.
+///
+/// NodeService tags every domain event with the `source_client_id` of its caller.
+/// Events carrying this ID originated from the sync service itself and must be
+/// skipped to prevent the push-path echo loop.
+pub const SYNC_SERVICE_CLIENT_ID: &str = "sync-service";
+
+/// Default TTL for echo prevention cache entries.
+///
+/// Echoes arrive within milliseconds to seconds. Five minutes is generous and
+/// covers any realistic network delay or processing backlog.
+///
+/// TTL edge case: if a network partition heals after more than 5 minutes the
+/// cache entry will have expired. The LIVE SELECT event from our own earlier
+/// push will be treated as a genuine remote change and written locally. This
+/// is harmless: the OCC version check detects that the local version already
+/// matches the incoming version and the write is a no-op. Layer 2 is a safety
+/// net for when Layer 1 misses — an expired entry cannot cause corruption.
+const ECHO_TTL: Duration = Duration::from_secs(300);
+
+/// Default maximum number of entries in each TTL cache.
+///
+/// At 10 000 entries per cache and two caches, memory footprint is bounded.
+/// In practice a single user edits far fewer nodes concurrently.
+const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
+
+/// Prevents infinite echo loops in bidirectional sync.
+///
+/// # Usage
+///
+/// **Push path** (local → cloud):
+/// ```text
+/// 1. Domain event arrives — call should_skip_domain_event(); skip if true
+/// 2. Push to cloud succeeds — call record_cloud_write(node_id, version)
+/// 3. LIVE SELECT echoes back — call should_skip_live_select(); skip if true
+/// ```
+///
+/// **Pull path** (cloud → local):
+/// ```text
+/// 1. LIVE SELECT delivers event — call should_skip_live_select(); skip if true
+/// 2. Write to local DB with source_client_id = SYNC_SERVICE_CLIENT_ID
+/// 3. call record_local_write(node_id, version)
+/// 4. Domain event fires — Layer 1 (origin tag) catches it automatically
+/// ```
+pub struct EchoGuard {
+    /// Versions we pushed to cloud: `node_id → version`.
+    /// When LIVE SELECT echoes this version back, skip it.
+    cloud_written: Cache<String, u64>,
+
+    /// Versions we pulled to local: `node_id → version`.
+    /// When a domain event fires with this version, skip it.
+    local_written: Cache<String, u64>,
+}
+
+impl EchoGuard {
+    /// Create a new `EchoGuard` with the default TTL (5 min) and capacity (10 000).
+    pub fn new() -> Self {
+        Self::with_config(ECHO_TTL, ECHO_CACHE_MAX_CAPACITY)
+    }
+
+    /// Create an `EchoGuard` with custom TTL and capacity.
+    ///
+    /// Primarily for testing — use a short TTL (e.g. 100 ms) to verify expiry behaviour
+    /// without sleeping for 5 minutes.
+    pub fn with_config(ttl: Duration, max_capacity: u64) -> Self {
+        Self {
+            cloud_written: Cache::builder()
+                .max_capacity(max_capacity)
+                .time_to_live(ttl)
+                .build(),
+            local_written: Cache::builder()
+                .max_capacity(max_capacity)
+                .time_to_live(ttl)
+                .build(),
+        }
+    }
+
+    // ── Layer 1: Origin tagging ───────────────────────────────────────────────
+
+    /// Return `true` if the event was originated by the sync service itself.
+    ///
+    /// This is a static check — no cache lookup required.
+    pub fn is_own_event(source_client_id: Option<&str>) -> bool {
+        source_client_id == Some(SYNC_SERVICE_CLIENT_ID)
+    }
+
+    // ── Layer 2: Version tracking (push path) ────────────────────────────────
+
+    /// Record that we pushed `version` of `node_id` to cloud.
+    ///
+    /// Call this after every successful cloud write so the LIVE SELECT echo
+    /// can be identified and skipped.
+    pub fn record_cloud_write(&self, node_id: &str, version: u64) {
+        self.cloud_written.insert(node_id.to_owned(), version);
+    }
+
+    /// Return `true` if the LIVE SELECT event is an echo of our own push.
+    ///
+    /// Only the most recently recorded version is considered — if the node was
+    /// edited again the old entry is overwritten and the old echo is no longer
+    /// suppressed (it would be a genuine remote change at that point).
+    pub fn is_cloud_echo(&self, node_id: &str, version: u64) -> bool {
+        self.cloud_written.get(node_id) == Some(version)
+    }
+
+    // ── Layer 2: Version tracking (pull path) ────────────────────────────────
+
+    /// Record that we wrote `version` of `node_id` to the local DB.
+    ///
+    /// Call this after every successful local write so the resulting domain
+    /// event echo can be identified and skipped.
+    pub fn record_local_write(&self, node_id: &str, version: u64) {
+        self.local_written.insert(node_id.to_owned(), version);
+    }
+
+    /// Return `true` if the domain event is an echo of our own pull.
+    pub fn is_local_echo(&self, node_id: &str, version: u64) -> bool {
+        self.local_written.get(node_id) == Some(version)
+    }
+
+    // ── Combined checks ──────────────────────────────────────────────────────
+
+    /// Full echo check for incoming domain events (push-path entry point).
+    ///
+    /// Returns `true` if the event **should be skipped**.
+    ///
+    /// Checks Layer 1 first (O(1), no allocation). Falls through to Layer 2
+    /// only when the origin tag is absent or belongs to another client.
+    pub fn should_skip_domain_event(
+        &self,
+        node_id: &str,
+        version: u64,
+        source_client_id: Option<&str>,
+    ) -> bool {
+        Self::is_own_event(source_client_id) || self.is_local_echo(node_id, version)
+    }
+
+    /// Full echo check for incoming LIVE SELECT events (pull-path entry point).
+    ///
+    /// Returns `true` if the event **should be skipped**.
+    ///
+    /// LIVE SELECT events carry no `source_client_id`, so only Layer 2 applies.
+    pub fn should_skip_live_select(&self, node_id: &str, version: u64) -> bool {
+        self.is_cloud_echo(node_id, version)
+    }
+}
+
+impl Default for EchoGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    // ── Layer 1: is_own_event ─────────────────────────────────────────────────
+
+    #[test]
+    fn is_own_event_matches_sync_service_id() {
+        assert!(EchoGuard::is_own_event(Some(SYNC_SERVICE_CLIENT_ID)));
+    }
+
+    #[test]
+    fn is_own_event_rejects_other_client_ids() {
+        assert!(!EchoGuard::is_own_event(Some("tauri-main")));
+        assert!(!EchoGuard::is_own_event(Some("frontend")));
+        assert!(!EchoGuard::is_own_event(Some("")));
+    }
+
+    #[test]
+    fn is_own_event_rejects_none() {
+        assert!(!EchoGuard::is_own_event(None));
+    }
+
+    // ── Layer 2: cloud_written (push path) ───────────────────────────────────
+
+    #[test]
+    fn cloud_echo_detected_after_record() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 42);
+        assert!(guard.is_cloud_echo("node-1", 42));
+    }
+
+    #[test]
+    fn cloud_echo_not_detected_before_record() {
+        let guard = EchoGuard::new();
+        assert!(!guard.is_cloud_echo("node-1", 42));
+    }
+
+    #[test]
+    fn cloud_echo_different_node_id_no_false_positive() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 42);
+        assert!(!guard.is_cloud_echo("node-2", 42));
+    }
+
+    #[test]
+    fn cloud_echo_different_version_no_false_positive() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 42);
+        assert!(!guard.is_cloud_echo("node-1", 43));
+    }
+
+    #[test]
+    fn cloud_echo_version_update_overwrites_old_entry() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 1);
+        guard.record_cloud_write("node-1", 2);
+        // Only the latest version is an echo
+        assert!(!guard.is_cloud_echo("node-1", 1));
+        assert!(guard.is_cloud_echo("node-1", 2));
+    }
+
+    // ── Layer 2: local_written (pull path) ───────────────────────────────────
+
+    #[test]
+    fn local_echo_detected_after_record() {
+        let guard = EchoGuard::new();
+        guard.record_local_write("node-1", 7);
+        assert!(guard.is_local_echo("node-1", 7));
+    }
+
+    #[test]
+    fn local_echo_not_detected_before_record() {
+        let guard = EchoGuard::new();
+        assert!(!guard.is_local_echo("node-1", 7));
+    }
+
+    #[test]
+    fn local_echo_different_node_id_no_false_positive() {
+        let guard = EchoGuard::new();
+        guard.record_local_write("node-1", 7);
+        assert!(!guard.is_local_echo("node-2", 7));
+    }
+
+    #[test]
+    fn local_echo_different_version_no_false_positive() {
+        let guard = EchoGuard::new();
+        guard.record_local_write("node-1", 7);
+        assert!(!guard.is_local_echo("node-1", 8));
+    }
+
+    // ── Combined: should_skip_domain_event ───────────────────────────────────
+
+    #[test]
+    fn skip_domain_event_when_origin_tag_matches() {
+        let guard = EchoGuard::new();
+        // Layer 1 alone is sufficient — no record_local_write needed
+        assert!(guard.should_skip_domain_event("node-1", 99, Some(SYNC_SERVICE_CLIENT_ID)));
+    }
+
+    #[test]
+    fn skip_domain_event_when_version_matches_layer2() {
+        let guard = EchoGuard::new();
+        guard.record_local_write("node-1", 5);
+        // Source is a different client — only Layer 2 triggers
+        assert!(guard.should_skip_domain_event("node-1", 5, Some("tauri-main")));
+    }
+
+    #[test]
+    fn pass_domain_event_when_neither_layer_matches() {
+        let guard = EchoGuard::new();
+        assert!(!guard.should_skip_domain_event("node-1", 5, Some("tauri-main")));
+        assert!(!guard.should_skip_domain_event("node-1", 5, None));
+    }
+
+    // ── Combined: should_skip_live_select ────────────────────────────────────
+
+    #[test]
+    fn skip_live_select_when_cloud_written_matches() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 3);
+        assert!(guard.should_skip_live_select("node-1", 3));
+    }
+
+    #[test]
+    fn pass_live_select_for_genuine_remote_change() {
+        let guard = EchoGuard::new();
+        assert!(!guard.should_skip_live_select("node-1", 3));
+    }
+
+    // ── TTL expiry ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn ttl_expiry_clears_echo_entry() {
+        let guard = EchoGuard::with_config(Duration::from_millis(100), 100);
+        guard.record_cloud_write("node-1", 1);
+        assert!(
+            guard.is_cloud_echo("node-1", 1),
+            "should be echo before TTL"
+        );
+
+        thread::sleep(Duration::from_millis(200));
+
+        // After TTL the entry is gone — no longer treated as an echo
+        assert!(
+            !guard.is_cloud_echo("node-1", 1),
+            "should not be echo after TTL expiry"
+        );
+    }
+
+    // ── Cache capacity ───────────────────────────────────────────────────────
+
+    #[test]
+    fn cache_does_not_grow_unbounded() {
+        // Insert more entries than max_capacity; moka evicts LRU entries.
+        let max = 50u64;
+        let guard = EchoGuard::with_config(Duration::from_secs(60), max);
+
+        for i in 0..(max * 2) {
+            guard.record_cloud_write(&format!("node-{i}"), i);
+        }
+
+        // After inserting 2× capacity the cache size must be ≤ max_capacity.
+        // moka uses an approximate eviction policy, so we allow a small buffer.
+        let size = guard.cloud_written.entry_count();
+        assert!(
+            size <= max + 10,
+            "cache size {size} exceeds max_capacity {max} by too much"
+        );
+    }
+}
