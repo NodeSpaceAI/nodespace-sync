@@ -1,1 +1,317 @@
-//! Conflict detection (OCC) and resolution (LWW). See ADR-026.
+//! OCC conflict detection and LWW resolution for bidirectional sync.
+//!
+//! NodeSpace uses **Optimistic Concurrency Control (OCC)** to detect conflicts:
+//! a conflict exists when both local and cloud have diverged from the same base
+//! version. Resolution uses **Last-Write-Wins (LWW)** — the cloud state is
+//! accepted as the new base and local changes are re-applied on top.
+//!
+//! This module is pure logic — it operates on `NodeVersionInfo` structs and
+//! produces `ResolutionOutcome` values without performing any I/O.
+//!
+//! See `cloud-sync.md § Conflict Resolution` and ADR-026 for full rationale.
+
+use chrono::{DateTime, Utc};
+
+/// Minimal node state needed for conflict comparison.
+///
+/// Decouples the conflict module from the full `Node` model — callers
+/// populate this from whatever node representation they have.
+#[derive(Debug, Clone)]
+pub struct NodeVersionInfo {
+    pub node_id: String,
+    /// Monotonic version counter, incremented on every write.
+    pub version: u64,
+    pub content: String,
+    pub modified_at: DateTime<Utc>,
+    /// `true` when the node has been soft-deleted (`lifecycle_status != "active"`).
+    pub is_deleted: bool,
+    /// Parent node ID for structural conflict detection.
+    pub parent_id: Option<String>,
+}
+
+/// Classification of a detected conflict.
+///
+/// See `cloud-sync.md § Conflict Scenarios`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictType {
+    /// Both sides edited content (most common).
+    ///
+    /// Resolution: LWW — accept cloud as base, re-apply local diff on top.
+    ContentOnly,
+
+    /// One side moved the node while the other edited content.
+    ///
+    /// Resolution: Accept cloud structural change (move wins), re-apply
+    /// local content edit on top.
+    StructuralAndContent,
+
+    /// The node was deleted on the remote while edited locally.
+    ///
+    /// Resolution: Cloud wins — move local changes to Recovered Items.
+    DeleteConflict,
+}
+
+/// The result of conflict resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolutionOutcome {
+    /// Local changes can be pushed, re-applied on top of the cloud state.
+    ///
+    /// `target_version` is the cloud version the push must be based on
+    /// (`WHERE version = target_version` in the cloud write).
+    PushMerged { target_version: u64 },
+
+    /// Local changes are irrecoverable — move them to Recovered Items.
+    ///
+    /// The remote state (deletion) wins entirely.
+    MoveToRecoveredItems { reason: String },
+
+    /// No conflict — the local change can be pushed as-is.
+    NoConflict,
+}
+
+/// Detects and resolves OCC conflicts between local and cloud node states.
+///
+/// All methods are stateless associated functions — no instance is needed.
+pub struct ConflictResolver;
+
+impl ConflictResolver {
+    /// Detect whether a conflict exists between local and cloud states.
+    ///
+    /// A conflict occurs when **both** sides have advanced past `base_version`:
+    ///
+    /// ```text
+    /// local.version  > base_version   (local was edited since last sync)
+    /// cloud.version  > base_version   (cloud was also edited since last sync)
+    /// ```
+    ///
+    /// Returns `None` when no conflict is present (safe to push or accept
+    /// remote as-is). Returns the conflict classification when both sides
+    /// have diverged.
+    ///
+    /// Classification priority (checked in order):
+    /// 1. `cloud.is_deleted` → `DeleteConflict`
+    /// 2. `cloud.parent_id != local.parent_id` → `StructuralAndContent`
+    /// 3. Otherwise → `ContentOnly`
+    pub fn detect(
+        local: &NodeVersionInfo,
+        cloud: &NodeVersionInfo,
+        base_version: u64,
+    ) -> Option<ConflictType> {
+        let local_changed = local.version > base_version;
+        let cloud_changed = cloud.version > base_version;
+
+        if !local_changed || !cloud_changed {
+            return None;
+        }
+
+        // Both sides diverged — classify the conflict
+        if cloud.is_deleted {
+            Some(ConflictType::DeleteConflict)
+        } else if cloud.parent_id != local.parent_id {
+            Some(ConflictType::StructuralAndContent)
+        } else {
+            Some(ConflictType::ContentOnly)
+        }
+    }
+
+    /// Resolve a detected conflict using LWW strategy.
+    ///
+    /// - `ContentOnly` / `StructuralAndContent` → `PushMerged` with
+    ///   `target_version = cloud.version`. The caller re-reads cloud state,
+    ///   applies the local diff, then pushes with `WHERE version = cloud.version`.
+    /// - `DeleteConflict` → `MoveToRecoveredItems` (cloud deletion wins).
+    pub fn resolve(
+        conflict_type: &ConflictType,
+        local: &NodeVersionInfo,
+        cloud: &NodeVersionInfo,
+    ) -> ResolutionOutcome {
+        match conflict_type {
+            ConflictType::ContentOnly | ConflictType::StructuralAndContent => {
+                ResolutionOutcome::PushMerged {
+                    target_version: cloud.version,
+                }
+            }
+            ConflictType::DeleteConflict => ResolutionOutcome::MoveToRecoveredItems {
+                reason: format!(
+                    "Node '{}' was deleted on the remote (cloud version {}) \
+                     while local edits were pending (local version {}). \
+                     Local changes moved to Recovered Items.",
+                    local.node_id, cloud.version, local.version
+                ),
+            },
+        }
+    }
+
+    /// Combined detect + resolve in one call.
+    ///
+    /// Returns `NoConflict` when `detect` finds no divergence. Otherwise
+    /// classifies and resolves, returning the appropriate `ResolutionOutcome`.
+    pub fn detect_and_resolve(
+        local: &NodeVersionInfo,
+        cloud: &NodeVersionInfo,
+        base_version: u64,
+    ) -> ResolutionOutcome {
+        match Self::detect(local, cloud, base_version) {
+            None => ResolutionOutcome::NoConflict,
+            Some(conflict_type) => Self::resolve(&conflict_type, local, cloud),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, version: u64, parent: Option<&str>, deleted: bool) -> NodeVersionInfo {
+        NodeVersionInfo {
+            node_id: id.to_owned(),
+            version,
+            content: format!("content-v{version}"),
+            modified_at: Utc::now(),
+            is_deleted: deleted,
+            parent_id: parent.map(str::to_owned),
+        }
+    }
+
+    // ── No-conflict cases ─────────────────────────────────────────────────────
+
+    #[test]
+    fn no_conflict_sequential_edits_cloud_not_changed() {
+        // Local edited, cloud still at base_version → safe to push
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 5, Some("root"), false);
+        assert_eq!(ConflictResolver::detect(&local, &cloud, 5), None);
+    }
+
+    #[test]
+    fn no_conflict_no_local_changes() {
+        // Local still at base_version, cloud moved ahead → accept remote
+        let local = node("n1", 5, Some("root"), false);
+        let cloud = node("n1", 7, Some("root"), false);
+        assert_eq!(ConflictResolver::detect(&local, &cloud, 5), None);
+    }
+
+    #[test]
+    fn no_conflict_both_at_same_version() {
+        let local = node("n1", 5, Some("root"), false);
+        let cloud = node("n1", 5, Some("root"), false);
+        assert_eq!(ConflictResolver::detect(&local, &cloud, 5), None);
+    }
+
+    // ── ContentOnly ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn detects_content_only_conflict() {
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 7, Some("root"), false);
+        assert_eq!(
+            ConflictResolver::detect(&local, &cloud, 5),
+            Some(ConflictType::ContentOnly)
+        );
+    }
+
+    #[test]
+    fn resolves_content_only_as_push_merged() {
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 7, Some("root"), false);
+        assert_eq!(
+            ConflictResolver::resolve(&ConflictType::ContentOnly, &local, &cloud),
+            ResolutionOutcome::PushMerged { target_version: 7 }
+        );
+    }
+
+    // ── StructuralAndContent ──────────────────────────────────────────────────
+
+    #[test]
+    fn detects_structural_and_content_conflict() {
+        let local = node("n1", 6, Some("parent-a"), false);
+        let cloud = node("n1", 7, Some("parent-b"), false);
+        assert_eq!(
+            ConflictResolver::detect(&local, &cloud, 5),
+            Some(ConflictType::StructuralAndContent)
+        );
+    }
+
+    #[test]
+    fn resolves_structural_and_content_as_push_merged() {
+        let local = node("n1", 6, Some("parent-a"), false);
+        let cloud = node("n1", 7, Some("parent-b"), false);
+        assert_eq!(
+            ConflictResolver::resolve(&ConflictType::StructuralAndContent, &local, &cloud),
+            ResolutionOutcome::PushMerged { target_version: 7 }
+        );
+    }
+
+    // ── DeleteConflict ────────────────────────────────────────────────────────
+
+    #[test]
+    fn detects_delete_conflict() {
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 7, Some("root"), true);
+        assert_eq!(
+            ConflictResolver::detect(&local, &cloud, 5),
+            Some(ConflictType::DeleteConflict)
+        );
+    }
+
+    #[test]
+    fn resolves_delete_conflict_as_move_to_recovered() {
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 7, Some("root"), true);
+        let outcome = ConflictResolver::resolve(&ConflictType::DeleteConflict, &local, &cloud);
+        match outcome {
+            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+                assert!(reason.contains("n1"));
+                assert!(reason.contains("Recovered Items"));
+            }
+            other => panic!("expected MoveToRecoveredItems, got {other:?}"),
+        }
+    }
+
+    // ── Delete takes precedence over structural ───────────────────────────────
+
+    #[test]
+    fn delete_conflict_takes_precedence_over_structural_change() {
+        // Cloud deleted the node AND moved it — delete wins
+        let local = node("n1", 6, Some("parent-a"), false);
+        let cloud = node("n1", 7, Some("parent-b"), true);
+        assert_eq!(
+            ConflictResolver::detect(&local, &cloud, 5),
+            Some(ConflictType::DeleteConflict)
+        );
+    }
+
+    // ── detect_and_resolve convenience ───────────────────────────────────────
+
+    #[test]
+    fn detect_and_resolve_returns_no_conflict_when_no_divergence() {
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 5, Some("root"), false);
+        assert_eq!(
+            ConflictResolver::detect_and_resolve(&local, &cloud, 5),
+            ResolutionOutcome::NoConflict
+        );
+    }
+
+    #[test]
+    fn detect_and_resolve_returns_resolution_when_conflict_exists() {
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 8, Some("root"), false);
+        assert_eq!(
+            ConflictResolver::detect_and_resolve(&local, &cloud, 5),
+            ResolutionOutcome::PushMerged { target_version: 8 }
+        );
+    }
+
+    // ── Edge cases ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cloud_version_jumped_many_ahead_still_detected() {
+        let local = node("n1", 6, Some("root"), false);
+        let cloud = node("n1", 999, Some("root"), false);
+        assert_eq!(
+            ConflictResolver::detect(&local, &cloud, 5),
+            Some(ConflictType::ContentOnly)
+        );
+    }
+}
