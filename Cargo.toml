@@ -33,9 +33,10 @@ chrono = { version = "0.4", features = ["serde"] }
 # UUID generation
 uuid = { version = "1", features = ["v4"] }
 
+tempfile = "3"
+
 [dev-dependencies]
 tokio-test = "0.4"
-tempfile = "3"
 
 # Experiment-only deps for examples/19_*.rs (#19 cloud validation).
 # Not used by the library itself.

@@ -4,29 +4,36 @@
 //! position, and any nodes pending write confirmation after a partial failure.
 //! State survives app restarts and drives the reconciliation sweep on reconnect.
 //!
-//! Persistence is a JSON file written atomically: the new content is written to
-//! a `.tmp` sibling first, then renamed over the real file in a single syscall.
-//! On any POSIX filesystem this rename is atomic, so a crash mid-write never
-//! leaves a corrupt state file — the old file is still intact.
+//! ## Durability guarantee
+//!
+//! Writes use `tempfile::NamedTempFile::persist` (write → `sync_all` → atomic
+//! rename) which is safe against both process crashes and hard power failures on
+//! any POSIX filesystem. The parent directory is also fsynced after the rename
+//! to ensure the directory entry is durable. A crash at any point leaves either
+//! the old file intact or the fully-written new file in place — never a partial
+//! or zero-length state file.
 //!
 //! See `cloud-sync.md § Sync State Persistence` and `§ Reconciliation Sweep`.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::error::{NodeSyncState, SyncError};
 
 /// The full sync state written to and read from disk.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncStateData {
-    /// Monotonic cursor position in the cloud change stream.
+    /// Cursor position in the cloud change stream.
     ///
     /// `None` until the first full sync completes. The reconnect Phase 3 pull
-    /// uses this value to fetch only changes since the last sync.
+    /// uses this value to fetch only changes since the last sync. The cursor
+    /// only advances — `set_sync_cursor` enforces this invariant.
     pub last_sync_cursor: Option<u64>,
 
     /// Per-node sync tracking: `node_id → NodeSyncState`.
@@ -43,6 +50,9 @@ pub struct SyncStateData {
 ///
 /// Loaded once at startup; all mutations happen in-memory and are flushed to
 /// disk via `save()` after each operation that changes durable state.
+///
+/// **Not thread-safe.** Intended to be owned by a single Tokio task. If
+/// multi-task access is needed, wrap in a `Mutex<SyncStateManager>`.
 pub struct SyncStateManager {
     file_path: PathBuf,
     state: SyncStateData,
@@ -68,8 +78,8 @@ impl SyncStateManager {
 
     /// Persist the current in-memory state to disk atomically.
     ///
-    /// Writes to `<file>.tmp` first, then renames over the real file.
-    /// A crash between the two steps leaves the old file intact.
+    /// Uses `NamedTempFile::persist` (write → fsync → rename → fsync parent)
+    /// for durability against both process and hard-crash scenarios.
     pub fn save(&self) -> Result<(), anyhow::Error> {
         let json =
             serde_json::to_string_pretty(&self.state).context("failed to serialise sync state")?;
@@ -84,9 +94,16 @@ impl SyncStateManager {
         self.state.last_sync_cursor
     }
 
-    /// Advance the cursor after pulling remote changes.
+    /// Advance the cursor after successfully pulling remote changes.
+    ///
+    /// Enforces monotonicity: a `cursor` value ≤ the current value is silently
+    /// ignored. This prevents stale or reordered acks from regressing the
+    /// cursor and causing already-applied changes to be re-pulled.
     pub fn set_sync_cursor(&mut self, cursor: u64) {
-        self.state.last_sync_cursor = Some(cursor);
+        let current = self.state.last_sync_cursor.unwrap_or(0);
+        if cursor > current {
+            self.state.last_sync_cursor = Some(cursor);
+        }
     }
 
     // ── Per-node state ────────────────────────────────────────────────────────
@@ -98,21 +115,20 @@ impl SyncStateManager {
 
     /// Record a successful push: advance the synced version and clear transient
     /// fields (`pending_confirmation`, `last_error`).
+    ///
+    /// Enforces monotonicity: only updates if `cloud_version >=` the currently
+    /// stored synced version, guarding against late-arriving or reordered acks.
     pub fn mark_synced(&mut self, node_id: &str, cloud_version: u64) {
         let entry = self
             .state
             .nodes
             .entry(node_id.to_owned())
-            .or_insert_with(|| NodeSyncState {
-                node_id: node_id.to_owned(),
-                last_synced_cloud_version: 0,
-                pending_confirmation: None,
-                idempotency_key: None,
-                last_error: None,
-            });
-        entry.last_synced_cloud_version = cloud_version;
-        entry.pending_confirmation = None;
-        entry.last_error = None;
+            .or_insert_with(|| NodeSyncState::new(node_id));
+        if cloud_version >= entry.last_synced_cloud_version {
+            entry.last_synced_cloud_version = cloud_version;
+            entry.pending_confirmation = None;
+            entry.last_error = None;
+        }
     }
 
     /// Mark a node as pending write confirmation.
@@ -124,13 +140,7 @@ impl SyncStateManager {
             .state
             .nodes
             .entry(node_id.to_owned())
-            .or_insert_with(|| NodeSyncState {
-                node_id: node_id.to_owned(),
-                last_synced_cloud_version: 0,
-                pending_confirmation: None,
-                idempotency_key: None,
-                last_error: None,
-            });
+            .or_insert_with(|| NodeSyncState::new(node_id));
         entry.pending_confirmation = Some(expected_version);
     }
 
@@ -142,19 +152,16 @@ impl SyncStateManager {
     }
 
     /// Store the last error encountered for a node (for debugging and UI).
+    ///
+    /// The error's `node_id` context is stamped to `node_id` regardless of how
+    /// the caller constructed the error.
     pub fn record_node_error(&mut self, node_id: &str, error: SyncError) {
         let entry = self
             .state
             .nodes
             .entry(node_id.to_owned())
-            .or_insert_with(|| NodeSyncState {
-                node_id: node_id.to_owned(),
-                last_synced_cloud_version: 0,
-                pending_confirmation: None,
-                idempotency_key: None,
-                last_error: None,
-            });
-        entry.last_error = Some(error);
+            .or_insert_with(|| NodeSyncState::new(node_id));
+        entry.last_error = Some(error.with_node_id(node_id));
     }
 
     /// Clear the stored error after a successful retry.
@@ -170,13 +177,7 @@ impl SyncStateManager {
             .state
             .nodes
             .entry(node_id.to_owned())
-            .or_insert_with(|| NodeSyncState {
-                node_id: node_id.to_owned(),
-                last_synced_cloud_version: 0,
-                pending_confirmation: None,
-                idempotency_key: None,
-                last_error: None,
-            });
+            .or_insert_with(|| NodeSyncState::new(node_id));
         entry.idempotency_key = Some(key);
     }
 
@@ -205,10 +206,10 @@ impl SyncStateManager {
 
     /// Return IDs of nodes whose local version exceeds the last synced version.
     ///
-    /// `local_versions` is a snapshot of `node_id → local_version` from the
-    /// local DB. Nodes absent from the sync state are treated as never-synced
-    /// (local version 0 effectively > synced version 0 is false, but new nodes
-    /// have local_version >= 1, so they are included correctly).
+    /// `local_versions` is a `node_id → local_version` snapshot from the local
+    /// DB. Nodes absent from the sync state are treated as `synced_v = 0`. Since
+    /// the local DB starts node versions at 1, any new local node satisfies
+    /// `local_v > 0` and is correctly flagged as unsynced.
     pub fn find_unsynced_nodes(&self, local_versions: &HashMap<String, u64>) -> Vec<String> {
         local_versions
             .iter()
@@ -231,17 +232,40 @@ impl SyncStateManager {
     }
 }
 
-/// Write `data` to `path` atomically via a temporary sibling file.
+/// Write `data` to `path` atomically with full fsync durability.
 ///
-/// On success the `.tmp` file is renamed over `path` in one syscall.
-/// On failure the `.tmp` file is left behind (harmless — next write overwrites
-/// it). The caller's context wraps any error with the target path.
+/// Steps:
+/// 1. Create a `NamedTempFile` in the same directory as `path`
+///    (same filesystem → rename is atomic).
+/// 2. Write `data` and call `sync_all()` to flush to storage.
+/// 3. `persist()` the temp file over `path` (atomic rename).
+/// 4. `fsync` the parent directory so the renamed entry is durable.
+///
+/// Safe against both process crashes (temp file never replaces `path` unless
+/// fully written) and hard power failures (fsync ensures ordering).
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), anyhow::Error> {
-    let temp_path = path.with_extension("tmp");
-    std::fs::write(&temp_path, data)
-        .with_context(|| format!("failed to write temp file {temp_path:?}"))?;
-    std::fs::rename(&temp_path, path)
-        .with_context(|| format!("failed to rename {temp_path:?} to {path:?}"))?;
+    let parent = path
+        .parent()
+        .with_context(|| format!("{path:?} has no parent directory"))?;
+
+    // Write to a temp file in the same directory (same filesystem → rename is atomic)
+    let mut tmp =
+        NamedTempFile::new_in(parent).context("failed to create temp file for atomic write")?;
+    tmp.write_all(data)
+        .context("failed to write data to temp file")?;
+    tmp.as_file()
+        .sync_all()
+        .context("failed to fsync temp file")?;
+
+    // Atomic rename over the target
+    tmp.persist(path)
+        .with_context(|| format!("failed to persist temp file to {path:?}"))?;
+
+    // fsync the parent directory so the new directory entry is durable
+    std::fs::File::open(parent)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("failed to fsync parent directory {parent:?}"))?;
+
     Ok(())
 }
 
@@ -273,7 +297,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("sync_state.json");
 
-        // Write a known state, then reload it
         let mut mgr = SyncStateManager::load(path.clone()).unwrap();
         mgr.set_sync_cursor(42);
         mgr.mark_synced("node-1", 7);
@@ -342,6 +365,16 @@ mod tests {
         assert_eq!(mgr.last_sync_cursor(), Some(200));
     }
 
+    #[test]
+    fn cursor_monotonicity_enforced() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+
+        mgr.set_sync_cursor(100);
+        mgr.set_sync_cursor(50); // stale — must be ignored
+        assert_eq!(mgr.last_sync_cursor(), Some(100));
+    }
+
     // ── mark_synced ───────────────────────────────────────────────────────────
 
     #[test]
@@ -357,6 +390,21 @@ mod tests {
         assert_eq!(state.last_synced_cloud_version, 4);
         assert!(state.pending_confirmation.is_none());
         assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn mark_synced_monotonicity_enforced() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+
+        mgr.mark_synced("node-1", 10);
+        mgr.mark_synced("node-1", 5); // stale ack — must be ignored
+        assert_eq!(
+            mgr.get_node_state("node-1")
+                .unwrap()
+                .last_synced_cloud_version,
+            10
+        );
     }
 
     // ── pending confirmation ──────────────────────────────────────────────────
@@ -405,6 +453,26 @@ mod tests {
         assert!(mgr.get_node_state("node-1").unwrap().last_error.is_none());
     }
 
+    #[test]
+    fn error_node_id_stamped_on_record() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+
+        // Error built without node_id context
+        mgr.record_node_error("node-1", make_error());
+
+        let stored = mgr
+            .get_node_state("node-1")
+            .unwrap()
+            .last_error
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            stored.context.as_ref().and_then(|c| c.node_id.as_deref()),
+            Some("node-1")
+        );
+    }
+
     // ── find_unsynced_nodes ───────────────────────────────────────────────────
 
     #[test]
@@ -441,7 +509,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
 
-        // node-new has never been synced — treated as synced_v=0
         let local: HashMap<String, u64> = [("node-new".to_owned(), 1)].into();
         let unsynced = mgr.find_unsynced_nodes(&local);
         assert_eq!(unsynced, vec!["node-new"]);
@@ -484,11 +551,16 @@ mod tests {
     fn atomic_write_leaves_no_temp_file_on_success() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("state.json");
-        let temp_path = path.with_extension("tmp");
 
         atomic_write(&path, b"{\"test\": true}").unwrap();
 
         assert!(path.exists(), "target file should exist");
-        assert!(!temp_path.exists(), "temp file should be cleaned up");
+        // NamedTempFile::persist removes the temp file on success;
+        // verify no stale .tmp sibling was left behind
+        let mut read_dir = std::fs::read_dir(dir.path()).unwrap();
+        assert!(
+            read_dir.all(|e| e.unwrap().file_name() == "state.json"),
+            "unexpected files found alongside state.json"
+        );
     }
 }
