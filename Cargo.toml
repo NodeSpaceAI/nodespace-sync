@@ -25,7 +25,7 @@ anyhow = "1"
 tracing = "0.1"
 
 # TTL cache (for echo prevention)
-moka = { version = "0.12", features = ["sync", "future"] }
+moka = { version = "0.12", features = ["sync"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }

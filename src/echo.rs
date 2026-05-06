@@ -64,6 +64,7 @@ const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 /// 3. call record_local_write(node_id, version)
 /// 4. Domain event fires — Layer 1 (origin tag) catches it automatically
 /// ```
+#[derive(Debug)]
 pub struct EchoGuard {
     /// Versions we pushed to cloud: `node_id → version`.
     /// When LIVE SELECT echoes this version back, skip it.
@@ -82,7 +83,7 @@ impl EchoGuard {
 
     /// Create an `EchoGuard` with custom TTL and capacity.
     ///
-    /// Primarily for testing — use a short TTL (e.g. 100 ms) to verify expiry behaviour
+    /// Primarily for testing — use a short TTL (e.g. 50 ms) to verify expiry behaviour
     /// without sleeping for 5 minutes.
     pub fn with_config(ttl: Duration, max_capacity: u64) -> Self {
         Self {
@@ -119,10 +120,16 @@ impl EchoGuard {
     /// Return `true` if the LIVE SELECT event is an echo of our own push.
     ///
     /// Only the most recently recorded version is considered — if the node was
-    /// edited again the old entry is overwritten and the old echo is no longer
-    /// suppressed (it would be a genuine remote change at that point).
+    /// edited again the old entry is overwritten. The old echo is no longer
+    /// suppressed by Layer 2, but the OCC version check in the write path will
+    /// recognise that the local version has already advanced past it and treat
+    /// the write as a no-op.
     pub fn is_cloud_echo(&self, node_id: &str, version: u64) -> bool {
-        self.cloud_written.get(node_id) == Some(version)
+        let hit = self.cloud_written.get(node_id) == Some(version);
+        if hit {
+            tracing::trace!(node_id, version, "cloud echo suppressed (Layer 2)");
+        }
+        hit
     }
 
     // ── Layer 2: Version tracking (pull path) ────────────────────────────────
@@ -137,7 +144,11 @@ impl EchoGuard {
 
     /// Return `true` if the domain event is an echo of our own pull.
     pub fn is_local_echo(&self, node_id: &str, version: u64) -> bool {
-        self.local_written.get(node_id) == Some(version)
+        let hit = self.local_written.get(node_id) == Some(version);
+        if hit {
+            tracing::trace!(node_id, version, "local echo suppressed (Layer 2)");
+        }
+        hit
     }
 
     // ── Combined checks ──────────────────────────────────────────────────────
@@ -154,7 +165,15 @@ impl EchoGuard {
         version: u64,
         source_client_id: Option<&str>,
     ) -> bool {
-        Self::is_own_event(source_client_id) || self.is_local_echo(node_id, version)
+        if Self::is_own_event(source_client_id) {
+            tracing::trace!(
+                node_id,
+                version,
+                "domain event suppressed (Layer 1 origin tag)"
+            );
+            return true;
+        }
+        self.is_local_echo(node_id, version)
     }
 
     /// Full echo check for incoming LIVE SELECT events (pull-path entry point).
@@ -308,14 +327,15 @@ mod tests {
 
     #[test]
     fn ttl_expiry_clears_echo_entry() {
-        let guard = EchoGuard::with_config(Duration::from_millis(100), 100);
+        // 50 ms TTL, 100 ms sleep — fast but reliable on CI runners
+        let guard = EchoGuard::with_config(Duration::from_millis(50), 100);
         guard.record_cloud_write("node-1", 1);
         assert!(
             guard.is_cloud_echo("node-1", 1),
             "should be echo before TTL"
         );
 
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(Duration::from_millis(100));
 
         // After TTL the entry is gone — no longer treated as an echo
         assert!(
