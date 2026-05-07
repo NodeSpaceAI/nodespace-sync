@@ -33,6 +33,9 @@ chrono = { version = "0.4", features = ["serde"] }
 # UUID generation
 uuid = { version = "1", features = ["v4"] }
 
+# Jitter for exponential backoff
+rand = "0.8"
+
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = "3"
