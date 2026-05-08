@@ -1,0 +1,20 @@
+
+#
+#  Welcome to the SurrealDB SQL shell
+#
+#  How to use this shell:
+#    - Different statements within a query should be separated by a (;) semicolon.
+#    - To create a multi-line query, end your lines with a (\) backslash, and press enter.
+#    - To exit, send a SIGTERM or press CTRL+C
+#
+#  Consult https://surrealdb.com/docs/cli/sql for further instructions
+#
+#  SurrealDB version: 3.0.5
+#
+		
+[{"database":"main","namespace":"exp_19"}]
+
+[[{"sync_seq":1},{"sync_seq":2},{"sync_seq":3},{"sync_seq":4},{"sync_seq":5},{"sync_seq":6},{"sync_seq":7},{"sync_seq":8},{"sync_seq":9},{"sync_seq":10},{"sync_seq":11},{"sync_seq":12},{"sync_seq":13},{"sync_seq":14},{"sync_seq":15},{"sync_seq":16},{"sync_seq":17},{"sync_seq":18},{"sync_seq":19},{"sync_seq":20},{"sync_seq":21},{"sync_seq":22},{"sync_seq":23},{"sync_seq":24},{"sync_seq":25},{"sync_seq":26},{"sync_seq":27},{"sync_seq":28},{"sync_seq":29},{"sync_seq":30},{"sync_seq":31},{"sync_seq":32},{"sync_seq":33},{"sync_seq":34},{"sync_seq":35},{"sync_seq":36},{"sync_seq":37},{"sync_seq":38},{"sync_seq":39},{"sync_seq":40},{"sync_seq":41},{"sync_seq":42},{"sync_seq":43},{"sync_seq":44},{"sync_seq":45},{"sync_seq":46},{"sync_seq":47},{"sync_seq":48},{"sync_seq":49},{"sync_seq":50},{"sync_seq":51},{"sync_seq":52},{"sync_seq":53},{"sync_seq":54},{"sync_seq":55},{"sync_seq":56},{"sync_seq":57},{"sync_seq":58},{"sync_seq":59},{"sync_seq":60}]]
+
+[[{"sync_seq":1778220802977616},{"sync_seq":1778220803081936},{"sync_seq":1778220803111609},{"sync_seq":1778220803171815},{"sync_seq":1778220803285836},{"sync_seq":1778220803308524},{"sync_seq":1778220803363483},{"sync_seq":1778220803481639},{"sync_seq":1778220803511365},{"sync_seq":1778220803550683},{"sync_seq":1778220803682483},{"sync_seq":1778220803737552},{"sync_seq":1778220803742116},{"sync_seq":1778220803889936},{"sync_seq":1778220803942195},{"sync_seq":1778220803946241},{"sync_seq":1778220804107403},{"sync_seq":1778220804138464},{"sync_seq":1778220804159989},{"sync_seq":1778220804316463},{"sync_seq":1778220804335356},{"sync_seq":1778220804381589},{"sync_seq":1778220804525978},{"sync_seq":1778220804533233},{"sync_seq":1778220804585646},{"sync_seq":1778220804727705},{"sync_seq":1778220804727759},{"sync_seq":1778220804779026},{"sync_seq":1778220804921967},{"sync_seq":1778220804929775},{"sync_seq":1778220804977769},{"sync_seq":1778220805112079},{"sync_seq":1778220805129009},{"sync_seq":1778220805185873},{"sync_seq":1778220805307275},{"sync_seq":1778220805373529},{"sync_seq":1778220805378125},{"sync_seq":1778220805498976},{"sync_seq":1778220805572344},{"sync_seq":1778220805573103},{"sync_seq":1778220805694465},{"sync_seq":1778220805763454},{"sync_seq":1778220805776238},{"sync_seq":1778220805888044},{"sync_seq":1778220805956225},{"sync_seq":1778220805974077},{"sync_seq":1778220806077557},{"sync_seq":1778220806150944},{"sync_seq":1778220806180031},{"sync_seq":1778220806283196},{"sync_seq":1778220806342851},{"sync_seq":1778220806388313},{"sync_seq":1778220806477920},{"sync_seq":1778220806541945},{"sync_seq":1778220806587456},{"sync_seq":1778220806664006},{"sync_seq":1778220806737462},{"sync_seq":1778220806812880},{"sync_seq":1778220806851491},{"sync_seq":1778220807008620}]]
+

@@ -1,0 +1,79 @@
+
+#
+#  Welcome to the SurrealDB SQL shell
+#
+#  How to use this shell:
+#    - Different statements within a query should be separated by a (;) semicolon.
+#    - To create a multi-line query, end your lines with a (\) backslash, and press enter.
+#    - To exit, send a SIGTERM or press CTRL+C
+#
+#  Consult https://surrealdb.com/docs/cli/sql for further instructions
+#
+#  SurrealDB version: 3.0.5
+#
+		
+
+
+
+
+
+
+
+
+
+
+-- Query 1 (execution time: 3.207133ms)
+{
+	database: 'main',
+	namespace: 'exp_19'
+}
+
+-- Query 1 (execution time: 3.20299ms)
+NONE
+
+-- Query 1 (execution time: 6.309404ms)
+NONE
+
+-- Query 1 (execution time: 3.166993ms)
+NONE
+
+
+
+-- Query 1 (execution time: 3.230519ms)
+[]
+
+-- Query 1 (execution time: 3.401835ms)
+[
+	{
+		held_tags: [
+			'principal-row:exp:probe'
+		],
+		id: principals:alice
+	}
+]
+
+-- Query 1 (execution time: 3.122923ms)
+NONE
+
+-- Query 1 (execution time: 290.653µs)
+{
+	accesses: {
+		probe_access: "DEFINE ACCESS probe_access ON DATABASE TYPE RECORD WITH JWT ALGORITHM HS256 KEY '[REDACTED]' WITH ISSUER KEY '[REDACTED]' AUTHENTICATE { RETURN $token.id } DURATION FOR TOKEN 1h, FOR SESSION 1h"
+	},
+	analyzers: {  },
+	apis: {  },
+	buckets: {  },
+	configs: {  },
+	functions: {  },
+	models: {  },
+	modules: {  },
+	params: {  },
+	sequences: {  },
+	tables: {
+		principals: 'DEFINE TABLE principals TYPE NORMAL SCHEMAFULL PERMISSIONS NONE',
+		probe_via_auth: "DEFINE TABLE probe_via_auth TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select WHERE 'exp:probe' INSIDE $auth.held_tags, FOR create, update, delete WHERE false",
+		probe_via_token: "DEFINE TABLE probe_via_token TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select WHERE 'exp:probe' INSIDE $token.held_tags, FOR create, update, delete WHERE false"
+	},
+	users: {  }
+}
+

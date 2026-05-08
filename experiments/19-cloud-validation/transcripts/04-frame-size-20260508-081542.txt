@@ -1,0 +1,8 @@
+=== Frame size probe (HTTP transport via wss CLI) ===
+10kb        size=10240       ms=1092    result=OK
+100kb       size=102400      ms=1289    result=OK
+500kb       size=524288      ms=1546    result=OK
+1mb         size=1048576     ms=1722    result=OK
+2mb         size=2097152     ms=2012    result=OK
+5mb         size=5242880     ms=2925    result=OK
+10mb        size=10485760    ms=4884    result=OK
