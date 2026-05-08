@@ -1,0 +1,11 @@
+== Setup (subscriber connection) ==
+== Writer connection — inserting 500 rows ==
+   writer done in 24.335049584s
+== Receiving notifications ==
+
+== Result ==
+  rows inserted:   500
+  events received: 500
+  duplicates:      0
+  missing:         0
+  delivery latency p50/p95/max ms: 12311 / 23154 / 24342

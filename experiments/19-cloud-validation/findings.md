@@ -136,4 +136,53 @@ Confirm with bidirectional test in item 3.
 
 ---
 
-(Items 3, 2, 5 to follow.)
+## Item 3 — LIVE SELECT subscription delivery — VALIDATED ✅
+
+**Status:** single LIVE SELECT subscription delivers all events with no drops or
+duplicates at 100 and 500 rows on this cloud tier.
+
+### Test setup
+Rust harness: `examples/19_live_select_probe.rs` (built with `surrealdb` v3 +
+`rustls`). Two connections: subscriber opens `LIVE SELECT * FROM live_probe`,
+writer inserts N rows sequentially with `sent_at_ms` captured at write time.
+
+```
+cargo run --example 19_live_select_probe -- 100
+cargo run --example 19_live_select_probe -- 500
+```
+
+### Result (transcripts: `transcripts/03-live-select-{100,500}-*.txt`)
+
+| Rows | Delivered | Drops | Duplicates |
+|------|-----------|-------|------------|
+| 100  | 100       | 0     | 0          |
+| 500  | 500       | 0     | 0          |
+
+Latency numbers reported (p50/p95/max in ms) are inflated because the receive
+loop is sequential — when notifications queue faster than the loop drains
+them, `now - sent_at_ms` measures "time since the row was written" not
+"network delivery latency." A tighter measurement would tag notifications at
+WebSocket receive, not at user-code processing. For #13, what matters is
+**no drops, no duplicates** — confirmed.
+
+### Notes / caveats
+- Server → client large-payload behaviour (item 4 follow-up) wasn't separately
+  probed yet; the rows here had small bodies (~30 bytes). For correctness this
+  is fine because item 4 confirmed 10 MB on the write path and SurrealDB uses
+  the same WS framing both directions.
+- This was a **single** LIVE SELECT subscription. Multi-subscription scenarios
+  (whether the same connection can hold many concurrent LIVE queries) wasn't
+  tested — current architecture only needs one subscription per client, so
+  the answer is sufficient for #13.
+
+### Recommendation for `architecture/cloud-sync.md`
+
+`#13 pull path` does **not** need a coalescing or rotation strategy at MVP
+scale. A single `LIVE SELECT * FROM node` subscription per client is
+sufficient. Re-validate at higher load (10k+ rows or many concurrent clients)
+before scaling out.
+
+---
+
+(Items 2, 5 deferred to a follow-up session — both depend on getting the JWT
+session establishing first, which is item 6's blocker.)
