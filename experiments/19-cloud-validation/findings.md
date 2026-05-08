@@ -5,49 +5,99 @@
 
 ---
 
-## Item 6 — `$auth` vs `$token` for JWT access — PARTIAL
+## Item 6 — `$auth` vs `$token` for JWT access — VALIDATED ✅ (with divergence)
 
-**Status:** v3 access-type behavior documented. `$auth` vs `$token` answer not yet captured because the JWT-authenticated session won't establish; revisit after items 1, 4.
+**Status:** answered definitively via the SurrealDB-minted-JWT path (TYPE
+RECORD with SIGNUP/SIGNIN). The pre-minted-JWT path (TYPE RECORD WITH JWT
+KEY) we tried first **does not work** in v3.0.5 cloud — every variant fails
+with `There was a problem with authentication`. ADR-025's RLS pattern
+needs to be amended.
 
-### What we tried
+### Step 1 — Why pre-minted JWTs fail (not yet fully understood)
 
-1. `DEFINE ACCESS probe_access ON DATABASE TYPE JWT ALGORITHM HS256 KEY '...' DURATION FOR SESSION 1h;`
-   — DDL accepted but **silently rewritten** by the server to:
-   `DEFINE ACCESS probe_access ON DATABASE TYPE RECORD WITH JWT ALGORITHM HS512 KEY '[REDACTED]' WITH ISSUER KEY '[REDACTED]' DURATION FOR TOKEN 1h, FOR SESSION NONE`
-   (transcript: `transcripts/06-setup-20260508-075605.txt`)
+Tried pre-minting HS256 JWTs against `DEFINE ACCESS … TYPE RECORD WITH JWT
+ALGORITHM HS256 KEY '…' AUTHENTICATE { RETURN $token.id }`. Five `id`-claim
+variants tested (string, uppercase, record-thing object, `rec`, `sub`) — all
+failed with the same generic auth error
+(transcripts: `06-jwt-*`, `06b-*`, `06c-jwt-variants-*`). Also observed:
+- bare `TYPE JWT` is silently rewritten to `TYPE RECORD WITH JWT` and
+  HS256 → HS512.
+- `DURATION FOR SESSION` is silently cleared to `NONE` in the bare form.
 
-2. Connecting with an HS256 JWT carrying `held_tags` produced
-   `The access method cannot be used in the requested operation`
-   on both WS and HTTP transports
-   (transcripts: `transcripts/06-jwt-probe-*.txt`, `transcripts/06-jwt-http-*.txt`).
+Possible causes (not pinned): SurrealDB Cloud might require its own ISSUER
+key for JWT validation regardless of the supplied `KEY '…'`; AUTHENTICATE
+might run before JWT verification can populate `$token`; the RECORD-WITH-JWT
+type may require its companion SIGNIN clause to be defined too. Filed for
+follow-up; **does not block May MVP** because Path B below works.
 
-3. Reformulated as `DEFINE ACCESS … TYPE RECORD WITH JWT ALGORITHM HS256 KEY '…' AUTHENTICATE { RETURN $token.id } …`
-   — DDL landed exactly as written (algorithm preserved this time).
-   JWT with `id: principals:alice` claim still failed:
-   `There was a problem with authentication`
-   (transcript: `transcripts/06b-probe-*.txt`).
+### Step 2 — SurrealDB-minted RECORD path (works) — what we found
 
-### Findings recorded so far
+`DEFINE ACCESS user_access ON DATABASE TYPE RECORD SIGNUP { CREATE users SET email = $email, pass = crypto::argon2::generate($pass), held_tags = $held_tags } SIGNIN { SELECT * FROM users WHERE email = $email AND crypto::argon2::compare(pass, $pass) } DURATION FOR TOKEN 1h, FOR SESSION 1h;`
 
-- **`TYPE JWT` is not a valid DATABASE-scope access method in 3.x.** The server
-  silently rewrites it as `TYPE RECORD WITH JWT`, breaking the contract
-  documented in `architecture/cloud-sync.md` and ADR-025 schema sketches.
-  → **Architecture-doc update required:** every `DEFINE ACCESS … TYPE JWT`
-  example for the tenant DB should be `TYPE RECORD WITH JWT` with an
-  AUTHENTICATE clause.
-- **HS256 was preserved when the access was declared `TYPE RECORD WITH JWT`
-  explicitly**, but coerced to HS512 when declared as bare `TYPE JWT`.
-  The coercion rule appears to be tied to access-type fixup, not algorithm
-  validation — to be confirmed.
-- **`DURATION FOR SESSION` was silently set to `NONE`** in the bare-`TYPE JWT`
-  form (i.e. session-per-request). With explicit `TYPE RECORD WITH JWT` it
-  honored the user-supplied duration.
+The Rust SDK's `db.signup(Record { … })` / `db.signin(Record { … })` works
+end-to-end. SurrealDB mints the JWT itself. Inside the authenticated session,
+the harness `examples/19_record_signin_probe.rs` runs
+`RETURN { token: $token, auth: $auth, session: $session }` and the answer is:
 
-### Still to settle (carry-forward)
+| Variable | Holds |
+|----------|-------|
+| `$auth`    | A **`RecordId` reference** (`users:mei1z58mygywtf2vmtu1`) — *not* the row's fields |
+| `$token`   | Standard JWT claims **only**: `NS`, `DB`, `AC`, `ID`, `iat`, `exp`, `iss`, `jti`, `nbf` — **no custom claims** (`held_tags` is NOT propagated even though we passed it to SIGNUP) |
+| `$session` | Full session map; contains `tk` (= `$token`) and `rd` (= `$auth`) plus `id` (session uuid), `ip`, `or` (origin) |
 
-- Successful JWT-authenticated session (likely a JWT-claim-format issue —
-  `id` may need different encoding, or AUTHENTICATE may need a SELECT).
-- Then run the original `$token` vs `$auth` probe and confirm the docs.
+This contradicts ADR-025's `$auth.held_tags` and `$token.held_tags` patterns directly.
+
+### Step 3 — RLS pattern that works (verified, transcripts `06d-rls-3way-*` and `06f-direct-vs-subquery-*`)
+
+Both `$auth.held_tags` (direct field access) and
+`(SELECT VALUE held_tags FROM ONLY $auth)` (subquery) return the same array
+inside the authenticated session — SurrealDB transparently dereferences the
+RecordId stored in `$auth`. ADR-025's `$auth.held_tags` notation is correct.
+
+```
+DEFINE TABLE node SCHEMAFULL
+  PERMISSIONS
+    FOR select WHERE 'col:hr:read' IN $auth.held_tags
+    FOR create, update, delete WHERE false;
+```
+
+Three RLS variants tested side-by-side as the authed user:
+
+| Variant | RLS rule | Row visible? |
+|---------|----------|--------------|
+| `rls_always`    | `WHERE true`                                                        | ✅ yes (sanity) |
+| `rls_authcheck` | `WHERE $auth IS NOT NONE`                                           | ✅ yes (`$auth` is populated in RLS context) |
+| `rls_subquery`  | `WHERE 'col:demo:owner' IN (SELECT VALUE held_tags FROM ONLY $auth)` | ✅ yes — **the production pattern** |
+
+**Required pre-condition:** the `users` table itself must grant the authed user
+SELECT on its own row, otherwise the subquery returns `None` even with valid
+auth. Use:
+`DEFINE TABLE users SCHEMAFULL PERMISSIONS FOR select WHERE id = $auth FOR create, update, delete WHERE false;`
+
+### Architecture-doc impact (will land in a follow-up `nodespace-docs` PR)
+
+1. **ADR-025 § RLS schema** — replace `$auth.held_tags` and `$token.held_tags`
+   patterns with `(SELECT VALUE held_tags FROM ONLY $auth)`.
+2. **ADR-025 § System Components / 2. Cloudflare Workers** — the Worker no
+   longer mints JWTs directly; it brokers signup/signin RPCs against
+   SurrealDB Cloud (or signs as root and uses internal record-id seeding).
+   The "JWT with flattened held_tags" line in the topology diagram is
+   inaccurate as currently drawn.
+3. **`architecture/cloud-sync.md` § Schema** — every `DEFINE ACCESS … TYPE
+   JWT` example must be `DEFINE ACCESS … TYPE RECORD … SIGNUP { … } SIGNIN
+   { … }`. The verification-key-only pattern (`WITH JWT KEY '…'`) does not
+   work as documented in v3 cloud.
+4. **`architecture/cloud-sync.md` § Session Invalidation via session_version**
+   — needs to migrate from "AUTHENTICATE clause queries platform.auth_links"
+   (which we couldn't validate in item 2) to either: (a) a re-signin on
+   permission change driven by the Worker, or (b) a custom AUTHENTICATE
+   clause inside the RECORD access. To be settled in a follow-up session.
+5. **Performance note** — every RLS check now runs the subquery `(SELECT
+   VALUE held_tags FROM ONLY $auth)`. SurrealDB likely caches this within
+   a query, but session-level caching is not guaranteed. If the perf is
+   bad at scale, the alternative is to set `held_tags` into the JWT via
+   the AUTHENTICATE clause once per signin and reference `$token.held_tags`
+   instead — needs a separate experiment.
 
 ---
 

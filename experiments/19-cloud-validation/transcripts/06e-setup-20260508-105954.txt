@@ -1,0 +1,63 @@
+
+#
+#  Welcome to the SurrealDB SQL shell
+#
+#  How to use this shell:
+#    - Different statements within a query should be separated by a (;) semicolon.
+#    - To create a multi-line query, end your lines with a (\) backslash, and press enter.
+#    - To exit, send a SIGTERM or press CTRL+C
+#
+#  Consult https://surrealdb.com/docs/cli/sql for further instructions
+#
+#  SurrealDB version: 3.0.5
+#
+		
+
+
+
+
+
+
+
+
+
+
+
+
+-- Query 1 (execution time: 3.264046ms)
+{
+	database: 'main',
+	namespace: 'exp_19'
+}
+
+
+
+-- Query 1 (execution time: 3.619594ms)
+[
+	{
+		held_tags: [
+			'principal-row:exp:probe',
+			'col:demo:owner'
+		],
+		id: principals:alice
+	}
+]
+
+-- Query 1 (execution time: 3.322804ms)
+NONE
+
+ --< Parse error: Invalid function/constant path, did you maybe mean `type::record`
+ --> [1:178]
+  |
+1 | ...FROM ONLY type::thing($token.id) LIMIT 1); IF $rec == NONE { THROW 'unknow...
+  |              ^^^^^^^^^^^
+ --< Parse error: Invalid function/constant path, did you maybe mean `type::record`
+ --> [1:178]
+  |
+1 | ...FROM ONLY type::thing($token.id) LIMIT 1); IF $rec == NONE { THROW 'unknow...
+  |              ^^^^^^^^^^^
+ --< Parse error: Invalid function/constant path, did you maybe mean `type::record`
+ --> [1:178]
+  |
+1 | ...FROM ONLY type::thing($token.id) LIMIT 1); IF $rec == NONE { THROW 'unknow...
+  |              ^^^^^^^^^^^
