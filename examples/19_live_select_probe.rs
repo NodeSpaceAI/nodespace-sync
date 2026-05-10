@@ -1,5 +1,7 @@
 //! #19 ITEM 3 — LIVE SELECT subscription + delivery test.
 //!
+//! Experiment harness only — not production code. `.unwrap()`/`.expect()` usage is intentional.
+//!
 //! Connects to SurrealDB Cloud as root, opens a LIVE SELECT on `live_probe`,
 //! then on a separate connection writes N rows. Counts events received,
 //! measures end-to-end latency, and reports any drops.
@@ -131,10 +133,7 @@ async fn main() {
     let mut lats: Vec<i64> = received.iter().map(|(_, l)| *l).collect();
     lats.sort();
     let p50 = lats.get(lats.len() / 2).copied().unwrap_or(-1);
-    let p95 = lats
-        .get((lats.len() * 95).saturating_sub(1) / 100)
-        .copied()
-        .unwrap_or(-1);
+    let p95 = lats.get((lats.len() - 1) * 95 / 100).copied().unwrap_or(-1);
     let max = lats.last().copied().unwrap_or(-1);
 
     println!();

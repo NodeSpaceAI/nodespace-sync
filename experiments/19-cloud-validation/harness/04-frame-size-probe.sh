@@ -7,13 +7,15 @@
 
 set -euo pipefail
 
-ENV_FILE="${ENV_FILE:-/Users/mayanktomar/nodespace/sync/.env}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+ENV_FILE="${ENV_FILE:-$REPO_ROOT/.env}"
 PASS=$(grep '^SURREAL_ROOT_PASSWORD=' "$ENV_FILE" | cut -d= -f2- | sed "s/^'//; s/'$//")
 USER=$(grep '^SURREAL_ROOT_USER='     "$ENV_FILE" | cut -d= -f2-)
 URL=$(grep '^SURREAL_ENDPOINT_URL='   "$ENV_FILE" | cut -d= -f2- | sed 's|^https://|wss://|; s|/$||')
 
 TS=$(date +%Y%m%d-%H%M%S)
-OUT="/Users/mayanktomar/nodespace/sync/experiments/19-cloud-validation/transcripts/04-frame-size-${TS}.txt"
+OUT="$SCRIPT_DIR/../transcripts/04-frame-size-${TS}.txt"
 
 # Generate strings of various sizes (in bytes, approximately).
 gen() { python3 -c "import sys; sys.stdout.write('x' * $1)"; }

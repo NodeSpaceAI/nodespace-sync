@@ -17,7 +17,8 @@ USE NS exp_19 DB main;
 DEFINE SEQUENCE IF NOT EXISTS sync_seq_a;
 DEFINE TABLE IF NOT EXISTS node_a SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS body ON node_a TYPE string;
-DEFINE FIELD IF NOT EXISTS sync_seq ON node_a TYPE int VALUE $before OR sequence::nextval(sync_seq_a) READONLY;
+-- Note: bareword form `sequence::nextval(sync_seq_a)` fails with "Incorrect arguments"; string-quoted form required.
+DEFINE FIELD IF NOT EXISTS sync_seq ON node_a TYPE int VALUE $before OR sequence::nextval('sync_seq_a') READONLY;
 
 -- Option C — time::micros()
 DEFINE TABLE IF NOT EXISTS node_c SCHEMAFULL;

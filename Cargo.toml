@@ -42,4 +42,3 @@ tempfile = "3"
 surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
 surrealdb-types = "3"
 futures = "0.3"
-serde = { version = "1", features = ["derive"] }

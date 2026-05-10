@@ -1,5 +1,7 @@
 //! #19 ITEM 6 — record-based signup/signin to probe $token vs $auth.
 //!
+//! Experiment harness only — not production code. `.unwrap()`/`.expect()` usage is intentional.
+//!
 //! Lets SurrealDB itself mint the JWT (via SIGNUP/SIGNIN clauses on a RECORD
 //! access), then queries `RETURN { token: $token, auth: $auth, session: $session }`
 //! from inside the authenticated session to see definitively where JWT claims
@@ -16,7 +18,8 @@ use surrealdb::types::SurrealValue;
 use surrealdb::Surreal;
 
 fn read_env() -> HashMap<String, String> {
-    let s = std::fs::read_to_string(".env").expect("read .env");
+    let path = std::env::current_dir().unwrap().join(".env");
+    let s = std::fs::read_to_string(&path).expect("read .env");
     let mut m = HashMap::new();
     for line in s.lines() {
         let line = line.trim();

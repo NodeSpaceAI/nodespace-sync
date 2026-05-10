@@ -1,4 +1,4 @@
-Endpoint: wss://nodespace-sync-06f0c22fk1thp2oq2p8vupr79o.aws-euw1.surreal.cloud
+Endpoint: wss://<redacted-instance>.aws-euw1.surreal.cloud
 === id-string ===
 [2m2026-05-08T07:36:12.265604Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m There was a problem with authentication
 ---

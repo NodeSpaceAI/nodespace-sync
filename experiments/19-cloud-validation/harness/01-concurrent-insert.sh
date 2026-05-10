@@ -10,7 +10,9 @@
 
 set -euo pipefail
 
-ENV_FILE="${ENV_FILE:-/Users/mayanktomar/nodespace/sync/.env}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+ENV_FILE="${ENV_FILE:-$REPO_ROOT/.env}"
 PASS=$(grep '^SURREAL_ROOT_PASSWORD=' "$ENV_FILE" | cut -d= -f2- | sed "s/^'//; s/'$//")
 USER=$(grep '^SURREAL_ROOT_USER='     "$ENV_FILE" | cut -d= -f2-)
 URL=$(grep '^SURREAL_ENDPOINT_URL='   "$ENV_FILE" | cut -d= -f2- | sed 's|^https://|wss://|; s|/$||')
@@ -18,7 +20,7 @@ URL=$(grep '^SURREAL_ENDPOINT_URL='   "$ENV_FILE" | cut -d= -f2- | sed 's|^https
 WRITERS=3
 PER_WRITER=20
 TS=$(date +%Y%m%d-%H%M%S)
-OUTDIR="/Users/mayanktomar/nodespace/sync/experiments/19-cloud-validation/transcripts"
+OUTDIR="$SCRIPT_DIR/../transcripts"
 TRANSCRIPT="$OUTDIR/01-concurrent-${TS}.txt"
 mkdir -p "$OUTDIR"
 
