@@ -1,0 +1,153 @@
+signup OK (new user created)
+signin OK
+
+== $token / $auth / $session ==
+{
+  "Object": {
+    "auth": {
+      "RecordId": {
+        "table": "users",
+        "key": {
+          "String": "17ps7asll3xq8r18w32q"
+        }
+      }
+    },
+    "session": {
+      "Object": {
+        "ac": {
+          "String": "user_access"
+        },
+        "db": {
+          "String": "main"
+        },
+        "exp": {
+          "Number": {
+            "Int": 1778233481
+          }
+        },
+        "id": {
+          "Uuid": "e1cb9dcd-70d5-4924-9be9-214a78cc61c7"
+        },
+        "ip": "None",
+        "ns": {
+          "String": "exp_19"
+        },
+        "or": "None",
+        "rd": {
+          "RecordId": {
+            "table": "users",
+            "key": {
+              "String": "17ps7asll3xq8r18w32q"
+            }
+          }
+        },
+        "tk": {
+          "Object": {
+            "AC": {
+              "String": "user_access"
+            },
+            "DB": {
+              "String": "main"
+            },
+            "ID": {
+              "String": "users:17ps7asll3xq8r18w32q"
+            },
+            "NS": {
+              "String": "exp_19"
+            },
+            "exp": {
+              "Number": {
+                "Int": 1778233481
+              }
+            },
+            "iat": {
+              "Number": {
+                "Int": 1778229881
+              }
+            },
+            "iss": {
+              "String": "SurrealDB"
+            },
+            "jti": {
+              "String": "6b22938f-c152-4e7a-925f-1e007cf50e74"
+            },
+            "nbf": {
+              "Number": {
+                "Int": 1778229881
+              }
+            }
+          }
+        }
+      }
+    },
+    "token": {
+      "Object": {
+        "AC": {
+          "String": "user_access"
+        },
+        "DB": {
+          "String": "main"
+        },
+        "ID": {
+          "String": "users:17ps7asll3xq8r18w32q"
+        },
+        "NS": {
+          "String": "exp_19"
+        },
+        "exp": {
+          "Number": {
+            "Int": 1778233481
+          }
+        },
+        "iat": {
+          "Number": {
+            "Int": 1778229881
+          }
+        },
+        "iss": {
+          "String": "SurrealDB"
+        },
+        "jti": {
+          "String": "6b22938f-c152-4e7a-925f-1e007cf50e74"
+        },
+        "nbf": {
+          "Number": {
+            "Int": 1778229881
+          }
+        }
+      }
+    }
+  }
+}
+
+== Subquery $auth → held_tags ==
+{
+  "Object": {
+    "auth": {
+      "RecordId": {
+        "table": "users",
+        "key": {
+          "String": "17ps7asll3xq8r18w32q"
+        }
+      }
+    },
+    "resolved_tags": {
+      "Array": [
+        {
+          "String": "col:demo:owner"
+        },
+        {
+          "String": "user:alice"
+        }
+      ]
+    }
+  }
+}
+
+== Setting up RLS test row via root ==
+
+== RLS probe SELECT as authed user (held_tags includes col:demo:owner) ==
+{
+  "Array": []
+}
+(empty array = RLS filtered out; one row = RLS allows)

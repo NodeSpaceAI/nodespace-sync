@@ -36,3 +36,9 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = "3"
+
+# Experiment-only deps for examples/19_*.rs (#19 cloud validation).
+# Not used by the library itself.
+surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
+surrealdb-types = "3"
+futures = "0.3"

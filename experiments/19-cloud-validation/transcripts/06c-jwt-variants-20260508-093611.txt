@@ -1,0 +1,16 @@
+Endpoint: wss://<redacted-instance>.aws-euw1.surreal.cloud
+=== id-string ===
+[2m2026-05-08T07:36:12.265604Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m There was a problem with authentication
+---
+=== ID-string-up ===
+[2m2026-05-08T07:36:12.893985Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m There was a problem with authentication
+---
+=== id-record-obj ===
+[2m2026-05-08T07:36:13.488543Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m JSON error: invalid type: map, expected a string at line 1 column 110
+---
+=== rec-claim ===
+[2m2026-05-08T07:36:14.047882Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m There was a problem with authentication
+---
+=== no-id-claim ===
+[2m2026-05-08T07:36:14.620820Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m There was a problem with authentication
+---

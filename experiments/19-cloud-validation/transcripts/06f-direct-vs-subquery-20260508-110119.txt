@@ -1,0 +1,212 @@
+signup err (likely already exists): The record access signup query failed
+signin OK
+
+== $token / $auth / $session ==
+{
+  "Object": {
+    "auth": {
+      "RecordId": {
+        "table": "users",
+        "key": {
+          "String": "17ps7asll3xq8r18w32q"
+        }
+      }
+    },
+    "session": {
+      "Object": {
+        "ac": {
+          "String": "user_access"
+        },
+        "db": {
+          "String": "main"
+        },
+        "exp": {
+          "Number": {
+            "Int": 1778234481
+          }
+        },
+        "id": {
+          "Uuid": "018a4881-85f2-44ca-a967-f17574593b1d"
+        },
+        "ip": "None",
+        "ns": {
+          "String": "exp_19"
+        },
+        "or": "None",
+        "rd": {
+          "RecordId": {
+            "table": "users",
+            "key": {
+              "String": "17ps7asll3xq8r18w32q"
+            }
+          }
+        },
+        "tk": {
+          "Object": {
+            "AC": {
+              "String": "user_access"
+            },
+            "DB": {
+              "String": "main"
+            },
+            "ID": {
+              "String": "users:17ps7asll3xq8r18w32q"
+            },
+            "NS": {
+              "String": "exp_19"
+            },
+            "exp": {
+              "Number": {
+                "Int": 1778234481
+              }
+            },
+            "iat": {
+              "Number": {
+                "Int": 1778230881
+              }
+            },
+            "iss": {
+              "String": "SurrealDB"
+            },
+            "jti": {
+              "String": "69f5fc13-d7a2-4703-8067-399b5753a16f"
+            },
+            "nbf": {
+              "Number": {
+                "Int": 1778230881
+              }
+            }
+          }
+        }
+      }
+    },
+    "token": {
+      "Object": {
+        "AC": {
+          "String": "user_access"
+        },
+        "DB": {
+          "String": "main"
+        },
+        "ID": {
+          "String": "users:17ps7asll3xq8r18w32q"
+        },
+        "NS": {
+          "String": "exp_19"
+        },
+        "exp": {
+          "Number": {
+            "Int": 1778234481
+          }
+        },
+        "iat": {
+          "Number": {
+            "Int": 1778230881
+          }
+        },
+        "iss": {
+          "String": "SurrealDB"
+        },
+        "jti": {
+          "String": "69f5fc13-d7a2-4703-8067-399b5753a16f"
+        },
+        "nbf": {
+          "Number": {
+            "Int": 1778230881
+          }
+        }
+      }
+    }
+  }
+}
+
+== $auth.held_tags direct vs subquery ==
+{
+  "Object": {
+    "direct": {
+      "Array": [
+        {
+          "String": "col:demo:owner"
+        },
+        {
+          "String": "user:alice"
+        }
+      ]
+    },
+    "subquery": {
+      "Array": [
+        {
+          "String": "col:demo:owner"
+        },
+        {
+          "String": "user:alice"
+        }
+      ]
+    }
+  }
+}
+
+== Setting up RLS test row via root ==
+
+== rls_always (authed user SELECT) ==
+{
+  "Array": [
+    {
+      "Object": {
+        "body": {
+          "String": "always-row"
+        },
+        "id": {
+          "RecordId": {
+            "table": "rls_always",
+            "key": {
+              "String": "9yzuuuo2y5o57a94k1m6"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+
+== rls_authcheck (authed user SELECT) ==
+{
+  "Array": [
+    {
+      "Object": {
+        "body": {
+          "String": "auth-row"
+        },
+        "id": {
+          "RecordId": {
+            "table": "rls_authcheck",
+            "key": {
+              "String": "8of4llq7mlkqjnoc1dup"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
+
+== rls_subquery (authed user SELECT) ==
+{
+  "Array": [
+    {
+      "Object": {
+        "body": {
+          "String": "sub-row"
+        },
+        "id": {
+          "RecordId": {
+            "table": "rls_subquery",
+            "key": {
+              "String": "vkrvpewwkdh8u8fpa4u2"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

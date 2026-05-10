@@ -1,0 +1,2 @@
+=== /sql with Bearer JWT (HS256) ===
+The access method cannot be used in the requested operation

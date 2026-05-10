@@ -1,0 +1,126 @@
+signup OK (new user created)
+signin OK
+
+== $token / $auth / $session ==
+{
+  "Object": {
+    "auth": {
+      "RecordId": {
+        "table": "users",
+        "key": {
+          "String": "mei1z58mygywtf2vmtu1"
+        }
+      }
+    },
+    "session": {
+      "Object": {
+        "ac": {
+          "String": "user_access"
+        },
+        "db": {
+          "String": "main"
+        },
+        "exp": {
+          "Number": {
+            "Int": 1778233219
+          }
+        },
+        "id": {
+          "Uuid": "beb219b0-bd20-4d4c-bfdc-d4e161720f88"
+        },
+        "ip": "None",
+        "ns": {
+          "String": "exp_19"
+        },
+        "or": "None",
+        "rd": {
+          "RecordId": {
+            "table": "users",
+            "key": {
+              "String": "mei1z58mygywtf2vmtu1"
+            }
+          }
+        },
+        "tk": {
+          "Object": {
+            "AC": {
+              "String": "user_access"
+            },
+            "DB": {
+              "String": "main"
+            },
+            "ID": {
+              "String": "users:mei1z58mygywtf2vmtu1"
+            },
+            "NS": {
+              "String": "exp_19"
+            },
+            "exp": {
+              "Number": {
+                "Int": 1778233219
+              }
+            },
+            "iat": {
+              "Number": {
+                "Int": 1778229619
+              }
+            },
+            "iss": {
+              "String": "SurrealDB"
+            },
+            "jti": {
+              "String": "a4258ed5-9247-4686-b563-22b72eb1ab84"
+            },
+            "nbf": {
+              "Number": {
+                "Int": 1778229619
+              }
+            }
+          }
+        }
+      }
+    },
+    "token": {
+      "Object": {
+        "AC": {
+          "String": "user_access"
+        },
+        "DB": {
+          "String": "main"
+        },
+        "ID": {
+          "String": "users:mei1z58mygywtf2vmtu1"
+        },
+        "NS": {
+          "String": "exp_19"
+        },
+        "exp": {
+          "Number": {
+            "Int": 1778233219
+          }
+        },
+        "iat": {
+          "Number": {
+            "Int": 1778229619
+          }
+        },
+        "iss": {
+          "String": "SurrealDB"
+        },
+        "jti": {
+          "String": "a4258ed5-9247-4686-b563-22b72eb1ab84"
+        },
+        "nbf": {
+          "Number": {
+            "Int": 1778229619
+          }
+        }
+      }
+    }
+  }
+}
+
+== Auth record direct read ==
+{
+  "Array": []
+}

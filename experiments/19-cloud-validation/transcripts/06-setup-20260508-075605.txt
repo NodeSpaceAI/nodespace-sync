@@ -1,0 +1,125 @@
+
+#
+#  Welcome to the SurrealDB SQL shell
+#
+#  How to use this shell:
+#    - Different statements within a query should be separated by a (;) semicolon.
+#    - To create a multi-line query, end your lines with a (\) backslash, and press enter.
+#    - To exit, send a SIGTERM or press CTRL+C
+#
+#  Consult https://surrealdb.com/docs/cli/sql for further instructions
+#
+#  SurrealDB version: 3.0.5
+#
+		
+
+
+
+
+
+
+
+
+
+
+-- Query 1 (execution time: 3.087845ms)
+NONE
+
+-- Query 1 (execution time: 3.132589ms)
+{
+	database: 'main',
+	namespace: 'exp_19'
+}
+
+-- Query 1 (execution time: 3.202349ms)
+NONE
+
+-- Query 1 (execution time: 3.037909ms)
+{
+	database: 'main',
+	namespace: 'exp_19'
+}
+
+-- Query 1 (execution time: 3.056674ms)
+NONE
+
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
+ --< Parse error: Unexpected token `?~`, expected Eof
+ --> [1:101]
+  |
+1 | ...held_tags ?~ "exp:probe" FOR create, update, delete WHERE false;DEFINE TAB...
+  |              ^^
