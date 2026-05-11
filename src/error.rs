@@ -170,6 +170,19 @@ pub struct NodeSyncState {
     pub last_error: Option<SyncError>,
 }
 
+impl NodeSyncState {
+    /// Create a fresh `NodeSyncState` for a node that has never been synced.
+    pub fn new(node_id: impl Into<String>) -> Self {
+        Self {
+            node_id: node_id.into(),
+            last_synced_cloud_version: 0,
+            pending_confirmation: None,
+            idempotency_key: None,
+            last_error: None,
+        }
+    }
+}
+
 /// Well-known machine-readable error codes used throughout the sync service.
 pub mod error_codes {
     // Network
