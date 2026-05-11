@@ -1,0 +1,33 @@
+# #19 ITEM 7 — relationship RLS roundtrip
+# host:        https://nodespace-sync-06f0c22fk1thp2oq2p8vupr79o.aws-euw1.surreal.cloud
+# namespace:   exp_19 / rls_07
+# transcript:  /Users/mayanktomar/nodespace/sync/experiments/19-cloud-validation/harness/../transcripts/07-relationship-rls-20260511-154312.txt
+
+=== STEP 1: apply schema + seed as root ===
+26 statements, 26 OK, 0 ERR
+
+=== STEP 2: sign up four users with distinct held_tags ===
+reader   tok len: 387
+modifier tok len: 387
+owner    tok len: 387
+eve      tok len: 387
+
+=== STEP 3: read visibility ===
+  reader (col:demo:read)              expected=2 got=2 out=[node:demo_a,node:demo_a] PASS
+  modifier (col:demo:modify)          expected=2 got=2 out=[node:demo_a,node:demo_a] PASS
+  owner (col:demo:owner)              expected=2 got=2 out=[node:demo_a,node:demo_a] PASS
+  eve (col:other:read)                expected=0 got=0 out=[] PASS
+
+=== STEP 4: write enforcement (RLS rejects → 0 rows, not error) ===
+  reader RELATE → demo_a (rejected)                expected=0 got=0 PASS
+  modifier RELATE → demo_a (allowed)               expected=1 got=1 PASS
+  modifier RELATE → secret_a (rejected)            expected=0 got=0 PASS
+  owner RELATE → demo_a (allowed)                  expected=1 got=1 PASS
+
+=== STEP 5: delete enforcement ===
+  pre-delete: owner sees 4 edges with out=demo_a
+  reader DELETE rejected:   pre=4 post=4 PASS
+  modifier DELETE:          pre=4 post=0 PASS (modifier deletes per current DDL)
+  owner DELETE:             post=0 PASS
+
+OVERALL: PASS
