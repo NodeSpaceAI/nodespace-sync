@@ -5,9 +5,18 @@ edition = "2021"
 description = "NodeSpace cloud sync service — bridges local SurrealDB with SurrealDB Cloud"
 publish = false
 
+[[bin]]
+name = "sync-bootstrap"
+path = "src/bin/sync-bootstrap.rs"
+
 [dependencies]
 # Core dependency — public repo, pinned to latest alpha tag
 nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", tag = "v0.1.3-alpha-preview" }
+
+# SurrealDB SDK — first-class dep now that the sync-bootstrap binary
+# and the runtime sync service talk to SurrealDB Cloud directly.
+surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
+surrealdb-types = "3"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -23,6 +32,10 @@ anyhow = "1"
 
 # Logging
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI parsing for the sync-bootstrap binary
+clap = { version = "4", features = ["derive", "env"] }
 
 # TTL cache (for echo prevention)
 moka = { version = "0.12", features = ["sync"] }
@@ -40,8 +53,5 @@ tempfile = "3"
 [dev-dependencies]
 tokio-test = "0.4"
 
-# Experiment-only deps for examples/19_*.rs (#19 cloud validation).
-# Not used by the library itself.
-surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
-surrealdb-types = "3"
+# Used by examples/19_*.rs (#19 cloud validation).
 futures = "0.3"

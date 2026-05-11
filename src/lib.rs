@@ -13,6 +13,7 @@
 //!
 //! See ADR-028 (Open-Core Repo Separation) and ADR-031 (Daemon-Client Architecture).
 
+pub mod bootstrap;
 pub mod conflict;
 pub mod connection;
 pub mod echo;
