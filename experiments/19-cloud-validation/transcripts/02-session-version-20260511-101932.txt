@@ -1,0 +1,16 @@
+== Setup: platform.auth_links + tenant.users (as root) ==
+
+== Scenario 1: client claims v=1, stored v=1 ==
+   ✅ Worker brokered signin successfully (JWT minted by SurrealDB)
+
+== Admin revokes Bob: session_version 1 → 2 ==
+   session_version bumped
+
+== Scenario 2: client claims v=1 (stale), stored v=2 ==
+   ✅ Worker refused: session_version mismatch (stored=2, client_claimed=1) — refusing to broker signin
+
+== Scenario 3: client refreshes to v=2, stored v=2 ==
+   ✅ Worker brokered signin successfully
+
+== Cleanup ==
+   done
