@@ -9,22 +9,42 @@
 //!
 //! ```text
 //!                    on_connecting()
-//!   Disconnected ─────────────────────→ Connecting
-//!        ↑                                   │
-//!        │ on_reconnect_failed()             │ on_connected()
-//!        │ (max attempts)                    ↓
-//!        │                              Connected
-//!        │                                   │
-//!        │                                   │ on_disconnected()
-//!        │                                   ↓
-//!        │               on_reconnect_failed()
-//!        │       Reconnecting { attempt } ──────────── (attempt+1, loops to Connecting)
-//!        │               │
-//!        └───────────────┘ (max_attempts reached → Disconnected)
+//!   Disconnected ─────────────────────→ Connecting ─── on_connected() ───→ Connected
+//!        ↑                                   │                                 │
+//!        │                                   │ on_disconnected()               │ on_disconnected()
+//!        │ (initial connect failed)          ↓                                 ↓
+//!        └────────────────────────────  Disconnected                  Reconnecting { 0 }
+//!                                                                            │ ↑
+//!                                                                            │ │ on_reconnect_failed()
+//!                                                                            │ │ (attempt += 1)
+//!                                                                            └─┘
+//!                                                                            │
+//!                                                                            ▼ (max_attempts)
+//!                                                                       Disconnected
 //!
 //!   Degraded ← on_enter_degraded() from Disconnected | Reconnecting
 //!   Degraded → on_manual_retry() | on_health_check_success() ×N → Connecting
 //! ```
+//!
+//! ## Canonical orchestrator pattern
+//!
+//! The retry loop lives **inside `Reconnecting`** — the orchestrator does NOT
+//! pass through `Connecting` between failed retry attempts. The intended
+//! per-attempt sequence is:
+//!
+//! 1. State is `Reconnecting { attempt: N }`. Orchestrator waits for
+//!    `next_reconnect_delay(N)`.
+//! 2. Orchestrator opens a WS. On success: call `on_connecting()` first to
+//!    move into `Connecting`, then `on_connected()` on the open event. On
+//!    failure: call `on_reconnect_failed()` directly from `Reconnecting` so
+//!    `attempt` increments (or we exhaust → `Disconnected`).
+//!
+//! `Connecting` is reserved for (a) a fresh-cycle attempt from
+//! `Disconnected`/`Degraded` (via `on_manual_retry` or explicit
+//! `on_connecting`), and (b) the successful WS open path. If a fresh-cycle
+//! attempt fails before `on_connected()`, the next transition is
+//! `Disconnected` (not `Reconnecting{0}`), because we never established a
+//! session to lose.
 //!
 //! See `cloud-sync-error-handling.md § WebSocket Connection State Machine`.
 
@@ -66,6 +86,12 @@ pub struct ReconnectionConfig {
     /// Backoff multiplier. Default: 2.0.
     pub multiplier: f64,
     /// Jitter factor in [0.0, 1.0]. 0.5 = ±25% of the base delay. Default: 0.5.
+    ///
+    /// The effective jitter range is `±(jitter_factor / 2)` of `base` because
+    /// the underlying random draw is uniform in `[-0.5, 0.5]` and the
+    /// applied jitter is `base × random × jitter_factor`. So `jitter_factor = 0.5`
+    /// yields a range of `[base × -0.25, base × +0.25]`. Set to `0.0` for a
+    /// fully deterministic delay (used by tests).
     pub jitter_factor: f64,
     /// Maximum reconnection attempts before entering Disconnected. Default: 10.
     pub max_attempts: u32,
@@ -110,7 +136,7 @@ impl Default for OutageDetectionConfig {
 }
 
 /// Error returned when an invalid state transition is attempted.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid transition: cannot {action} from {from_state:?}")]
 pub struct InvalidTransition {
     pub from_state: ConnectionState,
@@ -196,11 +222,21 @@ impl ConnectionStateMachine {
     /// Transition: connection lost (close event, error, or heartbeat timeout).
     ///
     /// Valid from: `Connected`, `Connecting`.
-    /// Moves to `Reconnecting { attempt: 0 }`.
+    ///
+    /// - From `Connected`: moves to `Reconnecting { attempt: 0 }` (we had a
+    ///   session and lost it; enter the retry loop).
+    /// - From `Connecting`: moves to `Disconnected` (initial connect failed
+    ///   before any session was established; no retry loop to enter from
+    ///   this path — the orchestrator owns the decision to retry via
+    ///   `on_manual_retry` or `on_enter_degraded`).
     pub fn on_disconnected(&mut self) -> Result<(), InvalidTransition> {
         match &self.state {
-            ConnectionState::Connected | ConnectionState::Connecting => {
+            ConnectionState::Connected => {
                 self.state = ConnectionState::Reconnecting { attempt: 0 };
+                Ok(())
+            }
+            ConnectionState::Connecting => {
+                self.state = ConnectionState::Disconnected;
                 Ok(())
             }
             other => Err(InvalidTransition {
@@ -292,10 +328,16 @@ impl ConnectionStateMachine {
 
     /// Transition: user manually triggered a retry.
     ///
-    /// Valid from: `Degraded`, `Disconnected`. Moves to `Connecting`.
+    /// Valid from: `Degraded`, `Disconnected`. Moves to `Connecting` and
+    /// resets counters — leaving `Degraded` or `Disconnected` ends the
+    /// current outage cycle, so any in-flight `consecutive_successes` from a
+    /// partial health-check sequence must not carry over into the new cycle's
+    /// recovery confirmation (otherwise a single success in the next
+    /// `Degraded` window could trigger recovery prematurely).
     pub fn on_manual_retry(&mut self) -> Result<(), InvalidTransition> {
         match &self.state {
             ConnectionState::Degraded | ConnectionState::Disconnected => {
+                self.reset_counters();
                 self.state = ConnectionState::Connecting;
                 Ok(())
             }
@@ -320,8 +362,14 @@ impl ConnectionStateMachine {
     /// When `jitter_factor = 0.0` the result is fully deterministic (useful
     /// in tests that assert exact delay values).
     pub fn next_reconnect_delay(&self, attempt: u32) -> Duration {
+        // Clamp `attempt` before the `i32` cast so a stray large `u32`
+        // (e.g. caller bug) cannot wrap into a negative exponent and yield
+        // a fractional delay. 30 covers any plausible backoff growth — at
+        // multiplier 2.0 and base 1s that's already 2^30 seconds ≈ 34 years
+        // before the max-cap clamp kicks in.
+        let safe_attempt = attempt.min(30) as i32;
         let base = (self.reconnection_config.base_delay_ms as f64
-            * self.reconnection_config.multiplier.powi(attempt as i32))
+            * self.reconnection_config.multiplier.powi(safe_attempt))
         .min(self.reconnection_config.max_delay_ms as f64);
 
         let jitter = if self.reconnection_config.jitter_factor > 0.0 {
@@ -340,9 +388,10 @@ impl ConnectionStateMachine {
     /// Starts at `health_check_interval_ms`, doubles each check, capped at
     /// `health_check_max_interval_ms`.
     pub fn health_check_interval(&self, check_number: u32) -> Duration {
-        let ms = (self.outage_config.health_check_interval_ms as f64
-            * 2_f64.powi(check_number as i32))
-        .min(self.outage_config.health_check_max_interval_ms as f64) as u64;
+        // Same clamp rationale as `next_reconnect_delay`.
+        let safe_n = check_number.min(30) as i32;
+        let ms = (self.outage_config.health_check_interval_ms as f64 * 2_f64.powi(safe_n))
+            .min(self.outage_config.health_check_max_interval_ms as f64) as u64;
         Duration::from_millis(ms)
     }
 
@@ -360,9 +409,12 @@ impl ConnectionStateMachine {
 
     /// Reset all failure and success counters.
     ///
-    /// Called automatically on `on_connected` and `on_health_check_success`
-    /// (when recovery threshold is reached). Can also be called manually.
-    pub fn reset_counters(&mut self) {
+    /// Called automatically on every transition that ends the current outage
+    /// cycle: `on_connected`, `on_health_check_success` (when the recovery
+    /// threshold is reached), and `on_manual_retry`. Restricted to
+    /// `pub(crate)` so external callers can't silently break outage-detection
+    /// invariants by zeroing counters mid-cycle.
+    pub(crate) fn reset_counters(&mut self) {
         self.consecutive_failures = 0;
         self.consecutive_successes = 0;
     }
@@ -619,6 +671,63 @@ mod tests {
         sm.on_reconnect_failed().unwrap();
         sm.reset_counters();
         assert!(!sm.is_outage_detected());
+    }
+
+    // 20a. on_manual_retry resets consecutive_successes (regression for review #1).
+    //
+    // Scenario the reviewer flagged:
+    //   1. Enter Degraded, accumulate one health-check success (count=1).
+    //   2. on_manual_retry → Connecting.
+    //   3. New outage cycle eventually re-enters Degraded with
+    //      recovery_confirmation_count=2.
+    //   4. A single success in the new cycle must NOT trigger recovery — the
+    //      reset on manual retry should have wiped the in-flight count.
+    #[test]
+    fn manual_retry_resets_consecutive_successes_across_cycles() {
+        let outage_config = OutageDetectionConfig {
+            recovery_confirmation_count: 2,
+            ..OutageDetectionConfig::default()
+        };
+        let mut sm =
+            ConnectionStateMachine::with_config(ReconnectionConfig::default(), outage_config);
+
+        // Cycle 1: accumulate a partial success in Degraded.
+        sm.on_enter_degraded().unwrap();
+        let s = sm.on_health_check_success().unwrap();
+        assert_eq!(s, ConnectionState::Degraded); // count=1 of 2
+
+        // User clicks Retry → Connecting; counters MUST be reset.
+        sm.on_manual_retry().unwrap();
+        assert_eq!(sm.state(), &ConnectionState::Connecting);
+
+        // Cycle 2: connect fails, drop into Degraded again via the documented path.
+        sm.on_disconnected().unwrap(); // Connecting → Disconnected
+        sm.on_enter_degraded().unwrap();
+
+        // Single success in the new cycle must NOT trigger recovery, because
+        // recovery_confirmation_count is 2 and the previous cycle's count was
+        // cleared on manual_retry. With the bug, this would return Connecting.
+        let s = sm.on_health_check_success().unwrap();
+        assert_eq!(
+            s,
+            ConnectionState::Degraded,
+            "single success in a fresh cycle must not recover — \
+             counters from the prior cycle leaked"
+        );
+    }
+
+    // 20b. on_disconnected from Connecting → Disconnected (review #2).
+    #[test]
+    fn disconnect_from_connecting_goes_to_disconnected_not_reconnecting() {
+        let mut sm = ConnectionStateMachine::new();
+        sm.on_connecting().unwrap();
+        sm.on_disconnected().unwrap();
+        assert_eq!(
+            sm.state(),
+            &ConnectionState::Disconnected,
+            "an initial-connect failure must surface as Disconnected so the \
+             orchestrator owns the retry-vs-degrade decision"
+        );
     }
 
     // 20. Outage detected after consecutive failures (explicit counter check)
