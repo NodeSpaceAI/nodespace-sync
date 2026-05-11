@@ -186,6 +186,76 @@ Confirm with bidirectional test in item 3.
 
 ---
 
+## Item 2 — Cross-namespace AUTHENTICATE (Path A replacement) — VALIDATED ✅
+
+**Status:** SurrealDB cross-namespace AUTHENTICATE is NOT supported (per
+@eva-deutnet's review of the v3 namespace-isolation model). The Path A
+replacement — **Worker-side `session_version` check before brokering
+signin** — works empirically.
+
+### Test setup
+Rust harness: `examples/19_worker_session_version_check.rs`. Single process
+plays both the Worker (privileged root connection reading
+`platform.auth_links.session_version`) and the SurrealDB Cloud (handling
+the signin RPC against the tenant namespace).
+
+```
+cargo run --example 19_worker_session_version_check
+```
+
+### Result (transcript: `transcripts/02-session-version-*.txt`)
+
+| Scenario | Stored `session_version` | Client claims | Worker decision |
+|----------|--------------------------|---------------|------------------|
+| 1 — normal signin     | 1 | 1 | ✅ brokered (JWT minted) |
+| 2 — revoked / stale   | 2 | 1 | ✅ refused with `session_version mismatch` |
+| 3 — refreshed token   | 2 | 2 | ✅ brokered |
+
+### Implications
+- Replacement for ADR-025's cross-namespace AUTHENTICATE pattern: Worker gates
+  signin RPC calls; no server-side SurrealQL lookup needed.
+- Already-issued JWTs survive revocation until TTL expires — see item 5
+  for the eventual-revocation window. With `DURATION FOR TOKEN 5m`,
+  revocation latency for active connections is ≤ 5 min.
+- The `platform.auth_links` table needs only a root-privileged read path
+  (no cross-namespace function inside tenant queries). Simpler model.
+
+---
+
+## Item 5 — Active WS termination (Path A replacement) — VALIDATED ✅
+
+**Status:** Confirmed (per @eva-deutnet) that no admin API can terminate an
+active connection; `KILL <uuid>` only stops LIVE SELECT subscriptions, not
+the WS itself. Path A replacement: **short JWT TTL** drains active sessions
+within a bounded window.
+
+### Test setup
+Rust harness: `examples/19_short_ttl_kill_switch.rs`. Defines a record-typed
+access with `DURATION FOR TOKEN 30s, FOR SESSION 30s`, signs in, runs an
+immediate query and a query 35 seconds later.
+
+### Result (transcript: `transcripts/05-shortttl-*.txt`)
+
+```
+== Setting up short-TTL access (DURATION FOR TOKEN 30s) ==
+   access defined
+== Signin OK ==
+T+0  query: OK
+== Sleeping 35s past TTL ==
+T+35 query: ERR (expected): The session has expired
+```
+
+### Implications
+- TTL is honored. Bounded eventual revocation works.
+- Recommend `DURATION FOR TOKEN 5–15m` for production (balance between
+  revocation latency and signin overhead). The desktop sync service must
+  refresh proactively before expiry (already in `#11`'s scope — proactive
+  refresh on `exp - 5m`).
+- `KILL <uuid>` is not a viable instant-revocation tool; documentation
+  must not imply it is.
+
+---
+
 ## Item 3 — LIVE SELECT subscription delivery — VALIDATED ✅
 
 **Status:** single LIVE SELECT subscription delivers all events with no drops or
@@ -234,5 +304,4 @@ before scaling out.
 
 ---
 
-(Items 2, 5 deferred to a follow-up session — both depend on getting the JWT
-session establishing first, which is item 6's blocker.)
+(All six validation items completed.)
