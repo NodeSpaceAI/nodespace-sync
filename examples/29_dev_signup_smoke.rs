@@ -22,6 +22,12 @@ use surrealdb::engine::any;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+/// Capability tag the smoke user is signed up with and is asserted to
+/// hold post-signin. Lifted to a constant so the seed and the
+/// expectation can't drift apart.
+const EXPECTED_OWNER_TAG: &str = "col:demo:owner";
+const USER_TAG: &str = "user:alice";
+
 #[derive(Parser, Debug)]
 struct Args {
     #[arg(long, default_value = "ws://127.0.0.1:8001")]
@@ -49,7 +55,7 @@ async fn main() -> Result<()> {
     let config = DevAuthConfig {
         email: args.email.clone(),
         password: args.password.clone(),
-        held_tags: vec!["col:demo:owner".to_string(), "user:alice".to_string()],
+        held_tags: vec![EXPECTED_OWNER_TAG.to_string(), USER_TAG.to_string()],
         access: "user_access".to_string(),
         namespace: args.namespace.clone(),
         database: args.database.clone(),
@@ -70,9 +76,9 @@ async fn main() -> Result<()> {
     let mut resp = db.query("SELECT VALUE held_tags FROM ONLY $auth").await?;
     let tags: Vec<String> = resp.take(0)?;
     info!(?tags, "run 1: $auth.held_tags");
-    if !tags.contains(&"col:demo:owner".to_string()) {
+    if !tags.iter().any(|t| t == EXPECTED_OWNER_TAG) {
         return Err(anyhow!(
-            "expected col:demo:owner in $auth.held_tags; got {tags:?}"
+            "expected {EXPECTED_OWNER_TAG} in $auth.held_tags; got {tags:?}"
         ));
     }
 

@@ -32,7 +32,9 @@
 //! not an UPSERT. If the demo needs to change a user's tags, delete
 //! the `person` row as root first.
 
-use anyhow::{Context, Result};
+use std::fmt;
+
+use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::{Record, Token};
@@ -44,7 +46,11 @@ use tracing::{debug, info};
 ///
 /// `held_tags` is applied only on first signup; subsequent re-runs that
 /// fall through to signin ignore this field.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is implemented manually to redact the password — accidental
+/// `tracing::debug!(?config, …)` calls (or `format!("{config:?}")`) will
+/// not leak the cleartext credential.
+#[derive(Clone)]
 pub struct DevAuthConfig {
     /// The `email` field stored on the `person` row.
     pub email: String,
@@ -62,6 +68,19 @@ pub struct DevAuthConfig {
     pub namespace: String,
     /// Target database. Must already exist (created by `sync-bootstrap`).
     pub database: String,
+}
+
+impl fmt::Debug for DevAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DevAuthConfig")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .field("held_tags", &self.held_tags)
+            .field("access", &self.access)
+            .field("namespace", &self.namespace)
+            .field("database", &self.database)
+            .finish()
+    }
 }
 
 #[derive(Serialize, SurrealValue)]
@@ -95,7 +114,7 @@ pub async fn signup_or_signin(db: &Surreal<Any>, config: &DevAuthConfig) -> Resu
         held_tags: config.held_tags.clone(),
     };
 
-    match db
+    let signup_err = match db
         .signup(Record {
             namespace: config.namespace.clone(),
             database: config.database.clone(),
@@ -110,11 +129,16 @@ pub async fn signup_or_signin(db: &Surreal<Any>, config: &DevAuthConfig) -> Resu
         }
         Err(e) => {
             // Most common case: unique-email index conflict — the
-            // person row was created by a previous run. Fall through
-            // to signin with the same credentials.
+            // person row already exists from a previous run, so
+            // signin will succeed. But signup can fail for orthogonal
+            // reasons too (namespace not bootstrapped, access mis-named,
+            // network blip) — preserve the original error so the
+            // signin-fallback diagnostic can surface it if signin
+            // also fails.
             debug!(error = %e, "dev-auth: signup failed, attempting signin");
+            e
         }
-    }
+    };
 
     let signin_params = SigninParams {
         email: config.email.clone(),
@@ -129,6 +153,14 @@ pub async fn signup_or_signin(db: &Surreal<Any>, config: &DevAuthConfig) -> Resu
             params: signin_params,
         })
         .await
+        .map_err(|signin_err| {
+            anyhow!(
+                "dev-auth signin fallback for {email} against access={access} \
+                 also failed; signup error was: {signup_err}; signin error: {signin_err}",
+                email = config.email,
+                access = config.access,
+            )
+        })
         .with_context(|| {
             format!(
                 "dev-auth signin fallback for {} against access={}",
@@ -144,21 +176,24 @@ pub async fn signup_or_signin(db: &Surreal<Any>, config: &DevAuthConfig) -> Resu
 mod tests {
     use super::*;
 
-    /// `DevAuthConfig` should round-trip clone cleanly so callers can
-    /// pass it to multiple helpers (e.g. one config per client in the
-    /// demo harness) without re-stating fields.
+    /// The manual `Debug` impl must redact the password so a future
+    /// `tracing::debug!(?config, …)` doesn't leak it.
     #[test]
-    fn config_is_clone() {
+    fn debug_redacts_password() {
         let c = DevAuthConfig {
             email: "alice@demo.local".into(),
-            password: "p".into(),
+            password: "super-secret-pass".into(),
             held_tags: vec!["col:demo:owner".into()],
             access: "user_access".into(),
             namespace: "nodespace_demo".into(),
             database: "main".into(),
         };
-        let c2 = c.clone();
-        assert_eq!(c.email, c2.email);
-        assert_eq!(c.held_tags, c2.held_tags);
+        let rendered = format!("{c:?}");
+        assert!(
+            !rendered.contains("super-secret-pass"),
+            "password leaked into Debug output: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("alice@demo.local"));
     }
 }
