@@ -17,24 +17,50 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// upsert is idempotent across re-runs.
 pub const MIGRATION_ID: &str = "bootstrap/v1-path-a";
 
+/// Approximate number of SurrealQL statements in the bundled schema.
+/// Used only for operator-facing logging; computed by stripping line
+/// comments and counting unquoted terminators. Off-by-one-ish on
+/// statements that embed `;` inside string literals — which the
+/// bundled DDL does not.
+fn count_statements(source: &str) -> usize {
+    source
+        .lines()
+        .map(|l| {
+            let trimmed = l.trim_start();
+            if trimmed.starts_with("--") {
+                ""
+            } else {
+                l
+            }
+        })
+        .map(|l| l.matches(';').count())
+        .sum()
+}
+
 /// Apply the bundled cloud schema to `db`, then record the apply in
 /// `_schema_meta:current`. Caller must already have selected the target
 /// namespace and database (`db.use_ns(...).use_db(...)`).
 pub async fn apply_schema(db: &Surreal<Any>) -> Result<()> {
+    let statement_count = count_statements(SCHEMA_SURQL);
     info!(
         version = SCHEMA_VERSION,
         migration_id = MIGRATION_ID,
         bytes = SCHEMA_SURQL.len(),
+        statement_count,
         "applying cloud schema"
     );
 
-    db.query(SCHEMA_SURQL)
+    let response = db
+        .query(SCHEMA_SURQL)
         .await
         .context("execute cloud-schema.surql")?
         .check()
         .context("cloud-schema.surql returned a per-statement error")?;
 
-    debug!("DDL applied; writing _schema_meta:current");
+    debug!(
+        statements_returned = response.num_statements(),
+        "DDL applied; writing _schema_meta:current"
+    );
 
     let upsert = "
         UPSERT _schema_meta:current SET
@@ -119,6 +145,25 @@ mod tests {
         assert!(
             SCHEMA_SURQL.contains("sequence::nextval('node_sync_seq')"),
             "sequence name must be string-quoted"
+        );
+    }
+
+    #[test]
+    fn count_statements_strips_comments_and_counts_semicolons() {
+        let src = "\
+            -- DEFINE TABLE skip_me;\n\
+            DEFINE TABLE a;\n\
+            DEFINE TABLE b; DEFINE TABLE c;\n\
+        ";
+        assert_eq!(count_statements(src), 3);
+    }
+
+    #[test]
+    fn bundled_schema_has_a_reasonable_statement_count() {
+        let n = count_statements(SCHEMA_SURQL);
+        assert!(
+            n >= 25,
+            "bundled schema should produce 25+ statements (got {n})"
         );
     }
 

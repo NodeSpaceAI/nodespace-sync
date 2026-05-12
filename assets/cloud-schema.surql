@@ -4,7 +4,7 @@
 -- SurrealDB Cloud namespace (or a local `surreal start` instance acting
 -- as the cloud) to stand up everything the sync service needs on the
 -- cloud side: auth-record table, RECORD-access definition, node table
--- with Stamped-ACL RLS, embedding mirror with MTREE index, and
+-- with Stamped-ACL RLS, embedding mirror with HNSW index, and
 -- relationship table for hierarchy.
 --
 -- Every statement uses `IF NOT EXISTS` so the apply is idempotent —
