@@ -305,3 +305,126 @@ before scaling out.
 ---
 
 (All six validation items completed.)
+
+## Item 7 (Path A follow-up): relationship-table RLS — VALIDATED
+
+> Filed as #31. Closes the last open RLS-form question before #12 push
+> path starts touching the `relationship` table. The form under test is
+> the Stamped-ACL RLS in `cloud-schema.surql` (committed in PR #30, #27):
+>
+> ```surql
+> DEFINE TABLE relationship SCHEMAFULL TYPE RELATION FROM node TO node
+>     PERMISSIONS
+>         FOR select WHERE $auth = NONE
+>             OR array::len(out.access_tags) = 0
+>             OR array::any(out.access_tags, |$col| ...)
+>         FOR create, update, delete WHERE $auth = NONE
+>             OR array::any(out.access_tags, |$col| ($col + ":modify") IN $auth.held_tags
+>                                                   OR ($col + ":owner") IN $auth.held_tags);
+> ```
+>
+> The risk this probed: in item 6 we found `$auth.held_tags` resolves to
+> NONE unless the `person` table grants self-row SELECT. The `out.access_tags`
+> dereference (record-link traversal at RLS-evaluation time) is a separate
+> code path, so we needed independent evidence it actually resolves.
+
+### Setup
+
+- ns/db: `exp_19 / rls_07` (fresh, idempotent setup via
+  `queries/07-relationship-rls.surql`).
+- Schema: minimal `person` + `node` + `relationship`, same DDL forms as
+  `nodespace-sync/assets/cloud-schema.surql`.
+- Seed: 4 nodes (2 with `access_tags=['col:demo']`, 2 with
+  `access_tags=['col:secret']`), 4 RELATE edges:
+
+  | id                            | in                | out               | rel_type    |
+  |-------------------------------|-------------------|-------------------|-------------|
+  | relationship:bsi0avpss…       | node:demo_b       | node:demo_a       | child_of    |
+  | relationship:x7khj585j…       | node:secret_b     | node:secret_a     | child_of    |
+  | relationship:1g20ueenf…       | node:demo_b       | node:secret_a     | cross_ref   |
+  | relationship:7uy1f8t8b…       | node:secret_b     | node:demo_a       | cross_ref   |
+
+### Results
+
+Read visibility (asserts RLS keys on `out.access_tags`, not `in`'s):
+
+| user                         | expected | observed | verdict |
+|------------------------------|----------|----------|---------|
+| reader (`col:demo:read`)     | 2 edges  | 2 edges (both `out=demo_a`) | PASS |
+| modifier (`col:demo:modify`) | 2 edges  | 2 edges (both `out=demo_a`) | PASS |
+| owner (`col:demo:owner`)     | 2 edges  | 2 edges (both `out=demo_a`) | PASS |
+| eve (`col:other:read`)       | 0 edges  | 0 edges | PASS |
+
+Notably: the `cross_ref` edge `secret_b → demo_a` (where `in.access_tags`
+is `['col:secret']`) is visible to the demo:read user, while the
+`cross_ref` edge `demo_b → secret_a` is not. RLS unambiguously evaluates
+`out.access_tags`.
+
+Write enforcement (RELATE):
+
+| scenario                                          | expected | observed | verdict |
+|---------------------------------------------------|----------|----------|---------|
+| reader RELATE → demo_a (`:read` only)             | rejected | 0 rows returned, no error | PASS |
+| modifier RELATE → demo_a (`:modify`)              | allowed  | 1 row created | PASS |
+| modifier RELATE → secret_a (no `col:secret` tag)  | rejected | 0 rows returned, no error | PASS |
+| owner RELATE → demo_a (`:owner`)                  | allowed  | 1 row created | PASS |
+
+Delete enforcement (with current DDL granting delete to `:modify+:owner`):
+
+| scenario                                  | expected | observed | verdict |
+|-------------------------------------------|----------|----------|---------|
+| reader DELETE WHERE out=demo_a            | no-op    | 4 → 4    | PASS    |
+| modifier DELETE WHERE out=demo_a          | deletes  | 4 → 0    | PASS    |
+| owner DELETE WHERE out=demo_a             | already empty | 0 → 0 | PASS    |
+
+### Implication for #12 push path — CRITICAL
+
+**An RLS-rejected write returns `status: OK` with `result: []`, not an
+error.** The push path MUST check the returned row count to detect
+silent rejection — relying on `Result::Err` alone will misclassify
+RLS rejections as successful writes, and the local echo-prevention
+state will drift from the cloud.
+
+Same observation applies for #28 (access_tags stamping) — if the client
+stamps a tag the user doesn't hold (`:modify`/`:owner`), the cloud-side
+write silently no-ops. Worth surfacing in the stamping error taxonomy.
+
+### Implication for `cloud-schema.surql` (PR #30)
+
+The `relationship` DDL grants delete to `:modify+:owner`, which is
+**looser than the `node` table's delete (owner only)**. This is a
+deliberate asymmetry in the bootstrap DDL — relationships are
+"structural" (parent/child links) and may be re-parented by
+collaborators with `:modify`, whereas nodes themselves should require
+`:owner` for destructive deletes. No change to the DDL is needed from
+this validation, but flagging the asymmetry here so a future review
+doesn't "fix" it without context.
+
+### Notes / caveats
+
+- The harness signs up users via HTTP `/signup` rather than the Rust
+  SDK — it exercises the SurrealDB-side RLS, not the SDK's
+  serialization. The SDK path is exercised end-to-end by
+  `examples/19_record_signin_probe.rs` (item 6) and will be re-exercised
+  by `#29` dev-signup helper / `#11` Worker brokering.
+- Only `child_of` and `cross_ref` `rel_type` values were tested. The
+  RLS clause does not read `rel_type` so this isn't load-bearing.
+- LIVE SELECT on the `relationship` table was NOT probed here. Item 3
+  validated LIVE SELECT on `node`; if `#13` pull path subscribes to
+  `relationship` it should re-check on a small sample first.
+
+### Recommendation
+
+`#12` (push path) and `#13` (pull path) can both safely exercise the
+`relationship` table as defined in `cloud-schema.surql`. Two
+implementation requirements fall out:
+
+1. **Push path** — check returned row counts on RELATE/UPDATE/DELETE.
+   A `status: OK` with an empty result array means the RLS rejected
+   the write. Surface as `SyncErrorCategory::Permanent` (per
+   `src/error.rs`) so the push state machine doesn't infinite-retry
+   a structurally rejected write.
+2. **Stamping** (`#28`) — before pushing, the stamper should verify
+   every tag in `access_tags` has a `:modify` or `:owner` counterpart
+   in `$auth.held_tags`. Pre-flight validation prevents silent
+   no-op writes.
