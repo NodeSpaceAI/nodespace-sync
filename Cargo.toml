@@ -9,6 +9,18 @@ publish = false
 name = "sync-bootstrap"
 path = "src/bin/sync-bootstrap.rs"
 
+# Smoke example for #29 part 1 — only compiles with `dev-auth`.
+[[example]]
+name = "29_dev_signup_smoke"
+required-features = ["dev-auth"]
+
+[features]
+default = []
+# Enables `src/auth/dev.rs` — direct SurrealDB signup/signin against the
+# `user_access` record access. Used by the two-client demo harness (#29)
+# and never compiled into a production release of the Pro binary.
+dev-auth = []
+
 [dependencies]
 # Core dependency — public repo, pinned to latest alpha tag
 nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", tag = "v0.1.3-alpha-preview" }
