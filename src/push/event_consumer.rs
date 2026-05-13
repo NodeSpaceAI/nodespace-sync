@@ -24,7 +24,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
-use nodespace_core::DomainEvent;
+use nodespace_core::{DomainEvent, RelationshipEvent};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -141,18 +141,22 @@ where
                 id,
                 source_client_id,
             } => self.handle_node_delete(id, source_client_id).await,
-            DomainEvent::RelationshipCreated { .. }
-            | DomainEvent::RelationshipUpdated { .. }
-            | DomainEvent::RelationshipDeleted { .. } => {
-                // Relationship push lands in a follow-up commit on this
-                // branch. The relation table's RLS form was validated
-                // in #31 and the writer surface (RELATE / DELETE
-                // RELATION) is identical in shape to node writes —
-                // splitting into a separate commit keeps this PR
-                // bisectable.
-                debug!("relationship event received — relationship push not yet implemented");
-                Ok(())
+            DomainEvent::RelationshipCreated {
+                relationship,
+                source_client_id,
             }
+            | DomainEvent::RelationshipUpdated {
+                relationship,
+                source_client_id,
+            } => {
+                self.handle_relationship_upsert(relationship, source_client_id)
+                    .await
+            }
+            DomainEvent::RelationshipDeleted {
+                id,
+                source_client_id,
+                ..
+            } => self.handle_relationship_delete(id, source_client_id).await,
         }
     }
 
@@ -210,6 +214,62 @@ where
                     node_id,
                     expected_cloud_version,
                     "push: write returned 0 rows; orchestrator will probe-and-resolve"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_relationship_upsert(
+        &self,
+        rel: RelationshipEvent,
+        source_client_id: Option<String>,
+    ) -> Result<()> {
+        if EchoGuard::is_own_event(source_client_id.as_deref()) {
+            debug!(rel_id = %rel.id, "skip rel upsert: L1 origin-tag matches sync-service");
+            return Ok(());
+        }
+        // L2 echo gate doesn't apply here — relationships have no
+        // `version` column on cloud, so the (id, version) cache is
+        // not the right disambiguator. Idempotency on the cloud side
+        // (probe-before-RELATE in the writer) is the dedupe primitive.
+        let outcome = self
+            .writer
+            .relate_nodes(&rel.from_id, &rel.to_id, &rel.relationship_type)
+            .await?;
+        match outcome {
+            WriteOutcome::Applied { .. } => {
+                debug!(rel_id = %rel.id, "push: relationship applied");
+            }
+            WriteOutcome::NotApplied => {
+                warn!(
+                    rel_id = %rel.id,
+                    from = %rel.from_id,
+                    to = %rel.to_id,
+                    "push: relationship not applied (RLS rejection on `out`)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_relationship_delete(
+        &self,
+        relationship_thing: String,
+        source_client_id: Option<String>,
+    ) -> Result<()> {
+        if EchoGuard::is_own_event(source_client_id.as_deref()) {
+            debug!(rel_id = %relationship_thing, "skip rel delete: L1 origin-tag matches sync-service");
+            return Ok(());
+        }
+        match self.writer.delete_relationship(&relationship_thing).await? {
+            WriteOutcome::Applied { .. } => {
+                debug!(rel_id = %relationship_thing, "push: relationship deleted");
+            }
+            WriteOutcome::NotApplied => {
+                debug!(
+                    rel_id = %relationship_thing,
+                    "push delete relationship: absent or RLS-rejected"
                 );
             }
         }

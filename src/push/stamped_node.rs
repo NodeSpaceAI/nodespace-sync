@@ -13,7 +13,6 @@
 //! [`CloudWriter`]: super::cloud_writer::CloudWriter
 
 use nodespace_core::Node;
-use serde::Serialize;
 
 /// A `nodespace-core::Node` ready to be pushed to SurrealDB Cloud.
 ///
@@ -45,41 +44,17 @@ impl StampedNode {
     }
 }
 
-/// Serializable view of a [`StampedNode`] in the shape the cloud
-/// `node` table expects. Generated at write time; the writer never
-/// sends a raw `Node` because the cloud table has additional fields
-/// (`access_tags`) and skips a few core-only computed fields
-/// (`mentioned_in`, `member_of`).
-///
-/// Field names match `assets/cloud-schema.surql` exactly.
-#[derive(Debug, Serialize)]
-pub(crate) struct CloudNodePayload<'a> {
-    pub node_type: &'a str,
-    pub content: &'a str,
-    pub properties: &'a serde_json::Value,
-    pub title: Option<&'a str>,
-    pub lifecycle_status: &'a str,
-    pub access_tags: &'a [String],
-    pub version: i64,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub modified_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl<'a> CloudNodePayload<'a> {
-    pub(crate) fn from_stamped(stamped: &'a StampedNode) -> Self {
-        Self {
-            node_type: &stamped.node.node_type,
-            content: &stamped.node.content,
-            properties: &stamped.node.properties,
-            title: stamped.node.title.as_deref(),
-            lifecycle_status: &stamped.node.lifecycle_status,
-            access_tags: &stamped.access_tags,
-            version: stamped.node.version,
-            created_at: stamped.node.created_at,
-            modified_at: stamped.node.modified_at,
-        }
-    }
-}
+// `CloudNodePayload` was removed in favour of per-field `.bind(…)` in
+// [`super::cloud_writer::CloudWriter`]. The struct approach didn't
+// thread well through `serde_json::Value`: SurrealDB v3.0.5 expects a
+// `datetime` for `created_at` / `modified_at`, not the ISO-8601
+// strings serde would produce. Binding each field individually lets us
+// use [`surrealdb_types::Datetime`] for the timestamps and primitive
+// types for everything else — no JSON round-trip, no coercion errors.
+//
+// Field naming still matches `assets/cloud-schema.surql` (`node_type`,
+// `content`, `properties`, `title`, `lifecycle_status`, `access_tags`,
+// `version`, `created_at`, `modified_at`).
 
 #[cfg(test)]
 mod tests {
@@ -111,26 +86,13 @@ mod tests {
     }
 
     #[test]
-    fn cloud_payload_serializes_to_canonical_field_names() {
-        let s = StampedNode::new(fake_node("n1", 3), vec!["col:demo".into()]);
-        let payload = CloudNodePayload::from_stamped(&s);
-        let json = serde_json::to_value(&payload).unwrap();
-        // Every field the cloud `node` table expects must be present
-        // under the canonical name.
-        for key in [
-            "node_type",
-            "content",
-            "properties",
-            "title",
-            "lifecycle_status",
-            "access_tags",
-            "version",
-            "created_at",
-            "modified_at",
-        ] {
-            assert!(json.get(key).is_some(), "missing field {key}");
-        }
-        assert_eq!(json["access_tags"], serde_json::json!(["col:demo"]));
-        assert_eq!(json["version"], 3);
+    fn stamped_node_carries_access_tags_distinct_from_node_state() {
+        // The Node struct itself has no access_tags field; the
+        // wrapper is what makes the cloud-bound payload possible.
+        let n = fake_node("n1", 5);
+        let stamped = StampedNode::new(n.clone(), vec!["col:demo".into(), "user:alice".into()]);
+        assert_eq!(stamped.id(), n.id);
+        assert_eq!(stamped.version(), n.version);
+        assert_eq!(stamped.access_tags.len(), 2);
     }
 }
