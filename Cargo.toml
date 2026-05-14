@@ -9,6 +9,15 @@ publish = false
 name = "sync-bootstrap"
 path = "src/bin/sync-bootstrap.rs"
 
+# Pro binary (#17 — CLI daemon form). Boots CloudSyncService against
+# real cloud + dev-auth signin and reads stdin commands for firing
+# local DomainEvents. The full Tauri-wrapper scope is deferred until
+# upstream nodespace-core exposes a builder + #11 (OAuth) lands.
+[[bin]]
+name = "nodespace-pro"
+path = "src/bin/nodespace-pro.rs"
+required-features = ["dev-auth"]
+
 # Smoke example for #29 part 1 — only compiles with `dev-auth`.
 [[example]]
 name = "29_dev_signup_smoke"

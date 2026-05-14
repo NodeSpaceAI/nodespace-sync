@@ -131,6 +131,20 @@ impl CloudWriter {
         debug!(node_id = %id, "cloud create");
         let n = &stamped.node;
 
+        // Record the (id, version) we're about to push into the
+        // cloud-echo cache BEFORE issuing the query. The LIVE
+        // notification of our own write can arrive at the pull
+        // stream before this method's `.await` returns (the same
+        // WebSocket multiplexes the CREATE response and the LIVE
+        // event); if we recorded only on the success branch below,
+        // there's a race window where the pull-side gate misses and
+        // our own write round-trips through apply. Pre-recording is
+        // safe: a write that ultimately fails (RLS rejection, OCC
+        // mismatch) produces no LIVE event, so the cache entry just
+        // sits idle until the TTL evicts it.
+        self.echo
+            .record_cloud_write(&id, cloud_version_for_echo(n.version, &id));
+
         let mut resp = self
             .db
             .query(
@@ -167,6 +181,9 @@ impl CloudWriter {
         let rows: Vec<CloudVersionRow> = resp.take(0)?;
         match rows.into_iter().next() {
             Some(row) => {
+                // Reconcile pre-recorded version with what cloud
+                // returned. Should match exactly, but defensively
+                // re-record so the cache reflects what cloud holds.
                 self.echo
                     .record_cloud_write(&id, cloud_version_for_echo(row.version, &id));
                 info!(
@@ -213,6 +230,12 @@ impl CloudWriter {
             "cloud update (OCC)"
         );
         let n = &stamped.node;
+
+        // Pre-record the cloud-echo entry; see `create_node` for the
+        // race window this closes. Safe under OCC mismatch (no LIVE
+        // event will fire for the un-written version).
+        self.echo
+            .record_cloud_write(&id, cloud_version_for_echo(n.version, &id));
 
         let mut resp = self
             .db
