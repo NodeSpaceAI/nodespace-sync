@@ -80,3 +80,7 @@ futures = "0.3"
 
 [dev-dependencies]
 tokio-test = "0.4"
+# Used by env-touching tests in src/push/stamping.rs — env::set_var is
+# process-global, so the parsing tests must opt in to serial execution
+# to avoid races with each other.
+serial_test = "3"
