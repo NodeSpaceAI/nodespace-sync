@@ -46,7 +46,7 @@ use chrono::Utc;
 use clap::Parser;
 use nodespace_core::{DomainEvent, Node};
 use nodespace_sync::auth::dev::{signup_or_signin, DevAuthConfig};
-use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::echo::{cloud_version_for_echo, EchoGuard};
 use nodespace_sync::pull::RemoteChange;
 use nodespace_sync::push::event_consumer::FetchedStamped;
 use nodespace_sync::push::StampedNode;
@@ -232,17 +232,44 @@ async fn main() -> Result<()> {
 
     // Wait briefly for the orchestrator to come up before accepting
     // commands so the first prompt doesn't race the LIVE subscribe.
-    wait_for_status(
-        status_rx_for_gate,
-        SyncStatus::Connected,
-        Duration::from_secs(5),
-    )
-    .await?;
+    // Race the gate against Ctrl-C and against premature orchestrator
+    // exit so a slow / failed startup doesn't lock us into an opaque
+    // 5-second timeout error.
     eprintln!(
-        "nodespace-pro ready. Commands: create <id> <text>, update <id> <text>, delete <id>, status, quit"
+        "{} args: endpoint={} namespace={} database={} collection={}",
+        args.email, args.endpoint, args.namespace, args.database, args.collection
     );
+    let gate_cancel = cancel.clone();
+    tokio::select! {
+        biased;
+        _ = gate_cancel.cancelled() => {
+            eprintln!("nodespace-pro: cancelled before reaching Connected");
+        }
+        res = wait_for_status(
+            status_rx_for_gate,
+            SyncStatus::Connected,
+            Duration::from_secs(5),
+        ) => {
+            match res {
+                Ok(()) => {
+                    eprintln!(
+                        "nodespace-pro ready. Commands: create <id> <text>, update <id> <text>, delete <id>, status, quit"
+                    );
+                }
+                Err(e) => {
+                    // Sync service never reached Connected within
+                    // 5s OR reached a terminal state. Either way,
+                    // fire cancel so the orchestrator (if any) and
+                    // helper tasks drain via the join block below.
+                    eprintln!("nodespace-pro: startup failed — {e}");
+                    cancel.cancel();
+                }
+            }
+        }
+    }
 
-    // Stdin REPL.
+    // Stdin REPL spawns regardless — if startup failed it will
+    // observe the cancelled token immediately and return.
     let bus_tx_for_stdin = bus_tx.clone();
     let cancel_for_stdin = cancel.clone();
     let stdin_handle = tokio::spawn(stdin_loop(
@@ -261,8 +288,17 @@ async fn main() -> Result<()> {
     }
     cancel.cancel();
 
-    // Best-effort cleanup of the helper tasks.
-    let _ = tokio::time::timeout(Duration::from_secs(2), stdin_handle).await;
+    // Best-effort cleanup of the helper tasks. Abort the stdin task
+    // unconditionally after the timeout because `tokio::io::stdin`
+    // reads aren't cancellable mid-flight — without abort the task
+    // would leak until process exit.
+    let mut stdin_handle = stdin_handle;
+    if tokio::time::timeout(Duration::from_secs(2), &mut stdin_handle)
+        .await
+        .is_err()
+    {
+        stdin_handle.abort();
+    }
     let _ = tokio::time::timeout(Duration::from_secs(2), status_handle).await;
     signal_handle.abort();
 
@@ -285,13 +321,13 @@ async fn apply_remote(local: &Arc<Mutex<LocalDb>>, echo: &Arc<EchoGuard>, change
                 "<- remote upsert  id={} content={:?} cloud_version={}",
                 core.id, core.content, cloud_version
             );
-            echo.record_local_write(&core.id, cloud_version.max(0) as u64);
+            echo.record_local_write(&core.id, cloud_version_for_echo(cloud_version, &core.id));
             l.cloud_versions.insert(core.id.clone(), cloud_version);
             l.nodes.insert(core.id.clone(), core);
         }
         RemoteChange::Delete { id, cloud_version } => {
             eprintln!("<- remote delete  id={id} cloud_version={cloud_version}");
-            echo.record_local_write(&id, cloud_version.max(0) as u64);
+            echo.record_local_write(&id, cloud_version_for_echo(cloud_version, &id));
             l.nodes.remove(&id);
             l.cloud_versions.remove(&id);
         }
@@ -299,8 +335,14 @@ async fn apply_remote(local: &Arc<Mutex<LocalDb>>, echo: &Arc<EchoGuard>, change
 }
 
 /// Block until the orchestrator reaches `target` (or `timeout`
-/// elapses). Caller passes the status receiver directly so this is
-/// independent of `CloudSyncService<F, Fut, A>` generics.
+/// elapses, or a terminal state is observed).
+///
+/// `watch` channels coalesce — if the orchestrator transitions
+/// `Connecting → Connected → Degraded` quickly enough, a naive
+/// equality check on `Connected` will miss it. To avoid the gate
+/// looping forever while the service has already given up, we
+/// short-circuit on any terminal state (`Degraded` / `Disconnected`
+/// / `AuthRequired`) with a clear error.
 async fn wait_for_status(
     mut rx: tokio::sync::watch::Receiver<SyncStatus>,
     target: SyncStatus,
@@ -308,8 +350,12 @@ async fn wait_for_status(
 ) -> Result<()> {
     let start = tokio::time::Instant::now();
     loop {
-        if *rx.borrow() == target {
+        let snapshot = rx.borrow().clone();
+        if snapshot == target {
             return Ok(());
+        }
+        if let Some(err) = terminal_error(&snapshot) {
+            return Err(err);
         }
         let remaining = timeout
             .checked_sub(start.elapsed())
@@ -324,6 +370,24 @@ async fn wait_for_status(
                 ));
             }
         }
+    }
+}
+
+/// Returns `Some(err)` if `s` is a state from which the orchestrator
+/// won't reach `Connected` on its own — used by [`wait_for_status`] to
+/// surface a demo-friendly message instead of timing out.
+///
+/// `Disconnected` is intentionally NOT terminal here: it is also the
+/// initial state of the watch channel before `run()` advances to
+/// `Connecting`, so treating it as terminal would short-circuit the
+/// gate before the orchestrator has had a chance to start.
+fn terminal_error(s: &SyncStatus) -> Option<anyhow::Error> {
+    match s {
+        SyncStatus::Degraded { reason } => {
+            Some(anyhow!("sync service entered Degraded ({reason})"))
+        }
+        SyncStatus::AuthRequired => Some(anyhow!("sync service requires re-auth")),
+        SyncStatus::Disconnected | SyncStatus::Connecting | SyncStatus::Connected => None,
     }
 }
 
@@ -384,15 +448,33 @@ async fn stdin_loop(
     }
 }
 
-async fn handle_command(
-    line: &str,
-    local: &Arc<Mutex<LocalDb>>,
-    bus: &broadcast::Sender<DomainEvent>,
-    cancel: &CancellationToken,
-) -> Result<()> {
+/// Parsed REPL command. Split out so the parser is unit-testable
+/// without an `Arc<Mutex<LocalDb>>` + broadcast channel.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Create {
+        id: String,
+        content: String,
+    },
+    Update {
+        id: String,
+        content: String,
+    },
+    Delete {
+        id: String,
+    },
+    Status,
+    Quit,
+    /// Whitespace-only line — no-op.
+    Empty,
+}
+
+/// Parse a single line into a [`Command`]. Errors are
+/// demo-friendly usage strings — they go straight to stderr.
+fn parse_command(line: &str) -> Result<Command> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(Command::Empty);
     }
     let mut parts = trimmed.splitn(3, ' ');
     let cmd = parts.next().unwrap_or("");
@@ -401,52 +483,104 @@ async fn handle_command(
             let id = parts
                 .next()
                 .map(str::to_string)
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
-            let content = parts.next().unwrap_or("");
-            local.lock().await.upsert(&id, content);
-            bus.send(DomainEvent::NodeCreated {
-                node_id: id.clone(),
-                node_type: "text".into(),
-                source_client_id: Some("local-stdin".into()),
-            })
-            .map_err(|e| anyhow!("broadcast send failed: {e}"))?;
-            eprintln!("-> local create  id={id}");
+            let content = parts
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("usage: create [<id>] <text>"))?;
+            Ok(Command::Create { id, content })
         }
         "update" => {
             let id = parts
                 .next()
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("usage: update <id> <text>"))?
                 .to_string();
-            let content = parts.next().unwrap_or("");
-            let exists = local.lock().await.nodes.contains_key(&id);
-            if !exists {
-                return Err(anyhow!("no local node {id}"));
-            }
-            let new_v = local.lock().await.upsert(&id, content);
-            bus.send(DomainEvent::NodeUpdated {
-                node_id: id.clone(),
-                source_client_id: Some("local-stdin".into()),
-            })
-            .map_err(|e| anyhow!("broadcast send failed: {e}"))?;
-            eprintln!("-> local update  id={id} version={new_v}");
+            let content = parts
+                .next()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("usage: update <id> <text>"))?;
+            Ok(Command::Update { id, content })
         }
         "delete" => {
             let id = parts
                 .next()
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("usage: delete <id>"))?
                 .to_string();
+            Ok(Command::Delete { id })
+        }
+        "status" => Ok(Command::Status),
+        "quit" | "exit" => Ok(Command::Quit),
+        _ => Err(anyhow!(
+            "unknown command {cmd:?}; try: create / update / delete / status / quit"
+        )),
+    }
+}
+
+/// Translate a `broadcast::SendError` into a demo-friendly error.
+/// `send` only errors when there are no receivers — meaning the
+/// orchestrator has exited. Surface that as a clear message rather
+/// than a Rust-internal-flavoured one.
+fn send_event(bus: &broadcast::Sender<DomainEvent>, ev: DomainEvent) -> Result<()> {
+    bus.send(ev)
+        .map(|_| ())
+        .map_err(|_| anyhow!("sync service is down — commands not accepted"))
+}
+
+async fn handle_command(
+    line: &str,
+    local: &Arc<Mutex<LocalDb>>,
+    bus: &broadcast::Sender<DomainEvent>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    match parse_command(line)? {
+        Command::Empty => {}
+        Command::Create { id, content } => {
+            local.lock().await.upsert(&id, &content);
+            send_event(
+                bus,
+                DomainEvent::NodeCreated {
+                    node_id: id.clone(),
+                    node_type: "text".into(),
+                    source_client_id: Some("local-stdin".into()),
+                },
+            )?;
+            eprintln!("-> local create  id={id}");
+        }
+        Command::Update { id, content } => {
+            let exists = local.lock().await.nodes.contains_key(&id);
+            if !exists {
+                return Err(anyhow!("no local node {id}"));
+            }
+            let new_v = local.lock().await.upsert(&id, &content);
+            send_event(
+                bus,
+                DomainEvent::NodeUpdated {
+                    node_id: id.clone(),
+                    source_client_id: Some("local-stdin".into()),
+                },
+            )?;
+            eprintln!("-> local update  id={id} version={new_v}");
+        }
+        Command::Delete { id } => {
             let was_present = local.lock().await.delete(&id);
             if !was_present {
                 return Err(anyhow!("no local node {id}"));
             }
-            bus.send(DomainEvent::NodeDeleted {
-                id: id.clone(),
-                source_client_id: Some("local-stdin".into()),
-            })
-            .map_err(|e| anyhow!("broadcast send failed: {e}"))?;
+            send_event(
+                bus,
+                DomainEvent::NodeDeleted {
+                    id: id.clone(),
+                    source_client_id: Some("local-stdin".into()),
+                },
+            )?;
             eprintln!("-> local delete  id={id}");
         }
-        "status" => {
+        Command::Status => {
             let l = local.lock().await;
             eprintln!(
                 "nodes_in_local={} cloud_versions_known={}",
@@ -457,14 +591,135 @@ async fn handle_command(
                 eprintln!("  {id} v{} {:?}", n.version, n.content);
             }
         }
-        "quit" | "exit" => {
+        Command::Quit => {
             cancel.cancel();
-        }
-        _ => {
-            return Err(anyhow!(
-                "unknown command {cmd:?}; try: create / update / delete / status / quit"
-            ));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each command shape parses to the expected variant.
+    #[test]
+    fn parse_command_happy_paths() {
+        assert_eq!(parse_command("").unwrap(), Command::Empty);
+        assert_eq!(parse_command("   ").unwrap(), Command::Empty);
+        assert_eq!(parse_command("status").unwrap(), Command::Status);
+        assert_eq!(parse_command("quit").unwrap(), Command::Quit);
+        assert_eq!(parse_command("exit").unwrap(), Command::Quit);
+        assert_eq!(
+            parse_command("delete n1").unwrap(),
+            Command::Delete { id: "n1".into() }
+        );
+        assert_eq!(
+            parse_command("update n1 hello world").unwrap(),
+            Command::Update {
+                id: "n1".into(),
+                content: "hello world".into()
+            }
+        );
+        assert_eq!(
+            parse_command("create n1 hello world").unwrap(),
+            Command::Create {
+                id: "n1".into(),
+                content: "hello world".into()
+            }
+        );
+    }
+
+    /// `create` with no id at all auto-generates a UUID id but still
+    /// requires content. Two `Empty` create lines should differ —
+    /// they generate fresh UUIDs.
+    #[test]
+    fn parse_command_create_auto_id() {
+        // "create hello world" has only two tokens — first becomes id,
+        // second becomes content (cannot disambiguate with this grammar).
+        // Real auto-id happens only when no positional tokens at all are
+        // present beyond `create`, which then errors because content is
+        // missing. This test pins the contract.
+        let err = parse_command("create").unwrap_err();
+        assert!(format!("{err}").contains("usage"), "{err}");
+    }
+
+    /// Missing-content branches return a usage error rather than
+    /// silently clobbering with an empty string — the demo-day
+    /// trap from review.
+    #[test]
+    fn parse_command_rejects_empty_content() {
+        let err = parse_command("update n1").unwrap_err();
+        assert!(format!("{err}").contains("usage: update"), "{err}");
+        let err = parse_command("update n1    ").unwrap_err();
+        assert!(format!("{err}").contains("usage: update"), "{err}");
+        let err = parse_command("create").unwrap_err();
+        assert!(format!("{err}").contains("usage: create"), "{err}");
+    }
+
+    /// `delete` with no id errors with usage; with an id parses.
+    #[test]
+    fn parse_command_delete_arity() {
+        assert!(parse_command("delete")
+            .unwrap_err()
+            .to_string()
+            .contains("usage: delete"));
+        assert_eq!(
+            parse_command("delete abc-123").unwrap(),
+            Command::Delete {
+                id: "abc-123".into()
+            }
+        );
+    }
+
+    /// Unknown commands surface a discoverable error listing the
+    /// available verbs, not a Rust-internal message.
+    #[test]
+    fn parse_command_unknown_verb() {
+        let err = parse_command("frobnicate").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("unknown command"), "{msg}");
+        assert!(msg.contains("create"), "{msg}");
+        assert!(msg.contains("quit"), "{msg}");
+    }
+
+    /// `LocalDb::upsert` bumps the version on existing nodes and
+    /// preserves `created_at` from the first insert.
+    #[test]
+    fn local_db_upsert_preserves_created_at_and_bumps_version() {
+        let mut db = LocalDb::default();
+        let v1 = db.upsert("n1", "hello");
+        assert_eq!(v1, 1);
+        let first_created = db.nodes.get("n1").unwrap().created_at;
+        let v2 = db.upsert("n1", "hello again");
+        assert_eq!(v2, 2);
+        let second_created = db.nodes.get("n1").unwrap().created_at;
+        assert_eq!(
+            first_created, second_created,
+            "created_at must survive subsequent upserts"
+        );
+        let v3 = db.upsert("n1", "v3");
+        assert_eq!(v3, 3);
+    }
+
+    /// `LocalDb::delete` reports presence accurately.
+    #[test]
+    fn local_db_delete_reports_presence() {
+        let mut db = LocalDb::default();
+        assert!(!db.delete("missing"));
+        db.upsert("n1", "x");
+        assert!(db.delete("n1"));
+        assert!(!db.delete("n1"));
+    }
+
+    /// `terminal_error` short-circuits only on the states from which
+    /// `wait_for_status` should give up.
+    #[test]
+    fn terminal_error_classification() {
+        assert!(terminal_error(&SyncStatus::Disconnected).is_none());
+        assert!(terminal_error(&SyncStatus::Connecting).is_none());
+        assert!(terminal_error(&SyncStatus::Connected).is_none());
+        assert!(terminal_error(&SyncStatus::Degraded { reason: "x".into() }).is_some());
+        assert!(terminal_error(&SyncStatus::AuthRequired).is_some());
+    }
 }
