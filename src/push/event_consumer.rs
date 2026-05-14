@@ -29,7 +29,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::echo::EchoGuard;
+use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::cloud_writer::{CloudWriter, WriteOutcome};
 use crate::push::stamped_node::StampedNode;
 
@@ -59,7 +59,12 @@ pub struct EventConsumer<F, Fut> {
     writer: CloudWriter,
     fetch_stamped: F,
     cancel: CancellationToken,
-    _phantom: std::marker::PhantomData<Fut>,
+    // `fn() -> Fut` rather than `Fut` directly so the consumer is
+    // Send + Sync regardless of whether `Fut` is — `Fut` is only ever
+    // a return-type witness here, never stored. Lets the orchestrator
+    // (#15) spawn `EventConsumer::run` via `tokio::spawn` without
+    // forcing every closure return type to be Sync.
+    _phantom: std::marker::PhantomData<fn() -> Fut>,
 }
 
 impl<F, Fut> EventConsumer<F, Fut>
@@ -184,7 +189,7 @@ where
         // (node_id, version). If the version we're about to push
         // matches a recent local-write echo, we're about to push our
         // own pull-applied write — skip.
-        let new_version_u64 = stamped.version().max(0) as u64;
+        let new_version_u64 = cloud_version_for_echo(stamped.version(), &node_id);
         if self.echo.is_local_echo(&node_id, new_version_u64) {
             debug!(
                 node_id,
