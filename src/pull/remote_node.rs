@@ -6,7 +6,6 @@
 //! closure — it produces a [`nodespace_core::Node`] with the same
 //! fields the local DB stores.
 
-use chrono::{DateTime, Utc};
 use nodespace_core::Node;
 use serde::Deserialize;
 use surrealdb::types::SurrealValue;
@@ -69,8 +68,8 @@ impl RemoteNode {
             node_type: self.node_type.clone(),
             content: self.content.clone(),
             version: self.version,
-            created_at: dt(&self.created_at),
-            modified_at: dt(&self.modified_at),
+            created_at: self.created_at.into_inner(),
+            modified_at: self.modified_at.into_inner(),
             properties: self.properties.clone(),
             mentions: vec![],
             mentioned_in: vec![],
@@ -81,13 +80,10 @@ impl RemoteNode {
     }
 }
 
-fn dt(d: &surrealdb_types::Datetime) -> DateTime<Utc> {
-    (*d).into_inner()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use surrealdb_types::{Datetime, RecordId};
 
     fn fake_remote(key: &str, version: i64, tags: Vec<&str>) -> RemoteNode {

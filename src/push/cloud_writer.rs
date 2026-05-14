@@ -24,7 +24,7 @@ use surrealdb::types::SurrealValue;
 use surrealdb::Surreal;
 use tracing::{debug, info, warn};
 
-use crate::echo::EchoGuard;
+use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::stamped_node::StampedNode;
 
 /// Outcome of a single cloud write.
@@ -86,24 +86,6 @@ fn validate_update_versions(
         ));
     }
     Ok(())
-}
-
-/// Convert a cloud `version` (i64 from the schema) to the `u64` shape
-/// [`EchoGuard`] uses. The schema guarantees `version >= 1`, so a
-/// negative value coming back is a corruption signal — we log a
-/// warning and fall back to 0 rather than silently flooring.
-fn cloud_version_for_echo(version: i64, node_id: &str) -> u64 {
-    match u64::try_from(version) {
-        Ok(v) => v,
-        Err(_) => {
-            warn!(
-                node_id,
-                version,
-                "cloud returned negative version — schema invariant violated, recording 0 in echo guard"
-            );
-            0
-        }
-    }
 }
 
 /// Minimal shape we deserialize out of `RETURN AFTER` to extract the
@@ -525,18 +507,6 @@ mod tests {
         assert!(msg.contains("abc-123"), "{msg}");
         assert!(msg.contains('2'), "{msg}");
         assert!(msg.contains('5'), "{msg}");
-    }
-
-    /// `cloud_version_for_echo` floors negative versions to 0 (and
-    /// warns) rather than wrapping into u64 max. The schema invariant
-    /// is `version >= 1`, so a negative value would be cloud-side
-    /// corruption — we want a 0 in the echo cache, not 2^63.
-    #[test]
-    fn cloud_version_for_echo_floors_negative_to_zero() {
-        assert_eq!(cloud_version_for_echo(-1, "n1"), 0);
-        assert_eq!(cloud_version_for_echo(0, "n1"), 0);
-        assert_eq!(cloud_version_for_echo(1, "n1"), 1);
-        assert_eq!(cloud_version_for_echo(i64::MAX, "n1"), i64::MAX as u64);
     }
 
     /// `parse_thing` checks both the table prefix and the colon
