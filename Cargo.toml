@@ -27,6 +27,13 @@ required-features = ["dev-auth"]
 name = "13_pull_smoke"
 required-features = ["dev-auth"]
 
+# Smoke example for #15 — full CloudSyncService orchestration:
+# two clients, each running their own CloudSyncService with push +
+# pull wired through the orchestrator. Requires `dev-auth`.
+[[example]]
+name = "15_orchestrator_smoke"
+required-features = ["dev-auth"]
+
 [features]
 default = []
 # Enables `src/auth/dev.rs` — direct SurrealDB signup/signin against the

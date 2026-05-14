@@ -59,7 +59,12 @@ pub struct EventConsumer<F, Fut> {
     writer: CloudWriter,
     fetch_stamped: F,
     cancel: CancellationToken,
-    _phantom: std::marker::PhantomData<Fut>,
+    // `fn() -> Fut` rather than `Fut` directly so the consumer is
+    // Send + Sync regardless of whether `Fut` is — `Fut` is only ever
+    // a return-type witness here, never stored. Lets the orchestrator
+    // (#15) spawn `EventConsumer::run` via `tokio::spawn` without
+    // forcing every closure return type to be Sync.
+    _phantom: std::marker::PhantomData<fn() -> Fut>,
 }
 
 impl<F, Fut> EventConsumer<F, Fut>

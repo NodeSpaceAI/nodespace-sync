@@ -23,3 +23,5 @@ pub mod pull;
 pub mod push;
 pub mod state;
 pub mod sync_service;
+
+pub use sync_service::{CloudSyncConfig, CloudSyncService, SyncStatus};
