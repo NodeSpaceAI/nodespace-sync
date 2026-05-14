@@ -21,6 +21,12 @@ required-features = ["dev-auth"]
 name = "12_push_smoke"
 required-features = ["dev-auth"]
 
+# Smoke example for #13 — pull path: two clients, LIVE SELECT,
+# echo-gate roundtrip. Requires `dev-auth` for the signin helper.
+[[example]]
+name = "13_pull_smoke"
+required-features = ["dev-auth"]
+
 [features]
 default = []
 # Enables `src/auth/dev.rs` — direct SurrealDB signup/signin against the
@@ -69,8 +75,8 @@ uuid = { version = "1", features = ["v4"] }
 rand = "0.8"
 tempfile = "3"
 
+# Stream consumption (pull-path LIVE SELECT loop)
+futures = "0.3"
+
 [dev-dependencies]
 tokio-test = "0.4"
-
-# Used by examples/19_*.rs (#19 cloud validation).
-futures = "0.3"

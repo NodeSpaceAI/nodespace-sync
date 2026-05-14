@@ -19,6 +19,30 @@
 
 use moka::sync::Cache;
 use std::time::Duration;
+use tracing::warn;
+
+/// Convert a cloud `version` (`i64` from the schema) into the `u64`
+/// shape the echo cache uses. The cloud `node` schema guarantees
+/// `version: int DEFAULT 1` — a negative value coming back is a
+/// corruption signal worth surfacing, not silently flooring. We log a
+/// warning and fall back to 0 so the cache write doesn't wrap into
+/// `u64::MAX`.
+///
+/// Shared between the push (CloudWriter) and pull (EventProcessor)
+/// paths so the boundary translation is single-sourced.
+pub fn cloud_version_for_echo(version: i64, node_id: &str) -> u64 {
+    match u64::try_from(version) {
+        Ok(v) => v,
+        Err(_) => {
+            warn!(
+                node_id,
+                version,
+                "cloud returned negative version — schema invariant violated, recording 0 in echo guard"
+            );
+            0
+        }
+    }
+}
 
 /// Source client ID the sync service uses for all local writes.
 ///
@@ -196,6 +220,21 @@ impl Default for EchoGuard {
 mod tests {
     use super::*;
     use std::thread;
+
+    // ── cloud_version_for_echo ────────────────────────────────────────────────
+
+    /// `cloud_version_for_echo` floors negative versions to 0 (and
+    /// warns) rather than wrapping into `u64::MAX`. The schema invariant
+    /// is `version >= 1`, so a negative value would be cloud-side
+    /// corruption — we want a 0 in the echo cache, not 2^63.
+    #[test]
+    fn cloud_version_for_echo_floors_negative_to_zero() {
+        assert_eq!(cloud_version_for_echo(-1, "n1"), 0);
+        assert_eq!(cloud_version_for_echo(i64::MIN, "n1"), 0);
+        assert_eq!(cloud_version_for_echo(0, "n1"), 0);
+        assert_eq!(cloud_version_for_echo(1, "n1"), 1);
+        assert_eq!(cloud_version_for_echo(i64::MAX, "n1"), i64::MAX as u64);
+    }
 
     // ── Layer 1: is_own_event ─────────────────────────────────────────────────
 
