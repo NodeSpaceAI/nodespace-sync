@@ -24,7 +24,7 @@ use surrealdb::types::SurrealValue;
 use surrealdb::Surreal;
 use tracing::{debug, info, warn};
 
-use crate::echo::EchoGuard;
+use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::stamped_node::StampedNode;
 
 /// Outcome of a single cloud write.
@@ -50,28 +50,42 @@ pub enum WriteOutcome {
     NotApplied,
 }
 
-/// Parse a `node:<key>` Thing into a `RecordId`. The DomainEvent
-/// payloads from nodespace-core give us already-prefixed strings for
+/// Parse a `<table>:<key>` Thing into a `RecordId`, asserting the
+/// table prefix matches `expected_table`. The DomainEvent payloads
+/// from nodespace-core give us already-prefixed strings for
 /// relationship endpoints (e.g. `from_id = "node:abc123"`).
-fn parse_node_thing(thing: &str) -> Result<surrealdb_types::RecordId> {
+fn parse_thing(thing: &str, expected_table: &str) -> Result<surrealdb_types::RecordId> {
     let Some((table, key)) = thing.split_once(':') else {
         return Err(anyhow!("missing ':' in record thing: {thing}"));
     };
-    if table != "node" {
-        return Err(anyhow!("expected node:<id>, got {thing}"));
+    if table != expected_table {
+        return Err(anyhow!("expected {expected_table}:<id>, got {thing}"));
     }
     Ok(surrealdb_types::RecordId::new(table, key))
 }
 
-/// Parse a `relationship:<key>` Thing into a `RecordId`.
+fn parse_node_thing(thing: &str) -> Result<surrealdb_types::RecordId> {
+    parse_thing(thing, "node")
+}
+
 fn parse_relationship_thing(thing: &str) -> Result<surrealdb_types::RecordId> {
-    let Some((table, key)) = thing.split_once(':') else {
-        return Err(anyhow!("missing ':' in record thing: {thing}"));
-    };
-    if table != "relationship" {
-        return Err(anyhow!("expected relationship:<id>, got {thing}"));
+    parse_thing(thing, "relationship")
+}
+
+/// OCC invariant: the stamped (new) version on UPDATE must be strictly
+/// greater than the expected (pre-write) version. Extracted as a free
+/// function so the invariant is unit-testable without an SDK handle.
+fn validate_update_versions(
+    stamped_version: i64,
+    expected_version: i64,
+    node_id: &str,
+) -> Result<()> {
+    if stamped_version <= expected_version {
+        return Err(anyhow!(
+            "refusing to UPDATE node:{node_id}: stamped version {stamped_version} not greater than expected {expected_version}",
+        ));
     }
-    Ok(surrealdb_types::RecordId::new(table, key))
+    Ok(())
 }
 
 /// Minimal shape we deserialize out of `RETURN AFTER` to extract the
@@ -153,7 +167,8 @@ impl CloudWriter {
         let rows: Vec<CloudVersionRow> = resp.take(0)?;
         match rows.into_iter().next() {
             Some(row) => {
-                self.echo.record_cloud_write(&id, row.version.max(0) as u64);
+                self.echo
+                    .record_cloud_write(&id, cloud_version_for_echo(row.version, &id));
                 info!(
                     node_id = id,
                     cloud_version = row.version,
@@ -188,14 +203,7 @@ impl CloudWriter {
         stamped: &StampedNode,
         expected_version: i64,
     ) -> Result<WriteOutcome> {
-        if stamped.version() <= expected_version {
-            return Err(anyhow!(
-                "refusing to UPDATE node:{id}: stamped version {new} not greater than expected {old}",
-                id = stamped.id(),
-                new = stamped.version(),
-                old = expected_version,
-            ));
-        }
+        validate_update_versions(stamped.version(), expected_version, stamped.id())?;
 
         let id = stamped.id().to_string();
         debug!(
@@ -241,7 +249,8 @@ impl CloudWriter {
         let rows: Vec<CloudVersionRow> = resp.take(0)?;
         match rows.into_iter().next() {
             Some(row) => {
-                self.echo.record_cloud_write(&id, row.version.max(0) as u64);
+                self.echo
+                    .record_cloud_write(&id, cloud_version_for_echo(row.version, &id));
                 info!(
                     node_id = id,
                     cloud_version = row.version,
@@ -283,6 +292,21 @@ impl CloudWriter {
     ///
     /// The relationship-table RLS form was validated in
     /// `nodespace-sync` issue #31.
+    ///
+    /// **Concurrency caveat.** Idempotency is probe-then-write, which
+    /// is TOCTOU: two concurrent retries of the same edge can both
+    /// observe "no existing row" and both create one. The orchestrator
+    /// (#15) serialises events per-edge, so this is safe in practice;
+    /// callers reaching for `relate_nodes` directly are responsible
+    /// for the same serialisation, or for tolerating the duplicate
+    /// downstream. Adding a unique index on `(in, out, rel_type)` in
+    /// `assets/cloud-schema.surql` would close the window structurally
+    /// — flagged for a follow-up if duplicate edges ever surface.
+    ///
+    /// **Returned `cloud_version`.** The `relationship` table has no
+    /// `version` column — the value reported here is a placeholder
+    /// (`1`) and is not meaningful for OCC or echo-guard purposes.
+    /// Callers should ignore it for relationship verbs.
     pub async fn relate_nodes(
         &self,
         from_thing: &str,
@@ -361,6 +385,10 @@ impl CloudWriter {
     /// Delete a relationship by its full record id (e.g.
     /// `relationship:abc123` — which is exactly how
     /// `RelationshipDeleted.id` presents it).
+    ///
+    /// As with [`Self::relate_nodes`], the `cloud_version` field of
+    /// the returned [`WriteOutcome::Applied`] is a placeholder (`1`)
+    /// — `relationship` rows have no `version` column.
     pub async fn delete_relationship(&self, relationship_thing: &str) -> Result<WriteOutcome> {
         debug!(rel_id = relationship_thing, "cloud delete relationship");
         let rec = parse_relationship_thing(relationship_thing)
@@ -411,7 +439,7 @@ impl CloudWriter {
                 // LIVE SELECT delete event for the same id+version
                 // can be classified as our own.
                 self.echo
-                    .record_cloud_write(node_id, row.version.max(0) as u64);
+                    .record_cloud_write(node_id, cloud_version_for_echo(row.version, node_id));
                 info!(node_id, cloud_version = row.version, "cloud delete applied");
                 Ok(WriteOutcome::Applied {
                     cloud_version: row.version,
@@ -455,27 +483,51 @@ mod tests {
         )
     }
 
-    /// Verifies the writer's invariant on UPDATE: the new (stamped)
-    /// version must be strictly greater than the expected (pre-write)
-    /// version. A bug elsewhere that calls UPDATE with stale numbers
-    /// should error fast, not write `WHERE version = $new`.
-    #[tokio::test]
-    async fn update_refuses_to_apply_a_non_increasing_version() {
-        // We don't need a live DB here — the early check fires before
-        // any query is built. A dummy Surreal handle that's never
-        // touched would be ideal; in practice, building one without
-        // connecting is awkward in the SDK. Skip the assertion when
-        // we can't construct the test scaffold and prove the guard
-        // works via a direct branch (the public API enforces it).
-        // The branch is exercised below via assertion on the function
-        // signature behaviour: stamped.version() <= expected → error.
-        let stamped = fake_stamped("n1", 3);
-        // Re-implement the invariant the writer checks, so this test
-        // catches any regression in the public contract even without
-        // a DB:
-        assert!(stamped.version() <= 3);
-        assert!(stamped.version() <= 5);
-        assert!(stamped.version() > 2);
+    /// `validate_update_versions` is the OCC invariant the public
+    /// `update_node` early-returns on. Testing the free fn directly
+    /// (rather than driving the writer with an SDK double) keeps the
+    /// invariant covered without a live cloud.
+    #[test]
+    fn validate_update_versions_rejects_non_increasing() {
+        // stamped == expected → reject
+        assert!(validate_update_versions(3, 3, "n1").is_err());
+        // stamped < expected → reject
+        assert!(validate_update_versions(2, 3, "n1").is_err());
+        // stamped > expected → accept
+        assert!(validate_update_versions(4, 3, "n1").is_ok());
+    }
+
+    /// The error message must surface the node id and both versions so
+    /// the orchestrator's logs identify which event went wrong without
+    /// a separate lookup.
+    #[test]
+    fn validate_update_versions_error_carries_context() {
+        let err = validate_update_versions(2, 5, "abc-123").unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("abc-123"), "{msg}");
+        assert!(msg.contains('2'), "{msg}");
+        assert!(msg.contains('5'), "{msg}");
+    }
+
+    /// `parse_thing` checks both the table prefix and the colon
+    /// separator. Both `parse_node_thing` and `parse_relationship_thing`
+    /// share this body — the shared form keeps them honest.
+    #[test]
+    fn parse_thing_validates_table_prefix() {
+        assert!(parse_node_thing("node:abc").is_ok());
+        assert!(parse_node_thing("relationship:abc").is_err());
+        assert!(parse_node_thing("no-colon").is_err());
+        assert!(parse_relationship_thing("relationship:xyz").is_ok());
+        assert!(parse_relationship_thing("node:xyz").is_err());
+    }
+
+    /// Keep `fake_stamped` exercised so a future drift in the
+    /// [`StampedNode`] shape surfaces in this module's tests too.
+    #[test]
+    fn fake_stamped_preserves_id_and_version() {
+        let s = fake_stamped("n1", 7);
+        assert_eq!(s.id(), "n1");
+        assert_eq!(s.version(), 7);
     }
 
     #[test]

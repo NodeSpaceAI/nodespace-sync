@@ -25,7 +25,7 @@ use surrealdb::types::Action;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::echo::EchoGuard;
+use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::pull::remote_node::RemoteNode;
 
 /// Distilled view of a LIVE SELECT notification.
@@ -54,16 +54,14 @@ pub enum RemoteChange {
 }
 
 impl RemoteChange {
-    pub fn id(&self) -> &str {
+    /// Bare key portion of the record id (e.g. `"abc123"` for
+    /// `node:abc123`). For `Upsert`, delegates to
+    /// [`RemoteNode::key`] so both call sites use the same single
+    /// source of truth for non-String key variants.
+    pub fn id(&self) -> String {
         match self {
-            RemoteChange::Upsert { node, .. } => match &node.id.key {
-                surrealdb_types::RecordIdKey::String(s) => s.as_str(),
-                // RemoteNode::key() handles non-string keys defensively
-                // in unit tests; in practice cloud-bootstrap DDL puts
-                // string keys in `node`.
-                _ => "",
-            },
-            RemoteChange::Delete { id, .. } => id,
+            RemoteChange::Upsert { node, .. } => node.key(),
+            RemoteChange::Delete { id, .. } => id.clone(),
         }
     }
 
@@ -80,6 +78,13 @@ impl RemoteChange {
 /// Boxed Future return so the trait object stays object-safe and the
 /// orchestrator can wire it in with any concrete closure type that
 /// satisfies the bound.
+///
+/// **Lifetime note.** The boxed future borrows from `&self` (the `'_`
+/// elided lifetime). [`EventProcessor`] owns the closure and `await`s
+/// each future to completion inside [`EventProcessor::run`] before
+/// fetching the next event, so this is safe in normal use. Callers
+/// that try to spawn the future detached (e.g. `tokio::spawn(apply.
+/// apply(change))`) will hit a lifetime error — by design.
 pub trait ApplyRemote: Send + Sync + 'static {
     fn apply(
         &self,
@@ -124,7 +129,16 @@ impl<A: ApplyRemote> EventProcessor<A> {
         }
     }
 
-    /// Run until `cancel` fires or the LIVE stream terminates.
+    /// Run until `cancel` fires, a `KILLED` notification arrives, or
+    /// the LIVE stream terminates.
+    ///
+    /// **Drain semantics.** `biased` orders the `select!` so the
+    /// cancel branch wins when both arms are ready; the in-flight
+    /// `handle_notification` future (the one currently `await`ing)
+    /// runs to completion, but notifications already buffered inside
+    /// the SDK stream are not drained on cancel. If "stop now"
+    /// behaviour ever needs to change to "drain then stop", the loop
+    /// shape would need to change too.
     pub async fn run(mut self) {
         info!("pull event processor started");
         loop {
@@ -137,6 +151,16 @@ impl<A: ApplyRemote> EventProcessor<A> {
                 ev = self.stream.next() => {
                     match ev {
                         Some(Ok(notification)) => {
+                            // Treat KILLED as terminal: stream may emit
+                            // a stale event after, but the LIVE query
+                            // is gone — let the orchestrator's
+                            // resubscribe path (#14/#15) take over
+                            // deterministically rather than spin on
+                            // race-stragglers.
+                            if matches!(notification.action, Action::Killed) {
+                                info!("pull live select KILLED — stopping processor");
+                                return;
+                            }
                             if let Err(e) = self.handle_notification(notification).await {
                                 error!(error = %e, "pull event handler returned an error");
                             }
@@ -168,64 +192,217 @@ impl<A: ApplyRemote> EventProcessor<A> {
         &self,
         notification: surrealdb::Notification<RemoteNode>,
     ) -> Result<()> {
-        let change = match notification.action {
-            Action::Create | Action::Update => {
-                let cloud_version = notification.data.version;
-                RemoteChange::Upsert {
-                    node: Box::new(notification.data),
-                    cloud_version,
-                }
-            }
-            Action::Delete => {
-                let id = notification.data.key();
-                let cloud_version = notification.data.version;
-                RemoteChange::Delete { id, cloud_version }
-            }
-            Action::Killed => {
-                // Live query was killed server-side (e.g. session
-                // ended). The stream will close shortly after this.
-                debug!("pull: LIVE query KILLED notification");
-                return Ok(());
-            }
-        };
+        dispatch_notification(notification, &self.echo, &self.apply).await
+    }
+}
 
-        let id = change.id().to_string();
-        let cloud_version = change.cloud_version();
-        let version_u64 = cloud_version.max(0) as u64;
+/// Dispatch a single notification: classify into a [`RemoteChange`],
+/// run the L2 cloud-echo gate, and (if surviving) hand it to the apply
+/// closure.
+///
+/// Extracted from [`EventProcessor::handle_notification`] as a free fn
+/// so the dispatch decision tree (action classification, echo-gate
+/// skip, apply call) can be unit-tested without a real
+/// `Stream<Vec<RemoteNode>>` — the test driver only needs an
+/// [`EchoGuard`] and an [`ApplyRemote`].
+async fn dispatch_notification<A: ApplyRemote>(
+    notification: surrealdb::Notification<RemoteNode>,
+    echo: &EchoGuard,
+    apply: &A,
+) -> Result<()> {
+    dispatch_action(notification.action, notification.data, echo, apply).await
+}
 
-        // L2 echo gate. The cloud_written cache (populated by
-        // `CloudWriter::create_node` / `update_node`) remembers
-        // (node_id, version) for every push we sent. If this LIVE
-        // notification matches one of them, it's the echo of our own
-        // write — skip.
-        if self.echo.should_skip_live_select(&id, version_u64) {
-            debug!(
-                node_id = %id,
+/// Inner half of [`dispatch_notification`] — takes the unpacked
+/// `(action, data)` pair so unit tests can drive it without
+/// constructing a non-exhaustive `surrealdb::Notification`.
+async fn dispatch_action<A: ApplyRemote>(
+    action: Action,
+    data: RemoteNode,
+    echo: &EchoGuard,
+    apply: &A,
+) -> Result<()> {
+    let change = match action {
+        Action::Create | Action::Update => {
+            let cloud_version = data.version;
+            RemoteChange::Upsert {
+                node: Box::new(data),
                 cloud_version,
-                "skip: L2 cloud-echo cache hit"
-            );
+            }
+        }
+        Action::Delete => {
+            let id = data.key();
+            let cloud_version = data.version;
+            RemoteChange::Delete { id, cloud_version }
+        }
+        Action::Killed => {
+            // KILLED is handled at the `run()` level (treated as
+            // terminal). If dispatch is called directly with a
+            // KILLED action (e.g. from a unit test), no-op rather
+            // than dispatching.
+            debug!("pull: dispatch received KILLED — no-op");
             return Ok(());
         }
+    };
 
+    let id = change.id();
+    let cloud_version = change.cloud_version();
+    let version_u64 = cloud_version_for_echo(cloud_version, &id);
+
+    // L2 echo gate. The cloud_written cache (populated by
+    // `CloudWriter::create_node` / `update_node`) remembers
+    // (node_id, version) for every push we sent. If this LIVE
+    // notification matches one of them, it's the echo of our own
+    // write — skip.
+    if echo.should_skip_live_select(&id, version_u64) {
         debug!(
             node_id = %id,
             cloud_version,
-            action = ?notification.action,
-            "pull: applying remote change"
+            "skip: L2 cloud-echo cache hit"
         );
-        self.apply.apply(change).await
+        return Ok(());
     }
+
+    debug!(
+        node_id = %id,
+        cloud_version,
+        action = ?action,
+        "pull: applying remote change"
+    );
+    apply.apply(change).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pull::remote_node::RemoteNode;
+    use std::sync::Mutex as StdMutex;
 
-    /// L2 echo gate filters out a (node_id, version) pair that the
-    /// echo guard already saw as a cloud-write. This is the pull-side
-    /// invariant — without it, our own pushes round-trip and the
-    /// orchestrator double-applies them.
+    fn fake_remote(key: &str, version: i64) -> RemoteNode {
+        use chrono::Utc;
+        RemoteNode {
+            id: surrealdb_types::RecordId::new("node", key),
+            node_type: "text".into(),
+            content: "hello".into(),
+            properties: serde_json::json!({}),
+            title: None,
+            lifecycle_status: "active".into(),
+            access_tags: vec!["col:demo".into()],
+            version,
+            created_at: surrealdb_types::Datetime::from(Utc::now()),
+            modified_at: surrealdb_types::Datetime::from(Utc::now()),
+            sync_seq: 0,
+        }
+    }
+
+    type ApplyLog = Arc<StdMutex<Vec<RemoteChange>>>;
+    type ApplyFuture = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+    type CountingApply = Box<dyn Fn(RemoteChange) -> ApplyFuture + Send + Sync + 'static>;
+
+    /// Counting apply closure: records every dispatched change into
+    /// a shared `Vec` so tests can assert on what `dispatch_action`
+    /// actually forwarded (or didn't).
+    fn counting_apply() -> (ApplyLog, CountingApply) {
+        let log: ApplyLog = Arc::new(StdMutex::new(Vec::new()));
+        let log_for_closure = log.clone();
+        let apply: CountingApply = Box::new(move |change: RemoteChange| {
+            let log = log_for_closure.clone();
+            Box::pin(async move {
+                log.lock().unwrap().push(change);
+                Ok(())
+            }) as ApplyFuture
+        });
+        (log, apply)
+    }
+
+    /// L2 echo gate filters out a (node_id, version) pair the echo
+    /// guard already saw as a cloud-write. This asserts the
+    /// *integration*: `dispatch_action` consults the echo guard and
+    /// does NOT call the apply closure when the gate fires. Without
+    /// this, our own pushes round-trip and the orchestrator
+    /// double-applies — the single most load-bearing invariant in
+    /// this module.
+    #[tokio::test]
+    async fn dispatch_skips_known_push_echo() {
+        let echo = EchoGuard::new();
+        echo.record_cloud_write("n1", 3);
+        let (log, apply) = counting_apply();
+
+        dispatch_action(Action::Update, fake_remote("n1", 3), &echo, &apply)
+            .await
+            .unwrap();
+
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "echo gate must skip — apply was called for an echoed push"
+        );
+    }
+
+    /// Inverse: a notification for a node the echo guard has NOT seen
+    /// must reach the apply closure. Together with `dispatch_skips_…`
+    /// this is the regression net for the gate.
+    #[tokio::test]
+    async fn dispatch_forwards_genuine_remote_change() {
+        let echo = EchoGuard::new();
+        let (log, apply) = counting_apply();
+
+        dispatch_action(Action::Create, fake_remote("n2", 1), &echo, &apply)
+            .await
+            .unwrap();
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "genuine event should reach apply");
+        match &log[0] {
+            RemoteChange::Upsert {
+                node,
+                cloud_version,
+            } => {
+                assert_eq!(node.key(), "n2");
+                assert_eq!(*cloud_version, 1_i64);
+            }
+            other => panic!("expected Upsert, got {other:?}"),
+        }
+    }
+
+    /// `Action::Delete` produces a `RemoteChange::Delete` carrying the
+    /// bare key, not the prefixed thing.
+    #[tokio::test]
+    async fn dispatch_classifies_delete_action() {
+        let echo = EchoGuard::new();
+        let (log, apply) = counting_apply();
+
+        dispatch_action(Action::Delete, fake_remote("n3", 2), &echo, &apply)
+            .await
+            .unwrap();
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        match &log[0] {
+            RemoteChange::Delete { id, cloud_version } => {
+                assert_eq!(id, "n3");
+                assert_eq!(*cloud_version, 2_i64);
+            }
+            other => panic!("expected Delete, got {other:?}"),
+        }
+    }
+
+    /// `Action::Killed` is treated as a no-op at the dispatch level
+    /// (the `run()` loop is what stops on KILLED).
+    #[tokio::test]
+    async fn dispatch_killed_is_noop() {
+        let echo = EchoGuard::new();
+        let (log, apply) = counting_apply();
+
+        dispatch_action(Action::Killed, fake_remote("n4", 1), &echo, &apply)
+            .await
+            .unwrap();
+
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// Echo guard's `should_skip_live_select` is the building block
+    /// the gate test above exercises — kept as a direct unit test so
+    /// a guard-side regression is localized.
     #[test]
     fn cloud_echo_gate_skips_known_push() {
         let guard = EchoGuard::new();
