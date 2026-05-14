@@ -67,11 +67,17 @@ use crate::push::{CloudWriter, EventConsumer};
 pub enum SyncStatus {
     /// No active session. Initial state and post-shutdown state.
     Disconnected,
-    /// Bringing up the WS / subscribing LIVE / draining initial pull.
-    /// Currently surfaced briefly at startup; #14 will use it during
-    /// the 5-phase reconnect flow.
+    /// Subscribing LIVE — the LIVE SELECT subscribe call hasn't
+    /// returned yet. Currently surfaced briefly at startup; #14 will
+    /// use it during the 5-phase reconnect flow. Does NOT cover an
+    /// initial-pull drain — there is no such drain today.
     Connecting,
-    /// Push + pull loops are running on a healthy connection.
+    /// LIVE subscription is established and push + pull have been
+    /// spawned. **Not a strong "healthy" signal**: it means the
+    /// orchestrator finished its setup work, not that the spawned
+    /// tasks have polled even once. A receiver that wants
+    /// fire-and-forget readiness should wait for the first non-echo
+    /// event instead of treating `Connected` as a liveness proof.
     Connected,
     /// One of push / pull surfaced a non-fatal degradation
     /// (broadcast lag, LIVE SELECT KILLED, stream end). The
@@ -163,10 +169,16 @@ where
     /// Drive both push and pull loops until cancellation. Joins both
     /// before returning so callers can rely on no orphaned tasks.
     ///
-    /// Status transitions: `Disconnected → Connecting → Connected`
-    /// at startup; `Connected → Degraded` if either loop exits
-    /// unexpectedly (e.g. LIVE SELECT stream end); `* → Disconnected`
-    /// after cancellation drains both.
+    /// Status transitions:
+    /// - `Disconnected → Connecting` immediately on `run()` entry.
+    /// - `Connecting → Connected` after the LIVE subscribe call
+    ///   succeeds and both loops have been spawned (see the
+    ///   `Connected` doc — this is a setup-finished signal, not a
+    ///   liveness proof).
+    /// - `Connected → Degraded { reason }` if either loop exits
+    ///   before cancellation (broadcast closed, LIVE stream end,
+    ///   panic). The supervisor (#14) is expected to drive recovery.
+    /// - `* → Disconnected` after cancellation drains both loops.
     pub async fn run(self) -> Result<()> {
         let CloudSyncService {
             config,
@@ -205,42 +217,84 @@ where
         // Pull side.
         let pull_processor = EventProcessor::new(stream, echo.clone(), apply, cancel.clone());
 
-        let _ = status_tx.send(SyncStatus::Connected);
-        info!("cloud sync service: connected — push + pull running");
-
         let mut push_handle = tokio::spawn(push_consumer.run());
         let mut pull_handle = tokio::spawn(pull_processor.run());
 
+        // Spawn happened — now we're truly "set up". Sending
+        // `Connected` after the spawn (not before) keeps the watch
+        // channel honest: receivers observing `Connected` know the
+        // tasks have at least been handed to the runtime.
+        let _ = status_tx.send(SyncStatus::Connected);
+        info!("cloud sync service: connected — push + pull spawned");
+
         // Wait for either loop to finish (cancellation or premature
-        // exit). Once one finishes we cancel the other (idempotent)
-        // and join it for cleanup. `&mut handle` lets `select!`
-        // observe both futures without consuming either, so the
-        // surviving handle is still owned afterwards.
-        let (first, side_label) = tokio::select! {
-            r = &mut push_handle => (r, "push"),
-            r = &mut pull_handle => (r, "pull"),
+        // exit). `&mut handle` lets `select!` observe both futures
+        // without consuming either, so the surviving handle is still
+        // owned afterwards.
+        let (first, first_side) = tokio::select! {
+            r = &mut push_handle => (r, Side::Push),
+            r = &mut pull_handle => (r, Side::Pull),
         };
         cancel.cancel();
-        let other = if side_label == "push" {
-            pull_handle.await
-        } else {
-            push_handle.await
+        let other = match first_side {
+            Side::Push => pull_handle.await,
+            Side::Pull => push_handle.await,
         };
 
         if cancel.is_cancelled() && first.is_ok() && other.is_ok() {
-            info!(side = side_label, "cloud sync service: shutdown complete");
+            info!(
+                side = first_side.as_str(),
+                "cloud sync service: shutdown complete"
+            );
             let _ = status_tx.send(SyncStatus::Disconnected);
             return Ok(());
         }
 
-        let reason = match (&first, &other) {
-            (Err(e), _) => format!("{side_label} task panicked: {e}"),
-            (_, Err(e)) => format!("opposite task panicked: {e}"),
-            _ => format!("{side_label} loop exited before cancellation"),
-        };
+        // Build the reason from *both* halves so a panic on the
+        // surviving side isn't swallowed by a clean exit on the first
+        // side.
+        let mut fragments = Vec::new();
+        match &first {
+            Err(e) => fragments.push(format!("{} task panicked: {e}", first_side.as_str())),
+            Ok(()) => fragments.push(format!(
+                "{} loop exited before cancellation",
+                first_side.as_str()
+            )),
+        }
+        if let Err(e) = &other {
+            fragments.push(format!(
+                "{} task panicked: {e}",
+                first_side.other().as_str()
+            ));
+        }
+        let reason = fragments.join("; ");
         warn!(reason, "cloud sync service: degraded");
         let _ = status_tx.send(SyncStatus::Degraded { reason });
         Ok(())
+    }
+}
+
+/// Internal tag for which side resolved first in the `select!`. Keeps
+/// the follow-up `await` decision typed instead of relying on string
+/// comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Push,
+    Pull,
+}
+
+impl Side {
+    fn as_str(self) -> &'static str {
+        match self {
+            Side::Push => "push",
+            Side::Pull => "pull",
+        }
+    }
+    fn other(self) -> Self {
+        match self {
+            Side::Push => Side::Pull,
+            Side::Pull => Side::Push,
+        }
     }
 }
 
@@ -249,6 +303,7 @@ mod tests {
     use super::*;
     use crate::pull::RemoteChange;
     use anyhow::anyhow;
+    use std::future::Future;
 
     /// `SyncStatus` is `PartialEq` so consumers can wait for an
     /// exact state without pattern-matching gymnastics.
@@ -268,11 +323,67 @@ mod tests {
 
     /// `subscribe_status` returns a receiver carrying the initial
     /// `Disconnected` snapshot — readers don't need to wait for the
-    /// first `send` to learn the orchestrator's state.
+    /// first `send` to learn the orchestrator's state. Exercises
+    /// the real `CloudSyncService::subscribe_status` rather than a
+    /// bare `watch::channel` so a future regression to the
+    /// constructor surfaces here.
     #[tokio::test]
-    async fn watch_channel_carries_initial_snapshot() {
-        let (_tx, rx) = watch::channel(SyncStatus::Disconnected);
+    async fn subscribe_status_returns_initial_disconnected() {
+        let svc = stub_service();
+        let rx = svc.subscribe_status();
         assert_eq!(*rx.borrow(), SyncStatus::Disconnected);
+        // A second subscriber should also see the same initial value
+        // — `watch::Receiver::clone` is the only path callers can
+        // hold a non-mut reference, so verify the broadcast shape.
+        let rx2 = svc.subscribe_status();
+        assert_eq!(*rx2.borrow(), SyncStatus::Disconnected);
+    }
+
+    /// `Side::other()` toggles consistently and `as_str()` matches
+    /// the labels the orchestrator emits in logs / Degraded reasons.
+    #[test]
+    fn side_helpers_round_trip() {
+        assert_eq!(Side::Push.other(), Side::Pull);
+        assert_eq!(Side::Pull.other(), Side::Push);
+        assert_eq!(Side::Push.other().other(), Side::Push);
+        assert_eq!(Side::Push.as_str(), "push");
+        assert_eq!(Side::Pull.as_str(), "pull");
+    }
+
+    // Type aliases keep the `stub_service` return signature inside
+    // clippy's `type-complexity` budget. The shape is:
+    //   - `Fetch` → boxed-future fetcher closure
+    //   - `FetchFut` → its return type
+    //   - `Apply` → boxed-future apply closure
+    type FetchFut = std::pin::Pin<Box<dyn Future<Output = Result<Option<FetchedStamped>>> + Send>>;
+    type Fetch = fn(String) -> FetchFut;
+    type ApplyFut = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+    type Apply = fn(RemoteChange) -> ApplyFut;
+
+    fn stub_fetch(_id: String) -> FetchFut {
+        Box::pin(async { Ok(None) })
+    }
+    fn stub_apply(_c: RemoteChange) -> ApplyFut {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Build a `CloudSyncService` whose db handle and broadcast
+    /// sender are never touched. We don't call `.run()` on it —
+    /// only the constructor + `subscribe_status` are exercised.
+    /// Used by [`subscribe_status_returns_initial_disconnected`].
+    fn stub_service() -> CloudSyncService<Fetch, FetchFut, Apply> {
+        // `Surreal::init` returns an unconnected handle. The
+        // constructor only stores it; we don't drive `.run()` here.
+        let db = surrealdb::Surreal::init();
+        let (_tx, rx) = broadcast::channel::<DomainEvent>(1);
+        CloudSyncService::new(CloudSyncConfig {
+            db,
+            echo: Arc::new(EchoGuard::new()),
+            domain_events: rx,
+            fetch_stamped: stub_fetch as Fetch,
+            apply: stub_apply as Apply,
+            cancel: CancellationToken::new(),
+        })
     }
 
     /// Exercise the `ApplyRemote` trait the orchestrator depends on —

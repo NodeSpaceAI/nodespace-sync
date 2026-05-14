@@ -95,10 +95,17 @@ async fn signin_user(
 
 /// Stand-in for a local NodeService — the orchestrator's
 /// `fetch_stamped` and `apply` closures read/write through it.
+///
+/// `applied_ids` records every `RemoteChange` id the apply closure
+/// sees. Tracked independently of `nodes` so the echo-gate check
+/// can detect a regression that `HashMap::insert`-overwrites a
+/// pre-seeded entry (which wouldn't change `nodes.len()` and would
+/// otherwise pass as false coverage).
 #[derive(Default)]
 struct LocalDb {
     nodes: HashMap<String, Node>,
-    cloud_versions: HashMap<String, i64>, // last cloud version per node
+    cloud_versions: HashMap<String, i64>,
+    applied_ids: Vec<String>,
 }
 
 #[tokio::main]
@@ -239,6 +246,12 @@ async fn main() -> Result<()> {
 
     // === 2. Bob fires his own CREATE — his own write must NOT
     //    round-trip through his apply closure (echo gate). ===
+    //
+    // We assert on `applied_ids` rather than `nodes.len()`: a
+    // regression where the apply closure ran and HashMap-inserted
+    // the same bob_node_id would overwrite-in-place and leave len()
+    // unchanged (false-coverage trap). `applied_ids` grows
+    // monotonically per apply call, so it catches the regression.
     let bob_node_id = format!("smoke-bob-{}", Uuid::new_v4());
     {
         let mut l = bob_local.lock().await;
@@ -247,7 +260,7 @@ async fn main() -> Result<()> {
             fake_node(bob_node_id.clone(), "bob's own", 1),
         );
     }
-    let pre_count = bob_local.lock().await.nodes.len();
+    let applied_before = bob_local.lock().await.applied_ids.clone();
     info!(%bob_node_id, "bob fires his own NodeCreated");
     bob_bus
         .send(DomainEvent::NodeCreated {
@@ -259,17 +272,19 @@ async fn main() -> Result<()> {
 
     // Wait for the cloud write to settle (push side).
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let post_count = bob_local.lock().await.nodes.len();
-    // The local already had bob_node_id inserted by hand. The echo
-    // gate's job is to keep the LIVE SELECT echo from re-inserting
-    // (or worse, overwriting) it. Either way, the apply closure
-    // should not have grown the map beyond what we inserted.
-    if post_count != pre_count {
+    let applied_after = bob_local.lock().await.applied_ids.clone();
+    let new_applies = &applied_after[applied_before.len()..];
+    let echoed_own = new_applies.iter().any(|id| id == &bob_node_id);
+    if echoed_own {
         return Err(anyhow!(
-            "echo gate failed: bob's own write round-tripped through apply (pre={pre_count}, post={post_count})"
+            "echo gate failed: bob's own write round-tripped through apply (new applies: {:?})",
+            new_applies
         ));
     }
-    info!("echo gate held — bob's own write did NOT round-trip through apply");
+    info!(
+        new_applies = new_applies.len(),
+        "echo gate held — bob's own write did NOT reach apply closure"
+    );
 
     // === Shutdown ===
     info!("=== shutting down both services ===");
@@ -291,10 +306,12 @@ async fn apply_change(local: &Arc<Mutex<LocalDb>>, change: RemoteChange) {
             cloud_version,
         } => {
             let core = node.to_core_node();
+            l.applied_ids.push(core.id.clone());
             l.cloud_versions.insert(core.id.clone(), cloud_version);
             l.nodes.insert(core.id.clone(), core);
         }
         RemoteChange::Delete { id, .. } => {
+            l.applied_ids.push(id.clone());
             l.nodes.remove(&id);
             l.cloud_versions.remove(&id);
         }

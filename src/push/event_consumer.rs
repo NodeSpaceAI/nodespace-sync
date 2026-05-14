@@ -29,7 +29,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::echo::EchoGuard;
+use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::cloud_writer::{CloudWriter, WriteOutcome};
 use crate::push::stamped_node::StampedNode;
 
@@ -189,7 +189,7 @@ where
         // (node_id, version). If the version we're about to push
         // matches a recent local-write echo, we're about to push our
         // own pull-applied write — skip.
-        let new_version_u64 = stamped.version().max(0) as u64;
+        let new_version_u64 = cloud_version_for_echo(stamped.version(), &node_id);
         if self.echo.is_local_echo(&node_id, new_version_u64) {
             debug!(
                 node_id,
