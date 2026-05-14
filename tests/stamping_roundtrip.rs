@@ -64,6 +64,12 @@ fn core_node_roundtrips_without_access_tags_leakage() {
         sync_seq: 0,
     };
 
+    // Cloud-shape carries the stamped tags — verified independently
+    // so a regression in either the stamper output or the pull
+    // stripping surfaces on its own (not just at the round-trip
+    // boundary).
+    assert_eq!(cloud_row.access_tags, vec!["user:alice", "col:demo"]);
+
     let pulled = cloud_row.to_core_node();
     assert_eq!(pulled.id, original.id);
     assert_eq!(pulled.node_type, original.node_type);
