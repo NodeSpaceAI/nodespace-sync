@@ -59,7 +59,6 @@ fn fake_node(id: String, content: &str, version: i64) -> Node {
         properties: serde_json::json!({}),
         mentions: vec![],
         mentioned_in: vec![],
-        member_of: vec![],
         title: None,
         lifecycle_status: "active".into(),
     }

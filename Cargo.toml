@@ -1,3 +1,7 @@
+[workspace]
+members = ["pro-app/src-tauri"]
+# `nodespace-sync` itself is the workspace root package below.
+
 [package]
 name = "nodespace-sync"
 version = "0.1.0"
@@ -9,14 +13,8 @@ publish = false
 name = "sync-bootstrap"
 path = "src/bin/sync-bootstrap.rs"
 
-# Pro binary (#17 — CLI daemon form). Boots CloudSyncService against
-# real cloud + dev-auth signin and reads stdin commands for firing
-# local DomainEvents. The full Tauri-wrapper scope is deferred until
-# upstream nodespace-core exposes a builder + #11 (OAuth) lands.
-[[bin]]
-name = "nodespace-pro"
-path = "src/bin/nodespace-pro.rs"
-required-features = ["dev-auth"]
+# Pro binary is now the Tauri app at `pro-app/` — the CLI daemon
+# form that lived here was removed on the May 18 demo pivot.
 
 # Smoke example for #29 part 1 — only compiles with `dev-auth`.
 [[example]]
@@ -36,13 +34,6 @@ required-features = ["dev-auth"]
 name = "13_pull_smoke"
 required-features = ["dev-auth"]
 
-# Smoke example for #15 — full CloudSyncService orchestration:
-# two clients, each running their own CloudSyncService with push +
-# pull wired through the orchestrator. Requires `dev-auth`.
-[[example]]
-name = "15_orchestrator_smoke"
-required-features = ["dev-auth"]
-
 [features]
 default = []
 # Enables `src/auth/dev.rs` — direct SurrealDB signup/signin against the
@@ -51,8 +42,11 @@ default = []
 dev-auth = []
 
 [dependencies]
-# Core dependency — public repo, pinned to latest alpha tag
-nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", tag = "v0.1.3-alpha-preview" }
+# Core dependency — path to the fork at ../core (Monday push).
+# Fork: https://github.com/mstomar125/nodespace-core
+# Path dep for fast iteration; switch to a git tag once the
+# nodespace-pro app stabilises and a fork-side tag is cut.
+nodespace-core = { path = "../core/packages/core" }
 
 # SurrealDB SDK — first-class dep now that the sync-bootstrap binary
 # and the runtime sync service talk to SurrealDB Cloud directly.

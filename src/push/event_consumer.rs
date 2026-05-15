@@ -24,7 +24,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
-use nodespace_core::{DomainEvent, RelationshipEvent};
+use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -53,8 +53,13 @@ pub struct FetchedStamped {
 }
 
 /// Domain-event consumer. One per running sync service.
+///
+/// Subscribes to `EventEnvelope` (per Issue #995 in core): the envelope
+/// wraps a [`DomainEvent`] + [`nodespace_core::EventMetadata`] so the
+/// L1 origin-tag check reads `metadata.source_client_id` instead of
+/// the variant body.
 pub struct EventConsumer<F, Fut> {
-    rx: broadcast::Receiver<DomainEvent>,
+    rx: broadcast::Receiver<EventEnvelope>,
     echo: Arc<EchoGuard>,
     writer: CloudWriter,
     fetch_stamped: F,
@@ -73,7 +78,7 @@ where
     Fut: Future<Output = Result<Option<FetchedStamped>>> + Send,
 {
     pub fn new(
-        rx: broadcast::Receiver<DomainEvent>,
+        rx: broadcast::Receiver<EventEnvelope>,
         echo: Arc<EchoGuard>,
         writer: CloudWriter,
         fetch_stamped: F,
@@ -131,37 +136,26 @@ where
     /// Single-event dispatch. Pulled out of `run()` so the echo +
     /// fetch + write decision tree can be unit-tested in isolation by
     /// driving it from a test (no broadcast required).
-    pub async fn handle_event(&self, event: DomainEvent) -> Result<()> {
-        match event {
-            DomainEvent::NodeCreated {
-                node_id,
-                source_client_id,
-                ..
+    ///
+    /// `source_client_id` is read from the envelope's metadata (per
+    /// core Issue #995 — variants no longer carry it).
+    pub async fn handle_event(&self, envelope: EventEnvelope) -> Result<()> {
+        let source_client_id = envelope.metadata.source_client_id.clone();
+        match envelope.event {
+            DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
+                self.handle_node_upsert(node_id, source_client_id).await
             }
-            | DomainEvent::NodeUpdated {
-                node_id,
-                source_client_id,
-            } => self.handle_node_upsert(node_id, source_client_id).await,
-            DomainEvent::NodeDeleted {
-                id,
-                source_client_id,
-            } => self.handle_node_delete(id, source_client_id).await,
-            DomainEvent::RelationshipCreated {
-                relationship,
-                source_client_id,
+            DomainEvent::NodeDeleted { id, .. } => {
+                self.handle_node_delete(id, source_client_id).await
             }
-            | DomainEvent::RelationshipUpdated {
-                relationship,
-                source_client_id,
-            } => {
+            DomainEvent::RelationshipCreated { relationship }
+            | DomainEvent::RelationshipUpdated { relationship } => {
                 self.handle_relationship_upsert(relationship, source_client_id)
                     .await
             }
-            DomainEvent::RelationshipDeleted {
-                id,
-                source_client_id,
-                ..
-            } => self.handle_relationship_delete(id, source_client_id).await,
+            DomainEvent::RelationshipDeleted { id, .. } => {
+                self.handle_relationship_delete(id, source_client_id).await
+            }
         }
     }
 

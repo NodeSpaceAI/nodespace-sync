@@ -28,7 +28,6 @@ fn fake_node(id: &str) -> Node {
         properties: serde_json::json!({"k": "v"}),
         mentions: vec![],
         mentioned_in: vec![],
-        member_of: vec![],
         title: Some("t".into()),
         lifecycle_status: "active".into(),
     }

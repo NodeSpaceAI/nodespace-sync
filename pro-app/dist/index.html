@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>NodeSpace Pro</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, sans-serif;
+        --bg: #ffffff;
+        --fg: #1a1a1a;
+        --muted: #6b7280;
+        --border: #e5e7eb;
+        --accent: #2563eb;
+        --pill-conn: #16a34a;
+        --pill-pend: #d97706;
+        --pill-err: #dc2626;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f172a;
+          --fg: #f1f5f9;
+          --muted: #94a3b8;
+          --border: #1e293b;
+        }
+      }
+      body { margin: 0; padding: 20px 28px; background: var(--bg); color: var(--fg); }
+      header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+      header h1 { font-size: 16px; font-weight: 600; margin: 0; }
+      .meta { font-size: 12px; color: var(--muted); }
+      .pill { padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; color: white; background: var(--pill-pend); }
+      .pill.connected { background: var(--pill-conn); }
+      .pill.degraded, .pill.error { background: var(--pill-err); }
+      .composer { display: flex; gap: 8px; margin: 20px 0; }
+      .composer input { flex: 1; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); font-size: 14px; }
+      .composer button { padding: 10px 16px; border: 0; border-radius: 6px; background: var(--accent); color: white; font-weight: 500; cursor: pointer; }
+      .composer button:disabled { opacity: 0.5; cursor: not-allowed; }
+      ul.nodes { list-style: none; padding: 0; margin: 0; }
+      ul.nodes li { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+      ul.nodes .content { flex: 1; cursor: text; }
+      ul.nodes .content[contenteditable="true"] { outline: 1px solid var(--accent); border-radius: 4px; padding: 4px 6px; }
+      ul.nodes .v { font-size: 11px; color: var(--muted); }
+      ul.nodes .del { background: transparent; color: var(--muted); border: 0; cursor: pointer; font-size: 14px; padding: 4px 8px; border-radius: 4px; }
+      ul.nodes .del:hover { color: var(--pill-err); background: rgba(220, 38, 38, 0.1); }
+      .empty { color: var(--muted); padding: 24px 0; text-align: center; }
+      .toast { position: fixed; bottom: 24px; right: 24px; padding: 10px 16px; background: var(--pill-err); color: white; border-radius: 6px; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>NodeSpace Pro</h1>
+        <div class="meta" id="meta">…</div>
+      </div>
+      <span class="pill" id="status">Disconnected</span>
+    </header>
+    <div class="composer">
+      <input id="composer-input" placeholder="Type something and press Enter, or click +" autocomplete="off" />
+      <button id="composer-btn">+ New</button>
+    </div>
+    <ul class="nodes" id="nodes"></ul>
+    <div class="empty" id="empty">No nodes yet. Type above to create one.</div>
+    <div class="toast" id="toast" style="display:none"></div>
+
+    <script type="module">
+      const { invoke } = window.__TAURI__.core;
+      const { listen } = window.__TAURI__.event;
+
+      const statusEl = document.getElementById('status');
+      const metaEl = document.getElementById('meta');
+      const nodesEl = document.getElementById('nodes');
+      const emptyEl = document.getElementById('empty');
+      const inputEl = document.getElementById('composer-input');
+      const btnEl = document.getElementById('composer-btn');
+      const toastEl = document.getElementById('toast');
+
+      function showError(msg) {
+        toastEl.textContent = msg;
+        toastEl.style.display = 'block';
+        setTimeout(() => { toastEl.style.display = 'none'; }, 3500);
+      }
+
+      function setStatus(s) {
+        statusEl.textContent = s;
+        const c = s.toLowerCase();
+        statusEl.classList.toggle('connected', c.includes('connected') && !c.includes('dis'));
+        statusEl.classList.toggle('degraded', c.includes('degraded') || c.includes('failed'));
+      }
+
+      async function loadMeta() {
+        try {
+          const w = await invoke('whoami');
+          metaEl.textContent = `${w.user} · ${w.namespace} · ${w.collection}`;
+        } catch (e) { /* state not ready yet */ }
+      }
+
+      async function refresh() {
+        try {
+          const nodes = await invoke('list_nodes');
+          renderNodes(nodes);
+        } catch (e) {
+          // setup likely not done — retry once.
+          setTimeout(refresh, 300);
+        }
+      }
+
+      function renderNodes(nodes) {
+        nodesEl.innerHTML = '';
+        emptyEl.style.display = nodes.length === 0 ? 'block' : 'none';
+        for (const n of nodes) {
+          const li = document.createElement('li');
+          const c = document.createElement('div');
+          c.className = 'content';
+          c.textContent = n.content;
+          c.contentEditable = 'false';
+          c.addEventListener('dblclick', () => {
+            c.contentEditable = 'true';
+            c.focus();
+          });
+          c.addEventListener('blur', async () => {
+            const newContent = c.textContent.trim();
+            c.contentEditable = 'false';
+            if (newContent && newContent !== n.content) {
+              try { await invoke('update_node', { id: n.id, content: newContent }); }
+              catch (e) { showError(e); refresh(); }
+            } else {
+              c.textContent = n.content;
+            }
+          });
+          c.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') { ev.preventDefault(); c.blur(); }
+            if (ev.key === 'Escape') { c.textContent = n.content; c.blur(); }
+          });
+          const v = document.createElement('span');
+          v.className = 'v';
+          v.textContent = `v${n.version}`;
+          const del = document.createElement('button');
+          del.className = 'del';
+          del.textContent = '×';
+          del.title = 'Delete';
+          del.addEventListener('click', async () => {
+            try { await invoke('delete_node', { id: n.id }); }
+            catch (e) { showError(e); }
+          });
+          li.append(c, v, del);
+          nodesEl.appendChild(li);
+        }
+      }
+
+      async function createFromInput() {
+        const content = inputEl.value.trim();
+        if (!content) return;
+        inputEl.value = '';
+        try { await invoke('create_node', { content }); }
+        catch (e) { showError(e); inputEl.value = content; }
+      }
+
+      btnEl.addEventListener('click', createFromInput);
+      inputEl.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); createFromInput(); }
+      });
+
+      // Tauri events.
+      listen('sync:status', (e) => setStatus(e.payload));
+      listen('node:changed', () => refresh());
+
+      // Initial load. Polling once is enough; subsequent updates come via events.
+      loadMeta();
+      refresh();
+    </script>
+  </body>
+</html>

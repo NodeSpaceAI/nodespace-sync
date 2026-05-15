@@ -1,0 +1,56 @@
+[package]
+name = "nodespace-pro-app"
+version = "0.1.0"
+edition = "2021"
+description = "NodeSpace Pro — Tauri desktop app with cloud sync"
+publish = false
+
+[[bin]]
+name = "nodespace-pro"
+path = "src/main.rs"
+
+[lib]
+name = "nodespace_pro_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# Core deps from sibling crates.
+# `nodespace-core` is the path-deped public crate (lib only — we
+# don't use core's tauri runner, we wire NodeService directly).
+nodespace-core = { path = "../../../core/packages/core" }
+nodespace-sync = { path = "../..", features = ["dev-auth"] }
+
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+
+# Serialization / time / IDs
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI argument parsing (--user, --endpoint, …)
+clap = { version = "4", features = ["derive", "env"] }
+
+# Data dirs (per-user local DB path)
+dirs = "5"
+
+# SurrealDB SDK for the cloud handle the sync service expects.
+surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
