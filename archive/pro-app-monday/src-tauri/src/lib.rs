@@ -31,8 +31,10 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use nodespace_core::{EventEnvelope, Node, NodeFilter, NodeService, NodeUpdate, SurrealStore};
-use nodespace_sync::auth::dev::{signup_or_signin, DevAuthConfig};
 use nodespace_sync::echo::EchoGuard;
+
+mod auth;
+use auth::Pkce;
 use nodespace_sync::pull::RemoteChange;
 use nodespace_sync::push::event_consumer::FetchedStamped;
 use nodespace_sync::push::{AccessTagStamper, StampedNode, SyncStampConfig};
@@ -76,6 +78,13 @@ struct Args {
     /// every demo participant by default.
     #[arg(long, env = "NODESPACE_PRO_COLLECTION", default_value = "col:demo")]
     collection: String,
+    /// Cloud-worker base URL for OAuth PKCE sign-in.
+    #[arg(
+        long,
+        env = "NODESPACE_PRO_WORKER_URL",
+        default_value = "http://127.0.0.1:8787"
+    )]
+    worker_url: String,
 }
 
 /// Tauri-side state. Cloned into command handlers via
@@ -229,7 +238,14 @@ async fn bring_up_sync(
     status_tx: watch::Sender<SyncStatus>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    info!(user = %args.user, "nodespace-pro: signing in via dev-auth");
+    info!(user = %args.user, worker = %args.worker_url, "nodespace-pro: signing in via OAuth PKCE");
+    let pkce = Pkce {
+        worker_url: args.worker_url.clone(),
+        user_hint: args.user.clone(),
+        timeout: Duration::from_secs(300),
+    };
+    let outcome = pkce.run().await.context("PKCE sign-in")?;
+
     let db = any::connect(&args.endpoint)
         .await
         .with_context(|| format!("connect {}", args.endpoint))?;
@@ -237,21 +253,9 @@ async fn bring_up_sync(
         .use_db(&args.database)
         .await
         .context("use_ns/use_db")?;
-    let owner_tag = format!("{}:owner", args.collection);
-    let email = format!("{}@local", args.user);
-    let _tok = signup_or_signin(
-        &db,
-        &DevAuthConfig {
-            email: email.clone(),
-            password: "p1".into(),
-            held_tags: vec![owner_tag.clone()],
-            access: "user_access".into(),
-            namespace: args.namespace.clone(),
-            database: args.database.clone(),
-        },
-    )
-    .await
-    .context("dev-auth signin")?;
+    db.authenticate(outcome.jwt)
+        .await
+        .context("authenticate with PKCE-minted JWT")?;
 
     // Subscribe to the local broadcast BEFORE building the sync
     // service so no events fired during init are lost.

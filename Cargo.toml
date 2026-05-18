@@ -1,5 +1,5 @@
 [workspace]
-members = ["pro-app/src-tauri"]
+members = ["cloud-worker"]
 # `nodespace-sync` itself is the workspace root package below.
 
 [package]
@@ -13,8 +13,10 @@ publish = false
 name = "sync-bootstrap"
 path = "src/bin/sync-bootstrap.rs"
 
-# Pro binary is now the Tauri app at `pro-app/` — the CLI daemon
-# form that lived here was removed on the May 18 demo pivot.
+# Pro binary will be `nodespaced-pro` per ADR-031 / issue #40 —
+# a daemon binary composing `nodespace-daemon` (upstream) with
+# `CloudSyncService`. The previous Tauri-wrapper attempt is parked
+# under `archive/pro-app-monday/` for reference.
 
 # Smoke example for #29 part 1 — only compiles with `dev-auth`.
 [[example]]
@@ -42,11 +44,8 @@ default = []
 dev-auth = []
 
 [dependencies]
-# Core dependency — path to the fork at ../core (Monday push).
-# Fork: https://github.com/mstomar125/nodespace-core
-# Path dep for fast iteration; switch to a git tag once the
-# nodespace-pro app stabilises and a fork-side tag is cut.
-nodespace-core = { path = "../core/packages/core" }
+# Core dependency — upstream git tag.
+nodespace-core = { git = "ssh://git@github.com/NodeSpaceAI/nodespace-core.git", tag = "v0.1.6" }
 
 # SurrealDB SDK — first-class dep now that the sync-bootstrap binary
 # and the runtime sync service talk to SurrealDB Cloud directly.

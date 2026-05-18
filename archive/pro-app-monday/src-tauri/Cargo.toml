@@ -21,7 +21,7 @@ tauri-build = { version = "2", features = [] }
 # `nodespace-core` is the path-deped public crate (lib only — we
 # don't use core's tauri runner, we wire NodeService directly).
 nodespace-core = { path = "../../../core/packages/core" }
-nodespace-sync = { path = "../..", features = ["dev-auth"] }
+nodespace-sync = { path = "../.." }
 
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
@@ -54,3 +54,10 @@ dirs = "5"
 
 # SurrealDB SDK for the cloud handle the sync service expects.
 surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
+
+# OAuth PKCE client
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
