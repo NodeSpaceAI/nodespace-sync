@@ -20,8 +20,9 @@ tauri-build = { version = "2", features = [] }
 # Core deps from sibling crates.
 # `nodespace-core` is the path-deped public crate (lib only — we
 # don't use core's tauri runner, we wire NodeService directly).
-nodespace-core = { path = "../../../core/packages/core" }
-nodespace-sync = { path = "../.." }
+# Archived May 18 — paths adjusted for the new location under `archive/`.
+nodespace-core = { path = "../../../../core/packages/core" }
+nodespace-sync = { path = "../../.." }
 
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
