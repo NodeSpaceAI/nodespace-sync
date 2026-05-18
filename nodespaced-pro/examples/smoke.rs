@@ -73,10 +73,7 @@ async fn main() -> Result<()> {
         .node_data
         .clone()
         .expect("CreateNode returned no node_data");
-    println!(
-        "✓ CreateNode  id={} v={}",
-        created_id, created_data.version
-    );
+    println!("✓ CreateNode  id={} v={}", created_id, created_data.version);
 
     // 2. Get it back.
     let got = node

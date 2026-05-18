@@ -1,25 +1,25 @@
 //! `nodespaced-pro` — Pro-tier daemon binary.
 //!
-//! ## What's wired today
+//! ## Composition
 //!
-//! - SurrealStore at the configurable per-daemon `--db-path`.
-//! - `nodespace_core::NodeService` over the store.
-//! - gRPC `NodeService` (via `nodespace_daemon::NodeServiceImpl`) on
-//!   the configurable `--addr`. Embeddings disabled.
-//! - gRPC `CloudSyncService` (this crate's `cloud_sync::CloudSyncSvc`)
-//!   with a working `WatchSyncStatus` stream and an `InitiateOAuth`
-//!   handler that runs the full PKCE flow against the cloud-worker
-//!   and authenticates the daemon's outgoing SurrealDB handle.
+//! - `SurrealStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
+//! - `nodespace_core::NodeService` over the store
+//! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`
+//!   (embeddings disabled)
+//! - gRPC `nodespace.pro.v1.CloudSyncService` via this crate's
+//!   [`cloud_sync::CloudSyncSvc`]
 //!
-//! ## What's not wired yet
+//! ## Sign-in paths
 //!
-//! - The full push/pull/echo/stamp orchestrator from
-//!   `nodespace_sync::CloudSyncService`. Authenticated db handle is
-//!   parked after `InitiateOAuth` completes; spawning the
-//!   orchestrator on top of it is the remaining #40 scope.
-//! - Embeddings + agent sessions + import services from upstream
-//!   `nodespace-daemon`. Out of scope for Pro day-1.
-//! - System tray. Out of scope; we run headless.
+//! - **PKCE** (production): UI calls `InitiateOAuth`, browser opens
+//!   against the cloud-worker, daemon exchanges code for JWT, then
+//!   spawns the `nodespace_sync::CloudSyncService` orchestrator on
+//!   the authenticated handle.
+//! - **`--auto-signin`** (dev/test only, gated by the
+//!   `nodespace-sync/dev-auth` feature): the daemon signs in at
+//!   boot via dev-auth and starts the orchestrator without a
+//!   browser. Used by `examples/smoke.rs` to validate end-to-end
+//!   propagation between two daemons.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -29,8 +29,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nodespace_core::{NodeService as CoreNodeService, SurrealStore};
 use nodespace_daemon::{NodeServiceImpl, NodeServiceServer};
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
-use tracing::info;
+use tracing::{error, info};
 
 mod auth;
 mod cloud_sync;
@@ -40,7 +41,7 @@ pub mod pb {
     tonic::include_proto!("nodespace.pro.v1");
 }
 
-use cloud_sync::{CloudSyncSvc, ProConfig};
+use cloud_sync::{AutoSignin, CloudSyncSvc, ProConfig};
 use pb::cloud_sync_service_server::CloudSyncServiceServer;
 
 #[derive(Parser, Debug, Clone)]
@@ -50,13 +51,13 @@ struct Args {
     #[arg(long, env = "NODESPACED_ADDR", default_value = "[::1]:50051")]
     addr: SocketAddr,
 
-    /// Local SurrealKV path. Two-window demo uses different paths so
+    /// Local SurrealKV path. Two-daemon demo uses different paths so
     /// the two daemons don't race on the single-writer lock.
     #[arg(long, env = "NODESPACED_DB_PATH")]
     db_path: Option<PathBuf>,
 
-    /// Cloud SurrealDB endpoint. Used during `InitiateOAuth` to
-    /// authenticate the daemon's outgoing handle.
+    /// Cloud SurrealDB endpoint. Used by `InitiateOAuth` (or
+    /// `--auto-signin`) to authenticate the daemon's outgoing handle.
     #[arg(
         long,
         env = "NODESPACED_PRO_CLOUD_ENDPOINT",
@@ -75,6 +76,22 @@ struct Args {
     /// Cloud database.
     #[arg(long, env = "NODESPACED_PRO_DATABASE", default_value = "main")]
     database: String,
+
+    /// User identity. Picks the dev-auth account (`<id>@local`) and
+    /// the `user:<id>` stamping tag. Two daemons MUST use distinct
+    /// values.
+    #[arg(long, env = "NODESPACED_PRO_USER_ID", default_value = "default")]
+    user_id: String,
+
+    /// Default access-tag collection. Two daemons MUST share at
+    /// least one collection to see each other's nodes.
+    #[arg(long, env = "NODESPACED_PRO_COLLECTION", default_value = "col:demo")]
+    collection: String,
+
+    /// Skip the PKCE flow and bring up the sync orchestrator at
+    /// boot via dev-auth. Dev/test only.
+    #[arg(long, env = "NODESPACED_PRO_AUTO_SIGNIN", default_value_t = false)]
+    auto_signin: bool,
 }
 
 fn resolve_db_path(args: &Args) -> Result<PathBuf> {
@@ -105,6 +122,9 @@ async fn main() -> Result<()> {
         addr = %args.addr,
         db = %db_path.display(),
         cloud = %args.cloud_endpoint,
+        user = %args.user_id,
+        collection = %args.collection,
+        auto_signin = args.auto_signin,
         "nodespaced-pro: starting"
     );
 
@@ -120,26 +140,48 @@ async fn main() -> Result<()> {
             .context("init NodeService")?,
     );
 
-    // No embeddings (NLP model is optional; Pro day-1 demo skips it).
     let node_service_grpc = NodeServiceImpl::new(node_service.clone(), None);
 
     // --- Pro services -----------------------------------------------
-    let cloud_sync = CloudSyncSvc::new(ProConfig {
+    let cancel = CancellationToken::new();
+    let pro_config = ProConfig {
         cloud_endpoint: args.cloud_endpoint.clone(),
         namespace: args.namespace.clone(),
         database: args.database.clone(),
-    });
-    let _ = &node_service; // held for orchestrator wiring (#40 follow-up)
+        user_id: args.user_id.clone(),
+        collection: args.collection.clone(),
+    };
+    let cloud_sync = CloudSyncSvc::new(pro_config.clone(), node_service.clone(), cancel.clone());
+    let status_tx_for_auto = cloud_sync.status_tx_handle();
+
+    // --- Optional auto-signin (dev/test) ----------------------------
+    if args.auto_signin {
+        let auto = AutoSignin {
+            config: pro_config,
+            node_service: node_service.clone(),
+            status_tx: status_tx_for_auto,
+            cancel: cancel.clone(),
+        };
+        tokio::spawn(async move {
+            if let Err(e) = auto.run().await {
+                error!(error = %e, "auto-signin failed");
+            }
+        });
+    }
 
     // --- gRPC bind --------------------------------------------------
     info!(
         "gRPC: serving NodeService + CloudSyncService on {}",
         args.addr
     );
+    let shutdown_cancel = cancel.clone();
     Server::builder()
         .add_service(NodeServiceServer::new(node_service_grpc))
         .add_service(CloudSyncServiceServer::new(cloud_sync))
-        .serve_with_shutdown(args.addr, shutdown_signal())
+        .serve_with_shutdown(args.addr, async move {
+            shutdown_signal().await;
+            shutdown_cancel.cancel();
+        })
         .await
         .context("tonic server")?;
 
