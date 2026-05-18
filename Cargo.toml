@@ -1,5 +1,5 @@
 [workspace]
-members = ["cloud-worker"]
+members = ["cloud-worker", "nodespaced-pro"]
 # `nodespace-sync` itself is the workspace root package below.
 
 [package]
@@ -45,7 +45,7 @@ dev-auth = []
 
 [dependencies]
 # Core dependency — upstream git tag.
-nodespace-core = { git = "ssh://git@github.com/NodeSpaceAI/nodespace-core.git", tag = "v0.1.6" }
+nodespace-core = { git = "ssh://git@github.com/NodeSpaceAI/nodespace-core.git", rev = "5a0f39eb59f6fc4c87e9cb1856eeb1ee8c3e3e8a" }
 
 # SurrealDB SDK — first-class dep now that the sync-bootstrap binary
 # and the runtime sync service talk to SurrealDB Cloud directly.
