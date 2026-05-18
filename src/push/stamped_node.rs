@@ -72,7 +72,6 @@ mod tests {
             properties: serde_json::json!({}),
             mentions: vec![],
             mentioned_in: vec![],
-            member_of: vec![],
             title: None,
             lifecycle_status: "active".into(),
         }

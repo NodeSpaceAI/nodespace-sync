@@ -4,7 +4,7 @@
 //! ## What it wires together
 //!
 //! - **Push side** ([`crate::push::EventConsumer`]) — subscribes to
-//!   the local `nodespace_core::DomainEvent` broadcast channel,
+//!   the local `nodespace_core::EventEnvelope` broadcast channel,
 //!   filters echoes through [`EchoGuard`], and dispatches surviving
 //!   events to [`crate::push::CloudWriter`] for cloud-side CREATE /
 //!   UPDATE / DELETE / RELATE.
@@ -45,7 +45,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use nodespace_core::DomainEvent;
+use nodespace_core::EventEnvelope;
 use surrealdb::engine::any::Any;
 use surrealdb::Surreal;
 use tokio::sync::{broadcast, watch};
@@ -113,7 +113,7 @@ where
     /// Local domain-event broadcast subscription. The orchestrator
     /// takes ownership of one receiver; additional subscribers are
     /// the caller's problem.
-    pub domain_events: broadcast::Receiver<DomainEvent>,
+    pub domain_events: broadcast::Receiver<EventEnvelope>,
     /// Push-side fetcher: given a `node_id`, return the
     /// fully-stamped payload + the OCC `expected` cloud version
     /// (`None` for a brand-new node). See [`FetchedStamped`].
@@ -375,7 +375,7 @@ mod tests {
         // `Surreal::init` returns an unconnected handle. The
         // constructor only stores it; we don't drive `.run()` here.
         let db = surrealdb::Surreal::init();
-        let (_tx, rx) = broadcast::channel::<DomainEvent>(1);
+        let (_tx, rx) = broadcast::channel::<EventEnvelope>(1);
         CloudSyncService::new(CloudSyncConfig {
             db,
             echo: Arc::new(EchoGuard::new()),

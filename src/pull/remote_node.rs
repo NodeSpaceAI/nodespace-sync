@@ -71,9 +71,15 @@ impl RemoteNode {
             created_at: self.created_at.into_inner(),
             modified_at: self.modified_at.into_inner(),
             properties: self.properties.clone(),
+            // mentions / mentioned_in are computed at fetch time by
+            // NodeService from the relationship table (core Issue #821
+            // moved both off the on-disk `node` row). The pull-path
+            // applies the bare node here; relationship rows arrive
+            // via separate cloud `relationship` LIVE events and the
+            // orchestrator's apply closure feeds them through
+            // NodeService::create_relationship.
             mentions: vec![],
             mentioned_in: vec![],
-            member_of: vec![],
             title: self.title.clone(),
             lifecycle_status: self.lifecycle_status.clone(),
         }

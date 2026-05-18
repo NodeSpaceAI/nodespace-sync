@@ -1,0 +1,443 @@
+//! `CloudSyncService` gRPC adapter + orchestrator launch.
+//!
+//! Owns the `watch::Sender<SyncStatusEvent>` driving the
+//! `WatchSyncStatus` stream. `InitiateOAuth` runs the PKCE flow,
+//! authenticates the cloud handle, and hands off to
+//! [`spawn_orchestrator`] which builds the
+//! [`nodespace_sync::CloudSyncService`] config, spawns the run loop,
+//! and bridges the orchestrator's status `watch::Receiver` into our
+//! gRPC-facing watch channel.
+//!
+//! The boot path (`main::main` with `--auto-signin`) calls
+//! [`spawn_orchestrator`] directly via [`AutoSignin::run`] so the
+//! daemon can come up with sync already running — useful for the
+//! two-daemon smoke that doesn't have a browser in the loop.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context};
+use nodespace_core::{NodeService, NodeUpdate};
+use nodespace_sync::auth::dev::{signup_or_signin, DevAuthConfig};
+use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::pull::RemoteChange;
+use nodespace_sync::push::event_consumer::FetchedStamped;
+use nodespace_sync::push::{AccessTagStamper, StampedNode, SyncStampConfig};
+use nodespace_sync::{CloudSyncConfig, CloudSyncService, SyncStatus};
+use surrealdb::engine::any::{self, Any};
+use surrealdb::Surreal;
+use tokio::sync::{watch, Mutex};
+use tokio_stream::wrappers::WatchStream;
+use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status};
+use tracing::{error, info, warn};
+
+use crate::auth::Pkce;
+use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
+use crate::pb::sync_status_event::State as PbState;
+use crate::pb::{
+    InitiateOAuthRequest, InitiateOAuthResponse, MigrationProgressEvent, MigrationRequest,
+    SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
+};
+
+/// Per-daemon Pro config. Captured from CLI args at startup.
+#[derive(Debug, Clone)]
+pub struct ProConfig {
+    pub cloud_endpoint: String,
+    pub namespace: String,
+    pub database: String,
+    /// Tag used for both the `user:<id>` stamping side and the
+    /// dev-auth account email (`<id>@local`).
+    pub user_id: String,
+    /// Default access-tag collection. Both daemons must share at
+    /// least one collection to see each other's nodes.
+    pub collection: String,
+}
+
+/// gRPC service state.
+pub struct CloudSyncSvc {
+    pub config: ProConfig,
+    /// Local NodeService — drives both the push side (subscribe to
+    /// domain events, fetch+stamp on each event) and the apply
+    /// closure on the pull side.
+    pub node_service: Arc<NodeService>,
+    /// Cancellation hands shutdown down to spawned orchestrator
+    /// loops when the daemon receives SIGTERM/SIGINT.
+    pub cancel: CancellationToken,
+    status_tx: watch::Sender<SyncStatusEvent>,
+    status_rx: watch::Receiver<SyncStatusEvent>,
+}
+
+impl CloudSyncSvc {
+    pub fn new(
+        config: ProConfig,
+        node_service: Arc<NodeService>,
+        cancel: CancellationToken,
+    ) -> Self {
+        let init = SyncStatusEvent {
+            state: PbState::Disconnected as i32,
+            detail: "daemon boot — no sign-in attempt yet".into(),
+        };
+        let (status_tx, status_rx) = watch::channel(init);
+        Self {
+            config,
+            node_service,
+            cancel,
+            status_tx,
+            status_rx,
+        }
+    }
+
+    /// Clone the status sender so the `--auto-signin` boot path can
+    /// drive the same watch channel that `WatchSyncStatus`
+    /// subscribers see.
+    pub fn status_tx_handle(&self) -> watch::Sender<SyncStatusEvent> {
+        self.status_tx.clone()
+    }
+}
+
+/// Build the orchestrator config, spawn the run loop, and start the
+/// status-bridge task. Reused by both `InitiateOAuth` and the
+/// `--auto-signin` boot path.
+pub async fn spawn_orchestrator(
+    db: Surreal<Any>,
+    node_service: Arc<NodeService>,
+    config: &ProConfig,
+    status_tx: watch::Sender<SyncStatusEvent>,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    // Subscribe to the local broadcast BEFORE building the sync
+    // service so no events fired during init are lost.
+    let domain_events = node_service.subscribe_to_events();
+
+    let stamper = Arc::new(AccessTagStamper::new(SyncStampConfig {
+        user_tag: format!("user:{}", config.user_id),
+        default_collection_tags: vec![config.collection.clone()],
+    }));
+
+    // Apply-side NodeService is tagged `sync-service` so the L1
+    // echo gate suppresses the resulting domain event from being
+    // re-pushed.
+    let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
+    let echo = Arc::new(EchoGuard::new());
+
+    let fetch_node_service = node_service.clone();
+    let fetch_stamper = stamper.clone();
+    let fetch_state: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let fetch_state_for_apply = fetch_state.clone();
+
+    let fetch_stamped = move |node_id: String| {
+        let ns = fetch_node_service.clone();
+        let st = fetch_stamper.clone();
+        let state = fetch_state.clone();
+        async move {
+            let Some(node) = ns
+                .get_node(&node_id)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+            else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let tags = st.tags_for(&node).map_err(|e| anyhow!(e.to_string()))?;
+            let expected = state.lock().await.get(&node_id).copied();
+            Ok(Some(FetchedStamped {
+                stamped: StampedNode::new(node, tags),
+                expected_cloud_version: expected,
+            }))
+        }
+    };
+
+    let apply_node_service = sync_service_local.clone();
+    let apply_echo = echo.clone();
+    let apply = move |change: RemoteChange| {
+        let ns = apply_node_service.clone();
+        let state = fetch_state_for_apply.clone();
+        let echo = apply_echo.clone();
+        async move {
+            apply_remote(&ns, &state, &echo, change).await;
+            Ok(())
+        }
+    };
+
+    let svc = CloudSyncService::new(CloudSyncConfig {
+        db,
+        echo: echo.clone(),
+        domain_events,
+        fetch_stamped,
+        apply,
+        cancel: cancel.clone(),
+    });
+
+    // Bridge orchestrator status → our gRPC-facing watch channel.
+    let mut svc_status_rx = svc.subscribe_status();
+    let bridge_cancel = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = bridge_cancel.cancelled() => return,
+                changed = svc_status_rx.changed() => {
+                    if changed.is_err() { return; }
+                    let s = svc_status_rx.borrow().clone();
+                    let evt = sync_status_to_pb(&s);
+                    let _ = status_tx.send(evt);
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        match svc.run().await {
+            Ok(()) => info!("orchestrator exited cleanly"),
+            Err(e) => error!(error = %e, "orchestrator returned error"),
+        }
+    });
+
+    Ok(())
+}
+
+/// Apply a pulled `RemoteChange` to the local DB via the
+/// sync-tagged `NodeService`. Mirrors the helper from the archived
+/// `pro-app::apply_remote`.
+async fn apply_remote(
+    ns: &Arc<NodeService>,
+    state: &Arc<Mutex<HashMap<String, i64>>>,
+    echo: &Arc<EchoGuard>,
+    change: RemoteChange,
+) {
+    match change {
+        RemoteChange::Upsert {
+            node,
+            cloud_version,
+        } => {
+            let core = node.to_core_node();
+            let id = core.id.clone();
+            let existing = ns.get_node(&id).await.ok().flatten();
+            let outcome = if let Some(existing) = existing {
+                ns.update_node(
+                    &id,
+                    existing.version,
+                    NodeUpdate {
+                        content: Some(core.content.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+            } else {
+                ns.create_node(core).await.map(|_| ())
+            };
+            if let Err(e) = outcome {
+                error!(node_id = %id, error = %e, "apply_remote: write failed");
+                return;
+            }
+            state.lock().await.insert(id.clone(), cloud_version);
+            let v = cloud_version.max(0) as u64;
+            echo.record_local_write(&id, v);
+        }
+        RemoteChange::Delete { id, cloud_version } => {
+            let existing = ns.get_node(&id).await.ok().flatten();
+            if let Some(node) = existing {
+                if let Err(e) = ns.delete_node(&id, node.version).await {
+                    error!(node_id = %id, error = %e, "apply_remote: delete failed");
+                    return;
+                }
+            }
+            state.lock().await.remove(&id);
+            let v = cloud_version.max(0) as u64;
+            echo.record_local_write(&id, v);
+        }
+    }
+}
+
+fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {
+    let (state, detail) = match s {
+        SyncStatus::Disconnected => (PbState::Disconnected, String::new()),
+        SyncStatus::Connecting => (PbState::Connecting, String::new()),
+        SyncStatus::Connected => (PbState::Connected, String::new()),
+        SyncStatus::Degraded { reason } => (PbState::Error, reason.clone()),
+        SyncStatus::AuthRequired => (
+            PbState::AuthRequired,
+            "orchestrator reports AuthRequired".into(),
+        ),
+    };
+    SyncStatusEvent {
+        state: state as i32,
+        detail,
+    }
+}
+
+/// Boot-time auto-signin path. Skips PKCE and uses dev-auth directly
+/// against the cloud SurrealDB. Used by the two-daemon smoke that
+/// can't open a browser. Gated behind the `dev-auth` feature on
+/// `nodespace-sync` so a production Pro build cannot ship this.
+pub struct AutoSignin {
+    pub config: ProConfig,
+    pub node_service: Arc<NodeService>,
+    pub status_tx: watch::Sender<SyncStatusEvent>,
+    pub cancel: CancellationToken,
+}
+
+impl AutoSignin {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::Authenticating as i32,
+            detail: "auto-signin: dev-auth".into(),
+        });
+
+        let db = any::connect(&self.config.cloud_endpoint)
+            .await
+            .with_context(|| format!("connect {}", self.config.cloud_endpoint))?;
+        db.use_ns(&self.config.namespace)
+            .use_db(&self.config.database)
+            .await?;
+        let owner_tag = format!("{}:owner", self.config.collection);
+        let email = format!("{}@local", self.config.user_id);
+        let _tok = signup_or_signin(
+            &db,
+            &DevAuthConfig {
+                email,
+                password: "p1".into(),
+                held_tags: vec![owner_tag],
+                access: "user_access".into(),
+                namespace: self.config.namespace.clone(),
+                database: self.config.database.clone(),
+            },
+        )
+        .await
+        .context("dev-auth signin")?;
+
+        spawn_orchestrator(
+            db,
+            self.node_service,
+            &self.config,
+            self.status_tx,
+            self.cancel,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl CloudSyncServiceGrpc for CloudSyncSvc {
+    async fn initiate_o_auth(
+        &self,
+        req: Request<InitiateOAuthRequest>,
+    ) -> Result<Response<InitiateOAuthResponse>, Status> {
+        let req = req.into_inner();
+        let worker_url = req.worker_url.clone();
+        let user_hint = req.user_hint.clone();
+        let attempt_id = uuid::Uuid::new_v4().to_string();
+        info!(attempt = %attempt_id, worker = %worker_url, "InitiateOAuth: starting");
+
+        let status_tx = self.status_tx.clone();
+        let node_service = self.node_service.clone();
+        let config = self.config.clone();
+        let cancel = self.cancel.clone();
+
+        tokio::spawn(async move {
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::Authenticating as i32,
+                detail: format!("opening browser to {worker_url}"),
+            });
+
+            let pkce = Pkce {
+                worker_url: worker_url.clone(),
+                user_hint,
+                timeout: Duration::from_secs(300),
+            };
+            let outcome = match pkce.run().await {
+                Ok(o) => o,
+                Err(e) => {
+                    error!(error = %e, "PKCE failed");
+                    let _ = status_tx.send(SyncStatusEvent {
+                        state: PbState::Error as i32,
+                        detail: format!("PKCE failed: {e}"),
+                    });
+                    return;
+                }
+            };
+
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::Connecting as i32,
+                detail: format!("authenticating against {}", config.cloud_endpoint),
+            });
+
+            let auth_result = (async {
+                let db = any::connect(&config.cloud_endpoint)
+                    .await
+                    .with_context(|| format!("connect {}", config.cloud_endpoint))?;
+                db.use_ns(&config.namespace)
+                    .use_db(&config.database)
+                    .await?;
+                db.authenticate(outcome.jwt).await?;
+                anyhow::Ok(db)
+            })
+            .await;
+
+            match auth_result {
+                Ok(db) => {
+                    if let Err(e) =
+                        spawn_orchestrator(db, node_service, &config, status_tx.clone(), cancel)
+                            .await
+                    {
+                        warn!(error = %e, "orchestrator spawn failed");
+                        let _ = status_tx.send(SyncStatusEvent {
+                            state: PbState::Error as i32,
+                            detail: format!("orchestrator spawn failed: {e}"),
+                        });
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "cloud authenticate failed");
+                    let _ = status_tx.send(SyncStatusEvent {
+                        state: PbState::Error as i32,
+                        detail: format!("cloud authenticate failed: {e}"),
+                    });
+                }
+            }
+        });
+
+        Ok(Response::new(InitiateOAuthResponse { attempt_id }))
+    }
+
+    type InitiateMigrationStream = std::pin::Pin<
+        Box<
+            dyn tokio_stream::Stream<Item = Result<MigrationProgressEvent, Status>>
+                + Send
+                + 'static,
+        >,
+    >;
+
+    async fn initiate_migration(
+        &self,
+        _req: Request<MigrationRequest>,
+    ) -> Result<Response<Self::InitiateMigrationStream>, Status> {
+        Err(Status::unimplemented(
+            "InitiateMigration: pending — needs bulk-stamping pipeline (#16)",
+        ))
+    }
+
+    type WatchSyncStatusStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<SyncStatusEvent, Status>> + Send + 'static>,
+    >;
+
+    async fn watch_sync_status(
+        &self,
+        _req: Request<WatchSyncStatusRequest>,
+    ) -> Result<Response<Self::WatchSyncStatusStream>, Status> {
+        let stream = WatchStream::new(self.status_rx.clone()).map(Ok);
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn trigger_sync(
+        &self,
+        _req: Request<TriggerSyncRequest>,
+    ) -> Result<Response<TriggerSyncResponse>, Status> {
+        Err(Status::unimplemented(
+            "TriggerSync: pending — needs orchestrator handle exposed (#40)",
+        ))
+    }
+}

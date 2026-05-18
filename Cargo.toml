@@ -1,3 +1,7 @@
+[workspace]
+members = ["cloud-worker", "nodespaced-pro"]
+# `nodespace-sync` itself is the workspace root package below.
+
 [package]
 name = "nodespace-sync"
 version = "0.1.0"
@@ -9,14 +13,10 @@ publish = false
 name = "sync-bootstrap"
 path = "src/bin/sync-bootstrap.rs"
 
-# Pro binary (#17 — CLI daemon form). Boots CloudSyncService against
-# real cloud + dev-auth signin and reads stdin commands for firing
-# local DomainEvents. The full Tauri-wrapper scope is deferred until
-# upstream nodespace-core exposes a builder + #11 (OAuth) lands.
-[[bin]]
-name = "nodespace-pro"
-path = "src/bin/nodespace-pro.rs"
-required-features = ["dev-auth"]
+# Pro binary will be `nodespaced-pro` per ADR-031 / issue #40 —
+# a daemon binary composing `nodespace-daemon` (upstream) with
+# `CloudSyncService`. The previous Tauri-wrapper attempt is parked
+# under `archive/pro-app-monday/` for reference.
 
 # Smoke example for #29 part 1 — only compiles with `dev-auth`.
 [[example]]
@@ -36,13 +36,6 @@ required-features = ["dev-auth"]
 name = "13_pull_smoke"
 required-features = ["dev-auth"]
 
-# Smoke example for #15 — full CloudSyncService orchestration:
-# two clients, each running their own CloudSyncService with push +
-# pull wired through the orchestrator. Requires `dev-auth`.
-[[example]]
-name = "15_orchestrator_smoke"
-required-features = ["dev-auth"]
-
 [features]
 default = []
 # Enables `src/auth/dev.rs` — direct SurrealDB signup/signin against the
@@ -51,8 +44,11 @@ default = []
 dev-auth = []
 
 [dependencies]
-# Core dependency — public repo, pinned to latest alpha tag
-nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", tag = "v0.1.3-alpha-preview" }
+# Core dependency — upstream git tag.
+# Public repo — HTTPS form works anonymously and avoids needing SSH
+# auth in CI (the older ssh:// form failed on a 2026-05-18 CI run when
+# the deploy-key route stopped resolving).
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "5a0f39eb59f6fc4c87e9cb1856eeb1ee8c3e3e8a" }
 
 # SurrealDB SDK — first-class dep now that the sync-bootstrap binary
 # and the runtime sync service talk to SurrealDB Cloud directly.
