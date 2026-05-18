@@ -1,106 +1,88 @@
 //! `nodespaced-pro` — Pro-tier daemon binary.
 //!
-//! ## Composition
+//! ## What's wired today
 //!
-//! Mirrors `nodespace-daemon`'s startup (SurrealStore → NodeService →
-//! `tonic::Server::builder()`) and adds `CloudSyncService` to the
-//! server. The Tauri desktop app in `nodespace-core` is unchanged —
-//! it probes for the Pro `CloudSyncService` at startup and shows
-//! sync UI only when the probe succeeds.
+//! - SurrealStore at the configurable per-daemon `--db-path`.
+//! - `nodespace_core::NodeService` over the store.
+//! - gRPC `NodeService` (via `nodespace_daemon::NodeServiceImpl`) on
+//!   the configurable `--addr`. Embeddings disabled.
+//! - gRPC `CloudSyncService` (this crate's `cloud_sync::CloudSyncSvc`)
+//!   with a working `WatchSyncStatus` stream and an `InitiateOAuth`
+//!   handler that runs the full PKCE flow against the cloud-worker
+//!   and authenticates the daemon's outgoing SurrealDB handle.
 //!
-//! ## Status (May 18 scaffold)
+//! ## What's not wired yet
 //!
-//! Day-1 scaffold: proto compiled, gRPC stub registered. Wiring the
-//! real `nodespace_sync::CloudSyncService` orchestrator into the
-//! handler is the next work item, tracked in #40's remaining scope.
+//! - The full push/pull/echo/stamp orchestrator from
+//!   `nodespace_sync::CloudSyncService`. Authenticated db handle is
+//!   parked after `InitiateOAuth` completes; spawning the
+//!   orchestrator on top of it is the remaining #40 scope.
+//! - Embeddings + agent sessions + import services from upstream
+//!   `nodespace-daemon`. Out of scope for Pro day-1.
+//! - System tray. Out of scope; we run headless.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use tokio_stream::wrappers::ReceiverStream;
+use nodespace_core::{NodeService as CoreNodeService, SurrealStore};
+use nodespace_daemon::{NodeServiceImpl, NodeServiceServer};
 use tonic::transport::Server;
-use tonic::{Request, Response, Status};
 use tracing::info;
+
+mod auth;
+mod cloud_sync;
 
 /// Generated proto types for `nodespace.pro.v1`.
 pub mod pb {
     tonic::include_proto!("nodespace.pro.v1");
 }
 
-use pb::cloud_sync_service_server::{CloudSyncService, CloudSyncServiceServer};
-use pb::{
-    InitiateOAuthRequest, InitiateOAuthResponse, MigrationProgressEvent, MigrationRequest,
-    SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
-};
+use cloud_sync::{CloudSyncSvc, ProConfig};
+use pb::cloud_sync_service_server::CloudSyncServiceServer;
 
-/// CLI flags. Two-daemon demo uses `NODESPACED_ADDR` to bind each
-/// instance to a different port; the env var is the upstream
-/// convention so the Tauri app picks it up unchanged.
 #[derive(Parser, Debug, Clone)]
 #[command(name = "nodespaced-pro", about = "NodeSpace Pro-tier daemon")]
 struct Args {
-    /// gRPC bind address. Defaults to `[::1]:50051` per ADR-031.
+    /// gRPC bind address. ADR-031 default is loopback only.
     #[arg(long, env = "NODESPACED_ADDR", default_value = "[::1]:50051")]
     addr: SocketAddr,
+
+    /// Local SurrealKV path. Two-window demo uses different paths so
+    /// the two daemons don't race on the single-writer lock.
+    #[arg(long, env = "NODESPACED_DB_PATH")]
+    db_path: Option<PathBuf>,
+
+    /// Cloud SurrealDB endpoint. Used during `InitiateOAuth` to
+    /// authenticate the daemon's outgoing handle.
+    #[arg(
+        long,
+        env = "NODESPACED_PRO_CLOUD_ENDPOINT",
+        default_value = "ws://127.0.0.1:8001"
+    )]
+    cloud_endpoint: String,
+
+    /// Cloud namespace.
+    #[arg(
+        long,
+        env = "NODESPACED_PRO_NAMESPACE",
+        default_value = "nodespace_demo"
+    )]
+    namespace: String,
+
+    /// Cloud database.
+    #[arg(long, env = "NODESPACED_PRO_DATABASE", default_value = "main")]
+    database: String,
 }
 
-/// Stub implementation. Returns `Unimplemented` for every RPC except
-/// `WatchSyncStatus`, which immediately yields a single
-/// `DISCONNECTED` event so the Tauri frontend's capability probe
-/// succeeds (i.e. "this server speaks Pro").
-#[derive(Default)]
-struct CloudSyncStub;
-
-#[tonic::async_trait]
-impl CloudSyncService for CloudSyncStub {
-    async fn initiate_o_auth(
-        &self,
-        _req: Request<InitiateOAuthRequest>,
-    ) -> Result<Response<InitiateOAuthResponse>, Status> {
-        Err(Status::unimplemented(
-            "InitiateOAuth: scaffold stub — wire PKCE handler from nodespace_sync (issue #40)",
-        ))
+fn resolve_db_path(args: &Args) -> Result<PathBuf> {
+    if let Some(p) = args.db_path.clone() {
+        return Ok(p);
     }
-
-    type InitiateMigrationStream = ReceiverStream<Result<MigrationProgressEvent, Status>>;
-
-    async fn initiate_migration(
-        &self,
-        _req: Request<MigrationRequest>,
-    ) -> Result<Response<Self::InitiateMigrationStream>, Status> {
-        Err(Status::unimplemented(
-            "InitiateMigration: scaffold stub — wire migration service from nodespace_sync (issue #16)",
-        ))
-    }
-
-    type WatchSyncStatusStream = ReceiverStream<Result<SyncStatusEvent, Status>>;
-
-    async fn watch_sync_status(
-        &self,
-        _req: Request<WatchSyncStatusRequest>,
-    ) -> Result<Response<Self::WatchSyncStatusStream>, Status> {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        // Send one DISCONNECTED event so the client's capability
-        // probe completes successfully. Real wiring comes from the
-        // orchestrator's `watch::Receiver<SyncStatus>` once the
-        // service is composed (issue #40 remaining scope).
-        let evt = SyncStatusEvent {
-            state: pb::sync_status_event::State::Disconnected as i32,
-            detail: "scaffold stub: orchestrator not yet wired".into(),
-        };
-        let _ = tx.send(Ok(evt)).await;
-        Ok(Response::new(ReceiverStream::new(rx)))
-    }
-
-    async fn trigger_sync(
-        &self,
-        _req: Request<TriggerSyncRequest>,
-    ) -> Result<Response<TriggerSyncResponse>, Status> {
-        Err(Status::unimplemented(
-            "TriggerSync: scaffold stub — wire orchestrator force-reconcile (issue #40)",
-        ))
-    }
+    let home = std::env::var("HOME").context("HOME unset and --db-path not provided")?;
+    Ok(PathBuf::from(home).join(".nodespace").join("daemon-pro-db"))
 }
 
 #[tokio::main]
@@ -113,10 +95,50 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    info!(addr = %args.addr, "nodespaced-pro: starting (scaffold)");
+    let db_path = resolve_db_path(&args)?;
+    if let Some(parent) = db_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create db parent dir {}", parent.display()))?;
+    }
+    info!(
+        addr = %args.addr,
+        db = %db_path.display(),
+        cloud = %args.cloud_endpoint,
+        "nodespaced-pro: starting"
+    );
 
+    // --- Local services ---------------------------------------------
+    let mut store = Arc::new(
+        SurrealStore::new(db_path.clone())
+            .await
+            .context("init SurrealStore")?,
+    );
+    let node_service = Arc::new(
+        CoreNodeService::new(&mut store)
+            .await
+            .context("init NodeService")?,
+    );
+
+    // No embeddings (NLP model is optional; Pro day-1 demo skips it).
+    let node_service_grpc = NodeServiceImpl::new(node_service.clone(), None);
+
+    // --- Pro services -----------------------------------------------
+    let cloud_sync = CloudSyncSvc::new(ProConfig {
+        cloud_endpoint: args.cloud_endpoint.clone(),
+        namespace: args.namespace.clone(),
+        database: args.database.clone(),
+    });
+    let _ = &node_service; // held for orchestrator wiring (#40 follow-up)
+
+    // --- gRPC bind --------------------------------------------------
+    info!(
+        "gRPC: serving NodeService + CloudSyncService on {}",
+        args.addr
+    );
     Server::builder()
-        .add_service(CloudSyncServiceServer::new(CloudSyncStub))
+        .add_service(NodeServiceServer::new(node_service_grpc))
+        .add_service(CloudSyncServiceServer::new(cloud_sync))
         .serve_with_shutdown(args.addr, shutdown_signal())
         .await
         .context("tonic server")?;

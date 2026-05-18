@@ -10,20 +10,25 @@ name = "nodespaced-pro"
 path = "src/main.rs"
 
 [dependencies]
-# Pull in the community daemon as a library so we can mirror its
-# startup (NodeService, embeddings, signal handling) without copying
-# 300 lines. CloudSyncService is added on top in our own main.rs.
+# Pull in core types directly, and the daemon crate for its gRPC
+# `NodeServiceImpl` so we don't duplicate the tonic ↔ core adapter.
 nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "5a0f39eb59f6fc4c87e9cb1856eeb1ee8c3e3e8a" }
+nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "5a0f39eb59f6fc4c87e9cb1856eeb1ee8c3e3e8a" }
 
 # In-process sync orchestrator + auth primitives.
-nodespace-sync = { path = ".." }
+nodespace-sync = { path = "..", features = ["dev-auth"] }
+
+# SurrealDB SDK for the cloud handle.
+surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
 
 # gRPC + async.
 tonic = "0.12"
 prost = "0.13"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
 async-trait = "0.1"
+futures = "0.3"
 
 # Errors + logging.
 anyhow = "1"
@@ -33,6 +38,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # CLI.
 clap = { version = "4", features = ["derive", "env"] }
+
+# PKCE primitives — ported from archive/pro-app-monday/src-tauri/src/auth.rs.
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [build-dependencies]
 tonic-build = "0.12"
