@@ -163,7 +163,9 @@ async fn authorize_form(Query(p): Query<AuthorizeParams>) -> impl IntoResponse {
         if method != "S256" {
             return (
                 StatusCode::BAD_REQUEST,
-                Html(format!("<h1>Unsupported code_challenge_method: {method}</h1>")),
+                Html(format!(
+                    "<h1>Unsupported code_challenge_method: {method}</h1>"
+                )),
             )
                 .into_response();
         }
@@ -175,7 +177,12 @@ async fn authorize_form(Query(p): Query<AuthorizeParams>) -> impl IntoResponse {
         )
             .into_response();
     }
-    Html(render_login_form(&p.code_challenge, &p.redirect_uri, &p.state)).into_response()
+    Html(render_login_form(
+        &p.code_challenge,
+        &p.redirect_uri,
+        &p.state,
+    ))
+    .into_response()
 }
 
 fn render_login_form(code_challenge: &str, redirect_uri: &str, state: &str) -> String {
@@ -244,8 +251,7 @@ async fn authorize_submit(
             let pending = PendingCode {
                 code_challenge: f.code_challenge,
                 jwt,
-                expires_at: SystemTime::now()
-                    + Duration::from_secs(state.args.code_ttl_secs),
+                expires_at: SystemTime::now() + Duration::from_secs(state.args.code_ttl_secs),
             };
             state.pending.lock().await.insert(code.clone(), pending);
             let url = format!(
@@ -348,7 +354,12 @@ fn error_json(status: StatusCode, error: &'static str, msg: &str) -> axum::respo
         "error": error,
         "error_description": msg,
     });
-    (status, [(header::CONTENT_TYPE, "application/json")], payload.to_string()).into_response()
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        payload.to_string(),
+    )
+        .into_response()
 }
 
 /// PKCE S256 verification: `BASE64URL(SHA256(verifier)) == challenge`.
@@ -384,7 +395,10 @@ mod tests {
 
     #[test]
     fn pkce_verify_rejects_wrong_verifier() {
-        assert!(!verify_pkce("not-the-verifier", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+        assert!(!verify_pkce(
+            "not-the-verifier",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        ));
     }
 
     #[test]
@@ -403,6 +417,8 @@ mod tests {
         let b = mint_code();
         assert_ne!(a, b);
         // URL_SAFE_NO_PAD output: only [A-Za-z0-9_-]
-        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(a
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     }
 }
