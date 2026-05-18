@@ -13,7 +13,7 @@ path = "src/main.rs"
 # Pull in the community daemon as a library so we can mirror its
 # startup (NodeService, embeddings, signal handling) without copying
 # 300 lines. CloudSyncService is added on top in our own main.rs.
-nodespace-core = { git = "ssh://git@github.com/NodeSpaceAI/nodespace-core.git", rev = "5a0f39eb59f6fc4c87e9cb1856eeb1ee8c3e3e8a" }
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "5a0f39eb59f6fc4c87e9cb1856eeb1ee8c3e3e8a" }
 
 # In-process sync orchestrator + auth primitives.
 nodespace-sync = { path = ".." }
