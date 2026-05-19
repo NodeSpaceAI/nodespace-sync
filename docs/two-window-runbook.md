@@ -57,32 +57,51 @@ Logs land in `/tmp/nodespace-demo/logs/`. PIDs in
 
 ## Launch the two Tauri windows
 
-In two separate terminals (the script prints the exact commands when
-it finishes):
+Two `bun run dev:tauri` invocations fight over vite port 1420, so
+the demo runs vite once and launches the two Tauri windows as plain
+binaries pointing at the shared dev server.
 
-**Terminal A — Alice's window**
+**One-time (per fresh checkout): cold-build the no-default-features
+binary** so the launches are instant:
+
 ```bash
 cd ../core
-NODESPACED_ADDR='[::1]:50071' bun run dev:tauri
+cargo build --manifest-path packages/desktop-app/src-tauri/Cargo.toml \
+    --bin nodespace-app --no-default-features
 ```
 
-**Terminal B — Bob's window**
+Allow ~20–30 minutes on first build on an M-series mac. Subsequent
+builds are seconds.
+
+**Terminal A — vite dev server (shared by both windows)**
+```bash
+cd ../core/packages/desktop-app
+bunx vite dev --port 1420
+```
+
+**Terminal B — Alice's window**
 ```bash
 cd ../core
-NODESPACED_ADDR='[::1]:50072' bun run dev:tauri
+NODESPACED_ADDR='[::1]:50071' NODESPACED_USER=alice \
+    ./target/debug/nodespace-app
 ```
 
-> The first `bun run dev:tauri` invocation on a fresh checkout
-> triggers a cold `cargo build --no-default-features` of
-> `nodespace-app` (a separate cache from the default-features build
-> used by `cargo check`). Allow ~20–30 minutes on first launch on
-> an M-series mac. Subsequent runs are seconds.
+**Terminal C — Bob's window**
+```bash
+cd ../core
+NODESPACED_ADDR='[::1]:50072' NODESPACED_USER=bob \
+    ./target/debug/nodespace-app
+```
+
+The window titles will read `NodeSpace — alice` and `NodeSpace —
+bob` so you can tell them apart.
 
 The `NODESPACED_ADDR` env var tells the Tauri app to **skip its
 in-process daemon** and dial the external `nodespaced-pro` instead.
 That's the only switch — same Tauri binary, same Svelte frontend
 that the community build uses, sync pill renders only when the Pro
-capability probe succeeds.
+capability probe succeeds. `NODESPACED_USER` is purely cosmetic (the
+window title).
 
 ## Demo flow
 
