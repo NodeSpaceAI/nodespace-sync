@@ -53,7 +53,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::echo::EchoGuard;
-use crate::pull::{subscribe, ApplyRemote, EventProcessor};
+use crate::pull::{subscribe, subscribe_relationships, ApplyRemote, EventProcessor};
 use crate::push::event_consumer::FetchedStamped;
 use crate::push::{CloudWriter, EventConsumer};
 
@@ -204,6 +204,32 @@ where
             .await
             .context("cloud sync service: failed to subscribe LIVE SELECT FROM node")?;
 
+        // Sibling relationship-table subscription so the pull path
+        // applies edges (parent/child, member_of, mentions) alongside
+        // node mutations. Without this, a child node pulled from
+        // cloud lands locally but its hierarchy edge is never
+        // applied, and the frontend's outliner can't render the
+        // cross-window change (issue #46).
+        //
+        // Failure here is non-fatal: relationships fall back to
+        // out-of-band reconciliation, the node-side pull keeps
+        // working, and the orchestrator stays Connected. This is
+        // deliberately softer than the node-side subscribe because
+        // the legacy code path didn't subscribe to relationships at
+        // all — surfacing an outage here would regress availability
+        // for cases where the relationship table isn't yet
+        // populated.
+        let rel_stream = match subscribe_relationships(&db).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "cloud sync: relationship LIVE SELECT failed — pull path will run node-only"
+                );
+                None
+            }
+        };
+
         // Push side: own the CloudWriter (consumes the db handle).
         let writer = CloudWriter::new(db, echo.clone());
         let push_consumer = EventConsumer::new(
@@ -215,7 +241,10 @@ where
         );
 
         // Pull side.
-        let pull_processor = EventProcessor::new(stream, echo.clone(), apply, cancel.clone());
+        let mut pull_processor = EventProcessor::new(stream, echo.clone(), apply, cancel.clone());
+        if let Some(rs) = rel_stream {
+            pull_processor = pull_processor.with_relationship_stream(rs);
+        }
 
         let mut push_handle = tokio::spawn(push_consumer.run());
         let mut pull_handle = tokio::spawn(pull_processor.run());

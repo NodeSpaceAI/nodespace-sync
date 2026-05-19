@@ -32,7 +32,7 @@ use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::auth::Pkce;
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
@@ -213,21 +213,55 @@ async fn apply_remote(
         } => {
             let core = node.to_core_node();
             let id = core.id.clone();
-            let existing = ns.get_node(&id).await.ok().flatten();
-            let outcome = if let Some(existing) = existing {
-                ns.update_node(
-                    &id,
-                    existing.version,
-                    NodeUpdate {
-                        content: Some(core.content.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map(|_| ())
-            } else {
-                ns.create_node(core).await.map(|_| ())
+            // Upsert with try-update-then-create-on-not-found
+            // semantics. The previous get-then-branch shape raced
+            // against the local store: get_node could return None
+            // while another path (e.g. the date-page auto-create on
+            // window mount) created the row before our create_node
+            // ran, causing a duplicate-id failure. Conversely, an
+            // intermittent get_node-returns-Some on a row that
+            // wasn't actually there made update_node fail with
+            // "Node not found". Trying update first and falling
+            // back on NotFound is the robust shape.
+            let mut outcome: Result<(), _> = match ns.get_node(&id).await.ok().flatten() {
+                Some(existing) => ns
+                    .update_node(
+                        &id,
+                        existing.version,
+                        NodeUpdate {
+                            content: Some(core.content.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map(|_| ()),
+                None => ns.create_node(core.clone()).await.map(|_| ()),
             };
+            // If create raced and the row now exists, retry as an
+            // update. If update fell into a "not found" race (the
+            // row was deleted between get_node and update_node, or
+            // never made it through get_node's cache), retry as a
+            // create.
+            if let Err(ref e) = outcome {
+                let msg = e.to_string();
+                if msg.contains("already exists") {
+                    if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
+                        outcome = ns
+                            .update_node(
+                                &id,
+                                existing.version,
+                                NodeUpdate {
+                                    content: Some(core.content.clone()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map(|_| ());
+                    }
+                } else if msg.contains("Node not found") {
+                    outcome = ns.create_node(core).await.map(|_| ());
+                }
+            }
             if let Err(e) = outcome {
                 error!(node_id = %id, error = %e, "apply_remote: write failed");
                 return;
@@ -247,6 +281,92 @@ async fn apply_remote(
             state.lock().await.remove(&id);
             let v = cloud_version.max(0) as u64;
             echo.record_local_write(&id, v);
+        }
+        RemoteChange::RelationshipUpsert { rel } => {
+            // Cloud->local relationship apply (issue #46). Dispatch
+            // on `rel_type` to the appropriate NodeService method.
+            // The `sync-service` client tag (set in cloud_sync setup)
+            // ensures the local broadcast is filtered out of our own
+            // push consumer so we don't loop back to cloud.
+            let from = rel.from_key();
+            let to = rel.to_key();
+            match rel.rel_type.as_str() {
+                "has_child" => {
+                    if let Err(e) = ns.create_parent_edge(&to, &from, None).await {
+                        // `create_parent_edge` is idempotent at the
+                        // store level (insert-or-update on the
+                        // unique edge); a NotFound on either node is
+                        // the only common failure here. Either way,
+                        // log and continue — a follow-up
+                        // reconciliation sweep can repair gaps.
+                        error!(
+                            from = %from,
+                            to = %to,
+                            error = %e,
+                            "apply_remote: create_parent_edge failed"
+                        );
+                    }
+                }
+                "mentions" => {
+                    if let Err(e) = ns.create_mention(&from, &to).await {
+                        error!(
+                            from = %from,
+                            to = %to,
+                            error = %e,
+                            "apply_remote: create_mention failed"
+                        );
+                    }
+                }
+                other => {
+                    // member_of and custom relationship types aren't
+                    // wired to a single NodeService method —
+                    // collection membership flows through
+                    // CollectionService, custom types depend on the
+                    // schema plugin. Leave a breadcrumb for the
+                    // follow-up that fans these out.
+                    debug!(
+                        rel_type = %other,
+                        from = %from,
+                        to = %to,
+                        "apply_remote: relationship type not yet routed"
+                    );
+                }
+            }
+        }
+        RemoteChange::RelationshipDelete { rel } => {
+            let from = rel.from_key();
+            let to = rel.to_key();
+            match rel.rel_type.as_str() {
+                "mentions" => {
+                    if let Err(e) = ns.delete_mention(&from, &to).await {
+                        error!(
+                            from = %from,
+                            to = %to,
+                            error = %e,
+                            "apply_remote: delete_mention failed"
+                        );
+                    }
+                }
+                "has_child" => {
+                    // No direct delete_parent_edge — undeleting a
+                    // parent edge means re-parenting via move_node.
+                    // The demo path doesn't exercise edge deletion;
+                    // wire this when needed.
+                    debug!(
+                        from = %from,
+                        to = %to,
+                        "apply_remote: has_child delete not yet wired (follow-up)"
+                    );
+                }
+                other => {
+                    debug!(
+                        rel_type = %other,
+                        from = %from,
+                        to = %to,
+                        "apply_remote: relationship delete type not yet routed"
+                    );
+                }
+            }
         }
     }
 }
