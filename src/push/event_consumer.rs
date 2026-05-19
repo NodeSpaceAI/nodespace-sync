@@ -111,7 +111,7 @@ where
                     match event {
                         Ok(ev) => {
                             if let Err(e) = self.handle_event(ev).await {
-                                error!(error = %e, "push event handler returned an error");
+                                error!(error = format!("{e:#}"), "push event handler returned an error");
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
