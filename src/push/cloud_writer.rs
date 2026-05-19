@@ -145,10 +145,22 @@ impl CloudWriter {
         self.echo
             .record_cloud_write(&id, cloud_version_for_echo(n.version, &id));
 
+        // UPSERT, not CREATE: the local sync_state doesn't yet know
+        // the cloud_version after our own successful CREATE round-trip
+        // (the apply-side fetch_state only learns about cloud-side
+        // writes via LIVE pulls). So a follow-up NodeUpdated event for
+        // a node we just CREATEd routes back through this path with
+        // `expected_cloud_version = None`, and a plain CREATE blows
+        // up with "Database record already exists" even though the
+        // intended action is "write the new state". UPSERT is correct
+        // for the single-writer-per-id case: a subsequent UPDATE
+        // simply replaces the row with the new stamped state. Cloud
+        // OCC still applies to legitimate cross-writer races via the
+        // explicit UPDATE-with-version path in `update_node`.
         let mut resp = self
             .db
             .query(
-                "CREATE type::record('node', $id) SET \
+                "UPSERT type::record('node', $id) SET \
                     node_type = $node_type, \
                     content = $content, \
                     properties = $properties, \
@@ -174,9 +186,9 @@ impl CloudWriter {
                 surrealdb_types::Datetime::from(n.modified_at),
             ))
             .await
-            .with_context(|| format!("cloud CREATE node:{id}"))?
+            .with_context(|| format!("cloud UPSERT node:{id}"))?
             .check()
-            .with_context(|| format!("cloud CREATE node:{id} returned an error"))?;
+            .with_context(|| format!("cloud UPSERT node:{id} returned an error"))?;
 
         let rows: Vec<CloudVersionRow> = resp.take(0)?;
         match rows.into_iter().next() {
