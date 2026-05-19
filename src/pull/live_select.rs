@@ -16,6 +16,7 @@ use surrealdb::Surreal;
 use tracing::info;
 
 use crate::pull::remote_node::RemoteNode;
+use crate::pull::remote_relationship::RemoteRelationship;
 
 /// Subscribe to LIVE SELECT events for the cloud `node` table.
 ///
@@ -34,4 +35,21 @@ pub async fn subscribe(db: &Surreal<Any>) -> Result<Stream<Vec<RemoteNode>>> {
         .live()
         .await
         .context("LIVE SELECT FROM node")
+}
+
+/// Subscribe to LIVE SELECT events for the cloud `relationship`
+/// table. Needed so the pull path can apply edges (parent/child,
+/// member_of, mentions) — without this, a pulled child node
+/// arrives but its hierarchy edge never lands, so the frontend
+/// outliner doesn't display it under its parent (issue #46).
+///
+/// RLS authorises by `out.access_tags` (see cloud-schema.surql) so
+/// the stream is naturally filtered to edges the authed session
+/// has rights to traverse.
+pub async fn subscribe_relationships(db: &Surreal<Any>) -> Result<Stream<Vec<RemoteRelationship>>> {
+    info!("pull: subscribing to LIVE SELECT FROM relationship");
+    db.select::<Vec<RemoteRelationship>>("relationship")
+        .live()
+        .await
+        .context("LIVE SELECT FROM relationship")
 }
