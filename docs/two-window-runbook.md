@@ -63,14 +63,20 @@ it finishes):
 **Terminal A — Alice's window**
 ```bash
 cd ../core
-NODESPACED_ADDR='[::1]:50071' bun run --filter @nodespace/desktop-app tauri dev
+NODESPACED_ADDR='[::1]:50071' bun run dev:tauri
 ```
 
 **Terminal B — Bob's window**
 ```bash
 cd ../core
-NODESPACED_ADDR='[::1]:50072' bun run --filter @nodespace/desktop-app tauri dev
+NODESPACED_ADDR='[::1]:50072' bun run dev:tauri
 ```
+
+> The first `bun run dev:tauri` invocation on a fresh checkout
+> triggers a cold `cargo build --no-default-features` of
+> `nodespace-app` (a separate cache from the default-features build
+> used by `cargo check`). Allow ~20–30 minutes on first launch on
+> an M-series mac. Subsequent runs are seconds.
 
 The `NODESPACED_ADDR` env var tells the Tauri app to **skip its
 in-process daemon** and dial the external `nodespaced-pro` instead.
