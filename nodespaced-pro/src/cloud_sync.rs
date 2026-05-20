@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use nodespace_core::{NodeService, NodeUpdate};
+use nodespace_core::{NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::auth::dev::{signup_or_signin, DevAuthConfig};
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::RemoteChange;
@@ -213,55 +213,16 @@ async fn apply_remote(
         } => {
             let core = node.to_core_node();
             let id = core.id.clone();
-            // Upsert with try-update-then-create-on-not-found
-            // semantics. The previous get-then-branch shape raced
-            // against the local store: get_node could return None
-            // while another path (e.g. the date-page auto-create on
-            // window mount) created the row before our create_node
-            // ran, causing a duplicate-id failure. Conversely, an
+            // Upsert with try-get-then-branch + one fallback on the
+            // narrow race window between `get_node` and the
+            // subsequent write. `get_node` can return None while
+            // another path (e.g. the date-page auto-create on
+            // window mount) creates the row before our create_node
+            // runs, causing a duplicate-id failure. Conversely, an
             // intermittent get_node-returns-Some on a row that
-            // wasn't actually there made update_node fail with
-            // "Node not found". Trying update first and falling
-            // back on NotFound is the robust shape.
-            let mut outcome: Result<(), _> = match ns.get_node(&id).await.ok().flatten() {
-                Some(existing) => ns
-                    .update_node(
-                        &id,
-                        existing.version,
-                        NodeUpdate {
-                            content: Some(core.content.clone()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map(|_| ()),
-                None => ns.create_node(core.clone()).await.map(|_| ()),
-            };
-            // If create raced and the row now exists, retry as an
-            // update. If update fell into a "not found" race (the
-            // row was deleted between get_node and update_node, or
-            // never made it through get_node's cache), retry as a
-            // create.
-            if let Err(ref e) = outcome {
-                let msg = e.to_string();
-                if msg.contains("already exists") {
-                    if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
-                        outcome = ns
-                            .update_node(
-                                &id,
-                                existing.version,
-                                NodeUpdate {
-                                    content: Some(core.content.clone()),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .map(|_| ());
-                    }
-                } else if msg.contains("Node not found") {
-                    outcome = ns.create_node(core).await.map(|_| ());
-                }
-            }
+            // wasn't actually there makes update_node fail with
+            // NodeNotFound. One retry covers either race.
+            let outcome = apply_node_upsert(ns, &id, &core).await;
             if let Err(e) = outcome {
                 error!(node_id = %id, error = %e, "apply_remote: write failed");
                 return;
@@ -369,6 +330,72 @@ async fn apply_remote(
             }
         }
     }
+}
+
+/// Apply a node Upsert with a single retry on the narrow race window
+/// between `get_node` and the subsequent write. Uses typed
+/// `NodeServiceError` variant matching for the retry decision so the
+/// path doesn't depend on upstream error-message wording.
+///
+/// Semantics:
+/// * `get_node` returns `Some(existing)`: try `update_node`. If it
+///   fails with `NodeNotFound` (row was deleted or `get_node`
+///   returned a stale cached value), fall back to `create_node`.
+/// * `get_node` returns `None`: try `create_node`. If it fails with
+///   anything that we can recognise as "the row exists now" — see the
+///   `is_already_exists_error` helper — re-fetch and `update_node`.
+///
+/// "Already exists" still requires inspecting the error text because
+/// `NodeServiceError` has no typed variant for it today; the error
+/// surfaces as `QueryFailed` wrapping the SurrealDB message. The
+/// helper isolates that string match so future upstream cleanup
+/// (typed `AlreadyExists` variant) is a one-line swap.
+async fn apply_node_upsert(
+    ns: &Arc<NodeService>,
+    id: &str,
+    core: &nodespace_core::Node,
+) -> Result<(), NodeServiceError> {
+    let update = || NodeUpdate {
+        content: Some(core.content.clone()),
+        ..Default::default()
+    };
+    match ns.get_node(id).await.ok().flatten() {
+        Some(existing) => match ns.update_node(id, existing.version, update()).await {
+            Ok(_) => Ok(()),
+            Err(NodeServiceError::NodeNotFound { .. }) => {
+                // Row vanished between get + update — retry as create.
+                ns.create_node(core.clone()).await.map(|_| ())
+            }
+            Err(e) => Err(e),
+        },
+        None => match ns.create_node(core.clone()).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_already_exists_error(&e) => {
+                // Another path created the row between our get + create.
+                // Re-fetch and apply as an update.
+                let Some(existing) = ns.get_node(id).await.ok().flatten() else {
+                    return Err(e);
+                };
+                ns.update_node(id, existing.version, update())
+                    .await
+                    .map(|_| ())
+            }
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// `NodeServiceError::QueryFailed` is the only path the upstream
+/// surfaces an "already exists" duplicate-id failure through (the
+/// inner SurrealDB error is wrapped textually). Narrow the
+/// string-match to that variant so unrelated `QueryFailed` errors
+/// don't trip the retry. TODO: swap for a typed
+/// `NodeServiceError::AlreadyExists { id }` if upstream adds one.
+fn is_already_exists_error(e: &NodeServiceError) -> bool {
+    matches!(
+        e,
+        NodeServiceError::QueryFailed(msg) if msg.contains("already exists")
+    )
 }
 
 fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {
