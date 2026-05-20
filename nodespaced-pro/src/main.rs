@@ -9,6 +9,24 @@
 //! - gRPC `nodespace.pro.v1.CloudSyncService` via this crate's
 //!   [`cloud_sync::CloudSyncSvc`]
 //!
+//! ## Transport (ADR-033)
+//!
+//! Binds a Unix Domain Socket so the Tauri desktop app's standard
+//! `GrpcClient::connect()` path can dial it the same way it dials the
+//! community `nodespaced`. The path resolution order is:
+//!
+//!   1. `--socket` flag if explicit
+//!   2. `NODESPACED_SOCKET` env var
+//!   3. `~/.nodespace/daemon-<user_id>.sock` (per-user, so the
+//!      two-window dev harness can run two daemons on the same
+//!      machine without colliding)
+//!
+//! The desktop app sets `NODESPACED_SOCKET` per window to point at
+//! the matching daemon socket. ADR-033's production default
+//! (`~/.nodespace/daemon.sock`) is what's used when only one daemon
+//! runs on the machine — the per-user fallback is purely a dev
+//! convenience.
+//!
 //! ## Sign-in paths
 //!
 //! - **PKCE** (production): UI calls `InitiateOAuth`, browser opens
@@ -21,7 +39,6 @@
 //!   browser. Used by `examples/smoke.rs` to validate end-to-end
 //!   propagation between two daemons.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,6 +46,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nodespace_core::{NodeService as CoreNodeService, SurrealStore};
 use nodespace_daemon::{NodeServiceImpl, NodeServiceServer};
+use tokio::net::UnixListener;
+use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use tracing::{error, info};
@@ -47,9 +66,12 @@ use pb::cloud_sync_service_server::CloudSyncServiceServer;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "nodespaced-pro", about = "NodeSpace Pro-tier daemon")]
 struct Args {
-    /// gRPC bind address. ADR-031 default is loopback only.
-    #[arg(long, env = "NODESPACED_ADDR", default_value = "[::1]:50051")]
-    addr: SocketAddr,
+    /// Unix Domain Socket path. Honors `NODESPACED_SOCKET` env var.
+    /// Defaults to `~/.nodespace/daemon-<user_id>.sock` so the
+    /// two-window dev harness can run multiple daemons without
+    /// colliding on `~/.nodespace/daemon.sock`.
+    #[arg(long, env = "NODESPACED_SOCKET")]
+    socket: Option<PathBuf>,
 
     /// Local SurrealKV path. Two-daemon demo uses different paths so
     /// the two daemons don't race on the single-writer lock.
@@ -102,6 +124,20 @@ fn resolve_db_path(args: &Args) -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".nodespace").join("daemon-pro-db"))
 }
 
+fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
+    if let Some(p) = args.socket.clone() {
+        return Ok(p);
+    }
+    let home = std::env::var("HOME").context("HOME unset and --socket not provided")?;
+    // Per-user so two daemons on the same machine (two-window dev
+    // harness) don't collide on `~/.nodespace/daemon.sock`. The
+    // production default (single daemon, single socket) would
+    // override via the env var or flag.
+    Ok(PathBuf::from(home)
+        .join(".nodespace")
+        .join(format!("daemon-{}.sock", args.user_id)))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -113,13 +149,26 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let db_path = resolve_db_path(&args)?;
+    let socket_path = resolve_socket_path(&args)?;
     if let Some(parent) = db_path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("create db parent dir {}", parent.display()))?;
     }
+    if let Some(parent) = socket_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create socket parent dir {}", parent.display()))?;
+    }
+    // Remove a stale socket from a previous run. UnixListener::bind
+    // refuses to bind if the file already exists.
+    if socket_path.exists() {
+        tokio::fs::remove_file(&socket_path)
+            .await
+            .with_context(|| format!("remove stale socket {}", socket_path.display()))?;
+    }
     info!(
-        addr = %args.addr,
+        socket = %socket_path.display(),
         db = %db_path.display(),
         cloud = %args.cloud_endpoint,
         user = %args.user_id,
@@ -169,21 +218,29 @@ async fn main() -> Result<()> {
         });
     }
 
-    // --- gRPC bind --------------------------------------------------
+    // --- gRPC bind (UDS) --------------------------------------------
+    let listener = UnixListener::bind(&socket_path)
+        .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
     info!(
-        "gRPC: serving NodeService + CloudSyncService on {}",
-        args.addr
+        socket = %socket_path.display(),
+        "gRPC: serving NodeService + CloudSyncService on UDS"
     );
     let shutdown_cancel = cancel.clone();
-    Server::builder()
+    let serve_result = Server::builder()
         .add_service(NodeServiceServer::new(node_service_grpc))
         .add_service(CloudSyncServiceServer::new(cloud_sync))
-        .serve_with_shutdown(args.addr, async move {
+        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async move {
             shutdown_signal().await;
             shutdown_cancel.cancel();
         })
-        .await
-        .context("tonic server")?;
+        .await;
+
+    // Best-effort cleanup: remove the socket file on shutdown so the
+    // next run doesn't see a stale path. UnixListener already drops
+    // its file handle, but the inode lingers.
+    let _ = tokio::fs::remove_file(&socket_path).await;
+
+    serve_result.context("tonic server")?;
 
     info!("nodespaced-pro: shutdown complete");
     Ok(())
