@@ -46,7 +46,9 @@ pub const SYNC_SERVICE_CLIENT_ID: &str = "sync-service";
 /// - `expected_cloud_version`: what `sync_state` thinks cloud
 ///   currently holds. The CloudWriter's `UPDATE … WHERE version = …`
 ///   uses this. For a brand-new node (no prior cloud version),
-///   return `None` so the consumer calls `create_node` instead.
+///   return `None` so the consumer calls `upsert_node` instead —
+///   note that `upsert_node` does **not** enforce OCC; see its
+///   doc comment for the LWW trade-off and `access_tags` caveat.
 pub struct FetchedStamped {
     pub stamped: StampedNode,
     pub expected_cloud_version: Option<i64>,
@@ -193,8 +195,13 @@ where
             return Ok(());
         }
 
+        // `expected_cloud_version.is_none()` does **not** mean
+        // create-semantics — it means "we don't have a cached cloud
+        // version yet". `upsert_node` is LWW-without-OCC (see its
+        // doc comment for the trade-off); `update_node` enforces
+        // `WHERE version = $expected` for genuine cross-writer races.
         let outcome = match expected_cloud_version {
-            None => self.writer.create_node(&stamped).await?,
+            None => self.writer.upsert_node(&stamped).await?,
             Some(expected) => self.writer.update_node(&stamped, expected).await?,
         };
 

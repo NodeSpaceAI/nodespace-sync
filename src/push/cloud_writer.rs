@@ -117,18 +117,56 @@ impl CloudWriter {
         &self.db
     }
 
-    /// Apply a CREATE to the cloud `node` table. Used for events
-    /// classified locally as "new row" (i.e. the local sync state has
-    /// no record of this id ever syncing).
+    /// Apply an **UPSERT** (write-or-overwrite) to the cloud `node`
+    /// table. The caller picks this path when the local sync state
+    /// has no record of this id ever syncing
+    /// (`expected_cloud_version == None`). Despite the
+    /// caller-side framing of "create vs update", this method
+    /// **does not enforce OCC**: it has no `WHERE version = $expected`
+    /// clause, so on collision it silently overwrites the row with
+    /// the new stamped state. The OCC-aware path is
+    /// [`Self::update_node`] (`WHERE version = $expected`); callers
+    /// that strictly require create semantics must probe-and-update
+    /// via that method instead.
     ///
-    /// The write goes through RLS — if the authed session lacks
+    /// ## Why UPSERT, not CREATE
+    ///
+    /// Each user write produces one `NodeCreated` followed by N
+    /// `NodeUpdated` broadcast events (each keystroke). The local
+    /// sync_state on the apply side only learns about cloud-side
+    /// versions via LIVE pulls, so a follow-up `NodeUpdated`
+    /// arriving before our own CREATE's LIVE echo has been
+    /// consumed routes back through this method with
+    /// `expected_cloud_version = None`. A plain CREATE would fail
+    /// with "Database record already exists"; the intended action
+    /// is "write the new state". UPSERT collapses both cases.
+    /// Single-writer-per-id (the orchestrator's invariant) makes
+    /// the loss of OCC harmless here. See the upstream domain-event
+    /// duplication finding documented in the PR description for the
+    /// root-cause context.
+    ///
+    /// ## `access_tags` caveat
+    ///
+    /// The `SET access_tags = $access_tags` clause overwrites the
+    /// cloud row's tags on every call. The
+    /// [`StampedNode`](crate::push::StampedNode) caller must produce
+    /// the **current authoritative** set at the moment this method
+    /// runs, not a value cached from the event payload — otherwise
+    /// an out-of-band tag change (admin grant, share addition) made
+    /// between events on the same id will be silently reverted to
+    /// the at-event-time set. Switching the SET clause to
+    /// `array::union(access_tags, $access_tags)` would make this
+    /// additive but is out of scope here.
+    ///
+    /// RLS still applies: if the authed session lacks
     /// `:modify` / `:owner` for any of `stamped.access_tags`, cloud
-    /// silently rejects and returns `NotApplied`. The stamping pass
-    /// (#28) is the right place to pre-validate; the writer just
-    /// surfaces the outcome.
-    pub async fn create_node(&self, stamped: &StampedNode) -> Result<WriteOutcome> {
+    /// silently rejects and this returns
+    /// [`WriteOutcome::NotApplied`]. The stamping pass (#28) is the
+    /// right place to pre-validate; the writer just surfaces the
+    /// outcome.
+    pub async fn upsert_node(&self, stamped: &StampedNode) -> Result<WriteOutcome> {
         let id = stamped.id().to_string();
-        debug!(node_id = %id, "cloud create");
+        debug!(node_id = %id, "cloud upsert");
         let n = &stamped.node;
 
         // Record the (id, version) we're about to push into the
@@ -201,7 +239,7 @@ impl CloudWriter {
                 info!(
                     node_id = id,
                     cloud_version = row.version,
-                    "cloud create applied"
+                    "cloud upsert applied"
                 );
                 Ok(WriteOutcome::Applied {
                     cloud_version: row.version,
@@ -210,7 +248,7 @@ impl CloudWriter {
             None => {
                 warn!(
                     node_id = id,
-                    "cloud create returned 0 rows — likely RLS rejection (#31 silent-rejection)"
+                    "cloud upsert returned 0 rows — likely RLS rejection (#31 silent-rejection)"
                 );
                 Ok(WriteOutcome::NotApplied)
             }
@@ -243,7 +281,7 @@ impl CloudWriter {
         );
         let n = &stamped.node;
 
-        // Pre-record the cloud-echo entry; see `create_node` for the
+        // Pre-record the cloud-echo entry; see `upsert_node` for the
         // race window this closes. Safe under OCC mismatch (no LIVE
         // event will fire for the un-written version).
         self.echo
