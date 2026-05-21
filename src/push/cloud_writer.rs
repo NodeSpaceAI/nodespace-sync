@@ -117,18 +117,56 @@ impl CloudWriter {
         &self.db
     }
 
-    /// Apply a CREATE to the cloud `node` table. Used for events
-    /// classified locally as "new row" (i.e. the local sync state has
-    /// no record of this id ever syncing).
+    /// Apply an **UPSERT** (write-or-overwrite) to the cloud `node`
+    /// table. The caller picks this path when the local sync state
+    /// has no record of this id ever syncing
+    /// (`expected_cloud_version == None`). Despite the
+    /// caller-side framing of "create vs update", this method
+    /// **does not enforce OCC**: it has no `WHERE version = $expected`
+    /// clause, so on collision it silently overwrites the row with
+    /// the new stamped state. The OCC-aware path is
+    /// [`Self::update_node`] (`WHERE version = $expected`); callers
+    /// that strictly require create semantics must probe-and-update
+    /// via that method instead.
     ///
-    /// The write goes through RLS — if the authed session lacks
+    /// ## Why UPSERT, not CREATE
+    ///
+    /// Each user write produces one `NodeCreated` followed by N
+    /// `NodeUpdated` broadcast events (each keystroke). The local
+    /// sync_state on the apply side only learns about cloud-side
+    /// versions via LIVE pulls, so a follow-up `NodeUpdated`
+    /// arriving before our own CREATE's LIVE echo has been
+    /// consumed routes back through this method with
+    /// `expected_cloud_version = None`. A plain CREATE would fail
+    /// with "Database record already exists"; the intended action
+    /// is "write the new state". UPSERT collapses both cases.
+    /// Single-writer-per-id (the orchestrator's invariant) makes
+    /// the loss of OCC harmless here. See the upstream domain-event
+    /// duplication finding documented in the PR description for the
+    /// root-cause context.
+    ///
+    /// ## `access_tags` caveat
+    ///
+    /// The `SET access_tags = $access_tags` clause overwrites the
+    /// cloud row's tags on every call. The
+    /// [`StampedNode`](crate::push::StampedNode) caller must produce
+    /// the **current authoritative** set at the moment this method
+    /// runs, not a value cached from the event payload — otherwise
+    /// an out-of-band tag change (admin grant, share addition) made
+    /// between events on the same id will be silently reverted to
+    /// the at-event-time set. Switching the SET clause to
+    /// `array::union(access_tags, $access_tags)` would make this
+    /// additive but is out of scope here.
+    ///
+    /// RLS still applies: if the authed session lacks
     /// `:modify` / `:owner` for any of `stamped.access_tags`, cloud
-    /// silently rejects and returns `NotApplied`. The stamping pass
-    /// (#28) is the right place to pre-validate; the writer just
-    /// surfaces the outcome.
-    pub async fn create_node(&self, stamped: &StampedNode) -> Result<WriteOutcome> {
+    /// silently rejects and this returns
+    /// [`WriteOutcome::NotApplied`]. The stamping pass (#28) is the
+    /// right place to pre-validate; the writer just surfaces the
+    /// outcome.
+    pub async fn upsert_node(&self, stamped: &StampedNode) -> Result<WriteOutcome> {
         let id = stamped.id().to_string();
-        debug!(node_id = %id, "cloud create");
+        debug!(node_id = %id, "cloud upsert");
         let n = &stamped.node;
 
         // Record the (id, version) we're about to push into the
@@ -145,10 +183,22 @@ impl CloudWriter {
         self.echo
             .record_cloud_write(&id, cloud_version_for_echo(n.version, &id));
 
+        // UPSERT, not CREATE: the local sync_state doesn't yet know
+        // the cloud_version after our own successful CREATE round-trip
+        // (the apply-side fetch_state only learns about cloud-side
+        // writes via LIVE pulls). So a follow-up NodeUpdated event for
+        // a node we just CREATEd routes back through this path with
+        // `expected_cloud_version = None`, and a plain CREATE blows
+        // up with "Database record already exists" even though the
+        // intended action is "write the new state". UPSERT is correct
+        // for the single-writer-per-id case: a subsequent UPDATE
+        // simply replaces the row with the new stamped state. Cloud
+        // OCC still applies to legitimate cross-writer races via the
+        // explicit UPDATE-with-version path in `update_node`.
         let mut resp = self
             .db
             .query(
-                "CREATE type::record('node', $id) SET \
+                "UPSERT type::record('node', $id) SET \
                     node_type = $node_type, \
                     content = $content, \
                     properties = $properties, \
@@ -174,9 +224,9 @@ impl CloudWriter {
                 surrealdb_types::Datetime::from(n.modified_at),
             ))
             .await
-            .with_context(|| format!("cloud CREATE node:{id}"))?
+            .with_context(|| format!("cloud UPSERT node:{id}"))?
             .check()
-            .with_context(|| format!("cloud CREATE node:{id} returned an error"))?;
+            .with_context(|| format!("cloud UPSERT node:{id} returned an error"))?;
 
         let rows: Vec<CloudVersionRow> = resp.take(0)?;
         match rows.into_iter().next() {
@@ -189,7 +239,7 @@ impl CloudWriter {
                 info!(
                     node_id = id,
                     cloud_version = row.version,
-                    "cloud create applied"
+                    "cloud upsert applied"
                 );
                 Ok(WriteOutcome::Applied {
                     cloud_version: row.version,
@@ -198,7 +248,7 @@ impl CloudWriter {
             None => {
                 warn!(
                     node_id = id,
-                    "cloud create returned 0 rows — likely RLS rejection (#31 silent-rejection)"
+                    "cloud upsert returned 0 rows — likely RLS rejection (#31 silent-rejection)"
                 );
                 Ok(WriteOutcome::NotApplied)
             }
@@ -231,7 +281,7 @@ impl CloudWriter {
         );
         let n = &stamped.node;
 
-        // Pre-record the cloud-echo entry; see `create_node` for the
+        // Pre-record the cloud-echo entry; see `upsert_node` for the
         // race window this closes. Safe under OCC mismatch (no LIVE
         // event will fire for the un-written version).
         self.echo
@@ -566,5 +616,88 @@ mod tests {
             WriteOutcome::Applied { cloud_version: 4 },
             WriteOutcome::NotApplied
         );
+    }
+
+    /// Boot an in-memory SurrealDB and switch into a throwaway
+    /// namespace + database. Test-only — uses the `kv-mem`
+    /// dev-dependency feature so the production `surrealdb` build
+    /// (`protocol-ws` only) isn't affected.
+    async fn in_memory_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("connect in-memory surreal");
+        db.use_ns("test")
+            .use_db("test")
+            .await
+            .expect("use test ns/db");
+        db
+    }
+
+    /// Regression test for the duplicate-CREATE bug (issue #48) that
+    /// `upsert_node` exists to fix.
+    ///
+    /// The bug: one user write produces a `NodeCreated` followed by
+    /// N `NodeUpdated` events. The local sync_state on the apply
+    /// side only learns about cloud-side versions via LIVE pulls,
+    /// so the follow-up `NodeUpdated` arrives at
+    /// `handle_node_upsert` with `expected_cloud_version = None`
+    /// (same as the original create). With CREATE semantics that
+    /// follow-up failed with "Database record already exists".
+    /// UPSERT collapses both cases.
+    ///
+    /// This test exercises the actual query path against an
+    /// in-memory SurrealDB: two consecutive `upsert_node` calls
+    /// with the same id, simulating the
+    /// `(NodeCreated, NodeUpdated)` race. A regression that swaps
+    /// UPSERT back to CREATE fails this test on the second call.
+    #[tokio::test]
+    async fn upsert_node_overwrites_existing_row() {
+        let db = in_memory_db().await;
+        let echo = Arc::new(EchoGuard::new());
+        let writer = CloudWriter::new(db.clone(), echo);
+
+        // First write: simulates the `NodeCreated` event.
+        let first = fake_stamped("regress-1", 1);
+        let outcome = writer
+            .upsert_node(&first)
+            .await
+            .expect("first upsert returns Ok");
+        assert_eq!(outcome, WriteOutcome::Applied { cloud_version: 1 });
+
+        // Second write: simulates the follow-up `NodeUpdated` event
+        // routed through the same `expected_cloud_version = None`
+        // branch the consumer takes when the local sync_state
+        // hasn't yet caught up. Content differs to verify the row
+        // actually got overwritten (not silently no-op'd).
+        let mut second_node = first.node.clone();
+        second_node.content = "updated".into();
+        second_node.version = 2;
+        let second = StampedNode::new(second_node, first.access_tags.clone());
+
+        let outcome = writer
+            .upsert_node(&second)
+            .await
+            .expect("second upsert does NOT fail with `already exists`");
+        assert_eq!(outcome, WriteOutcome::Applied { cloud_version: 2 });
+
+        // Verify the row was actually overwritten with the second
+        // payload — UPSERT shouldn't silently keep the first.
+        let mut resp = db
+            .query("SELECT version, content FROM type::record('node', $id)")
+            .bind(("id", "regress-1".to_string()))
+            .await
+            .expect("post-write read query")
+            .check()
+            .expect("post-write read check");
+        #[derive(Debug, serde::Deserialize, surrealdb::types::SurrealValue)]
+        #[surreal(crate = "surrealdb::types")]
+        struct Row {
+            version: i64,
+            content: String,
+        }
+        let rows: Vec<Row> = resp.take(0).expect("post-write row");
+        let row = rows.into_iter().next().expect("row exists");
+        assert_eq!(row.version, 2);
+        assert_eq!(row.content, "updated");
     }
 }
