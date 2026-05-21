@@ -21,20 +21,34 @@ production single-daemon path uses (ADR-033).
 
 - `nodespace-sync` and `nodespace-core` checked out as **siblings**
   (`~/nodespace/sync` and `~/nodespace/core` is the canonical
-  layout).
+  layout — override with `CORE_ROOT=…` if yours differs).
 - `bun install` already run in `nodespace-core` (one-time per
-  fresh checkout).
+  fresh checkout). `bunx` must be on `$PATH`.
 - `surreal` CLI installed.
 - macOS for browser PKCE callback. The PKCE sign-in flow assumes
   `open` is available to launch the system browser.
+- **`NODESPACE_SYNC_ROOT_PASS`** exported in your shell. The script
+  fails fast if it's unset — there's no checked-in default so a
+  demo password doesn't leak into a less-isolated context later.
+  For local dev: `export NODESPACE_SYNC_ROOT_PASS=root`.
 
 ## One-command spin-up
 
 From the **sync repo root**:
 
 ```bash
-./scripts/run-two-daemons.sh
+export NODESPACE_SYNC_ROOT_PASS=root         # one-time per shell
+./scripts/run-two-daemons.sh                  # default: preserves prior state
+RUN_CLEAN=1 ./scripts/run-two-daemons.sh      # wipe DBs + sockets first
 ```
+
+The script preserves the previous run's SurrealKV state and socket
+files by default, so a flaky propagation bug stays inspectable.
+Pass `RUN_CLEAN=1` only when you want a known-empty slate.
+
+The first run cold-builds `sync-bootstrap`, `cloud-worker`, and
+`nodespaced-pro` from source — expect 5–10 minutes on a clean
+cargo cache. Subsequent runs are seconds.
 
 This brings up, in order:
 
@@ -68,11 +82,18 @@ Two parallel `bun run dev:tauri` invocations fight over vite's port
 two Tauri windows as plain `nodespace-app` binaries pointing at it.
 The script prints the exact commands when it finishes.
 
+All `cd` commands below use `$CORE_ROOT` (default `../core`). Set
+`CORE_ROOT` once in your shell if your sibling-repo layout differs:
+
+```bash
+export CORE_ROOT=~/work/nodespace-core   # only if not ../core
+```
+
 **One-time (per fresh checkout): cold-build the
 no-default-features binary** so the launches are instant:
 
 ```bash
-cd ../core
+cd "$CORE_ROOT"
 cargo build --manifest-path packages/desktop-app/src-tauri/Cargo.toml \
     --bin nodespace-app --no-default-features
 ```
@@ -82,20 +103,20 @@ builds are seconds.
 
 **Terminal A — vite dev server (shared by both windows)**
 ```bash
-cd ../core/packages/desktop-app
+cd "$CORE_ROOT/packages/desktop-app"
 bunx vite dev --port 1420
 ```
 
 **Terminal B — Alice's window**
 ```bash
-cd ../core
+cd "$CORE_ROOT"
 NODESPACED_SOCKET=/tmp/nodespace-demo/sockets/alice.sock \
     ./target/debug/nodespace-app
 ```
 
 **Terminal C — Bob's window**
 ```bash
-cd ../core
+cd "$CORE_ROOT"
 NODESPACED_SOCKET=/tmp/nodespace-demo/sockets/bob.sock \
     ./target/debug/nodespace-app
 ```

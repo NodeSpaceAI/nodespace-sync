@@ -129,6 +129,16 @@ fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
         return Ok(p);
     }
     let home = std::env::var("HOME").context("HOME unset and --socket not provided")?;
+    // Refuse path separators in `--user-id` so we can't synthesize a
+    // socket path that escapes `~/.nodespace/`. The flag is also a
+    // dev-auth account key downstream — alpha-num plus dashes is the
+    // expected shape; reject anything that looks like a path.
+    if args.user_id.contains('/') || args.user_id.contains("..") || args.user_id.is_empty() {
+        anyhow::bail!(
+            "invalid --user-id {:?}: must not contain '/', '..', or be empty",
+            args.user_id
+        );
+    }
     // Per-user so two daemons on the same machine (two-window dev
     // harness) don't collide on `~/.nodespace/daemon.sock`. The
     // production default (single daemon, single socket) would
@@ -136,6 +146,18 @@ fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
     Ok(PathBuf::from(home)
         .join(".nodespace")
         .join(format!("daemon-{}.sock", args.user_id)))
+}
+
+/// Returns `true` if `path` exists and is a Unix domain socket.
+/// Used before unlinking so we never delete a regular file at the
+/// configured socket path (typo, env-var leak, etc.).
+#[cfg(unix)]
+fn is_unix_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_socket(),
+        Err(_) => false,
+    }
 }
 
 #[tokio::main]
@@ -161,8 +183,17 @@ async fn main() -> Result<()> {
             .with_context(|| format!("create socket parent dir {}", parent.display()))?;
     }
     // Remove a stale socket from a previous run. UnixListener::bind
-    // refuses to bind if the file already exists.
+    // refuses to bind if the file already exists. Guarded by a
+    // type check: only unlink if the existing path is actually a
+    // Unix domain socket, never a regular file pointed at by a
+    // typo / env-var leak / another tool.
     if socket_path.exists() {
+        if !is_unix_socket(&socket_path) {
+            anyhow::bail!(
+                "refusing to bind: {} exists and is not a Unix socket",
+                socket_path.display()
+            );
+        }
         tokio::fs::remove_file(&socket_path)
             .await
             .with_context(|| format!("remove stale socket {}", socket_path.display()))?;
@@ -226,21 +257,23 @@ async fn main() -> Result<()> {
         "gRPC: serving NodeService + CloudSyncService on UDS"
     );
     let shutdown_cancel = cancel.clone();
-    let serve_result = Server::builder()
+    Server::builder()
         .add_service(NodeServiceServer::new(node_service_grpc))
         .add_service(CloudSyncServiceServer::new(cloud_sync))
         .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async move {
             shutdown_signal().await;
             shutdown_cancel.cancel();
         })
-        .await;
+        .await
+        .context("tonic server")?;
 
-    // Best-effort cleanup: remove the socket file on shutdown so the
-    // next run doesn't see a stale path. UnixListener already drops
-    // its file handle, but the inode lingers.
-    let _ = tokio::fs::remove_file(&socket_path).await;
-
-    serve_result.context("tonic server")?;
+    // Don't unlink the socket on shutdown. The inode lingers but the
+    // next startup's bind-time check (`is_unix_socket` → remove)
+    // cleans it up. Removing here would race a supervisor restart
+    // that brings up a new daemon between our `serve_with_…`
+    // returning and this line firing: the new daemon's
+    // `UnixListener::bind` would succeed, then we'd unlink its
+    // socket out from under it.
 
     info!("nodespaced-pro: shutdown complete");
     Ok(())
