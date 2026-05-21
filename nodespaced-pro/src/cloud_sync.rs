@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use nodespace_core::{NodeService, NodeUpdate};
+use nodespace_core::{NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::auth::dev::{signup_or_signin, DevAuthConfig};
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::RemoteChange;
@@ -32,7 +32,7 @@ use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::auth::Pkce;
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
@@ -213,21 +213,16 @@ async fn apply_remote(
         } => {
             let core = node.to_core_node();
             let id = core.id.clone();
-            let existing = ns.get_node(&id).await.ok().flatten();
-            let outcome = if let Some(existing) = existing {
-                ns.update_node(
-                    &id,
-                    existing.version,
-                    NodeUpdate {
-                        content: Some(core.content.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map(|_| ())
-            } else {
-                ns.create_node(core).await.map(|_| ())
-            };
+            // Upsert with try-get-then-branch + one fallback on the
+            // narrow race window between `get_node` and the
+            // subsequent write. `get_node` can return None while
+            // another path (e.g. the date-page auto-create on
+            // window mount) creates the row before our create_node
+            // runs, causing a duplicate-id failure. Conversely, an
+            // intermittent get_node-returns-Some on a row that
+            // wasn't actually there makes update_node fail with
+            // NodeNotFound. One retry covers either race.
+            let outcome = apply_node_upsert(ns, &id, &core).await;
             if let Err(e) = outcome {
                 error!(node_id = %id, error = %e, "apply_remote: write failed");
                 return;
@@ -248,7 +243,183 @@ async fn apply_remote(
             let v = cloud_version.max(0) as u64;
             echo.record_local_write(&id, v);
         }
+        RemoteChange::RelationshipUpsert { rel } => {
+            // Cloud->local relationship apply (issue #46). Dispatch
+            // on `rel_type` to the appropriate NodeService method.
+            //
+            // **Echo suppression on the local re-broadcast.** This
+            // `ns` is `sync_service_local` (built in `spawn_orchestrator`
+            // via `node_service.with_client("sync-service")`), so the
+            // `RelationshipCreated` / `RelationshipUpdated` event the
+            // `create_parent_edge` / `create_mention` call below
+            // emits on the local broadcast channel carries
+            // `source_client_id = Some("sync-service")`. The push
+            // consumer's L1 origin gate
+            // (`SYNC_SERVICE_CLIENT_ID == "sync-service"`) skips
+            // events that came from us — so the cloud-pulled
+            // relationship doesn't loop back through the push side.
+            // This is the load-bearing mechanism; the writer's
+            // probe-before-RELATE idempotency is a defense-in-depth
+            // second line but should never need to fire for an own
+            // echo.
+            let from = rel.from_key();
+            let to = rel.to_key();
+            match rel.rel_type.as_str() {
+                "has_child" => {
+                    if let Err(e) = ns.create_parent_edge(&to, &from, None).await {
+                        // `create_parent_edge` is idempotent at the
+                        // store level (insert-or-update on the
+                        // unique edge); a NotFound on either node is
+                        // the only common failure here. Either way,
+                        // log and continue — a follow-up
+                        // reconciliation sweep can repair gaps.
+                        error!(
+                            from = %from,
+                            to = %to,
+                            error = %e,
+                            "apply_remote: create_parent_edge failed"
+                        );
+                    }
+                }
+                "mentions" => {
+                    if let Err(e) = ns.create_mention(&from, &to).await {
+                        error!(
+                            from = %from,
+                            to = %to,
+                            error = %e,
+                            "apply_remote: create_mention failed"
+                        );
+                    }
+                }
+                other => {
+                    // member_of and custom relationship types aren't
+                    // wired to a single NodeService method —
+                    // collection membership flows through
+                    // CollectionService, custom types depend on the
+                    // schema plugin. Leave a breadcrumb for the
+                    // follow-up that fans these out.
+                    debug!(
+                        rel_type = %other,
+                        from = %from,
+                        to = %to,
+                        "apply_remote: relationship type not yet routed"
+                    );
+                }
+            }
+        }
+        RemoteChange::RelationshipDelete { rel } => {
+            let from = rel.from_key();
+            let to = rel.to_key();
+            match rel.rel_type.as_str() {
+                "mentions" => {
+                    if let Err(e) = ns.delete_mention(&from, &to).await {
+                        error!(
+                            from = %from,
+                            to = %to,
+                            error = %e,
+                            "apply_remote: delete_mention failed"
+                        );
+                    }
+                }
+                "has_child" => {
+                    // No direct delete_parent_edge — undeleting a
+                    // parent edge means re-parenting via move_node.
+                    // The demo path doesn't exercise edge deletion;
+                    // wire this when needed.
+                    debug!(
+                        from = %from,
+                        to = %to,
+                        "apply_remote: has_child delete not yet wired (follow-up)"
+                    );
+                }
+                other => {
+                    debug!(
+                        rel_type = %other,
+                        from = %from,
+                        to = %to,
+                        "apply_remote: relationship delete type not yet routed"
+                    );
+                }
+            }
+        }
     }
+}
+
+/// Apply a node Upsert with a single retry on the narrow race window
+/// between `get_node` and the subsequent write. Uses typed
+/// `NodeServiceError` variant matching for the retry decision so the
+/// path doesn't depend on upstream error-message wording.
+///
+/// Semantics:
+/// * `get_node` returns `Some(existing)`: try `update_node`. If it
+///   fails with `NodeNotFound` (row was deleted or `get_node`
+///   returned a stale cached value), fall back to `create_node`.
+/// * `get_node` returns `None`: try `create_node`. If it fails with
+///   anything that we can recognise as "the row exists now" — see the
+///   `is_already_exists_error` helper — re-fetch and `update_node`.
+///
+/// "Already exists" still requires inspecting the error text because
+/// `NodeServiceError` has no typed variant for it today; the error
+/// surfaces as `QueryFailed` wrapping the SurrealDB message. The
+/// helper isolates that string match so future upstream cleanup
+/// (typed `AlreadyExists` variant) is a one-line swap.
+async fn apply_node_upsert(
+    ns: &Arc<NodeService>,
+    id: &str,
+    core: &nodespace_core::Node,
+) -> Result<(), NodeServiceError> {
+    let update = || NodeUpdate {
+        content: Some(core.content.clone()),
+        ..Default::default()
+    };
+    match ns.get_node(id).await.ok().flatten() {
+        Some(existing) => match ns.update_node(id, existing.version, update()).await {
+            Ok(_) => Ok(()),
+            Err(NodeServiceError::NodeNotFound { .. }) => {
+                // Row vanished between get + update — retry as create.
+                ns.create_node(core.clone()).await.map(|_| ())
+            }
+            Err(e) => Err(e),
+        },
+        None => match ns.create_node(core.clone()).await {
+            Ok(_) => Ok(()),
+            Err(e) if is_already_exists_error(&e) => {
+                // Another path created the row between our get + create.
+                // Re-fetch and apply as an update.
+                let Some(existing) = ns.get_node(id).await.ok().flatten() else {
+                    return Err(e);
+                };
+                ns.update_node(id, existing.version, update())
+                    .await
+                    .map(|_| ())
+            }
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// `NodeServiceError::QueryFailed` is the only path the upstream
+/// surfaces an "already exists" duplicate-id failure through (the
+/// inner SurrealDB error is wrapped textually). To keep the
+/// retry from firing on *other* `QueryFailed` shapes that happen to
+/// mention "already exists" somewhere in the message (future
+/// SurrealDB errors, certain RELATE failures, index-uniqueness
+/// violations), require **both** the distinctive `"Database record"`
+/// prefix and the `"already exists"` suffix the SurrealDB
+/// duplicate-id error uses. Log when a match fires so unexpected
+/// hits surface in production.
+///
+/// TODO: swap for a typed `NodeServiceError::AlreadyExists { id }`
+/// if upstream adds one.
+fn is_already_exists_error(e: &NodeServiceError) -> bool {
+    let NodeServiceError::QueryFailed(msg) = e else {
+        return false;
+    };
+    let matched = msg.contains("Database record") && msg.contains("already exists");
+    if matched {
+        debug!(error = %msg, "apply_remote: matched duplicate-id retry path");
+    }
+    matched
 }
 
 fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {

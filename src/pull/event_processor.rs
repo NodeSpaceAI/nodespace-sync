@@ -27,6 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::pull::remote_node::RemoteNode;
+use crate::pull::remote_relationship::RemoteRelationship;
 
 /// Distilled view of a LIVE SELECT notification.
 ///
@@ -51,6 +52,19 @@ pub enum RemoteChange {
     },
     /// Cloud `DELETE` — remove `id` from the local DB.
     Delete { id: String, cloud_version: i64 },
+    /// Cloud `CREATE` or `UPDATE` on the `relationship` table — apply
+    /// the inner edge to the local DB so the frontend's outliner
+    /// receives the parent-child / member_of / mentions wiring that
+    /// the cloud-pull side previously dropped (issue #46). The
+    /// orchestrator's apply closure dispatches on `rel.rel_type` to
+    /// the appropriate `NodeService` method.
+    RelationshipUpsert { rel: Box<RemoteRelationship> },
+    /// Cloud `DELETE` on the `relationship` table — drop the edge
+    /// locally. Carries the same triple the relationship-deleted
+    /// domain event needs (from / to / rel_type) so the closure can
+    /// route to `delete_parent_edge` / `delete_mention` / etc.
+    /// without re-fetching cloud.
+    RelationshipDelete { rel: Box<RemoteRelationship> },
 }
 
 impl RemoteChange {
@@ -62,13 +76,29 @@ impl RemoteChange {
         match self {
             RemoteChange::Upsert { node, .. } => node.key(),
             RemoteChange::Delete { id, .. } => id.clone(),
+            RemoteChange::RelationshipUpsert { rel } => rel.id_key(),
+            RemoteChange::RelationshipDelete { rel } => rel.id_key(),
         }
     }
 
-    pub fn cloud_version(&self) -> i64 {
+    /// Returns the cloud-side version stamp when one exists.
+    ///
+    /// `None` for relationship variants: the `relationship` table has
+    /// no `version` column on cloud, so version-based dedupe doesn't
+    /// apply. The previous shape returned `0` as a placeholder, which
+    /// silently flows through any consumer that filters with
+    /// `change.cloud_version() > 0` and excludes valid relationship
+    /// events. Making absence explicit with `Option` forces callers
+    /// to handle the no-version case at the type level. Where echo
+    /// suppression is needed for relationships, the writer's
+    /// probe-before-RELATE idempotency is the dedupe primitive.
+    pub fn cloud_version(&self) -> Option<i64> {
         match self {
-            RemoteChange::Upsert { cloud_version, .. } => *cloud_version,
-            RemoteChange::Delete { cloud_version, .. } => *cloud_version,
+            RemoteChange::Upsert { cloud_version, .. } => Some(*cloud_version),
+            RemoteChange::Delete { cloud_version, .. } => Some(*cloud_version),
+            RemoteChange::RelationshipUpsert { .. } | RemoteChange::RelationshipDelete { .. } => {
+                None
+            }
         }
     }
 }
@@ -106,9 +136,12 @@ where
 }
 
 /// Long-running task that turns LIVE SELECT notifications into
-/// `RemoteChange` calls to the apply closure.
+/// `RemoteChange` calls to the apply closure. Multiplexes the
+/// `node` and `relationship` streams via `tokio::select!` so a
+/// single processor drains both.
 pub struct EventProcessor<A: ApplyRemote> {
     stream: Stream<Vec<RemoteNode>>,
+    rel_stream: Option<Stream<Vec<RemoteRelationship>>>,
     echo: Arc<EchoGuard>,
     apply: A,
     cancel: CancellationToken,
@@ -123,10 +156,21 @@ impl<A: ApplyRemote> EventProcessor<A> {
     ) -> Self {
         Self {
             stream,
+            rel_stream: None,
             echo,
             apply,
             cancel,
         }
+    }
+
+    /// Attach a second stream for cloud `relationship` LIVE
+    /// notifications. Without this, edges (parent/child, member_of,
+    /// mentions) created in cloud never reach the local DB, and the
+    /// frontend's hierarchy tree can't render cross-window changes
+    /// (issue #46).
+    pub fn with_relationship_stream(mut self, rel_stream: Stream<Vec<RemoteRelationship>>) -> Self {
+        self.rel_stream = Some(rel_stream);
+        self
     }
 
     /// Run until `cancel` fires, a `KILLED` notification arrives, or
@@ -141,6 +185,11 @@ impl<A: ApplyRemote> EventProcessor<A> {
     /// shape would need to change too.
     pub async fn run(mut self) {
         info!("pull event processor started");
+        // Take the optional relationship stream out so the `select!`
+        // can borrow it mutably without conflicting with `self.stream`.
+        // If it's absent we feed an empty future that never resolves so
+        // the same `select!` shape works.
+        let mut rel_stream = self.rel_stream.take();
         loop {
             tokio::select! {
                 biased;
@@ -182,8 +231,59 @@ impl<A: ApplyRemote> EventProcessor<A> {
                         }
                     }
                 }
+                rel = next_optional(&mut rel_stream) => {
+                    match rel {
+                        Some(Ok(notification)) => {
+                            if matches!(notification.action, Action::Killed) {
+                                info!("pull relationship live select KILLED — relationship stream done");
+                                rel_stream = None;
+                                continue;
+                            }
+                            if let Err(e) = self.handle_rel_notification(notification).await {
+                                error!(error = %e, "pull relationship handler returned an error");
+                            }
+                        }
+                        Some(Err(e)) => {
+                            warn!(error = %e, "pull relationship live select error");
+                        }
+                        None => {
+                            info!("pull relationship live select stream ended");
+                            rel_stream = None;
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /// Dispatch a relationship LIVE notification through the apply
+    /// closure. Mirrors `handle_notification` but for the
+    /// relationship stream. No echo gate: relationships have no
+    /// `version` column on cloud, so the writer's
+    /// probe-before-RELATE idempotency is the dedupe primitive
+    /// (re-applying our own RELATE is a server-side no-op).
+    async fn handle_rel_notification(
+        &self,
+        notification: surrealdb::Notification<RemoteRelationship>,
+    ) -> Result<()> {
+        let action = notification.action;
+        let rel = notification.data;
+        let change = match action {
+            Action::Create | Action::Update => {
+                RemoteChange::RelationshipUpsert { rel: Box::new(rel) }
+            }
+            Action::Delete => RemoteChange::RelationshipDelete { rel: Box::new(rel) },
+            Action::Killed => {
+                debug!("pull: relationship dispatch received KILLED — no-op");
+                return Ok(());
+            }
+        };
+        debug!(
+            rel_id = %change.id(),
+            action = ?action,
+            "pull: applying remote relationship change"
+        );
+        self.apply.apply(change).await
     }
 
     /// Process a single LIVE notification. Pulled out of `run()` so
@@ -193,6 +293,21 @@ impl<A: ApplyRemote> EventProcessor<A> {
         notification: surrealdb::Notification<RemoteNode>,
     ) -> Result<()> {
         dispatch_notification(notification, &self.echo, &self.apply).await
+    }
+}
+
+/// `Stream::next` on an `Option<Stream>` — yields the next item if a
+/// stream is attached, else pends forever (so the `tokio::select!`
+/// arm is harmless when the relationship stream isn't wired). The
+/// pend-forever future is dropped each loop iteration; this is the
+/// idiomatic way to make `select!` work with an optional branch
+/// without complicating the surrounding control flow.
+async fn next_optional(
+    s: &mut Option<Stream<Vec<RemoteRelationship>>>,
+) -> Option<surrealdb::Result<surrealdb::Notification<RemoteRelationship>>> {
+    match s {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -246,11 +361,17 @@ async fn dispatch_action<A: ApplyRemote>(
     };
 
     let id = change.id();
-    let cloud_version = change.cloud_version();
+    // `dispatch_action` only builds node variants (`Upsert` /
+    // `Delete`), both of which always carry a `cloud_version`.
+    // Relationship variants flow through `handle_rel_notification`
+    // and never reach this function. The unwrap_or is purely
+    // defensive against a future variant addition that misses this
+    // assumption.
+    let cloud_version = change.cloud_version().unwrap_or(0);
     let version_u64 = cloud_version_for_echo(cloud_version, &id);
 
     // L2 echo gate. The cloud_written cache (populated by
-    // `CloudWriter::create_node` / `update_node`) remembers
+    // `CloudWriter::upsert_node` / `update_node`) remembers
     // (node_id, version) for every push we sent. If this LIVE
     // notification matches one of them, it's the echo of our own
     // write — skip.
@@ -413,10 +534,12 @@ mod tests {
     }
 
     /// `RemoteChange::cloud_version()` extracts the cloud `version`
-    /// field regardless of variant — the orchestrator depends on this
-    /// to populate the local-write echo cache after applying.
+    /// for node variants (`Upsert` / `Delete`) and returns `None`
+    /// for relationship variants — the `relationship` table has
+    /// no `version` column, so absence is meaningful, not a default.
     #[test]
     fn remote_change_exposes_cloud_version() {
+        use crate::pull::remote_relationship::RemoteRelationship;
         use chrono::Utc;
         let node = RemoteNode {
             id: surrealdb_types::RecordId::new("node", "abc"),
@@ -435,14 +558,25 @@ mod tests {
             node: Box::new(node),
             cloud_version: 7,
         };
-        assert_eq!(upsert.cloud_version(), 7);
+        assert_eq!(upsert.cloud_version(), Some(7));
         assert_eq!(upsert.id(), "abc");
 
         let del = RemoteChange::Delete {
             id: "xyz".into(),
             cloud_version: 9,
         };
-        assert_eq!(del.cloud_version(), 9);
+        assert_eq!(del.cloud_version(), Some(9));
         assert_eq!(del.id(), "xyz");
+
+        // Relationship variants — no version column → `None`.
+        let rel = RemoteRelationship {
+            id: surrealdb_types::RecordId::new("relationship", "r1"),
+            from: surrealdb_types::RecordId::new("node", "p"),
+            out: surrealdb_types::RecordId::new("node", "c"),
+            rel_type: "has_child".into(),
+        };
+        let rel_upsert = RemoteChange::RelationshipUpsert { rel: Box::new(rel) };
+        assert_eq!(rel_upsert.cloud_version(), None);
+        assert_eq!(rel_upsert.id(), "r1");
     }
 }
