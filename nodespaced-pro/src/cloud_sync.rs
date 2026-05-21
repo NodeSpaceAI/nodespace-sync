@@ -246,9 +246,22 @@ async fn apply_remote(
         RemoteChange::RelationshipUpsert { rel } => {
             // Cloud->local relationship apply (issue #46). Dispatch
             // on `rel_type` to the appropriate NodeService method.
-            // The `sync-service` client tag (set in cloud_sync setup)
-            // ensures the local broadcast is filtered out of our own
-            // push consumer so we don't loop back to cloud.
+            //
+            // **Echo suppression on the local re-broadcast.** This
+            // `ns` is `sync_service_local` (built in `spawn_orchestrator`
+            // via `node_service.with_client("sync-service")`), so the
+            // `RelationshipCreated` / `RelationshipUpdated` event the
+            // `create_parent_edge` / `create_mention` call below
+            // emits on the local broadcast channel carries
+            // `source_client_id = Some("sync-service")`. The push
+            // consumer's L1 origin gate
+            // (`SYNC_SERVICE_CLIENT_ID == "sync-service"`) skips
+            // events that came from us — so the cloud-pulled
+            // relationship doesn't loop back through the push side.
+            // This is the load-bearing mechanism; the writer's
+            // probe-before-RELATE idempotency is a defense-in-depth
+            // second line but should never need to fire for an own
+            // echo.
             let from = rel.from_key();
             let to = rel.to_key();
             match rel.rel_type.as_str() {
@@ -387,15 +400,26 @@ async fn apply_node_upsert(
 
 /// `NodeServiceError::QueryFailed` is the only path the upstream
 /// surfaces an "already exists" duplicate-id failure through (the
-/// inner SurrealDB error is wrapped textually). Narrow the
-/// string-match to that variant so unrelated `QueryFailed` errors
-/// don't trip the retry. TODO: swap for a typed
-/// `NodeServiceError::AlreadyExists { id }` if upstream adds one.
+/// inner SurrealDB error is wrapped textually). To keep the
+/// retry from firing on *other* `QueryFailed` shapes that happen to
+/// mention "already exists" somewhere in the message (future
+/// SurrealDB errors, certain RELATE failures, index-uniqueness
+/// violations), require **both** the distinctive `"Database record"`
+/// prefix and the `"already exists"` suffix the SurrealDB
+/// duplicate-id error uses. Log when a match fires so unexpected
+/// hits surface in production.
+///
+/// TODO: swap for a typed `NodeServiceError::AlreadyExists { id }`
+/// if upstream adds one.
 fn is_already_exists_error(e: &NodeServiceError) -> bool {
-    matches!(
-        e,
-        NodeServiceError::QueryFailed(msg) if msg.contains("already exists")
-    )
+    let NodeServiceError::QueryFailed(msg) = e else {
+        return false;
+    };
+    let matched = msg.contains("Database record") && msg.contains("already exists");
+    if matched {
+        debug!(error = %msg, "apply_remote: matched duplicate-id retry path");
+    }
+    matched
 }
 
 fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {

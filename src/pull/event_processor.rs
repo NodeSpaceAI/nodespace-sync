@@ -81,14 +81,24 @@ impl RemoteChange {
         }
     }
 
-    pub fn cloud_version(&self) -> i64 {
+    /// Returns the cloud-side version stamp when one exists.
+    ///
+    /// `None` for relationship variants: the `relationship` table has
+    /// no `version` column on cloud, so version-based dedupe doesn't
+    /// apply. The previous shape returned `0` as a placeholder, which
+    /// silently flows through any consumer that filters with
+    /// `change.cloud_version() > 0` and excludes valid relationship
+    /// events. Making absence explicit with `Option` forces callers
+    /// to handle the no-version case at the type level. Where echo
+    /// suppression is needed for relationships, the writer's
+    /// probe-before-RELATE idempotency is the dedupe primitive.
+    pub fn cloud_version(&self) -> Option<i64> {
         match self {
-            RemoteChange::Upsert { cloud_version, .. } => *cloud_version,
-            RemoteChange::Delete { cloud_version, .. } => *cloud_version,
-            // Relationships have no `version` column on cloud. Echo
-            // gate can't use version-based dedupe here; the writer's
-            // probe-before-RELATE idempotency is the dedupe primitive.
-            RemoteChange::RelationshipUpsert { .. } | RemoteChange::RelationshipDelete { .. } => 0,
+            RemoteChange::Upsert { cloud_version, .. } => Some(*cloud_version),
+            RemoteChange::Delete { cloud_version, .. } => Some(*cloud_version),
+            RemoteChange::RelationshipUpsert { .. } | RemoteChange::RelationshipDelete { .. } => {
+                None
+            }
         }
     }
 }
@@ -351,11 +361,17 @@ async fn dispatch_action<A: ApplyRemote>(
     };
 
     let id = change.id();
-    let cloud_version = change.cloud_version();
+    // `dispatch_action` only builds node variants (`Upsert` /
+    // `Delete`), both of which always carry a `cloud_version`.
+    // Relationship variants flow through `handle_rel_notification`
+    // and never reach this function. The unwrap_or is purely
+    // defensive against a future variant addition that misses this
+    // assumption.
+    let cloud_version = change.cloud_version().unwrap_or(0);
     let version_u64 = cloud_version_for_echo(cloud_version, &id);
 
     // L2 echo gate. The cloud_written cache (populated by
-    // `CloudWriter::create_node` / `update_node`) remembers
+    // `CloudWriter::upsert_node` / `update_node`) remembers
     // (node_id, version) for every push we sent. If this LIVE
     // notification matches one of them, it's the echo of our own
     // write — skip.
@@ -518,10 +534,12 @@ mod tests {
     }
 
     /// `RemoteChange::cloud_version()` extracts the cloud `version`
-    /// field regardless of variant — the orchestrator depends on this
-    /// to populate the local-write echo cache after applying.
+    /// for node variants (`Upsert` / `Delete`) and returns `None`
+    /// for relationship variants — the `relationship` table has
+    /// no `version` column, so absence is meaningful, not a default.
     #[test]
     fn remote_change_exposes_cloud_version() {
+        use crate::pull::remote_relationship::RemoteRelationship;
         use chrono::Utc;
         let node = RemoteNode {
             id: surrealdb_types::RecordId::new("node", "abc"),
@@ -540,14 +558,25 @@ mod tests {
             node: Box::new(node),
             cloud_version: 7,
         };
-        assert_eq!(upsert.cloud_version(), 7);
+        assert_eq!(upsert.cloud_version(), Some(7));
         assert_eq!(upsert.id(), "abc");
 
         let del = RemoteChange::Delete {
             id: "xyz".into(),
             cloud_version: 9,
         };
-        assert_eq!(del.cloud_version(), 9);
+        assert_eq!(del.cloud_version(), Some(9));
         assert_eq!(del.id(), "xyz");
+
+        // Relationship variants — no version column → `None`.
+        let rel = RemoteRelationship {
+            id: surrealdb_types::RecordId::new("relationship", "r1"),
+            from: surrealdb_types::RecordId::new("node", "p"),
+            out: surrealdb_types::RecordId::new("node", "c"),
+            rel_type: "has_child".into(),
+        };
+        let rel_upsert = RemoteChange::RelationshipUpsert { rel: Box::new(rel) };
+        assert_eq!(rel_upsert.cloud_version(), None);
+        assert_eq!(rel_upsert.id(), "r1");
     }
 }
