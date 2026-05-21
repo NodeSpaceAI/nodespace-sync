@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
         vec!["col:demo".into()],
     );
     info!(node_id = %node_id, "=== CREATE node (col:demo) ===");
-    let outcome = writer.create_node(&stamped).await?;
+    let outcome = writer.upsert_node(&stamped).await?;
     match outcome {
         WriteOutcome::Applied { cloud_version } => {
             info!(node_id = %node_id, cloud_version, "CREATE applied");
@@ -165,7 +165,7 @@ async fn main() -> Result<()> {
         vec!["col:other".into()],
     );
     info!(node_id = %rejected_id, "=== CREATE with mismatched tag (col:other) — expect NotApplied ===");
-    match writer.create_node(&rejected).await? {
+    match writer.upsert_node(&rejected).await? {
         WriteOutcome::NotApplied => {
             info!(node_id = %rejected_id, "silent RLS rejection observed (#31 invariant holds)");
         }
@@ -182,7 +182,7 @@ async fn main() -> Result<()> {
         fake_node(sibling_id.clone(), "sibling", 1),
         vec!["col:demo".into()],
     );
-    writer.create_node(&sibling).await?;
+    writer.upsert_node(&sibling).await?;
     let from_thing = format!("node:{node_id}");
     let to_thing = format!("node:{sibling_id}");
     info!(%from_thing, %to_thing, "=== RELATE node -> node (child_of) ===");

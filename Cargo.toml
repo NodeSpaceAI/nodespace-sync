@@ -96,3 +96,10 @@ tokio-test = "0.4"
 # process-global, so the parsing tests must opt in to serial execution
 # to avoid races with each other.
 serial_test = "3"
+# In-memory SurrealDB for `cloud_writer` regression tests. The
+# production `surrealdb` dep above uses `protocol-ws` to dial real
+# cloud; tests bring up an in-memory instance via `kv-mem` so we can
+# exercise the actual UPSERT / UPDATE query shape without a network.
+# Feature unions across dep specs, so this is additive — the lib's
+# protocol-ws / rustls features stay intact.
+surrealdb = { version = "3", default-features = false, features = ["kv-mem"] }

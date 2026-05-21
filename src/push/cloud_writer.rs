@@ -617,4 +617,87 @@ mod tests {
             WriteOutcome::NotApplied
         );
     }
+
+    /// Boot an in-memory SurrealDB and switch into a throwaway
+    /// namespace + database. Test-only — uses the `kv-mem`
+    /// dev-dependency feature so the production `surrealdb` build
+    /// (`protocol-ws` only) isn't affected.
+    async fn in_memory_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .expect("connect in-memory surreal");
+        db.use_ns("test")
+            .use_db("test")
+            .await
+            .expect("use test ns/db");
+        db
+    }
+
+    /// Regression test for the duplicate-CREATE bug (issue #48) that
+    /// `upsert_node` exists to fix.
+    ///
+    /// The bug: one user write produces a `NodeCreated` followed by
+    /// N `NodeUpdated` events. The local sync_state on the apply
+    /// side only learns about cloud-side versions via LIVE pulls,
+    /// so the follow-up `NodeUpdated` arrives at
+    /// `handle_node_upsert` with `expected_cloud_version = None`
+    /// (same as the original create). With CREATE semantics that
+    /// follow-up failed with "Database record already exists".
+    /// UPSERT collapses both cases.
+    ///
+    /// This test exercises the actual query path against an
+    /// in-memory SurrealDB: two consecutive `upsert_node` calls
+    /// with the same id, simulating the
+    /// `(NodeCreated, NodeUpdated)` race. A regression that swaps
+    /// UPSERT back to CREATE fails this test on the second call.
+    #[tokio::test]
+    async fn upsert_node_overwrites_existing_row() {
+        let db = in_memory_db().await;
+        let echo = Arc::new(EchoGuard::new());
+        let writer = CloudWriter::new(db.clone(), echo);
+
+        // First write: simulates the `NodeCreated` event.
+        let first = fake_stamped("regress-1", 1);
+        let outcome = writer
+            .upsert_node(&first)
+            .await
+            .expect("first upsert returns Ok");
+        assert_eq!(outcome, WriteOutcome::Applied { cloud_version: 1 });
+
+        // Second write: simulates the follow-up `NodeUpdated` event
+        // routed through the same `expected_cloud_version = None`
+        // branch the consumer takes when the local sync_state
+        // hasn't yet caught up. Content differs to verify the row
+        // actually got overwritten (not silently no-op'd).
+        let mut second_node = first.node.clone();
+        second_node.content = "updated".into();
+        second_node.version = 2;
+        let second = StampedNode::new(second_node, first.access_tags.clone());
+
+        let outcome = writer
+            .upsert_node(&second)
+            .await
+            .expect("second upsert does NOT fail with `already exists`");
+        assert_eq!(outcome, WriteOutcome::Applied { cloud_version: 2 });
+
+        // Verify the row was actually overwritten with the second
+        // payload — UPSERT shouldn't silently keep the first.
+        let mut resp = db
+            .query("SELECT version, content FROM type::record('node', $id)")
+            .bind(("id", "regress-1".to_string()))
+            .await
+            .expect("post-write read query")
+            .check()
+            .expect("post-write read check");
+        #[derive(Debug, serde::Deserialize, surrealdb::types::SurrealValue)]
+        #[surreal(crate = "surrealdb::types")]
+        struct Row {
+            version: i64,
+            content: String,
+        }
+        let rows: Vec<Row> = resp.take(0).expect("post-write row");
+        let row = rows.into_iter().next().expect("row exists");
+        assert_eq!(row.version, 2);
+        assert_eq!(row.content, "updated");
+    }
 }

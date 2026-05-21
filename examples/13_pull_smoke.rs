@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
         vec!["col:demo".into()],
     );
     info!(%node_id, "alice CREATEs node");
-    match alice_writer.create_node(&stamped).await? {
+    match alice_writer.upsert_node(&stamped).await? {
         WriteOutcome::Applied { .. } => {}
         WriteOutcome::NotApplied => return Err(anyhow!("alice CREATE NotApplied")),
     }
@@ -205,7 +205,7 @@ async fn main() -> Result<()> {
     );
     let pre_len = changes.lock().await.len();
     info!(%bob_node_id, "bob CREATEs his own node");
-    bob_writer.create_node(&bob_stamped).await?;
+    bob_writer.upsert_node(&bob_stamped).await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let post_len = changes.lock().await.len();
     if post_len != pre_len {
