@@ -417,6 +417,17 @@ async fn apply_node_upsert(
 ///
 /// TODO: swap for a typed `NodeServiceError::AlreadyExists { id }`
 /// if upstream adds one.
+fn is_already_exists_error(e: &NodeServiceError) -> bool {
+    let NodeServiceError::QueryFailed(msg) = e else {
+        return false;
+    };
+    let matched = msg.contains("Database record") && msg.contains("already exists");
+    if matched {
+        debug!(error = %msg, "apply_remote: matched duplicate-id retry path");
+    }
+    matched
+}
+
 /// True when the error means "the row this `update_node` targeted does
 /// not exist in the store." Two shapes collapse to the same retry:
 ///
@@ -443,17 +454,6 @@ fn is_node_not_found_error(e: &NodeServiceError) -> bool {
     let matched = msg.starts_with("Node not found:");
     if matched {
         debug!(error = %msg, "apply_remote: matched node-missing retry path");
-    }
-    matched
-}
-
-fn is_already_exists_error(e: &NodeServiceError) -> bool {
-    let NodeServiceError::QueryFailed(msg) = e else {
-        return false;
-    };
-    let matched = msg.contains("Database record") && msg.contains("already exists");
-    if matched {
-        debug!(error = %msg, "apply_remote: matched duplicate-id retry path");
     }
     matched
 }
