@@ -375,8 +375,14 @@ async fn apply_node_upsert(
     match ns.get_node(id).await.ok().flatten() {
         Some(existing) => match ns.update_node(id, existing.version, update()).await {
             Ok(_) => Ok(()),
-            Err(NodeServiceError::NodeNotFound { .. }) => {
-                // Row vanished between get + update — retry as create.
+            Err(e) if is_node_not_found_error(&e) => {
+                // Two cases collapse here:
+                //   (a) Row vanished between get + update — typed `NodeNotFound`.
+                //   (b) `NodeService::get_node` returned a virtual date-page row
+                //       (date ids `YYYY-MM-DD` are synthesized when not yet
+                //       persisted), so `update_node` then hits the store layer
+                //       and surfaces the raw `anyhow!("Node not found: …")` as
+                //       a `QueryFailed`. Both resolve by creating the row.
                 ns.create_node(core.clone()).await.map(|_| ())
             }
             Err(e) => Err(e),
@@ -411,6 +417,36 @@ async fn apply_node_upsert(
 ///
 /// TODO: swap for a typed `NodeServiceError::AlreadyExists { id }`
 /// if upstream adds one.
+/// True when the error means "the row this `update_node` targeted does
+/// not exist in the store." Two shapes collapse to the same retry:
+///
+/// 1. Typed `NodeServiceError::NodeNotFound { .. }` — raised when the
+///    NodeService layer detected the missing row directly.
+/// 2. `QueryFailed(msg)` where `msg` starts with `"Node not found:"` —
+///    raised by `SurrealStore::update_node`, which fetches the row at
+///    the store level (no virtual-date fallback) and bubbles up the
+///    `anyhow!("Node not found: {id}")` through `query_failed(...)`.
+///    Shape 2 fires every time `NodeService::get_node` returned a
+///    *virtual* date-page node (`YYYY-MM-DD` ids are synthesized when
+///    not persisted) and we then attempted an update.
+///
+/// TODO: collapse shape 2 into shape 1 if upstream maps the store-level
+/// `anyhow!("Node not found")` to typed `NodeNotFound` at the
+/// NodeService boundary.
+fn is_node_not_found_error(e: &NodeServiceError) -> bool {
+    if matches!(e, NodeServiceError::NodeNotFound { .. }) {
+        return true;
+    }
+    let NodeServiceError::QueryFailed(msg) = e else {
+        return false;
+    };
+    let matched = msg.starts_with("Node not found:");
+    if matched {
+        debug!(error = %msg, "apply_remote: matched node-missing retry path");
+    }
+    matched
+}
+
 fn is_already_exists_error(e: &NodeServiceError) -> bool {
     let NodeServiceError::QueryFailed(msg) = e else {
         return false;
