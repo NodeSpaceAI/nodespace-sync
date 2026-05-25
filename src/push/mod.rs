@@ -27,11 +27,13 @@
 //! module deliberately does **not** depend on nodespace-core services.
 
 pub mod cloud_writer;
+pub mod embedding_writer;
 pub mod event_consumer;
 pub mod stamped_node;
 pub mod stamping;
 
 pub use cloud_writer::{CloudWriter, WriteOutcome};
+pub use embedding_writer::{should_skip_stale, EmbeddingWriter, StampedEmbedding};
 pub use event_consumer::EventConsumer;
 pub use stamped_node::StampedNode;
 pub use stamping::{AccessTagStamper, StampingError, SyncStampConfig};
