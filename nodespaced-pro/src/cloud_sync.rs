@@ -242,29 +242,56 @@ pub fn spawn_orchestrator(
     let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
     let echo = Arc::new(EchoGuard::new());
 
-    tokio::spawn(run_orchestrator_loop(
+    // The expected-cloud-version cache is hoisted to the orchestrator
+    // scope rather than re-created per iteration. `apply_remote`
+    // populates it on pull events; `fetch_stamped` reads it on push
+    // events. Resetting per iteration would lose this map across a
+    // Degraded → Resume cycle. Not a correctness risk today (the
+    // post-#50 cloud writer is non-OCC UPSERT) but preserving the
+    // cache keeps the echo classification accurate at the boundary.
+    let fetch_state: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    tokio::spawn(run_orchestrator_loop(OrchestratorContext {
         handles,
         node_service,
         sync_service_local,
         stamper,
         echo,
+        fetch_state,
         config,
         status_tx,
         cancel,
-    ));
+    }));
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_orchestrator_loop(
+/// Loop-internal context bundle. Avoids a `#[allow(clippy::too_many_arguments)]`
+/// on [`run_orchestrator_loop`] — every field is consumed by the loop
+/// or by closures it constructs.
+struct OrchestratorContext {
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
     sync_service_local: Arc<NodeService>,
     stamper: Arc<AccessTagStamper>,
     echo: Arc<EchoGuard>,
+    fetch_state: Arc<Mutex<HashMap<String, i64>>>,
     config: ProConfig,
     status_tx: watch::Sender<SyncStatusEvent>,
     cancel: CancellationToken,
-) {
+}
+
+async fn run_orchestrator_loop(ctx: OrchestratorContext) {
+    let OrchestratorContext {
+        handles,
+        node_service,
+        sync_service_local,
+        stamper,
+        echo,
+        fetch_state,
+        config,
+        status_tx,
+        cancel,
+    } = ctx;
+
     // Exponential backoff after Hold / failure. Resets on a clean
     // Resume so a long-running daemon doesn't accumulate sluggish
     // retries after a single bad cycle.
@@ -309,9 +336,10 @@ async fn run_orchestrator_loop(
         // Step 3 — per-iteration plumbing. Fresh `domain_events`
         // subscriber per iteration so events fired during the
         // reconnect window flow into the new svc rather than into a
-        // closed receiver.
+        // closed receiver. `fetch_state` is shared across iterations
+        // (see hoist note in `spawn_orchestrator`).
         let domain_events = node_service.subscribe_to_events();
-        let fetch_state: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let fetch_state_for_fetch = fetch_state.clone();
         let fetch_state_for_apply = fetch_state.clone();
 
         let fetch_node_service = node_service.clone();
@@ -319,7 +347,7 @@ async fn run_orchestrator_loop(
         let fetch_stamped = move |node_id: String| {
             let ns = fetch_node_service.clone();
             let st = fetch_stamper.clone();
-            let state = fetch_state.clone();
+            let state = fetch_state_for_fetch.clone();
             async move {
                 let Some(node) = ns
                     .get_node(&node_id)
@@ -449,10 +477,11 @@ async fn run_reconnect_flow_and_decide(
 ) -> ResumeSignal {
     // Build a RefreshConfig from the last known Worker URL if we
     // have one. Without it (e.g. the `--auto-signin` path which has
-    // no Worker), the reauth closure can't perform an actual
-    // refresh — it returns the no-op `Skipped` path because the
-    // current token's expires_at is set far enough in the future for
-    // the proactive threshold to consider it fresh.
+    // no Worker), the reauth closure below short-circuits to
+    // `Ok(false)` *before* calling `refresh_if_due`, so the
+    // placeholder empty-string config below is never actually used
+    // to POST. The fallback exists only so `refresh_config` has a
+    // well-typed value to capture into the closure.
     let worker_url = handles.last_worker_url.lock().await.clone();
     let refresh_config = worker_url
         .as_deref()
