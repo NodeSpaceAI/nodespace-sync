@@ -25,7 +25,7 @@
 //! `created_at` if the orchestrator tie-breaks). No OCC guard here.
 
 use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::Arc;
 use surrealdb::engine::any::Any;
 use surrealdb::types::SurrealValue;
@@ -39,7 +39,10 @@ use crate::push::WriteOutcome;
 /// one of these from `EmbeddingCompleted` domain-event metadata + the
 /// node's `access_tags` (same tags as the root node — RLS rejects
 /// otherwise).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Derives `Debug + Clone` only — mirrors `StampedNode`. The writer
+/// binds field-by-field rather than serializing the whole struct, so
+/// neither `Serialize` nor `SurrealValue` is needed at this layer.
+#[derive(Debug, Clone)]
 pub struct StampedEmbedding {
     /// Stable embedding row id. Convention: `<node_id>:<model>` so a
     /// single node can have one row per model.
