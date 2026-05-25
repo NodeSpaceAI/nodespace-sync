@@ -231,7 +231,16 @@ async fn main() -> Result<()> {
         user_id: args.user_id.clone(),
         collection: args.collection.clone(),
     };
-    let cloud_sync = CloudSyncSvc::new(pro_config.clone(), node_service.clone(), cancel.clone());
+    // Pull the local DB handle off the store; the migration RPC needs
+    // it to stamp `access_tags` directly. Cheap clone: it's an Arc
+    // around the same `Surreal<Any>` the NodeService is using.
+    let local_db = store.db().clone();
+    let cloud_sync = CloudSyncSvc::new(
+        pro_config.clone(),
+        node_service.clone(),
+        local_db,
+        cancel.clone(),
+    );
     let status_tx_for_auto = cloud_sync.status_tx_handle();
 
     // --- Optional auto-signin (dev/test) ----------------------------

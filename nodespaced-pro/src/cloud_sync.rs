@@ -21,13 +21,14 @@ use anyhow::{anyhow, Context};
 use nodespace_core::{NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::auth::dev::{signup_or_signin, DevAuthConfig};
 use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::pull::RemoteChange;
 use nodespace_sync::push::event_consumer::FetchedStamped;
 use nodespace_sync::push::{AccessTagStamper, StampedNode, SyncStampConfig};
 use nodespace_sync::{CloudSyncConfig, CloudSyncService, SyncStatus};
 use surrealdb::engine::any::{self, Any};
 use surrealdb::Surreal;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -36,11 +37,33 @@ use tracing::{debug, error, info, warn};
 
 use crate::auth::Pkce;
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
+use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     InitiateOAuthRequest, InitiateOAuthResponse, MigrationProgressEvent, MigrationRequest,
     SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
+
+/// Map sync-crate phases onto the proto enum at the gRPC boundary.
+/// The sync crate is gRPC-free; this is the only translation.
+fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
+    let phase = match ev.phase {
+        MigrationPhase::Scanning => PbMigrationPhase::Scanning,
+        MigrationPhase::Stamping => PbMigrationPhase::Stamping,
+        // The proto enum has no separate VERIFYING phase — surface as
+        // UPLOADING (the post-stamp readiness step) so the UI shows
+        // a final phase before DONE without us inventing a new variant.
+        MigrationPhase::Verifying => PbMigrationPhase::Uploading,
+        MigrationPhase::Done => PbMigrationPhase::Done,
+        MigrationPhase::Error => PbMigrationPhase::Error,
+    };
+    MigrationProgressEvent {
+        phase: phase as i32,
+        nodes_processed: ev.processed,
+        nodes_total: ev.total,
+        detail: ev.detail.clone(),
+    }
+}
 
 /// Per-daemon Pro config. Captured from CLI args at startup.
 #[derive(Debug, Clone)]
@@ -63,6 +86,12 @@ pub struct CloudSyncSvc {
     /// domain events, fetch+stamp on each event) and the apply
     /// closure on the pull side.
     pub node_service: Arc<NodeService>,
+    /// Local SurrealDB handle, used by `initiate_migration` to
+    /// bulk-stamp `access_tags` directly. Same Arc as
+    /// `node_service`'s store underneath — sharing the handle is
+    /// safe because SurrealDB's `Surreal<Any>` is internally
+    /// reference-counted and thread-safe.
+    pub local_db: Arc<Surreal<Any>>,
     /// Cancellation hands shutdown down to spawned orchestrator
     /// loops when the daemon receives SIGTERM/SIGINT.
     pub cancel: CancellationToken,
@@ -74,6 +103,7 @@ impl CloudSyncSvc {
     pub fn new(
         config: ProConfig,
         node_service: Arc<NodeService>,
+        local_db: Arc<Surreal<Any>>,
         cancel: CancellationToken,
     ) -> Self {
         let init = SyncStatusEvent {
@@ -84,6 +114,7 @@ impl CloudSyncSvc {
         Self {
             config,
             node_service,
+            local_db,
             cancel,
             status_tx,
             status_rx,
@@ -620,11 +651,82 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
 
     async fn initiate_migration(
         &self,
-        _req: Request<MigrationRequest>,
+        req: Request<MigrationRequest>,
     ) -> Result<Response<Self::InitiateMigrationStream>, Status> {
-        Err(Status::unimplemented(
-            "InitiateMigration: pending — needs bulk-stamping pipeline (#16)",
-        ))
+        let collection = req.into_inner().collection;
+        if collection.is_empty() {
+            return Err(Status::invalid_argument(
+                "MigrationRequest.collection must be non-empty",
+            ));
+        }
+
+        // The personal owner tag the migration stamps onto every row.
+        // Matches the format `AccessTagStamper` uses on the push side
+        // (`user:<user-id>`), so post-migration writes don't need to
+        // re-stamp.
+        let user_tag = format!("user:{}", self.config.user_id);
+        info!(
+            user_tag = %user_tag,
+            collection = %collection,
+            "InitiateMigration: starting"
+        );
+
+        let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
+        let plan = MigrationPlan::new(
+            MigrationConfig {
+                user_tag: user_tag.clone(),
+            },
+            tx,
+        );
+        let db = self.local_db.clone();
+
+        // Run the plan in the background; events flow over the mpsc
+        // channel into the gRPC stream below. If the plan itself
+        // errors (network, query failure), we surface a final
+        // ERROR-phase event so the client sees the failure rather
+        // than the stream just closing.
+        let plan_handle = tokio::spawn(async move {
+            match plan.run(&db).await {
+                Ok(v) if v.is_clean() => Ok(()),
+                Ok(v) => Err(anyhow!(
+                    "verification failed: {} nodes + {} embeddings missing tag",
+                    v.nodes_missing_tag,
+                    v.embeddings_missing_tag
+                )),
+                Err(e) => Err(e),
+            }
+        });
+
+        // Bridge MigrationEvent → MigrationProgressEvent. Done in a
+        // spawned task so we can return the stream synchronously.
+        let (out_tx, out_rx) = mpsc::channel::<Result<MigrationProgressEvent, Status>>(32);
+        tokio::spawn(async move {
+            let mut rx = rx;
+            while let Some(ev) = rx.recv().await {
+                let pb = migration_event_to_pb(&ev);
+                if out_tx.send(Ok(pb)).await.is_err() {
+                    // Client dropped the stream.
+                    return;
+                }
+            }
+            // Plan task finished; surface a terminal error if it
+            // produced one and we haven't already sent an ERROR-phase
+            // event from the plan itself (verify branch).
+            if let Ok(Err(e)) = plan_handle.await {
+                warn!(error = %e, "migration: plan returned error after stream drained");
+                let _ = out_tx
+                    .send(Ok(MigrationProgressEvent {
+                        phase: PbMigrationPhase::Error as i32,
+                        nodes_processed: 0,
+                        nodes_total: 0,
+                        detail: format!("migration failed: {e}"),
+                    }))
+                    .await;
+            }
+        });
+
+        let stream = tokio_stream::wrappers::ReceiverStream::new(out_rx);
+        Ok(Response::new(Box::pin(stream)))
     }
 
     type WatchSyncStatusStream = std::pin::Pin<
