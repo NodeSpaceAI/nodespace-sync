@@ -21,6 +21,7 @@ pub mod echo;
 pub mod error;
 pub mod pull;
 pub mod push;
+pub mod reconnect;
 pub mod state;
 pub mod sync_service;
 
