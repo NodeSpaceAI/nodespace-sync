@@ -25,6 +25,11 @@ use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase,
 use nodespace_sync::pull::RemoteChange;
 use nodespace_sync::push::event_consumer::FetchedStamped;
 use nodespace_sync::push::{AccessTagStamper, StampedNode, SyncStampConfig};
+// `nodespace_sync::reconnect::{ReconnectFlow, …}` will join these
+// imports when #57 / #58 wire the reconnect loop on top of the
+// state manager instantiated below. Today only `SyncStateManager`
+// is needed.
+use nodespace_sync::state::SyncStateManager;
 use nodespace_sync::{CloudSyncConfig, CloudSyncService, SyncStatus};
 use surrealdb::engine::any::{self, Any};
 use surrealdb::Surreal;
@@ -154,6 +159,29 @@ pub async fn spawn_orchestrator(
     let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
     let echo = Arc::new(EchoGuard::new());
 
+    // File-backed sync state, scoped per user so two-window dev
+    // harness daemons don't collide on a shared state file. The
+    // handle is built here even though today only the (not-yet-wired)
+    // reconnect flow consumes it — landing the wiring keeps the swap
+    // for #57 / #58 to a closure-replacement rather than a wider
+    // refactor.
+    //
+    // ## Why the reconnect *loop* isn't here yet
+    //
+    // Looping `CloudSyncService::run` on `Degraded` transition needs
+    // a fresh authenticated `Surreal<Any>` handle per iteration —
+    // `Surreal::clone()` creates a new session id that does NOT
+    // carry the auth state from the original, so the cloned handle's
+    // LIVE SELECT subscribe is rejected by RLS. Re-authenticating
+    // requires #11's PKCE refresh surface (tracked in #57); without
+    // it the loop would only work for the `--auto-signin` dev path.
+    // Land the wiring (state + closures) now so swap-in is trivial
+    // once #57 lands.
+    let state_path = sync_state_path(&config.user_id)?;
+    let _sync_state = Arc::new(Mutex::new(
+        SyncStateManager::load(state_path).context("load sync state")?,
+    ));
+
     let fetch_node_service = node_service.clone();
     let fetch_stamper = stamper.clone();
     let fetch_state: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -226,6 +254,15 @@ pub async fn spawn_orchestrator(
     });
 
     Ok(())
+}
+
+/// Per-user sync-state file path. Mirrors the per-user socket
+/// convention so two daemons on the same machine don't share state.
+fn sync_state_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
+    let home = std::env::var("HOME").context("HOME unset; cannot resolve sync-state path")?;
+    Ok(std::path::PathBuf::from(home)
+        .join(".nodespace")
+        .join(format!("sync-state-{user_id}.json")))
 }
 
 /// Apply a pulled `RemoteChange` to the local DB via the
