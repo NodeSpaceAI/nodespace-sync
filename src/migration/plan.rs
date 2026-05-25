@@ -120,51 +120,48 @@ impl MigrationPlan {
         info!(user_tag = %self.config.user_tag, "migration: starting");
 
         // --- Scan ---
-        // Use the stamp helpers in dry-run-ish way: call count via the
-        // initial `stamp_*` total field. Cheaper than two extra queries.
-        // We don't actually skip the stamp pass — we just lean on its
-        // internal pre-count to surface scan totals.
-        //
-        // Note: the *real* table counts are reported in the first stamp
-        // call below; we emit a placeholder scan event so callers
-        // observe phase transitions even on an instant-finish.
-        let _ = self
-            .progress
-            .send(MigrationEvent {
-                phase: MigrationPhase::Scanning,
-                processed: 0,
-                total: 0,
-                detail: "scanning local DB".into(),
-            })
-            .await;
+        // The stamp helpers internally count via `SELECT count()`
+        // before running their UPDATE — so the first stamp call below
+        // doubles as the scan pass. We emit a single Scanning event
+        // with the real totals once both helpers have returned, so
+        // the phase sequence stays strictly monotonic
+        // (Scanning → Stamping → Verifying → Done) and consumers can
+        // switch on phase transitions without seeing the same phase
+        // twice. No placeholder Scanning event before stamping —
+        // callers observe Stamping(node) as the first transition out
+        // of the implicit pre-start state, which is fine because the
+        // mpsc receiver buffers anything emitted before they poll.
 
         // --- Stamp nodes ---
         let node_report = stamp_nodes(db, &self.config.user_tag)
             .await
             .context("migration: stamp_nodes")?;
-        let _ = self
-            .progress
-            .send(MigrationEvent::stamping_progress(&node_report, "node"))
-            .await;
 
         // --- Stamp embeddings ---
         let embed_report = stamp_embeddings(db, &self.config.user_tag)
             .await
             .context("migration: stamp_embeddings")?;
-        let _ = self
-            .progress
-            .send(MigrationEvent::stamping_progress(
-                &embed_report,
-                "embedding",
-            ))
-            .await;
 
-        // Backfill the real scan total now that we have it.
+        // Single, authoritative Scanning event (totals known) emitted
+        // before the per-table stamping events so the phase sequence
+        // is Scanning → Stamping(node) → Stamping(embedding) → Verifying
+        // → Done.
         let _ = self
             .progress
             .send(MigrationEvent::scanning(
                 node_report.total as i64,
                 embed_report.total as i64,
+            ))
+            .await;
+        let _ = self
+            .progress
+            .send(MigrationEvent::stamping_progress(&node_report, "node"))
+            .await;
+        let _ = self
+            .progress
+            .send(MigrationEvent::stamping_progress(
+                &embed_report,
+                "embedding",
             ))
             .await;
 
@@ -227,11 +224,20 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             phases.push(ev.phase);
         }
-        // Order: Scanning, Stamping(node), Stamping(embed), Scanning (backfilled), Verifying, Done
-        assert_eq!(phases.first(), Some(&MigrationPhase::Scanning));
-        assert_eq!(phases.last(), Some(&MigrationPhase::Done));
-        assert!(phases.contains(&MigrationPhase::Stamping));
-        assert!(phases.contains(&MigrationPhase::Verifying));
+        // Strict, monotonic phase sequence — no duplicates. A consumer
+        // switching on phase transitions must never see Scanning twice
+        // (review feedback on the initial commit).
+        assert_eq!(
+            phases,
+            vec![
+                MigrationPhase::Scanning,
+                MigrationPhase::Stamping, // node
+                MigrationPhase::Stamping, // embedding
+                MigrationPhase::Verifying,
+                MigrationPhase::Done,
+            ],
+            "expected monotonic phase sequence with no duplicates"
+        );
     }
 
     #[tokio::test]
