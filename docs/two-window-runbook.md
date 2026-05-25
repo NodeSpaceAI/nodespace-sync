@@ -78,7 +78,7 @@ Logs land in `/tmp/nodespace-demo/logs/`. PIDs in
 ## Launch the two Tauri windows
 
 Two parallel `bun run dev:tauri` invocations fight over vite's port
-1420, so the demo runs one shared vite dev server and launches the
+1422, so the demo runs one shared vite dev server and launches the
 two Tauri windows as plain `nodespace-app` binaries pointing at it.
 The script prints the exact commands when it finishes.
 
@@ -104,7 +104,7 @@ builds are seconds.
 **Terminal A — vite dev server (shared by both windows)**
 ```bash
 cd "$CORE_ROOT/packages/desktop-app"
-bunx vite dev --port 1420
+bunx vite dev --port 1422
 ```
 
 **Terminal B — Alice's window**
