@@ -34,10 +34,12 @@
 
 pub mod event_processor;
 pub mod live_select;
+pub mod remote_embedding;
 pub mod remote_node;
 pub mod remote_relationship;
 
 pub use event_processor::{ApplyRemote, EventProcessor, RemoteChange};
-pub use live_select::{subscribe, subscribe_relationships};
+pub use live_select::{subscribe, subscribe_embeddings, subscribe_relationships};
+pub use remote_embedding::RemoteEmbedding;
 pub use remote_node::RemoteNode;
 pub use remote_relationship::RemoteRelationship;

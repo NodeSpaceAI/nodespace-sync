@@ -15,6 +15,7 @@ use surrealdb::method::Stream;
 use surrealdb::Surreal;
 use tracing::info;
 
+use crate::pull::remote_embedding::RemoteEmbedding;
 use crate::pull::remote_node::RemoteNode;
 use crate::pull::remote_relationship::RemoteRelationship;
 
@@ -52,4 +53,18 @@ pub async fn subscribe_relationships(db: &Surreal<Any>) -> Result<Stream<Vec<Rem
         .live()
         .await
         .context("LIVE SELECT FROM relationship")
+}
+
+/// Subscribe to LIVE SELECT events for the cloud `embedding` table
+/// (#18). Embeddings sync on their own boundary because text and
+/// vectors propagate at different cadences (text immediate, vectors
+/// after NLP completes). Failure here is non-fatal to the rest of
+/// the pull path — orchestrator wraps the call in a `match` and
+/// keeps the node + relationship subscriptions running on error.
+pub async fn subscribe_embeddings(db: &Surreal<Any>) -> Result<Stream<Vec<RemoteEmbedding>>> {
+    info!("pull: subscribing to LIVE SELECT FROM embedding");
+    db.select::<Vec<RemoteEmbedding>>("embedding")
+        .live()
+        .await
+        .context("LIVE SELECT FROM embedding")
 }
