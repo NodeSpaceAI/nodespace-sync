@@ -35,7 +35,10 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
-use crate::auth::Pkce;
+use crate::auth::{
+    refresh_if_due, AuthState, Pkce, ReauthReason, RefreshConfig, RefreshOutcome, TokenEntry,
+    TokenStore,
+};
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
@@ -43,6 +46,7 @@ use crate::pb::{
     InitiateOAuthRequest, InitiateOAuthResponse, MigrationProgressEvent, MigrationRequest,
     SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
+use chrono::{Duration as ChronoDuration, Utc};
 
 /// Map sync-crate phases onto the proto enum at the gRPC boundary.
 /// The sync crate is gRPC-free; this is the only translation.
@@ -95,6 +99,25 @@ pub struct CloudSyncSvc {
     /// Cancellation hands shutdown down to spawned orchestrator
     /// loops when the daemon receives SIGTERM/SIGINT.
     pub cancel: CancellationToken,
+    /// In-memory holder for the current JWT / refresh token /
+    /// expiry. Written by `initiate_oauth` on PKCE success and by
+    /// the `--auto-signin` boot path; read by `trigger_sync`'s
+    /// refresh path and by the (future) reconnect loop.
+    token_store: TokenStore,
+    /// Auth state machine. The gRPC layer doesn't expose this
+    /// channel directly today — refresh transitions are observed
+    /// internally by `trigger_sync`. A future PR can bridge into
+    /// `WatchSyncStatus` so the desktop sees Refreshing /
+    /// ReauthRequired transitions in real time.
+    auth_state_tx: watch::Sender<AuthState>,
+    /// Worker URL captured on the most recent successful PKCE.
+    /// Used by `trigger_sync`'s refresh primitive to know where to
+    /// POST the `grant_type=refresh_token` exchange. `None` until
+    /// the first sign-in completes.
+    last_worker_url: Arc<Mutex<Option<String>>>,
+    /// Serialized refresh — concurrent `trigger_sync` calls collapse
+    /// to one network round-trip.
+    refresh_lock: Arc<Mutex<()>>,
     status_tx: watch::Sender<SyncStatusEvent>,
     status_rx: watch::Receiver<SyncStatusEvent>,
 }
@@ -111,11 +134,21 @@ impl CloudSyncSvc {
             detail: "daemon boot — no sign-in attempt yet".into(),
         };
         let (status_tx, status_rx) = watch::channel(init);
+        // Initial auth state = ReauthRequired (we have no token yet)
+        // so `trigger_sync` before any sign-in reports the right
+        // shape rather than a misleading Authenticated default.
+        let (auth_state_tx, _auth_state_rx) = watch::channel(AuthState::ReauthRequired {
+            reason: ReauthReason::TokenExpired,
+        });
         Self {
             config,
             node_service,
             local_db,
             cancel,
+            token_store: TokenStore::new(),
+            auth_state_tx,
+            last_worker_url: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
             status_tx,
             status_rx,
         }
@@ -574,6 +607,9 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let node_service = self.node_service.clone();
         let config = self.config.clone();
         let cancel = self.cancel.clone();
+        let token_store = self.token_store.clone();
+        let auth_state_tx = self.auth_state_tx.clone();
+        let last_worker_url = self.last_worker_url.clone();
 
         tokio::spawn(async move {
             let _ = status_tx.send(SyncStatusEvent {
@@ -598,6 +634,21 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 }
             };
 
+            // Persist auth material BEFORE authenticate so even if
+            // authenticate fails (transport blip), trigger_sync can
+            // still surface meaningful state to the desktop. `clone()`
+            // the JWT because `db.authenticate` consumes it.
+            let access_token = outcome.jwt.clone();
+            let expires_in_secs = outcome.expires_in.unwrap_or(3600).max(60);
+            let entry = TokenEntry {
+                access_token: access_token.clone(),
+                refresh_token: outcome.refresh_token,
+                expires_at: Utc::now() + ChronoDuration::seconds(expires_in_secs),
+            };
+            token_store.set(entry).await;
+            *last_worker_url.lock().await = Some(worker_url.clone());
+            let _ = auth_state_tx.send(AuthState::Authenticated);
+
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::Connecting as i32,
                 detail: format!("authenticating against {}", config.cloud_endpoint),
@@ -610,7 +661,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 db.use_ns(&config.namespace)
                     .use_db(&config.database)
                     .await?;
-                db.authenticate(outcome.jwt).await?;
+                db.authenticate(access_token).await?;
                 anyhow::Ok(db)
             })
             .await;
@@ -745,8 +796,36 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<TriggerSyncRequest>,
     ) -> Result<Response<TriggerSyncResponse>, Status> {
-        Err(Status::unimplemented(
-            "TriggerSync: pending — needs orchestrator handle exposed (#40)",
-        ))
+        // Today's TriggerSync = "make sure auth is fresh, then return."
+        // Once the reconnect loop from #57 lands this'll also kick a
+        // sweep + pull replay; for now the refresh primitive alone
+        // gives the desktop a way to force-check session liveness.
+        let worker_url = self.last_worker_url.lock().await.clone().ok_or_else(|| {
+            Status::failed_precondition("TriggerSync: no sign-in has happened yet")
+        })?;
+        let config = RefreshConfig::new(worker_url);
+        match refresh_if_due(
+            &self.token_store,
+            &self.refresh_lock,
+            &self.auth_state_tx,
+            &config,
+        )
+        .await
+        {
+            Ok(RefreshOutcome::Refreshed) => {
+                info!("TriggerSync: refresh round-trip completed");
+                Ok(Response::new(TriggerSyncResponse {}))
+            }
+            Ok(RefreshOutcome::Skipped) => {
+                debug!("TriggerSync: token still fresh, no-op");
+                Ok(Response::new(TriggerSyncResponse {}))
+            }
+            Ok(RefreshOutcome::ReauthRequired) => Err(Status::unauthenticated(
+                "TriggerSync: refresh failed — InitiateOAuth required",
+            )),
+            Err(e) => Err(Status::unavailable(format!(
+                "TriggerSync: refresh transient failure: {e}"
+            ))),
+        }
     }
 }

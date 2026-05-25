@@ -21,6 +21,16 @@ pub struct Pkce {
 
 pub struct PkceOutcome {
     pub jwt: String,
+    /// Refresh token if the Worker `/token` response carried one.
+    /// Today's happy-path Worker omits this — the refresh primitive
+    /// in [`super::refresh`] surfaces `ReauthRequired` when refresh
+    /// is needed and the token is absent. Becomes functional the
+    /// moment the Worker grows the grant.
+    pub refresh_token: Option<String>,
+    /// Seconds until the access token expires. Absent on Workers
+    /// that don't surface it — callers fall back to a conservative
+    /// default when computing `expires_at`.
+    pub expires_in: Option<i64>,
 }
 
 impl Pkce {
@@ -55,8 +65,12 @@ impl Pkce {
             bail!("PKCE state mismatch");
         }
 
-        let jwt = exchange_code(&self.worker_url, &code, &verifier, &redirect_uri).await?;
-        Ok(PkceOutcome { jwt })
+        let resp = exchange_code(&self.worker_url, &code, &verifier, &redirect_uri).await?;
+        Ok(PkceOutcome {
+            jwt: resp.access_token,
+            refresh_token: resp.refresh_token,
+            expires_in: resp.expires_in,
+        })
     }
 }
 
@@ -133,6 +147,10 @@ async fn accept_callback(listener: &TcpListener) -> Result<(String, String)> {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
 }
 
 async fn exchange_code(
@@ -140,7 +158,7 @@ async fn exchange_code(
     code: &str,
     verifier: &str,
     redirect_uri: &str,
-) -> Result<String> {
+) -> Result<TokenResponse> {
     let url = format!("{}/token", worker_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -161,8 +179,7 @@ async fn exchange_code(
         let body = resp.text().await.unwrap_or_default();
         bail!("/token returned {status}: {body}");
     }
-    let parsed: TokenResponse = resp.json().await.context("decode /token response")?;
-    Ok(parsed.access_token)
+    resp.json().await.context("decode /token response")
 }
 
 fn generate_verifier() -> String {
