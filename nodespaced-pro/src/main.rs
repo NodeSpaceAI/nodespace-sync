@@ -235,10 +235,25 @@ async fn main() -> Result<()> {
     // it to stamp `access_tags` directly. Cheap clone: it's an Arc
     // around the same `Surreal<Any>` the NodeService is using.
     let local_db = store.db().clone();
+
+    // File-backed per-user sync state. Per-user path mirrors the
+    // socket convention so two-window dev daemons don't share state.
+    let sync_state_path = cloud_sync::sync_state_path(&pro_config.user_id)?;
+    if let Some(parent) = sync_state_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create sync-state parent dir {}", parent.display()))?;
+    }
+    let sync_state = Arc::new(tokio::sync::Mutex::new(
+        nodespace_sync::state::SyncStateManager::load(sync_state_path)
+            .context("load sync state")?,
+    ));
+
     let cloud_sync = CloudSyncSvc::new(
         pro_config.clone(),
         node_service.clone(),
         local_db,
+        sync_state,
         cancel.clone(),
     );
     let status_tx_for_auto = cloud_sync.status_tx_handle();
@@ -250,6 +265,7 @@ async fn main() -> Result<()> {
             node_service: node_service.clone(),
             status_tx: status_tx_for_auto,
             cancel: cancel.clone(),
+            handles: cloud_sync.handles(),
         };
         tokio::spawn(async move {
             if let Err(e) = auto.run().await {
