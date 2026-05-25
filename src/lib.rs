@@ -19,6 +19,7 @@ pub mod conflict;
 pub mod connection;
 pub mod echo;
 pub mod error;
+pub mod migration;
 pub mod pull;
 pub mod push;
 pub mod reconnect;
