@@ -1,0 +1,51 @@
+//! Auth module — PKCE flow + token lifecycle (#11 + #57).
+//!
+//! ## Layering
+//!
+//! - [`pkce`] — one-shot OAuth PKCE flow. Produces a [`token::TokenEntry`]
+//!   when the user signs in. Same primitives as the original #11 ship.
+//! - [`token`] — in-memory holder for the current JWT, its expiry, and
+//!   (optionally) a refresh token. Single source of truth for the
+//!   reauth path; the running `Surreal<Any>` handle's auth state is
+//!   driven *from* this holder, not the other way round.
+//! - [`state`] — [`state::AuthState`] machine — `Authenticated /
+//!   Refreshing / ReauthRequired / AuthUnavailable`. Drives a
+//!   `tokio::sync::watch` channel the orchestrator and gRPC status
+//!   stream both observe.
+//! - [`refresh`] — refresh primitive. [`refresh::refresh_if_due`]
+//!   checks the token against a threshold (default 3 minutes) and
+//!   runs the refresh round-trip only when needed. Serialized
+//!   through a single `Mutex` so concurrent attempts collapse to
+//!   one network round-trip. (An on-demand `refresh_now` variant
+//!   that always attempts will be added when the orchestrator's
+//!   reconnect loop needs the "retry after seeing auth error"
+//!   shape — #57.)
+//!
+//! ## What's deferred
+//!
+//! - **OS keychain refresh-token storage** (`keyring` crate from #11's
+//!   spec). Today the refresh token lives in [`token::TokenStore`]'s
+//!   in-memory `Arc<Mutex<…>>` alongside the access token. Daemon
+//!   restart loses both → user re-runs PKCE. Tracked as a follow-up.
+//! - **Proactive scheduler task** (#11's "wake T-3min before expiry").
+//!   The primitive is here; the loop that calls it isn't, because
+//!   that loop *is* the reconnect loop from #57. Same code path —
+//!   reconnect tick → `refresh_if_due` → continue / Hold. Wiring
+//!   lands in #57.
+//! - **Worker-side refresh-token issuance.** The current Worker
+//!   `/token` happy-path doesn't return a `refresh_token` (verified
+//!   in `pkce::TokenResponse` — only `access_token` is decoded). The
+//!   refresh primitive POSTs `grant_type=refresh_token` regardless;
+//!   if the Worker rejects (404 / 400), we surface `ReauthRequired`
+//!   so the desktop prompts for re-login. Real refresh becomes
+//!   functional the moment the Worker grows the grant.
+
+pub mod pkce;
+pub mod refresh;
+pub mod state;
+pub mod token;
+
+pub use pkce::Pkce;
+pub use refresh::{refresh_if_due, RefreshConfig, RefreshGate, RefreshOutcome};
+pub use state::{AuthState, ReauthReason};
+pub use token::{TokenEntry, TokenStore};

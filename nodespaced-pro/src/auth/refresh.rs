@@ -1,0 +1,472 @@
+//! Refresh primitive — the surface #57 swaps into
+//! `ReconnectFlow::reauth`.
+//!
+//! [`refresh_if_due`] is the only entry point today: proactive,
+//! checks `TokenStore` against a threshold (default 3 minutes),
+//! runs the refresh round-trip only if needed, returns whether it
+//! actually refreshed. Safe to call on every reconnect tick — cheap
+//! when no-op. An on-demand `refresh_now` variant that always
+//! attempts will be added when the reconnect loop needs the "retry
+//! after seeing auth error" shape (#57).
+//!
+//! Serialized through the shared `refresh_lock: Arc<Mutex<()>>` so
+//! two concurrent attempts collapse into one round-trip — the
+//! second caller waits, observes the just-refreshed [`TokenStore`],
+//! and skips the network call.
+//!
+//! ## Cooperation with [`crate::auth::state::AuthState`]
+//!
+//! Refresh transitions the auth state machine:
+//!
+//! ```text
+//! Authenticated → Refreshing → { Authenticated | ReauthRequired | AuthUnavailable }
+//! ```
+//!
+//! Caller passes the `state_tx` so the gRPC `WatchSyncStatus` stream
+//! observes these transitions in real time without a polling layer.
+
+use anyhow::{anyhow, Result};
+use chrono::{Duration, Utc};
+use serde::Deserialize;
+use std::sync::Arc;
+use tokio::sync::{watch, Mutex};
+use tracing::{debug, info, warn};
+
+use crate::auth::state::{AuthState, ReauthReason};
+use crate::auth::token::{TokenEntry, TokenStore};
+
+/// Defaults match #11's spec: proactive threshold at T-3min before
+/// expiry, request timeout 15s (same as the initial `/token`
+/// exchange in `pkce.rs`).
+#[derive(Debug, Clone)]
+pub struct RefreshConfig {
+    pub worker_url: String,
+    pub proactive_threshold: Duration,
+    pub request_timeout: std::time::Duration,
+}
+
+impl RefreshConfig {
+    pub fn new(worker_url: impl Into<String>) -> Self {
+        Self {
+            worker_url: worker_url.into(),
+            proactive_threshold: Duration::minutes(3),
+            request_timeout: std::time::Duration::from_secs(15),
+        }
+    }
+}
+
+/// Outcome of a single refresh attempt — surfaced so callers (e.g.
+/// the reconnect flow) can branch on "actually refreshed" vs "no-op,
+/// still valid" without re-fetching state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// Token was within the proactive threshold; refresh round-trip
+    /// completed and `TokenStore` now holds the new entry.
+    Refreshed,
+    /// Token was outside the threshold; nothing happened. Caller can
+    /// safely continue using the existing token.
+    Skipped,
+    /// Refresh attempt failed in a way that requires the user to
+    /// re-auth (refresh token missing, Worker returned 401/400, etc.).
+    /// `TokenStore` has been cleared; `AuthState` is now
+    /// `ReauthRequired`.
+    ReauthRequired,
+}
+
+/// Mutex payload guarding refresh attempts. Combines serialization
+/// (the bare lock is the synchronization point) with rate-limiting
+/// (`next_retry_at` debounces transient-failure storms — `TriggerSync`
+/// callers don't have their own backoff, so we own it here).
+///
+/// `next_retry_at = Some(t)` means a previous attempt hit a transient
+/// failure; we should reject the next attempt until `now >= t`.
+/// `None` is the steady state.
+#[derive(Debug, Default)]
+pub struct RefreshGate {
+    next_retry_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// Proactive refresh. No-op if the current token has more than
+/// `config.proactive_threshold` left on its lifetime.
+pub async fn refresh_if_due(
+    tokens: &TokenStore,
+    refresh_lock: &Arc<Mutex<RefreshGate>>,
+    state_tx: &watch::Sender<AuthState>,
+    config: &RefreshConfig,
+) -> Result<RefreshOutcome> {
+    let now = Utc::now();
+    let Some(entry) = tokens.current().await else {
+        debug!("refresh_if_due: no token — treating as ReauthRequired");
+        let _ = state_tx.send(AuthState::ReauthRequired {
+            reason: ReauthReason::NeverAuthenticated,
+        });
+        return Ok(RefreshOutcome::ReauthRequired);
+    };
+    if !entry.is_due_for_refresh(config.proactive_threshold, now) {
+        debug!(
+            expires_at = %entry.expires_at,
+            "refresh_if_due: token still fresh, skipping"
+        );
+        return Ok(RefreshOutcome::Skipped);
+    }
+    do_refresh(tokens, refresh_lock, state_tx, config, entry).await
+}
+
+async fn do_refresh(
+    tokens: &TokenStore,
+    refresh_lock: &Arc<Mutex<RefreshGate>>,
+    state_tx: &watch::Sender<AuthState>,
+    config: &RefreshConfig,
+    initial: TokenEntry,
+) -> Result<RefreshOutcome> {
+    // Serialize. A concurrent refresher will sit here; once it
+    // releases, the *new* `TokenStore` snapshot is checked and we
+    // skip if the other thread already refreshed past our threshold.
+    let mut guard = refresh_lock.lock().await;
+
+    // Debounce: if a previous attempt hit a transient failure and we
+    // haven't reached its retry-at yet, short-circuit. Otherwise a
+    // flapping Worker burns one round-trip per `TriggerSync` (subject
+    // only to the 15s request timeout) since callers don't have their
+    // own backoff.
+    let now = Utc::now();
+    if let Some(retry_at) = guard.next_retry_at {
+        if now < retry_at {
+            let wait_secs = (retry_at - now).num_seconds().max(0);
+            debug!(
+                wait_secs,
+                "refresh: debounced — previous attempt hit transient failure"
+            );
+            return Err(anyhow!(
+                "refresh debounced; retry in {wait_secs}s after recent transient failure"
+            ));
+        }
+        // Past the retry window — clear and proceed.
+        guard.next_retry_at = None;
+    }
+
+    // Re-check inside the lock — another caller may have changed
+    // the store while we waited. Three cases:
+    //   - Some(swapped) && fresh: another caller already refreshed.
+    //     Return Refreshed without re-running the round-trip.
+    //   - None: another caller hit ReauthRequired and cleared the
+    //     store. Honor that decision; don't quietly repopulate.
+    //   - Anything else: proceed with `initial` as planned.
+    match tokens.current().await {
+        Some(current)
+            if current.access_token != initial.access_token
+                && !current.is_due_for_refresh(config.proactive_threshold, Utc::now()) =>
+        {
+            debug!("refresh: another caller already refreshed while we waited");
+            return Ok(RefreshOutcome::Refreshed);
+        }
+        None => {
+            debug!("refresh: store cleared while we waited — honoring ReauthRequired");
+            // Don't re-emit state; the caller that cleared already did.
+            return Ok(RefreshOutcome::ReauthRequired);
+        }
+        _ => {}
+    }
+
+    let Some(refresh_token) = initial.refresh_token.as_ref() else {
+        warn!("refresh: no refresh_token available — escalating to ReauthRequired");
+        tokens.clear().await;
+        let _ = state_tx.send(AuthState::ReauthRequired {
+            reason: ReauthReason::TokenExpired,
+        });
+        return Ok(RefreshOutcome::ReauthRequired);
+    };
+
+    let _ = state_tx.send(AuthState::Refreshing);
+
+    let outcome = exchange_refresh_token(
+        &config.worker_url,
+        refresh_token,
+        config.request_timeout,
+        config.proactive_threshold,
+    )
+    .await;
+
+    match outcome {
+        Ok(new_entry) => {
+            info!(
+                expires_at = %new_entry.expires_at,
+                "refresh: succeeded"
+            );
+            tokens.set(new_entry).await;
+            let _ = state_tx.send(AuthState::Authenticated);
+            // Successful round-trip — clear any prior transient gate.
+            guard.next_retry_at = None;
+            Ok(RefreshOutcome::Refreshed)
+        }
+        Err(RefreshError::Reauth(reason)) => {
+            warn!(reason = %reason, "refresh: Worker rejected — ReauthRequired");
+            tokens.clear().await;
+            let _ = state_tx.send(AuthState::ReauthRequired {
+                reason: ReauthReason::TokenExpired,
+            });
+            guard.next_retry_at = None;
+            Ok(RefreshOutcome::ReauthRequired)
+        }
+        Err(RefreshError::Network(e)) => {
+            warn!(error = %e, "refresh: transient failure — keeping current token");
+            // Don't clear the store on a transient error — caller
+            // can decide to retry. Signal Unavailable; debounce
+            // future attempts via the gate so a flapping Worker
+            // doesn't get a round-trip per call.
+            let retry_at = Utc::now() + Duration::seconds(30);
+            guard.next_retry_at = Some(retry_at);
+            let _ = state_tx.send(AuthState::AuthUnavailable {
+                reason: format!("Worker /token transient failure: {e}"),
+                retry_at,
+            });
+            Err(anyhow!("refresh transient failure: {e}"))
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RefreshError {
+    /// Worker rejected the refresh token (401, 400, etc.) — user
+    /// must re-auth.
+    Reauth(String),
+    /// Transport or 5xx — likely transient.
+    Network(anyhow::Error),
+}
+
+#[derive(Deserialize)]
+struct RefreshResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    /// Seconds until expiry. Some IdPs return this; if absent we
+    /// fall back to a conservative 1-hour default. Real production
+    /// configs that omit `expires_in` should be flagged upstream.
+    #[serde(default)]
+    expires_in: Option<i64>,
+}
+
+async fn exchange_refresh_token(
+    worker_url: &str,
+    refresh_token: &str,
+    timeout: std::time::Duration,
+    proactive_threshold: Duration,
+) -> std::result::Result<TokenEntry, RefreshError> {
+    let url = format!("{}/token", worker_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| RefreshError::Network(anyhow!(e)))?;
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        }))
+        .send()
+        .await
+        .map_err(|e| RefreshError::Network(anyhow!(e).context("POST /token (refresh)")))?;
+
+    let status = resp.status();
+    if status.is_client_error() {
+        // 4xx — Worker says the refresh token is no good. Strong
+        // signal we need re-auth, not retry.
+        let body = resp.text().await.unwrap_or_default();
+        return Err(RefreshError::Reauth(format!("{status}: {body}")));
+    }
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(RefreshError::Network(anyhow!(
+            "Worker returned {status}: {body}"
+        )));
+    }
+
+    let parsed: RefreshResponse = resp
+        .json()
+        .await
+        .map_err(|e| RefreshError::Network(anyhow!(e).context("decode /token response")))?;
+
+    // Reject expires_in shorter than the proactive threshold. With
+    // a tiny lifetime (say 30s) and a 180s threshold, every
+    // subsequent `refresh_if_due` would see the new token already
+    // "due" and trigger another round-trip → refresh storm. Surface
+    // this as a Reauth so the user signs in fresh; the upstream
+    // misconfiguration (IdP returning sub-threshold lifetimes) gets
+    // visible in logs rather than burning Worker QPS.
+    token_entry_from_response(parsed, proactive_threshold)
+}
+
+fn token_entry_from_response(
+    parsed: RefreshResponse,
+    proactive_threshold: Duration,
+) -> std::result::Result<TokenEntry, RefreshError> {
+    let threshold_secs = proactive_threshold.num_seconds().max(0);
+    // Conservative default if Worker omits expires_in entirely —
+    // assume 1 hour. The threshold check below catches the
+    // misconfigured-IdP case where this default itself is too short.
+    let raw_expires_in = parsed.expires_in.unwrap_or(3600);
+    if raw_expires_in <= threshold_secs {
+        return Err(RefreshError::Reauth(format!(
+            "expires_in {raw_expires_in}s is at or below proactive_threshold {threshold_secs}s — \
+             would refresh-storm; treating as ReauthRequired"
+        )));
+    }
+    Ok(TokenEntry {
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token,
+        expires_at: Utc::now() + Duration::seconds(raw_expires_in),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::token::TokenEntry;
+
+    fn channels() -> (
+        Arc<Mutex<RefreshGate>>,
+        watch::Sender<AuthState>,
+        watch::Receiver<AuthState>,
+    ) {
+        let lock = Arc::new(Mutex::new(RefreshGate::default()));
+        let (tx, rx) = watch::channel(AuthState::Authenticated);
+        (lock, tx, rx)
+    }
+
+    #[tokio::test]
+    async fn refresh_if_due_skips_when_token_fresh() {
+        let tokens = TokenStore::new();
+        let (lock, tx, _rx) = channels();
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + Duration::minutes(30),
+            })
+            .await;
+
+        let config = RefreshConfig::new("http://example.invalid");
+        let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect("skip path is infallible");
+        assert_eq!(outcome, RefreshOutcome::Skipped);
+        // State channel should NOT have transitioned.
+        assert_eq!(*tx.borrow(), AuthState::Authenticated);
+    }
+
+    #[tokio::test]
+    async fn refresh_if_due_with_no_token_signals_never_authenticated() {
+        let tokens = TokenStore::new();
+        let (lock, tx, _rx) = channels();
+        let config = RefreshConfig::new("http://example.invalid");
+
+        let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect("no-token path is infallible");
+        assert_eq!(outcome, RefreshOutcome::ReauthRequired);
+        // Cold-boot semantics: emits `NeverAuthenticated`, not the
+        // misleading `TokenExpired` (the user never signed in).
+        assert!(matches!(
+            *tx.borrow(),
+            AuthState::ReauthRequired {
+                reason: ReauthReason::NeverAuthenticated
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_if_due_with_missing_refresh_token_escalates() {
+        let tokens = TokenStore::new();
+        let (lock, tx, _rx) = channels();
+        // Access token due for refresh, refresh token absent —
+        // today's Worker shape. Refresh path can't run; must escalate.
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: None,
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+
+        let config = RefreshConfig::new("http://example.invalid");
+        let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect("missing-refresh-token is graceful");
+        assert_eq!(outcome, RefreshOutcome::ReauthRequired);
+        assert!(tokens.current().await.is_none(), "token cleared");
+        assert!(matches!(
+            *tx.borrow(),
+            AuthState::ReauthRequired {
+                reason: ReauthReason::TokenExpired
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn config_defaults_match_spec() {
+        // #11 spec: T-3min proactive threshold; 15s request timeout
+        // (matching the initial /token exchange).
+        let config = RefreshConfig::new("http://example.invalid");
+        assert_eq!(config.proactive_threshold, Duration::minutes(3));
+        assert_eq!(config.request_timeout, std::time::Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn debounce_short_circuits_after_transient() {
+        // Seed the gate with a future retry_at — simulates a prior
+        // transient failure. The next refresh attempt should bail
+        // out without touching the network.
+        let lock = Arc::new(Mutex::new(RefreshGate {
+            next_retry_at: Some(Utc::now() + Duration::seconds(30)),
+        }));
+        let (tx, _rx) = watch::channel(AuthState::Authenticated);
+        let tokens = TokenStore::new();
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+        let config = RefreshConfig::new("http://example.invalid");
+
+        let err = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect_err("debounced calls return Err");
+        assert!(format!("{err}").contains("debounced"));
+        // No state transition while debounced.
+        assert_eq!(*tx.borrow(), AuthState::Authenticated);
+    }
+
+    #[test]
+    fn token_entry_rejects_sub_threshold_expires_in() {
+        // Worker returns 30s lifetime; our proactive threshold is
+        // 180s. The post-refresh entry would be "already due" → tight
+        // refresh storm. We surface this as Reauth instead.
+        let resp = RefreshResponse {
+            access_token: "new-jwt".into(),
+            refresh_token: Some("new-rt".into()),
+            expires_in: Some(30),
+        };
+        let result = token_entry_from_response(resp, Duration::seconds(180));
+        match result {
+            Err(RefreshError::Reauth(msg)) => {
+                assert!(msg.contains("expires_in"));
+                assert!(msg.contains("refresh-storm"));
+            }
+            other => panic!("expected Reauth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn token_entry_accepts_normal_expires_in() {
+        let resp = RefreshResponse {
+            access_token: "new-jwt".into(),
+            refresh_token: Some("new-rt".into()),
+            expires_in: Some(3600),
+        };
+        let entry = token_entry_from_response(resp, Duration::seconds(180))
+            .expect("normal expires_in accepted");
+        assert_eq!(entry.access_token, "new-jwt");
+    }
+}
