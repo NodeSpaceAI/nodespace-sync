@@ -135,6 +135,78 @@ production (one daemon, one window).
 5. Alice's window updates to match.
 6. Either window: delete the node. Both windows clear it.
 
+## Offline-write smoke (Phase 4 reconciliation sweep)
+
+The reconnect-flow's sweep (#67) catches up any local writes that
+happened while a daemon was disconnected from cloud. This smoke
+exercises that path end-to-end. Run it after the basic demo above.
+
+### Setup state
+
+Leave both daemons + windows from the demo running, with at least
+one node already synced between them.
+
+### Steps
+
+1. **Sever Bob's cloud connection.** Find the `nodespaced-pro [bob]`
+   PID and SIGSTOP it (suspends the process — clean for the test
+   because TCP connections drop and the bob → cloud LIVE SELECT goes
+   silent without bob actually exiting):
+
+   ```bash
+   kill -STOP $(cat /tmp/nodespace-demo/nspro-bob.pid)
+   ```
+
+   Bob's window will keep working against its local DB but stops
+   seeing Alice's writes.
+
+2. **Write locally in Bob's window.** Type a new node:
+   `bob's offline note`. The node lands in Bob's local SurrealKV
+   (the desktop talks to the bob daemon over UDS, which keeps
+   working) — `version > last_synced_cloud_version` on this row.
+
+3. **Confirm Alice doesn't see it.** Alice's window keeps showing
+   the previous state; the offline write hasn't reached cloud.
+
+4. **Restore Bob.** SIGCONT it:
+
+   ```bash
+   kill -CONT $(cat /tmp/nodespace-demo/nspro-bob.pid)
+   ```
+
+5. **Watch the reconnect.** Bob's pill goes red briefly (Degraded)
+   then green again. Tail the daemon log:
+
+   ```bash
+   tail -f /tmp/nodespace-demo/logs/nspro-bob.log | grep -E "sweep|reconnect"
+   ```
+
+   Expected sequence:
+
+   - `orchestrator loop: svc errored — running reconnect flow`
+   - `sweep: list_local_versions` (count = your local node total)
+   - `sweep: starting reconciliation pass` (count = unsynced — should
+     be 1, the offline-written node)
+   - `cloud upsert applied` for that node id
+   - `sweep: pass complete` with `applied = 1, conflicts = 0`
+   - `reconnect: Resume — re-spawning sync service`
+
+6. **Confirm propagation to Alice.** Within ~1s of the sweep
+   completing, Alice's window shows `bob's offline note`.
+
+### Failure modes worth eyeballing
+
+- If the sweep logs `aborted_on=Some(...)`, the cloud rejected one
+  of the pushes. Tail further for the `Query failed` line to see
+  which node.
+- If `sweep: NotApplied` fires for the offline-written node,
+  there's an RLS rejection or version race — surface via the
+  `SyncStateManager`'s recorded error.
+- If Bob's pill stays red after CONT, check
+  `~/.nodespace/sync-state-bob.json`'s `pending_confirmations` —
+  the sweep should drain these, but a token-refresh failure between
+  STOP and CONT can leave bob in ReauthRequired.
+
 ## Tear down
 
 ```bash
