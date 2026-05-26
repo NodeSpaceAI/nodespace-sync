@@ -36,8 +36,8 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
 use crate::auth::{
-    refresh_if_due, AuthState, Pkce, ReauthReason, RefreshConfig, RefreshOutcome, TokenEntry,
-    TokenStore,
+    refresh_if_due, AuthState, Pkce, ReauthReason, RefreshConfig, RefreshGate, RefreshOutcome,
+    TokenEntry, TokenStore,
 };
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
@@ -116,8 +116,10 @@ pub struct CloudSyncSvc {
     /// the first sign-in completes.
     last_worker_url: Arc<Mutex<Option<String>>>,
     /// Serialized refresh — concurrent `trigger_sync` calls collapse
-    /// to one network round-trip.
-    refresh_lock: Arc<Mutex<()>>,
+    /// to one network round-trip. The mutex payload (`RefreshGate`)
+    /// also debounces transient-failure retries so a flapping Worker
+    /// can't burn one POST per call.
+    refresh_lock: Arc<Mutex<RefreshGate>>,
     status_tx: watch::Sender<SyncStatusEvent>,
     status_rx: watch::Receiver<SyncStatusEvent>,
 }
@@ -134,11 +136,11 @@ impl CloudSyncSvc {
             detail: "daemon boot — no sign-in attempt yet".into(),
         };
         let (status_tx, status_rx) = watch::channel(init);
-        // Initial auth state = ReauthRequired (we have no token yet)
-        // so `trigger_sync` before any sign-in reports the right
-        // shape rather than a misleading Authenticated default.
+        // Initial auth state = ReauthRequired { NeverAuthenticated }
+        // so the desktop sees "please sign in" on first launch rather
+        // than the misleading "your session expired."
         let (auth_state_tx, _auth_state_rx) = watch::channel(AuthState::ReauthRequired {
-            reason: ReauthReason::TokenExpired,
+            reason: ReauthReason::NeverAuthenticated,
         });
         Self {
             config,
@@ -148,7 +150,7 @@ impl CloudSyncSvc {
             token_store: TokenStore::new(),
             auth_state_tx,
             last_worker_url: Arc::new(Mutex::new(None)),
-            refresh_lock: Arc::new(Mutex::new(())),
+            refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             status_tx,
             status_rx,
         }
@@ -792,14 +794,24 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         Ok(Response::new(Box::pin(stream)))
     }
 
+    /// **Current scope (this PR): session-liveness check only.**
+    ///
+    /// Invokes [`refresh_if_due`] against the [`TokenStore`] and
+    /// returns success if the token is fresh (or was just refreshed),
+    /// `Status::unauthenticated` if re-sign-in is needed,
+    /// `Status::unavailable` on transient failures (debounced
+    /// internally by [`RefreshGate`]).
+    ///
+    /// **Planned scope** (lands with the reconnect-loop integration
+    /// in #57's stack): the same call will also trigger a
+    /// reconciliation sweep + pull replay, giving the desktop a
+    /// full force-sync surface. Until then the name is a slight
+    /// misnomer — the RPC checks auth health, doesn't actually drive
+    /// a sync round-trip.
     async fn trigger_sync(
         &self,
         _req: Request<TriggerSyncRequest>,
     ) -> Result<Response<TriggerSyncResponse>, Status> {
-        // Today's TriggerSync = "make sure auth is fresh, then return."
-        // Once the reconnect loop from #57 lands this'll also kick a
-        // sweep + pull replay; for now the refresh primitive alone
-        // gives the desktop a way to force-check session liveness.
         let worker_url = self.last_worker_url.lock().await.clone().ok_or_else(|| {
             Status::failed_precondition("TriggerSync: no sign-in has happened yet")
         })?;

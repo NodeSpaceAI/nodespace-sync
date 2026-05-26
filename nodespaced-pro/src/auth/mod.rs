@@ -46,6 +46,6 @@ pub mod state;
 pub mod token;
 
 pub use pkce::Pkce;
-pub use refresh::{refresh_if_due, RefreshConfig, RefreshOutcome};
+pub use refresh::{refresh_if_due, RefreshConfig, RefreshGate, RefreshOutcome};
 pub use state::{AuthState, ReauthReason};
 pub use token::{TokenEntry, TokenStore};

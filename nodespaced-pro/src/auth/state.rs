@@ -25,8 +25,13 @@ use chrono::{DateTime, Utc};
 /// vs. "your account access has been revoked").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReauthReason {
-    /// Refresh token absent or rejected; access token expired. The
-    /// only reason emitted today — additional variants
+    /// Daemon booted; user has never signed in. Distinct from
+    /// `TokenExpired` so first-launch UI copy can say "please sign
+    /// in" instead of "your session expired."
+    NeverAuthenticated,
+    /// Refresh token absent or rejected; access token was valid at
+    /// some point but is no longer. Surfaces "your session expired,
+    /// please sign in again" in the UI. Additional variants
     /// (`SessionRevoked` for Stripe downgrade / admin action) get
     /// added when the Worker grows the surface to distinguish them
     /// in the `/token` rejection response.
