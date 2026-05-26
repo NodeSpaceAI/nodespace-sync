@@ -54,6 +54,7 @@ use tracing::{error, info};
 
 mod auth;
 mod cloud_sync;
+mod sweep;
 
 /// Generated proto types for `nodespace.pro.v1`.
 pub mod pb {
