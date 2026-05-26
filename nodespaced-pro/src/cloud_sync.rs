@@ -1268,3 +1268,175 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Tests for the auth-failure → backoff path in the orchestrator
+    //! loop (#69). Three focused tests rather than one heavyweight
+    //! integration test:
+    //!
+    //! 1. `authenticate_fresh` returns `Err` on an unreachable cloud
+    //!    endpoint (the source of the failure the loop has to
+    //!    handle).
+    //! 2. `wait_or_cancel` honors a pre-cancelled token immediately
+    //!    (no spin even if the timer is long).
+    //! 3. Full orchestrator loop with bad endpoint exits cleanly on
+    //!    cancellation — covers the "no tight spin" invariant from
+    //!    the issue's acceptance criteria.
+    //!
+    //! The third test brings up a real `SurrealStore` + `NodeService`
+    //! against a tempdir. Slow-ish (~0.5s on first run) but the only
+    //! way to exercise the loop's wiring end-to-end.
+    use super::*;
+    use nodespace_core::SurrealStore;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn authenticate_fresh_returns_err_on_unreachable_endpoint() {
+        // Port 1 is well-known unassigned; OS refuses the connect.
+        // The `Surreal` SDK retries / times out; we just need Err.
+        let config = ProConfig {
+            cloud_endpoint: "ws://127.0.0.1:1".into(),
+            namespace: "test".into(),
+            database: "test".into(),
+            user_id: "alice".into(),
+            collection: "col:demo".into(),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            authenticate_fresh(&config, "irrelevant-jwt"),
+        )
+        .await
+        .expect("authenticate_fresh should complete within 5s on a connection refusal");
+        assert!(
+            result.is_err(),
+            "authenticate_fresh on unreachable endpoint must return Err"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_or_cancel_returns_immediately_on_cancellation() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let start = Instant::now();
+        // 60s timer — would tank the test if cancel didn't short-circuit.
+        wait_or_cancel(&cancel, std::time::Duration::from_secs(60)).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "wait_or_cancel should short-circuit on pre-cancelled token, elapsed = {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_or_cancel_sleeps_when_not_cancelled() {
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        wait_or_cancel(&cancel, std::time::Duration::from_millis(50)).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(40),
+            "wait_or_cancel should sleep the requested duration, elapsed = {elapsed:?}"
+        );
+    }
+
+    /// Full-loop integration test for the auth-failure path. Brings up
+    /// `SurrealStore` + `NodeService` in a tempdir, points the
+    /// orchestrator at an unreachable cloud endpoint, lets it iterate
+    /// a few times, then cancels and asserts clean shutdown.
+    #[tokio::test]
+    async fn orchestrator_loop_exits_cleanly_on_cancel_with_bad_endpoint() {
+        let tempdir = TempDir::new().expect("tempdir");
+        let db_path = tempdir.path().join("local-db");
+        let state_path = tempdir.path().join("sync-state.json");
+
+        let mut store = Arc::new(SurrealStore::new(db_path).await.expect("SurrealStore::new"));
+        let node_service = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .expect("NodeService::new"),
+        );
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(state_path).expect("SyncStateManager::load"),
+        ));
+
+        // Populate TokenStore so the no-token wait-loop doesn't fire
+        // (we want the auth-failure path, not the no-token one).
+        let token_store = TokenStore::new();
+        token_store
+            .set(TokenEntry {
+                access_token: "fake-jwt".into(),
+                refresh_token: None,
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        let (auth_state_tx, _auth_state_rx) = watch::channel(AuthState::Authenticated);
+        let (status_tx, _status_rx) = watch::channel(SyncStatusEvent {
+            state: PbState::Disconnected as i32,
+            detail: "test boot".into(),
+        });
+
+        let handles = OrchestratorHandles {
+            token_store,
+            auth_state_tx,
+            last_worker_url: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
+            sync_state,
+        };
+
+        let cancel = CancellationToken::new();
+        let config = ProConfig {
+            cloud_endpoint: "ws://127.0.0.1:1".into(),
+            namespace: "test".into(),
+            database: "test".into(),
+            user_id: "alice".into(),
+            collection: "col:demo".into(),
+        };
+
+        let stamper = Arc::new(AccessTagStamper::new(SyncStampConfig {
+            user_tag: format!("user:{}", config.user_id),
+            default_collection_tags: vec![config.collection.clone()],
+        }));
+        let sync_service_local: Arc<NodeService> =
+            Arc::new(node_service.with_client("sync-service"));
+        let echo = Arc::new(EchoGuard::new());
+        let fetch_state: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let cancel_for_loop = cancel.clone();
+        let loop_handle = tokio::spawn(run_orchestrator_loop(OrchestratorContext {
+            handles,
+            node_service,
+            sync_service_local,
+            stamper,
+            echo,
+            fetch_state,
+            config,
+            status_tx,
+            cancel: cancel_for_loop,
+        }));
+
+        // Let the loop iterate at least once (authenticate_fresh →
+        // fail → backoff sleep starts). Backoff base is 2s so we
+        // need < that to catch it mid-sleep; 200ms is plenty.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // Cancel and confirm clean exit. The cancellation must
+        // interrupt the backoff sleep (via `wait_or_cancel`) and the
+        // loop returns. If it doesn't, the timeout below trips and
+        // the test fails — which is the "no tight spin / honors
+        // cancellation" invariant from #69.
+        cancel.cancel();
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(3), loop_handle).await;
+        assert!(
+            exit.is_ok(),
+            "orchestrator loop should exit within 3s of cancellation"
+        );
+        let join_result = exit.unwrap();
+        assert!(
+            join_result.is_ok(),
+            "orchestrator loop task must not panic; got {join_result:?}"
+        );
+    }
+}
