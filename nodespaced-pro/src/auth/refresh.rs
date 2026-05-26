@@ -469,4 +469,200 @@ mod tests {
             .expect("normal expires_in accepted");
         assert_eq!(entry.access_token, "new-jwt");
     }
+
+    /// Fake `/token` server: binds on 127.0.0.1:0, returns a fresh
+    /// access/refresh pair on every POST, and counts *completed*
+    /// incoming requests via a shared atomic counter.
+    ///
+    /// Returns `(url, counter, JoinHandle)` so the test can abort the
+    /// listener task at end-of-test rather than relying on tokio's
+    /// runtime-drop cleanup — the latter is fragile against future
+    /// test changes that hold the runtime longer.
+    ///
+    /// Hand-rolled HTTP is intentional: it avoids adding a
+    /// test-only HTTP-server crate (wiremock / mockito). If a future
+    /// test needs to inspect auth headers or simulate failure
+    /// modes, swap in `mockito` then.
+    async fn spawn_fake_token_server() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let counter_for_handler = counter.clone();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let counter = counter_for_handler.clone();
+                tokio::spawn(async move {
+                    // Drain the HTTP request: read headers until
+                    // `\r\n\r\n`, parse Content-Length, then read that
+                    // many body bytes. A single small read is not
+                    // enough — reqwest can send headers and body in
+                    // separate TCP writes, and on a busy runner the
+                    // second packet may not have arrived when the
+                    // first `read` returns. Without the drain,
+                    // closing the socket prematurely makes reqwest
+                    // surface a transient error → flaky test.
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 1024];
+                    let header_end;
+                    loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) => return, // client closed early
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            Err(_) => return,
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < content_length {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            Err(_) => break,
+                        }
+                    }
+
+                    // Bump the counter only after a fully-drained
+                    // request so dead connections (accept-then-drop)
+                    // can't inflate the count.
+                    counter.fetch_add(1, Ordering::SeqCst);
+
+                    let body = b"{\"access_token\":\"refreshed-jwt\",\
+                        \"refresh_token\":\"refreshed-rt\",\"expires_in\":3600}";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), counter, handle)
+    }
+
+    /// Concurrent-refresh test (#68). N concurrent `refresh_if_due`
+    /// calls against the same `TokenStore` + `RefreshGate` must
+    /// collapse to a **single** network round-trip via the
+    /// lock-then-recheck shape in `do_refresh`.
+    ///
+    /// Steps:
+    /// 1. Spawn a fake `/token` server counting incoming POSTs.
+    /// 2. Seed a refresh-token-bearing entry inside the proactive
+    ///    threshold.
+    /// 3. Spawn 10 concurrent `refresh_if_due` calls.
+    /// 4. Assert the server saw exactly 1 request and all 10
+    ///    callers returned `RefreshOutcome::Refreshed`.
+    /// 5. Bonus: the final `TokenStore` contents reflect the
+    ///    refreshed pair (`refreshed-jwt` / `refreshed-rt`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_refresh_n10_collapses_to_one_round_trip() {
+        let (worker_url, counter, server_handle) = spawn_fake_token_server().await;
+
+        let tokens = TokenStore::new();
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                // Inside the proactive threshold — every caller will
+                // try to refresh.
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+
+        let lock = Arc::new(Mutex::new(RefreshGate::default()));
+        let (tx, _rx) = watch::channel(AuthState::Authenticated);
+        let config = RefreshConfig::new(worker_url);
+
+        const N: usize = 10;
+        // Barrier forces all 10 tasks to reach `refresh_if_due` at
+        // the same scheduler tick. Without it, `tokio::spawn` order +
+        // worker thread count + cooperative scheduling can serialize
+        // the calls — each completing before the next starts —
+        // which would let the test pass *without ever exercising
+        // the lock-then-recheck branch* the design rests on.
+        let barrier = Arc::new(tokio::sync::Barrier::new(N));
+
+        let mut handles = Vec::with_capacity(N);
+        for _ in 0..N {
+            let tokens = tokens.clone();
+            let lock = lock.clone();
+            let tx = tx.clone();
+            let config = config.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                // Per-call 10s timeout so a regression in the
+                // lock-then-recheck logic (e.g. a deadlock from
+                // taking the lock without releasing it) fails fast
+                // with a useful message rather than the harness-wide
+                // default timeout.
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    refresh_if_due(&tokens, &lock, &tx, &config),
+                )
+                .await
+            }));
+        }
+
+        let mut outcomes = Vec::with_capacity(N);
+        for h in handles {
+            let outer = h.await.expect("join");
+            let inner = outer.expect("refresh_if_due timed out");
+            outcomes.push(inner.expect("refresh_if_due returned Err"));
+        }
+
+        // All N callers return Refreshed.
+        for (i, outcome) in outcomes.iter().enumerate() {
+            assert_eq!(
+                outcome,
+                &RefreshOutcome::Refreshed,
+                "caller {i}: expected Refreshed, got {outcome:?}"
+            );
+        }
+
+        // Exactly one network round-trip — the rest observed the
+        // already-refreshed store via the lock-then-recheck branch.
+        let request_count = counter.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            request_count, 1,
+            "expected one /token POST across {N} concurrent callers, got {request_count}"
+        );
+
+        // Store reflects the refreshed pair.
+        let current = tokens.current().await.expect("store populated");
+        assert_eq!(current.access_token, "refreshed-jwt");
+        assert_eq!(current.refresh_token.as_deref(), Some("refreshed-rt"));
+
+        // Clean up the listener task explicitly rather than leaning
+        // on tokio's runtime-drop behavior.
+        server_handle.abort();
+    }
 }
