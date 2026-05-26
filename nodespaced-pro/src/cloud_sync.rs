@@ -424,7 +424,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let state = fetch_state_for_apply.clone();
             let echo = apply_echo.clone();
             async move {
-                apply_remote(&ns, &state, &echo, change).await;
+                // Steady-state LIVE-SELECT path: log-and-continue on
+                // apply failure. The Phase-3 replay path is the one
+                // that uses the Result for cursor gating; here we
+                // don't want a single failed change to tear down the
+                // long-running subscription.
+                let _ = apply_remote(&ns, &state, &echo, change).await;
                 Ok(())
             }
         };
@@ -508,6 +513,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     &handles,
                     &config,
                     &node_service,
+                    &sync_service_local,
                     &stamper,
                     &echo,
                     &fetch_state,
@@ -574,7 +580,11 @@ async fn authenticate_fresh(
 ///   at the top of the orchestrator loop; this closure reports
 ///   "no-op" so the flow proceeds.
 /// - **Phase 2 (membership)** — empty delta until #58.
-/// - **Phase 3 (pull replay)** — stub (`Ok(0)`); #66.
+/// - **Phase 3 (pull replay)** — wired against
+///   [`nodespace_sync::pull::replay_since_cursor`]. Reads the
+///   persisted `last_sync_cursor` from `SyncStateManager`, queries
+///   cloud for missed events, dispatches each through `apply_remote`
+///   on the sync-tagged NodeService, advances the cursor.
 /// - **Phase 4 (sweep)** — wired against the local `NodeService` +
 ///   `AccessTagStamper` and a freshly-authenticated `CloudWriter`.
 ///   Builds the three closures from [`crate::sweep`].
@@ -584,25 +594,33 @@ async fn run_reconnect_flow_and_decide(
     handles: &OrchestratorHandles,
     config: &ProConfig,
     node_service: &Arc<NodeService>,
+    sync_service_local: &Arc<NodeService>,
     stamper: &Arc<AccessTagStamper>,
     echo: &Arc<EchoGuard>,
     fetch_state: &Arc<Mutex<HashMap<String, i64>>>,
     status_tx: &watch::Sender<SyncStatusEvent>,
 ) -> ResumeSignal {
     // Build a fresh authenticated cloud handle for the sweep's
-    // push_one closure. Extra round-trip per Degraded transition,
-    // but Degraded is rare and the alternative (sharing the svc
-    // handle) would require restructuring the loop.
+    // push_one closure AND the pull-replay query. Extra round-trip
+    // per Degraded transition, but Degraded is rare and the
+    // alternative (sharing the svc handle) would require
+    // restructuring the loop.
+    //
+    // Share via `Arc<CloudWriter>` — the writer owns the
+    // authenticated `Surreal<Any>` handle and pull-replay reads via
+    // `writer.db()`. `Surreal::clone()` produces a fresh
+    // *unauthenticated* session (see `authenticate_fresh` doc), so we
+    // must never `.clone()` the inner handle — always share by Arc.
     let writer_handle: Option<Arc<CloudWriter>> = match handles.token_store.current().await {
         Some(token) => match authenticate_fresh(config, &token.access_token).await {
             Ok(db) => Some(Arc::new(CloudWriter::new(db, echo.clone()))),
             Err(e) => {
-                warn!(error = %e, "reconnect: failed to build sweep CloudWriter — sweep will no-op");
+                warn!(error = %e, "reconnect: failed to build reconnect cloud handle — phases 3/4 will no-op");
                 None
             }
         },
         None => {
-            debug!("reconnect: no token — sweep skipped");
+            debug!("reconnect: no token — phases 3/4 skipped");
             None
         }
     };
@@ -617,10 +635,35 @@ async fn run_reconnect_flow_and_decide(
     let sweep_node_service_for_topo = node_service.clone();
     let sweep_node_service_for_list = node_service.clone();
 
+    // Pull-replay captures. Shares the authenticated handle with the
+    // sweep via `Arc<CloudWriter>` — replay calls `writer.db()` to
+    // get a `&Surreal<Any>` that still carries the original session
+    // auth (per `authenticate_fresh` doc, the handle must not be
+    // cloned, only shared).
+    let replay_writer = writer_handle.clone();
+    let replay_state = handles.sync_state.clone();
+    let replay_apply_ns = sync_service_local.clone();
+    let replay_fetch_state = fetch_state.clone();
+    let replay_echo = echo.clone();
+
     let flow = ReconnectFlow {
         state: handles.sync_state.clone(),
         reauth: || async { Ok::<bool, anyhow::Error>(false) },
-        pull_replay: || async { Ok(0_usize) },
+        pull_replay: move || async move {
+            // Without a writer (no token or auth failed above) the
+            // replay is a no-op.
+            let Some(writer) = replay_writer else {
+                return Ok(0_usize);
+            };
+            run_pull_replay(
+                replay_state,
+                writer,
+                replay_apply_ns,
+                replay_fetch_state,
+                replay_echo,
+            )
+            .await
+        },
         sweep: move || async move {
             // Without a CloudWriter (no token or auth failed above)
             // the sweep is a no-op. Surface via the empty report so
@@ -666,6 +709,91 @@ fn handles_for_sweep_state(handles: &OrchestratorHandles) -> Arc<Mutex<SyncState
 /// Build and run a [`ReconciliationSweep`] with the three real
 /// closures bound to NodeService + CloudWriter.
 #[allow(clippy::too_many_arguments)]
+/// Drive the pull replay: query cloud for events with
+/// `sync_seq > last_sync_cursor`, dispatch each through
+/// `apply_remote` on the sync-tagged NodeService, advance the
+/// stored cursor to the highest seen `sync_seq`.
+///
+/// Returns the count of dispatched changes so the
+/// [`ReconnectFlow::pull_replay`] closure can surface it in the
+/// reconnect report.
+///
+/// ## Pending-confirmations
+///
+/// `SyncStateManager::pending_confirmations` is logged but not acted
+/// on here. Those entries are PUSH-side artifacts (writes we
+/// couldn't confirm at cloud's RTT) and the Phase 4 sweep
+/// re-enumerates them naturally via `find_unsynced_nodes`. A future
+/// "probe + decide retry vs. accept" implementation lives outside
+/// this MVP — tracked as a follow-up.
+async fn run_pull_replay(
+    state: Arc<Mutex<SyncStateManager>>,
+    writer: Arc<CloudWriter>,
+    apply_ns: Arc<NodeService>,
+    apply_state: Arc<Mutex<HashMap<String, i64>>>,
+    echo: Arc<EchoGuard>,
+) -> anyhow::Result<usize> {
+    let cursor = state.lock().await.last_sync_cursor();
+    let pending_count = state.lock().await.pending_confirmations().len();
+    if pending_count > 0 {
+        // Bumped from debug! to info! so the gap stays observable
+        // until the probe-and-decide follow-up lands (see #66 PR
+        // description).
+        info!(
+            pending_count,
+            "pull replay: pending_confirmations seen — sweep will re-enumerate via find_unsynced_nodes"
+        );
+    }
+
+    let (changes, report) = nodespace_sync::pull::replay_since_cursor(writer.db(), cursor).await?;
+
+    // Apply changes in order, tracking the highest sync_seq we've
+    // *successfully* applied. On the first failure we stop, log, and
+    // refuse to advance the cursor past the failing seq — otherwise
+    // the next replay won't pick the failed row up and we'd have a
+    // silent state gap. Subsequent reconnects re-run replay from the
+    // same cursor, so the failed row gets another chance.
+    let mut applied_up_to: Option<u64> = cursor;
+    let mut applied = 0usize;
+    for change in changes {
+        let change_seq = change.sync_seq();
+        if let Err(e) = apply_remote(&apply_ns, &apply_state, &echo, change).await {
+            warn!(
+                error = %e,
+                change_seq = ?change_seq,
+                applied,
+                "pull replay: apply failed — halting cursor advance until next replay"
+            );
+            break;
+        }
+        applied += 1;
+        if let Some(seq) = change_seq {
+            applied_up_to = Some(match applied_up_to {
+                Some(prev) => prev.max(seq),
+                None => seq,
+            });
+        }
+    }
+
+    // Advance to whichever is higher: the successful application
+    // ceiling, or the report's max (covers the no-rows case, where
+    // `applied_up_to` stayed at `cursor`).
+    let new_cursor_candidate = match (applied_up_to, report.max_cursor) {
+        (Some(applied), Some(reported)) if applied >= reported => Some(applied),
+        (Some(applied), None) => Some(applied),
+        (None, reported) => reported,
+        (Some(applied), Some(_)) => Some(applied),
+    };
+    if let Some(new_cursor) = new_cursor_candidate {
+        if cursor.map(|c| new_cursor > c).unwrap_or(true) {
+            state.lock().await.set_sync_cursor(new_cursor);
+            debug!(new_cursor, applied, "pull replay: advanced sync cursor");
+        }
+    }
+
+    Ok(applied)
+}
+
 async fn run_sweep_with_real_closures(
     state: Arc<Mutex<SyncStateManager>>,
     ns_for_list: Arc<NodeService>,
@@ -701,12 +829,18 @@ async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
 /// Apply a pulled `RemoteChange` to the local DB via the
 /// sync-tagged `NodeService`. Mirrors the helper from the archived
 /// `pro-app::apply_remote`.
+///
+/// Returns `Err` for fatal node Upsert/Delete failures so the
+/// pull-replay caller can refuse to advance its cursor past a
+/// missing-state gap. Relationship apply failures are logged-only
+/// (their dedupe relies on the writer's probe-before-RELATE
+/// idempotency, and replay currently selects from `node` only).
 async fn apply_remote(
     ns: &Arc<NodeService>,
     state: &Arc<Mutex<HashMap<String, i64>>>,
     echo: &Arc<EchoGuard>,
     change: RemoteChange,
-) {
+) -> anyhow::Result<()> {
     match change {
         RemoteChange::Upsert {
             node,
@@ -723,10 +857,9 @@ async fn apply_remote(
             // intermittent get_node-returns-Some on a row that
             // wasn't actually there makes update_node fail with
             // NodeNotFound. One retry covers either race.
-            let outcome = apply_node_upsert(ns, &id, &core).await;
-            if let Err(e) = outcome {
+            if let Err(e) = apply_node_upsert(ns, &id, &core).await {
                 error!(node_id = %id, error = %e, "apply_remote: write failed");
-                return;
+                return Err(anyhow::anyhow!("apply_remote upsert {id}: {e}"));
             }
             state.lock().await.insert(id.clone(), cloud_version);
             let v = cloud_version.max(0) as u64;
@@ -737,7 +870,7 @@ async fn apply_remote(
             if let Some(node) = existing {
                 if let Err(e) = ns.delete_node(&id, node.version).await {
                     error!(node_id = %id, error = %e, "apply_remote: delete failed");
-                    return;
+                    return Err(anyhow::anyhow!("apply_remote delete {id}: {e}"));
                 }
             }
             state.lock().await.remove(&id);
@@ -844,6 +977,7 @@ async fn apply_remote(
             }
         }
     }
+    Ok(())
 }
 
 /// Apply a node Upsert with a single retry on the narrow race window
