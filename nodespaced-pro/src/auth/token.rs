@@ -9,7 +9,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 /// A single set of authentication material — what the Worker handed
 /// us on the last successful sign-in or refresh. The `refresh_token`
@@ -42,9 +42,15 @@ impl TokenEntry {
 /// — so the PKCE flow, the refresh primitive, and the reconnect
 /// loop can all share one source of truth without threading the
 /// holder through every signature.
+///
+/// A sibling [`Notify`] fires on every `set` / `clear` so the
+/// orchestrator's no-token wait-loop can be woken immediately when
+/// PKCE / autosignin populates the store — no need to sit out a
+/// full backoff sleep before noticing the new entry.
 #[derive(Clone, Default)]
 pub struct TokenStore {
     inner: Arc<Mutex<Option<TokenEntry>>>,
+    notify: Arc<Notify>,
 }
 
 impl TokenStore {
@@ -54,10 +60,12 @@ impl TokenStore {
 
     pub async fn set(&self, entry: TokenEntry) {
         *self.inner.lock().await = Some(entry);
+        self.notify.notify_waiters();
     }
 
     pub async fn clear(&self) {
         *self.inner.lock().await = None;
+        self.notify.notify_waiters();
     }
 
     /// Read a snapshot. Returns `None` if no sign-in has happened yet
@@ -65,6 +73,21 @@ impl TokenStore {
     /// refresh.
     pub async fn current(&self) -> Option<TokenEntry> {
         self.inner.lock().await.clone()
+    }
+
+    /// Wait until the store contents change (either populated or
+    /// cleared). Used by the orchestrator loop's no-token path to
+    /// wake up immediately when a sign-in lands, rather than sitting
+    /// out a backoff sleep. The wait does NOT carry any payload —
+    /// callers re-read via [`Self::current`] after waking.
+    ///
+    /// Notify semantics: a waiter that registers *after* a
+    /// `notify_waiters` call misses it. The loop pattern is
+    /// register → re-check `current` → only wait if still empty —
+    /// safe because Notify's `notified()` is documented to capture
+    /// notifications that fire between creation and the first poll.
+    pub async fn wait_for_change(&self) {
+        self.notify.notified().await
     }
 }
 

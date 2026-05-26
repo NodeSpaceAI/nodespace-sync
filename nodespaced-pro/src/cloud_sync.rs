@@ -117,6 +117,7 @@ pub struct CloudSyncSvc {
     /// POST the `grant_type=refresh_token` exchange. `None` until
     /// the first sign-in completes.
     last_worker_url: Arc<Mutex<Option<String>>>,
+    /// Serialized refresh — concurrent `trigger_sync` calls collapse
     /// to one network round-trip. The mutex payload (`RefreshGate`)
     /// also debounces transient-failure retries so a flapping Worker
     /// can't burn one POST per call.
@@ -292,11 +293,20 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         cancel,
     } = ctx;
 
-    // Exponential backoff after Hold / failure. Resets on a clean
-    // Resume so a long-running daemon doesn't accumulate sluggish
-    // retries after a single bad cycle.
+    // Exponential backoff after Hold / failure. Reset on a *healthy*
+    // cycle (svc ran for at least HEALTHY_UPTIME) — resetting on
+    // every Resume regardless of how long svc actually stayed up
+    // produced a 0.5 Hz hammer loop on flapping cloud connections.
     const BACKOFF_BASE: Duration = Duration::from_secs(2);
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
+    const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+    // Cap the expected-cloud-version cache so a long-running daemon
+    // pulling many distinct nodes doesn't leak unboundedly. The
+    // cache is informational (echo-classification accuracy), so
+    // clear-with-warn when over cap is acceptable — the next pull
+    // events re-populate the hot keys.
+    const FETCH_STATE_MAX: usize = 10_000;
+
     let mut backoff = BACKOFF_BASE;
 
     loop {
@@ -305,28 +315,70 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             return;
         }
 
-        // Step 1 — get the JWT to authenticate with. No token → wait
-        // for someone to populate it (PKCE callback or autosignin) or
-        // for cancellation, whichever comes first.
-        let Some(token) = handles.token_store.current().await else {
+        // --- Step 1 — token or wait ---
+        // No token → wait for sign-in (PKCE callback or autosignin)
+        // OR cancellation OR a back-off-timer expiry, whichever
+        // comes first. The TokenStore notification lets us start
+        // immediately when sign-in lands rather than sit out a sleep.
+        if handles.token_store.current().await.is_none() {
             let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
-                reason: ReauthReason::TokenExpired,
+                reason: ReauthReason::NeverAuthenticated,
             });
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::AuthRequired as i32,
                 detail: "no token — awaiting sign-in".into(),
             });
-            wait_or_cancel(&cancel, backoff).await;
+            tokio::select! {
+                _ = cancel.cancelled() => continue,
+                _ = tokio::time::sleep(backoff) => {},
+                _ = handles.token_store.wait_for_change() => {},
+            }
             backoff = (backoff * 2).min(BACKOFF_CAP);
+            continue;
+        }
+
+        // --- Step 1.5 — proactive refresh BEFORE authenticate ---
+        // If the token is within the proactive threshold, refresh
+        // now so `authenticate_fresh` below uses the new JWT. Skips
+        // entirely when no Worker is configured (dev-auth path).
+        let refresh_config = build_refresh_config(&handles).await;
+        if let Some(rc) = refresh_config.as_ref() {
+            match refresh_if_due(
+                &handles.token_store,
+                &handles.refresh_lock,
+                &handles.auth_state_tx,
+                rc,
+            )
+            .await
+            {
+                Ok(RefreshOutcome::Refreshed) | Ok(RefreshOutcome::Skipped) => {}
+                Ok(RefreshOutcome::ReauthRequired) => {
+                    // Token store has been cleared; surface and loop.
+                    let _ = status_tx.send(SyncStatusEvent {
+                        state: PbState::AuthRequired as i32,
+                        detail: "refresh failed — awaiting re-sign-in".into(),
+                    });
+                    wait_or_cancel(&cancel, backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                    continue;
+                }
+                Err(e) => {
+                    debug!(error = %e, "proactive refresh: debounced / transient — using current token");
+                }
+            }
+        }
+        let Some(token) = handles.token_store.current().await else {
+            // Refresh cleared the store while we were inside the
+            // primitive. Loop and pick up the no-token path.
             continue;
         };
 
-        // Step 2 — build a fresh authenticated handle.
+        // --- Step 2 — authenticate ---
+        let iter_start = std::time::Instant::now();
         let db = match authenticate_fresh(&config, &token.access_token).await {
             Ok(db) => db,
             Err(e) => {
-                warn!(error = %e, "orchestrator: failed to (re)authenticate — running refresh + backoff");
-                run_reconnect_flow_and_decide(&handles, &config, &status_tx).await;
+                warn!(error = %e, "orchestrator: failed to authenticate — backing off");
                 wait_or_cancel(&cancel, backoff).await;
                 backoff = (backoff * 2).min(BACKOFF_CAP);
                 continue;
@@ -409,35 +461,82 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let _ = handles.auth_state_tx.send(AuthState::Authenticated);
         let svc_result = svc.run().await;
         bridge.abort();
+        let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
             info!("orchestrator loop: cancelled mid-run");
             return;
         }
 
-        match svc_result {
-            Ok(()) => warn!("orchestrator loop: svc exited Degraded — reconnecting"),
-            Err(e) => error!(error = %e, "orchestrator loop: svc errored — reconnecting"),
+        // Bound the expected-version cache. Lossy but safe — the
+        // map is informational; the next pull events re-populate the
+        // hot keys. Clearing rather than evicting LRU keeps this
+        // dependency-free.
+        let cache_size = fetch_state.lock().await.len();
+        if cache_size > FETCH_STATE_MAX {
+            warn!(
+                cache_size,
+                cap = FETCH_STATE_MAX,
+                "fetch_state cache exceeded cap — clearing (echo classification cold-starts; not a correctness regression)"
+            );
+            fetch_state.lock().await.clear();
         }
 
-        // Step 4/5 — run the reconnect flow and decide.
-        let resume = run_reconnect_flow_and_decide(&handles, &config, &status_tx).await;
-        match resume {
-            ResumeSignal::Resume => {
-                info!("reconnect: Resume — re-spawning sync service");
-                backoff = BACKOFF_BASE;
-            }
-            ResumeSignal::Hold { reason } => {
+        match svc_result {
+            Ok(()) => {
+                // Clean Degraded transition. Skip the full
+                // ReconnectFlow (refresh already happened at the top
+                // of the next iteration) — just re-spawn svc with
+                // backoff only if the iteration was short-lived.
                 warn!(
-                    reason = %reason,
-                    backoff_secs = backoff.as_secs(),
-                    "reconnect: Hold — backing off"
+                    uptime_secs = uptime.as_secs(),
+                    "orchestrator loop: svc exited Degraded — reconnecting"
                 );
-                wait_or_cancel(&cancel, backoff).await;
-                backoff = (backoff * 2).min(BACKOFF_CAP);
+                if uptime >= HEALTHY_UPTIME {
+                    backoff = BACKOFF_BASE;
+                } else {
+                    wait_or_cancel(&cancel, backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                }
+            }
+            Err(e) => {
+                // Error path runs the full ReconnectFlow (refresh +
+                // sweep + pull-replay stubs) so the audit log shows
+                // where things stand.
+                error!(error = %e, uptime_secs = uptime.as_secs(), "orchestrator loop: svc errored — running reconnect flow");
+                let resume = run_reconnect_flow_and_decide(&handles, &config, &status_tx).await;
+                match resume {
+                    ResumeSignal::Resume => {
+                        info!("reconnect: Resume — re-spawning sync service");
+                        if uptime >= HEALTHY_UPTIME {
+                            backoff = BACKOFF_BASE;
+                        } else {
+                            wait_or_cancel(&cancel, backoff).await;
+                            backoff = (backoff * 2).min(BACKOFF_CAP);
+                        }
+                    }
+                    ResumeSignal::Hold { reason } => {
+                        warn!(
+                            reason = %reason,
+                            backoff_secs = backoff.as_secs(),
+                            "reconnect: Hold — backing off"
+                        );
+                        wait_or_cancel(&cancel, backoff).await;
+                        backoff = (backoff * 2).min(BACKOFF_CAP);
+                    }
+                }
             }
         }
     }
+}
+
+/// Build the [`RefreshConfig`] for the proactive-refresh call at the
+/// top of each iteration. Returns `None` on the dev-auth path
+/// (no Worker URL recorded) — the orchestrator skips the refresh
+/// step entirely rather than POST to an empty URL.
+async fn build_refresh_config(handles: &OrchestratorHandles) -> Option<RefreshConfig> {
+    let worker_url = handles.last_worker_url.lock().await.clone()?;
+    Some(RefreshConfig::new(worker_url))
 }
 
 /// Build a fresh authenticated handle. `Surreal::clone` doesn't
@@ -460,67 +559,26 @@ async fn authenticate_fresh(
     Ok(db)
 }
 
-/// Run the reconnect flow with `refresh_if_due` as the reauth
-/// closure; the remaining phases stay stubbed (their concrete
-/// implementations are tracked in separate follow-ups — sweep needs
-/// list_local_versions + topo_sort + push_one against NodeService;
-/// pull replay needs cursor-driven cloud queries).
+/// Run the post-error reconnect flow — refresh is already handled at
+/// the top of each loop iteration, so this drives only the
+/// orchestrator-facing sweep / pull-replay phases (both stubs today)
+/// and emits the [`ResumeSignal`] the caller acts on.
 async fn run_reconnect_flow_and_decide(
     handles: &OrchestratorHandles,
-    // `config` not consumed today — Phase 3 (pull replay) and Phase 4
-    // (sweep) closures will pick it up when they swap in real
-    // implementations bound to the cloud endpoint. Kept on the
-    // signature so the caller doesn't have to thread it back through
-    // later.
     _config: &ProConfig,
     status_tx: &watch::Sender<SyncStatusEvent>,
 ) -> ResumeSignal {
-    // Build a RefreshConfig from the last known Worker URL if we
-    // have one. Without it (e.g. the `--auto-signin` path which has
-    // no Worker), the reauth closure below short-circuits to
-    // `Ok(false)` *before* calling `refresh_if_due`, so the
-    // placeholder empty-string config below is never actually used
-    // to POST. The fallback exists only so `refresh_config` has a
-    // well-typed value to capture into the closure.
-    let worker_url = handles.last_worker_url.lock().await.clone();
-    let refresh_config = worker_url
-        .as_deref()
-        .map(RefreshConfig::new)
-        .unwrap_or_else(|| RefreshConfig::new(String::new()));
-
-    let token_store = handles.token_store.clone();
-    let refresh_lock = handles.refresh_lock.clone();
-    let auth_state_tx = handles.auth_state_tx.clone();
-    let worker_url_present = worker_url.is_some();
-
-    let reauth = move || async move {
-        // No Worker URL = dev-auth path. Skip the refresh round-trip;
-        // the existing token stays in place until the next sign-in.
-        // (Long-running dev-auth daemons that outlive the token's
-        // SurrealDB-side lifetime fall into the Hold path via the
-        // svc.run() failure → next iteration's authenticate_fresh
-        // surfaces the auth error.)
-        if !worker_url_present {
-            return Ok::<bool, anyhow::Error>(false);
-        }
-        match refresh_if_due(&token_store, &refresh_lock, &auth_state_tx, &refresh_config).await {
-            Ok(RefreshOutcome::Refreshed) => Ok(true),
-            Ok(RefreshOutcome::Skipped) => Ok(false),
-            Ok(RefreshOutcome::ReauthRequired) => {
-                Err(anyhow!("ReauthRequired — refresh exhausted"))
-            }
-            Err(e) => Err(e),
-        }
-    };
-
     let flow = ReconnectFlow {
         state: handles.sync_state.clone(),
-        reauth,
-        // Phase 3 — pull replay since cursor. Stub. Tracked
-        // separately; needs a cloud query parameterised by the
-        // persisted `last_sync_cursor` from SyncStateManager.
+        // Phase 1 — reauth. The proactive `refresh_if_due` at the top
+        // of the orchestrator loop already covers this; here we
+        // report "no-op" so the flow proceeds to sweep + replay.
+        reauth: || async { Ok::<bool, anyhow::Error>(false) },
+        // Phase 3 — pull replay since cursor. Stub. Tracked in #66;
+        // needs a cloud query parameterised by the persisted
+        // `last_sync_cursor` from SyncStateManager.
         pull_replay: || async { Ok(0_usize) },
-        // Phase 4 — reconciliation sweep. Stub. Tracked separately;
+        // Phase 4 — reconciliation sweep. Stub. Tracked in #67;
         // needs `list_local_versions` + `topological_sort` +
         // `push_one` closures bound to NodeService + CloudWriter.
         sweep: || async { Ok(SweepReport::default()) },
