@@ -469,4 +469,121 @@ mod tests {
             .expect("normal expires_in accepted");
         assert_eq!(entry.access_token, "new-jwt");
     }
+
+    /// Fake `/token` server: binds on 127.0.0.1:0, returns a fresh
+    /// access/refresh pair on every POST, and counts incoming
+    /// requests via a shared atomic counter. Used by the concurrency
+    /// test below.
+    async fn spawn_fake_token_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let counter_for_handler = counter.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = match listener.accept().await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                counter_for_handler.fetch_add(1, Ordering::SeqCst);
+                // Read the request to completion before responding —
+                // reqwest expects to drain the response before the
+                // connection closes, so we drain the request body
+                // first. A small fixed read is enough for our JSON
+                // POST.
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = b"{\"access_token\":\"refreshed-jwt\",\
+                    \"refresh_token\":\"refreshed-rt\",\"expires_in\":3600}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        (format!("http://127.0.0.1:{port}"), counter)
+    }
+
+    /// Concurrent-refresh test (#68). N concurrent `refresh_if_due`
+    /// calls against the same `TokenStore` + `RefreshGate` must
+    /// collapse to a **single** network round-trip via the
+    /// lock-then-recheck shape in `do_refresh`.
+    ///
+    /// Steps:
+    /// 1. Spawn a fake `/token` server counting incoming POSTs.
+    /// 2. Seed a refresh-token-bearing entry inside the proactive
+    ///    threshold.
+    /// 3. Spawn 10 concurrent `refresh_if_due` calls.
+    /// 4. Assert the server saw exactly 1 request and all 10
+    ///    callers returned `RefreshOutcome::Refreshed`.
+    /// 5. Bonus: the final `TokenStore` contents reflect the
+    ///    refreshed pair (`refreshed-jwt` / `refreshed-rt`).
+    #[tokio::test]
+    async fn concurrent_refresh_collapses_to_one_round_trip() {
+        let (worker_url, counter) = spawn_fake_token_server().await;
+
+        let tokens = TokenStore::new();
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                // Inside the proactive threshold — every caller will
+                // try to refresh.
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+
+        let lock = Arc::new(Mutex::new(RefreshGate::default()));
+        let (tx, _rx) = watch::channel(AuthState::Authenticated);
+        let config = RefreshConfig::new(worker_url);
+
+        const N: usize = 10;
+        let mut handles = Vec::with_capacity(N);
+        for _ in 0..N {
+            let tokens = tokens.clone();
+            let lock = lock.clone();
+            let tx = tx.clone();
+            let config = config.clone();
+            handles.push(tokio::spawn(async move {
+                refresh_if_due(&tokens, &lock, &tx, &config).await
+            }));
+        }
+
+        let mut outcomes = Vec::with_capacity(N);
+        for h in handles {
+            outcomes.push(h.await.expect("join").expect("refresh_if_due ok"));
+        }
+
+        // All N callers return Refreshed.
+        for (i, outcome) in outcomes.iter().enumerate() {
+            assert_eq!(
+                outcome,
+                &RefreshOutcome::Refreshed,
+                "caller {i}: expected Refreshed, got {outcome:?}"
+            );
+        }
+
+        // Exactly one network round-trip — the rest observed the
+        // already-refreshed store via the lock-then-recheck branch.
+        let request_count = counter.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            request_count, 1,
+            "expected one /token POST across {N} concurrent callers, got {request_count}"
+        );
+
+        // Store reflects the refreshed pair.
+        let current = tokens.current().await.expect("store populated");
+        assert_eq!(current.access_token, "refreshed-jwt");
+        assert_eq!(current.refresh_token.as_deref(), Some("refreshed-rt"));
+    }
 }
