@@ -30,6 +30,25 @@ use tracing::{debug, warn};
 /// Snapshot every local node's `version`. Used by
 /// [`SyncStateManager::find_unsynced_nodes`] to decide which ids the
 /// sweep should push.
+///
+/// ## Performance characteristics (worth tracking)
+///
+/// O(n) in the local DB size — one materialised `Vec<Node>` plus an
+/// O(n) HashMap allocation. Acceptable today because sweep cadence is
+/// rare (post-Degraded only, not steady-state) and typical local DBs
+/// are < 10k nodes. Local DBs > 100k nodes will see a multi-hundred-ms
+/// pause per sweep; if that becomes a real concern, switch to a
+/// cursor-streamed enumeration that yields (id, version) pairs
+/// without the full `Node` materialisation.
+///
+/// ## Lifecycle status
+///
+/// `NodeFilter::default()` does NOT filter by `lifecycle_status`, so
+/// soft-deleted nodes are included in the enumeration. Intentional:
+/// if a node's `version` exceeds `last_synced_cloud_version`, the
+/// most recent local mutation (including the soft-delete) needs to
+/// propagate to cloud. Excluding soft-deletes here would silently
+/// drop tombstones across a reconnect cycle.
 pub async fn list_local_versions(node_service: &Arc<NodeService>) -> Result<HashMap<String, u64>> {
     let nodes = node_service
         .query_nodes(NodeFilter::default())
