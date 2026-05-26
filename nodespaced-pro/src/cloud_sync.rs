@@ -47,6 +47,8 @@ use crate::pb::{
     SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
+use nodespace_sync::reconnect::{MembershipDelta, ReconnectFlow, ResumeSignal, SweepReport};
+use nodespace_sync::state::SyncStateManager;
 
 /// Map sync-crate phases onto the proto enum at the gRPC boundary.
 /// The sync crate is gRPC-free; this is the only translation.
@@ -120,6 +122,11 @@ pub struct CloudSyncSvc {
     /// also debounces transient-failure retries so a flapping Worker
     /// can't burn one POST per call.
     refresh_lock: Arc<Mutex<RefreshGate>>,
+    /// File-backed per-user sync state. Constructed by `main.rs` at
+    /// startup so the orchestrator loop and (future) reconnect-flow
+    /// closures can share one source of truth on cursor + pending
+    /// confirmation + per-node sync state.
+    sync_state: Arc<Mutex<SyncStateManager>>,
     status_tx: watch::Sender<SyncStatusEvent>,
     status_rx: watch::Receiver<SyncStatusEvent>,
 }
@@ -129,6 +136,7 @@ impl CloudSyncSvc {
         config: ProConfig,
         node_service: Arc<NodeService>,
         local_db: Arc<Surreal<Any>>,
+        sync_state: Arc<Mutex<SyncStateManager>>,
         cancel: CancellationToken,
     ) -> Self {
         let init = SyncStatusEvent {
@@ -151,6 +159,7 @@ impl CloudSyncSvc {
             auth_state_tx,
             last_worker_url: Arc::new(Mutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
+            sync_state,
             status_tx,
             status_rx,
         }
@@ -162,22 +171,67 @@ impl CloudSyncSvc {
     pub fn status_tx_handle(&self) -> watch::Sender<SyncStatusEvent> {
         self.status_tx.clone()
     }
+
+    /// Group the orchestrator-loop plumbing for [`spawn_orchestrator`].
+    /// Hands callers (PKCE flow, AutoSignin) a single value carrying
+    /// every shared piece of auth/state plumbing.
+    pub fn handles(&self) -> OrchestratorHandles {
+        OrchestratorHandles {
+            token_store: self.token_store.clone(),
+            auth_state_tx: self.auth_state_tx.clone(),
+            last_worker_url: self.last_worker_url.clone(),
+            refresh_lock: self.refresh_lock.clone(),
+            sync_state: self.sync_state.clone(),
+        }
+    }
 }
 
-/// Build the orchestrator config, spawn the run loop, and start the
-/// status-bridge task. Reused by both `InitiateOAuth` and the
-/// `--auto-signin` boot path.
-pub async fn spawn_orchestrator(
-    db: Surreal<Any>,
+/// Auth + reconnect plumbing that the orchestrator loop carries
+/// across iterations. Constructed once when [`CloudSyncSvc`] is
+/// built (via [`CloudSyncSvc::handles`]) and passed by clone into
+/// each caller of [`spawn_orchestrator`].
+#[derive(Clone)]
+pub struct OrchestratorHandles {
+    pub token_store: TokenStore,
+    pub auth_state_tx: watch::Sender<AuthState>,
+    pub last_worker_url: Arc<Mutex<Option<String>>>,
+    pub refresh_lock: Arc<Mutex<RefreshGate>>,
+    pub sync_state: Arc<Mutex<SyncStateManager>>,
+}
+
+/// Per-user sync-state file path. Mirrors the per-user socket
+/// convention so two daemons on the same machine don't share state.
+pub fn sync_state_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
+    let home = std::env::var("HOME").context("HOME unset; cannot resolve sync-state path")?;
+    Ok(std::path::PathBuf::from(home)
+        .join(".nodespace")
+        .join(format!("sync-state-{user_id}.json")))
+}
+
+/// Spawn the reconnect-aware orchestrator loop.
+///
+/// Each iteration:
+///   1. Read the current [`TokenEntry`] from [`TokenStore`]. If absent
+///      → `AuthState::ReauthRequired` + back off.
+///   2. Build a fresh authenticated `Surreal<Any>` handle (connect →
+///      use_ns/use_db → authenticate). `Surreal::clone()` produces a
+///      *new* session id that does NOT carry auth, so each iteration
+///      builds a fresh handle rather than cloning.
+///   3. Build per-iteration closures + [`CloudSyncService`].
+///   4. Run the service. On exit (Degraded or stream error), drive
+///      the 5-phase [`ReconnectFlow`]: `reauth` calls
+///      [`refresh_if_due`] against the [`TokenStore`]; sweep + pull
+///      replay stay stubbed for now (filed as separate follow-ups
+///      against the sweep / pull-cursor stories).
+///   5. On [`ResumeSignal::Resume`] → loop and rebuild svc.
+///      On [`ResumeSignal::Hold`] → exponential backoff, then loop.
+pub fn spawn_orchestrator(
+    handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
-    config: &ProConfig,
+    config: ProConfig,
     status_tx: watch::Sender<SyncStatusEvent>,
     cancel: CancellationToken,
-) -> anyhow::Result<()> {
-    // Subscribe to the local broadcast BEFORE building the sync
-    // service so no events fired during init are lost.
-    let domain_events = node_service.subscribe_to_events();
-
+) {
     let stamper = Arc::new(AccessTagStamper::new(SyncStampConfig {
         user_tag: format!("user:{}", config.user_id),
         default_collection_tags: vec![config.collection.clone()],
@@ -189,78 +243,369 @@ pub async fn spawn_orchestrator(
     let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
     let echo = Arc::new(EchoGuard::new());
 
-    let fetch_node_service = node_service.clone();
-    let fetch_stamper = stamper.clone();
+    // The expected-cloud-version cache is hoisted to the orchestrator
+    // scope rather than re-created per iteration. `apply_remote`
+    // populates it on pull events; `fetch_stamped` reads it on push
+    // events. Resetting per iteration would lose this map across a
+    // Degraded → Resume cycle. Not a correctness risk today (the
+    // post-#50 cloud writer is non-OCC UPSERT) but preserving the
+    // cache keeps the echo classification accurate at the boundary.
     let fetch_state: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
-    let fetch_state_for_apply = fetch_state.clone();
 
-    let fetch_stamped = move |node_id: String| {
-        let ns = fetch_node_service.clone();
-        let st = fetch_stamper.clone();
-        let state = fetch_state.clone();
-        async move {
-            let Some(node) = ns
-                .get_node(&node_id)
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?
-            else {
-                return Ok::<_, anyhow::Error>(None);
-            };
-            let tags = st.tags_for(&node).map_err(|e| anyhow!(e.to_string()))?;
-            let expected = state.lock().await.get(&node_id).copied();
-            Ok(Some(FetchedStamped {
-                stamped: StampedNode::new(node, tags),
-                expected_cloud_version: expected,
-            }))
+    tokio::spawn(run_orchestrator_loop(OrchestratorContext {
+        handles,
+        node_service,
+        sync_service_local,
+        stamper,
+        echo,
+        fetch_state,
+        config,
+        status_tx,
+        cancel,
+    }));
+}
+
+/// Loop-internal context bundle. Avoids a `#[allow(clippy::too_many_arguments)]`
+/// on [`run_orchestrator_loop`] — every field is consumed by the loop
+/// or by closures it constructs.
+struct OrchestratorContext {
+    handles: OrchestratorHandles,
+    node_service: Arc<NodeService>,
+    sync_service_local: Arc<NodeService>,
+    stamper: Arc<AccessTagStamper>,
+    echo: Arc<EchoGuard>,
+    fetch_state: Arc<Mutex<HashMap<String, i64>>>,
+    config: ProConfig,
+    status_tx: watch::Sender<SyncStatusEvent>,
+    cancel: CancellationToken,
+}
+
+async fn run_orchestrator_loop(ctx: OrchestratorContext) {
+    let OrchestratorContext {
+        handles,
+        node_service,
+        sync_service_local,
+        stamper,
+        echo,
+        fetch_state,
+        config,
+        status_tx,
+        cancel,
+    } = ctx;
+
+    // Exponential backoff after Hold / failure. Reset on a *healthy*
+    // cycle (svc ran for at least HEALTHY_UPTIME) — resetting on
+    // every Resume regardless of how long svc actually stayed up
+    // produced a 0.5 Hz hammer loop on flapping cloud connections.
+    const BACKOFF_BASE: Duration = Duration::from_secs(2);
+    const BACKOFF_CAP: Duration = Duration::from_secs(60);
+    const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+    // Cap the expected-cloud-version cache so a long-running daemon
+    // pulling many distinct nodes doesn't leak unboundedly. The
+    // cache is informational (echo-classification accuracy), so
+    // clear-with-warn when over cap is acceptable — the next pull
+    // events re-populate the hot keys.
+    const FETCH_STATE_MAX: usize = 10_000;
+
+    let mut backoff = BACKOFF_BASE;
+
+    loop {
+        if cancel.is_cancelled() {
+            info!("orchestrator loop: cancelled");
+            return;
         }
-    };
 
-    let apply_node_service = sync_service_local.clone();
-    let apply_echo = echo.clone();
-    let apply = move |change: RemoteChange| {
-        let ns = apply_node_service.clone();
-        let state = fetch_state_for_apply.clone();
-        let echo = apply_echo.clone();
-        async move {
-            apply_remote(&ns, &state, &echo, change).await;
-            Ok(())
-        }
-    };
-
-    let svc = CloudSyncService::new(CloudSyncConfig {
-        db,
-        echo: echo.clone(),
-        domain_events,
-        fetch_stamped,
-        apply,
-        cancel: cancel.clone(),
-    });
-
-    // Bridge orchestrator status → our gRPC-facing watch channel.
-    let mut svc_status_rx = svc.subscribe_status();
-    let bridge_cancel = cancel.clone();
-    tokio::spawn(async move {
-        loop {
+        // --- Step 1 — token or wait ---
+        // No token → wait for sign-in (PKCE callback or autosignin)
+        // OR cancellation OR a back-off-timer expiry, whichever
+        // comes first. The TokenStore notification lets us start
+        // immediately when sign-in lands rather than sit out a sleep.
+        if handles.token_store.current().await.is_none() {
+            let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
+                reason: ReauthReason::NeverAuthenticated,
+            });
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::AuthRequired as i32,
+                detail: "no token — awaiting sign-in".into(),
+            });
             tokio::select! {
-                _ = bridge_cancel.cancelled() => return,
-                changed = svc_status_rx.changed() => {
-                    if changed.is_err() { return; }
-                    let s = svc_status_rx.borrow().clone();
-                    let evt = sync_status_to_pb(&s);
-                    let _ = status_tx.send(evt);
+                _ = cancel.cancelled() => continue,
+                _ = tokio::time::sleep(backoff) => {},
+                _ = handles.token_store.wait_for_change() => {},
+            }
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+            continue;
+        }
+
+        // --- Step 1.5 — proactive refresh BEFORE authenticate ---
+        // If the token is within the proactive threshold, refresh
+        // now so `authenticate_fresh` below uses the new JWT. Skips
+        // entirely when no Worker is configured (dev-auth path).
+        let refresh_config = build_refresh_config(&handles).await;
+        if let Some(rc) = refresh_config.as_ref() {
+            match refresh_if_due(
+                &handles.token_store,
+                &handles.refresh_lock,
+                &handles.auth_state_tx,
+                rc,
+            )
+            .await
+            {
+                Ok(RefreshOutcome::Refreshed) | Ok(RefreshOutcome::Skipped) => {}
+                Ok(RefreshOutcome::ReauthRequired) => {
+                    // Token store has been cleared; surface and loop.
+                    let _ = status_tx.send(SyncStatusEvent {
+                        state: PbState::AuthRequired as i32,
+                        detail: "refresh failed — awaiting re-sign-in".into(),
+                    });
+                    wait_or_cancel(&cancel, backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                    continue;
+                }
+                Err(e) => {
+                    debug!(error = %e, "proactive refresh: debounced / transient — using current token");
                 }
             }
         }
-    });
+        let Some(token) = handles.token_store.current().await else {
+            // Refresh cleared the store while we were inside the
+            // primitive. Loop and pick up the no-token path.
+            continue;
+        };
 
-    tokio::spawn(async move {
-        match svc.run().await {
-            Ok(()) => info!("orchestrator exited cleanly"),
-            Err(e) => error!(error = %e, "orchestrator returned error"),
+        // --- Step 2 — authenticate ---
+        let iter_start = std::time::Instant::now();
+        let db = match authenticate_fresh(&config, &token.access_token).await {
+            Ok(db) => db,
+            Err(e) => {
+                warn!(error = %e, "orchestrator: failed to authenticate — backing off");
+                wait_or_cancel(&cancel, backoff).await;
+                backoff = (backoff * 2).min(BACKOFF_CAP);
+                continue;
+            }
+        };
+
+        // Step 3 — per-iteration plumbing. Fresh `domain_events`
+        // subscriber per iteration so events fired during the
+        // reconnect window flow into the new svc rather than into a
+        // closed receiver. `fetch_state` is shared across iterations
+        // (see hoist note in `spawn_orchestrator`).
+        let domain_events = node_service.subscribe_to_events();
+        let fetch_state_for_fetch = fetch_state.clone();
+        let fetch_state_for_apply = fetch_state.clone();
+
+        let fetch_node_service = node_service.clone();
+        let fetch_stamper = stamper.clone();
+        let fetch_stamped = move |node_id: String| {
+            let ns = fetch_node_service.clone();
+            let st = fetch_stamper.clone();
+            let state = fetch_state_for_fetch.clone();
+            async move {
+                let Some(node) = ns
+                    .get_node(&node_id)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?
+                else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let tags = st.tags_for(&node).map_err(|e| anyhow!(e.to_string()))?;
+                let expected = state.lock().await.get(&node_id).copied();
+                Ok(Some(FetchedStamped {
+                    stamped: StampedNode::new(node, tags),
+                    expected_cloud_version: expected,
+                }))
+            }
+        };
+
+        let apply_node_service = sync_service_local.clone();
+        let apply_echo = echo.clone();
+        let apply = move |change: RemoteChange| {
+            let ns = apply_node_service.clone();
+            let state = fetch_state_for_apply.clone();
+            let echo = apply_echo.clone();
+            async move {
+                apply_remote(&ns, &state, &echo, change).await;
+                Ok(())
+            }
+        };
+
+        let svc = CloudSyncService::new(CloudSyncConfig {
+            db,
+            echo: echo.clone(),
+            domain_events,
+            fetch_stamped,
+            apply,
+            cancel: cancel.clone(),
+        });
+
+        // Bridge svc status → gRPC status. Scoped to this iteration —
+        // a Degraded transition cleanly tears down the bridge before
+        // the next iteration's status channel starts emitting.
+        let mut svc_status_rx = svc.subscribe_status();
+        let bridge_status_tx = status_tx.clone();
+        let bridge_cancel = cancel.clone();
+        let bridge = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = bridge_cancel.cancelled() => return,
+                    changed = svc_status_rx.changed() => {
+                        if changed.is_err() { return; }
+                        let s = svc_status_rx.borrow().clone();
+                        let evt = sync_status_to_pb(&s);
+                        let _ = bridge_status_tx.send(evt);
+                    }
+                }
+            }
+        });
+
+        let _ = handles.auth_state_tx.send(AuthState::Authenticated);
+        let svc_result = svc.run().await;
+        bridge.abort();
+        let uptime = iter_start.elapsed();
+
+        if cancel.is_cancelled() {
+            info!("orchestrator loop: cancelled mid-run");
+            return;
         }
-    });
 
-    Ok(())
+        // Bound the expected-version cache. Lossy but safe — the
+        // map is informational; the next pull events re-populate the
+        // hot keys. Clearing rather than evicting LRU keeps this
+        // dependency-free.
+        let cache_size = fetch_state.lock().await.len();
+        if cache_size > FETCH_STATE_MAX {
+            warn!(
+                cache_size,
+                cap = FETCH_STATE_MAX,
+                "fetch_state cache exceeded cap — clearing (echo classification cold-starts; not a correctness regression)"
+            );
+            fetch_state.lock().await.clear();
+        }
+
+        match svc_result {
+            Ok(()) => {
+                // Clean Degraded transition. Skip the full
+                // ReconnectFlow (refresh already happened at the top
+                // of the next iteration) — just re-spawn svc with
+                // backoff only if the iteration was short-lived.
+                warn!(
+                    uptime_secs = uptime.as_secs(),
+                    "orchestrator loop: svc exited Degraded — reconnecting"
+                );
+                if uptime >= HEALTHY_UPTIME {
+                    backoff = BACKOFF_BASE;
+                } else {
+                    wait_or_cancel(&cancel, backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                }
+            }
+            Err(e) => {
+                // Error path runs the full ReconnectFlow (refresh +
+                // sweep + pull-replay stubs) so the audit log shows
+                // where things stand.
+                error!(error = %e, uptime_secs = uptime.as_secs(), "orchestrator loop: svc errored — running reconnect flow");
+                let resume = run_reconnect_flow_and_decide(&handles, &config, &status_tx).await;
+                match resume {
+                    ResumeSignal::Resume => {
+                        info!("reconnect: Resume — re-spawning sync service");
+                        if uptime >= HEALTHY_UPTIME {
+                            backoff = BACKOFF_BASE;
+                        } else {
+                            wait_or_cancel(&cancel, backoff).await;
+                            backoff = (backoff * 2).min(BACKOFF_CAP);
+                        }
+                    }
+                    ResumeSignal::Hold { reason } => {
+                        warn!(
+                            reason = %reason,
+                            backoff_secs = backoff.as_secs(),
+                            "reconnect: Hold — backing off"
+                        );
+                        wait_or_cancel(&cancel, backoff).await;
+                        backoff = (backoff * 2).min(BACKOFF_CAP);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build the [`RefreshConfig`] for the proactive-refresh call at the
+/// top of each iteration. Returns `None` on the dev-auth path
+/// (no Worker URL recorded) — the orchestrator skips the refresh
+/// step entirely rather than POST to an empty URL.
+async fn build_refresh_config(handles: &OrchestratorHandles) -> Option<RefreshConfig> {
+    let worker_url = handles.last_worker_url.lock().await.clone()?;
+    Some(RefreshConfig::new(worker_url))
+}
+
+/// Build a fresh authenticated handle. `Surreal::clone` doesn't
+/// carry session auth across clones, so each reconnect iteration
+/// builds a new connection rather than reusing the previous one.
+async fn authenticate_fresh(
+    config: &ProConfig,
+    access_token: &str,
+) -> anyhow::Result<Surreal<Any>> {
+    let db = any::connect(&config.cloud_endpoint)
+        .await
+        .with_context(|| format!("connect {}", config.cloud_endpoint))?;
+    db.use_ns(&config.namespace)
+        .use_db(&config.database)
+        .await
+        .context("use_ns/use_db")?;
+    db.authenticate(access_token.to_string())
+        .await
+        .context("authenticate")?;
+    Ok(db)
+}
+
+/// Run the post-error reconnect flow — refresh is already handled at
+/// the top of each loop iteration, so this drives only the
+/// orchestrator-facing sweep / pull-replay phases (both stubs today)
+/// and emits the [`ResumeSignal`] the caller acts on.
+async fn run_reconnect_flow_and_decide(
+    handles: &OrchestratorHandles,
+    _config: &ProConfig,
+    status_tx: &watch::Sender<SyncStatusEvent>,
+) -> ResumeSignal {
+    let flow = ReconnectFlow {
+        state: handles.sync_state.clone(),
+        // Phase 1 — reauth. The proactive `refresh_if_due` at the top
+        // of the orchestrator loop already covers this; here we
+        // report "no-op" so the flow proceeds to sweep + replay.
+        reauth: || async { Ok::<bool, anyhow::Error>(false) },
+        // Phase 3 — pull replay since cursor. Stub. Tracked in #66;
+        // needs a cloud query parameterised by the persisted
+        // `last_sync_cursor` from SyncStateManager.
+        pull_replay: || async { Ok(0_usize) },
+        // Phase 4 — reconciliation sweep. Stub. Tracked in #67;
+        // needs `list_local_versions` + `topological_sort` +
+        // `push_one` closures bound to NodeService + CloudWriter.
+        sweep: || async { Ok(SweepReport::default()) },
+        // Phase 2 — membership delta. Empty until the cloud-worker
+        // exposes `/memberships` (#58).
+        membership: MembershipDelta::default(),
+    };
+
+    match flow.run().await {
+        Ok(report) => report.resume,
+        Err(e) => {
+            let reason = format!("reconnect flow errored: {e}");
+            error!(error = %e, "reconnect flow errored");
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::Error as i32,
+                detail: reason.clone(),
+            });
+            ResumeSignal::Hold { reason }
+        }
+    }
+}
+
+async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = tokio::time::sleep(dur) => {},
+    }
 }
 
 /// Apply a pulled `RemoteChange` to the local DB via the
@@ -550,6 +895,7 @@ pub struct AutoSignin {
     pub node_service: Arc<NodeService>,
     pub status_tx: watch::Sender<SyncStatusEvent>,
     pub cancel: CancellationToken,
+    pub handles: OrchestratorHandles,
 }
 
 impl AutoSignin {
@@ -559,16 +905,21 @@ impl AutoSignin {
             detail: "auto-signin: dev-auth".into(),
         });
 
-        let db = any::connect(&self.config.cloud_endpoint)
+        // Run dev-auth signup/signin to obtain the access token. The
+        // orchestrator loop builds its own authenticated handle per
+        // iteration — we just capture the token here and hand it off
+        // via TokenStore.
+        let setup_db = any::connect(&self.config.cloud_endpoint)
             .await
             .with_context(|| format!("connect {}", self.config.cloud_endpoint))?;
-        db.use_ns(&self.config.namespace)
+        setup_db
+            .use_ns(&self.config.namespace)
             .use_db(&self.config.database)
             .await?;
         let owner_tag = format!("{}:owner", self.config.collection);
         let email = format!("{}@local", self.config.user_id);
-        let _tok = signup_or_signin(
-            &db,
+        let token = signup_or_signin(
+            &setup_db,
             &DevAuthConfig {
                 email,
                 password: "p1".into(),
@@ -580,15 +931,34 @@ impl AutoSignin {
         )
         .await
         .context("dev-auth signin")?;
+        drop(setup_db);
+
+        // Dev-auth issues a SurrealDB-signed JWT with no Worker
+        // refresh path. Pin a generous expires_at so the
+        // orchestrator's `refresh_if_due` no-ops for the demo's
+        // lifetime; if the underlying SurrealDB session actually
+        // expires, the next svc.run() fails and the loop falls into
+        // its Hold + backoff path rather than spinning.
+        self.handles
+            .token_store
+            .set(TokenEntry {
+                access_token: token.access.as_insecure_token().to_string(),
+                refresh_token: token
+                    .refresh
+                    .as_ref()
+                    .map(|r| r.as_insecure_token().to_string()),
+                expires_at: Utc::now() + ChronoDuration::hours(24),
+            })
+            .await;
+        let _ = self.handles.auth_state_tx.send(AuthState::Authenticated);
 
         spawn_orchestrator(
-            db,
+            self.handles,
             self.node_service,
-            &self.config,
+            self.config,
             self.status_tx,
             self.cancel,
-        )
-        .await?;
+        );
         Ok(())
     }
 }
@@ -609,9 +979,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let node_service = self.node_service.clone();
         let config = self.config.clone();
         let cancel = self.cancel.clone();
-        let token_store = self.token_store.clone();
-        let auth_state_tx = self.auth_state_tx.clone();
-        let last_worker_url = self.last_worker_url.clone();
+        let handles = self.handles();
 
         tokio::spawn(async move {
             let _ = status_tx.send(SyncStatusEvent {
@@ -636,59 +1004,28 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 }
             };
 
-            // Persist auth material BEFORE authenticate so even if
-            // authenticate fails (transport blip), trigger_sync can
-            // still surface meaningful state to the desktop. `clone()`
-            // the JWT because `db.authenticate` consumes it.
-            let access_token = outcome.jwt.clone();
             let expires_in_secs = outcome.expires_in.unwrap_or(3600).max(60);
-            let entry = TokenEntry {
-                access_token: access_token.clone(),
-                refresh_token: outcome.refresh_token,
-                expires_at: Utc::now() + ChronoDuration::seconds(expires_in_secs),
-            };
-            token_store.set(entry).await;
-            *last_worker_url.lock().await = Some(worker_url.clone());
-            let _ = auth_state_tx.send(AuthState::Authenticated);
+            handles
+                .token_store
+                .set(TokenEntry {
+                    access_token: outcome.jwt,
+                    refresh_token: outcome.refresh_token,
+                    expires_at: Utc::now() + ChronoDuration::seconds(expires_in_secs),
+                })
+                .await;
+            *handles.last_worker_url.lock().await = Some(worker_url.clone());
+            let _ = handles.auth_state_tx.send(AuthState::Authenticated);
 
+            // Authentication itself now lives inside the orchestrator
+            // loop — each iteration calls `authenticate_fresh` with
+            // the current TokenStore entry. That makes reconnect
+            // automatically pick up refreshed JWTs without a separate
+            // re-auth surface here.
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::Connecting as i32,
-                detail: format!("authenticating against {}", config.cloud_endpoint),
+                detail: format!("orchestrator: connecting to {}", config.cloud_endpoint),
             });
-
-            let auth_result = (async {
-                let db = any::connect(&config.cloud_endpoint)
-                    .await
-                    .with_context(|| format!("connect {}", config.cloud_endpoint))?;
-                db.use_ns(&config.namespace)
-                    .use_db(&config.database)
-                    .await?;
-                db.authenticate(access_token).await?;
-                anyhow::Ok(db)
-            })
-            .await;
-
-            match auth_result {
-                Ok(db) => {
-                    if let Err(e) =
-                        spawn_orchestrator(db, node_service, &config, status_tx.clone(), cancel)
-                            .await
-                    {
-                        warn!(error = %e, "orchestrator spawn failed");
-                        let _ = status_tx.send(SyncStatusEvent {
-                            state: PbState::Error as i32,
-                            detail: format!("orchestrator spawn failed: {e}"),
-                        });
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "cloud authenticate failed");
-                    let _ = status_tx.send(SyncStatusEvent {
-                        state: PbState::Error as i32,
-                        detail: format!("cloud authenticate failed: {e}"),
-                    });
-                }
-            }
+            spawn_orchestrator(handles, node_service, config, status_tx, cancel);
         });
 
         Ok(Response::new(InitiateOAuthResponse { attempt_id }))
