@@ -24,7 +24,7 @@ use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::pull::RemoteChange;
 use nodespace_sync::push::event_consumer::FetchedStamped;
-use nodespace_sync::push::{AccessTagStamper, StampedNode, SyncStampConfig};
+use nodespace_sync::push::{AccessTagStamper, CloudWriter, StampedNode, SyncStampConfig};
 use nodespace_sync::{CloudSyncConfig, CloudSyncService, SyncStatus};
 use surrealdb::engine::any::{self, Any};
 use surrealdb::Surreal;
@@ -504,7 +504,16 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // sweep + pull-replay stubs) so the audit log shows
                 // where things stand.
                 error!(error = %e, uptime_secs = uptime.as_secs(), "orchestrator loop: svc errored — running reconnect flow");
-                let resume = run_reconnect_flow_and_decide(&handles, &config, &status_tx).await;
+                let resume = run_reconnect_flow_and_decide(
+                    &handles,
+                    &config,
+                    &node_service,
+                    &stamper,
+                    &echo,
+                    &fetch_state,
+                    &status_tx,
+                )
+                .await;
                 match resume {
                     ResumeSignal::Resume => {
                         info!("reconnect: Resume — re-spawning sync service");
@@ -559,31 +568,78 @@ async fn authenticate_fresh(
     Ok(db)
 }
 
-/// Run the post-error reconnect flow — refresh is already handled at
-/// the top of each loop iteration, so this drives only the
-/// orchestrator-facing sweep / pull-replay phases (both stubs today)
-/// and emits the [`ResumeSignal`] the caller acts on.
+/// Run the post-error reconnect flow.
+///
+/// - **Phase 1 (reauth)** — proactive `refresh_if_due` already ran
+///   at the top of the orchestrator loop; this closure reports
+///   "no-op" so the flow proceeds.
+/// - **Phase 2 (membership)** — empty delta until #58.
+/// - **Phase 3 (pull replay)** — stub (`Ok(0)`); #66.
+/// - **Phase 4 (sweep)** — wired against the local `NodeService` +
+///   `AccessTagStamper` and a freshly-authenticated `CloudWriter`.
+///   Builds the three closures from [`crate::sweep`].
+/// - **Phase 5 (resume / hold)** — taken from `flow.run().await`.
+#[allow(clippy::too_many_arguments)]
 async fn run_reconnect_flow_and_decide(
     handles: &OrchestratorHandles,
-    _config: &ProConfig,
+    config: &ProConfig,
+    node_service: &Arc<NodeService>,
+    stamper: &Arc<AccessTagStamper>,
+    echo: &Arc<EchoGuard>,
+    fetch_state: &Arc<Mutex<HashMap<String, i64>>>,
     status_tx: &watch::Sender<SyncStatusEvent>,
 ) -> ResumeSignal {
+    // Build a fresh authenticated cloud handle for the sweep's
+    // push_one closure. Extra round-trip per Degraded transition,
+    // but Degraded is rare and the alternative (sharing the svc
+    // handle) would require restructuring the loop.
+    let writer_handle: Option<Arc<CloudWriter>> = match handles.token_store.current().await {
+        Some(token) => match authenticate_fresh(config, &token.access_token).await {
+            Ok(db) => Some(Arc::new(CloudWriter::new(db, echo.clone()))),
+            Err(e) => {
+                warn!(error = %e, "reconnect: failed to build sweep CloudWriter — sweep will no-op");
+                None
+            }
+        },
+        None => {
+            debug!("reconnect: no token — sweep skipped");
+            None
+        }
+    };
+
+    // Closures captured per-flow-run. Each takes its borrows from
+    // the surrounding scope; the sweep machinery (`ReconciliationSweep`)
+    // calls them in sequence.
+    let sweep_node_service = node_service.clone();
+    let sweep_stamper = stamper.clone();
+    let sweep_fetch_state = fetch_state.clone();
+    let sweep_writer = writer_handle.clone();
+    let sweep_node_service_for_topo = node_service.clone();
+    let sweep_node_service_for_list = node_service.clone();
+
     let flow = ReconnectFlow {
         state: handles.sync_state.clone(),
-        // Phase 1 — reauth. The proactive `refresh_if_due` at the top
-        // of the orchestrator loop already covers this; here we
-        // report "no-op" so the flow proceeds to sweep + replay.
         reauth: || async { Ok::<bool, anyhow::Error>(false) },
-        // Phase 3 — pull replay since cursor. Stub. Tracked in #66;
-        // needs a cloud query parameterised by the persisted
-        // `last_sync_cursor` from SyncStateManager.
         pull_replay: || async { Ok(0_usize) },
-        // Phase 4 — reconciliation sweep. Stub. Tracked in #67;
-        // needs `list_local_versions` + `topological_sort` +
-        // `push_one` closures bound to NodeService + CloudWriter.
-        sweep: || async { Ok(SweepReport::default()) },
-        // Phase 2 — membership delta. Empty until the cloud-worker
-        // exposes `/memberships` (#58).
+        sweep: move || async move {
+            // Without a CloudWriter (no token or auth failed above)
+            // the sweep is a no-op. Surface via the empty report so
+            // the orchestrator's Hold/Resume decision stays
+            // unaffected and the next iteration's retry path runs.
+            let Some(writer) = sweep_writer else {
+                return Ok(SweepReport::default());
+            };
+            run_sweep_with_real_closures(
+                handles_for_sweep_state(handles),
+                sweep_node_service_for_list,
+                sweep_node_service_for_topo,
+                sweep_node_service,
+                sweep_stamper,
+                writer,
+                sweep_fetch_state,
+            )
+            .await
+        },
         membership: MembershipDelta::default(),
     };
 
@@ -599,6 +655,40 @@ async fn run_reconnect_flow_and_decide(
             ResumeSignal::Hold { reason }
         }
     }
+}
+
+/// Clone the sync-state out of `OrchestratorHandles` for the sweep
+/// closure to consume. Extracted so the closure body stays small.
+fn handles_for_sweep_state(handles: &OrchestratorHandles) -> Arc<Mutex<SyncStateManager>> {
+    handles.sync_state.clone()
+}
+
+/// Build and run a [`ReconciliationSweep`] with the three real
+/// closures bound to NodeService + CloudWriter.
+#[allow(clippy::too_many_arguments)]
+async fn run_sweep_with_real_closures(
+    state: Arc<Mutex<SyncStateManager>>,
+    ns_for_list: Arc<NodeService>,
+    ns_for_topo: Arc<NodeService>,
+    ns_for_push: Arc<NodeService>,
+    stamper: Arc<AccessTagStamper>,
+    writer: Arc<CloudWriter>,
+    fetch_state: Arc<Mutex<HashMap<String, i64>>>,
+) -> anyhow::Result<SweepReport> {
+    use nodespace_sync::reconnect::sweep::ReconciliationSweep;
+    let sweep = ReconciliationSweep {
+        state,
+        list_local_versions: || crate::sweep::list_local_versions(&ns_for_list),
+        topological_sort: |ids| crate::sweep::topological_sort(&ns_for_topo, ids),
+        push_one: |id: String| {
+            let writer = writer.clone();
+            let ns = ns_for_push.clone();
+            let stamper = stamper.clone();
+            let fetch_state = fetch_state.clone();
+            async move { crate::sweep::push_one(&ns, &stamper, &writer, &fetch_state, &id).await }
+        },
+    };
+    sweep.run().await
 }
 
 async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
