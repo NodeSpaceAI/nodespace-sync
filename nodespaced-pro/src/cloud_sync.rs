@@ -379,6 +379,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             Ok(db) => db,
             Err(e) => {
                 warn!(error = %e, "orchestrator: failed to authenticate — backing off");
+                // Surface the failure on the status channel so the UI
+                // (and the #69 integration test) can see the loop
+                // entered the backoff path. Previously this branch
+                // was silent — the only signal was the `warn!` log,
+                // which clients can't observe.
+                let _ = status_tx.send(SyncStatusEvent {
+                    state: PbState::Error as i32,
+                    detail: format!("authenticate failed: {e}"),
+                });
                 wait_or_cancel(&cancel, backoff).await;
                 backoff = (backoff * 2).min(BACKOFF_CAP);
                 continue;
@@ -1400,5 +1409,220 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 "TriggerSync: refresh transient failure: {e}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests for the auth-failure → backoff path in the orchestrator
+    //! loop (#69). Three focused tests rather than one heavyweight
+    //! integration test:
+    //!
+    //! 1. `authenticate_fresh` returns `Err` on an unreachable cloud
+    //!    endpoint (the source of the failure the loop has to
+    //!    handle).
+    //! 2. `wait_or_cancel` honors a pre-cancelled token immediately
+    //!    (no spin even if the timer is long).
+    //! 3. Full orchestrator loop with bad endpoint enters the
+    //!    backoff path (verified via status_rx → Error) and exits
+    //!    cleanly on cancellation — covers the "no tight spin /
+    //!    honors cancellation" invariant from the issue's
+    //!    acceptance criteria.
+    //!
+    //! The third test brings up a real `SurrealStore` + `NodeService`
+    //! against a tempdir. Slow-ish (~0.5s on first run) but the only
+    //! way to exercise the loop's wiring end-to-end. The two helper
+    //! unit tests stay lightweight so a regression in either
+    //! component fails in isolation rather than via the slower
+    //! integration test.
+    use super::*;
+    use nodespace_core::SurrealStore;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    fn make_test_config() -> ProConfig {
+        ProConfig {
+            // Port 1 is well-known unassigned; the OS refuses the
+            // connect. Used by every test below that needs a
+            // guaranteed-to-fail endpoint.
+            cloud_endpoint: "ws://127.0.0.1:1".into(),
+            namespace: "test".into(),
+            database: "test".into(),
+            user_id: "alice".into(),
+            collection: "col:demo".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticate_fresh_returns_err_on_unreachable_endpoint() {
+        let config = make_test_config();
+        // Outer 30s timeout covers the SurrealDB SDK's own connect
+        // timeout (currently ~5s but the SDK doesn't expose it as
+        // configurable) plus a generous margin for slow CI runners.
+        // We're not asserting *how fast* it fails — only that it
+        // does fail, not hang indefinitely.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            authenticate_fresh(&config, "fake-jwt"),
+        )
+        .await
+        .expect("authenticate_fresh should complete on a connection refusal within 30s");
+        assert!(
+            result.is_err(),
+            "authenticate_fresh on unreachable endpoint must return Err"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_or_cancel_returns_immediately_on_cancellation() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let start = Instant::now();
+        // 60s timer — would tank the test if cancel didn't short-circuit.
+        wait_or_cancel(&cancel, std::time::Duration::from_secs(60)).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "wait_or_cancel should short-circuit on pre-cancelled token, elapsed = {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_or_cancel_sleeps_when_not_cancelled() {
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        wait_or_cancel(&cancel, std::time::Duration::from_millis(50)).await;
+        let elapsed = start.elapsed();
+        // Lower bound: did sleep at least as long as requested.
+        // Upper bound catches a regression that sleeps far longer
+        // than requested.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(40),
+            "wait_or_cancel should sleep the requested duration, elapsed = {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "wait_or_cancel should not sleep much past the requested duration, elapsed = {elapsed:?}"
+        );
+    }
+
+    /// Full-loop integration test for the auth-failure path. Brings up
+    /// `SurrealStore` + `NodeService` in a tempdir, points the
+    /// orchestrator at an unreachable cloud endpoint, waits for the
+    /// loop to publish the Error status that the auth-failure branch
+    /// emits, then cancels and asserts clean shutdown.
+    ///
+    /// Asserting via status_rx (rather than a fixed sleep) means the
+    /// test fails fast and unambiguously if the loop takes a
+    /// different path — e.g. silently short-circuits to "no token"
+    /// because the TokenStore was misconfigured.
+    #[tokio::test]
+    async fn orchestrator_loop_exits_cleanly_on_cancel_with_bad_endpoint() {
+        let tempdir = TempDir::new().expect("tempdir");
+        let db_path = tempdir.path().join("local-db");
+        let state_path = tempdir.path().join("sync-state.json");
+
+        // `NodeService::new` upstream takes `&mut Arc<SurrealStore>`
+        // (verified against nodespace-core 6c6225a3). The local
+        // binding must be `mut` for the borrow, even though we
+        // never actually mutate the Arc ourselves.
+        let mut store = Arc::new(SurrealStore::new(db_path).await.expect("SurrealStore::new"));
+        let node_service = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .expect("NodeService::new"),
+        );
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(state_path).expect("SyncStateManager::load"),
+        ));
+
+        // Populate TokenStore so the no-token wait-loop doesn't fire
+        // (we want the auth-failure path, not the no-token one).
+        let token_store = TokenStore::new();
+        token_store
+            .set(TokenEntry {
+                access_token: "fake-jwt".into(),
+                refresh_token: None,
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        let (auth_state_tx, _auth_state_rx) = watch::channel(AuthState::Authenticated);
+        let (status_tx, mut status_rx) = watch::channel(SyncStatusEvent {
+            state: PbState::Disconnected as i32,
+            detail: "test boot".into(),
+        });
+
+        let handles = OrchestratorHandles {
+            token_store,
+            auth_state_tx,
+            last_worker_url: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
+            sync_state,
+        };
+
+        let cancel = CancellationToken::new();
+        let config = make_test_config();
+
+        let stamper = Arc::new(AccessTagStamper::new(SyncStampConfig {
+            user_tag: format!("user:{}", config.user_id),
+            default_collection_tags: vec![config.collection.clone()],
+        }));
+        let sync_service_local: Arc<NodeService> =
+            Arc::new(node_service.with_client("sync-service"));
+        let echo = Arc::new(EchoGuard::new());
+        let fetch_state: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let cancel_for_loop = cancel.clone();
+        let loop_handle = tokio::spawn(run_orchestrator_loop(OrchestratorContext {
+            handles,
+            node_service,
+            sync_service_local,
+            stamper,
+            echo,
+            fetch_state,
+            config,
+            status_tx,
+            cancel: cancel_for_loop,
+        }));
+
+        // Wait for the loop to enter the auth-failure backoff branch.
+        // The branch sends `PbState::Error` on status_tx (added in
+        // this PR — see `run_orchestrator_loop`). Polling status_rx
+        // is more deterministic than a fixed sleep: it passes as
+        // soon as the loop reaches the right code path, and fails
+        // fast (within the 30s timeout) if the loop takes any other
+        // path. 30s is generous because authenticate_fresh's
+        // connect timeout dominates the wall-clock here.
+        let observed_error = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if status_rx.borrow().state == PbState::Error as i32 {
+                    return;
+                }
+                status_rx.changed().await.expect("status_tx closed");
+            }
+        })
+        .await;
+        assert!(
+            observed_error.is_ok(),
+            "orchestrator loop never published Error status — auth-failure backoff branch not entered within 30s"
+        );
+
+        // Cancel and confirm clean exit. The cancellation must
+        // interrupt the backoff sleep (via `wait_or_cancel`) and the
+        // loop returns. If it doesn't, the timeout below trips and
+        // the test fails — which is the "no tight spin / honors
+        // cancellation" invariant from #69.
+        cancel.cancel();
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(3), loop_handle).await;
+        assert!(
+            exit.is_ok(),
+            "orchestrator loop should exit within 3s of cancellation"
+        );
+        let join_result = exit.unwrap();
+        assert!(
+            join_result.is_ok(),
+            "orchestrator loop task must not panic; got {join_result:?}"
+        );
     }
 }
