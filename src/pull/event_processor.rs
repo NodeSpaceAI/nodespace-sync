@@ -101,6 +101,29 @@ impl RemoteChange {
             }
         }
     }
+
+    /// Server-assigned monotonic sync sequence — the cursor pull
+    /// replay advances against. Only `Upsert` carries one today (the
+    /// `node` table has `sync_seq`; the `relationship` table doesn't
+    /// yet). `Delete` returns `None` because the replay query
+    /// currently selects from `node` only — when DELETE replay lands
+    /// it'll surface its own sync_seq. Negative on-wire values are
+    /// dropped (None) so a corrupt row can't move the cursor
+    /// backwards.
+    pub fn sync_seq(&self) -> Option<u64> {
+        match self {
+            RemoteChange::Upsert { node, .. } => {
+                if node.sync_seq < 0 {
+                    None
+                } else {
+                    Some(node.sync_seq as u64)
+                }
+            }
+            RemoteChange::Delete { .. }
+            | RemoteChange::RelationshipUpsert { .. }
+            | RemoteChange::RelationshipDelete { .. } => None,
+        }
+    }
 }
 
 /// Shape of the orchestrator-supplied apply callback.

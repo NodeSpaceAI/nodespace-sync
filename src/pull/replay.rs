@@ -38,11 +38,31 @@
 //!   tracked separately via the post-reconnect membership
 //!   reconciliation (#58) and the steady-state LIVE SELECT, which
 //!   does see DELETE actions for events that fire while subscribed.
+//!
+//! ## Replay ↔ steady-state LIVE SELECT race
+//!
+//! While a replay batch is iterating, the steady-state LIVE SELECT
+//! subscription on the same connection may concurrently surface new
+//! events. If a newer `sync_seq` arrives via LIVE SELECT and is
+//! applied before this replay dispatches an older one for the same
+//! node, the older UPSERT would overwrite the newer state with stale
+//! data. We accept this trade-off rather than gating replay against a
+//! quiescent window because:
+//!
+//! 1. Cloud is the source of truth — the *eventually* state converges
+//!    on cloud-current as the next LIVE notification (or next replay)
+//!    arrives.
+//! 2. The reconcile sweep (#67) re-enumerates anything missing on
+//!    every Degraded transition.
+//!
+//! Transient inversions are observable; final state is consistent.
+//! Callers that need a strict ordering guarantee should gate replay
+//! before reattaching the LIVE SELECT stream.
 
 use anyhow::{Context, Result};
 use surrealdb::engine::any::Any;
 use surrealdb::Surreal;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::pull::event_processor::RemoteChange;
 use crate::pull::remote_node::RemoteNode;
@@ -70,7 +90,14 @@ pub async fn replay_since_cursor(
     db: &Surreal<Any>,
     cursor: Option<u64>,
 ) -> Result<(Vec<RemoteChange>, ReplayReport)> {
-    let cursor_value: i64 = cursor.map(|c| c as i64).unwrap_or(0);
+    // Bind as i64 (Surreal's native integer width). u64 > i64::MAX is
+    // saturated to i64::MAX rather than silently wrapping to negative
+    // — a negative bind would match every row and re-replay the full
+    // table. sync_seq won't reach 2^63 in practice, but the saturation
+    // is the cheap and obviously-correct shape.
+    let cursor_value: i64 = cursor
+        .map(|c| i64::try_from(c).unwrap_or(i64::MAX))
+        .unwrap_or(0);
     debug!(cursor = cursor_value, "pull replay: starting");
 
     let mut response = db
@@ -81,22 +108,38 @@ pub async fn replay_since_cursor(
 
     let rows: Vec<RemoteNode> = response.take(0).context("replay: decode RemoteNode rows")?;
 
+    // `max_cursor` carries forward the input cursor — on an empty
+    // result the report returns the caller's own cursor and the
+    // run_pull_replay gate `new_cursor > c` prevents a spurious
+    // advance. On rows, it tracks the highest seq seen (the rows are
+    // ordered ASC but we don't assume that here).
     let mut max_cursor: Option<u64> = cursor;
-    let upserts: Vec<RemoteChange> = rows
-        .into_iter()
-        .map(|node| {
-            let seen = node.sync_seq.max(0) as u64;
-            max_cursor = Some(match max_cursor {
-                Some(prev) => prev.max(seen),
-                None => seen,
-            });
-            let cloud_version = node.version;
-            RemoteChange::Upsert {
-                node: Box::new(node),
-                cloud_version,
-            }
-        })
-        .collect();
+    let mut upserts: Vec<RemoteChange> = Vec::with_capacity(rows.len());
+    for node in rows {
+        if node.sync_seq < 0 {
+            // Cloud should never produce a negative sync_seq —
+            // sequence::nextval starts at 1 and is monotonic. Treat
+            // it as data corruption: log, skip, do not move the
+            // cursor (negative-as-u64 floor of 0 would silently roll
+            // the cursor backwards).
+            warn!(
+                node_id = %node.key(),
+                sync_seq = node.sync_seq,
+                "replay: skipping row with negative sync_seq (data corruption or schema drift)"
+            );
+            continue;
+        }
+        let seen = node.sync_seq as u64;
+        max_cursor = Some(match max_cursor {
+            Some(prev) => prev.max(seen),
+            None => seen,
+        });
+        let cloud_version = node.version;
+        upserts.push(RemoteChange::Upsert {
+            node: Box::new(node),
+            cloud_version,
+        });
+    }
 
     let report = ReplayReport {
         upserts: upserts.len(),
