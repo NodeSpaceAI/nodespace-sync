@@ -418,7 +418,33 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     return Ok::<_, anyhow::Error>(None);
                 };
                 let tags = st.tags_for(&node).map_err(|e| anyhow!(e.to_string()))?;
-                let expected = state.lock().await.get(&node_id).copied();
+                // Derive OCC `expected_cloud_version` from local rather than the
+                // pull-populated fetch_state cache. Under rapid typing the push
+                // consumer fires several events before the cloud LIVE echo
+                // round-trips back to refresh fetch_state, so the cached value
+                // is stale (e.g. =1) while cloud has already advanced (e.g. =3)
+                // from earlier successful pushes — every subsequent push fails
+                // with 0 rows and the user's input is silently dropped.
+                //
+                // For our single-writer-per-node pattern local and cloud track
+                // each other (cloud's `version` is set verbatim from `stamped`
+                // on each push), so `local.version - 1` is the correct OCC
+                // expected value: it's what cloud was set to by the previous
+                // push for this node. The fetch_state cache is kept around for
+                // observability and as a sanity floor (`max` with the cached
+                // value) for the rare case where apply_remote raced ahead.
+                //
+                // version == 1 means "first push for this node" — fall back to
+                // None so the consumer uses `upsert_node` (no OCC) to create
+                // the cloud row.
+                let local_v = node.version;
+                let cached = state.lock().await.get(&node_id).copied();
+                let expected = if local_v <= 1 {
+                    None
+                } else {
+                    let derived = local_v - 1;
+                    Some(cached.map_or(derived, |c| c.max(derived)))
+                };
                 Ok(Some(FetchedStamped {
                     stamped: StampedNode::new(node, tags),
                     expected_cloud_version: expected,
@@ -866,7 +892,7 @@ async fn apply_remote(
             // intermittent get_node-returns-Some on a row that
             // wasn't actually there makes update_node fail with
             // NodeNotFound. One retry covers either race.
-            if let Err(e) = apply_node_upsert(ns, &id, &core).await {
+            if let Err(e) = apply_node_upsert(ns, &id, &core, cloud_version).await {
                 error!(node_id = %id, error = %e, "apply_remote: write failed");
                 return Err(anyhow::anyhow!("apply_remote upsert {id}: {e}"));
             }
@@ -909,18 +935,93 @@ async fn apply_remote(
             let to = rel.to_key();
             match rel.rel_type.as_str() {
                 "has_child" => {
-                    if let Err(e) = ns.create_parent_edge(&to, &from, None).await {
-                        // `create_parent_edge` is idempotent at the
-                        // store level (insert-or-update on the
-                        // unique edge); a NotFound on either node is
-                        // the only common failure here. Either way,
-                        // log and continue — a follow-up
-                        // reconciliation sweep can repair gaps.
+                    // Compute an explicit `insert_after` hint pointing at
+                    // the parent's current last child. Without this, the
+                    // pull-side passes `None` and `move_node` interprets
+                    // that as "insert at beginning" — receive-side bug
+                    // for nodespace-sync#77: bob's view of a child alice
+                    // just created landed at the *top* of the parent's
+                    // children list instead of where alice placed it.
+                    //
+                    // The cloud `relationship` row carries no `order`
+                    // field today (sync's `CloudWriter.relate_nodes`
+                    // writes only `rel_type`), so the receiving side has
+                    // no canonical ordering to mirror. Append-at-end is
+                    // the right pragmatic default: it preserves causal
+                    // order (the row arrived later than its siblings)
+                    // and keeps every legitimate `None = insert at
+                    // beginning` use case in `nodespace-core`
+                    // unaffected. Core's `create_parent_edge` keeps its
+                    // `None` semantic intact for the outliner's
+                    // Enter-at-position-0 UX.
+                    //
+                    // Errors from `get_children` are logged-and-swallowed
+                    // — without a hint we fall back to None, which is
+                    // strictly worse but still better than aborting the
+                    // entire pull replay. The reconciliation sweep
+                    // catches any positional drift.
+                    let insert_after = match ns.get_children(&from).await {
+                        Ok(children) => {
+                            // Exclude the child being inserted from the
+                            // "last sibling" computation. When `to` is
+                            // already the last child (common for the
+                            // writer's own relationship echo round-tripping
+                            // through cloud), `children.last()` would
+                            // otherwise return `to` itself and
+                            // `create_parent_edge` would try to insert the
+                            // child after itself — a self-reference that
+                            // spins in `insert_after_sibling_id` position
+                            // verification (20-attempt retry loop) before
+                            // bailing out.
+                            children.iter().rfind(|c| c.id != to).map(|c| c.id.clone())
+                        }
+                        Err(e) => {
+                            warn!(
+                                parent = %from,
+                                error = %e,
+                                "apply_remote: get_children failed; passing None hint (sibling may land at beginning of parent's list)"
+                            );
+                            None
+                        }
+                    };
+                    let mut last_err = None;
+                    for attempt in 0..6 {
+                        match ns
+                            .create_parent_edge(&to, &from, insert_after.as_deref())
+                            .await
+                        {
+                            Ok(()) => {
+                                last_err = None;
+                                break;
+                            }
+                            Err(e) => {
+                                // Node and relationship LIVE streams are
+                                // independent — a has_child notification can
+                                // beat the parent / child node Upsert. Retry
+                                // briefly so the node row has time to land,
+                                // then give up (a reconciliation sweep will
+                                // repair persistent gaps).
+                                let msg = e.to_string();
+                                let retriable = msg.contains("Node not found")
+                                    || msg.contains("Parent node not found")
+                                    || msg.contains("Child node not found");
+                                if !retriable || attempt == 5 {
+                                    last_err = Some(e);
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    50 * (attempt as u64 + 1),
+                                ))
+                                .await;
+                            }
+                        }
+                    }
+                    if let Some(e) = last_err {
                         error!(
                             from = %from,
                             to = %to,
                             error = %e,
-                            "apply_remote: create_parent_edge failed"
+                            "apply_remote: create_parent_edge failed after retries"
                         );
                     }
                 }
@@ -1011,26 +1112,54 @@ async fn apply_node_upsert(
     ns: &Arc<NodeService>,
     id: &str,
     core: &nodespace_core::Node,
+    cloud_version: i64,
 ) -> Result<(), NodeServiceError> {
     let update = || NodeUpdate {
         content: Some(core.content.clone()),
         ..Default::default()
     };
     match ns.get_node(id).await.ok().flatten() {
-        Some(existing) => match ns.update_node(id, existing.version, update()).await {
-            Ok(_) => Ok(()),
-            Err(e) if is_node_not_found_error(&e) => {
-                // Two cases collapse here:
-                //   (a) Row vanished between get + update — typed `NodeNotFound`.
-                //   (b) `NodeService::get_node` returned a virtual date-page row
-                //       (date ids `YYYY-MM-DD` are synthesized when not yet
-                //       persisted), so `update_node` then hits the store layer
-                //       and surfaces the raw `anyhow!("Node not found: …")` as
-                //       a `QueryFailed`. Both resolve by creating the row.
-                ns.create_node(core.clone()).await.map(|_| ())
+        Some(existing) => {
+            // NodeService::get_node synthesises a *virtual* date node for
+            // YYYY-MM-DD ids that haven't been persisted yet — content
+            // mirrors the id, version=1. If we let that match the stale-echo
+            // gate below the date page would never get written to local DB
+            // and any has_child relationship landing on it would fail with
+            // "Parent node not found". Detect the virtual marker and treat
+            // it as "row absent" for the gate.
+            let is_virtual_date = existing.node_type == "date" && existing.content == existing.id;
+
+            // Stale-echo gate: if local has already reached or passed the
+            // incoming cloud version, this notification is a round-trip of
+            // our own push (Layer 2 echo cache missed it under burst or
+            // out-of-order delivery) or a re-delivery from cloud. Applying
+            // it would re-bump local's version while leaving the content
+            // unchanged, desynchronising the frontend's OCC expected-version
+            // and causing the next user keystroke to fail. Short-circuit.
+            if !is_virtual_date && existing.version >= cloud_version {
+                tracing::debug!(
+                    node_id = %id,
+                    local_version = existing.version,
+                    cloud_version,
+                    "apply_remote: skip stale/echo upsert (local already at/beyond cloud version)"
+                );
+                return Ok(());
             }
-            Err(e) => Err(e),
-        },
+            match ns.update_node(id, existing.version, update()).await {
+                Ok(_) => Ok(()),
+                Err(e) if is_node_not_found_error(&e) => {
+                    // Two cases collapse here:
+                    //   (a) Row vanished between get + update — typed `NodeNotFound`.
+                    //   (b) `NodeService::get_node` returned a virtual date-page row
+                    //       (date ids `YYYY-MM-DD` are synthesized when not yet
+                    //       persisted), so `update_node` then hits the store layer
+                    //       and surfaces the raw `anyhow!("Node not found: …")` as
+                    //       a `QueryFailed`. Both resolve by creating the row.
+                    ns.create_node(core.clone()).await.map(|_| ())
+                }
+                Err(e) => Err(e),
+            }
+        }
         None => match ns.create_node(core.clone()).await {
             Ok(_) => Ok(()),
             Err(e) if is_already_exists_error(&e) => {
