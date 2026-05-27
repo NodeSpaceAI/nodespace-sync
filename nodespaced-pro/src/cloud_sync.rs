@@ -973,11 +973,7 @@ async fn apply_remote(
                             // spins in `insert_after_sibling_id` position
                             // verification (20-attempt retry loop) before
                             // bailing out.
-                            children
-                                .iter()
-                                .filter(|c| c.id != to)
-                                .last()
-                                .map(|c| c.id.clone())
+                            children.iter().rfind(|c| c.id != to).map(|c| c.id.clone())
                         }
                         Err(e) => {
                             warn!(
@@ -1131,8 +1127,7 @@ async fn apply_node_upsert(
             // and any has_child relationship landing on it would fail with
             // "Parent node not found". Detect the virtual marker and treat
             // it as "row absent" for the gate.
-            let is_virtual_date =
-                existing.node_type == "date" && existing.content == existing.id;
+            let is_virtual_date = existing.node_type == "date" && existing.content == existing.id;
 
             // Stale-echo gate: if local has already reached or passed the
             // incoming cloud version, this notification is a round-trip of
