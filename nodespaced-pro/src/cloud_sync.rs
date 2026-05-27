@@ -909,12 +909,52 @@ async fn apply_remote(
             let to = rel.to_key();
             match rel.rel_type.as_str() {
                 "has_child" => {
-                    if let Err(e) = ns.create_parent_edge(&to, &from, None).await {
+                    // Compute an explicit `insert_after` hint pointing at
+                    // the parent's current last child. Without this, the
+                    // pull-side passes `None` and `move_node` interprets
+                    // that as "insert at beginning" — receive-side bug
+                    // for nodespace-sync#77: bob's view of a child alice
+                    // just created landed at the *top* of the parent's
+                    // children list instead of where alice placed it.
+                    //
+                    // The cloud `relationship` row carries no `order`
+                    // field today (sync's `CloudWriter.relate_nodes`
+                    // writes only `rel_type`), so the receiving side has
+                    // no canonical ordering to mirror. Append-at-end is
+                    // the right pragmatic default: it preserves causal
+                    // order (the row arrived later than its siblings)
+                    // and keeps every legitimate `None = insert at
+                    // beginning` use case in `nodespace-core`
+                    // unaffected. Core's `create_parent_edge` keeps its
+                    // `None` semantic intact for the outliner's
+                    // Enter-at-position-0 UX.
+                    //
+                    // Errors from `get_children` are logged-and-swallowed
+                    // — without a hint we fall back to None, which is
+                    // strictly worse but still better than aborting the
+                    // entire pull replay. The reconciliation sweep
+                    // catches any positional drift.
+                    let insert_after = match ns.get_children(&from).await {
+                        Ok(children) => children.last().map(|c| c.id.clone()),
+                        Err(e) => {
+                            warn!(
+                                parent = %from,
+                                error = %e,
+                                "apply_remote: get_children failed; passing None hint (sibling may land at beginning of parent's list)"
+                            );
+                            None
+                        }
+                    };
+                    if let Err(e) = ns
+                        .create_parent_edge(&to, &from, insert_after.as_deref())
+                        .await
+                    {
                         // `create_parent_edge` is idempotent at the
-                        // store level (insert-or-update on the
-                        // unique edge); a NotFound on either node is
-                        // the only common failure here. Either way,
-                        // log and continue — a follow-up
+                        // service level (no-op when the edge already
+                        // exists with no explicit hint, per
+                        // NodeSpaceAI/nodespace-core#1214). A NotFound
+                        // on either node is the common failure here.
+                        // Either way, log and continue — a follow-up
                         // reconciliation sweep can repair gaps.
                         error!(
                             from = %from,
