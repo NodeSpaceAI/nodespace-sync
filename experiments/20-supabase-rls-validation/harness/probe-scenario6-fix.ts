@@ -79,7 +79,7 @@ async function main() {
   log("\nVerifying function signature...");
   const { data: fnCheck, error: fnErr } = await admin.rpc("user_can_access_node", {
     node_id: DEEP_NODE,
-    user_id: "00000000-0000-0000-0000-000000000000",
+    for_user_id: "00000000-0000-0000-0000-000000000000",
   });
   log(`  user_can_access_node(deep_node, null_user): ${fnErr ? `ERROR: ${fnErr.message}` : fnCheck}`);
   if (fnErr) {

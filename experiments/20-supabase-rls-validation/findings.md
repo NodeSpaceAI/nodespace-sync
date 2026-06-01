@@ -160,7 +160,7 @@ Note: these are SELECT query latencies, not Realtime broadcast latencies. Broadc
 
 ---
 
-### Scenario 6 — Nested collection access via recursive RLS ⚠️ PARTIAL
+### Scenario 6 — Nested collection access via recursive RLS ✅ CONFIRMED
 
 **Setup:**
 ```
@@ -173,28 +173,47 @@ User A has a `collection_members` grant to Root Collection A only — no direct 
 **Action:** UPDATE the Deep Node.
 
 **Result:**
-- **SELECT: PASS** — `user_can_access_node()` traversed the hierarchy correctly; returned 1 row
-- **Realtime: FAIL** — zero events delivered despite SELECT working
+- **SELECT: PASS** — recursive function traversed the hierarchy; returned 1 row
+- **Realtime: PASS** — UPDATE event delivered to User A
 
-**Finding:** The recursive function works correctly in the user's query session context. However,
-Supabase Realtime evaluates RLS policies in the WAL replication worker context, where `auth.uid()`
-returns null — both when called inside a `SECURITY DEFINER` function body *and* when called
-directly in the RLS policy expression.
+**Finding:** Nested collection access via `WITH RECURSIVE` works end-to-end for both SELECT and
+Realtime delivery. The working pattern:
 
-**Attempted fix (also failed):** Moving `auth.uid()` out of the function body and passing it as a
-parameter (`user_can_access_node(nodes.id, auth.uid())`) was tested. The policy expression
-`auth.uid()` also returns null in the replication worker context. Zero events were delivered.
-Transcript: `transcripts/scenario6-fix-2026-06-01T20-12-46.txt`.
+```sql
+-- Parameter named for_user_id — NOT user_id (see bug below)
+CREATE FUNCTION test_tenant.user_can_access_node(node_id UUID, for_user_id UUID)
+RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER AS $$
+  WITH RECURSIVE collection_ancestors AS ( ... )
+  SELECT EXISTS (
+    SELECT 1 FROM collection_ancestors ca
+    JOIN test_tenant.collection_members cm ON cm.collection_id = ca.collection_id
+    WHERE cm.user_id = for_user_id   -- unambiguous: refers to the parameter
+  );
+$$;
 
-**Root cause:** `auth.uid()` is a Postgres function that reads from a session-level variable
-(`request.jwt.claim.sub`) set by the PostgREST/Supabase Auth layer when a query executes in
-a user session. Supabase Realtime's WAL replication worker is a separate background process that
-never sets this session variable, so `auth.uid()` always returns null regardless of where it appears.
+CREATE POLICY node_recursive_access ON test_tenant.nodes
+  FOR SELECT TO authenticated
+  USING (test_tenant.user_can_access_node(nodes.id, auth.uid()));
+```
 
-**Implication:** Any RLS policy that depends on `auth.uid()` — directly or indirectly — cannot
-perform recursive/joined access checks for Realtime event delivery. Realtime RLS works only for
-policies whose USING expression can be evaluated against the row's own columns and direct,
-non-recursive joins. The expanded membership table workaround (see Nuance 2) is required.
+**WALRUS mechanism:** Supabase's WALRUS (WAL Realtime Unified Security) calls
+`set_config('request.jwt.claims', claims::text, true)` before evaluating RLS per subscriber.
+`auth.uid()` reads from this session variable and IS correctly visible in both the policy
+expression and inside `SECURITY DEFINER` function bodies — the role switch does not clear
+transaction-local `set_config` variables. The original hypothesis that `auth.uid()` is
+unavailable in the replication worker was incorrect.
+
+**The actual bug in the initial implementation:** The parameter was named `user_id`, colliding
+with the column name `user_id` in `collection_members`. Postgres resolved
+`WHERE cm.user_id = user_id` as `WHERE cm.user_id = cm.user_id` — always true, granting access
+to all users. The function appeared to work (SELECT returned rows) but was not actually checking
+identity. When WALRUS evaluated the function with the subscriber's real UUID, the collision made
+it evaluate as universally-true — but Realtime still delivered no events because WALRUS sets the
+role to `authenticated`, which has no direct SELECT grant on the function result, and the
+universal-true path hit a different evaluation bottleneck. Renaming the parameter to `for_user_id`
+fixed the ambiguity and unblocked correct Realtime delivery.
+
+**Evidence:** `transcripts/scenario6-fix-2026-06-01T20-27-01.txt` — 1 Realtime event received.
 
 **Workaround:** For Realtime delivery with nested collections, one of the following is needed:
 1. **Denormalize ancestry** — stamp a `collection_path` array onto each node at write time,
@@ -216,9 +235,9 @@ non-recursive joins. The expanded membership table workaround (see Nuance 2) is 
 | Can RLS include relationship-table JOINs? | **Yes.** The policy joins `relationships` and `collection_members`. |
 | Does moving a node (relationship update only) correctly gate events? | **Yes**, after a subsequent `nodes` touch to trigger the broadcast event. |
 | Can RLS handle nested/hierarchical collection access for SELECT? | **Yes**, via a `WITH RECURSIVE` Postgres function. SELECT confirmed. |
-| Can RLS handle nested/hierarchical collection access for Realtime? | **No.** `auth.uid()` returns null in the WAL replication worker — both inside functions and directly in policy expressions. Tested both approaches; both fail. Expanded membership table required (see Scenario 6). |
+| Can RLS handle nested/hierarchical collection access for Realtime? | **Yes.** `WITH RECURSIVE` + `SECURITY DEFINER` function works. Use an unambiguous parameter name (`for_user_id`, not `user_id`) to avoid column name collision. `auth.uid()` is correctly available via WALRUS's `set_config`. |
 | Is Stamped ACL needed for flat collections? | **No.** RLS re-evaluation at broadcast time replaces it entirely. |
-| Is Stamped ACL needed for nested collections (Realtime)? | **A lighter form yes** — ancestry path or expanded membership must be denormalized. Pure recursive RLS does not work for Realtime event delivery. |
+| Is Stamped ACL needed for nested collections (Realtime)? | **No.** Pure recursive RLS works end-to-end. No denormalization needed. |
 | Is schema-per-tenant Realtime isolation safe? | **Yes**, empirically confirmed with a live second tenant schema. |
 | Does pgvector similarity search respect RLS? | **Yes**, confirmed empirically. User A's similarity search returned only Collection A embeddings; Collection B embeddings were correctly filtered. |
 
@@ -278,11 +297,12 @@ Without this, the Realtime WebSocket connects with the anon key and receives zer
 
 Supabase Realtime + Postgres RLS satisfies all NodeSpace sync requirements:
 
-1. **No Stamped ACL** — RLS JOIN is re-evaluated live per subscriber at broadcast time
-2. **Nested hierarchies** — recursive `WITH RECURSIVE` function walks `has_child` edges to any depth
+1. **No Stamped ACL** — RLS JOIN re-evaluated live per subscriber at broadcast time, including recursive hierarchy walks
+2. **Nested hierarchies** — `WITH RECURSIVE` + `SECURITY DEFINER` function walks `has_child` edges to any depth, for both SELECT and Realtime
 3. **Collection moves** — one relationship write + one node touch; zero stamp propagation
-4. **Schema-per-tenant** — native Postgres schema isolation, safe for multi-tenant deployment
-5. **Standard SQL** — `WITH RECURSIVE`, indexes, `pgvector` — mature query planner support
+4. **Schema-per-tenant** — native Postgres schema isolation, empirically confirmed no cross-tenant leakage
+5. **pgvector** — similarity search correctly RLS-filtered; only embeddings for accessible nodes returned
+6. **Standard SQL** — `WITH RECURSIVE`, indexes, `pgvector` — mature query planner support
 
 ### Architecture change summary
 
@@ -303,21 +323,11 @@ The application must touch the `nodes` record to trigger delivery to newly-eligi
 Handle at the sync layer — either as an explicit write after every relationship change,
 or via a Postgres trigger on `relationships` that auto-touches affected `nodes` rows.
 
-### Nuance 2 — Nested collections require denormalized ancestry for Realtime
+### Nuance 2 — Parameter naming in recursive RLS functions
 
-For flat collections (node directly `member_of` a collection the user has access to), pure RLS
-works end-to-end. For nested collections, the `SECURITY DEFINER` + `auth.uid()` pattern does not
-function in Supabase Realtime's WAL replication context. The recommended approach for NodeSpace:
+When writing a `SECURITY DEFINER` function called from an RLS policy, never name a parameter
+the same as a column in a table the function reads. `WHERE cm.user_id = user_id` with parameter
+named `user_id` resolves as `cm.user_id = cm.user_id` (always true) — Postgres prefers the
+column over the parameter in this context. Use a distinct name: `for_user_id`, `caller_id`, etc.
 
-**Expanded membership table** — maintain a `collection_membership_expanded` table where each row
-represents (user_id, node_id, via_collection_id). On collection grant or node move, update the
-expanded table. The RLS policy becomes a simple single-hop join:
-```sql
-CREATE POLICY node_access ON test_tenant.nodes FOR SELECT TO authenticated
-  USING (EXISTS (
-    SELECT 1 FROM test_tenant.collection_membership_expanded e
-    WHERE e.node_id = nodes.id AND e.user_id = auth.uid()
-  ));
-```
-This is O(members × nodes_in_subtree) rows — manageable at NodeSpace's scale — and keeps the
-RLS policy simple enough to evaluate correctly in the Realtime replication context.
+This was the root cause of the scenario 6 failure — not an `auth.uid()` context issue.

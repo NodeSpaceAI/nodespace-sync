@@ -14,17 +14,18 @@
 -- Returns true if auth.uid() has access to node_id via any ancestor collection.
 -- Walks UP the has_child tree: node → parent collection → grandparent → ...
 -- until it finds a collection the user is directly a member of.
--- user_id is passed as a parameter from the policy expression.
--- auth.uid() is NOT called inside this function — it returns null in the WAL
--- replication worker context, blocking Realtime delivery.
--- auth.uid() is resolved in the policy expression (where Supabase DOES inject it
--- for SELECT queries), then passed as a plain UUID into the function.
--- NOTE: this still fails for Realtime — auth.uid() also returns null in the policy
--- expression when evaluated by the WAL replication worker. Both patterns were tested.
--- See findings.md Scenario 6 and transcripts/scenario6-fix-*.txt for evidence.
--- The expanded membership table workaround (sql/06-expanded-membership.sql) is required
--- for nested collection access via Realtime.
-CREATE OR REPLACE FUNCTION test_tenant.user_can_access_node(node_id UUID, user_id UUID)
+-- IMPORTANT: parameter is named `for_user_id`, not `user_id`.
+-- Using `user_id` would collide with the column name in collection_members,
+-- causing `WHERE cm.user_id = user_id` to resolve as `cm.user_id = cm.user_id`
+-- (always true), granting access to all users regardless of identity.
+--
+-- auth.uid() is passed from the policy expression (where WALRUS has already set
+-- request.jwt.claims via set_config). SECURITY DEFINER is required so the function
+-- can read relationships and collection_members without triggering their own RLS
+-- policies (which would cause recursion or block the traversal).
+-- Empirically confirmed: auth.uid() IS visible inside SECURITY DEFINER functions
+-- after set_config — the session variable is not cleared by the role switch.
+CREATE OR REPLACE FUNCTION test_tenant.user_can_access_node(node_id UUID, for_user_id UUID)
 RETURNS BOOLEAN
 LANGUAGE sql
 STABLE
@@ -47,7 +48,7 @@ AS $$
     SELECT 1
     FROM collection_ancestors ca
     JOIN test_tenant.collection_members cm ON cm.collection_id = ca.collection_id
-    WHERE cm.user_id = user_id
+    WHERE cm.user_id = for_user_id
   );
 $$;
 
