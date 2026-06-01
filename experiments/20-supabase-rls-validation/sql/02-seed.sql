@@ -1,7 +1,7 @@
 -- #20 — Seed data for Supabase RLS validation experiment
--- Creates two collections (A and B), nodes in each, and two test users.
--- User IDs are passed in as parameters from the harness after creating auth users.
--- This script uses placeholders that the harness will substitute.
+-- Creates two collections (A and B), nodes in each, and a movable node.
+-- collection_members rows (user → collection grants) are inserted at runtime
+-- by the harness after creating auth users — they are not part of this seed.
 
 -- Collections
 INSERT INTO test_tenant.nodes (id, node_type, content) VALUES

@@ -42,8 +42,8 @@ experiments/20-supabase-rls-validation/
 
 ```bash
 cd experiments/20-supabase-rls-validation/harness
-npm install
-npm run run
+bun install
+bun run run
 ```
 
 Transcript is written to `transcripts/run-<timestamp>.txt`.

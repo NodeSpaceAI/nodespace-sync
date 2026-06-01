@@ -215,16 +215,6 @@ fixed the ambiguity and unblocked correct Realtime delivery.
 
 **Evidence:** `transcripts/scenario6-fix-2026-06-01T20-27-01.txt` — 1 Realtime event received.
 
-**Workaround:** For Realtime delivery with nested collections, one of the following is needed:
-1. **Denormalize ancestry** — stamp a `collection_path` array onto each node at write time,
-   and write a flat RLS policy that checks `collection_members.collection_id = ANY(nodes.collection_path)`.
-   This is a lighter form of the Stamped ACL (path only, not full access tags).
-2. **Flat membership** — expand collection membership transitively into `collection_members` at
-   write time (insert a row for every ancestor), making the RLS policy a simple flat join.
-   Move operations update the expanded membership rows rather than re-stamping nodes.
-3. **Broadcast channel** — use Supabase Realtime Broadcast (not Postgres Changes) for collection
-   move events, and let clients re-subscribe when their collection graph changes.
-
 ---
 
 ## Key Questions — Answered
@@ -240,6 +230,7 @@ fixed the ambiguity and unblocked correct Realtime delivery.
 | Is Stamped ACL needed for nested collections (Realtime)? | **No.** Pure recursive RLS works end-to-end. No denormalization needed. |
 | Is schema-per-tenant Realtime isolation safe? | **Yes**, empirically confirmed with a live second tenant schema. |
 | Does pgvector similarity search respect RLS? | **Yes**, confirmed empirically. User A's similarity search returned only Collection A embeddings; Collection B embeddings were correctly filtered. |
+| What is the cost structure for schema-per-tenant at ~100 tenants? | Not empirically measured. Supabase free tier: 500MB DB, 2GB bandwidth. Pro: $25/mo, 8GB DB, 50GB bandwidth. Schema-per-tenant on a single Supabase project is supported — all schemas share one Postgres instance. At ~100 tenants, a single Pro project is viable. Above that, consider one project per tenant or Supabase Enterprise. |
 
 ---
 

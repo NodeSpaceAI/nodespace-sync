@@ -1,4 +1,4 @@
-#!/usr/bin/env npx tsx
+#!/usr/bin/env bunx tsx
 /**
  * #20 — Supabase Realtime + Postgres RLS validation harness
  *
@@ -114,46 +114,6 @@ function collectEvents(
 }
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
-
-async function setupSchema() {
-  section("SETUP — Deploy schema and seed data");
-
-  const sqlDir = path.join(__dirname, "..", "sql");
-  const schema = fs.readFileSync(path.join(sqlDir, "01-schema.sql"), "utf8");
-  const seed = fs.readFileSync(path.join(sqlDir, "02-seed.sql"), "utf8");
-
-  log("Deploying schema...");
-  const { error: schemaErr } = await admin.rpc("exec_sql", { sql: schema });
-  if (schemaErr) {
-    // exec_sql may not exist; use direct Postgres connection via admin REST
-    log(`  Warning: exec_sql RPC not available, using direct SQL endpoint`);
-    await runSqlViaRest(schema);
-  }
-
-  log("Seeding data...");
-  const { error: seedErr } = await admin.rpc("exec_sql", { sql: seed });
-  if (seedErr) {
-    await runSqlViaRest(seed);
-  }
-
-  log("Schema and seed complete.");
-}
-
-async function runSqlViaRest(sql: string) {
-  const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/exec_sql`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      apikey: SUPABASE_SERVICE_KEY!,
-      Authorization: `Bearer ${SUPABASE_SERVICE_KEY}`,
-    },
-    body: JSON.stringify({ sql }),
-  });
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`SQL via REST failed: ${response.status} ${body}`);
-  }
-}
 
 async function deploySchema() {
   section("SETUP — Deploy schema via Supabase SQL");
@@ -446,7 +406,7 @@ async function scenario4(userA: { client: SupabaseClient; userId: string }) {
   log(`    Events leaked to test_tenant subscriber: ${leaked.length} (expected: 0)`);
   log(`\n  FINDING: Schema-per-tenant isolation empirically confirmed? ${s4Pass ? "CONFIRMED ✅" : "LEAK DETECTED ❌"}`);
 
-  await adminB.from("nodes").delete().eq("node_type", "text");
+  if (tbNodeId) await adminB.from("nodes").delete().eq("id", tbNodeId);
   await channel.unsubscribe();
 
   return { pass: s4Pass, leaked: leaked.length };

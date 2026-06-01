@@ -125,6 +125,14 @@ CREATE POLICY embedding_access ON test_tenant.embeddings
     )
   );
 
+-- ── REPLICA IDENTITY FULL ─────────────────────────────────────────────────────
+-- Required for RLS to evaluate correctly on UPDATE/DELETE Realtime events.
+-- Without FULL, the WAL carries only the PK — RLS policies that read other columns
+-- (including those in SECURITY DEFINER functions) may not evaluate correctly.
+ALTER TABLE test_tenant.nodes REPLICA IDENTITY FULL;
+ALTER TABLE test_tenant.relationships REPLICA IDENTITY FULL;
+ALTER TABLE test_tenant.embeddings REPLICA IDENTITY FULL;
+
 -- ── Enable Realtime on relevant tables ───────────────────────────────────────
 -- Supabase Realtime requires tables to be added to the publication
 ALTER PUBLICATION supabase_realtime ADD TABLE test_tenant.nodes;
