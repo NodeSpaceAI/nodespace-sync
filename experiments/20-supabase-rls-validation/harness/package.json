@@ -1,0 +1,16 @@
+{
+  "name": "exp-20-supabase-rls-validation",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "run": "tsx run.ts",
+    "run:100k": "SCALE=100k tsx run.ts"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.46.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
