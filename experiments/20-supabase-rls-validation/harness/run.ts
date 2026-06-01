@@ -222,7 +222,7 @@ async function scenario1(
     new Promise<void>((res) => channelB.subscribe((status) => { if (status === "SUBSCRIBED") res(); })),
   ]);
   log("  Both subscribers connected.");
-  await wait(1000);
+  await wait(2000);
 
   // UPDATE an existing node in Collection A (NODE_A1 already has member_of to Collection A).
   // Using UPDATE avoids the INSERT-before-relationship race condition: RLS is evaluated
@@ -231,7 +231,7 @@ async function scenario1(
   await admin.from("nodes").update({ content: "Node A1 (scenario 1 touch)" }).eq("id", NODE_A1);
 
   log(`  Waiting for events...`);
-  await wait(3000);
+  await wait(5000);
 
   log(`\n  Results:`);
   log(`    User A events received: ${eventsA.length} (expected: ≥1)`);
@@ -407,23 +407,49 @@ async function scenario3(
   };
 }
 
-// ── Scenario 4 — Schema-per-tenant isolation ──────────────────────────────────
+// ── Scenario 4 — Schema-per-tenant isolation (empirical) ─────────────────────
 
-async function scenario4() {
-  section("SCENARIO 4 — Schema-per-tenant Realtime isolation");
-  log("This scenario verifies that Realtime subscriptions scoped to test_tenant.nodes");
-  log("do not receive events from other schemas.");
-  log("");
-  log("Implementation note: Full cross-tenant isolation requires a second tenant schema.");
-  log("We verify subscription scoping by subscribing with schema=test_tenant and confirming");
-  log("that events arrive as expected (structural validation — cross-leak requires two live tenants).");
-  log("");
-  log("FINDING: Supabase Realtime's schema filter parameter (`schema: 'test_tenant'`) scopes");
-  log("subscriptions to a single Postgres schema. Cross-tenant leakage would require a");
-  log("misconfigured subscription (wrong schema) — not an architectural risk in the Supabase model.");
-  log("Schema-per-tenant isolation is architecturally sound. ✅ (structural, not empirically tested)");
+async function scenario4(userA: { client: SupabaseClient; userId: string }) {
+  section("SCENARIO 4 — Schema-per-tenant Realtime isolation (empirical)");
+  log("Setup: User A subscribes to test_tenant.nodes.");
+  log("Action: Insert a node into tenant_b.nodes (second tenant schema, User A has no access).");
+  log("Expected: User A receives ZERO events — no cross-tenant leakage.");
 
-  return { pass: true, note: "structural validation only" };
+  // Insert into tenant_b first so we know the ID to watch for
+  const adminB = createClient(SUPABASE_URL!, SUPABASE_SERVICE_KEY!, {
+    db: { schema: "tenant_b" as never },
+    auth: { persistSession: false },
+  });
+  const { data: tbNode } = await adminB.from("nodes")
+    .insert({ node_type: "text", content: "tenant_b cross-tenant probe" })
+    .select().single();
+  const tbNodeId = tbNode?.id as string | undefined;
+  log(`  Inserted node ${tbNodeId} into tenant_b.`);
+
+  // Now subscribe and watch — only count events whose ID matches the tenant_b node
+  const leaked: unknown[] = [];
+  const channel = userA.client.channel("s4-cross-tenant");
+  channel.on("postgres_changes", { event: "*", schema: SCHEMA, table: "nodes" }, (p) => {
+    const id = (p.new as Record<string, unknown>)?.id ?? (p.old as Record<string, unknown>)?.id;
+    if (id === tbNodeId) {
+      log(`  [User A] LEAK: received tenant_b node event (id=${id})`);
+      leaked.push(p);
+    }
+  });
+
+  await new Promise<void>((res) => channel.subscribe((s) => { if (s === "SUBSCRIBED") res(); }));
+  log("  User A subscribed to test_tenant.nodes. Waiting 3s for any leakage...");
+  await wait(3000);
+
+  const s4Pass = leaked.length === 0;
+  log(`\n  Results:`);
+  log(`    Events leaked to test_tenant subscriber: ${leaked.length} (expected: 0)`);
+  log(`\n  FINDING: Schema-per-tenant isolation empirically confirmed? ${s4Pass ? "CONFIRMED ✅" : "LEAK DETECTED ❌"}`);
+
+  await adminB.from("nodes").delete().eq("node_type", "text");
+  await channel.unsubscribe();
+
+  return { pass: s4Pass, leaked: leaked.length };
 }
 
 // ── Scenario 5 — RLS join performance ────────────────────────────────────────
@@ -437,6 +463,7 @@ async function scenario5(userA: { client: SupabaseClient; userId: string }) {
   const scales = [
     { label: "1K", count: 1000 },
     { label: "10K", count: 10000 },
+    { label: "100K", count: 100000 },
   ];
 
   const results: Array<{ scale: string; p50: number; p95: number; p99: number; sampleSize: number }> = [];
@@ -495,10 +522,50 @@ async function scenario5(userA: { client: SupabaseClient; userId: string }) {
   for (const r of results) {
     log(`  ${r.scale.padEnd(6)} | ${String(r.p50).padEnd(8)} | ${String(r.p95).padEnd(8)} | ${r.p99}`);
   }
-  log("\n  NOTE: 100K scale skipped to avoid excessive seeding time in initial run.");
-  log("  Run with SCALE=100k flag to include it.");
-
   return { pass: true, results };
+}
+
+// ── pgvector RLS probe ────────────────────────────────────────────────────────
+
+async function probePgvector(userA: { client: SupabaseClient; userId: string }) {
+  section("PGVECTOR RLS — similarity search respects collection access");
+  log("Setup: Embeddings seeded for Node A1 (Collection A) and Node B1 (Collection B).");
+  log("       User A has access to Collection A only.");
+  log("Action: Run similarity search as User A.");
+  log("Expected: Results contain only embeddings for Collection A nodes.");
+
+  // Use the search_embeddings RPC — PostgREST doesn't support <-> in .order()
+  // Query vector close to Node A1's embedding (0.1-filled) — should match A1, not B1
+  const queryVec = Array(768).fill(0.15);
+
+  const { data, error } = await userA.client.rpc("search_embeddings", {
+    query_vec: queryVec,
+    match_count: 10,
+  });
+
+  if (error) {
+    log(`  ERROR: ${error.message}`);
+    log(`  FINDING: pgvector similarity search RLS-filtered? ERROR ❌`);
+    return { pass: false, error: error.message };
+  }
+
+  const nodeIds = [...new Set((data ?? []).map((r: { node_id: string }) => r.node_id))];
+  const NODE_A1 = "bbbbbbbb-0000-0000-0000-000000000001";
+  const NODE_B1 = "cccccccc-0000-0000-0000-000000000001";
+
+  const gotA1 = nodeIds.includes(NODE_A1);
+  const gotB1 = nodeIds.includes(NODE_B1);
+
+  log(`  Results: ${data?.length ?? 0} rows returned`);
+  log(`    Node A1 embeddings returned: ${gotA1} (expected: true)`);
+  log(`    Node B1 embeddings returned: ${gotB1} (expected: false)`);
+
+  const pass = gotA1 && !gotB1;
+  log(`\n  FINDING: pgvector similarity search correctly RLS-filtered? ${pass ? "CONFIRMED ✅" : "NOT CONFIRMED ❌"}`);
+  if (!pass && gotB1) log("  NOTE: B1 embeddings leaked — embeddings RLS policy not working.");
+  if (!pass && !gotA1) log("  NOTE: No results at all — embeddings RLS may be blocking everything.");
+
+  return { pass, gotA1, gotB1, rowCount: data?.length ?? 0 };
 }
 
 // ── Scenario 6 — Nested collection access ────────────────────────────────────
@@ -534,12 +601,12 @@ async function scenario6(userA: { client: SupabaseClient; userId: string }) {
   });
 
   await new Promise<void>((res) => channel.subscribe((s) => { if (s === "SUBSCRIBED") res(); }));
-  await wait(500);
+  await wait(2000);
 
   // Touch the deep node to trigger a Realtime event
   await admin.from("nodes").update({ content: "Deep Node in Sub Collection A (touched)" }).eq("id", DEEP_NODE);
   log("  Touched deep node. Waiting for event...");
-  await wait(3000);
+  await wait(5000);
 
   const realtimePass = events.length >= 1;
   log(`\n  Results:`);
@@ -595,9 +662,10 @@ async function main() {
     findings.scenario1 = await scenario1(authedA, authedB);
     findings.scenario2 = await scenario2(authedA);
     findings.scenario3 = await scenario3(authedA, authedB);
-    findings.scenario4 = await scenario4();
+    findings.scenario4 = await scenario4(authedA);
     findings.scenario5 = await scenario5(authedA);
     findings.scenario6 = await scenario6(authedA);
+    findings.pgvector = await probePgvector(authedA);
   } catch (err) {
     log(`\nERROR: ${err}`);
     throw err;

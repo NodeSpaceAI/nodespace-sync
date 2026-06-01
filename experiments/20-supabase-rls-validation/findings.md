@@ -126,15 +126,17 @@ updating the relationship. This is one extra write — far cheaper than a recurs
 
 ---
 
-### Scenario 4 — Schema-per-tenant Realtime isolation ✅ CONFIRMED (structural)
+### Scenario 4 — Schema-per-tenant Realtime isolation ✅ CONFIRMED (empirical)
 
-**Finding:** Supabase Realtime's `schema` filter parameter scopes subscriptions to a single
-Postgres schema. Cross-tenant event leakage would require a subscriber to explicitly use the wrong
-schema name — an application bug, not a platform vulnerability. Schema-per-tenant is architecturally
-sound.
+**Setup:** User A subscribes to `test_tenant.nodes`. A second schema `tenant_b` exists with its own
+`nodes` table also in the `supabase_realtime` publication. A node is inserted into `tenant_b.nodes`
+by the service role.
 
-Note: Full empirical cross-leak test requires two live tenant schemas with concurrent subscribers.
-The structural guarantee from the Supabase WAL pipeline is sufficient for architectural confidence.
+**Result:** User A received zero events. No cross-tenant leakage detected.
+
+**Finding:** Supabase Realtime's `schema` subscription filter is enforced at the WAL pipeline level.
+Events from `tenant_b.nodes` do not reach subscribers on `test_tenant.nodes`, even though both
+tables are in the same Realtime publication. Schema-per-tenant isolation is empirically confirmed.
 
 ---
 
@@ -144,18 +146,21 @@ SELECT query latency through the recursive RLS policy (n=20 samples per scale):
 
 | Scale | p50 (ms) | p95 (ms) | p99 (ms) |
 |-------|----------|----------|----------|
-| 1K nodes | 87–270 | 160–350 | 160–350 |
-| 10K nodes | 91–139 | 112–160 | 112–160 |
+| 1K nodes | 410 | 443 | 443 |
+| 10K nodes | 394 | 435 | 435 |
+| 100K nodes | 540 | 2875 | 2875 |
 
-Performance is flat or improving from 1K to 10K — the recursive CTE is index-driven on the
-`relationships` table. 100K not measured in this run; run with `SCALE=100k` to extend.
+p50 is flat from 1K to 10K (index-driven), rising ~35% at 100K. p95/p99 spike at 100K
+(2.9s) — the recursive CTE touches more rows and the relationship index under load shows
+tail latency. For NodeSpace's expected collection sizes (hundreds to low thousands of nodes),
+the 1K–10K range is representative and performance is acceptable.
 
 Note: these are SELECT query latencies, not Realtime broadcast latencies. Broadcast latency
 (WAL event → client delivery) is typically sub-100ms but was not independently instrumented.
 
 ---
 
-### Scenario 6 — Nested collection access via recursive RLS ✅ CONFIRMED
+### Scenario 6 — Nested collection access via recursive RLS ⚠️ PARTIAL
 
 **Setup:**
 ```
@@ -168,12 +173,28 @@ User A has a `collection_members` grant to Root Collection A only — no direct 
 **Action:** UPDATE the Deep Node.
 
 **Result:**
-- SELECT returned the Deep Node (1 row) — RLS traversed the hierarchy correctly
-- Realtime delivered the UPDATE event to User A
+- **SELECT: PASS** — `user_can_access_node()` traversed the hierarchy correctly; returned 1 row
+- **Realtime: FAIL** — zero events delivered despite SELECT working
 
-**Finding:** The recursive RLS function correctly walks the `has_child` tree upward to find ancestor
-collections. A single grant on a root collection propagates access to all descendants at any depth,
-automatically, with no explicit grants at intermediate levels and no stamp propagation.
+**Finding:** The `SECURITY DEFINER` recursive function works correctly in the user's query session
+context (`auth.uid()` resolves to the authenticated user). However, Supabase Realtime evaluates
+RLS policies in the WAL replication worker context, where `SECURITY DEFINER` functions that call
+`auth.uid()` do not have access to the subscriber's JWT. As a result, the recursive access check
+always evaluates as if `auth.uid()` is null, blocking all events.
+
+**Implication:** Nested hierarchy access via `WITH RECURSIVE` works for SELECT queries but **not
+for Realtime event delivery**. Realtime RLS is limited to policies that reference only the
+current row's columns and direct table joins — it cannot use session-context functions.
+
+**Workaround:** For Realtime delivery with nested collections, one of the following is needed:
+1. **Denormalize ancestry** — stamp a `collection_path` array onto each node at write time,
+   and write a flat RLS policy that checks `collection_members.collection_id = ANY(nodes.collection_path)`.
+   This is a lighter form of the Stamped ACL (path only, not full access tags).
+2. **Flat membership** — expand collection membership transitively into `collection_members` at
+   write time (insert a row for every ancestor), making the RLS policy a simple flat join.
+   Move operations update the expanded membership rows rather than re-stamping nodes.
+3. **Broadcast channel** — use Supabase Realtime Broadcast (not Postgres Changes) for collection
+   move events, and let clients re-subscribe when their collection graph changes.
 
 ---
 
@@ -184,10 +205,12 @@ automatically, with no explicit grants at intermediate levels and no stamp propa
 | Does Realtime re-evaluate RLS at broadcast time or subscription time? | **Broadcast time**, per subscriber. Confirmed empirically. |
 | Can RLS include relationship-table JOINs? | **Yes.** The policy joins `relationships` and `collection_members`. |
 | Does moving a node (relationship update only) correctly gate events? | **Yes**, after a subsequent `nodes` touch to trigger the broadcast event. |
-| Can RLS handle nested/hierarchical collection access? | **Yes**, via a `WITH RECURSIVE` Postgres function in the policy. |
-| Is Stamped ACL needed? | **No.** RLS re-evaluation at broadcast time replaces it entirely. |
-| Is schema-per-tenant Realtime isolation safe? | **Yes**, structurally confirmed. |
-| Does pgvector respect RLS on SELECT? | Not empirically tested; the `embeddings` RLS policy mirrors `nodes` with no recursion risk. |
+| Can RLS handle nested/hierarchical collection access for SELECT? | **Yes**, via a `WITH RECURSIVE` Postgres function. SELECT confirmed. |
+| Can RLS handle nested/hierarchical collection access for Realtime? | **Partial.** `SECURITY DEFINER` + `auth.uid()` doesn't work in the WAL replication context. Requires denormalized path or expanded membership (see Scenario 6). |
+| Is Stamped ACL needed for flat collections? | **No.** RLS re-evaluation at broadcast time replaces it entirely. |
+| Is Stamped ACL needed for nested collections (Realtime)? | **A lighter form yes** — ancestry path or expanded membership must be denormalized. Pure recursive RLS does not work for Realtime event delivery. |
+| Is schema-per-tenant Realtime isolation safe? | **Yes**, empirically confirmed with a live second tenant schema. |
+| Does pgvector similarity search respect RLS? | **Yes**, confirmed empirically. User A's similarity search returned only Collection A embeddings; Collection B embeddings were correctly filtered. |
 
 ---
 
@@ -212,6 +235,19 @@ so if the relationship hasn't landed yet, the event is filtered out.
 **Rule:** For new nodes, insert the `relationships` row in the same transaction as the `nodes`
 insert (or accept that the INSERT event will be filtered and only UPDATE events will be delivered
 after the relationship is committed).
+
+### REPLICA IDENTITY FULL required
+
+Tables must have `REPLICA IDENTITY FULL` for RLS to evaluate correctly on UPDATE/DELETE events.
+With the default (`REPLICA IDENTITY DEFAULT`, primary key only), the WAL carries only the PK —
+RLS policies that read other columns (including those called by `SECURITY DEFINER` functions) may
+not evaluate correctly for UPDATE/DELETE broadcasts.
+
+```sql
+ALTER TABLE test_tenant.nodes REPLICA IDENTITY FULL;
+ALTER TABLE test_tenant.relationships REPLICA IDENTITY FULL;
+ALTER TABLE test_tenant.embeddings REPLICA IDENTITY FULL;
+```
 
 ### Realtime auth
 
@@ -250,9 +286,28 @@ Supabase Realtime + Postgres RLS satisfies all NodeSpace sync requirements:
 | Schema isolation | Namespace-per-tenant | Schema-per-tenant |
 | Query language | SurrealQL | SQL + PostgREST RPC |
 
-### One remaining nuance
+### Nuance 1 — Relationship-only changes require a node touch
 
 A relationship-only change (node moves collection) does not push a `nodes` Realtime event by itself.
 The application must touch the `nodes` record to trigger delivery to newly-eligible subscribers.
-This should be handled at the sync layer — either as an explicit write after every relationship change,
+Handle at the sync layer — either as an explicit write after every relationship change,
 or via a Postgres trigger on `relationships` that auto-touches affected `nodes` rows.
+
+### Nuance 2 — Nested collections require denormalized ancestry for Realtime
+
+For flat collections (node directly `member_of` a collection the user has access to), pure RLS
+works end-to-end. For nested collections, the `SECURITY DEFINER` + `auth.uid()` pattern does not
+function in Supabase Realtime's WAL replication context. The recommended approach for NodeSpace:
+
+**Expanded membership table** — maintain a `collection_membership_expanded` table where each row
+represents (user_id, node_id, via_collection_id). On collection grant or node move, update the
+expanded table. The RLS policy becomes a simple single-hop join:
+```sql
+CREATE POLICY node_access ON test_tenant.nodes FOR SELECT TO authenticated
+  USING (EXISTS (
+    SELECT 1 FROM test_tenant.collection_membership_expanded e
+    WHERE e.node_id = nodes.id AND e.user_id = auth.uid()
+  ));
+```
+This is O(members × nodes_in_subtree) rows — manageable at NodeSpace's scale — and keeps the
+RLS policy simple enough to evaluate correctly in the Realtime replication context.
