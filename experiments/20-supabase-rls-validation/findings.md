@@ -176,15 +176,25 @@ User A has a `collection_members` grant to Root Collection A only — no direct 
 - **SELECT: PASS** — `user_can_access_node()` traversed the hierarchy correctly; returned 1 row
 - **Realtime: FAIL** — zero events delivered despite SELECT working
 
-**Finding:** The `SECURITY DEFINER` recursive function works correctly in the user's query session
-context (`auth.uid()` resolves to the authenticated user). However, Supabase Realtime evaluates
-RLS policies in the WAL replication worker context, where `SECURITY DEFINER` functions that call
-`auth.uid()` do not have access to the subscriber's JWT. As a result, the recursive access check
-always evaluates as if `auth.uid()` is null, blocking all events.
+**Finding:** The recursive function works correctly in the user's query session context. However,
+Supabase Realtime evaluates RLS policies in the WAL replication worker context, where `auth.uid()`
+returns null — both when called inside a `SECURITY DEFINER` function body *and* when called
+directly in the RLS policy expression.
 
-**Implication:** Nested hierarchy access via `WITH RECURSIVE` works for SELECT queries but **not
-for Realtime event delivery**. Realtime RLS is limited to policies that reference only the
-current row's columns and direct table joins — it cannot use session-context functions.
+**Attempted fix (also failed):** Moving `auth.uid()` out of the function body and passing it as a
+parameter (`user_can_access_node(nodes.id, auth.uid())`) was tested. The policy expression
+`auth.uid()` also returns null in the replication worker context. Zero events were delivered.
+Transcript: `transcripts/scenario6-fix-2026-06-01T20-12-46.txt`.
+
+**Root cause:** `auth.uid()` is a Postgres function that reads from a session-level variable
+(`request.jwt.claim.sub`) set by the PostgREST/Supabase Auth layer when a query executes in
+a user session. Supabase Realtime's WAL replication worker is a separate background process that
+never sets this session variable, so `auth.uid()` always returns null regardless of where it appears.
+
+**Implication:** Any RLS policy that depends on `auth.uid()` — directly or indirectly — cannot
+perform recursive/joined access checks for Realtime event delivery. Realtime RLS works only for
+policies whose USING expression can be evaluated against the row's own columns and direct,
+non-recursive joins. The expanded membership table workaround (see Nuance 2) is required.
 
 **Workaround:** For Realtime delivery with nested collections, one of the following is needed:
 1. **Denormalize ancestry** — stamp a `collection_path` array onto each node at write time,
@@ -206,7 +216,7 @@ current row's columns and direct table joins — it cannot use session-context f
 | Can RLS include relationship-table JOINs? | **Yes.** The policy joins `relationships` and `collection_members`. |
 | Does moving a node (relationship update only) correctly gate events? | **Yes**, after a subsequent `nodes` touch to trigger the broadcast event. |
 | Can RLS handle nested/hierarchical collection access for SELECT? | **Yes**, via a `WITH RECURSIVE` Postgres function. SELECT confirmed. |
-| Can RLS handle nested/hierarchical collection access for Realtime? | **Partial.** `SECURITY DEFINER` + `auth.uid()` doesn't work in the WAL replication context. Requires denormalized path or expanded membership (see Scenario 6). |
+| Can RLS handle nested/hierarchical collection access for Realtime? | **No.** `auth.uid()` returns null in the WAL replication worker — both inside functions and directly in policy expressions. Tested both approaches; both fail. Expanded membership table required (see Scenario 6). |
 | Is Stamped ACL needed for flat collections? | **No.** RLS re-evaluation at broadcast time replaces it entirely. |
 | Is Stamped ACL needed for nested collections (Realtime)? | **A lighter form yes** — ancestry path or expanded membership must be denormalized. Pure recursive RLS does not work for Realtime event delivery. |
 | Is schema-per-tenant Realtime isolation safe? | **Yes**, empirically confirmed with a live second tenant schema. |
