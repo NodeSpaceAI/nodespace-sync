@@ -88,6 +88,20 @@ The initial `relationship_access` policy referenced `relationships` from within 
 
 ---
 
+## Scenario 6 — Nested collection access via recursive RLS ✅ CONFIRMED
+
+**Question:** Can RLS handle hierarchical collection access — i.e., a user granted access to a root collection automatically gets access to nodes in sub-collections (via `has_child` edges), without explicit grants at each level?
+
+**Finding:** YES. A Postgres `SECURITY DEFINER` function using `WITH RECURSIVE` walks the `has_child` hierarchy upward from any node to find its ancestor collections, then checks `collection_members` for the user. This function is called from the RLS policy, so both SELECT queries and Realtime broadcast filtering use it transparently.
+
+**What this means:** The Stamped ACL is not needed even for nested hierarchies. A single `collection_members` grant on a root collection propagates access to all descendants via the recursive function. Moving a sub-collection changes the ancestor walk result for all its nodes — automatically, at query/broadcast time.
+
+**Implementation note:** The recursive function must use `SECURITY DEFINER` so it can read `relationships` and `collection_members` without triggering RLS on those tables during the traversal (which would cause recursion). The `STABLE` modifier allows Postgres to cache the result within a single statement.
+
+**Evidence:** `scenario6` — SELECT returned the deep node (1 row), Realtime UPDATE event delivered to User A. transcript: `run-2026-06-01T18-55-52.txt`.
+
+---
+
 ## Recommendation
 
 **Supabase Realtime + Postgres RLS eliminates the Stamped ACL.** The join-based access check is re-evaluated at broadcast time per subscriber, which is exactly the missing capability in SurrealDB LIVE SELECT.

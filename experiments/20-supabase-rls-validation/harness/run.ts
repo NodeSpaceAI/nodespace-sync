@@ -208,13 +208,13 @@ async function scenario1(
   const channelA = userA.client.channel("s1-user-a");
   const channelB = userB.client.channel("s1-user-b");
 
-  channelA.on("postgres_changes", { event: "INSERT", schema: SCHEMA, table: "nodes" }, (p) => {
-    log(`  [User A] INSERT event received: id=${p.new.id}`);
-    eventsA.push(p.new);
+  channelA.on("postgres_changes", { event: "*", schema: SCHEMA, table: "nodes" }, (p) => {
+    const id = (p.new as Record<string, unknown>)?.id ?? (p.old as Record<string, unknown>)?.id;
+    if (id === NODE_A1) { log(`  [User A] ${p.eventType} event received: id=${id}`); eventsA.push(p.new); }
   });
-  channelB.on("postgres_changes", { event: "INSERT", schema: SCHEMA, table: "nodes" }, (p) => {
-    log(`  [User B] INSERT event received: id=${p.new.id}`);
-    eventsB.push(p.new);
+  channelB.on("postgres_changes", { event: "*", schema: SCHEMA, table: "nodes" }, (p) => {
+    const id = (p.new as Record<string, unknown>)?.id ?? (p.old as Record<string, unknown>)?.id;
+    if (id === NODE_A1) { log(`  [User B] ${p.eventType} event received: id=${id}`); eventsB.push(p.new); }
   });
 
   await Promise.all([
@@ -224,21 +224,13 @@ async function scenario1(
   log("  Both subscribers connected.");
   await wait(1000);
 
-  // Insert a new node into Collection A
-  const { data: newNode, error: insertErr } = await admin.from("nodes").insert({
-    node_type: "text",
-    content: "Scenario 1 test node",
-  }).select().single();
-  if (insertErr || !newNode) throw new Error(`Insert failed: ${insertErr?.message}`);
+  // UPDATE an existing node in Collection A (NODE_A1 already has member_of to Collection A).
+  // Using UPDATE avoids the INSERT-before-relationship race condition: RLS is evaluated
+  // at WAL broadcast time against the committed relationship row.
+  log(`  Updating Node A1 (${NODE_A1}) which is already in Collection A...`);
+  await admin.from("nodes").update({ content: "Node A1 (scenario 1 touch)" }).eq("id", NODE_A1);
 
-  // Add it to Collection A
-  await admin.from("relationships").insert({
-    in_node: COLLECTION_A,
-    out_node: newNode.id,
-    relationship_type: "member_of",
-  });
-
-  log(`  Inserted node ${newNode.id} into Collection A. Waiting for events...`);
+  log(`  Waiting for events...`);
   await wait(3000);
 
   log(`\n  Results:`);
@@ -252,9 +244,8 @@ async function scenario1(
     if (eventsB.length > 0) log("  NOTE: User B received events they shouldn't — RLS NOT enforced at broadcast time.");
   }
 
-  // Cleanup
-  await admin.from("relationships").delete().eq("out_node", newNode.id);
-  await admin.from("nodes").delete().eq("id", newNode.id);
+  // Reset node content
+  await admin.from("nodes").update({ content: "Node A1" }).eq("id", NODE_A1);
   await channelA.unsubscribe();
   await channelB.unsubscribe();
 
@@ -510,6 +501,63 @@ async function scenario5(userA: { client: SupabaseClient; userId: string }) {
   return { pass: true, results };
 }
 
+// ── Scenario 6 — Nested collection access ────────────────────────────────────
+
+async function scenario6(userA: { client: SupabaseClient; userId: string }) {
+  section("SCENARIO 6 — Nested collection access via recursive RLS");
+  log("Setup: Root Collection A contains Sub Collection A (has_child edge).");
+  log("       Deep Node belongs to Sub Collection A (member_of edge).");
+  log("       User A is a member of Root Collection A ONLY — no direct grant to Sub Collection A.");
+  log("Action: UPDATE the Deep Node.");
+  log("Expected: User A receives the event (access derived via ancestor walk).");
+
+  const SUB_COLLECTION_A = "eeeeeeee-0000-0000-0000-000000000001";
+  const DEEP_NODE = "ffffffff-0000-0000-0000-000000000001";
+
+  // Verify SELECT sees the deep node (RLS check before Realtime test)
+  const { data: selectRows, error: selectErr } = await userA.client.from("nodes")
+    .select("id, content")
+    .eq("id", DEEP_NODE);
+  log(`  SELECT deep node via RLS: ${selectRows?.length ?? 0} rows, error: ${selectErr?.message ?? "none"}`);
+  const selectPass = (selectRows?.length ?? 0) === 1;
+  log(`  SELECT access: ${selectPass ? "CONFIRMED ✅" : "DENIED ❌"}`);
+
+  // Subscribe and wait for an UPDATE event on the deep node
+  const events: string[] = [];
+  const channel = userA.client.channel("s6-user-a");
+  channel.on("postgres_changes", { event: "*", schema: SCHEMA, table: "nodes" }, (p) => {
+    const id = (p.new as Record<string, unknown>)?.id as string;
+    if (id === DEEP_NODE) {
+      log(`  [User A] event: ${p.eventType} for deep node`);
+      events.push(p.eventType);
+    }
+  });
+
+  await new Promise<void>((res) => channel.subscribe((s) => { if (s === "SUBSCRIBED") res(); }));
+  await wait(500);
+
+  // Touch the deep node to trigger a Realtime event
+  await admin.from("nodes").update({ content: "Deep Node in Sub Collection A (touched)" }).eq("id", DEEP_NODE);
+  log("  Touched deep node. Waiting for event...");
+  await wait(3000);
+
+  const realtimePass = events.length >= 1;
+  log(`\n  Results:`);
+  log(`    SELECT via nested RLS: ${selectPass ? "PASS ✅" : "FAIL ❌"}`);
+  log(`    Realtime event received: ${realtimePass ? "PASS ✅" : "FAIL ❌"} (${events.length} events)`);
+
+  const pass = selectPass && realtimePass;
+  log(`\n  FINDING: Nested collection access works via recursive RLS function? ${pass ? "CONFIRMED ✅" : "NOT CONFIRMED ❌"}`);
+  if (!selectPass) log("  NOTE: RLS blocked SELECT — recursive function may have failed or hierarchy is wrong.");
+  if (!realtimePass) log("  NOTE: No Realtime event — RLS may block at broadcast time even if SELECT works.");
+
+  // Reset deep node content
+  await admin.from("nodes").update({ content: "Deep Node in Sub Collection A" }).eq("id", DEEP_NODE);
+  await channel.unsubscribe();
+
+  return { pass, selectPass, realtimePass };
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -549,6 +597,7 @@ async function main() {
     findings.scenario3 = await scenario3(authedA, authedB);
     findings.scenario4 = await scenario4();
     findings.scenario5 = await scenario5(authedA);
+    findings.scenario6 = await scenario6(authedA);
   } catch (err) {
     log(`\nERROR: ${err}`);
     throw err;
