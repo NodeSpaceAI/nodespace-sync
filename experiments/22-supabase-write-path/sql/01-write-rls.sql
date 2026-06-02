@@ -28,6 +28,19 @@ GRANT USAGE ON SEQUENCE test_tenant.relationship_sync_seq TO authenticated, serv
 
 -- ── Helper: check if current user has write permission on any collection ──────
 -- SECURITY DEFINER so it can read collection_members without triggering RLS recursion.
+-- (Direct reference from WITH CHECK raises a policy-recursion issue in PostgREST.)
+--
+-- SECURITY TRADE-OFF: This check is intentionally COLLECTION-UNSCOPED.
+-- It grants INSERT access to any user who holds modify/owner on *any* collection,
+-- regardless of which collection the new node will ultimately belong to.
+-- The binding to a specific collection only exists once the member_of relationship
+-- is inserted (a separate write). DELETE (owner-only, collection-scoped) is the
+-- hard security gate. This design matches NodeSpace's optimistic insert model where
+-- CloudSyncService always writes the member_of relationship atomically after node INSERT.
+--
+-- PRODUCTION IMPLICATION: CloudSyncService MUST always insert node + member_of atomically.
+-- A node without a member_of relationship is invisible to SELECT (RLS blocks it) but
+-- writable by any modify/owner user — a temporary orphan state, not a persistent leak.
 CREATE OR REPLACE FUNCTION test_tenant.user_can_write()
 RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER AS $$
   SELECT EXISTS (
@@ -38,9 +51,10 @@ RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER AS $$
 $$;
 
 -- ── nodes: INSERT ─────────────────────────────────────────────────────────────
--- A user can insert a node if they have modify/owner permission on at least one collection.
--- Uses SECURITY DEFINER helper to read collection_members without RLS interference.
--- This is intentionally permissive for INSERT; DELETE is the security gate.
+-- A user can insert a node if they have modify/owner on at least one collection.
+-- See user_can_write() comment above for the security trade-off documentation.
+-- The member_of relationship (written atomically after this INSERT by CloudSyncService)
+-- immediately binds the node to a collection and brings it under scoped access control.
 CREATE POLICY node_insert ON test_tenant.nodes
   FOR INSERT TO authenticated
   WITH CHECK (test_tenant.user_can_write());

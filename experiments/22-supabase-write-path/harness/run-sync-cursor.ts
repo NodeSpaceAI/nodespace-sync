@@ -63,19 +63,14 @@ function info(msg: string) { log(`  ℹ  ${msg}`); }
 
 // ── Clients ───────────────────────────────────────────────────────────────────
 
+// Schema must be set to test_tenant for both table operations and RPC resolution.
 const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
   db: { schema: SCHEMA },
   auth: { persistSession: false },
 });
 
-// RPC client uses test_tenant schema so PostgREST resolves functions there
-const adminRpc = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
-  db: { schema: SCHEMA },
-  auth: { persistSession: false },
-});
-
 async function rpc<T = unknown>(fn: string, args: Record<string, unknown> = {}): Promise<T> {
-  const { data, error } = await adminRpc.rpc(fn, args);
+  const { data, error } = await admin.rpc(fn, args);
   if (error) throw new Error(`RPC ${fn} failed: ${error.message}`);
   return data as T;
 }

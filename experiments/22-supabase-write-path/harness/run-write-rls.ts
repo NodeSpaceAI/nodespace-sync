@@ -450,15 +450,28 @@ async function main() {
   log("\nFindings:");
   log(JSON.stringify(findings, null, 2));
 
-  const behavior = findings["rls_delete_rejection_behavior"] as Record<string, unknown> | undefined;
-  if (behavior) {
-    if (behavior.raises_error) {
-      info("CONFIRMED: Postgres write RLS rejections RAISE ERRORS (not silent).");
-      info("CloudSyncService must catch errors on rejected writes — cannot rely on row count alone.");
-    } else if (behavior.silent) {
-      info("CONFIRMED: Postgres write RLS rejections are SILENT (no error, row unchanged).");
-      info("CloudSyncService must check affected row count after writes to detect rejection.");
-    }
+  // Per-operation rejection behavior summary — each operation behaves differently.
+  const insertBehavior = findings["rls_insert_rejection_behavior"] as Record<string, unknown> | undefined;
+  const updateBehavior = findings["rls_update_rejection_behavior"] as Record<string, unknown> | undefined;
+  const deleteBehavior = findings["rls_delete_rejection_behavior"] as Record<string, unknown> | undefined;
+
+  log("\n  CloudSyncService rejection detection requirements:");
+  if (insertBehavior?.raises_error) {
+    info("INSERT: rejections RAISE errors (code 42501) — catch error.code === '42501'.");
+    info("  NOTE: do NOT use .select() after INSERT on new nodes — PostgREST implicit SELECT");
+    info("  fails the SELECT policy for unbound nodes, returning 42501 even on successful INSERT.");
+  } else {
+    info("INSERT: rejections are SILENT — check that row was created via admin query.");
+  }
+  if (updateBehavior?.silent) {
+    info("UPDATE: rejections are SILENT — check data.length === 0 to detect rejection.");
+  } else if (updateBehavior?.raises_error) {
+    info("UPDATE: rejections RAISE errors — catch error.code.");
+  }
+  if (deleteBehavior?.silent) {
+    info("DELETE: rejections are SILENT — verify row still exists to confirm rejection.");
+  } else if (deleteBehavior?.raises_error) {
+    info("DELETE: rejections RAISE errors — catch error.code.");
   }
 
   log(`\nTranscript: ${TRANSCRIPT_PATH}`);

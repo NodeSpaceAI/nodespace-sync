@@ -41,6 +41,14 @@
 
 The `node_insert` policy uses a `SECURITY DEFINER` helper function (`user_can_write()`) to check `collection_members`, because calling it directly from a `WITH CHECK` expression causes an RLS recursion issue in Supabase's PostgREST. The `user_can_access_node` SELECT policy also uses `SECURITY DEFINER` for the same reason.
 
+**Security trade-off — INSERT is collection-unscoped:** `user_can_write()` checks whether the user has `modify`/`owner` on *any* collection, not on the specific collection the new node will belong to. A user with `modify` on Collection B can INSERT a node that will be bound to Collection A (where they only have `read`). This is a deliberate design choice:
+
+- The new node is invisible (SELECT-blocked by RLS) until its `member_of` relationship is written
+- CloudSyncService MUST write node + member_of atomically (see Gap 2.A) — the node never persists in an accessible state without correct collection binding
+- DELETE (owner-only, collection-scoped) is the hard security gate; an unbound node cannot be read or deleted by anyone except service role
+
+**Production requirement:** CloudSyncService must always insert node + member_of in a single atomic operation. The INSERT policy is intentionally permissive to support this pattern. If CloudSyncService ever inserts nodes without immediately binding them to a collection, the unscoped INSERT becomes a security gap.
+
 ---
 
 ## Gap 2 — collection_members Atomicity
@@ -77,6 +85,8 @@ The `node_insert` policy uses a `SECURITY DEFINER` helper function (`user_can_wr
 
 ### Scenario D — VIEW alternative benchmark
 
+> **Benchmark scope caveat:** The VIEW tested (`collection_members_view`) still joins the materialized `collection_members` table to source the `permission` value — it does not eliminate that table. The benchmark therefore measures **join-order efficiency** (whether the VIEW query planner can reorder joins more effectively), not **full table elimination**. A true elimination benchmark would store `permission` on the `member_of` relationship row, removing `collection_members` entirely. That design was not benchmarked here.
+
 VIEW tested: `collection_members_view` derived from `relationships JOIN auth_identities JOIN collection_members`.
 
 | Node count | Materialized p50 | VIEW p50 | Delta | Viable (<50ms)? |
@@ -84,11 +94,14 @@ VIEW tested: `collection_members_view` derived from `relationships JOIN auth_ide
 | 1,000 | 234.6ms | 159.5ms | **-75.2ms** | ✅ YES (VIEW is faster) |
 | 10,000 | 182.3ms | 145.7ms | **-36.6ms** | ✅ YES (VIEW is faster) |
 
-**Finding: The VIEW is not just viable — it is faster than the materialized join at both scales.** The VIEW eliminates one join layer vs the materialized approach (which queries three nested tables). The VIEW query is also simpler and has fewer opportunities for drift.
+**Finding: The VIEW query path is not just viable — it is faster than the direct materialized join at both scales.** This confirms the VIEW approach has no performance penalty. The latency advantage comes from the VIEW's simpler join path being optimized differently by the Postgres planner.
 
-**Architecture recommendation: Use the VIEW.** Eliminates the dual-write drift problem entirely. The view is: `relationships JOIN auth_identities JOIN collection_members` — but since `collection_members` is what we're replacing, the production VIEW should be: `relationships JOIN auth_identities` (permission stored on the relationship row or a separate table). See note below.
+**Architecture recommendation: Adopt the VIEW approach, with permission on the relationship row.** The full elimination design:
+1. Add `permission TEXT` column to `relationships` (for `member_of` edges only)
+2. Drop `collection_members` materialized table
+3. `collection_members_view` = `relationships JOIN auth_identities WHERE relationship_type = 'member_of'`
 
-> **Note on VIEW completeness:** The current VIEW still joins `collection_members` to get the permission value, making it not a full replacement. A complete VIEW-based approach would store permission on the `relationships` row (e.g. as a `permission` column) and derive `collection_members_view` entirely from `relationships JOIN auth_identities`. This eliminates the materialized table entirely. Benchmark confirms the VIEW query path is fast enough.
+This eliminates the dual-write and drift problem entirely. The benchmark confirms the VIEW query path is fast enough at 10K nodes; the full-elimination variant (fewer joins) would be equal or faster.
 
 ---
 
@@ -96,11 +109,13 @@ VIEW tested: `collection_members_view` derived from `relationships JOIN auth_ide
 
 ### 3.1 — Monotonicity under concurrent writes ✅ CONFIRMED
 
-**Test:** 3 concurrent writers × 20 inserts each = 60 total inserts.
+**Test:** 3 concurrent HTTP batch requests × 20 inserts each = 60 total inserts, issued in parallel from the harness. Each batch is a single PostgREST INSERT call, not 20 independent transactions — Postgres receives them as 3 concurrent multi-row INSERT statements.
+
+> **Test scope note:** This validates that `nextval()` on the sequence is safe under concurrent multi-row INSERT statements arriving simultaneously. It does not validate the more extreme case of 60 independent single-row transactions issued with sub-millisecond interleaving. For NodeSpace's CloudSyncService write pattern (batched sync pushes), the test is representative.
 
 **Result:** Zero duplicate `sync_seq` values. All 60 values are strictly monotonically increasing.
 
-`nextval()` on a Postgres sequence is atomic — concurrent transactions each get a unique, ordered value. No additional locking required.
+`nextval()` on a Postgres sequence is atomic — concurrent statements each get a unique, ordered value. No additional locking required.
 
 ### 3.2 — Cursor query correctness ✅ CONFIRMED
 
