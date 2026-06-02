@@ -4,7 +4,7 @@
 > The Rust client is viable for CloudSyncService. Direct Rust implementation (no sidecar) is recommended.
 >
 > Run date: 2026-06-02. All 7 validation steps passed.
-> Transcript: `transcripts/run-2026-06-02T06-58-00.txt`
+> Transcript: `transcripts/run-2026-06-02T07-05-00.txt`
 
 ---
 
@@ -58,8 +58,8 @@ not change this behavior — the protocol is identical to what the JS client sen
 ### Finding 3 — Heartbeat keeps connection alive ✅ CONFIRMED
 
 A heartbeat sent every 25 seconds (below Supabase's 30s threshold) kept the connection alive
-for the full 60-second test window without disconnect. The server acknowledges each heartbeat
-with a `phx_reply` (status=ok). Two heartbeats were sent and acknowledged in the 60s window.
+for the full 5-minute test window without disconnect. The server acknowledges each heartbeat
+with a `phx_reply` (status=ok). Eleven heartbeats were sent and acknowledged over 300 seconds.
 
 The heartbeat topic is `"phoenix"` (not the channel topic) and carries an empty payload:
 ```json
@@ -75,10 +75,10 @@ Light write load (1 UPDATE per 200ms), 10 samples, Rust client → Supabase US-E
 | Metric | Value |
 |--------|-------|
 | p50 | 320ms |
-| p95 | 816ms |
-| p99 | 816ms (n=10, single outlier) |
-| min | 269ms |
-| max | 816ms |
+| p95 | 424ms |
+| p99 | 424ms (n=10) |
+| min | 175ms |
+| max | 424ms |
 
 **Important context:** This measures end-to-end latency from a REST PATCH to the Realtime event
 arriving at the Rust client. It includes:

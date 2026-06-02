@@ -53,7 +53,7 @@ deletes fresh test users (idempotent). Test users are deleted at the end of the 
 | 1 | Create test users + grant collection access |
 | 2 | User A connects, joins Phoenix channel, join handshake confirmed |
 | 3 | User B connects (separate WebSocket, different collection access) |
-| 4 | Heartbeat loop keeps connection alive for 60 seconds |
+| 4 | Heartbeat loop keeps connection alive for 5 minutes |
 | 5 | Event delivery latency: Postgres write → Rust client receipt (p50/p95, n=10) |
 | 6 | Reconnection: close + reconnect + re-join confirmed manually (no auto-rejoin) |
 | 7 | Token refresh behavior documented |
@@ -61,8 +61,8 @@ deletes fresh test users (idempotent). Test users are deleted at the end of the 
 ## Key Results (run 2026-06-02)
 
 - Join handshake: 30–40ms
-- Heartbeat: 25s interval, server-acknowledged, connection stable for 60s
-- Latency: p50=320ms, p95=816ms (light write load, single client, west-coast → US-East)
+- Heartbeat: 25s interval, server-acknowledged, connection stable for 5 minutes (11 beats)
+- Latency: p50=320ms, p95=424ms (light write load, single client, west-coast → US-East)
 - Reconnection: manual `phx_join` required on every new WebSocket connection
 - tokio-tungstenite is sufficient; no sidecar or FFI approach needed
 

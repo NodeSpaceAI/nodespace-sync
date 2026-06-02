@@ -169,11 +169,11 @@ async fn main() -> Result<()> {
     }
 
     // Step 4 — Heartbeat keep-alive test (60 seconds)
-    println!("\n── Step 4: Heartbeat keep-alive test (60s) ──────────────────────────");
+    println!("\n── Step 4: Heartbeat keep-alive test (5 min) ───────────────────────");
     let keepalive_result = test_keepalive(&supabase_url, &anon_key, &user_a.access_token).await;
     match keepalive_result {
         Ok(beats) => println!(
-            "  [PASS] {} heartbeats sent, connection stable for 60s",
+            "  [PASS] {} heartbeats sent, connection stable for 5 min",
             beats
         ),
         Err(e) => println!("  [FAIL] Heartbeat test: {}", e),
@@ -270,6 +270,7 @@ async fn run_realtime_experiment(
     // Phoenix join message
     let channel_topic = format!("realtime:{}:{}", SCHEMA, TABLE);
     let join_ref = 1u32;
+    let join_ref_str = join_ref.to_string();
     let join_msg = PhxMessage {
         topic: channel_topic.clone(),
         event: "phx_join".to_string(),
@@ -331,7 +332,7 @@ async fn run_realtime_experiment(
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown");
                         info!("[{}] phx_reply status={}", label, status);
-                        if msg.msg_ref.as_deref() == Some(&join_ref.to_string()) {
+                        if msg.msg_ref.as_deref() == Some(join_ref_str.as_str()) {
                             if status == "ok" {
                                 join_latency_ms = join_start.elapsed().as_millis();
                                 join_confirmed = true;
@@ -412,7 +413,7 @@ async fn test_keepalive(supabase_url: &str, anon_key: &str, jwt: &str) -> Result
         .send(Message::Text(serde_json::to_string(&join_msg)?))
         .await?;
 
-    let test_duration = Duration::from_secs(60);
+    let test_duration = Duration::from_secs(300); // acceptance criterion: ≥5 minutes
     let start = Instant::now();
     let mut heartbeat_interval = interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
     heartbeat_interval.tick().await; // consume first immediate tick
@@ -516,12 +517,13 @@ async fn measure_latency(
         }
         match timeout(Duration::from_secs(1), read.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
-                let msg: PhxMessage = serde_json::from_str(&text).unwrap_or(PhxMessage {
-                    topic: String::new(),
-                    event: String::new(),
-                    payload: json!({}),
-                    msg_ref: None,
-                });
+                let msg: PhxMessage = match serde_json::from_str(&text) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!("measure_latency join: parse error: {} — raw: {}", e, text);
+                        continue;
+                    }
+                };
                 if msg.event == "phx_reply"
                     && msg.msg_ref.as_deref() == Some("1")
                     && msg.payload.get("status").and_then(|s| s.as_str()) == Some("ok")
