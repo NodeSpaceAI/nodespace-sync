@@ -1,0 +1,20 @@
+{
+  "name": "exp-22-supabase-write-path",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "apply-sql": "tsx apply-sql.ts",
+    "gap1": "tsx run-write-rls.ts",
+    "gap2": "tsx run-collection-members.ts",
+    "gap3": "tsx run-sync-cursor.ts",
+    "all": "tsx run-write-rls.ts && tsx run-collection-members.ts && tsx run-sync-cursor.ts"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.46.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
