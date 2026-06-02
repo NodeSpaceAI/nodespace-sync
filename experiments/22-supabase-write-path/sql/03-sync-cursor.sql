@@ -116,6 +116,22 @@ AS $$
   SELECT COALESCE(max(sync_seq), 0) FROM test_tenant.relationships;
 $$;
 
+-- Benchmark VIEW query: returns count of accessible nodes via collection_members_view
+CREATE OR REPLACE FUNCTION test_tenant.benchmark_collection_members_view(
+  p_user_id UUID,
+  p_limit INT DEFAULT 100
+)
+RETURNS TABLE(id UUID, content TEXT)
+LANGUAGE sql
+SECURITY DEFINER
+AS $$
+  SELECT n.id, n.content
+  FROM test_tenant.nodes n
+  JOIN test_tenant.relationships r ON r.out_node = n.id AND r.relationship_type = 'member_of'
+  JOIN test_tenant.collection_members_view cmv ON cmv.collection_id = r.in_node AND cmv.user_id = p_user_id
+  LIMIT p_limit;
+$$;
+
 -- Check if relationships table has sync_seq column
 CREATE OR REPLACE FUNCTION test_tenant.relationships_has_sync_seq()
 RETURNS BOOLEAN

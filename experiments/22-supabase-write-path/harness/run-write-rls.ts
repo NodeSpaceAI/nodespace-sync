@@ -156,66 +156,75 @@ async function testInsertBehavior() {
   const nodeId4 = crypto.randomUUID();
 
   // owner can INSERT
+  // NOTE: No .select() after insert — the new node has no member_of relationship yet,
+  // so the SELECT policy (node_recursive_access) would block the implicit SELECT and
+  // return 42501 even though the INSERT WITH CHECK passed. Verify success via admin.
   {
-    const { error, data } = await ownerUser.client.from("nodes").insert({
+    const { error } = await ownerUser.client.from("nodes").insert({
       id: nodeId1, node_type: "text", content: "Owner insert test",
-    }).select();
-    if (!error) {
-      pass("owner: INSERT succeeded");
+    });
+    const { data: verify } = await admin.from("nodes").select("id").eq("id", nodeId1);
+    if (!error && verify && verify.length > 0) {
+      pass("owner: INSERT succeeded (verified via admin)");
       createdNodeIds.push(nodeId1);
     } else {
-      fail(`owner: INSERT failed unexpectedly: ${error.message} (code: ${error.code})`);
+      fail(`owner: INSERT failed unexpectedly: ${error?.message} (code: ${error?.code})`);
     }
-    info(`owner INSERT response: error=${JSON.stringify(error)}, data=${JSON.stringify(data)}`);
+    info(`owner INSERT response: error=${JSON.stringify(error)}, row_exists=${verify && verify.length > 0}`);
   }
 
   // modify can INSERT
   {
-    const { error, data } = await modifyUser.client.from("nodes").insert({
+    const { error } = await modifyUser.client.from("nodes").insert({
       id: nodeId2, node_type: "text", content: "Modify insert test",
-    }).select();
-    if (!error) {
-      pass("modify: INSERT succeeded");
+    });
+    const { data: verify } = await admin.from("nodes").select("id").eq("id", nodeId2);
+    if (!error && verify && verify.length > 0) {
+      pass("modify: INSERT succeeded (verified via admin)");
       createdNodeIds.push(nodeId2);
     } else {
-      fail(`modify: INSERT failed unexpectedly: ${error.message} (code: ${error.code})`);
+      fail(`modify: INSERT failed unexpectedly: ${error?.message} (code: ${error?.code})`);
     }
-    info(`modify INSERT response: error=${JSON.stringify(error)}, data=${JSON.stringify(data)}`);
+    info(`modify INSERT response: error=${JSON.stringify(error)}, row_exists=${verify && verify.length > 0}`);
   }
 
-  // read should be REJECTED
+  // read should be REJECTED — verify via admin that row was not created
   {
-    const { error, data } = await readUser.client.from("nodes").insert({
+    const { error } = await readUser.client.from("nodes").insert({
       id: nodeId3, node_type: "text", content: "Read insert test",
-    }).select();
-    if (error) {
-      pass(`read: INSERT rejected (${error.code}: ${error.message})`);
+    });
+    const { data: verify } = await admin.from("nodes").select("id").eq("id", nodeId3);
+    const rowCreated = verify && verify.length > 0;
+    if (error && !rowCreated) {
+      pass(`read: INSERT rejected with error (${error.code}: ${error.message})`);
       findings["rls_insert_rejection_behavior"] = { raises_error: true, code: error.code, message: error.message };
-    } else if (!data || data.length === 0) {
-      pass("read: INSERT returned empty result (silent rejection)");
+    } else if (!error && !rowCreated) {
+      pass("read: INSERT returned no error but row not created (silent rejection)");
       findings["rls_insert_rejection_behavior"] = { raises_error: false, silent: true };
     } else {
       fail("read: INSERT succeeded — should have been rejected");
-      createdNodeIds.push(nodeId3);
-      findings["rls_insert_rejection_behavior"] = { raises_error: false, silent: false, unexpected_success: true };
+      if (rowCreated) createdNodeIds.push(nodeId3);
+      findings["rls_insert_rejection_behavior"] = { raises_error: false, unexpected_success: true };
     }
-    info(`read INSERT response: error=${JSON.stringify(error)}, data=${JSON.stringify(data)}`);
+    info(`read INSERT: error=${JSON.stringify(error)}, row_created=${rowCreated}`);
   }
 
   // none should be REJECTED
   {
-    const { error, data } = await noneUser.client.from("nodes").insert({
+    const { error } = await noneUser.client.from("nodes").insert({
       id: nodeId4, node_type: "text", content: "None insert test",
-    }).select();
-    if (error) {
-      pass(`none: INSERT rejected (${error.code}: ${error.message})`);
-    } else if (!data || data.length === 0) {
-      pass("none: INSERT returned empty result (silent rejection)");
+    });
+    const { data: verify } = await admin.from("nodes").select("id").eq("id", nodeId4);
+    const rowCreated = verify && verify.length > 0;
+    if (error && !rowCreated) {
+      pass(`none: INSERT rejected with error (${error.code})`);
+    } else if (!error && !rowCreated) {
+      pass("none: INSERT returned no error, row not created (silent rejection)");
     } else {
       fail("none: INSERT succeeded — should have been rejected");
-      createdNodeIds.push(nodeId4);
+      if (rowCreated) createdNodeIds.push(nodeId4);
     }
-    info(`none INSERT response: error=${JSON.stringify(error)}, data=${JSON.stringify(data)}`);
+    info(`none INSERT: error=${JSON.stringify(error)}, row_created=${rowCreated}`);
   }
 
   // Cleanup

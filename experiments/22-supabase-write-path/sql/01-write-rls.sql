@@ -11,26 +11,39 @@
 -- Run AFTER experiments 20/21 schema is in place (user_can_access_node function must exist).
 -- Run as service role (superuser) via Supabase SQL editor or psql.
 
+-- ── Drop existing write policies (idempotent) ────────────────────────────────
+DROP POLICY IF EXISTS node_insert ON test_tenant.nodes;
+DROP POLICY IF EXISTS node_update ON test_tenant.nodes;
+DROP POLICY IF EXISTS node_delete ON test_tenant.nodes;
+DROP POLICY IF EXISTS relationship_insert ON test_tenant.relationships;
+DROP POLICY IF EXISTS relationship_update ON test_tenant.relationships;
+DROP POLICY IF EXISTS relationship_delete ON test_tenant.relationships;
+DROP POLICY IF EXISTS collection_members_insert ON test_tenant.collection_members;
+DROP POLICY IF EXISTS collection_members_delete ON test_tenant.collection_members;
+
+-- ── Grant sequence usage ──────────────────────────────────────────────────────
+-- The sync_seq trigger calls nextval() — all roles that INSERT need USAGE on sequences.
+GRANT USAGE ON SEQUENCE test_tenant.node_sync_seq TO authenticated, service_role, postgres;
+GRANT USAGE ON SEQUENCE test_tenant.relationship_sync_seq TO authenticated, service_role, postgres;
+
+-- ── Helper: check if current user has write permission on any collection ──────
+-- SECURITY DEFINER so it can read collection_members without triggering RLS recursion.
+CREATE OR REPLACE FUNCTION test_tenant.user_can_write()
+RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM test_tenant.collection_members cm
+    WHERE cm.user_id = auth.uid()
+      AND cm.permission IN ('modify', 'owner')
+  );
+$$;
+
 -- ── nodes: INSERT ─────────────────────────────────────────────────────────────
 -- A user can insert a node if they have modify/owner permission on at least one collection.
--- The harness inserts the member_of relationship immediately after, so the insert policy
--- only checks that the user is a modify/owner member of some collection.
--- The WITH CHECK re-uses the USING condition (same predicate in this case).
---
--- NOTE: For the first write in a session, the node has no member_of relationship yet.
--- The INSERT policy cannot check the target collection ahead of time via the node itself.
--- Instead, we allow insert if the user holds modify/owner on any collection — the
--- subsequent relationship insert (member_of) establishes the actual binding.
+-- Uses SECURITY DEFINER helper to read collection_members without RLS interference.
 -- This is intentionally permissive for INSERT; DELETE is the security gate.
 CREATE POLICY node_insert ON test_tenant.nodes
   FOR INSERT TO authenticated
-  WITH CHECK (
-    EXISTS (
-      SELECT 1 FROM test_tenant.collection_members cm
-      WHERE cm.user_id = auth.uid()
-        AND cm.permission IN ('modify', 'owner')
-    )
-  );
+  WITH CHECK (test_tenant.user_can_write());
 
 -- ── nodes: UPDATE ─────────────────────────────────────────────────────────────
 -- A user can update a node if they can access it (USING) and still can access it
@@ -62,10 +75,12 @@ CREATE POLICY node_update ON test_tenant.nodes
 
 -- ── nodes: DELETE ─────────────────────────────────────────────────────────────
 -- Only owner-permission members can delete nodes.
+-- Uses user_can_access_node to verify the node is accessible, then checks owner permission.
 CREATE POLICY node_delete ON test_tenant.nodes
   FOR DELETE TO authenticated
   USING (
-    EXISTS (
+    test_tenant.user_can_access_node(nodes.id, auth.uid())
+    AND EXISTS (
       SELECT 1
       FROM test_tenant.relationships r
       JOIN test_tenant.collection_members cm ON cm.collection_id = r.in_node

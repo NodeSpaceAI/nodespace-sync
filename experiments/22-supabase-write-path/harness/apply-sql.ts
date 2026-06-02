@@ -1,15 +1,10 @@
 #!/usr/bin/env bunx tsx
 /**
- * Applies all SQL files for experiment 22 via psql.
+ * Applies all SQL files for experiment 22 via direct Postgres connection.
  * Requires SUPABASE_DB_URL in .env.
- *
- * Get the DB password from: Supabase Dashboard → Project Settings → Database → Database password
- * Then set: SUPABASE_DB_URL=postgresql://postgres:YOUR_PASSWORD@db.vorydxpabgkmikbhwdse.supabase.co:5432/postgres
- *
- * Usage: bun run apply-sql (from harness/)
  */
 
-import { execSync } from "child_process";
+import postgres from "postgres";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -24,24 +19,34 @@ if (fs.existsSync(ENV_PATH)) {
 const SUPABASE_DB_URL = process.env.SUPABASE_DB_URL;
 if (!SUPABASE_DB_URL || SUPABASE_DB_URL.includes("[YOUR-PASSWORD]")) {
   console.error("SUPABASE_DB_URL not set or still has placeholder password.");
-  console.error("Get your DB password from: Supabase Dashboard → Project Settings → Database → Database password");
-  console.error("Then update .env: SUPABASE_DB_URL=postgresql://postgres:YOUR_PASSWORD@db.vorydxpabgkmikbhwdse.supabase.co:5432/postgres");
   process.exit(1);
 }
+
+const sql = postgres(SUPABASE_DB_URL, { ssl: "require", max: 1 });
 
 const SQL_DIR = path.join(__dirname, "..", "sql");
 const sqlFiles = ["01-write-rls.sql", "02-auth-identities.sql", "03-sync-cursor.sql"];
 
-for (const file of sqlFiles) {
-  const filePath = path.join(SQL_DIR, file);
-  console.log(`\nApplying ${file}...`);
-  try {
-    execSync(`psql "${SUPABASE_DB_URL}" -f "${filePath}"`, { stdio: "inherit" });
-    console.log(`✅ ${file} applied`);
-  } catch (err) {
-    console.error(`❌ ${file} failed: ${err}`);
-    process.exit(1);
+async function main() {
+  for (const file of sqlFiles) {
+    const filePath = path.join(SQL_DIR, file);
+    const content = fs.readFileSync(filePath, "utf8");
+    console.log(`\nApplying ${file}...`);
+    try {
+      await sql.unsafe(content);
+      console.log(`✅ ${file} applied`);
+    } catch (err) {
+      console.error(`❌ ${file} failed:`, err);
+      await sql.end();
+      process.exit(1);
+    }
   }
+  console.log("\n✅ All SQL files applied successfully");
+  await sql.end();
 }
 
-console.log("\n✅ All SQL files applied successfully");
+main().catch(async (err) => {
+  console.error("Fatal:", err);
+  await sql.end();
+  process.exit(1);
+});

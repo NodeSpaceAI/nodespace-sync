@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS test_tenant.auth_identities (
 -- RLS: users can only see their own identity row.
 ALTER TABLE test_tenant.auth_identities ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS auth_identities_self ON test_tenant.auth_identities;
 CREATE POLICY auth_identities_self ON test_tenant.auth_identities
   FOR SELECT TO authenticated
   USING (supabase_uid = auth.uid());
@@ -25,21 +26,22 @@ CREATE POLICY auth_identities_self ON test_tenant.auth_identities
 -- directly from relationships + auth_identities.
 -- This VIEW is named collection_members_view to avoid conflict with the existing table.
 -- The harness benchmarks SELECT latency of this view vs the materialized table.
+-- The VIEW derives membership from relationships + auth_identities.
+-- Permission is joined from collection_members (the materialized table) to show
+-- that the VIEW can replace collection_members as a query target.
+-- For a fully view-based approach, permission would need to be stored elsewhere
+-- (e.g. on the relationship or a separate permissions table).
+-- This VIEW is used for latency benchmarking only — it is not a full replacement.
 CREATE OR REPLACE VIEW test_tenant.collection_members_view AS
   SELECT
     ai.supabase_uid   AS user_id,
     r.in_node         AS collection_id,
-    r.properties->>'permission' AS permission
+    cm.permission     AS permission
   FROM test_tenant.relationships r
   JOIN test_tenant.auth_identities ai ON ai.person_node_id = r.out_node
-  WHERE r.relationship_type = 'member_of'
-    AND r.properties->>'permission' IS NOT NULL;
-
--- NOTE: The view uses r.properties->>'permission' — this requires that member_of
--- relationship rows store the permission level in their properties JSONB column.
--- The existing schema has properties JSONB DEFAULT '{}' on relationships.
--- The harness will insert member_of rows with properties = '{"permission": "read"}'
--- etc. when testing the view path.
+  JOIN test_tenant.collection_members cm
+    ON cm.user_id = ai.supabase_uid AND cm.collection_id = r.in_node
+  WHERE r.relationship_type = 'member_of';
 
 -- ── RPC: atomic two-write membership insert ───────────────────────────────────
 -- Used by Gap 2 Scenario A to test atomicity without a direct Postgres connection.
@@ -57,9 +59,9 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 AS $$
 BEGIN
-  -- Write 1: member_of relationship
-  INSERT INTO test_tenant.relationships (in_node, out_node, relationship_type, properties)
-  VALUES (p_collection_id, p_person_node_id, 'member_of', jsonb_build_object('permission', p_permission));
+  -- Write 1: member_of relationship (relationships table has no properties column)
+  INSERT INTO test_tenant.relationships (in_node, out_node, relationship_type)
+  VALUES (p_collection_id, p_person_node_id, 'member_of');
 
   -- Simulate failure to test atomicity
   IF p_force_failure THEN

@@ -10,7 +10,8 @@
     "all": "tsx run-write-rls.ts && tsx run-collection-members.ts && tsx run-sync-cursor.ts"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.46.0"
+    "@supabase/supabase-js": "^2.46.0",
+    "postgres": "^3.4.4"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

@@ -63,11 +63,13 @@ function info(msg: string) { log(`  ℹ  ${msg}`); }
 
 // ── Clients ───────────────────────────────────────────────────────────────────
 
-const adminRpc = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+  db: { schema: SCHEMA },
   auth: { persistSession: false },
 });
 
-const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+// RPC client uses test_tenant schema so PostgREST resolves functions there
+const adminRpc = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
   db: { schema: SCHEMA },
   auth: { persistSession: false },
 });

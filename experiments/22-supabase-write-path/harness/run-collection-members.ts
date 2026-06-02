@@ -65,12 +65,13 @@ function info(msg: string) { log(`  ℹ  ${msg}`); }
 
 // ── Clients ───────────────────────────────────────────────────────────────────
 
-// Admin client uses default schema for RPC calls (public schema hosts the RPC)
-const adminRpc = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+  db: { schema: SCHEMA },
   auth: { persistSession: false },
 });
 
-const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+// RPC calls need the schema set to test_tenant so PostgREST finds functions there
+const adminRpc = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
   db: { schema: SCHEMA },
   auth: { persistSession: false },
 });
@@ -316,55 +317,47 @@ async function testViewBenchmark() {
     for (let b = 0; b < nodeIds.length; b += BATCH) {
       const batch = nodeIds.slice(b, b + BATCH).map((id) => ({
         in_node: benchCollectionId, out_node: id, relationship_type: "member_of",
-        properties: { permission: "read" },
       }));
       await admin.from("relationships").insert(batch);
     }
 
     const benchUserId = crypto.randomUUID();
+    const benchPersonNodeId = crypto.randomUUID();
+    await admin.from("nodes").insert({ id: benchPersonNodeId, node_type: "person", content: "Bench Person" });
     await admin.from("collection_members").insert({
       user_id: benchUserId, collection_id: benchCollectionId, permission: "read",
     });
+    // auth_identities row needed for VIEW benchmark
+    await rpc("upsert_auth_identity", { p_person_node_id: benchPersonNodeId, p_supabase_uid: benchUserId });
 
     info(`Benchmarking materialized table SELECT at ${nodeCount} nodes (n=${SAMPLES})...`);
     const matTimes: number[] = [];
     for (let i = 0; i < SAMPLES; i++) {
       const t0 = performance.now();
-      await admin.from("nodes").select(`
-        id, content,
-        relationships!inner(in_node, relationship_type,
-          collection_members!inner(user_id, permission)
-        )
-      `)
-        .eq("relationships.relationship_type", "member_of")
-        .eq("relationships.collection_members.user_id", benchUserId)
-        .limit(100);
+      await admin.from("nodes").select("id, content")
+        .in("id", await (async () => {
+          const { data } = await admin.from("relationships")
+            .select("out_node")
+            .eq("in_node", benchCollectionId)
+            .eq("relationship_type", "member_of")
+            .limit(100);
+          return (data || []).map((r: { out_node: string }) => r.out_node);
+        })());
       matTimes.push(performance.now() - t0);
     }
 
     info(`Benchmarking VIEW SELECT at ${nodeCount} nodes (n=${SAMPLES})...`);
     const viewTimes: number[] = [];
-
-    // The VIEW (collection_members_view) requires direct SQL — use admin RPC workaround
-    // We approximate by querying relationships joined to auth_identities via the view
-    // For a fair comparison we query through the same join path the VIEW uses
+    let viewWorked = false;
     for (let i = 0; i < SAMPLES; i++) {
       const t0 = performance.now();
-      // Simulate VIEW query: relationships JOIN auth_identities WHERE supabase_uid = benchUserId
-      // Since auth_identities maps person_node_id → supabase_uid, and we don't have a
-      // person_node_id for benchUserId, the VIEW path is N/A without a real identity mapping.
-      // We instead benchmark the view query directly via an RPC that wraps it.
-      // If the RPC doesn't exist yet, fall back to the same materialized query.
       try {
-        const { data, error } = await adminRpc.rpc("benchmark_collection_members_view", {
-          p_user_id: benchUserId,
-          p_limit: 100,
-        });
-        if (error) throw error;
+        await rpc("benchmark_collection_members_view", { p_user_id: benchUserId, p_limit: 100 });
+        viewWorked = true;
       } catch {
-        // Fall back: same query as materialized (VIEW not yet set up via identity mapping)
-        await admin.from("nodes").select("id, content")
-          .limit(100);
+        // RPC not applied yet
+        viewTimes.push(0);
+        break;
       }
       viewTimes.push(performance.now() - t0);
     }
@@ -377,15 +370,29 @@ async function testViewBenchmark() {
 
     log(`\n  Results at ${nodeCount} nodes:`);
     log(`    Materialized table join: p50=${matP50}ms  p95=${matP95}ms`);
-    log(`    (VIEW benchmark requires SUPABASE_DB_URL or benchmark_collection_members_view RPC)`);
-
-    findings[`benchmark_${nodeCount}_nodes`] = {
-      materialized_p50_ms: parseFloat(matP50),
-      materialized_p95_ms: parseFloat(matP95),
-      note: "VIEW benchmark requires direct DB access or additional RPC",
-    };
+    if (viewWorked && viewTimes.length === SAMPLES) {
+      const viewP50 = p50(viewTimes).toFixed(1);
+      const viewP95 = p95(viewTimes).toFixed(1);
+      const delta = (p50(viewTimes) - p50(matTimes)).toFixed(1);
+      log(`    VIEW (via RPC):          p50=${viewP50}ms  p95=${viewP95}ms`);
+      log(`    Delta (VIEW - mat):      ${delta}ms`);
+      findings[`benchmark_${nodeCount}_nodes`] = {
+        materialized_p50_ms: parseFloat(matP50), materialized_p95_ms: parseFloat(matP95),
+        view_p50_ms: parseFloat(viewP50), view_p95_ms: parseFloat(viewP95),
+        delta_p50_ms: parseFloat(delta), view_viable: parseFloat(delta) < 50,
+      };
+      if (parseFloat(delta) < 50) pass(`${nodeCount} nodes: VIEW adds <50ms delta — VIEW is viable`);
+      else info(`${nodeCount} nodes: VIEW adds ${delta}ms delta — exceeds 50ms threshold`);
+    } else {
+      log(`    VIEW: benchmark RPC unavailable (apply 03-sync-cursor.sql)`);
+      findings[`benchmark_${nodeCount}_nodes`] = {
+        materialized_p50_ms: parseFloat(matP50), materialized_p95_ms: parseFloat(matP95),
+      };
+    }
 
     // Cleanup
+    await rpc("delete_auth_identity", { p_person_node_id: benchPersonNodeId });
+    await admin.from("nodes").delete().eq("id", benchPersonNodeId);
     await admin.from("collection_members").delete().eq("user_id", benchUserId);
     for (let b = 0; b < nodeIds.length; b += BATCH) {
       await admin.from("nodes").delete().in("id", nodeIds.slice(b, b + BATCH));
