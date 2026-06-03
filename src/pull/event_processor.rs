@@ -300,10 +300,6 @@ impl<A: ApplyRemote> EventProcessor<A> {
                 debug!("pull: relationship dispatch received KILLED — no-op");
                 return Ok(());
             }
-            Action::Error => {
-                debug!("pull: relationship dispatch received Error action — no-op");
-                return Ok(());
-            }
         };
         debug!(
             rel_id = %change.id(),
@@ -383,10 +379,6 @@ async fn dispatch_action<A: ApplyRemote>(
             // KILLED action (e.g. from a unit test), no-op rather
             // than dispatching.
             debug!("pull: dispatch received KILLED — no-op");
-            return Ok(());
-        }
-        Action::Error => {
-            debug!("pull: dispatch received Error action — no-op");
             return Ok(());
         }
     };
