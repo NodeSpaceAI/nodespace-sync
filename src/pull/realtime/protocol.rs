@@ -1,0 +1,346 @@
+//! Phoenix-channels wire protocol for Supabase Realtime.
+//!
+//! Pure (no I/O) message construction + decoding, ported from
+//! `experiments/21-supabase-realtime-rust`. The connection runner in
+//! [`super`] drives these over a websocket. Keeping the protocol pure
+//! makes the encode/decode logic unit-testable without a live socket.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Phoenix protocol version carried in the websocket URL.
+pub const PHX_VSN: &str = "1.0.0";
+/// Topic of the heartbeat pseudo-channel.
+pub const PHX_HEARTBEAT_TOPIC: &str = "phoenix";
+
+/// A Phoenix channel message (both directions). `ref` is renamed because it is
+/// a Rust keyword.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhxMessage {
+    pub topic: String,
+    pub event: String,
+    pub payload: Value,
+    #[serde(rename = "ref")]
+    pub msg_ref: Option<String>,
+}
+
+impl PhxMessage {
+    pub fn encode(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    pub fn decode(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+}
+
+/// Build the Realtime websocket URL from a Supabase project URL + anon key.
+/// `https://x.supabase.co` → `wss://x.supabase.co/realtime/v1/websocket?...`.
+pub fn build_ws_url(supabase_url: &str, anon_key: &str) -> String {
+    let base = supabase_url
+        .trim_end_matches('/')
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    format!("{base}/realtime/v1/websocket?apikey={anon_key}&vsn={PHX_VSN}")
+}
+
+/// Channel topic for a schema-qualified table: `realtime:{schema}:{table}`.
+pub fn channel_topic(schema: &str, table: &str) -> String {
+    format!("realtime:{schema}:{table}")
+}
+
+/// `phx_join` for a table channel: carries the user JWT as `access_token` and a
+/// `postgres_changes` subscription for all events on `schema.table`. RLS is then
+/// evaluated per-subscriber at broadcast time against that JWT (ADR-036).
+pub fn join_message(schema: &str, table: &str, jwt: &str, msg_ref: &str) -> PhxMessage {
+    PhxMessage {
+        topic: channel_topic(schema, table),
+        event: "phx_join".to_string(),
+        payload: json!({
+            "config": {
+                "broadcast": { "self": false },
+                "presence": { "key": "" },
+                "postgres_changes": [{ "event": "*", "schema": schema, "table": table }]
+            },
+            "access_token": jwt
+        }),
+        msg_ref: Some(msg_ref.to_string()),
+    }
+}
+
+/// `phx_leave` for a channel topic.
+pub fn leave_message(topic: &str, msg_ref: &str) -> PhxMessage {
+    PhxMessage {
+        topic: topic.to_string(),
+        event: "phx_leave".to_string(),
+        payload: json!({}),
+        msg_ref: Some(msg_ref.to_string()),
+    }
+}
+
+/// Heartbeat message (topic `phoenix`, event `heartbeat`). Supabase closes an
+/// idle socket after ~30s, so this is sent on a 25s cadence.
+pub fn heartbeat_message(msg_ref: &str) -> PhxMessage {
+    PhxMessage {
+        topic: PHX_HEARTBEAT_TOPIC.to_string(),
+        event: "heartbeat".to_string(),
+        payload: json!({}),
+        msg_ref: Some(msg_ref.to_string()),
+    }
+}
+
+/// Kind of row change in a `postgres_changes` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl ChangeKind {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "INSERT" => Some(Self::Insert),
+            "UPDATE" => Some(Self::Update),
+            "DELETE" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+/// A decoded `postgres_changes` row change. Transport-level shape — mapping to
+/// the pull pipeline's `RemoteChange` (node vs relationship vs embedding) is the
+/// apply leg's job (T5).
+#[derive(Debug, Clone)]
+pub struct PostgresChange {
+    pub schema: String,
+    pub table: String,
+    pub kind: ChangeKind,
+    /// New row image (INSERT / UPDATE). `null` for DELETE.
+    pub record: Value,
+    /// Old row image (UPDATE / DELETE under REPLICA IDENTITY FULL). `null` for
+    /// INSERT.
+    pub old_record: Value,
+    /// Server commit timestamp, if present.
+    pub commit_timestamp: Option<String>,
+}
+
+/// Status of a `phx_reply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyStatus {
+    Ok,
+    Error,
+}
+
+/// An inbound message classified into the unit the client loop reacts to.
+#[derive(Debug, Clone)]
+pub enum Inbound {
+    /// `phx_reply` to one of our refs (join / leave / heartbeat).
+    Reply {
+        msg_ref: Option<String>,
+        status: ReplyStatus,
+        response: Value,
+    },
+    /// A row change to apply.
+    Change(PostgresChange),
+    /// `system` event, e.g. `{"message":"Subscribed to PostgreSQL","status":"ok"}`.
+    System(Value),
+    /// Anything we don't act on (presence, phx_close, unknown event).
+    Other { event: String },
+}
+
+/// Classify a raw Phoenix message into an [`Inbound`].
+pub fn classify(msg: &PhxMessage) -> Inbound {
+    match msg.event.as_str() {
+        "phx_reply" => {
+            let status = match msg.payload.get("status").and_then(Value::as_str) {
+                Some("ok") => ReplyStatus::Ok,
+                _ => ReplyStatus::Error,
+            };
+            let response = msg
+                .payload
+                .get("response")
+                .cloned()
+                .unwrap_or(Value::Null);
+            Inbound::Reply {
+                msg_ref: msg.msg_ref.clone(),
+                status,
+                response,
+            }
+        }
+        "postgres_changes" => match decode_change(&msg.payload) {
+            Some(change) => Inbound::Change(change),
+            None => Inbound::Other {
+                event: msg.event.clone(),
+            },
+        },
+        "system" => Inbound::System(msg.payload.clone()),
+        other => Inbound::Other {
+            event: other.to_string(),
+        },
+    }
+}
+
+/// Decode the `data` block of a `postgres_changes` payload. Returns `None` if
+/// the shape is unrecognized (logged + ignored by the caller).
+pub fn decode_change(payload: &Value) -> Option<PostgresChange> {
+    let data = payload.get("data")?;
+    let kind = ChangeKind::parse(data.get("type")?.as_str()?)?;
+    Some(PostgresChange {
+        schema: data
+            .get("schema")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        table: data
+            .get("table")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        kind,
+        record: data.get("record").cloned().unwrap_or(Value::Null),
+        old_record: data.get("old_record").cloned().unwrap_or(Value::Null),
+        commit_timestamp: data
+            .get("commit_timestamp")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_url_swaps_scheme_and_appends_params() {
+        let url = build_ws_url("https://abc.supabase.co", "anon123");
+        assert_eq!(
+            url,
+            "wss://abc.supabase.co/realtime/v1/websocket?apikey=anon123&vsn=1.0.0"
+        );
+        // trailing slash trimmed, http → ws
+        assert!(build_ws_url("http://localhost:54321/", "k").starts_with("ws://localhost:54321/realtime"));
+    }
+
+    #[test]
+    fn topic_is_schema_qualified() {
+        assert_eq!(channel_topic("tenant_demo", "nodes"), "realtime:tenant_demo:nodes");
+    }
+
+    #[test]
+    fn join_carries_jwt_and_postgres_changes_subscription() {
+        let m = join_message("tenant_demo", "nodes", "jwt.abc", "7");
+        assert_eq!(m.event, "phx_join");
+        assert_eq!(m.topic, "realtime:tenant_demo:nodes");
+        assert_eq!(m.msg_ref.as_deref(), Some("7"));
+        assert_eq!(m.payload["access_token"], "jwt.abc");
+        let sub = &m.payload["config"]["postgres_changes"][0];
+        assert_eq!(sub["event"], "*");
+        assert_eq!(sub["schema"], "tenant_demo");
+        assert_eq!(sub["table"], "nodes");
+    }
+
+    #[test]
+    fn heartbeat_and_leave_shapes() {
+        let h = heartbeat_message("3");
+        assert_eq!(h.topic, "phoenix");
+        assert_eq!(h.event, "heartbeat");
+        let l = leave_message("realtime:tenant_demo:nodes", "4");
+        assert_eq!(l.event, "phx_leave");
+        assert_eq!(l.topic, "realtime:tenant_demo:nodes");
+    }
+
+    #[test]
+    fn round_trips_through_encode_decode() {
+        let m = join_message("s", "t", "j", "1");
+        let wire = m.encode().unwrap();
+        // `ref` is the on-wire key, not `msg_ref`.
+        assert!(wire.contains("\"ref\":\"1\""));
+        let back = PhxMessage::decode(&wire).unwrap();
+        assert_eq!(back.event, "phx_join");
+        assert_eq!(back.msg_ref.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn classify_join_ok_reply() {
+        let raw = r#"{"topic":"realtime:s:t","event":"phx_reply","ref":"1","payload":{"status":"ok","response":{}}}"#;
+        let msg = PhxMessage::decode(raw).unwrap();
+        match classify(&msg) {
+            Inbound::Reply { msg_ref, status, .. } => {
+                assert_eq!(msg_ref.as_deref(), Some("1"));
+                assert_eq!(status, ReplyStatus::Ok);
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_error_reply() {
+        let raw = r#"{"topic":"realtime:s:t","event":"phx_reply","ref":"2","payload":{"status":"error","response":{"reason":"nope"}}}"#;
+        let msg = PhxMessage::decode(raw).unwrap();
+        assert!(matches!(
+            classify(&msg),
+            Inbound::Reply { status: ReplyStatus::Error, .. }
+        ));
+    }
+
+    #[test]
+    fn decode_insert_change() {
+        let raw = r#"{
+            "topic":"realtime:tenant_demo:nodes","event":"postgres_changes","ref":null,
+            "payload":{"ids":[1],"data":{
+                "schema":"tenant_demo","table":"nodes","type":"INSERT",
+                "record":{"id":"abc","content":"hi"},"old_record":null,
+                "commit_timestamp":"2026-06-03T00:00:00Z"}}}"#;
+        let msg = PhxMessage::decode(raw).unwrap();
+        match classify(&msg) {
+            Inbound::Change(c) => {
+                assert_eq!(c.kind, ChangeKind::Insert);
+                assert_eq!(c.schema, "tenant_demo");
+                assert_eq!(c.table, "nodes");
+                assert_eq!(c.record["content"], "hi");
+                assert!(c.old_record.is_null());
+                assert_eq!(c.commit_timestamp.as_deref(), Some("2026-06-03T00:00:00Z"));
+            }
+            other => panic!("expected Change, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_update_and_delete_carry_old_record() {
+        let upd = r#"{"topic":"t","event":"postgres_changes","ref":null,"payload":{"data":{
+            "schema":"s","table":"nodes","type":"UPDATE",
+            "record":{"id":"a","v":2},"old_record":{"id":"a","v":1}}}}"#;
+        let msg = PhxMessage::decode(upd).unwrap();
+        let Inbound::Change(c) = classify(&msg) else { panic!("expected change") };
+        assert_eq!(c.kind, ChangeKind::Update);
+        assert_eq!(c.old_record["v"], 1);
+        assert_eq!(c.record["v"], 2);
+
+        let del = r#"{"topic":"t","event":"postgres_changes","ref":null,"payload":{"data":{
+            "schema":"s","table":"nodes","type":"DELETE",
+            "record":null,"old_record":{"id":"a"}}}}"#;
+        let msg = PhxMessage::decode(del).unwrap();
+        let Inbound::Change(c) = classify(&msg) else { panic!("expected change") };
+        assert_eq!(c.kind, ChangeKind::Delete);
+        assert_eq!(c.old_record["id"], "a");
+        assert!(c.record.is_null());
+    }
+
+    #[test]
+    fn classify_system_and_unknown() {
+        let sys = r#"{"topic":"realtime:s:t","event":"system","ref":null,"payload":{"status":"ok","message":"Subscribed to PostgreSQL"}}"#;
+        assert!(matches!(classify(&PhxMessage::decode(sys).unwrap()), Inbound::System(_)));
+        let other = r#"{"topic":"realtime:s:t","event":"presence_state","ref":null,"payload":{}}"#;
+        assert!(matches!(
+            classify(&PhxMessage::decode(other).unwrap()),
+            Inbound::Other { .. }
+        ));
+    }
+
+    #[test]
+    fn decode_change_rejects_unknown_type() {
+        let bad = json!({"data":{"type":"TRUNCATE","schema":"s","table":"t"}});
+        assert!(decode_change(&bad).is_none());
+    }
+}
