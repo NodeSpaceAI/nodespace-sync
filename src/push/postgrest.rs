@@ -361,4 +361,56 @@ mod tests {
         ));
         assert!(classify_mutation(500, "boom", 1).is_err());
     }
+
+    /// End-to-end write-path check against a live project. Ignored by default —
+    /// run with env from a seeded tenant (an owner of `SUPABASE_TEST_COLLECTION`
+    /// and an unprivileged "stranger"):
+    ///
+    /// ```bash
+    /// SUPABASE_URL=… SUPABASE_ANON_KEY=… SUPABASE_TEST_SCHEMA=tenant_demo \
+    /// SUPABASE_TEST_COLLECTION=<uuid> SUPABASE_OWNER_JWT=… SUPABASE_STRANGER_JWT=… \
+    /// cargo test -p nodespace-sync postgrest::tests::live_write_path -- --ignored --nocapture
+    /// ```
+    ///
+    /// Exercises: atomic node+member_of insert (owner) → Applied; OCC update
+    /// happy-path → Applied; stale OCC → NotApplied; unprivileged INSERT → 42501
+    /// → NotApplied; delete (owner) → Applied.
+    #[tokio::test]
+    #[ignore = "requires a live, seeded Supabase tenant + user JWTs in env"]
+    async fn live_write_path() {
+        use std::sync::Arc;
+        let url = std::env::var("SUPABASE_URL").expect("SUPABASE_URL");
+        let anon = std::env::var("SUPABASE_ANON_KEY").expect("SUPABASE_ANON_KEY");
+        let schema = std::env::var("SUPABASE_TEST_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
+        let collection = std::env::var("SUPABASE_TEST_COLLECTION").expect("SUPABASE_TEST_COLLECTION");
+        let owner = std::env::var("SUPABASE_OWNER_JWT").expect("SUPABASE_OWNER_JWT");
+        let stranger = std::env::var("SUPABASE_STRANGER_JWT").expect("SUPABASE_STRANGER_JWT");
+
+        let writer = PostgrestWriter::new(PostgrestConfig::new(url, anon, schema), Arc::new(EchoGuard::new()));
+        let id = uuid::Uuid::new_v4().to_string();
+        let node = json!({ "id": id, "node_type": "text", "content": "t4 live", "version": 1 });
+
+        // Atomic insert as owner → Applied.
+        let o = writer.insert_node_with_member_of(&owner, &node, &collection, 1).await.unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { .. }), "atomic insert: {o:?}");
+
+        // OCC happy: version 1 → 2.
+        let patch = json!({ "content": "t4 live v2", "version": 2 });
+        let o = writer.update_node(&owner, &id, &patch, 1, 2).await.unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { cloud_version: 2 }), "occ update: {o:?}");
+
+        // OCC stale: expected version 1 no longer matches (now 2) → NotApplied.
+        let patch = json!({ "content": "stale", "version": 9 });
+        let o = writer.update_node(&owner, &id, &patch, 1, 9).await.unwrap();
+        assert!(matches!(o, WriteOutcome::NotApplied), "stale occ: {o:?}");
+
+        // Unprivileged INSERT → 42501 → NotApplied.
+        let orphan = json!({ "node_type": "text", "content": "hack", "version": 1 });
+        let o = writer.insert_node(&stranger, &orphan, 1).await.unwrap();
+        assert!(matches!(o, WriteOutcome::NotApplied), "stranger insert: {o:?}");
+
+        // Delete as owner → Applied.
+        let o = writer.delete_node(&owner, &id).await.unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { .. }), "delete: {o:?}");
+    }
 }
