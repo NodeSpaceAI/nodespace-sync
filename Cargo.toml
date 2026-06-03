@@ -90,6 +90,9 @@ tempfile = "3"
 # Stream consumption (pull-path LIVE SELECT loop)
 futures = "0.3"
 
+# PostgREST push-path HTTP client (Supabase REST writes).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
 [dev-dependencies]
 tokio-test = "0.4"
 # Used by env-touching tests in src/push/stamping.rs — env::set_var is

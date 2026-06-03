@@ -29,6 +29,7 @@
 pub mod cloud_writer;
 pub mod embedding_writer;
 pub mod event_consumer;
+pub mod postgrest;
 pub mod stamped_node;
 pub mod stamping;
 
