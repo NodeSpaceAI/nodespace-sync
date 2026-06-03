@@ -35,8 +35,14 @@ use crate::push::cloud_writer::WriteOutcome;
 /// SQLSTATE PostgreSQL raises when an INSERT violates an RLS `WITH CHECK` policy.
 pub const SQLSTATE_RLS_VIOLATION: &str = "42501";
 
+/// Per-request timeout. A sync daemon must bound every network call — the error
+/// taxonomy treats a slow/dead endpoint as transient-retryable, which only works
+/// if the call actually returns rather than hanging the push pipeline behind it.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Connection + schema parameters for the PostgREST writer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgrestConfig {
     /// Project URL, e.g. `https://abc.supabase.co`.
     pub base_url: String,
@@ -44,6 +50,18 @@ pub struct PostgrestConfig {
     pub anon_key: String,
     /// Tenant schema, e.g. `tenant_demo`.
     pub schema: String,
+}
+
+// Manual Debug: never print key material, so the pattern isn't copied onto
+// something secret later. (The per-call user `jwt` is never stored at all.)
+impl std::fmt::Debug for PostgrestConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgrestConfig")
+            .field("base_url", &self.base_url)
+            .field("anon_key", &"<redacted>")
+            .field("schema", &self.schema)
+            .finish()
+    }
 }
 
 impl PostgrestConfig {
@@ -137,11 +155,12 @@ pub struct PostgrestWriter {
 
 impl PostgrestWriter {
     pub fn new(config: PostgrestConfig, echo: Arc<EchoGuard>) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            config,
-            echo,
-        }
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .expect("reqwest client builds with rustls (compile-time backend)");
+        Self { http, config, echo }
     }
 
     fn auth(&self, req: reqwest::RequestBuilder, jwt: &str) -> reqwest::RequestBuilder {
@@ -151,7 +170,13 @@ impl PostgrestWriter {
 
     /// INSERT a node row. Uses `Prefer: return=minimal` (no read-after-insert).
     /// `42501` → `NotApplied`. On success records the echo `cloud_written` entry.
+    ///
+    /// Requires a client-supplied `id`: with `return=minimal` we never see a
+    /// server-generated id, and echo prevention (ADR-027) must key on it — a
+    /// write whose own change can't be echo-filtered would loop back through the
+    /// pull stream as a foreign change, so we refuse it rather than risk that.
     pub async fn insert_node(&self, jwt: &str, node: &Value, version: i64) -> Result<WriteOutcome> {
+        let id = require_id(node)?;
         let resp = self
             .auth(self.http.post(table_url(&self.config.base_url, "nodes")), jwt)
             .header("Content-Profile", &self.config.schema)
@@ -163,12 +188,18 @@ impl PostgrestWriter {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_insert(status, &body, version)?;
-        self.record_if_applied(node, &outcome);
+        if matches!(outcome, WriteOutcome::Applied { .. }) {
+            self.echo.record_cloud_write(id, version as u64);
+        }
         Ok(outcome)
     }
 
     /// UPDATE a node under OCC: only lands if the cloud row still holds
     /// `expected_version`. Zero affected rows → `NotApplied`.
+    ///
+    /// `new_version` is the single source of truth for the row's next version: it
+    /// is injected into the patch here (overriding any `version` the caller put
+    /// there) so the written version and the echo entry can't disagree.
     pub async fn update_node(
         &self,
         jwt: &str,
@@ -177,13 +208,17 @@ impl PostgrestWriter {
         expected_version: i64,
         new_version: i64,
     ) -> Result<WriteOutcome> {
+        let mut body_obj = patch.clone();
+        if let Some(map) = body_obj.as_object_mut() {
+            map.insert("version".to_string(), serde_json::json!(new_version));
+        }
         let resp = self
             .auth(self.http.patch(table_url(&self.config.base_url, "nodes")), jwt)
             .query(&occ_query(id, expected_version))
             .header("Content-Profile", &self.config.schema)
             .header("Accept-Profile", &self.config.schema)
             .header("Prefer", "return=representation")
-            .json(patch)
+            .json(&body_obj)
             .send()
             .await
             .context("UPDATE nodes request")?;
@@ -196,7 +231,9 @@ impl PostgrestWriter {
         Ok(outcome)
     }
 
-    /// DELETE a node by id. Zero affected rows → `NotApplied`.
+    /// DELETE a node by id. Zero affected rows → `NotApplied`. Intentionally has
+    /// no OCC/version guard — delete-wins is the ADR-026 LWW tie-break, so a
+    /// delete deliberately beats a racing concurrent update.
     pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
         let resp = self
             .auth(self.http.delete(table_url(&self.config.base_url, "nodes")), jwt)
@@ -222,6 +259,7 @@ impl PostgrestWriter {
         collection_id: &str,
         version: i64,
     ) -> Result<WriteOutcome> {
+        let id = require_id(node)?;
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
         let resp = self
             .auth(
@@ -237,7 +275,9 @@ impl PostgrestWriter {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_insert(status, &body, version)?;
-        self.record_if_applied(node, &outcome);
+        if matches!(outcome, WriteOutcome::Applied { .. }) {
+            self.echo.record_cloud_write(id, version as u64);
+        }
         Ok(outcome)
     }
 
@@ -274,12 +314,14 @@ impl PostgrestWriter {
         classify_mutation(status, &body, 0)
     }
 
-    fn record_if_applied(&self, node: &Value, outcome: &WriteOutcome) {
-        if let WriteOutcome::Applied { cloud_version } = outcome {
-            if let Some(id) = node.get("id").and_then(Value::as_str) {
-                self.echo.record_cloud_write(id, *cloud_version as u64);
-            }
-        }
+}
+
+/// A node write must carry a non-empty client-supplied `id` so echo prevention
+/// can key on it (ADR-027). See `insert_node`.
+fn require_id(node: &Value) -> Result<&str> {
+    match node.get("id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => Ok(id),
+        _ => bail!("node write requires a non-empty client-supplied `id`"),
     }
 }
 
@@ -287,6 +329,13 @@ impl PostgrestWriter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn require_id_rejects_missing_or_empty() {
+        assert_eq!(require_id(&json!({"id": "abc", "x": 1})).unwrap(), "abc");
+        assert!(require_id(&json!({"x": 1})).is_err());
+        assert!(require_id(&json!({"id": ""})).is_err());
+    }
 
     #[test]
     fn urls_are_rest_v1_scoped() {
@@ -404,8 +453,8 @@ mod tests {
         let o = writer.update_node(&owner, &id, &patch, 1, 9).await.unwrap();
         assert!(matches!(o, WriteOutcome::NotApplied), "stale occ: {o:?}");
 
-        // Unprivileged INSERT → 42501 → NotApplied.
-        let orphan = json!({ "node_type": "text", "content": "hack", "version": 1 });
+        // Unprivileged INSERT → 42501 → NotApplied (id required by the writer).
+        let orphan = json!({ "id": uuid::Uuid::new_v4().to_string(), "node_type": "text", "content": "hack", "version": 1 });
         let o = writer.insert_node(&stranger, &orphan, 1).await.unwrap();
         assert!(matches!(o, WriteOutcome::NotApplied), "stranger insert: {o:?}");
 
