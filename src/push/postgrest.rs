@@ -241,6 +241,39 @@ impl PostgrestWriter {
         Ok(outcome)
     }
 
+    /// INSERT a relationship edge (`has_child` / `member_of`). `42501` →
+    /// `NotApplied`. Uses `return=minimal`.
+    pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
+        let resp = self
+            .auth(self.http.post(table_url(&self.config.base_url, "relationships")), jwt)
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal")
+            .json(edge)
+            .send()
+            .await
+            .context("INSERT relationships request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        // Relationship rows carry no app `version`; report applied at 1.
+        classify_insert(status, &body, 1)
+    }
+
+    /// DELETE a relationship edge by id. Zero affected rows → `NotApplied`.
+    pub async fn delete_relationship(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
+        let resp = self
+            .auth(self.http.delete(table_url(&self.config.base_url, "relationships")), jwt)
+            .query(&[("id", format!("eq.{id}"))])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .context("DELETE relationships request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        classify_mutation(status, &body, 0)
+    }
+
     fn record_if_applied(&self, node: &Value, outcome: &WriteOutcome) {
         if let WriteOutcome::Applied { cloud_version } = outcome {
             if let Some(id) = node.get("id").and_then(Value::as_str) {
