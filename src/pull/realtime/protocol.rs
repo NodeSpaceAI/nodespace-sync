@@ -183,6 +183,10 @@ pub fn classify(msg: &PhxMessage) -> Inbound {
 
 /// Decode the `data` block of a `postgres_changes` payload. Returns `None` if
 /// the shape is unrecognized (logged + ignored by the caller).
+///
+/// `schema`/`table` fall back to empty strings when absent (fine for transport).
+/// T5: the apply leg should reject empty-schema/table changes rather than route
+/// them, since it dispatches on `table` to the node/relationship/embedding path.
 pub fn decode_change(payload: &Value) -> Option<PostgresChange> {
     let data = payload.get("data")?;
     let kind = ChangeKind::parse(data.get("type")?.as_str()?)?;

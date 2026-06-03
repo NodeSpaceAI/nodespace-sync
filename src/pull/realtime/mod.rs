@@ -43,6 +43,9 @@ use protocol::{
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(25);
 const RECONNECT_BASE: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// Force a reconnect after this many consecutive heartbeats go unanswered — the
+/// half-open-socket guard (sends succeed into the void, `read` blocks forever).
+const MAX_MISSED_HEARTBEATS: u32 = 2;
 
 /// Configuration for a [`RealtimeClient`].
 #[derive(Debug, Clone)]
@@ -93,57 +96,114 @@ enum SessionEnd {
     Disconnected(anyhow::Error),
 }
 
+/// Per-connection state: ref allocation, join-confirmation tracking, and
+/// heartbeat liveness. Factored out so the liveness/backoff decisions are unit
+/// testable without a live socket.
+#[derive(Default)]
+struct SessionState {
+    next_ref: u32,
+    /// At least one channel join was confirmed (`phx_reply ok`). Gates the
+    /// backoff reset — only a connection that actually worked decays the delay.
+    established: bool,
+    /// Refs we sent `phx_join` with, so a reply can be matched to a join.
+    join_refs: std::collections::HashSet<String>,
+    /// Ref of the most recent heartbeat, awaiting its `phx_reply`.
+    last_heartbeat_ref: Option<String>,
+    awaiting_heartbeat: bool,
+    missed_heartbeats: u32,
+}
+
+impl SessionState {
+    fn alloc_ref(&mut self) -> String {
+        self.next_ref += 1;
+        self.next_ref.to_string()
+    }
+
+    /// Call when a heartbeat is due. Returns `false` if the previous heartbeats
+    /// went unanswered past the limit (half-open) → caller must reconnect.
+    fn heartbeat_due(&mut self) -> bool {
+        if self.awaiting_heartbeat {
+            self.missed_heartbeats += 1;
+            if self.missed_heartbeats >= MAX_MISSED_HEARTBEATS {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn heartbeat_sent(&mut self, r: String) {
+        self.last_heartbeat_ref = Some(r);
+        self.awaiting_heartbeat = true;
+    }
+}
+
+/// Outcome of processing one inbound message.
+enum Step {
+    Continue,
+    /// Stop for good (apply receiver dropped).
+    Stop,
+    /// Tear down + reconnect + re-join (e.g. a rejected `phx_join`).
+    Reconnect(anyhow::Error),
+}
+
 impl RealtimeClient {
     pub fn new(config: RealtimeConfig) -> Self {
         Self { config }
     }
 
     /// Run until `cancel` fires (or the receiver behind `tx` is dropped),
-    /// reconnecting with jittered exponential backoff on transport failure.
+    /// reconnecting with jittered exponential backoff on transport failure. The
+    /// backoff **resets** after any connection that actually established, so a
+    /// drop following a long-healthy session retries fast rather than at the cap.
     pub async fn run(&self, cancel: CancellationToken, tx: mpsc::Sender<PostgresChange>) -> Result<()> {
         let mut backoff = RECONNECT_BASE;
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            match self.run_session(&cancel, &tx).await {
+            let (end, established) = self.run_session(&cancel, &tx).await;
+            match end {
                 SessionEnd::Stop => return Ok(()),
                 SessionEnd::Disconnected(err) => {
+                    if established {
+                        backoff = RECONNECT_BASE;
+                    }
                     let wait = jittered(backoff);
                     warn!(error = %err, retry_in_ms = wait.as_millis() as u64, "realtime: disconnected, reconnecting");
                     tokio::select! {
                         _ = cancel.cancelled() => return Ok(()),
                         _ = tokio::time::sleep(wait) => {}
                     }
-                    backoff = (backoff * 2).min(RECONNECT_MAX);
+                    backoff = next_backoff(backoff);
                 }
             }
         }
     }
 
     /// One connection lifecycle: connect → join all channels → heartbeat + read
-    /// loop. Resets backoff on a clean, fully-confirmed connection.
+    /// loop. Returns the end reason plus whether the session was ever
+    /// established (a join confirmed), which drives the backoff reset.
     async fn run_session(
         &self,
         cancel: &CancellationToken,
         tx: &mpsc::Sender<PostgresChange>,
-    ) -> SessionEnd {
+    ) -> (SessionEnd, bool) {
         let url = build_ws_url(&self.config.supabase_url, &self.config.anon_key);
         let (ws, _resp) = match connect_async(url.as_str()).await {
             Ok(ok) => ok,
-            Err(e) => return SessionEnd::Disconnected(anyhow::Error::new(e).context("ws connect")),
+            Err(e) => return (SessionEnd::Disconnected(anyhow::Error::new(e).context("ws connect")), false),
         };
         info!(schema = %self.config.schema, tables = ?self.config.tables, "realtime: connected, joining channels");
         let (mut write, mut read) = ws.split();
-        let mut next_ref: u32 = 1;
+        let mut state = SessionState::default();
 
         // Join every table channel (explicit — no auto-rejoin on reconnect).
         for table in &self.config.tables {
-            let r = next_ref;
-            next_ref += 1;
-            let join = join_message(&self.config.schema, table, &self.config.jwt, &r.to_string());
+            let r = state.alloc_ref();
+            state.join_refs.insert(r.clone());
+            let join = join_message(&self.config.schema, table, &self.config.jwt, &r);
             if let Err(e) = send(&mut write, &join).await {
-                return SessionEnd::Disconnected(e.context(format!("phx_join {table}")));
+                return (SessionEnd::Disconnected(e.context(format!("phx_join {table}"))), state.established);
             }
         }
 
@@ -156,68 +216,104 @@ impl RealtimeClient {
                     // Best-effort leave on graceful shutdown.
                     for table in &self.config.tables {
                         let topic = protocol::channel_topic(&self.config.schema, table);
-                        let r = next_ref; next_ref += 1;
-                        let _ = send(&mut write, &leave_message(&topic, &r.to_string())).await;
+                        let r = state.alloc_ref();
+                        let _ = send(&mut write, &leave_message(&topic, &r)).await;
                     }
-                    return SessionEnd::Stop;
+                    return (SessionEnd::Stop, state.established);
                 }
                 _ = hb.tick() => {
-                    let r = next_ref; next_ref += 1;
-                    if let Err(e) = send(&mut write, &heartbeat_message(&r.to_string())).await {
-                        return SessionEnd::Disconnected(e.context("heartbeat send"));
+                    if !state.heartbeat_due() {
+                        return (
+                            SessionEnd::Disconnected(anyhow::anyhow!(
+                                "{MAX_MISSED_HEARTBEATS} heartbeats unanswered (half-open connection)"
+                            )),
+                            state.established,
+                        );
                     }
+                    let r = state.alloc_ref();
+                    if let Err(e) = send(&mut write, &heartbeat_message(&r)).await {
+                        return (SessionEnd::Disconnected(e.context("heartbeat send")), state.established);
+                    }
+                    state.heartbeat_sent(r);
                     trace!("realtime: heartbeat sent");
                 }
                 inbound = read.next() => {
                     match inbound {
                         Some(Ok(Message::Text(text))) => {
                             match PhxMessage::decode(text.as_str()) {
-                                Ok(pm) => {
-                                    if let Some(end) = self.handle(pm, tx).await {
-                                        return end;
-                                    }
-                                }
+                                Ok(pm) => match self.on_message(&mut state, pm, tx).await {
+                                    Step::Continue => {}
+                                    Step::Stop => return (SessionEnd::Stop, state.established),
+                                    Step::Reconnect(e) => return (SessionEnd::Disconnected(e), state.established),
+                                },
                                 Err(e) => warn!(error = %e, raw = %text, "realtime: undecodable message"),
                             }
                         }
                         Some(Ok(Message::Ping(p))) => { let _ = write.send(Message::Pong(p)).await; }
                         Some(Ok(Message::Close(frame))) => {
-                            return SessionEnd::Disconnected(anyhow::anyhow!("server closed: {frame:?}"));
+                            return (SessionEnd::Disconnected(anyhow::anyhow!("server closed: {frame:?}")), state.established);
                         }
                         Some(Ok(_)) => {} // binary / pong — ignore
-                        Some(Err(e)) => return SessionEnd::Disconnected(anyhow::Error::new(e).context("ws read")),
-                        None => return SessionEnd::Disconnected(anyhow::anyhow!("stream ended")),
+                        Some(Err(e)) => return (SessionEnd::Disconnected(anyhow::Error::new(e).context("ws read")), state.established),
+                        None => return (SessionEnd::Disconnected(anyhow::anyhow!("stream ended")), state.established),
                     }
                 }
             }
         }
     }
 
-    /// React to one classified inbound message. Returns `Some(SessionEnd)` to
-    /// end the session (only when the apply receiver is gone).
-    async fn handle(
+    /// React to one classified inbound message, updating session state.
+    ///
+    /// A `phx_reply` is correlated to its ref: a heartbeat reply clears the
+    /// liveness counter; a join reply either confirms the channel
+    /// (`established`) or, on error, forces a reconnect+re-join — otherwise a
+    /// rejected join would silently leave that table unsubscribed for the life
+    /// of the connection (no rows, no signal).
+    async fn on_message(
         &self,
+        state: &mut SessionState,
         msg: PhxMessage,
         tx: &mpsc::Sender<PostgresChange>,
-    ) -> Option<SessionEnd> {
+    ) -> Step {
         match classify(&msg) {
             Inbound::Change(change) => {
                 if tx.send(change).await.is_err() {
                     debug!("realtime: apply receiver dropped, stopping");
-                    return Some(SessionEnd::Stop);
+                    return Step::Stop;
                 }
             }
-            Inbound::Reply { msg_ref, status, response } => match status {
-                ReplyStatus::Ok => debug!(?msg_ref, "realtime: phx_reply ok"),
-                ReplyStatus::Error => {
-                    warn!(?msg_ref, %response, "realtime: phx_reply error (join/subscription rejected)")
+            Inbound::Reply { msg_ref, status, response } => {
+                let r = msg_ref.as_deref();
+                if r.is_some() && r == state.last_heartbeat_ref.as_deref() {
+                    state.awaiting_heartbeat = false;
+                    state.missed_heartbeats = 0;
                 }
-            },
+                if let Some(rr) = r {
+                    if state.join_refs.contains(rr) {
+                        match status {
+                            ReplyStatus::Ok => {
+                                state.established = true;
+                                debug!(msg_ref = rr, "realtime: channel join confirmed");
+                            }
+                            ReplyStatus::Error => {
+                                return Step::Reconnect(anyhow::anyhow!(
+                                    "phx_join rejected (ref {rr}): {response}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             Inbound::System(payload) => debug!(%payload, "realtime: system event"),
             Inbound::Other { event } => trace!(%event, "realtime: ignoring event"),
         }
-        None
+        Step::Continue
     }
+}
+
+/// Next backoff: double, capped at the max. Pure so the decay is testable.
+fn next_backoff(current: Duration) -> Duration {
+    (current * 2).min(RECONNECT_MAX)
 }
 
 /// Encode + send a Phoenix message as a websocket text frame.
@@ -259,6 +355,39 @@ mod tests {
     fn config_defaults_to_25s_heartbeat() {
         let c = RealtimeConfig::new("https://x.supabase.co", "anon", "jwt", "tenant_demo", vec!["nodes".into()]);
         assert_eq!(c.heartbeat, DEFAULT_HEARTBEAT);
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        assert_eq!(next_backoff(Duration::from_millis(500)), Duration::from_secs(1));
+        assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
+        assert_eq!(next_backoff(Duration::from_secs(20)), RECONNECT_MAX); // 40s capped at 30s
+        assert_eq!(next_backoff(RECONNECT_MAX), RECONNECT_MAX);
+    }
+
+    #[test]
+    fn heartbeat_liveness_forces_reconnect_after_consecutive_misses() {
+        let mut s = SessionState::default();
+        // First tick: nothing outstanding → ok, then we "send" one.
+        assert!(s.heartbeat_due());
+        s.heartbeat_sent("1".into());
+        // Reply arrives → counter clears.
+        s.awaiting_heartbeat = false;
+        s.missed_heartbeats = 0;
+        assert!(s.heartbeat_due());
+        s.heartbeat_sent("2".into());
+        // No reply: each due-tick increments; the 2nd consecutive miss trips.
+        assert!(s.heartbeat_due(), "1 miss tolerated");
+        s.heartbeat_sent("3".into());
+        assert!(!s.heartbeat_due(), "2nd consecutive miss forces reconnect");
+    }
+
+    #[test]
+    fn alloc_ref_is_monotonic_strings() {
+        let mut s = SessionState::default();
+        assert_eq!(s.alloc_ref(), "1");
+        assert_eq!(s.alloc_ref(), "2");
+        assert_eq!(s.alloc_ref(), "3");
     }
 
     /// Live smoke test against a real Supabase project. Ignored by default;
