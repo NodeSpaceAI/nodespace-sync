@@ -41,11 +41,17 @@ use crate::conflict::{ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
 
-/// Build the minimal [`NodeVersionInfo`] the [`ConflictResolver`] needs. Only
-/// `node_id` + `version` participate in detect/resolve; `content`/`modified_at`/
-/// `parent_id` are set to inert defaults (the slice does not yet probe cloud
-/// parentage, so structural conflicts fall through to ContentOnly — #105 / a
-/// follow-up wires true structural detection).
+/// Build the minimal [`NodeVersionInfo`] the [`ConflictResolver`] needs.
+///
+/// **This is a local-wins rebase, not true last-WRITER-wins.** Only `node_id` +
+/// `version` are populated; `content`/`modified_at` are stubbed, so the resolver
+/// can't compare timestamps — `ContentOnly` always rebases the *local* patch onto
+/// the current cloud version (local content wins). For the single-writer-per-node
+/// reality that's correct, but a genuinely newer remote edit would be overwritten
+/// once two real writers race. True LWW (thread cloud `modified_at` from the
+/// probe) and structural-parentage detection (`parent_id` is always `None`, so
+/// move-vs-edit collapses to `ContentOnly`) are a tracked follow-up — the probe
+/// (`probe_node_version`) would need to return `modified_at` + the parent edge.
 fn conflict_info(id: &str, version: i64) -> NodeVersionInfo {
     NodeVersionInfo {
         node_id: id.to_string(),
