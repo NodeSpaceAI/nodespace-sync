@@ -23,19 +23,6 @@ path = "src/bin/sync-bootstrap.rs"
 name = "29_dev_signup_smoke"
 required-features = ["dev-auth"]
 
-# Smoke example for #12 — push path exercised end-to-end against
-# a bootstrapped local namespace. Requires `dev-auth` for the signin
-# helper.
-[[example]]
-name = "12_push_smoke"
-required-features = ["dev-auth"]
-
-# Smoke example for #13 — pull path: two clients, LIVE SELECT,
-# echo-gate roundtrip. Requires `dev-auth` for the signin helper.
-[[example]]
-name = "13_pull_smoke"
-required-features = ["dev-auth"]
-
 [features]
 default = []
 # Enables `src/auth/dev.rs` — direct SurrealDB signup/signin against the

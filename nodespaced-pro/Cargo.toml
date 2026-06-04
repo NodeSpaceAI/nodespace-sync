@@ -45,6 +45,10 @@ base64 = "0.22"
 rand = "0.8"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Pin a rustls CryptoProvider: surrealdb(ring) + reqwest(aws-lc-rs) +
+# tokio-tungstenite(ring, via nodespace-sync) leave the process default
+# ambiguous, so TLS panics on first use unless one is installed in main().
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

@@ -37,8 +37,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::echo::EchoGuard;
-use crate::push::cloud_writer::WriteOutcome;
-use crate::push::postgrest::PostgrestWriter;
+use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
 
 /// What the orchestrator resolves a `node_id` into so the consumer can push it.
 ///
