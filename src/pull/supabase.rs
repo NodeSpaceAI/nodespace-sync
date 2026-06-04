@@ -1,0 +1,470 @@
+//! Supabase pull-apply types — parse Realtime `postgres_changes` rows into the
+//! Core-shaped values the local DB applies (epic #88, ADR-036). Depends on T3's
+//! [`crate::pull::realtime::PostgresChange`].
+//!
+//! This is the Supabase analogue of the SurrealDB `remote_node` /
+//! `remote_relationship` / `event_processor` types. The Postgres row is plain
+//! JSON (no SurrealDB `RecordId`/`Datetime` newtypes) and carries **no
+//! `access_tags`** — Postgres RLS gates visibility per-subscriber at broadcast
+//! time, so a row only arrives if the user may see it. The local DB stays
+//! Core-shaped exactly as before.
+//!
+//! Scope (T5): the row types + the `PostgresChange → RemoteApply` mapping, unit
+//! tested in isolation. Wiring the apply loop into the orchestrator (replacing
+//! the SurrealDB `event_processor`/`live_select` and `CloudSyncService`
+//! construction) is T6.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
+use nodespace_core::Node;
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, trace};
+
+use crate::echo::EchoGuard;
+use crate::pull::realtime::{ChangeKind, PostgresChange};
+
+/// Table names the pull path applies. Anything else is ignored.
+pub const TABLE_NODES: &str = "nodes";
+pub const TABLE_RELATIONSHIPS: &str = "relationships";
+pub const TABLE_EMBEDDINGS: &str = "embeddings";
+
+fn default_lifecycle() -> String {
+    "active".to_string()
+}
+
+/// A cloud `nodes` row as carried in a `postgres_changes` `record`. Mirrors the
+/// T1 schema columns; `access_tags` does not exist (RLS replaces it).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SupabaseNode {
+    pub id: String,
+    pub node_type: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub properties: Value,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default = "default_lifecycle")]
+    pub lifecycle_status: String,
+    pub version: i64,
+    #[serde(default = "Utc::now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub modified_at: DateTime<Utc>,
+    /// Server-assigned monotonic cursor (T1 `sync_seq`). Forwarded to the
+    /// reconnect/reconciliation sweep; the apply path doesn't interpret it.
+    #[serde(default)]
+    pub sync_seq: i64,
+}
+
+impl SupabaseNode {
+    /// Convert into a Core-shaped [`Node`]. `mentions`/`mentioned_in` are
+    /// computed by `NodeService` from the relationship table, not the node row,
+    /// so they're left empty (same as the SurrealDB path).
+    pub fn to_core_node(&self) -> Node {
+        Node {
+            id: self.id.clone(),
+            node_type: self.node_type.clone(),
+            content: self.content.clone(),
+            version: self.version,
+            created_at: self.created_at,
+            modified_at: self.modified_at,
+            properties: self.properties.clone(),
+            mentions: vec![],
+            mentioned_in: vec![],
+            title: self.title.clone(),
+            lifecycle_status: self.lifecycle_status.clone(),
+        }
+    }
+}
+
+/// A cloud `relationships` row (has_child / member_of edge).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SupabaseRelationship {
+    pub id: String,
+    pub in_node: String,
+    pub out_node: String,
+    pub relationship_type: String,
+}
+
+/// A decoded, Core-shaped change ready for the apply closure. The Supabase
+/// analogue of the SurrealDB `RemoteChange` enum.
+#[derive(Debug, Clone)]
+pub enum RemoteApply {
+    /// INSERT/UPDATE on `nodes` — upsert the node locally.
+    NodeUpsert { node: Box<SupabaseNode> },
+    /// DELETE on `nodes` — remove `id` locally.
+    NodeDelete { id: String },
+    /// INSERT/UPDATE on `relationships` — apply the edge locally.
+    RelUpsert { rel: Box<SupabaseRelationship> },
+    /// DELETE on `relationships` — drop the edge locally.
+    RelDelete { rel: Box<SupabaseRelationship> },
+}
+
+impl RemoteApply {
+    /// Bare node/edge id this change targets (for logging + echo keying).
+    pub fn id(&self) -> &str {
+        match self {
+            RemoteApply::NodeUpsert { node } => &node.id,
+            RemoteApply::NodeDelete { id } => id,
+            RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => &rel.id,
+        }
+    }
+
+    /// Cloud OCC version, for the echo gate. Only node upserts carry one.
+    pub fn version(&self) -> Option<i64> {
+        match self {
+            RemoteApply::NodeUpsert { node } => Some(node.version),
+            _ => None,
+        }
+    }
+
+    /// Monotonic cursor to advance the reconnect sweep. Only node upserts carry
+    /// one; negatives are dropped so a corrupt row can't rewind the cursor.
+    pub fn sync_seq(&self) -> Option<u64> {
+        match self {
+            RemoteApply::NodeUpsert { node } if node.sync_seq >= 0 => Some(node.sync_seq as u64),
+            _ => None,
+        }
+    }
+}
+
+/// Map a raw `postgres_changes` row to a Core-shaped [`RemoteApply`].
+///
+/// Returns `Ok(None)` for changes the pull path doesn't apply directly:
+/// - `embeddings` (applied via the embedding path, not the node apply loop)
+/// - any unknown table
+///
+/// Errors on a structurally invalid row (missing table, or a record that fails
+/// to deserialize) so the caller can log + skip without crashing the loop.
+pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
+    if change.table.is_empty() {
+        bail!("postgres_changes row has empty table");
+    }
+    match change.table.as_str() {
+        TABLE_NODES => match change.kind {
+            ChangeKind::Insert | ChangeKind::Update => {
+                let node: SupabaseNode = parse_record(&change.record, "nodes")?;
+                Ok(Some(RemoteApply::NodeUpsert { node: Box::new(node) }))
+            }
+            ChangeKind::Delete => {
+                let id = delete_id(&change.old_record, "nodes")?;
+                Ok(Some(RemoteApply::NodeDelete { id }))
+            }
+        },
+        TABLE_RELATIONSHIPS => match change.kind {
+            ChangeKind::Insert | ChangeKind::Update => {
+                let rel: SupabaseRelationship = parse_record(&change.record, "relationships")?;
+                Ok(Some(RemoteApply::RelUpsert { rel: Box::new(rel) }))
+            }
+            ChangeKind::Delete => {
+                let rel: SupabaseRelationship = parse_record(&change.old_record, "relationships")?;
+                Ok(Some(RemoteApply::RelDelete { rel: Box::new(rel) }))
+            }
+        },
+        // Embeddings flow through the dedicated embedding apply path, not here.
+        TABLE_EMBEDDINGS => Ok(None),
+        _ => Ok(None),
+    }
+}
+
+fn parse_record<T: for<'de> Deserialize<'de>>(record: &Value, table: &str) -> Result<T> {
+    if record.is_null() {
+        bail!("{table} change has null record");
+    }
+    serde_json::from_value(record.clone())
+        .map_err(|e| anyhow::anyhow!("decode {table} record: {e}"))
+}
+
+/// A DELETE under `REPLICA IDENTITY FULL` carries the old row in `old_record`;
+/// pull only needs its id.
+fn delete_id(old_record: &Value, table: &str) -> Result<String> {
+    old_record
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("{table} DELETE missing old_record.id"))
+}
+
+/// Orchestrator-supplied callback that writes a [`RemoteApply`] to the local DB
+/// (via `NodeService` with `source_client_id = "sync-service"` so the push-side
+/// echo gate skips the broadcast the local write triggers). Supplied by T6.
+pub trait ApplySupabase: Send + Sync + 'static {
+    fn apply(&self, change: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+}
+
+/// Drains T3's [`PostgresChange`] channel: maps each row, applies the L2 cloud-
+/// echo gate (skip changes that are our own just-pushed writes), dispatches
+/// surviving changes to the apply closure, and records the local write as an L2
+/// backup. Runs until cancelled or the channel closes.
+pub struct SupabaseApplyLoop<A: ApplySupabase> {
+    rx: mpsc::Receiver<PostgresChange>,
+    echo: Arc<EchoGuard>,
+    apply: A,
+    cancel: CancellationToken,
+}
+
+impl<A: ApplySupabase> SupabaseApplyLoop<A> {
+    pub fn new(
+        rx: mpsc::Receiver<PostgresChange>,
+        echo: Arc<EchoGuard>,
+        apply: A,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self { rx, echo, apply, cancel }
+    }
+
+    pub async fn run(mut self) {
+        info!("supabase pull apply loop started");
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    info!("supabase pull apply loop: cancelled");
+                    return;
+                }
+                next = self.rx.recv() => match next {
+                    Some(change) => self.handle(change).await,
+                    None => {
+                        info!("supabase pull apply loop: change channel closed");
+                        return;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn handle(&self, change: PostgresChange) {
+        let apply = match map_change(&change) {
+            Ok(Some(a)) => a,
+            Ok(None) => return, // embeddings / unknown table — not applied here
+            Err(e) => {
+                error!(error = %e, table = %change.table, "supabase pull: undecodable change, skipping");
+                return;
+            }
+        };
+
+        // L2 cloud-echo gate: a node change carrying the exact version we just
+        // pushed to cloud is our own write coming back — skip it.
+        if let (id, Some(version)) = (apply.id(), apply.version()) {
+            if version >= 0 && self.echo.should_skip_live_select(id, version as u64) {
+                trace!(node_id = id, version, "supabase pull: skipping cloud echo");
+                return;
+            }
+        }
+
+        let id = apply.id().to_string();
+        let version = apply.version();
+        if let Err(e) = self.apply.apply(apply).await {
+            error!(error = %e, node_id = %id, "supabase pull: apply failed");
+            return;
+        }
+        // L2 backup: record that this id@version is now local, so a later
+        // broadcast of the same write is recognised as an echo.
+        if let Some(v) = version {
+            if v >= 0 {
+                self.echo.record_local_write(&id, v as u64);
+            }
+        }
+        debug!(node_id = %id, "supabase pull: applied remote change");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node_change(kind: &str, record: Value, old: Value) -> PostgresChange {
+        PostgresChange {
+            schema: "tenant_demo".into(),
+            table: "nodes".into(),
+            kind: match kind {
+                "INSERT" => ChangeKind::Insert,
+                "UPDATE" => ChangeKind::Update,
+                _ => ChangeKind::Delete,
+            },
+            record,
+            old_record: old,
+            commit_timestamp: None,
+        }
+    }
+
+    #[test]
+    fn parses_node_record_into_core_node() {
+        let rec = json!({
+            "id": "abc-123", "node_type": "text", "content": "hi",
+            "properties": {"k": 1}, "title": "T", "lifecycle_status": "active",
+            "version": 4, "sync_seq": 9,
+            "created_at": "2026-06-03T10:00:00Z", "modified_at": "2026-06-03T10:05:00Z"
+        });
+        let apply = map_change(&node_change("INSERT", rec, Value::Null)).unwrap().unwrap();
+        match &apply {
+            RemoteApply::NodeUpsert { node } => {
+                let core = node.to_core_node();
+                assert_eq!(core.id, "abc-123");
+                assert_eq!(core.version, 4);
+                assert_eq!(core.content, "hi");
+                assert_eq!(core.properties["k"], 1);
+                assert!(core.mentions.is_empty());
+            }
+            other => panic!("expected NodeUpsert, got {other:?}"),
+        }
+        assert_eq!(apply.version(), Some(4));
+        assert_eq!(apply.sync_seq(), Some(9));
+        assert_eq!(apply.id(), "abc-123");
+    }
+
+    #[test]
+    fn node_record_defaults_missing_optional_fields() {
+        // Minimal row: required id/node_type/version, everything else defaulted.
+        let rec = json!({ "id": "x", "node_type": "text", "version": 1 });
+        let apply = map_change(&node_change("UPDATE", rec, Value::Null)).unwrap().unwrap();
+        let RemoteApply::NodeUpsert { node } = &apply else { panic!("expected upsert") };
+        assert_eq!(node.lifecycle_status, "active");
+        assert_eq!(node.content, "");
+        assert_eq!(node.title, None);
+    }
+
+    #[test]
+    fn node_delete_takes_id_from_old_record() {
+        let apply = map_change(&node_change("DELETE", Value::Null, json!({"id": "gone"})))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&apply, RemoteApply::NodeDelete { id } if id == "gone"));
+        assert_eq!(apply.version(), None);
+        assert_eq!(apply.sync_seq(), None);
+    }
+
+    #[test]
+    fn negative_sync_seq_is_dropped() {
+        let rec = json!({ "id": "x", "node_type": "text", "version": 1, "sync_seq": -5 });
+        let apply = map_change(&node_change("INSERT", rec, Value::Null)).unwrap().unwrap();
+        assert_eq!(apply.sync_seq(), None);
+    }
+
+    #[test]
+    fn maps_relationship_insert_and_delete() {
+        let rel = json!({"id": "r1", "in_node": "c1", "out_node": "n1", "relationship_type": "member_of"});
+        let mut ins = node_change("INSERT", rel.clone(), Value::Null);
+        ins.table = "relationships".into();
+        let apply = map_change(&ins).unwrap().unwrap();
+        assert!(matches!(&apply, RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of"));
+
+        let mut del = node_change("DELETE", Value::Null, rel);
+        del.table = "relationships".into();
+        let apply = map_change(&del).unwrap().unwrap();
+        assert!(matches!(&apply, RemoteApply::RelDelete { rel } if rel.id == "r1"));
+    }
+
+    #[test]
+    fn embeddings_and_unknown_tables_are_ignored() {
+        let mut emb = node_change("INSERT", json!({"id": "e1"}), Value::Null);
+        emb.table = "embeddings".into();
+        assert!(map_change(&emb).unwrap().is_none());
+
+        let mut unknown = node_change("INSERT", json!({"id": "z"}), Value::Null);
+        unknown.table = "widgets".into();
+        assert!(map_change(&unknown).unwrap().is_none());
+    }
+
+    #[test]
+    fn empty_table_or_bad_record_errors() {
+        let mut empty = node_change("INSERT", json!({"id": "x"}), Value::Null);
+        empty.table = "".into();
+        assert!(map_change(&empty).is_err());
+
+        // nodes INSERT with a record missing required fields → decode error.
+        assert!(map_change(&node_change("INSERT", json!({"id": "x"}), Value::Null)).is_err());
+
+        // nodes DELETE with no old_record id → error.
+        assert!(map_change(&node_change("DELETE", Value::Null, json!({}))).is_err());
+    }
+
+    // ── apply loop ────────────────────────────────────────────────────────────
+
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingApply {
+        applied: Arc<Mutex<Vec<String>>>,
+    }
+    impl ApplySupabase for RecordingApply {
+        fn apply(&self, change: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            let applied = self.applied.clone();
+            Box::pin(async move {
+                applied.lock().unwrap().push(change.id().to_string());
+                Ok(())
+            })
+        }
+    }
+
+    fn upsert_change(id: &str, version: i64) -> PostgresChange {
+        node_change(
+            "INSERT",
+            json!({ "id": id, "node_type": "text", "version": version }),
+            Value::Null,
+        )
+    }
+
+    #[tokio::test]
+    async fn loop_applies_changes_and_records_local_write() {
+        let echo = Arc::new(EchoGuard::new());
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply { applied: applied.clone() };
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone()).run());
+
+        tx.send(upsert_change("n1", 3)).await.unwrap();
+        // drop tx → channel closes → loop returns after draining.
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(*applied.lock().unwrap(), vec!["n1".to_string()]);
+        // local write recorded ⇒ the domain event this local apply triggers is
+        // recognised as our own echo and won't be re-pushed to cloud.
+        assert!(echo.should_skip_domain_event("n1", 3, None));
+    }
+
+    #[tokio::test]
+    async fn loop_skips_cloud_echo() {
+        let echo = Arc::new(EchoGuard::new());
+        // Pretend we just pushed n1@5 to cloud.
+        echo.record_cloud_write("n1", 5);
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply { applied: applied.clone() };
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(SupabaseApplyLoop::new(rx, echo, apply, cancel).run());
+
+        tx.send(upsert_change("n1", 5)).await.unwrap(); // echo — must be skipped
+        tx.send(upsert_change("n2", 1)).await.unwrap(); // genuine — applied
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(*applied.lock().unwrap(), vec!["n2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn loop_stops_on_cancel() {
+        let echo = Arc::new(EchoGuard::new());
+        let apply = RecordingApply::default();
+        let (_tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(SupabaseApplyLoop::new(rx, echo, apply, cancel.clone()).run());
+        cancel.cancel();
+        // returns promptly rather than blocking on recv.
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("loop did not stop on cancel")
+            .unwrap();
+    }
+}
