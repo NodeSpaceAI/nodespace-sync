@@ -447,6 +447,11 @@ async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
 /// at the top of each orchestrator iteration so a freshly-(re)connected session
 /// closes the gap the down socket left. Idempotent — re-applying our own writes
 /// is a no-op via `apply_node_upsert`'s stale-version gate.
+///
+/// **Catch-up is upsert-only** (see [`replay_nodes_since`]): a node deleted or
+/// access-revoked while offline never appears in a `sync_seq > cursor` SELECT, so
+/// the stale local copy is NOT removed here. Owning removals is the reconciliation
+/// sweep's job (T9 remainder, #95) — this is not complete catch-up.
 async fn run_reconnect_replay(
     config: &ProConfig,
     jwt: &str,
@@ -465,20 +470,39 @@ async fn run_reconnect_replay(
     )
     .await
     {
-        Ok((applies, new_cursor)) => {
+        Ok((applies, _batch_max)) => {
             let n = applies.len();
+            // Advance the cursor only to the highest *successfully-applied* seq.
+            // On the first failure, stop — that row (and everything after it) is
+            // replayed again on the next reconnect, never silently skipped.
+            let mut applied_up_to = cursor;
+            let mut halted = false;
             for change in applies {
-                apply_change(ns, change).await;
+                let seq = change.sync_seq();
+                if apply_change(ns, change).await.is_ok() {
+                    if let Some(s) = seq {
+                        applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
+                    }
+                } else {
+                    halted = true;
+                    break;
+                }
             }
-            if let Some(nc) = new_cursor {
+            // Persist unconditionally: `set_sync_cursor` is monotonic, so this also
+            // flushes any higher value the live apply advanced in-memory while the
+            // replay batch was empty (the case a "save only on non-empty batch"
+            // guard would have dropped).
+            {
                 let mut st = sync_state.lock().await;
-                st.set_sync_cursor(nc);
+                if let Some(s) = applied_up_to {
+                    st.set_sync_cursor(s);
+                }
                 if let Err(e) = st.save() {
                     warn!(error = %e, "reconnect replay: cursor save failed");
                 }
             }
             if n > 0 {
-                info!(replayed = n, cursor = ?new_cursor, "reconnect replay: applied missed changes");
+                info!(replayed = n, halted_on_failure = halted, cursor = ?applied_up_to, "reconnect replay: applied missed changes");
             }
         }
         Err(e) => warn!(error = %e, "reconnect replay failed — continuing with live sync"),
@@ -505,30 +529,41 @@ impl ApplySupabase for DaemonApply {
             // Steady-state apply: log-and-continue on failure rather than tearing
             // down the long-running subscription.
             let seq = change.sync_seq();
-            apply_change(&ns, change).await;
-            // Advance the cursor so the next reconnect replays only genuinely
-            // missed changes. In-memory only — persisting per change would thrash
-            // the state file under typing bursts; the reconnect path persists it.
-            if let Some(s) = seq {
-                sync_state.lock().await.set_sync_cursor(s);
+            let applied = apply_change(&ns, change).await.is_ok();
+            // Advance the cursor only on a SUCCESSFUL apply, so a failed live
+            // change isn't skipped — the next reconnect replays from a cursor that
+            // never passed it. In-memory only (monotonic via set_sync_cursor);
+            // persisting per change would thrash the state file under bursts — the
+            // reconnect path flushes it.
+            if applied {
+                if let Some(s) = seq {
+                    sync_state.lock().await.set_sync_cursor(s);
+                }
             }
             Ok(())
         })
     }
 }
 
-async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) {
+/// Apply one decoded change. Returns `Err(())` only when a **node** upsert/delete
+/// fails — so the reconnect replay can stop advancing the cursor past an
+/// unapplied row (a failed row is retried next reconnect, not skipped forever).
+/// Relationship-apply failures are logged but return `Ok` (they carry no
+/// `sync_seq`, and an edge can legitimately race ahead of its node rows).
+async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) -> Result<(), ()> {
     match change {
         RemoteApply::NodeUpsert { node } => {
             let core = node.to_core_node();
             if let Err(e) = apply_node_upsert(ns, &core.id, &core, core.version).await {
                 error!(node_id = %core.id, error = %e, "apply: node upsert failed");
+                return Err(());
             }
         }
         RemoteApply::NodeDelete { id } => {
             if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
                 if let Err(e) = ns.delete_node(&id, existing.version).await {
                     error!(node_id = %id, error = %e, "apply: node delete failed");
+                    return Err(());
                 }
             }
         }
@@ -562,6 +597,7 @@ async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) {
         // deletes are not yet routed (relationship-sync follow-up, #105).
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
+    Ok(())
 }
 
 /// Apply a node Upsert with a single retry on the narrow race between `get_node`
