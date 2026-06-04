@@ -82,18 +82,39 @@ pub struct PushNode {
     pub version: i64,
 }
 
+/// Fixed namespace for deriving deterministic relationship-edge ids (UUIDv5).
+/// Random/arbitrary — only its stability matters.
+const EDGE_ID_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x6e6f_6465_7370_6163_655f_7265_6c5f_7635);
+
+/// Deterministic edge id = UUIDv5(namespace, "in:out:type"). Idempotency without
+/// a schema UNIQUE constraint: the same logical edge always maps to the same PK,
+/// so a re-push / retry / lag-replay collides on the primary key (handled as a
+/// no-op by [`PostgrestWriter::insert_relationship`]) instead of inserting a
+/// duplicate row (#105).
+fn edge_id(in_node: &str, out_node: &str, rel_type: &str) -> String {
+    let name = format!("{in_node}:{out_node}:{rel_type}");
+    uuid::Uuid::new_v5(&EDGE_ID_NAMESPACE, name.as_bytes()).to_string()
+}
+
 /// Relationship types the tenant schema's `relationship_type` CHECK accepts AND
 /// that the push path is responsible for. `member_of` is excluded on purpose:
 /// it is created atomically with the node (see module docs).
 fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
     match rel.relationship_type.as_str() {
         // has_child: in_node = parent (from_id), out_node = child (to_id) — the
-        // direction the recursive RLS access walk expects.
-        "has_child" => Some(json!({
-            "in_node": strip_thing(&rel.from_id),
-            "out_node": strip_thing(&rel.to_id),
-            "relationship_type": "has_child",
-        })),
+        // direction the recursive RLS access walk expects. The id is derived
+        // deterministically so re-pushes are idempotent (#105).
+        "has_child" => {
+            let in_node = strip_thing(&rel.from_id);
+            let out_node = strip_thing(&rel.to_id);
+            Some(json!({
+                "id": edge_id(in_node, out_node, "has_child"),
+                "in_node": in_node,
+                "out_node": out_node,
+                "relationship_type": "has_child",
+            }))
+        }
         // member_of is written by the atomic node insert; mentions/custom violate
         // the schema CHECK. Both are intentionally not pushed here.
         _ => None,
@@ -298,10 +319,13 @@ where
 
         let local = conflict_info(id, local_version);
         let cloud = conflict_info(id, cloud_version);
-        match ConflictResolver::detect_and_resolve(&local, &cloud, cloud_version_for_echo(base, id)) {
+        match ConflictResolver::detect_and_resolve(&local, &cloud, cloud_version_for_echo(base, id))
+        {
             ResolutionOutcome::NoConflict => warn!(
                 node_id = id,
-                base, cloud_version, "supabase push: update rejected with no version conflict (RLS?)"
+                base,
+                cloud_version,
+                "supabase push: update rejected with no version conflict (RLS?)"
             ),
             ResolutionOutcome::PushMerged { target_version } => {
                 let target = target_version as i64;
@@ -436,8 +460,28 @@ mod tests {
         assert_eq!(edge["in_node"], "parent");
         assert_eq!(edge["out_node"], "child");
         assert_eq!(edge["relationship_type"], "has_child");
-        // Server assigns the id — we must not send one.
-        assert!(edge.get("id").is_none());
+        // #105: the edge carries a deterministic id so re-pushes are idempotent.
+        assert_eq!(edge["id"], edge_id("parent", "child", "has_child"));
+    }
+
+    #[test]
+    fn edge_id_is_deterministic_and_distinct() {
+        // Same (in, out, type) → same id (idempotent re-push); any change → a
+        // different id.
+        assert_eq!(
+            edge_id("a", "b", "has_child"),
+            edge_id("a", "b", "has_child")
+        );
+        assert_ne!(
+            edge_id("a", "b", "has_child"),
+            edge_id("b", "a", "has_child")
+        );
+        assert_ne!(
+            edge_id("a", "b", "has_child"),
+            edge_id("a", "c", "has_child")
+        );
+        // A valid UUID string.
+        assert!(uuid::Uuid::parse_str(&edge_id("a", "b", "has_child")).is_ok());
     }
 
     #[test]

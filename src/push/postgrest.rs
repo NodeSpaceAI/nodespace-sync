@@ -137,6 +137,33 @@ pub fn classify_insert(status: u16, body: &str, written_version: i64) -> Result<
     bail!("PostgREST INSERT failed: HTTP {status}: {body}")
 }
 
+/// SQLSTATE PostgreSQL raises when an INSERT violates a unique / primary-key
+/// constraint.
+pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
+
+/// Does the response indicate a unique / primary-key violation (`23505`)?
+/// PostgREST surfaces it as HTTP 409 with the SQLSTATE in the JSON `code`.
+pub fn is_unique_violation(status: u16, body: &str) -> bool {
+    if status != 409 {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|c| c == SQLSTATE_UNIQUE_VIOLATION)
+}
+
+/// Classify a relationship-edge INSERT. Like [`classify_insert`], but a unique /
+/// PK violation (`23505`) is **idempotent success**: the edge has a deterministic
+/// id (#105), so a duplicate insert means the edge already exists — `Applied`,
+/// not an error.
+pub fn classify_edge_insert(status: u16, body: &str) -> Result<WriteOutcome> {
+    if is_unique_violation(status, body) {
+        return Ok(WriteOutcome::Applied { cloud_version: 1 });
+    }
+    classify_insert(status, body, 1)
+}
+
 /// Classify an UPDATE/DELETE response sent with `Prefer: return=representation`.
 /// The body is the array of affected rows: empty → `NotApplied` (RLS reject /
 /// OCC miss / absent); non-empty → `Applied` at the returned row's `version`
@@ -311,8 +338,8 @@ impl PostgrestWriter {
             .context("INSERT relationships request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        // Relationship rows carry no app `version`; report applied at 1.
-        classify_insert(status, &body, 1)
+        // Deterministic edge id (#105): a 23505 duplicate is idempotent success.
+        classify_edge_insert(status, &body)
     }
 
     /// DELETE a relationship edge by id. Zero affected rows → `NotApplied`.
@@ -421,7 +448,32 @@ mod tests {
     #[test]
     fn insert_other_error_is_fault() {
         assert!(classify_insert(500, "boom", 3).is_err());
+        // A node id clash stays a fault on the generic insert path.
         assert!(classify_insert(409, r#"{"code":"23505","message":"dup"}"#, 3).is_err());
+    }
+
+    #[test]
+    fn detects_unique_violation_only_on_409_23505() {
+        assert!(is_unique_violation(409, r#"{"code":"23505","message":"dup key"}"#));
+        assert!(!is_unique_violation(409, r#"{"code":"42501"}"#)); // RLS, not unique
+        assert!(!is_unique_violation(403, r#"{"code":"23505"}"#)); // wrong status
+        assert!(!is_unique_violation(201, ""));
+    }
+
+    #[test]
+    fn edge_insert_treats_unique_violation_as_idempotent() {
+        // #105: a deterministic-id edge re-insert (23505) is idempotent success,
+        // unlike the node path which faults.
+        assert!(matches!(
+            classify_edge_insert(409, r#"{"code":"23505","message":"dup key"}"#).unwrap(),
+            WriteOutcome::Applied { .. }
+        ));
+        assert!(matches!(classify_edge_insert(201, "").unwrap(), WriteOutcome::Applied { .. }));
+        assert!(matches!(
+            classify_edge_insert(403, r#"{"code":"42501"}"#).unwrap(),
+            WriteOutcome::NotApplied
+        ));
+        assert!(classify_edge_insert(500, "boom").is_err());
     }
 
     #[test]
