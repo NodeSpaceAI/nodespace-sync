@@ -108,3 +108,8 @@ serial_test = "3"
 # Feature unions across dep specs, so this is additive — the lib's
 # protocol-ws / rustls features stay intact.
 surrealdb = { version = "3", default-features = false, features = ["kv-mem"] }
+# T6 slice example: surrealdb(ring) + reqwest(aws-lc-rs) + tokio-tungstenite(ring)
+# all pull rustls 0.23, so its process-level CryptoProvider is ambiguous and
+# panics unless one is installed explicitly. The example installs the ring
+# provider at startup; the real daemon (T6-proper) must do the same.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }

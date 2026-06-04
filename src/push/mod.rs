@@ -32,9 +32,12 @@ pub mod event_consumer;
 pub mod postgrest;
 pub mod stamped_node;
 pub mod stamping;
+pub mod supabase;
 
 pub use cloud_writer::{CloudWriter, WriteOutcome};
 pub use embedding_writer::{should_skip_stale, EmbeddingWriter, StampedEmbedding};
 pub use event_consumer::EventConsumer;
+pub use postgrest::{PostgrestConfig, PostgrestWriter};
 pub use stamped_node::StampedNode;
 pub use stamping::{AccessTagStamper, StampingError, SyncStampConfig};
+pub use supabase::{PushNode, SupabasePushConsumer};

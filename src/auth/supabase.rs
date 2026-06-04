@@ -1,0 +1,84 @@
+//! Supabase Auth — password grant.
+//!
+//! Minimal email/password → JWT sign-in against Supabase Auth (GoTrue), the
+//! Supabase analogue of the SurrealDB [`super::dev`] signin. The returned
+//! `access_token` is the user JWT that drives Postgres RLS for both the pull
+//! ([`crate::pull::realtime`] `phx_join`) and push
+//! ([`crate::push::postgrest`] `Authorization`) paths.
+//!
+//! Scope (validation slice / M1): just the password grant, enough to sign the
+//! seeded `tenant_demo` users in. The full auth broker (PKCE, refresh, OAuth) is
+//! the cloud-side T13 work; this is a forward seed of that surface, not its
+//! replacement.
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+/// A successful Supabase Auth token response (the fields the sync paths use).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SupabaseSession {
+    /// The user JWT — carried in `phx_join` (pull) and `Authorization` (push).
+    pub access_token: String,
+    /// Refresh token for the eventual JWT-refresh loop (T9/T13). Captured now so
+    /// callers don't have to re-parse the response later.
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Lifetime in seconds (typically 3600). Informational for the slice.
+    #[serde(default)]
+    pub expires_in: Option<i64>,
+}
+
+/// Sign in with email + password via `POST /auth/v1/token?grant_type=password`.
+///
+/// `base_url` is the project URL (e.g. `https://abc.supabase.co`); `anon_key` is
+/// the project anon/publishable key (the `apikey` header GoTrue requires).
+pub async fn sign_in_password(
+    base_url: &str,
+    anon_key: &str,
+    email: &str,
+    password: &str,
+) -> Result<SupabaseSession> {
+    let url = format!(
+        "{}/auth/v1/token?grant_type=password",
+        base_url.trim_end_matches('/')
+    );
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({ "email": email, "password": password }))
+        .send()
+        .await
+        .context("supabase auth: password grant request")?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        // GoTrue returns the failure reason in the body (e.g. invalid grant);
+        // surface it rather than a bare status so a bad seed is debuggable.
+        bail!("supabase auth: sign-in failed ({status}): {body}");
+    }
+    serde_json::from_str(&body).context("supabase auth: decode token response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_token_response_with_optional_fields() {
+        let body = r#"{"access_token":"jwt-abc","refresh_token":"r1","expires_in":3600,"token_type":"bearer"}"#;
+        let s: SupabaseSession = serde_json::from_str(body).unwrap();
+        assert_eq!(s.access_token, "jwt-abc");
+        assert_eq!(s.refresh_token.as_deref(), Some("r1"));
+        assert_eq!(s.expires_in, Some(3600));
+    }
+
+    #[test]
+    fn decodes_minimal_token_response() {
+        // Only access_token is load-bearing; the rest must default cleanly.
+        let s: SupabaseSession = serde_json::from_str(r#"{"access_token":"only"}"#).unwrap();
+        assert_eq!(s.access_token, "only");
+        assert!(s.refresh_token.is_none());
+        assert!(s.expires_in.is_none());
+    }
+}

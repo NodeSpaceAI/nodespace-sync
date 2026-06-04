@@ -21,3 +21,8 @@
 
 #[cfg(feature = "dev-auth")]
 pub mod dev;
+
+/// Supabase Auth (GoTrue) sign-in for the ADR-036 migration. Unlike [`dev`],
+/// this is a real migration path (not feature-gated) — the slice and the
+/// eventual Supabase orchestrator authenticate through it.
+pub mod supabase;

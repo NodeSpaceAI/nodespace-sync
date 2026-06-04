@@ -24,6 +24,8 @@ pub mod pull;
 pub mod push;
 pub mod reconnect;
 pub mod state;
+pub mod supabase_sync;
 pub mod sync_service;
 
+pub use supabase_sync::{SupabaseSyncConfig, SupabaseSyncService};
 pub use sync_service::{CloudSyncConfig, CloudSyncService, SyncStatus};
