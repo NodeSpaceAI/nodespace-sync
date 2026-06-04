@@ -40,9 +40,22 @@ pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
         .max()
 }
 
-/// Fetch + map the replay batch: every `nodes` row with `sync_seq > cursor`,
-/// RLS-gated as the acting user (the JWT), as [`RemoteApply::NodeUpsert`]s, plus
-/// the batch's max `sync_seq` (the cursor to persist once they're applied).
+/// One PostgREST page. The server also enforces its own `max-rows` cap; we send
+/// an explicit `limit` and page until a short page so a large offline gap is
+/// caught up in full rather than truncated to the first page.
+const PAGE_SIZE: usize = 1000;
+
+/// Fetch + map the replay: every `nodes` row with `sync_seq > cursor`, RLS-gated
+/// as the acting user (the JWT), in `sync_seq` order, **paged to completion**, as
+/// [`RemoteApply::NodeUpsert`]s plus the final max `sync_seq` (the cursor to
+/// persist once applied).
+///
+/// **Boundary — this primitive cannot carry removals.** A node deleted on cloud
+/// is gone from the `nodes` table, and a node whose access was revoked is hidden
+/// by RLS, so neither can ever appear in a `sync_seq > cursor` SELECT. Cursor
+/// replay therefore only ever *adds/updates* local rows; removing stale local
+/// rows after an offline delete/revocation needs a separate full-set reconcile or
+/// tombstones (the reconciliation sweep — T9 remainder, #95), NOT this cursor.
 pub async fn replay_nodes_since(
     http: &reqwest::Client,
     base_url: &str,
@@ -52,30 +65,43 @@ pub async fn replay_nodes_since(
     cursor: Option<u64>,
 ) -> Result<(Vec<RemoteApply>, Option<u64>)> {
     let url = format!("{}/rest/v1/nodes", base_url.trim_end_matches('/'));
-    let resp = http
-        .get(url)
-        .query(&since_query(cursor))
-        .header("apikey", anon_key)
-        .header("Authorization", format!("Bearer {jwt}"))
-        .header("Accept-Profile", schema)
-        .send()
-        .await
-        .context("replay GET nodes")?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    if !(200..300).contains(&status) {
-        bail!("PostgREST replay failed: HTTP {status}: {body}");
-    }
-    let nodes: Vec<SupabaseNode> =
-        serde_json::from_str(&body).context("decode replay nodes batch")?;
-    let next = max_cursor(&nodes);
-    let applies = nodes
-        .into_iter()
-        .map(|node| RemoteApply::NodeUpsert {
+    let mut applies = Vec::new();
+    let mut cur = cursor;
+    loop {
+        let mut params = since_query(cur);
+        params.push(("limit".to_string(), PAGE_SIZE.to_string()));
+        let resp = http
+            .get(&url)
+            .query(&params)
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("replay GET nodes")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST replay failed: HTTP {status}: {body}");
+        }
+        let nodes: Vec<SupabaseNode> =
+            serde_json::from_str(&body).context("decode replay nodes batch")?;
+        let got = nodes.len();
+        let page_max = max_cursor(&nodes);
+        applies.extend(nodes.into_iter().map(|node| RemoteApply::NodeUpsert {
             node: Box::new(node),
-        })
-        .collect();
-    Ok((applies, next))
+        }));
+        match page_max {
+            // Cursor moved forward → fetch the next page from the new max.
+            Some(mx) if Some(mx) != cur => cur = Some(mx),
+            // No progress (empty / all-negative / stuck) → stop, never spin.
+            _ => break,
+        }
+        if got < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok((applies, cur))
 }
 
 #[cfg(test)]
