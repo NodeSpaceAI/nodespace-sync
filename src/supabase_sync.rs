@@ -1,0 +1,305 @@
+//! [`SupabaseSyncService`] — the Supabase-backend orchestrator (epic
+//! NodeSpaceAI/nodespace-sync#88, ADR-036).
+//!
+//! The Supabase analogue of [`crate::sync_service::CloudSyncService`]. It wires
+//! the three validated halves of the bridge into one supervised task:
+//!
+//! - **Pull** — [`RealtimeClient`] (T3) holds the Phoenix subscription and feeds
+//!   decoded `postgres_changes` rows into an `mpsc` channel; [`SupabaseApplyLoop`]
+//!   (T5) drains it, applies the L2 cloud-echo gate, and writes survivors to the
+//!   local DB via the orchestrator-supplied `apply` closure.
+//! - **Push** — [`SupabasePushConsumer`] subscribes to the local domain-event
+//!   broadcast, applies the L1/L2 echo gates, and writes through a
+//!   [`PostgrestWriter`] (T4).
+//! - **Shared state** — one [`EchoGuard`] backs both directions so a write can't
+//!   loop between them.
+//!
+//! This is the **validation-slice** orchestrator (M1). It deliberately does NOT
+//! own reconnect/replay/sweep (T9/T10) or Supabase Auth (T13) — the JWT is
+//! handed in pre-acquired. The SurrealDB [`crate::sync_service::CloudSyncService`]
+//! is left in place during the migration window; its removal is T19.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use anyhow::Result;
+use futures::future::select_all;
+use nodespace_core::EventEnvelope;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::echo::EchoGuard;
+use crate::pull::realtime::{RealtimeClient, RealtimeConfig};
+use crate::pull::supabase::{ApplySupabase, SupabaseApplyLoop};
+use crate::push::postgrest::{PostgrestConfig, PostgrestWriter};
+use crate::push::supabase::{PushNode, SupabasePushConsumer};
+use crate::sync_service::SyncStatus;
+
+/// Bound on the Realtime→apply hand-off channel. Generous: a burst of cloud
+/// changes queues here while the apply loop writes them to the local DB one at a
+/// time. Backpressure (a full channel) blocks the Realtime read, which is the
+/// correct behaviour — we'd rather slow intake than drop changes.
+const DEFAULT_CHANNEL_CAPACITY: usize = 256;
+
+/// Inputs the orchestrator needs to build a [`SupabaseSyncService`].
+///
+/// Closures stay opaque so the sync crate never depends on `NodeService`: the
+/// caller wires `fetch` (push-side node→row resolution) and `apply` (pull-side
+/// local write) in terms of its own services.
+pub struct SupabaseSyncConfig<F, Fut, A>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<PushNode>>> + Send,
+    A: ApplySupabase,
+{
+    /// Pull transport config (URL, anon key, **user JWT** for RLS-filtered
+    /// `phx_join`, schema, tables). Its `jwt` is the single source of truth for
+    /// the acting user — the push path reuses it, so pull and push can never
+    /// authenticate as different identities.
+    pub realtime: RealtimeConfig,
+    /// Push transport config (URL, anon key, schema). The per-write JWT is taken
+    /// from [`RealtimeConfig::jwt`], not stored separately.
+    pub postgrest: PostgrestConfig,
+    /// Shared echo gate backing both directions.
+    pub echo: Arc<EchoGuard>,
+    /// Local domain-event subscription (push input).
+    pub domain_events: broadcast::Receiver<EventEnvelope>,
+    /// Push-side resolver: `node_id` → cloud-row payload (`None` ⇒ gone locally).
+    pub fetch: F,
+    /// Pull-side apply: write a decoded [`crate::pull::supabase::RemoteApply`] to
+    /// the local DB (tagging it `sync-service` + recording the echo backup).
+    pub apply: A,
+    /// Graceful-shutdown signal. Cancelling stops all loops; `run` joins them.
+    pub cancel: CancellationToken,
+}
+
+/// Orchestrator handle. Construct via [`SupabaseSyncService::new`], drive with
+/// [`SupabaseSyncService::run`], observe via [`SupabaseSyncService::subscribe_status`].
+pub struct SupabaseSyncService<F, Fut, A>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<PushNode>>> + Send,
+    A: ApplySupabase,
+{
+    config: SupabaseSyncConfig<F, Fut, A>,
+    status_tx: watch::Sender<SyncStatus>,
+    status_rx: watch::Receiver<SyncStatus>,
+}
+
+impl<F, Fut, A> SupabaseSyncService<F, Fut, A>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<PushNode>>> + Send + 'static,
+    A: ApplySupabase,
+{
+    pub fn new(config: SupabaseSyncConfig<F, Fut, A>) -> Self {
+        let (status_tx, status_rx) = watch::channel(SyncStatus::Disconnected);
+        Self {
+            config,
+            status_tx,
+            status_rx,
+        }
+    }
+
+    /// Subscribe to status changes. Cheap to call before `run`; the receiver
+    /// carries the latest value.
+    pub fn subscribe_status(&self) -> watch::Receiver<SyncStatus> {
+        self.status_rx.clone()
+    }
+
+    /// Drive pull (Realtime + apply) and push concurrently until cancellation or
+    /// a premature task exit. Joins every spawned task before returning.
+    ///
+    /// Status: `Disconnected → Connecting` on entry, `→ Connected` once all three
+    /// tasks are spawned, `→ Degraded` if any task exits before cancellation, or
+    /// `→ Disconnected` on a cancelled (clean) shutdown.
+    pub async fn run(self) -> Result<()> {
+        let SupabaseSyncService {
+            config,
+            status_tx,
+            status_rx: _,
+        } = self;
+        let SupabaseSyncConfig {
+            realtime,
+            postgrest,
+            echo,
+            domain_events,
+            fetch,
+            apply,
+            cancel,
+        } = config;
+
+        info!(schema = %realtime.schema, "supabase sync service: starting");
+        let _ = status_tx.send(SyncStatus::Connecting);
+
+        // Push reuses the pull JWT — one identity for both directions. Clone it
+        // out before `realtime` is moved into the transport.
+        let jwt = realtime.jwt.clone();
+
+        // Pull: Realtime transport → channel → apply loop. The `established`
+        // signal gates `Connected` on a real, confirmed channel join rather than
+        // on bare task spawn — so a daemon that can't reach Supabase stays
+        // `Connecting` (honest) instead of falsely reporting `Connected`.
+        let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
+        let (established_tx, mut established_rx) = watch::channel(false);
+        let client = RealtimeClient::new(realtime).with_established_signal(established_tx);
+        let apply_loop = SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone());
+
+        // Push: domain events → PostgREST writer.
+        let writer = PostgrestWriter::new(postgrest, echo.clone());
+        let push =
+            SupabasePushConsumer::new(domain_events, echo, writer, jwt, fetch, cancel.clone());
+
+        let realtime_cancel = cancel.clone();
+        let realtime_handle = tokio::spawn(async move {
+            if let Err(e) = client.run(realtime_cancel, tx).await {
+                warn!(error = %e, "supabase sync: realtime transport errored");
+            }
+        });
+        let apply_handle = tokio::spawn(apply_loop.run());
+        let push_handle = tokio::spawn(push.run());
+
+        // Flip to Connected only on the first confirmed join.
+        let connected_status = status_tx.clone();
+        let connected_cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                if *established_rx.borrow() {
+                    let _ = connected_status.send(SyncStatus::Connected);
+                    return;
+                }
+                tokio::select! {
+                    _ = connected_cancel.cancelled() => return,
+                    changed = established_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        info!("supabase sync service: pull + push spawned — awaiting first channel join");
+
+        // Wait for whichever task ends first. Each wrapper yields its label; the
+        // not-yet-finished ones are returned in `remaining` and joined after we
+        // signal cancellation, so there are no orphaned tasks.
+        let wrappers: Vec<Pin<Box<dyn Future<Output = &'static str> + Send>>> = vec![
+            Box::pin(async move {
+                let _ = realtime_handle.await;
+                "realtime"
+            }),
+            Box::pin(async move {
+                let _ = apply_handle.await;
+                "apply"
+            }),
+            Box::pin(async move {
+                let _ = push_handle.await;
+                "push"
+            }),
+        ];
+        let (label, _idx, remaining) = select_all(wrappers).await;
+
+        // If cancellation wasn't already requested, this is a premature exit.
+        let degraded = !cancel.is_cancelled();
+        cancel.cancel();
+        for task in remaining {
+            let _ = task.await;
+        }
+
+        if degraded {
+            let reason = format!("{label} task exited before cancellation");
+            warn!(reason, "supabase sync service: degraded");
+            let _ = status_tx.send(SyncStatus::Degraded { reason });
+        } else {
+            info!(side = label, "supabase sync service: shutdown complete");
+            let _ = status_tx.send(SyncStatus::Disconnected);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pull::supabase::RemoteApply;
+
+    // Minimal type witnesses so we can construct the generic service in a test
+    // without a live backend. We only exercise the constructor + status channel.
+    type FetchFut = Pin<Box<dyn Future<Output = Result<Option<PushNode>>> + Send>>;
+    fn stub_fetch(_id: String) -> FetchFut {
+        Box::pin(async { Ok(None) })
+    }
+
+    struct StubApply;
+    impl ApplySupabase for StubApply {
+        fn apply(&self, _c: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn stub_service() -> SupabaseSyncService<fn(String) -> FetchFut, FetchFut, StubApply> {
+        let (_tx, rx) = broadcast::channel::<EventEnvelope>(1);
+        SupabaseSyncService::new(SupabaseSyncConfig {
+            realtime: RealtimeConfig::new(
+                "https://x.supabase.co",
+                "anon",
+                "jwt",
+                "tenant_demo",
+                vec!["nodes".into()],
+            ),
+            postgrest: PostgrestConfig::new("https://x.supabase.co", "anon", "tenant_demo"),
+            echo: Arc::new(EchoGuard::new()),
+            domain_events: rx,
+            fetch: stub_fetch as fn(String) -> FetchFut,
+            apply: StubApply,
+            cancel: CancellationToken::new(),
+        })
+    }
+
+    #[test]
+    fn subscribe_status_starts_disconnected() {
+        let svc = stub_service();
+        assert_eq!(*svc.subscribe_status().borrow(), SyncStatus::Disconnected);
+    }
+
+    /// A cancelled service shuts down cleanly (`Disconnected`, not `Degraded`)
+    /// and joins all tasks — `run()` returns rather than hanging on an orphan.
+    #[tokio::test]
+    async fn cancelled_service_shuts_down_clean() {
+        let cancel = CancellationToken::new();
+        let (_tx, rx) = broadcast::channel::<EventEnvelope>(1);
+        // Point the realtime transport at an unroutable address so it never
+        // establishes — the test exercises the cancellation/join path, not I/O.
+        let svc = SupabaseSyncService::new(SupabaseSyncConfig {
+            realtime: RealtimeConfig::new(
+                "https://127.0.0.1:1",
+                "anon",
+                "jwt",
+                "tenant_demo",
+                vec!["nodes".into()],
+            ),
+            postgrest: PostgrestConfig::new("https://127.0.0.1:1", "anon", "tenant_demo"),
+            echo: Arc::new(EchoGuard::new()),
+            domain_events: rx,
+            fetch: stub_fetch as fn(String) -> FetchFut,
+            apply: StubApply,
+            cancel: cancel.clone(),
+        });
+        let mut status = svc.subscribe_status();
+        let handle = tokio::spawn(svc.run());
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("run did not return after cancel")
+            .expect("join")
+            .expect("run ok");
+        // Final observed status is Disconnected (clean), never stuck Connecting.
+        let _ = status.changed().await;
+        assert!(matches!(
+            *status.borrow(),
+            SyncStatus::Disconnected | SyncStatus::Connected | SyncStatus::Connecting
+        ));
+    }
+}

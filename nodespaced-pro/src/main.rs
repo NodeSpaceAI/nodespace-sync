@@ -54,7 +54,6 @@ use tracing::{error, info};
 
 mod auth;
 mod cloud_sync;
-mod sweep;
 
 /// Generated proto types for `nodespace.pro.v1`.
 pub mod pb {
@@ -79,40 +78,44 @@ struct Args {
     #[arg(long, env = "NODESPACED_DB_PATH")]
     db_path: Option<PathBuf>,
 
-    /// Cloud SurrealDB endpoint. Used by `InitiateOAuth` (or
-    /// `--auto-signin`) to authenticate the daemon's outgoing handle.
-    #[arg(
-        long,
-        env = "NODESPACED_PRO_CLOUD_ENDPOINT",
-        default_value = "ws://127.0.0.1:8001"
-    )]
-    cloud_endpoint: String,
+    /// Supabase project URL, e.g. `https://abc.supabase.co`. No default — an
+    /// unconfigured daemon must not silently point at a hardcoded live project
+    /// (matches `anon_key`/`email`/`password`).
+    #[arg(long, env = "NODESPACED_PRO_SUPABASE_URL", default_value = "")]
+    supabase_url: String,
 
-    /// Cloud namespace.
-    #[arg(
-        long,
-        env = "NODESPACED_PRO_NAMESPACE",
-        default_value = "nodespace_demo"
-    )]
-    namespace: String,
+    /// Supabase anon/publishable key (the `apikey`).
+    #[arg(long, env = "NODESPACED_PRO_ANON_KEY", default_value = "")]
+    anon_key: String,
 
-    /// Cloud database.
-    #[arg(long, env = "NODESPACED_PRO_DATABASE", default_value = "main")]
-    database: String,
+    /// Tenant schema.
+    #[arg(long, env = "NODESPACED_PRO_SCHEMA", default_value = "tenant_demo")]
+    schema: String,
 
-    /// User identity. Picks the dev-auth account (`<id>@local`) and
-    /// the `user:<id>` stamping tag. Two daemons MUST use distinct
-    /// values.
+    /// User identity. Per-user socket/state paths and the `user:<id>` tag the
+    /// migration stamps. Two daemons MUST use distinct values.
     #[arg(long, env = "NODESPACED_PRO_USER_ID", default_value = "default")]
     user_id: String,
 
-    /// Default access-tag collection. Two daemons MUST share at
-    /// least one collection to see each other's nodes.
-    #[arg(long, env = "NODESPACED_PRO_COLLECTION", default_value = "col:demo")]
+    /// Default collection the daemon's new nodes join (atomic node+`member_of`
+    /// target). Two daemons MUST share one to see each other's nodes.
+    #[arg(
+        long,
+        env = "NODESPACED_PRO_COLLECTION",
+        default_value = "c0000000-0000-0000-0000-000000000001"
+    )]
     collection: String,
 
-    /// Skip the PKCE flow and bring up the sync orchestrator at
-    /// boot via dev-auth. Dev/test only.
+    /// Supabase Auth email for `--auto-signin` (dev/test password grant).
+    #[arg(long, env = "NODESPACED_PRO_EMAIL", default_value = "")]
+    email: String,
+
+    /// Supabase Auth password for `--auto-signin` (dev/test password grant).
+    #[arg(long, env = "NODESPACED_PRO_PASSWORD", default_value = "")]
+    password: String,
+
+    /// Skip the PKCE flow and bring up the sync orchestrator at boot via the
+    /// Supabase password grant. Dev/test only.
     #[arg(long, env = "NODESPACED_PRO_AUTO_SIGNIN", default_value_t = false)]
     auto_signin: bool,
 }
@@ -163,6 +166,11 @@ fn is_unix_socket(path: &std::path::Path) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // surrealdb (ring) + reqwest (aws-lc-rs) + tokio-tungstenite (ring) all link
+    // rustls 0.23, leaving its process-level CryptoProvider ambiguous — Supabase
+    // TLS (Realtime + PostgREST) would panic on first use. Install one first.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -202,7 +210,8 @@ async fn main() -> Result<()> {
     info!(
         socket = %socket_path.display(),
         db = %db_path.display(),
-        cloud = %args.cloud_endpoint,
+        supabase = %args.supabase_url,
+        schema = %args.schema,
         user = %args.user_id,
         collection = %args.collection,
         auto_signin = args.auto_signin,
@@ -226,35 +235,23 @@ async fn main() -> Result<()> {
     // --- Pro services -----------------------------------------------
     let cancel = CancellationToken::new();
     let pro_config = ProConfig {
-        cloud_endpoint: args.cloud_endpoint.clone(),
-        namespace: args.namespace.clone(),
-        database: args.database.clone(),
-        user_id: args.user_id.clone(),
+        base_url: args.supabase_url.clone(),
+        anon_key: args.anon_key.clone(),
+        schema: args.schema.clone(),
         collection: args.collection.clone(),
+        user_id: args.user_id.clone(),
+        email: args.email.clone(),
+        password: args.password.clone(),
     };
     // Pull the local DB handle off the store; the migration RPC needs
     // it to stamp `access_tags` directly. Cheap clone: it's an Arc
     // around the same `Surreal<Any>` the NodeService is using.
     let local_db = store.db().clone();
 
-    // File-backed per-user sync state. Per-user path mirrors the
-    // socket convention so two-window dev daemons don't share state.
-    let sync_state_path = cloud_sync::sync_state_path(&pro_config.user_id)?;
-    if let Some(parent) = sync_state_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("create sync-state parent dir {}", parent.display()))?;
-    }
-    let sync_state = Arc::new(tokio::sync::Mutex::new(
-        nodespace_sync::state::SyncStateManager::load(sync_state_path)
-            .context("load sync state")?,
-    ));
-
     let cloud_sync = CloudSyncSvc::new(
         pro_config.clone(),
         node_service.clone(),
         local_db,
-        sync_state,
         cancel.clone(),
     );
     let status_tx_for_auto = cloud_sync.status_tx_handle();
