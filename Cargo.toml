@@ -90,6 +90,9 @@ tempfile = "3"
 # Stream consumption (pull-path LIVE SELECT loop)
 futures = "0.3"
 
+# Supabase Realtime (Phoenix channels) websocket transport — pull path.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+
 [dev-dependencies]
 tokio-test = "0.4"
 # Used by env-touching tests in src/push/stamping.rs — env::set_var is
