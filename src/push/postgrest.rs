@@ -1,0 +1,465 @@
+//! PostgREST push-path writer for the Supabase backend.
+//!
+//! Replaces the SurrealDB-SDK [`super::cloud_writer`] for the Supabase migration
+//! (epic NodeSpaceAI/nodespace-sync#88, ADR-036). All cloud writes go through
+//! Supabase's PostgREST endpoint (`/rest/v1`), authenticated as the end user
+//! (JWT) so Postgres RLS gates every write server-side.
+//!
+//! ## Rejection semantics (validated in experiment 22)
+//! - **INSERT** rejected by RLS → HTTP error carrying SQLSTATE **`42501`**.
+//! - **UPDATE / DELETE** rejected by RLS, or an **OCC** miss (`version` moved on),
+//!   or an absent row → **silent**: HTTP 2xx with **zero** affected rows.
+//!
+//! Both collapse to [`WriteOutcome::NotApplied`]; the orchestrator disambiguates
+//! with a follow-up probe (same contract as the SurrealDB writer).
+//!
+//! ## Schema targeting
+//! Tenant tables live in a non-`public` schema, so every request carries
+//! `Accept-Profile` / `Content-Profile: {schema}`.
+//!
+//! ## No read-after-INSERT
+//! A freshly-inserted node is an orphan (no `member_of` edge yet) and therefore
+//! invisible to the RLS `SELECT` policy — a `return=representation` INSERT would
+//! 42501 on the implicit read-back. So INSERTs use `Prefer: return=minimal` and
+//! we trust the version we wrote. New node + `member_of` are written atomically
+//! through the `insert_node_with_member_of` RPC.
+
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+
+use crate::echo::EchoGuard;
+use crate::push::cloud_writer::WriteOutcome;
+
+/// SQLSTATE PostgreSQL raises when an INSERT violates an RLS `WITH CHECK` policy.
+pub const SQLSTATE_RLS_VIOLATION: &str = "42501";
+
+/// Per-request timeout. A sync daemon must bound every network call — the error
+/// taxonomy treats a slow/dead endpoint as transient-retryable, which only works
+/// if the call actually returns rather than hanging the push pipeline behind it.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Connection + schema parameters for the PostgREST writer.
+#[derive(Clone)]
+pub struct PostgrestConfig {
+    /// Project URL, e.g. `https://abc.supabase.co`.
+    pub base_url: String,
+    /// Project anon/publishable key (the `apikey` header).
+    pub anon_key: String,
+    /// Tenant schema, e.g. `tenant_demo`.
+    pub schema: String,
+}
+
+// Manual Debug: never print key material, so the pattern isn't copied onto
+// something secret later. (The per-call user `jwt` is never stored at all.)
+impl std::fmt::Debug for PostgrestConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgrestConfig")
+            .field("base_url", &self.base_url)
+            .field("anon_key", &"<redacted>")
+            .field("schema", &self.schema)
+            .finish()
+    }
+}
+
+impl PostgrestConfig {
+    pub fn new(base_url: impl Into<String>, anon_key: impl Into<String>, schema: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            anon_key: anon_key.into(),
+            schema: schema.into(),
+        }
+    }
+}
+
+/// URL of a table resource: `{base}/rest/v1/{table}`.
+pub fn table_url(base_url: &str, table: &str) -> String {
+    format!("{}/rest/v1/{}", base_url.trim_end_matches('/'), table)
+}
+
+/// URL of a stored-procedure resource: `{base}/rest/v1/rpc/{fn}`.
+pub fn rpc_url(base_url: &str, function: &str) -> String {
+    format!("{}/rest/v1/rpc/{}", base_url.trim_end_matches('/'), function)
+}
+
+/// Optimistic-concurrency filter as PostgREST query params: the row must still
+/// match both `id` and the `expected_version` for the write to land.
+pub fn occ_query(id: &str, expected_version: i64) -> Vec<(String, String)> {
+    vec![
+        ("id".to_string(), format!("eq.{id}")),
+        ("version".to_string(), format!("eq.{expected_version}")),
+    ]
+}
+
+/// Does an HTTP error body / status indicate an RLS `42501` INSERT rejection?
+/// PostgREST surfaces it as 401/403 with the SQLSTATE in the JSON `code` field
+/// (and usually in the message text).
+pub fn is_rls_rejection(status: u16, body: &str) -> bool {
+    if status != 401 && status != 403 {
+        return false;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if v.get("code").and_then(Value::as_str) == Some(SQLSTATE_RLS_VIOLATION) {
+            return true;
+        }
+    }
+    body.contains(SQLSTATE_RLS_VIOLATION)
+}
+
+/// Classify an INSERT response. Success (2xx) → `Applied` at the version we
+/// wrote (no read-back); `42501` → `NotApplied`; anything else is an error.
+pub fn classify_insert(status: u16, body: &str, written_version: i64) -> Result<WriteOutcome> {
+    if (200..300).contains(&status) {
+        return Ok(WriteOutcome::Applied { cloud_version: written_version });
+    }
+    if is_rls_rejection(status, body) {
+        return Ok(WriteOutcome::NotApplied);
+    }
+    bail!("PostgREST INSERT failed: HTTP {status}: {body}")
+}
+
+/// Classify an UPDATE/DELETE response sent with `Prefer: return=representation`.
+/// The body is the array of affected rows: empty → `NotApplied` (RLS reject /
+/// OCC miss / absent); non-empty → `Applied` at the returned row's `version`
+/// (falling back to `written_version` if absent, e.g. DELETE).
+pub fn classify_mutation(status: u16, body: &str, written_version: i64) -> Result<WriteOutcome> {
+    if !(200..300).contains(&status) {
+        // A mutation that errors (rather than affecting 0 rows) is a real fault.
+        if is_rls_rejection(status, body) {
+            return Ok(WriteOutcome::NotApplied);
+        }
+        bail!("PostgREST mutation failed: HTTP {status}: {body}");
+    }
+    let rows: Vec<Value> = serde_json::from_str(body).unwrap_or_default();
+    match rows.first() {
+        None => Ok(WriteOutcome::NotApplied),
+        Some(row) => {
+            let cloud_version = row
+                .get("version")
+                .and_then(Value::as_i64)
+                .unwrap_or(written_version);
+            Ok(WriteOutcome::Applied { cloud_version })
+        }
+    }
+}
+
+/// PostgREST writer. Holds a shared HTTP client + the echo guard; each call
+/// takes the acting user's JWT so RLS is evaluated as that user.
+pub struct PostgrestWriter {
+    http: reqwest::Client,
+    config: PostgrestConfig,
+    echo: Arc<EchoGuard>,
+}
+
+impl PostgrestWriter {
+    pub fn new(config: PostgrestConfig, echo: Arc<EchoGuard>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .expect("reqwest client builds with rustls (compile-time backend)");
+        Self { http, config, echo }
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder, jwt: &str) -> reqwest::RequestBuilder {
+        req.header("apikey", &self.config.anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+    }
+
+    /// INSERT a node row. Uses `Prefer: return=minimal` (no read-after-insert).
+    /// `42501` → `NotApplied`. On success records the echo `cloud_written` entry.
+    ///
+    /// Requires a client-supplied `id`: with `return=minimal` we never see a
+    /// server-generated id, and echo prevention (ADR-027) must key on it — a
+    /// write whose own change can't be echo-filtered would loop back through the
+    /// pull stream as a foreign change, so we refuse it rather than risk that.
+    pub async fn insert_node(&self, jwt: &str, node: &Value, version: i64) -> Result<WriteOutcome> {
+        let id = require_id(node)?;
+        let resp = self
+            .auth(self.http.post(table_url(&self.config.base_url, "nodes")), jwt)
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal")
+            .json(node)
+            .send()
+            .await
+            .context("INSERT nodes request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let outcome = classify_insert(status, &body, version)?;
+        if matches!(outcome, WriteOutcome::Applied { .. }) {
+            self.echo.record_cloud_write(id, version as u64);
+        }
+        Ok(outcome)
+    }
+
+    /// UPDATE a node under OCC: only lands if the cloud row still holds
+    /// `expected_version`. Zero affected rows → `NotApplied`.
+    ///
+    /// `new_version` is the single source of truth for the row's next version: it
+    /// is injected into the patch here (overriding any `version` the caller put
+    /// there) so the written version and the echo entry can't disagree.
+    pub async fn update_node(
+        &self,
+        jwt: &str,
+        id: &str,
+        patch: &Value,
+        expected_version: i64,
+        new_version: i64,
+    ) -> Result<WriteOutcome> {
+        let mut body_obj = patch.clone();
+        if let Some(map) = body_obj.as_object_mut() {
+            map.insert("version".to_string(), serde_json::json!(new_version));
+        }
+        let resp = self
+            .auth(self.http.patch(table_url(&self.config.base_url, "nodes")), jwt)
+            .query(&occ_query(id, expected_version))
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .json(&body_obj)
+            .send()
+            .await
+            .context("UPDATE nodes request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let outcome = classify_mutation(status, &body, new_version)?;
+        if let WriteOutcome::Applied { cloud_version } = &outcome {
+            self.echo.record_cloud_write(id, *cloud_version as u64);
+        }
+        Ok(outcome)
+    }
+
+    /// DELETE a node by id. Zero affected rows → `NotApplied`. Intentionally has
+    /// no OCC/version guard — delete-wins is the ADR-026 LWW tie-break, so a
+    /// delete deliberately beats a racing concurrent update.
+    pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
+        let resp = self
+            .auth(self.http.delete(table_url(&self.config.base_url, "nodes")), jwt)
+            .query(&[("id", format!("eq.{id}"))])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .context("DELETE nodes request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        classify_mutation(status, &body, 0)
+    }
+
+    /// Atomically INSERT a new node together with its `member_of` edge, via the
+    /// `insert_node_with_member_of` RPC (a single transaction — avoids the
+    /// orphan window). The RPC lives in the tenant schema (T1).
+    pub async fn insert_node_with_member_of(
+        &self,
+        jwt: &str,
+        node: &Value,
+        collection_id: &str,
+        version: i64,
+    ) -> Result<WriteOutcome> {
+        let id = require_id(node)?;
+        let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
+        let resp = self
+            .auth(
+                self.http.post(rpc_url(&self.config.base_url, "insert_node_with_member_of")),
+                jwt,
+            )
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal")
+            .json(&args)
+            .send()
+            .await
+            .context("rpc insert_node_with_member_of")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let outcome = classify_insert(status, &body, version)?;
+        if matches!(outcome, WriteOutcome::Applied { .. }) {
+            self.echo.record_cloud_write(id, version as u64);
+        }
+        Ok(outcome)
+    }
+
+    /// INSERT a relationship edge (`has_child` / `member_of`). `42501` →
+    /// `NotApplied`. Uses `return=minimal`.
+    pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
+        let resp = self
+            .auth(self.http.post(table_url(&self.config.base_url, "relationships")), jwt)
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal")
+            .json(edge)
+            .send()
+            .await
+            .context("INSERT relationships request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        // Relationship rows carry no app `version`; report applied at 1.
+        classify_insert(status, &body, 1)
+    }
+
+    /// DELETE a relationship edge by id. Zero affected rows → `NotApplied`.
+    pub async fn delete_relationship(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
+        let resp = self
+            .auth(self.http.delete(table_url(&self.config.base_url, "relationships")), jwt)
+            .query(&[("id", format!("eq.{id}"))])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .context("DELETE relationships request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        classify_mutation(status, &body, 0)
+    }
+
+}
+
+/// A node write must carry a non-empty client-supplied `id` so echo prevention
+/// can key on it (ADR-027). See `insert_node`.
+fn require_id(node: &Value) -> Result<&str> {
+    match node.get("id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => Ok(id),
+        _ => bail!("node write requires a non-empty client-supplied `id`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn require_id_rejects_missing_or_empty() {
+        assert_eq!(require_id(&json!({"id": "abc", "x": 1})).unwrap(), "abc");
+        assert!(require_id(&json!({"x": 1})).is_err());
+        assert!(require_id(&json!({"id": ""})).is_err());
+    }
+
+    #[test]
+    fn urls_are_rest_v1_scoped() {
+        assert_eq!(table_url("https://x.supabase.co", "nodes"), "https://x.supabase.co/rest/v1/nodes");
+        assert_eq!(table_url("https://x.supabase.co/", "nodes"), "https://x.supabase.co/rest/v1/nodes");
+        assert_eq!(
+            rpc_url("https://x.supabase.co", "insert_node_with_member_of"),
+            "https://x.supabase.co/rest/v1/rpc/insert_node_with_member_of"
+        );
+    }
+
+    #[test]
+    fn occ_query_matches_id_and_version() {
+        let q = occ_query("abc", 4);
+        assert_eq!(q, vec![("id".into(), "eq.abc".into()), ("version".into(), "eq.4".into())]);
+    }
+
+    #[test]
+    fn detects_rls_rejection_from_code_or_text() {
+        assert!(is_rls_rejection(403, r#"{"code":"42501","message":"new row violates row-level security policy"}"#));
+        assert!(is_rls_rejection(401, "ERROR: 42501 permission denied"));
+        assert!(!is_rls_rejection(200, "{}"));
+        assert!(!is_rls_rejection(409, r#"{"code":"23505"}"#)); // unique violation, not RLS
+        assert!(!is_rls_rejection(403, r#"{"code":"23505"}"#));
+    }
+
+    #[test]
+    fn insert_success_applies_written_version() {
+        let o = classify_insert(201, "", 3).unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { cloud_version: 3 }));
+    }
+
+    #[test]
+    fn insert_42501_is_not_applied() {
+        let o = classify_insert(403, r#"{"code":"42501"}"#, 3).unwrap();
+        assert!(matches!(o, WriteOutcome::NotApplied));
+    }
+
+    #[test]
+    fn insert_other_error_is_fault() {
+        assert!(classify_insert(500, "boom", 3).is_err());
+        assert!(classify_insert(409, r#"{"code":"23505","message":"dup"}"#, 3).is_err());
+    }
+
+    #[test]
+    fn mutation_zero_rows_is_not_applied() {
+        // Empty representation → RLS reject / OCC miss / absent row.
+        let o = classify_mutation(200, "[]", 5).unwrap();
+        assert!(matches!(o, WriteOutcome::NotApplied));
+    }
+
+    #[test]
+    fn mutation_with_row_applies_returned_version() {
+        let body = json!([{ "id": "abc", "version": 7 }]).to_string();
+        let o = classify_mutation(200, &body, 5).unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { cloud_version: 7 }));
+    }
+
+    #[test]
+    fn mutation_row_without_version_falls_back_to_written() {
+        // DELETE representation may not carry version in all shapes.
+        let body = json!([{ "id": "abc" }]).to_string();
+        let o = classify_mutation(200, &body, 9).unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { cloud_version: 9 }));
+    }
+
+    #[test]
+    fn mutation_42501_is_not_applied_and_other_errors_fault() {
+        assert!(matches!(
+            classify_mutation(403, r#"{"code":"42501"}"#, 1).unwrap(),
+            WriteOutcome::NotApplied
+        ));
+        assert!(classify_mutation(500, "boom", 1).is_err());
+    }
+
+    /// End-to-end write-path check against a live project. Ignored by default —
+    /// run with env from a seeded tenant (an owner of `SUPABASE_TEST_COLLECTION`
+    /// and an unprivileged "stranger"):
+    ///
+    /// ```bash
+    /// SUPABASE_URL=… SUPABASE_ANON_KEY=… SUPABASE_TEST_SCHEMA=tenant_demo \
+    /// SUPABASE_TEST_COLLECTION=<uuid> SUPABASE_OWNER_JWT=… SUPABASE_STRANGER_JWT=… \
+    /// cargo test -p nodespace-sync postgrest::tests::live_write_path -- --ignored --nocapture
+    /// ```
+    ///
+    /// Exercises: atomic node+member_of insert (owner) → Applied; OCC update
+    /// happy-path → Applied; stale OCC → NotApplied; unprivileged INSERT → 42501
+    /// → NotApplied; delete (owner) → Applied.
+    #[tokio::test]
+    #[ignore = "requires a live, seeded Supabase tenant + user JWTs in env"]
+    async fn live_write_path() {
+        use std::sync::Arc;
+        let url = std::env::var("SUPABASE_URL").expect("SUPABASE_URL");
+        let anon = std::env::var("SUPABASE_ANON_KEY").expect("SUPABASE_ANON_KEY");
+        let schema = std::env::var("SUPABASE_TEST_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
+        let collection = std::env::var("SUPABASE_TEST_COLLECTION").expect("SUPABASE_TEST_COLLECTION");
+        let owner = std::env::var("SUPABASE_OWNER_JWT").expect("SUPABASE_OWNER_JWT");
+        let stranger = std::env::var("SUPABASE_STRANGER_JWT").expect("SUPABASE_STRANGER_JWT");
+
+        let writer = PostgrestWriter::new(PostgrestConfig::new(url, anon, schema), Arc::new(EchoGuard::new()));
+        let id = uuid::Uuid::new_v4().to_string();
+        let node = json!({ "id": id, "node_type": "text", "content": "t4 live", "version": 1 });
+
+        // Atomic insert as owner → Applied.
+        let o = writer.insert_node_with_member_of(&owner, &node, &collection, 1).await.unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { .. }), "atomic insert: {o:?}");
+
+        // OCC happy: version 1 → 2.
+        let patch = json!({ "content": "t4 live v2", "version": 2 });
+        let o = writer.update_node(&owner, &id, &patch, 1, 2).await.unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { cloud_version: 2 }), "occ update: {o:?}");
+
+        // OCC stale: expected version 1 no longer matches (now 2) → NotApplied.
+        let patch = json!({ "content": "stale", "version": 9 });
+        let o = writer.update_node(&owner, &id, &patch, 1, 9).await.unwrap();
+        assert!(matches!(o, WriteOutcome::NotApplied), "stale occ: {o:?}");
+
+        // Unprivileged INSERT → 42501 → NotApplied (id required by the writer).
+        let orphan = json!({ "id": uuid::Uuid::new_v4().to_string(), "node_type": "text", "content": "hack", "version": 1 });
+        let o = writer.insert_node(&stranger, &orphan, 1).await.unwrap();
+        assert!(matches!(o, WriteOutcome::NotApplied), "stranger insert: {o:?}");
+
+        // Delete as owner → Applied.
+        let o = writer.delete_node(&owner, &id).await.unwrap();
+        assert!(matches!(o, WriteOutcome::Applied { .. }), "delete: {o:?}");
+    }
+}
