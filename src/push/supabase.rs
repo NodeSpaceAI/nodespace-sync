@@ -92,6 +92,11 @@ const EDGE_ID_NAMESPACE: uuid::Uuid =
 /// so a re-push / retry / lag-replay collides on the primary key (handled as a
 /// no-op by [`PostgrestWriter::insert_relationship`]) instead of inserting a
 /// duplicate row (#105).
+///
+/// This id is the **canonical key for the edge in both directions**: when
+/// relationship deletes are wired (the #105 follow-up), the `DELETE ?id=eq.<id>`
+/// MUST recompute `edge_id(in, out, type)` with the identical inputs, or it won't
+/// find the row to remove.
 fn edge_id(in_node: &str, out_node: &str, rel_type: &str) -> String {
     let name = format!("{in_node}:{out_node}:{rel_type}");
     uuid::Uuid::new_v5(&EDGE_ID_NAMESPACE, name.as_bytes()).to_string()
