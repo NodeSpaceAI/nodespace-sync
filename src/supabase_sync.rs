@@ -138,9 +138,13 @@ where
         // out before `realtime` is moved into the transport.
         let jwt = realtime.jwt.clone();
 
-        // Pull: Realtime transport → channel → apply loop.
+        // Pull: Realtime transport → channel → apply loop. The `established`
+        // signal gates `Connected` on a real, confirmed channel join rather than
+        // on bare task spawn — so a daemon that can't reach Supabase stays
+        // `Connecting` (honest) instead of falsely reporting `Connected`.
         let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
-        let client = RealtimeClient::new(realtime);
+        let (established_tx, mut established_rx) = watch::channel(false);
+        let client = RealtimeClient::new(realtime).with_established_signal(established_tx);
         let apply_loop = SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone());
 
         // Push: domain events → PostgREST writer.
@@ -157,8 +161,26 @@ where
         let apply_handle = tokio::spawn(apply_loop.run());
         let push_handle = tokio::spawn(push.run());
 
-        let _ = status_tx.send(SyncStatus::Connected);
-        info!("supabase sync service: connected — realtime + apply + push spawned");
+        // Flip to Connected only on the first confirmed join.
+        let connected_status = status_tx.clone();
+        let connected_cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                if *established_rx.borrow() {
+                    let _ = connected_status.send(SyncStatus::Connected);
+                    return;
+                }
+                tokio::select! {
+                    _ = connected_cancel.cancelled() => return,
+                    changed = established_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        info!("supabase sync service: pull + push spawned — awaiting first channel join");
 
         // Wait for whichever task ends first. Each wrapper yields its label; the
         // not-yet-finished ones are returned in `remaining` and joined after we

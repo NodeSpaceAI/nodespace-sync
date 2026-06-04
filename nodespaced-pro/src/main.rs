@@ -78,12 +78,10 @@ struct Args {
     #[arg(long, env = "NODESPACED_DB_PATH")]
     db_path: Option<PathBuf>,
 
-    /// Supabase project URL, e.g. `https://abc.supabase.co`.
-    #[arg(
-        long,
-        env = "NODESPACED_PRO_SUPABASE_URL",
-        default_value = "https://vorydxpabgkmikbhwdse.supabase.co"
-    )]
+    /// Supabase project URL, e.g. `https://abc.supabase.co`. No default — an
+    /// unconfigured daemon must not silently point at a hardcoded live project
+    /// (matches `anon_key`/`email`/`password`).
+    #[arg(long, env = "NODESPACED_PRO_SUPABASE_URL", default_value = "")]
     supabase_url: String,
 
     /// Supabase anon/publishable key (the `apikey`).

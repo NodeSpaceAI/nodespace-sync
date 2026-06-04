@@ -86,6 +86,10 @@ impl RealtimeConfig {
 /// A reconnect-capable Supabase Realtime subscriber.
 pub struct RealtimeClient {
     config: RealtimeConfig,
+    /// Optional: set to `true` the first time a channel join is confirmed, so the
+    /// orchestrator can gate `Connected` on a *real* connection rather than on
+    /// task spawn (see [`crate::supabase_sync::SupabaseSyncService`]).
+    established_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Why a single connection ended — decides reconnect vs stop.
@@ -148,7 +152,16 @@ enum Step {
 
 impl RealtimeClient {
     pub fn new(config: RealtimeConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            established_tx: None,
+        }
+    }
+
+    /// Attach a signal fired (once) when the first channel join is confirmed.
+    pub fn with_established_signal(mut self, tx: tokio::sync::watch::Sender<bool>) -> Self {
+        self.established_tx = Some(tx);
+        self
     }
 
     /// Run until `cancel` fires (or the receiver behind `tx` is dropped),
@@ -292,6 +305,14 @@ impl RealtimeClient {
                     if state.join_refs.contains(rr) {
                         match status {
                             ReplyStatus::Ok => {
+                                if !state.established {
+                                    // First confirmed join → signal a real
+                                    // connection so the orchestrator can flip to
+                                    // Connected (not on bare task spawn).
+                                    if let Some(tx) = &self.established_tx {
+                                        let _ = tx.send(true);
+                                    }
+                                }
                                 state.established = true;
                                 debug!(msg_ref = rr, "realtime: channel join confirmed");
                             }

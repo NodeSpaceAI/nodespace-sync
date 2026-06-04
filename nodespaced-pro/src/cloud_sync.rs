@@ -391,6 +391,12 @@ fn build_fetch(
                 "properties": node.properties,
                 "version": node.version,
             });
+            // OCC base = local.version - 1, valid only for the single-writer-per-
+            // node pattern (cloud's version tracks local's previous push). This is
+            // the load-bearing OCC `expected` value now, not a slice shortcut — a
+            // concurrent cross-writer edit makes the UPDATE miss, which is resolved
+            // by the ConflictResolver wired in #109 (T8). #108 must not face a real
+            // user without #109 stacked on top, or a NotApplied UPDATE is lost.
             let expected = if node.version <= 1 {
                 None
             } else {
@@ -493,8 +499,16 @@ async fn apply_node_upsert(
     core: &nodespace_core::Node,
     cloud_version: i64,
 ) -> Result<(), NodeServiceError> {
+    // Apply ALL cloud-replicated fields, not just content — a remote edit that
+    // changed only `properties` (or `node_type`) would otherwise be dropped while
+    // the version still bumped, silently losing the change. `title`/
+    // `lifecycle_status` are intentionally NOT applied: the tenant schema doesn't
+    // replicate them (the pulled row defaults them), so writing them would clobber
+    // the local values with defaults.
     let update = || NodeUpdate {
         content: Some(core.content.clone()),
+        properties: Some(core.properties.clone()),
+        node_type: Some(core.node_type.clone()),
         ..Default::default()
     };
     match ns.get_node(id).await.ok().flatten() {
