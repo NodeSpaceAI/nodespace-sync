@@ -142,10 +142,12 @@ async fn spawn_device(
     let sync_ns = Arc::new(user_ns.with_client("sync-service"));
     let echo = Arc::new(EchoGuard::new());
 
+    // The realtime config owns the user JWT; the orchestrator reuses it for the
+    // push path, so there is a single source of truth for the acting identity.
     let realtime = RealtimeConfig::new(
         base_url.clone(),
         anon_key.clone(),
-        jwt.clone(),
+        jwt,
         schema.clone(),
         TABLES.iter().map(|s| s.to_string()).collect(),
     );
@@ -195,7 +197,6 @@ async fn spawn_device(
     let svc = SupabaseSyncService::new(SupabaseSyncConfig {
         realtime,
         postgrest,
-        jwt,
         echo,
         domain_events,
         fetch,

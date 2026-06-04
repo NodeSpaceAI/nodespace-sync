@@ -40,10 +40,6 @@ use crate::echo::EchoGuard;
 use crate::push::cloud_writer::WriteOutcome;
 use crate::push::postgrest::PostgrestWriter;
 
-/// `source_client_id` the sync service stamps on its own local writes. A domain
-/// event carrying it is an echo of our own pull-apply — skip at the L1 gate.
-pub const SYNC_SERVICE_CLIENT_ID: &str = "sync-service";
-
 /// What the orchestrator resolves a `node_id` into so the consumer can push it.
 ///
 /// The `fetch` closure produces this from the local `NodeService`; the consumer
@@ -332,7 +328,9 @@ mod tests {
     /// expectations (mirrors `event_consumer`'s gate tests).
     #[test]
     fn echo_gates_behave() {
-        assert!(EchoGuard::is_own_event(Some(SYNC_SERVICE_CLIENT_ID)));
+        assert!(EchoGuard::is_own_event(Some(
+            crate::echo::SYNC_SERVICE_CLIENT_ID
+        )));
         assert!(!EchoGuard::is_own_event(Some("desktop-ui")));
         assert!(!EchoGuard::is_own_event(None));
 

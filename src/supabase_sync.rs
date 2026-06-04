@@ -55,14 +55,13 @@ where
     A: ApplySupabase,
 {
     /// Pull transport config (URL, anon key, **user JWT** for RLS-filtered
-    /// `phx_join`, schema, tables).
+    /// `phx_join`, schema, tables). Its `jwt` is the single source of truth for
+    /// the acting user — the push path reuses it, so pull and push can never
+    /// authenticate as different identities.
     pub realtime: RealtimeConfig,
-    /// Push transport config (URL, anon key, schema). The per-write JWT is
-    /// [`Self::jwt`], not stored here.
+    /// Push transport config (URL, anon key, schema). The per-write JWT is taken
+    /// from [`RealtimeConfig::jwt`], not stored separately.
     pub postgrest: PostgrestConfig,
-    /// Acting user's access-token JWT for push writes. MUST be the same user as
-    /// [`RealtimeConfig::jwt`] so push and pull are evaluated as one identity.
-    pub jwt: String,
     /// Shared echo gate backing both directions.
     pub echo: Arc<EchoGuard>,
     /// Local domain-event subscription (push input).
@@ -125,7 +124,6 @@ where
         let SupabaseSyncConfig {
             realtime,
             postgrest,
-            jwt,
             echo,
             domain_events,
             fetch,
@@ -135,6 +133,10 @@ where
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
         let _ = status_tx.send(SyncStatus::Connecting);
+
+        // Push reuses the pull JWT — one identity for both directions. Clone it
+        // out before `realtime` is moved into the transport.
+        let jwt = realtime.jwt.clone();
 
         // Pull: Realtime transport → channel → apply loop.
         let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
@@ -226,7 +228,6 @@ mod tests {
                 vec!["nodes".into()],
             ),
             postgrest: PostgrestConfig::new("https://x.supabase.co", "anon", "tenant_demo"),
-            jwt: "jwt".into(),
             echo: Arc::new(EchoGuard::new()),
             domain_events: rx,
             fetch: stub_fetch as fn(String) -> FetchFut,
@@ -258,7 +259,6 @@ mod tests {
                 vec!["nodes".into()],
             ),
             postgrest: PostgrestConfig::new("https://127.0.0.1:1", "anon", "tenant_demo"),
-            jwt: "jwt".into(),
             echo: Arc::new(EchoGuard::new()),
             domain_events: rx,
             fetch: stub_fetch as fn(String) -> FetchFut,
