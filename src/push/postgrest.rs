@@ -29,7 +29,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::echo::EchoGuard;
+use crate::echo::{cloud_version_for_echo, EchoGuard};
 
 /// SQLSTATE PostgreSQL raises when an INSERT violates an RLS `WITH CHECK` policy.
 pub const SQLSTATE_RLS_VIOLATION: &str = "42501";
@@ -206,7 +206,7 @@ impl PostgrestWriter {
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_insert(status, &body, version)?;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
-            self.echo.record_cloud_write(id, version as u64);
+            self.echo.record_cloud_write(id, cloud_version_for_echo(version, id));
         }
         Ok(outcome)
     }
@@ -243,7 +243,7 @@ impl PostgrestWriter {
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_mutation(status, &body, new_version)?;
         if let WriteOutcome::Applied { cloud_version } = &outcome {
-            self.echo.record_cloud_write(id, *cloud_version as u64);
+            self.echo.record_cloud_write(id, cloud_version_for_echo(*cloud_version, id));
         }
         Ok(outcome)
     }
@@ -293,7 +293,7 @@ impl PostgrestWriter {
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_insert(status, &body, version)?;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
-            self.echo.record_cloud_write(id, version as u64);
+            self.echo.record_cloud_write(id, cloud_version_for_echo(version, id));
         }
         Ok(outcome)
     }
@@ -331,6 +331,33 @@ impl PostgrestWriter {
         classify_mutation(status, &body, 0)
     }
 
+    /// Read the current cloud `version` of a node (RLS-gated, as the acting
+    /// user). `Ok(Some(v))` → the row exists at version `v`; `Ok(None)` → the row
+    /// is absent (hard-deleted on cloud, or RLS-hidden — the `nodes` table has no
+    /// soft-delete column). Used by the OCC conflict path to disambiguate a
+    /// `NotApplied` UPDATE (T8).
+    pub async fn probe_node_version(&self, jwt: &str, id: &str) -> Result<Option<i64>> {
+        let resp = self
+            .auth(self.http.get(table_url(&self.config.base_url, "nodes")), jwt)
+            .query(&[
+                ("id".to_string(), format!("eq.{id}")),
+                ("select".to_string(), "version".to_string()),
+            ])
+            .header("Accept-Profile", &self.config.schema)
+            .send()
+            .await
+            .context("probe nodes request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST probe failed: HTTP {status}: {body}");
+        }
+        let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+        Ok(rows
+            .first()
+            .and_then(|r| r.get("version"))
+            .and_then(Value::as_i64))
+    }
 }
 
 /// A node write must carry a non-empty client-supplied `id` so echo prevention

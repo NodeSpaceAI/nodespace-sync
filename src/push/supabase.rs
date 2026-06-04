@@ -30,14 +30,38 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::echo::EchoGuard;
+use crate::conflict::{ConflictResolver, NodeVersionInfo, ResolutionOutcome};
+use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
+
+/// Build the minimal [`NodeVersionInfo`] the [`ConflictResolver`] needs.
+///
+/// **This is a local-wins rebase, not true last-WRITER-wins.** Only `node_id` +
+/// `version` are populated; `content`/`modified_at` are stubbed, so the resolver
+/// can't compare timestamps — `ContentOnly` always rebases the *local* patch onto
+/// the current cloud version (local content wins). For the single-writer-per-node
+/// reality that's correct, but a genuinely newer remote edit would be overwritten
+/// once two real writers race. True LWW (thread cloud `modified_at` from the
+/// probe) and structural-parentage detection (`parent_id` is always `None`, so
+/// move-vs-edit collapses to `ContentOnly`) are a tracked follow-up — the probe
+/// (`probe_node_version`) would need to return `modified_at` + the parent edge.
+fn conflict_info(id: &str, version: i64) -> NodeVersionInfo {
+    NodeVersionInfo {
+        node_id: id.to_string(),
+        version: cloud_version_for_echo(version, id),
+        content: String::new(),
+        modified_at: DateTime::<Utc>::from_timestamp(0, 0).expect("epoch is a valid timestamp"),
+        is_deleted: false,
+        parent_id: None,
+    }
+}
 
 /// What the orchestrator resolves a `node_id` into so the consumer can push it.
 ///
@@ -193,7 +217,7 @@ where
             return Ok(());
         }
 
-        let outcome = match push.expected_cloud_version {
+        match push.expected_cloud_version {
             None => {
                 // First push: atomic node + member_of. Without a collection the
                 // node would be an RLS-invisible orphan — refuse rather than
@@ -205,28 +229,101 @@ where
                     );
                     return Ok(());
                 };
-                self.writer
+                let outcome = self
+                    .writer
                     .insert_node_with_member_of(&self.jwt, &push.row, collection, push.version)
-                    .await?
+                    .await?;
+                match outcome {
+                    WriteOutcome::Applied { cloud_version } => {
+                        debug!(node_id, cloud_version, "supabase push: inserted")
+                    }
+                    // An INSERT 0-rows is an RLS rejection (stranger / lost access),
+                    // not an OCC conflict — there's nothing to rebase onto.
+                    WriteOutcome::NotApplied => {
+                        warn!(node_id, "supabase push: insert RLS-rejected")
+                    }
+                }
             }
             Some(expected) => {
-                self.writer
+                let outcome = self
+                    .writer
                     .update_node(&self.jwt, &node_id, &push.row, expected, push.version)
-                    .await?
+                    .await?;
+                match outcome {
+                    WriteOutcome::Applied { cloud_version } => {
+                        debug!(node_id, cloud_version, "supabase push: updated")
+                    }
+                    // OCC miss / RLS reject / absent — probe cloud and run the
+                    // ConflictResolver (T8) to rebase-and-re-push or surface a loss.
+                    WriteOutcome::NotApplied => {
+                        self.resolve_update_conflict(&node_id, &push.row, expected, push.version)
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Disambiguate a `NotApplied` UPDATE by probing the live cloud version and
+    /// running the [`ConflictResolver`] (ADR-026 LWW):
+    ///
+    /// - cloud advanced past `base` → **ContentOnly** → rebase the local patch on
+    ///   the current cloud version and re-push once (local content wins).
+    /// - cloud row absent → cloud deletion wins; the local edit is lost (the
+    ///   Recovered-Items surface is T18).
+    /// - cloud unchanged at `base` → not an OCC conflict (an RLS rejection).
+    ///
+    /// One re-push attempt only: if the rebase also misses (cloud moved again),
+    /// the next domain event or the reconciliation sweep (T10) picks it up rather
+    /// than spinning here.
+    async fn resolve_update_conflict(
+        &self,
+        id: &str,
+        patch: &Value,
+        base: i64,
+        local_version: i64,
+    ) {
+        let cloud_version = match self.writer.probe_node_version(&self.jwt, id).await {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                warn!(node_id = id, "supabase push conflict: cloud row gone (deleted) — local edit lost; Recovered Items is T18");
+                return;
+            }
+            Err(e) => {
+                error!(error = %e, node_id = id, "supabase push conflict: probe failed");
+                return;
             }
         };
 
-        match outcome {
-            WriteOutcome::Applied { cloud_version } => {
-                debug!(node_id, cloud_version, "supabase push: applied")
-            }
-            WriteOutcome::NotApplied => warn!(
-                node_id,
-                expected = ?push.expected_cloud_version,
-                "supabase push: 0 rows (OCC miss / RLS reject / absent) — orchestrator probe is T8"
+        let local = conflict_info(id, local_version);
+        let cloud = conflict_info(id, cloud_version);
+        match ConflictResolver::detect_and_resolve(&local, &cloud, cloud_version_for_echo(base, id)) {
+            ResolutionOutcome::NoConflict => warn!(
+                node_id = id,
+                base, cloud_version, "supabase push: update rejected with no version conflict (RLS?)"
             ),
+            ResolutionOutcome::PushMerged { target_version } => {
+                let target = target_version as i64;
+                match self
+                    .writer
+                    .update_node(&self.jwt, id, patch, target, target + 1)
+                    .await
+                {
+                    Ok(WriteOutcome::Applied { cloud_version }) => {
+                        debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase)")
+                    }
+                    Ok(WriteOutcome::NotApplied) => warn!(
+                        node_id = id,
+                        "supabase push: rebase re-push still 0 rows (cloud moved again) — deferring to next event / sweep"
+                    ),
+                    Err(e) => error!(error = %e, node_id = id, "supabase push: rebase re-push errored"),
+                }
+            }
+            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+                warn!(node_id = id, %reason, "supabase push conflict: cloud delete wins (Recovered Items is T18)")
+            }
         }
-        Ok(())
     }
 
     async fn handle_node_delete(&self, node_id: String, source: Option<String>) -> Result<()> {
@@ -295,6 +392,36 @@ mod tests {
         assert_eq!(strip_thing("node:abc-123"), "abc-123");
         assert_eq!(strip_thing("abc-123"), "abc-123"); // already bare
         assert_eq!(strip_thing("relationship:r1"), "r1");
+    }
+
+    /// The conflict-resolution decision the `NotApplied` UPDATE path runs:
+    /// `conflict_info` + `ConflictResolver::detect_and_resolve` must classify the
+    /// real push cases. (The probe + re-push I/O is exercised live.)
+    #[test]
+    fn conflict_wiring_classifies_update_cases() {
+        // Cloud advanced past the base we pushed against → rebase + re-push at
+        // the current cloud version (local content wins, LWW).
+        let local = conflict_info("n1", 2); // we tried to write v2
+        let cloud = conflict_info("n1", 3); // cloud is already at v3
+        match ConflictResolver::detect_and_resolve(&local, &cloud, 1) {
+            ResolutionOutcome::PushMerged { target_version } => assert_eq!(target_version, 3),
+            other => panic!("expected PushMerged{{3}}, got {other:?}"),
+        }
+
+        // Cloud unchanged at base → the UPDATE failed for a non-OCC reason (RLS);
+        // nothing to rebase.
+        let cloud_same = conflict_info("n1", 1);
+        assert_eq!(
+            ConflictResolver::detect_and_resolve(&local, &cloud_same, 1),
+            ResolutionOutcome::NoConflict
+        );
+    }
+
+    #[test]
+    fn conflict_info_floors_negative_version() {
+        // A corrupt negative version must not wrap to ~u64::MAX in the comparison.
+        assert_eq!(conflict_info("n1", -5).version, 0);
+        assert_eq!(conflict_info("n1", 7).version, 7);
     }
 
     #[test]
