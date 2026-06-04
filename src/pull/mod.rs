@@ -34,6 +34,7 @@
 
 pub mod event_processor;
 pub mod live_select;
+pub mod realtime;
 pub mod remote_embedding;
 pub mod remote_node;
 pub mod remote_relationship;
