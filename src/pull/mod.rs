@@ -14,4 +14,5 @@
 //! `Node` model and `EchoGuard` — keeping the surface small and unit-testable.
 
 pub mod realtime;
+pub mod replay;
 pub mod supabase;

@@ -1,0 +1,169 @@
+//! Cursor-based pull replay for offline catch-up (T10, epic
+//! NodeSpaceAI/nodespace-sync#88).
+//!
+//! Realtime only delivers changes while the socket is connected. After the
+//! daemon was offline, the steady-state subscription has a gap. This module
+//! closes it: query the tenant `nodes` table for every row whose server-assigned
+//! `sync_seq` is greater than the persisted cursor, in `sync_seq` order, and map
+//! them into the same [`RemoteApply`] values the live path applies. The caller
+//! (the reconnect flow — T9) applies them through the shared echo gate and
+//! advances the cursor to the batch maximum.
+//!
+//! A relationship edit bumps its endpoint node's `sync_seq` via a T1 trigger, so
+//! a node cursor alone catches access/visibility changes — there is no separate
+//! relationship cursor (per the #96 spec).
+
+use anyhow::{bail, Context, Result};
+
+use crate::pull::supabase::{RemoteApply, SupabaseNode};
+
+/// PostgREST query params selecting "nodes changed since `cursor`", ordered by
+/// `sync_seq` ascending so the caller can advance the cursor monotonically as it
+/// applies. `None` ⇒ from the beginning (`> 0`).
+pub fn since_query(cursor: Option<u64>) -> Vec<(String, String)> {
+    let gt = cursor.unwrap_or(0);
+    vec![
+        ("sync_seq".to_string(), format!("gt.{gt}")),
+        ("order".to_string(), "sync_seq.asc".to_string()),
+        ("select".to_string(), "*".to_string()),
+    ]
+}
+
+/// Highest `sync_seq` across a batch (the new cursor). Negatives are ignored so a
+/// corrupt row can't rewind the cursor; an empty / all-negative batch yields
+/// `None` (cursor unchanged).
+pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
+    nodes
+        .iter()
+        .filter(|n| n.sync_seq >= 0)
+        .map(|n| n.sync_seq as u64)
+        .max()
+}
+
+/// Fetch + map the replay batch: every `nodes` row with `sync_seq > cursor`,
+/// RLS-gated as the acting user (the JWT), as [`RemoteApply::NodeUpsert`]s, plus
+/// the batch's max `sync_seq` (the cursor to persist once they're applied).
+pub async fn replay_nodes_since(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    cursor: Option<u64>,
+) -> Result<(Vec<RemoteApply>, Option<u64>)> {
+    let url = format!("{}/rest/v1/nodes", base_url.trim_end_matches('/'));
+    let resp = http
+        .get(url)
+        .query(&since_query(cursor))
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", schema)
+        .send()
+        .await
+        .context("replay GET nodes")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("PostgREST replay failed: HTTP {status}: {body}");
+    }
+    let nodes: Vec<SupabaseNode> =
+        serde_json::from_str(&body).context("decode replay nodes batch")?;
+    let next = max_cursor(&nodes);
+    let applies = nodes
+        .into_iter()
+        .map(|node| RemoteApply::NodeUpsert {
+            node: Box::new(node),
+        })
+        .collect();
+    Ok((applies, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, version: i64, sync_seq: i64) -> SupabaseNode {
+        serde_json::from_value(json!({
+            "id": id, "node_type": "text", "content": "c", "properties": {},
+            "version": version, "sync_seq": sync_seq
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn since_query_uses_gt_and_order() {
+        assert_eq!(
+            since_query(None),
+            vec![
+                ("sync_seq".into(), "gt.0".into()),
+                ("order".into(), "sync_seq.asc".into()),
+                ("select".into(), "*".into()),
+            ]
+        );
+        assert_eq!(
+            since_query(Some(42))[0],
+            ("sync_seq".into(), "gt.42".into())
+        );
+    }
+
+    #[test]
+    fn max_cursor_takes_highest_and_ignores_negatives() {
+        assert_eq!(max_cursor(&[]), None);
+        assert_eq!(
+            max_cursor(&[node("a", 1, 5), node("b", 1, 9), node("c", 1, 7)]),
+            Some(9)
+        );
+        // A corrupt negative seq must not become the cursor.
+        assert_eq!(max_cursor(&[node("a", 1, 3), node("b", 1, -1)]), Some(3));
+        assert_eq!(max_cursor(&[node("a", 1, -5)]), None);
+    }
+
+    /// Live replay against a seeded tenant. Insert a node, then replay from cursor
+    /// 0 and assert it comes back with an advanced cursor. Ignored by default:
+    ///
+    /// ```bash
+    /// SUPABASE_URL=… SUPABASE_ANON_KEY=… SUPABASE_TEST_SCHEMA=tenant_demo \
+    /// SUPABASE_TEST_COLLECTION=<uuid> SUPABASE_OWNER_JWT=… \
+    /// cargo test -p nodespace-sync pull::replay::tests::live_replay -- --ignored --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "requires a live, seeded Supabase tenant + owner JWT in env"]
+    async fn live_replay() {
+        use crate::echo::EchoGuard;
+        use crate::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+        use std::sync::Arc;
+
+        let url = std::env::var("SUPABASE_URL").expect("SUPABASE_URL");
+        let anon = std::env::var("SUPABASE_ANON_KEY").expect("SUPABASE_ANON_KEY");
+        let schema = std::env::var("SUPABASE_TEST_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
+        let collection =
+            std::env::var("SUPABASE_TEST_COLLECTION").expect("SUPABASE_TEST_COLLECTION");
+        let jwt = std::env::var("SUPABASE_OWNER_JWT").expect("SUPABASE_OWNER_JWT");
+
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(&url, &anon, &schema),
+            Arc::new(EchoGuard::new()),
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let node = json!({ "id": id, "node_type": "text", "content": "replay", "version": 1 });
+        let o = writer
+            .insert_node_with_member_of(&jwt, &node, &collection, 1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(o, WriteOutcome::Applied { .. }),
+            "seed insert: {o:?}"
+        );
+
+        let http = reqwest::Client::new();
+        let (applies, cursor) = replay_nodes_since(&http, &url, &anon, &schema, &jwt, Some(0))
+            .await
+            .unwrap();
+        assert!(cursor.is_some(), "cursor should advance past 0");
+        assert!(
+            applies.iter().any(|a| a.id() == id),
+            "replay batch should contain the just-inserted node {id}"
+        );
+    }
+}
