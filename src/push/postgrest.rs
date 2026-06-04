@@ -30,10 +30,27 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::echo::EchoGuard;
-use crate::push::cloud_writer::WriteOutcome;
 
 /// SQLSTATE PostgreSQL raises when an INSERT violates an RLS `WITH CHECK` policy.
 pub const SQLSTATE_RLS_VIOLATION: &str = "42501";
+
+/// Outcome of a single cloud write.
+///
+/// Both an RLS rejection and an OCC/absent-row miss can surface as zero affected
+/// rows (the silent-rejection finding, experiment 22), so they collapse into
+/// [`WriteOutcome::NotApplied`]; the orchestrator disambiguates with a follow-up
+/// probe (T8). Lives here — the PostgREST writer is the only producer now that
+/// the SurrealDB `CloudWriter` is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// INSERT/UPDATE landed. `cloud_version` is the version the cloud row now
+    /// holds (read back from `return=representation`, or the written version for
+    /// `return=minimal` inserts).
+    Applied { cloud_version: i64 },
+    /// Zero rows affected: RLS rejection (`42501`), OCC miss (`version` moved on),
+    /// or an absent row. The writer does not distinguish them.
+    NotApplied,
+}
 
 /// Per-request timeout. A sync daemon must bound every network call — the error
 /// taxonomy treats a slow/dead endpoint as transient-retryable, which only works
