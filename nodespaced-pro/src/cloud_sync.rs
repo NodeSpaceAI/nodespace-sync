@@ -27,6 +27,7 @@ use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::pull::realtime::RealtimeConfig;
+use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
 use nodespace_sync::push::postgrest::PostgrestConfig;
 use nodespace_sync::push::supabase::PushNode;
@@ -52,6 +53,7 @@ use crate::pb::{
     SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
+use nodespace_sync::state::SyncStateManager;
 
 /// Tables both sync directions replicate.
 const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
@@ -113,6 +115,7 @@ pub struct CloudSyncSvc {
     /// Worker URL captured on the most recent successful PKCE (refresh target).
     last_worker_url: Arc<Mutex<Option<String>>>,
     refresh_lock: Arc<Mutex<RefreshGate>>,
+    sync_state: Arc<Mutex<SyncStateManager>>,
     status_tx: watch::Sender<SyncStatusEvent>,
     status_rx: watch::Receiver<SyncStatusEvent>,
 }
@@ -122,6 +125,7 @@ impl CloudSyncSvc {
         config: ProConfig,
         node_service: Arc<NodeService>,
         local_db: Arc<Surreal<Any>>,
+        sync_state: Arc<Mutex<SyncStateManager>>,
         cancel: CancellationToken,
     ) -> Self {
         let init = SyncStatusEvent {
@@ -141,6 +145,7 @@ impl CloudSyncSvc {
             auth_state_tx,
             last_worker_url: Arc::new(Mutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
+            sync_state,
             status_tx,
             status_rx,
         }
@@ -159,17 +164,30 @@ impl CloudSyncSvc {
             auth_state_tx: self.auth_state_tx.clone(),
             last_worker_url: self.last_worker_url.clone(),
             refresh_lock: self.refresh_lock.clone(),
+            sync_state: self.sync_state.clone(),
         }
     }
 }
 
-/// Auth plumbing the orchestrator loop carries across iterations.
+/// Auth + state plumbing the orchestrator loop carries across iterations.
 #[derive(Clone)]
 pub struct OrchestratorHandles {
     pub token_store: TokenStore,
     pub auth_state_tx: watch::Sender<AuthState>,
     pub last_worker_url: Arc<Mutex<Option<String>>>,
     pub refresh_lock: Arc<Mutex<RefreshGate>>,
+    /// Per-user sync state — the `sync_seq` cursor the reconnect replay (T9/T10)
+    /// reads and advances.
+    pub sync_state: Arc<Mutex<SyncStateManager>>,
+}
+
+/// Per-user sync-state file path. Mirrors the per-user socket convention so two
+/// daemons on the same machine don't share state.
+pub fn sync_state_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
+    let home = std::env::var("HOME").context("HOME unset; cannot resolve sync-state path")?;
+    Ok(std::path::PathBuf::from(home)
+        .join(".nodespace")
+        .join(format!("sync-state-{user_id}.json")))
 }
 
 /// Spawn the Supabase orchestrator loop.
@@ -278,9 +296,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             continue;
         };
 
-        // --- Step 2 — build the Supabase sync service on the current JWT ---
+        // --- Step 2 — reconnect replay: catch up on changes missed while the
+        //     socket was down (sync_seq > cursor), then build the live service. ---
         let iter_start = std::time::Instant::now();
         let jwt = token.access_token;
+        run_reconnect_replay(&config, &jwt, &sync_service_local, &handles.sync_state).await;
+
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
             config.anon_key.clone(),
@@ -297,6 +318,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
+            sync_state: handles.sync_state.clone(),
         };
 
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
@@ -420,11 +442,56 @@ async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
     }
 }
 
+/// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
+/// `sync_seq > cursor`, apply it locally, then advance + persist the cursor. Runs
+/// at the top of each orchestrator iteration so a freshly-(re)connected session
+/// closes the gap the down socket left. Idempotent — re-applying our own writes
+/// is a no-op via `apply_node_upsert`'s stale-version gate.
+async fn run_reconnect_replay(
+    config: &ProConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    let cursor = sync_state.lock().await.last_sync_cursor();
+    let http = reqwest::Client::new();
+    match replay_nodes_since(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+        cursor,
+    )
+    .await
+    {
+        Ok((applies, new_cursor)) => {
+            let n = applies.len();
+            for change in applies {
+                apply_change(ns, change).await;
+            }
+            if let Some(nc) = new_cursor {
+                let mut st = sync_state.lock().await;
+                st.set_sync_cursor(nc);
+                if let Err(e) = st.save() {
+                    warn!(error = %e, "reconnect replay: cursor save failed");
+                }
+            }
+            if n > 0 {
+                info!(replayed = n, cursor = ?new_cursor, "reconnect replay: applied missed changes");
+            }
+        }
+        Err(e) => warn!(error = %e, "reconnect replay failed — continuing with live sync"),
+    }
+}
+
 /// Pull-apply: write a decoded [`RemoteApply`] to the local DB via a
 /// `sync-service`-tagged NodeService so the resulting domain event is L1-skipped
-/// on push.
+/// on push. Also advances the in-memory `sync_seq` cursor on each applied node
+/// upsert (persisted on the next reconnect — see [`run_reconnect_replay`]).
 struct DaemonApply {
     ns: Arc<NodeService>,
+    sync_state: Arc<Mutex<SyncStateManager>>,
 }
 
 impl ApplySupabase for DaemonApply {
@@ -433,10 +500,18 @@ impl ApplySupabase for DaemonApply {
         change: RemoteApply,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
         let ns = self.ns.clone();
+        let sync_state = self.sync_state.clone();
         Box::pin(async move {
             // Steady-state apply: log-and-continue on failure rather than tearing
             // down the long-running subscription.
+            let seq = change.sync_seq();
             apply_change(&ns, change).await;
+            // Advance the cursor so the next reconnect replays only genuinely
+            // missed changes. In-memory only — persisting per change would thrash
+            // the state file under typing bursts; the reconnect path persists it.
+            if let Some(s) = seq {
+                sync_state.lock().await.set_sync_cursor(s);
+            }
             Ok(())
         })
     }
