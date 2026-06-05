@@ -1,5 +1,5 @@
 [workspace]
-members = ["cloud-worker", "nodespaced-pro"]
+members = ["nodespaced-pro"]
 # `nodespace-sync` itself is the workspace root package below.
 
 [package]
@@ -9,26 +9,13 @@ edition = "2021"
 description = "NodeSpace cloud sync service — bridges local SurrealDB with SurrealDB Cloud"
 publish = false
 
-[[bin]]
-name = "sync-bootstrap"
-path = "src/bin/sync-bootstrap.rs"
-
 # Pro binary will be `nodespaced-pro` per ADR-031 / issue #40 —
 # a daemon binary composing `nodespace-daemon` (upstream) with
 # `CloudSyncService`. The previous Tauri-wrapper attempt is parked
 # under `archive/pro-app-monday/` for reference.
 
-# Smoke example for #29 part 1 — only compiles with `dev-auth`.
-[[example]]
-name = "29_dev_signup_smoke"
-required-features = ["dev-auth"]
-
 [features]
 default = []
-# Enables `src/auth/dev.rs` — direct SurrealDB signup/signin against the
-# `user_access` record access. Used by the two-client demo harness (#29)
-# and never compiled into a production release of the Pro binary.
-dev-auth = []
 
 [dependencies]
 # Core dependency — upstream git tag.
@@ -36,11 +23,6 @@ dev-auth = []
 # auth in CI (the older ssh:// form failed on a 2026-05-18 CI run when
 # the deploy-key route stopped resolving).
 nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "a7ee9ea9a6a488cd9cac0c09782af94dcc82d12d" }
-
-# SurrealDB SDK — first-class dep now that the sync-bootstrap binary
-# and the runtime sync service talk to SurrealDB Cloud directly.
-surrealdb = { version = "3", default-features = false, features = ["protocol-ws", "rustls"] }
-surrealdb-types = "3"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -57,9 +39,6 @@ anyhow = "1"
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# CLI parsing for the sync-bootstrap binary
-clap = { version = "4", features = ["derive", "env"] }
 
 # TTL cache (for echo prevention)
 moka = { version = "0.12", features = ["sync"] }
@@ -84,17 +63,6 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]
 tokio-test = "0.4"
-# Used by env-touching tests in src/push/stamping.rs — env::set_var is
-# process-global, so the parsing tests must opt in to serial execution
-# to avoid races with each other.
-serial_test = "3"
-# In-memory SurrealDB for `cloud_writer` regression tests. The
-# production `surrealdb` dep above uses `protocol-ws` to dial real
-# cloud; tests bring up an in-memory instance via `kv-mem` so we can
-# exercise the actual UPSERT / UPDATE query shape without a network.
-# Feature unions across dep specs, so this is additive — the lib's
-# protocol-ws / rustls features stay intact.
-surrealdb = { version = "3", default-features = false, features = ["kv-mem"] }
 # T6 slice example: surrealdb(ring) + reqwest(aws-lc-rs) + tokio-tungstenite(ring)
 # all pull rustls 0.23, so its process-level CryptoProvider is ambiguous and
 # panics unless one is installed explicitly. The example installs the ring

@@ -1,11 +1,9 @@
 //! In-memory token holder.
 //!
-//! Single source of truth for the daemon's authentication material —
-//! the running `Surreal<Any>` handle's session is *driven from* this
-//! holder during reauth, not the other way round. Decoupling lets the
-//! refresh path (re-running `Surreal::signin` or `Surreal::authenticate`
-//! with the new JWT) stay independent of where the JWT came from
-//! (PKCE first sign-in vs. refresh-grant vs. dev-auth re-signup).
+//! Single source of truth for the daemon's authentication material — the
+//! Supabase push/pull paths read the acting JWT *from* this holder, so the
+//! refresh path stays independent of where the JWT came from (PKCE first
+//! sign-in vs. refresh-grant).
 
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;

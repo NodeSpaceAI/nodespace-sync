@@ -12,7 +12,7 @@ pub enum SyncErrorCategory {
     Network,
     /// Write sent but no response, subscription stall — retry up to 3x
     Timeout,
-    /// SurrealDB Cloud 429 — respect Retry-After, backoff
+    /// Cloud 429 — respect Retry-After, backoff
     RateLimit,
     /// Token expired, session revoked — refresh or re-auth
     Auth,
@@ -20,7 +20,7 @@ pub enum SyncErrorCategory {
     Conflict,
     /// Node deleted in cloud, schema violation — skip, notify, Recovered Items
     Permanent,
-    /// SurrealDB Cloud unreachable, 5xx — extended backoff with health checks
+    /// Cloud unreachable, 5xx — extended backoff with health checks
     CloudOutage,
 }
 
@@ -46,8 +46,6 @@ pub struct SyncErrorContext {
     pub node_id: Option<String>,
     /// HTTP status code (if HTTP-based error)
     pub http_status: Option<u16>,
-    /// SurrealDB error code (if available)
-    pub surreal_code: Option<String>,
 }
 
 /// A sync operation error with classification metadata.
@@ -133,9 +131,6 @@ impl SyncError {
                 if context.http_status.is_some() {
                     existing.http_status = context.http_status;
                 }
-                if context.surreal_code.is_some() {
-                    existing.surreal_code = context.surreal_code;
-                }
             }
             None => self.context = Some(context),
         }
@@ -147,7 +142,6 @@ impl SyncError {
         let context = self.context.get_or_insert(SyncErrorContext {
             node_id: None,
             http_status: None,
-            surreal_code: None,
         });
         context.node_id = Some(node_id.into());
         self
@@ -360,7 +354,6 @@ mod tests {
         let ctx = SyncErrorContext {
             node_id: Some("node:1".to_string()),
             http_status: Some(429),
-            surreal_code: None,
         };
         let err = SyncError::new(
             SyncErrorCategory::RateLimit,
@@ -372,7 +365,6 @@ mod tests {
         let c = err.context.expect("context should be set");
         assert_eq!(c.node_id.as_deref(), Some("node:1"));
         assert_eq!(c.http_status, Some(429));
-        assert!(c.surreal_code.is_none());
     }
 
     #[test]
@@ -394,7 +386,6 @@ mod tests {
         let ctx = SyncErrorContext {
             node_id: None,
             http_status: Some(503),
-            surreal_code: Some("DB001".to_string()),
         };
         let err = SyncError::new(
             SyncErrorCategory::CloudOutage,
@@ -407,7 +398,6 @@ mod tests {
         let c = err.context.expect("context should be set");
         assert_eq!(c.node_id.as_deref(), Some("node:7"));
         assert_eq!(c.http_status, Some(503));
-        assert_eq!(c.surreal_code.as_deref(), Some("DB001"));
     }
 
     #[test]
@@ -416,7 +406,6 @@ mod tests {
             .with_context(SyncErrorContext {
                 node_id: Some("node:test".to_string()),
                 http_status: Some(409),
-                surreal_code: None,
             });
 
         let json = serde_json::to_string(&err).expect("serialization failed");
@@ -488,7 +477,6 @@ mod tests {
             .with_context(SyncErrorContext {
                 node_id: None,
                 http_status: Some(409),
-                surreal_code: None,
             });
 
         let c = err.context.expect("context should be set");
@@ -507,7 +495,6 @@ mod tests {
             .with_context(SyncErrorContext {
                 node_id: Some("node:new".to_string()),
                 http_status: Some(409),
-                surreal_code: None,
             });
 
         let c = err.context.expect("context should be set");

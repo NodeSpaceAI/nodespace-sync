@@ -33,11 +33,10 @@
 //!   against the cloud-worker, daemon exchanges code for JWT, then
 //!   spawns the `nodespace_sync::CloudSyncService` orchestrator on
 //!   the authenticated handle.
-//! - **`--auto-signin`** (dev/test only, gated by the
-//!   `nodespace-sync/dev-auth` feature): the daemon signs in at
-//!   boot via dev-auth and starts the orchestrator without a
-//!   browser. Used by `examples/smoke.rs` to validate end-to-end
-//!   propagation between two daemons.
+//! - **`--auto-signin`** (dev/test only): the daemon signs in at boot via the
+//!   Supabase Auth password grant ([`nodespace_sync::auth::supabase::sign_in_password`])
+//!   and starts the orchestrator without a browser — used by the two-daemon
+//!   propagation smoke.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,8 +91,8 @@ struct Args {
     #[arg(long, env = "NODESPACED_PRO_SCHEMA", default_value = "tenant_demo")]
     schema: String,
 
-    /// User identity. Per-user socket/state paths and the `user:<id>` tag the
-    /// migration stamps. Two daemons MUST use distinct values.
+    /// User identity — drives per-user socket/state paths. Two daemons MUST use
+    /// distinct values.
     #[arg(long, env = "NODESPACED_PRO_USER_ID", default_value = "default")]
     user_id: String,
 
@@ -134,8 +133,7 @@ fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
     }
     let home = std::env::var("HOME").context("HOME unset and --socket not provided")?;
     // Refuse path separators in `--user-id` so we can't synthesize a
-    // socket path that escapes `~/.nodespace/`. The flag is also a
-    // dev-auth account key downstream — alpha-num plus dashes is the
+    // socket path that escapes `~/.nodespace/` — alpha-num plus dashes is the
     // expected shape; reject anything that looks like a path.
     if args.user_id.contains('/') || args.user_id.contains("..") || args.user_id.is_empty() {
         anyhow::bail!(
