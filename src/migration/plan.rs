@@ -13,7 +13,7 @@ use nodespace_core::{NodeFilter, NodeService};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::migration::push::{push_children_edges, push_node};
+use crate::migration::push::{is_migratable_id, push_children_edges, push_node};
 use crate::migration::verify::{verify_counts, VerifyReport};
 use crate::push::postgrest::PostgrestWriter;
 
@@ -158,13 +158,29 @@ impl MigrationPlan {
         let collection = &self.config.collection;
         info!(%collection, "migration: starting bulk push");
 
-        // --- Scan: every local node ---
-        let nodes = ns
+        // --- Scan: every migratable local node ---
+        // `query_nodes` also returns symbolic-id scaffolding (config nodes, date
+        // pages) that the UUID-keyed cloud schema can't hold; skip those — the Pro
+        // tenant provides its own scaffolding.
+        let all = ns
             .query_nodes(NodeFilter::default())
             .await
             .map_err(|e| anyhow!(e.to_string()))
             .context("migration: scan local nodes")?;
+        let scanned = all.len();
+        let nodes: Vec<_> = all
+            .into_iter()
+            .filter(|n| is_migratable_id(&n.id))
+            .collect();
         let local_total = nodes.len();
+        if scanned != local_total {
+            info!(
+                scanned,
+                migratable = local_total,
+                "migration: skipping {} non-UUID (system/date) nodes",
+                scanned - local_total
+            );
+        }
         let _ = self
             .progress
             .send(MigrationEvent::scanning(local_total))

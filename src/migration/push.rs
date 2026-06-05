@@ -16,6 +16,17 @@ use tracing::{debug, warn};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION};
 use crate::push::supabase::edge_id;
 
+/// Whether a local node id can be migrated to the UUID-keyed cloud `nodes` table.
+///
+/// `NodeService` seeds symbolic-id scaffolding (e.g. `ai-chat` config nodes) and
+/// date pages keyed `YYYY-MM-DD`; the cloud `nodes.id` is `UUID`, so only
+/// UUID-keyed content rows are migratable. The rest are app scaffolding that the
+/// Pro tenant provides itself. (Date-page id mapping is a separate, cross-cutting
+/// sync concern affecting the live push path too — not solved here.)
+pub fn is_migratable_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok()
+}
+
 /// The cloud `nodes` row for a local node — only the columns the tenant schema
 /// replicates (`title`/`lifecycle_status` are local-only Core fields). Identical
 /// shape to the live push path's `build_fetch`.
@@ -75,6 +86,11 @@ pub async fn push_children_edges(
         .map_err(|e| anyhow!(e.to_string()))?;
     let mut pushed = 0;
     for child in &children {
+        // Skip edges to non-migratable children (symbolic/date ids) — their node
+        // wasn't pushed, and the cloud `relationships` endpoints are UUID.
+        if !is_migratable_id(&child.id) {
+            continue;
+        }
         let edge = json!({
             "id": edge_id(parent_id, &child.id, "has_child"),
             "in_node": parent_id,
@@ -112,5 +128,15 @@ mod tests {
         // Local-only fields must NOT be sent (PGRST204 on the unknown column).
         assert!(row.get("title").is_none());
         assert!(row.get("lifecycle_status").is_none());
+    }
+
+    #[test]
+    fn only_uuid_ids_are_migratable() {
+        assert!(is_migratable_id("c0000000-0000-0000-0000-000000000001"));
+        assert!(is_migratable_id(&uuid::Uuid::new_v4().to_string()));
+        // System scaffolding + date pages are not UUID-keyed → not migratable.
+        assert!(!is_migratable_id("ai-chat"));
+        assert!(!is_migratable_id("2026-06-05"));
+        assert!(!is_migratable_id(""));
     }
 }
