@@ -100,6 +100,11 @@ pub struct ProConfig {
     pub email: String,
     /// Supabase Auth password for `--auto-signin` (dev/test).
     pub password: String,
+    /// Pre-acquired access-token JWT (dev/test). When non-empty, `--auto-signin`
+    /// uses it directly instead of the password grant — lets a headless harness
+    /// (two-daemon smoke / UI demo) mint JWTs via the admin flow and inject them
+    /// without storing passwords.
+    pub access_token: String,
 }
 
 /// gRPC service state.
@@ -924,24 +929,32 @@ impl AutoSignin {
             detail: "auto-signin: supabase password grant".into(),
         });
 
-        let session = sign_in_password(
-            &self.config.base_url,
-            &self.config.anon_key,
-            &self.config.email,
-            &self.config.password,
-        )
-        .await
-        .context("auto-signin: supabase password grant")?;
+        // Two ways to obtain the JWT: a pre-injected access token (headless
+        // harness / demo — no password needed) or the password grant.
+        let (access_token, refresh_token, expires_in) = if !self.config.access_token.is_empty() {
+            (self.config.access_token.clone(), None, 3600)
+        } else {
+            let session = sign_in_password(
+                &self.config.base_url,
+                &self.config.anon_key,
+                &self.config.email,
+                &self.config.password,
+            )
+            .await
+            .context("auto-signin: supabase password grant")?;
+            let exp = session.expires_in.unwrap_or(3600);
+            (session.access_token, session.refresh_token, exp)
+        };
 
-        // No Worker refresh path on the password grant; pin a generous expiry so
-        // proactive refresh no-ops. If the underlying session actually expires,
-        // the next svc.run() fails and the loop falls into its backoff path.
-        let expires_in = session.expires_in.unwrap_or(3600).max(60);
+        // No Worker refresh path here; pin a generous expiry so proactive refresh
+        // no-ops. If the session actually expires, the next svc.run() fails and the
+        // loop falls into its backoff path.
+        let expires_in = expires_in.max(60);
         self.handles
             .token_store
             .set(TokenEntry {
-                access_token: session.access_token,
-                refresh_token: session.refresh_token,
+                access_token,
+                refresh_token,
                 expires_at: Utc::now() + ChronoDuration::seconds(expires_in),
             })
             .await;
@@ -1162,6 +1175,7 @@ mod tests {
             user_id: "alice".into(),
             email: "alice@example.com".into(),
             password: "pw".into(),
+            access_token: String::new(),
         }
     }
 

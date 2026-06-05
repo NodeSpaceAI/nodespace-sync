@@ -5,21 +5,22 @@
 //! node on A and waits for it to appear on B (via the orchestrator's
 //! push → pull pipeline).
 //!
-//! Run manually:
+//! Two real `nodespaced-pro` daemons sync through **Supabase** (Realtime +
+//! PostgREST) — the headless precursor to the two-window UI demo (M3/#75). Both
+//! sign in as the same Supabase user (two devices) sharing a collection; an edit
+//! on A round-trips to B through the cloud.
+//!
+//! Driven by `scripts/two-daemon-smoke.sh`, which mints a JWT headlessly and
+//! launches both daemons with `NODESPACED_PRO_ACCESS_TOKEN` + `--auto-signin` +
+//! `NODESPACED_ADDR` (dev/test TCP), then runs this client. Manual shape:
 //!
 //! ```bash
-//! # 1. surreal start memory --bind 127.0.0.1:8001 --user root --pass root
-//! # 2. NODESPACE_SYNC_ROOT_PASS=root \
-//! #    cargo run --features dev-auth --bin sync-bootstrap -- \
-//! #        --endpoint ws://127.0.0.1:8001 \
-//! #        --namespace nodespace_demo --database main --user root
-//! # 3. NODESPACED_ADDR='[::1]:50071' NODESPACED_DB_PATH=/tmp/nspro-a/db \
-//! #    cargo run -p nodespaced-pro --bin nodespaced-pro -- \
-//! #        --user-id alice --auto-signin &
-//! # 4. NODESPACED_ADDR='[::1]:50072' NODESPACED_DB_PATH=/tmp/nspro-b/db \
-//! #    cargo run -p nodespaced-pro --bin nodespaced-pro -- \
-//! #        --user-id bob --auto-signin &
-//! # 5. cargo run -p nodespaced-pro --example propagation_smoke
+//! # A: NODESPACED_ADDR='[::1]:50071' NODESPACED_DB_PATH=/tmp/nspro-a/db \
+//! #    NODESPACED_PRO_SUPABASE_URL=… NODESPACED_PRO_ANON_KEY=… \
+//! #    NODESPACED_PRO_ACCESS_TOKEN=<jwt> \
+//! #    cargo run -p nodespaced-pro -- --user-id smoke-a --auto-signin &
+//! # B: same with :50072, /tmp/nspro-b/db, --user-id smoke-b &
+//! # then: cargo run -p nodespaced-pro --example propagation_smoke
 //! ```
 
 use anyhow::{Context, Result};
