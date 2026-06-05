@@ -1,35 +1,38 @@
-//! Migration orchestrator — runs scan → stamp → verify, emitting
-//! [`MigrationEvent`]s over an mpsc channel for the gRPC layer to
-//! forward.
+//! Core→Pro migration orchestrator (T16) — scan local nodes → bulk-push them to
+//! Supabase → verify counts, emitting [`MigrationEvent`]s over an mpsc channel for
+//! the gRPC layer to forward.
 //!
-//! The plan owns no gRPC types; the nodespaced-pro handler maps from
-//! [`MigrationPhase`] to the `MigrationProgressEvent::Phase` enum at
-//! the boundary.
+//! Replaces the old SurrealDB `access_tags` stamping: under ADR-036, Postgres RLS
+//! and `member_of` edges replace Stamped ACL, so the migration is a straight push
+//! of every local node into the owner's collection (the per-item helpers live in
+//! [`super::push`]). The plan owns no gRPC types; the nodespaced-pro handler maps
+//! [`MigrationPhase`] onto the `MigrationProgressEvent::Phase` proto enum.
 
-use anyhow::{Context, Result};
-use surrealdb::engine::any::Any;
-use surrealdb::Surreal;
+use anyhow::{anyhow, Context, Result};
+use nodespace_core::{NodeFilter, NodeService};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::migration::stamp::{stamp_embeddings, stamp_nodes, StampReport};
-use crate::migration::verify::{verify_stamping, VerifyReport};
+use crate::migration::push::{push_children_edges, push_node};
+use crate::migration::verify::{verify_counts, VerifyReport};
+use crate::push::postgrest::PostgrestWriter;
 
-/// Phases surfaced to the caller. Maps 1:1 onto the
-/// `nodespace.pro.v1.MigrationProgressEvent.Phase` proto enum at the
-/// gRPC boundary.
+/// Phases surfaced to the caller. Maps onto the
+/// `nodespace.pro.v1.MigrationProgressEvent.Phase` proto enum at the gRPC
+/// boundary (the proto names are kept to avoid a cross-repo break with the
+/// frontend; `Stamping` is repurposed as the push phase, `Verifying` maps to the
+/// proto's `UPLOADING`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationPhase {
-    /// Counting rows; nothing written yet.
+    /// Counting local nodes; nothing pushed yet.
     Scanning,
-    /// Stamping in progress.
+    /// Pushing nodes / `has_child` edges to cloud.
     Stamping,
-    /// Stamping done; verify in progress.
+    /// Push done; verifying cloud vs local counts.
     Verifying,
-    /// Migration finished; cloud upload picks up via the post-migration
-    /// reconciliation sweep from #14 (outside this module's scope).
+    /// Migration finished; cloud now carries the user's data.
     Done,
-    /// Verification failed; caller must restore from snapshot.
+    /// Count mismatch — the push was incomplete.
     Error,
 }
 
@@ -42,70 +45,95 @@ pub struct MigrationEvent {
 }
 
 impl MigrationEvent {
-    fn scanning(node_count: i64, embedding_count: i64) -> Self {
+    fn scanning(total: usize) -> Self {
         Self {
             phase: MigrationPhase::Scanning,
             processed: 0,
-            total: node_count + embedding_count,
-            detail: format!("scanned {node_count} nodes and {embedding_count} embeddings"),
+            total: total as i64,
+            detail: format!("scanned {total} local nodes"),
         }
     }
-    fn stamping_progress(report: &StampReport, table: &str) -> Self {
+    fn pushed_nodes(pushed: usize, skipped: usize, total: usize) -> Self {
         Self {
             phase: MigrationPhase::Stamping,
-            processed: report.touched as i64,
-            total: report.total as i64,
-            detail: format!(
-                "{table}: {} touched, {} already tagged",
-                report.touched,
-                report.already_tagged()
-            ),
+            processed: pushed as i64,
+            total: total as i64,
+            detail: format!("pushed {pushed} nodes ({skipped} already present)"),
         }
     }
-    fn verifying(verify: &VerifyReport) -> Self {
-        let total = (verify.nodes_total + verify.embeddings_total) as i64;
-        let clean = verify.is_clean();
+    fn pushed_edges(edges: usize) -> Self {
         Self {
-            phase: if clean {
+            phase: MigrationPhase::Stamping,
+            processed: edges as i64,
+            total: edges as i64,
+            detail: format!("pushed {edges} has_child edges"),
+        }
+    }
+    fn verifying(v: &VerifyReport) -> Self {
+        let ok = v.ok();
+        Self {
+            phase: if ok {
                 MigrationPhase::Verifying
             } else {
                 MigrationPhase::Error
             },
-            processed: total,
-            total,
-            detail: if clean {
+            processed: v.cloud_total as i64,
+            total: v.local_total as i64,
+            detail: if ok {
                 format!(
-                    "verified {} nodes + {} embeddings",
-                    verify.nodes_total, verify.embeddings_total
+                    "verified: {} cloud nodes cover {} local",
+                    v.cloud_total, v.local_total
                 )
             } else {
                 format!(
-                    "{} nodes + {} embeddings missing tag (sample: {:?})",
-                    verify.nodes_missing_tag, verify.embeddings_missing_tag, verify.offender_sample
+                    "count mismatch: {} cloud vs {} local (delta {})",
+                    v.cloud_total,
+                    v.local_total,
+                    v.delta()
                 )
             },
         }
     }
-    fn done(verify: &VerifyReport) -> Self {
-        let total = (verify.nodes_total + verify.embeddings_total) as i64;
+    fn done(r: &MigrationReport) -> Self {
         Self {
             phase: MigrationPhase::Done,
-            processed: total,
-            total,
-            detail: "migration complete — push side will reconcile via sweep".into(),
+            processed: r.verify.cloud_total as i64,
+            total: r.local_total as i64,
+            detail: format!(
+                "migration complete — {} nodes, {} edges in cloud",
+                r.pushed, r.edges_pushed
+            ),
         }
     }
 }
 
+/// Static inputs for one migration run.
 #[derive(Debug, Clone)]
 pub struct MigrationConfig {
-    /// `user:<uuid>` tag that gets appended to every node + embedding.
-    pub user_tag: String,
+    /// Collection every migrated node is bound to (atomic node+`member_of`). Must
+    /// already exist in cloud (provisioned/seeded before the migration).
+    pub collection: String,
 }
 
-/// Orchestrator. Holds no DB handle itself — the `run` method takes
-/// the local handle so the same plan can be reused across migrations
-/// in tests (each test brings its own `Surreal<Any>`).
+/// Outcome of a migration run.
+#[derive(Debug, Clone)]
+pub struct MigrationReport {
+    pub local_total: usize,
+    pub pushed: usize,
+    pub skipped: usize,
+    pub edges_pushed: usize,
+    pub verify: VerifyReport,
+}
+
+impl MigrationReport {
+    /// The push covered every local node (cloud count ≥ local count).
+    pub fn ok(&self) -> bool {
+        self.verify.ok()
+    }
+}
+
+/// Orchestrator. Holds no DB handles itself — `run` takes the local
+/// [`NodeService`] and the cloud [`PostgrestWriter`] so the same plan is reusable.
 pub struct MigrationPlan {
     pub config: MigrationConfig,
     pub progress: mpsc::Sender<MigrationEvent>,
@@ -116,77 +144,93 @@ impl MigrationPlan {
         Self { config, progress }
     }
 
-    pub async fn run(self, db: &Surreal<Any>) -> Result<VerifyReport> {
-        info!(user_tag = %self.config.user_tag, "migration: starting");
+    /// Scan → push nodes → push `has_child` edges → verify counts. Emits a strict,
+    /// monotonic phase sequence (Scanning → Stamping → Verifying → Done/Error).
+    /// Returns the [`MigrationReport`]; a count mismatch returns `Ok(report)` with
+    /// `report.ok() == false` (and an `Error` phase event) rather than erroring, so
+    /// the caller can surface the delta.
+    pub async fn run(
+        self,
+        ns: &NodeService,
+        writer: &PostgrestWriter,
+        jwt: &str,
+    ) -> Result<MigrationReport> {
+        let collection = &self.config.collection;
+        info!(%collection, "migration: starting bulk push");
 
-        // --- Scan ---
-        // The stamp helpers internally count via `SELECT count()`
-        // before running their UPDATE — so the first stamp call below
-        // doubles as the scan pass. We emit a single Scanning event
-        // with the real totals once both helpers have returned, so
-        // the phase sequence stays strictly monotonic
-        // (Scanning → Stamping → Verifying → Done) and consumers can
-        // switch on phase transitions without seeing the same phase
-        // twice. No placeholder Scanning event before stamping —
-        // callers observe Stamping(node) as the first transition out
-        // of the implicit pre-start state, which is fine because the
-        // mpsc receiver buffers anything emitted before they poll.
-
-        // --- Stamp nodes ---
-        let node_report = stamp_nodes(db, &self.config.user_tag)
+        // --- Scan: every local node ---
+        let nodes = ns
+            .query_nodes(NodeFilter::default())
             .await
-            .context("migration: stamp_nodes")?;
-
-        // --- Stamp embeddings ---
-        let embed_report = stamp_embeddings(db, &self.config.user_tag)
-            .await
-            .context("migration: stamp_embeddings")?;
-
-        // Single, authoritative Scanning event (totals known) emitted
-        // before the per-table stamping events so the phase sequence
-        // is Scanning → Stamping(node) → Stamping(embedding) → Verifying
-        // → Done.
+            .map_err(|e| anyhow!(e.to_string()))
+            .context("migration: scan local nodes")?;
+        let local_total = nodes.len();
         let _ = self
             .progress
-            .send(MigrationEvent::scanning(
-                node_report.total as i64,
-                embed_report.total as i64,
-            ))
-            .await;
-        let _ = self
-            .progress
-            .send(MigrationEvent::stamping_progress(&node_report, "node"))
-            .await;
-        let _ = self
-            .progress
-            .send(MigrationEvent::stamping_progress(
-                &embed_report,
-                "embedding",
-            ))
+            .send(MigrationEvent::scanning(local_total))
             .await;
 
-        // --- Verify ---
-        let verify = verify_stamping(db, &self.config.user_tag)
+        // --- Push every node (atomic node+member_of into the collection) ---
+        let mut pushed = 0;
+        let mut skipped = 0;
+        for node in &nodes {
+            if push_node(writer, jwt, node, collection)
+                .await
+                .context("migration: push node")?
+            {
+                pushed += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        let _ = self
+            .progress
+            .send(MigrationEvent::pushed_nodes(pushed, skipped, local_total))
+            .await;
+
+        // --- Push the has_child tree (after all nodes exist) ---
+        let mut edges_pushed = 0;
+        for node in &nodes {
+            edges_pushed += push_children_edges(ns, writer, jwt, &node.id)
+                .await
+                .context("migration: push edges")?;
+        }
+        let _ = self
+            .progress
+            .send(MigrationEvent::pushed_edges(edges_pushed))
+            .await;
+
+        // --- Verify: cloud count must cover local ---
+        let cloud_total = writer
+            .count_nodes(jwt)
             .await
-            .context("migration: verify")?;
+            .context("migration: count cloud nodes")?;
+        let verify = verify_counts(local_total, cloud_total);
         let _ = self.progress.send(MigrationEvent::verifying(&verify)).await;
 
-        if !verify.is_clean() {
+        let report = MigrationReport {
+            local_total,
+            pushed,
+            skipped,
+            edges_pushed,
+            verify,
+        };
+        if !report.ok() {
             warn!(
-                nodes_missing = verify.nodes_missing_tag,
-                embeddings_missing = verify.embeddings_missing_tag,
-                "migration: verification failed — caller must restore snapshot"
+                local_total,
+                cloud_total,
+                delta = report.verify.delta(),
+                "migration: count mismatch — incomplete"
             );
-            return Ok(verify);
+            return Ok(report);
         }
 
-        let _ = self.progress.send(MigrationEvent::done(&verify)).await;
+        let _ = self.progress.send(MigrationEvent::done(&report)).await;
         info!(
-            nodes = verify.nodes_total,
-            embeddings = verify.embeddings_total,
-            "migration: done"
+            local_total,
+            pushed, skipped, edges_pushed, cloud_total, "migration: done"
         );
-        Ok(verify)
+        Ok(report)
     }
 }
 
@@ -194,102 +238,35 @@ impl MigrationPlan {
 mod tests {
     use super::*;
 
-    async fn in_memory_db() -> Surreal<Any> {
-        let db = surrealdb::engine::any::connect("mem://")
-            .await
-            .expect("connect mem");
-        db.use_ns("test").use_db("test").await.expect("ns/db");
-        db
-    }
-
-    #[tokio::test]
-    async fn run_emits_phase_sequence_and_ends_done() {
-        let db = in_memory_db().await;
-        db.query("CREATE node:a SET content = 'a';").await.unwrap();
-        db.query("CREATE embedding:e1 SET vector = [0.1];")
-            .await
-            .unwrap();
-
-        let (tx, mut rx) = mpsc::channel(32);
-        let plan = MigrationPlan::new(
-            MigrationConfig {
-                user_tag: "user:alice".into(),
-            },
-            tx,
-        );
-        let verify = plan.run(&db).await.expect("migration");
-        assert!(verify.is_clean());
-
-        let mut phases = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            phases.push(ev.phase);
-        }
-        // Strict, monotonic phase sequence — no duplicates. A consumer
-        // switching on phase transitions must never see Scanning twice
-        // (review feedback on the initial commit).
+    #[test]
+    fn event_constructors_carry_expected_phases() {
+        assert_eq!(MigrationEvent::scanning(5).phase, MigrationPhase::Scanning);
         assert_eq!(
-            phases,
-            vec![
-                MigrationPhase::Scanning,
-                MigrationPhase::Stamping, // node
-                MigrationPhase::Stamping, // embedding
-                MigrationPhase::Verifying,
-                MigrationPhase::Done,
-            ],
-            "expected monotonic phase sequence with no duplicates"
+            MigrationEvent::pushed_nodes(3, 2, 5).phase,
+            MigrationPhase::Stamping
         );
-    }
-
-    #[tokio::test]
-    async fn idempotent_rerun_emits_zero_touched() {
-        let db = in_memory_db().await;
-        db.query("CREATE node:a SET content = 'a';").await.unwrap();
-        // Pre-stamp so the migration's first pass touches nothing new.
-        db.query("UPDATE node:a SET access_tags = ['user:alice'];")
-            .await
-            .unwrap();
-
-        let (tx, mut rx) = mpsc::channel(32);
-        let plan = MigrationPlan::new(
-            MigrationConfig {
-                user_tag: "user:alice".into(),
-            },
-            tx,
+        assert_eq!(
+            MigrationEvent::pushed_edges(4).phase,
+            MigrationPhase::Stamping
         );
-        let verify = plan.run(&db).await.expect("migration re-run");
-        assert!(verify.is_clean());
 
-        // Look for the node-stamping event and assert touched == 0.
-        let mut node_stamp_touched = None;
-        while let Ok(ev) = rx.try_recv() {
-            if ev.phase == MigrationPhase::Stamping && ev.detail.starts_with("node:") {
-                node_stamp_touched = Some(ev.processed);
-            }
-        }
-        assert_eq!(node_stamp_touched, Some(0));
-    }
+        // verify event: Verifying when cloud covers local, Error otherwise.
+        let ok = verify_counts(5, 5);
+        assert_eq!(
+            MigrationEvent::verifying(&ok).phase,
+            MigrationPhase::Verifying
+        );
+        let bad = verify_counts(5, 3);
+        assert_eq!(MigrationEvent::verifying(&bad).phase, MigrationPhase::Error);
 
-    #[tokio::test]
-    async fn detects_verification_failure() {
-        // Engineer a verification failure by skipping the stamp step
-        // — we can't easily inject a stamp failure given the helpers
-        // are atomic; instead we run with a tag the stamp pass uses
-        // but then mutate a row out-of-band before verify by using a
-        // *different* tag for the plan and pre-tagging some rows with
-        // a wrong tag.
-        let db = in_memory_db().await;
-        db.query("CREATE node:correctly_stamped SET content = 'x', access_tags = ['user:bob'];")
-            .await
-            .unwrap();
-
-        // Plan stamps with "user:alice"; the pre-existing row has
-        // "user:bob" plus will get "user:alice" appended → fine.
-        // But we delete the row mid-flight to simulate a partial
-        // failure: actually simpler — just verify against a tag that
-        // was never stamped.
-        let report = verify_stamping(&db, "user:never_stamped")
-            .await
-            .expect("verify");
-        assert!(!report.is_clean());
+        let report = MigrationReport {
+            local_total: 5,
+            pushed: 5,
+            skipped: 0,
+            edges_pushed: 4,
+            verify: ok,
+        };
+        assert!(report.ok());
+        assert_eq!(MigrationEvent::done(&report).phase, MigrationPhase::Done);
     }
 }

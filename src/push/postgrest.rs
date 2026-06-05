@@ -385,6 +385,30 @@ impl PostgrestWriter {
             .and_then(|r| r.get("version"))
             .and_then(Value::as_i64))
     }
+
+    /// Count the `nodes` rows visible to the acting user (RLS-gated) via PostgREST's
+    /// `select=count` aggregate → `[{"count": N}]`. Used by the Core→Pro migration
+    /// (T16) to verify every local node landed in cloud.
+    pub async fn count_nodes(&self, jwt: &str) -> Result<usize> {
+        let resp = self
+            .auth(self.http.get(table_url(&self.config.base_url, "nodes")), jwt)
+            .query(&[("select".to_string(), "count".to_string())])
+            .header("Accept-Profile", &self.config.schema)
+            .send()
+            .await
+            .context("count nodes request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST count failed: HTTP {status}: {body}");
+        }
+        let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+        Ok(rows
+            .first()
+            .and_then(|r| r.get("count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize)
+    }
 }
 
 /// A node write must carry a non-empty client-supplied `id` so echo prevention
