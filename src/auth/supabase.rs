@@ -68,7 +68,11 @@ pub async fn sign_in_password(
 /// for the next refresh — replaying the old one fails. Drives the JWT-refresh
 /// loop ([`super::refresh`]) that keeps the pull/push identity alive past the
 /// ~60-minute access-token lifetime (T9).
+///
+/// Takes a shared `http` client so the caller can configure a request timeout
+/// once — a hung refresh must not stall the refresh loop indefinitely.
 pub async fn refresh_session(
+    http: &reqwest::Client,
     base_url: &str,
     anon_key: &str,
     refresh_token: &str,
@@ -77,7 +81,7 @@ pub async fn refresh_session(
         "{}/auth/v1/token?grant_type=refresh_token",
         base_url.trim_end_matches('/')
     );
-    let resp = reqwest::Client::new()
+    let resp = http
         .post(&url)
         .header("apikey", anon_key)
         .header("Content-Type", "application/json")

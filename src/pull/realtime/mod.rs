@@ -250,8 +250,13 @@ impl RealtimeClient {
         let mut state = SessionState::default();
 
         // Per-session view of the token bus so we can react to refreshes; cloned
-        // because `changed()` needs `&mut`. The seed value is already current.
+        // because `changed()` needs `&mut`. Mark it caught-up to the current value
+        // so a clone made after an earlier rotation doesn't fire `changed()` on its
+        // first poll and drive a spurious leave+re-join right after the join.
         let mut token_rx = self.token_rx.clone();
+        if let Some(rx) = token_rx.as_mut() {
+            rx.borrow_and_update();
+        }
         let mut current_token = self.current_token(&token_rx);
 
         // Join every table channel (explicit — no auto-rejoin on reconnect).

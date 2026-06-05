@@ -165,7 +165,7 @@ async fn main() -> Result<()> {
         insert_and_await_live(&writer, &access_token, &collection, &mut changes_rx, "OLD").await?;
 
     // --- Refresh: rotate the token and publish it (client leaves + re-joins) ---
-    let fresh = refresh_session(&base_url, &anon, &refresh_token)
+    let fresh = refresh_session(&reqwest::Client::new(), &base_url, &anon, &refresh_token)
         .await
         .context("refresh_session")?;
     if fresh.access_token == access_token {

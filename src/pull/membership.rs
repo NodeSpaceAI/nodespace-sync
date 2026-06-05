@@ -71,6 +71,15 @@ impl MembershipDelta {
     }
 }
 
+/// `true` when the freshly-fetched set is empty but memberships were previously
+/// known — almost always a transient bad-but-200 RPC (RLS/JWT hiccup, half-applied
+/// server state, regression) rather than the user genuinely leaving every
+/// collection. The caller treats this as suspect and skips destructive
+/// lost-handling (which would otherwise drop ALL local data) until corroborated.
+pub fn is_suspicious_wholesale_loss(known: &[String], current: &[String]) -> bool {
+    current.is_empty() && !known.is_empty()
+}
+
 /// Pure diff: what was gained / lost going from `known` to `current`. Order- and
 /// duplicate-insensitive; results are sorted for determinism.
 pub fn diff_membership(known: &[String], current: &[String]) -> MembershipDelta {
@@ -122,5 +131,17 @@ mod tests {
         let d = diff_membership(&v(&["a", "a"]), &v(&["a", "b", "b"]));
         assert_eq!(d.gained, v(&["b"]));
         assert!(d.lost.is_empty());
+    }
+
+    #[test]
+    fn wholesale_loss_guard() {
+        // Empty fetch while memberships were known ⇒ suspect (skip destructive drop).
+        assert!(is_suspicious_wholesale_loss(&v(&["a", "b"]), &[]));
+        // A genuine single loss is NOT wholesale — handled normally.
+        assert!(!is_suspicious_wholesale_loss(&v(&["a", "b"]), &v(&["a"])));
+        // First sync (nothing known yet) into empty is not suspect.
+        assert!(!is_suspicious_wholesale_loss(&[], &[]));
+        // Empty known with a real current is a normal first-sync gain.
+        assert!(!is_suspicious_wholesale_loss(&[], &v(&["a"])));
     }
 }
