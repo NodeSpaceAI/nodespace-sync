@@ -27,6 +27,7 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::echo::{cloud_version_for_echo, EchoGuard};
@@ -358,17 +359,23 @@ impl PostgrestWriter {
         classify_mutation(status, &body, 0)
     }
 
-    /// Read the current cloud `version` of a node (RLS-gated, as the acting
-    /// user). `Ok(Some(v))` → the row exists at version `v`; `Ok(None)` → the row
-    /// is absent (hard-deleted on cloud, or RLS-hidden — the `nodes` table has no
-    /// soft-delete column). Used by the OCC conflict path to disambiguate a
-    /// `NotApplied` UPDATE (T8).
-    pub async fn probe_node_version(&self, jwt: &str, id: &str) -> Result<Option<i64>> {
+    /// Probe the live cloud state of a node for OCC conflict resolution (RLS-gated,
+    /// as the acting user): its `version` + `modified_at` (the true-LWW tie-break,
+    /// #114) and its parent — the `in_node` of its incoming `has_child` edge — for
+    /// structural-conflict detection. `Ok(None)` ⇒ the row is absent (hard-deleted
+    /// on cloud, or RLS-hidden — the `nodes` table has no soft-delete column). Used
+    /// to disambiguate a `NotApplied` UPDATE (T8).
+    ///
+    /// NOTE: this is two sequential RLS GETs (`nodes` then `relationships`) read at
+    /// different instants — not a consistent snapshot. Fine for a best-effort
+    /// conflict path; if it ever matters, a single embedded-resource select would
+    /// fold both into one round-trip.
+    pub async fn probe_node(&self, jwt: &str, id: &str) -> Result<Option<CloudNodeProbe>> {
         let resp = self
             .auth(self.http.get(table_url(&self.config.base_url, "nodes")), jwt)
             .query(&[
                 ("id".to_string(), format!("eq.{id}")),
-                ("select".to_string(), "version".to_string()),
+                ("select".to_string(), "version,modified_at".to_string()),
             ])
             .header("Accept-Profile", &self.config.schema)
             .send()
@@ -380,11 +387,70 @@ impl PostgrestWriter {
             bail!("PostgREST probe failed: HTTP {status}: {body}");
         }
         let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let version = row
+            .get("version")
+            .and_then(Value::as_i64)
+            .context("probe row missing version")?;
+        // Fall back to the epoch (oldest) on a missing/unparseable timestamp, so
+        // an unreadable cloud time degrades to local-wins rather than surprising
+        // the user by routing their edit to Recovered Items.
+        let modified_at = row
+            .get("modified_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
+        let parent_id = self.probe_parent(jwt, id).await?;
+        Ok(Some(CloudNodeProbe {
+            version,
+            modified_at,
+            parent_id,
+        }))
+    }
+
+    /// The node's parent id: the `in_node` of its incoming `has_child` edge, if
+    /// any. RLS-gated as the acting user.
+    async fn probe_parent(&self, jwt: &str, id: &str) -> Result<Option<String>> {
+        let resp = self
+            .auth(
+                self.http
+                    .get(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("out_node".to_string(), format!("eq.{id}")),
+                ("relationship_type".to_string(), "eq.has_child".to_string()),
+                ("select".to_string(), "in_node".to_string()),
+                ("limit".to_string(), "1".to_string()),
+            ])
+            .header("Accept-Profile", &self.config.schema)
+            .send()
+            .await
+            .context("probe parent request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST parent probe failed: HTTP {status}: {body}");
+        }
+        let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
         Ok(rows
             .first()
-            .and_then(|r| r.get("version"))
-            .and_then(Value::as_i64))
+            .and_then(|r| r.get("in_node"))
+            .and_then(Value::as_str)
+            .map(str::to_owned))
     }
+}
+
+/// The cloud-side fields the [`ConflictResolver`](crate::conflict::ConflictResolver)
+/// needs to resolve an OCC miss: version + `modified_at` (LWW) + parent (structural).
+#[derive(Debug, Clone)]
+pub struct CloudNodeProbe {
+    pub version: i64,
+    pub modified_at: DateTime<Utc>,
+    pub parent_id: Option<String>,
 }
 
 /// A node write must carry a non-empty client-supplied `id` so echo prevention

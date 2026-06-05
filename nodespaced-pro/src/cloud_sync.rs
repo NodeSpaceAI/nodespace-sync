@@ -427,6 +427,11 @@ fn build_fetch(
                 "content": node.content,
                 "properties": node.properties,
                 "version": node.version,
+                // Replicate the writer's edit time so a content UPDATE advances the
+                // cloud row's modified_at (no BEFORE UPDATE trigger does). Without
+                // this the cloud timestamp is frozen at insert and true LWW (#114)
+                // degrades to local-wins — the OCC conflict path compares this.
+                "modified_at": node.modified_at.to_rfc3339(),
             });
             // OCC base = local.version - 1, valid only for the single-writer-per-
             // node pattern (cloud's version tracks local's previous push). This is
@@ -440,11 +445,15 @@ fn build_fetch(
                 Some(node.version - 1)
             };
             let collection_id = expected.is_none().then(|| collection.clone());
+            // Local parent (its has_child parent) for structural-conflict detection.
+            let local_parent_id = ns.get_parent(&node_id).await.ok().flatten().map(|p| p.id);
             Ok(Some(PushNode {
                 row,
                 expected_cloud_version: expected,
                 collection_id,
                 version: node.version,
+                local_modified_at: node.modified_at,
+                local_parent_id,
             }))
         }) as Pin<Box<dyn Future<Output = anyhow::Result<Option<PushNode>>> + Send>>
     }

@@ -41,25 +41,30 @@ use crate::conflict::{ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
 
-/// Build the minimal [`NodeVersionInfo`] the [`ConflictResolver`] needs.
+/// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
 ///
-/// **This is a local-wins rebase, not true last-WRITER-wins.** Only `node_id` +
-/// `version` are populated; `content`/`modified_at` are stubbed, so the resolver
-/// can't compare timestamps — `ContentOnly` always rebases the *local* patch onto
-/// the current cloud version (local content wins). For the single-writer-per-node
-/// reality that's correct, but a genuinely newer remote edit would be overwritten
-/// once two real writers race. True LWW (thread cloud `modified_at` from the
-/// probe) and structural-parentage detection (`parent_id` is always `None`, so
-/// move-vs-edit collapses to `ContentOnly`) are a tracked follow-up — the probe
-/// (`probe_node_version`) would need to return `modified_at` + the parent edge.
-fn conflict_info(id: &str, version: i64) -> NodeVersionInfo {
+/// `modified_at` is the true-LWW tie-break key and `parent_id` drives
+/// structural-conflict detection (#114) — both are real values threaded from the
+/// local node (push side) and the cloud probe (`probe_node`). The comparison is
+/// only meaningful because the push path replicates the writer's `modified_at`
+/// into the row, so an UPDATE advances the cloud column to the originating edit
+/// time (a conflict always implies a prior UPDATE, so it never compares against a
+/// frozen insert-time value). `content` is unused by `detect`/`resolve` so it
+/// stays empty; `is_deleted` is always `false` here — a cloud hard-delete surfaces
+/// as a `probe_node` `None`, handled before this is called.
+fn conflict_info(
+    id: &str,
+    version: i64,
+    modified_at: DateTime<Utc>,
+    parent_id: Option<String>,
+) -> NodeVersionInfo {
     NodeVersionInfo {
         node_id: id.to_string(),
         version: cloud_version_for_echo(version, id),
         content: String::new(),
-        modified_at: DateTime::<Utc>::from_timestamp(0, 0).expect("epoch is a valid timestamp"),
+        modified_at,
         is_deleted: false,
-        parent_id: None,
+        parent_id,
     }
 }
 
@@ -80,6 +85,12 @@ pub struct PushNode {
     pub collection_id: Option<String>,
     /// Version being written — the L2 echo key and the OCC `new_version`.
     pub version: i64,
+    /// Local `modified_at` — the true-LWW tie-break key when a push hits an OCC
+    /// conflict (#114). Compared against the cloud row's `modified_at`.
+    pub local_modified_at: DateTime<Utc>,
+    /// Local parent node id (its `has_child` parent), for structural-conflict
+    /// detection. `None` for a root / unparented node.
+    pub local_parent_id: Option<String>,
 }
 
 /// Fixed namespace for deriving deterministic relationship-edge ids (UUIDv5).
@@ -289,7 +300,7 @@ where
                     // OCC miss / RLS reject / absent — probe cloud and run the
                     // ConflictResolver (T8) to rebase-and-re-push or surface a loss.
                     WriteOutcome::NotApplied => {
-                        self.resolve_update_conflict(&node_id, &push.row, expected, push.version)
+                        self.resolve_update_conflict(&node_id, &push, expected)
                             .await;
                     }
                 }
@@ -310,15 +321,9 @@ where
     /// One re-push attempt only: if the rebase also misses (cloud moved again),
     /// the next domain event or the reconciliation sweep (T10) picks it up rather
     /// than spinning here.
-    async fn resolve_update_conflict(
-        &self,
-        id: &str,
-        patch: &Value,
-        base: i64,
-        local_version: i64,
-    ) {
-        let cloud_version = match self.writer.probe_node_version(&self.token(), id).await {
-            Ok(Some(v)) => v,
+    async fn resolve_update_conflict(&self, id: &str, push: &PushNode, base: i64) {
+        let cloud = match self.writer.probe_node(&self.token(), id).await {
+            Ok(Some(p)) => p,
             Ok(None) => {
                 warn!(node_id = id, "supabase push conflict: cloud row gone (deleted) — local edit lost; Recovered Items is T18");
                 return;
@@ -329,25 +334,45 @@ where
             }
         };
 
-        let local = conflict_info(id, local_version);
-        let cloud = conflict_info(id, cloud_version);
-        match ConflictResolver::detect_and_resolve(&local, &cloud, cloud_version_for_echo(base, id))
-        {
+        let local_info = conflict_info(
+            id,
+            push.version,
+            push.local_modified_at,
+            push.local_parent_id.clone(),
+        );
+        let cloud_info = conflict_info(
+            id,
+            cloud.version,
+            cloud.modified_at,
+            cloud.parent_id.clone(),
+        );
+        match ConflictResolver::detect_and_resolve(
+            &local_info,
+            &cloud_info,
+            cloud_version_for_echo(base, id),
+        ) {
             ResolutionOutcome::NoConflict => warn!(
                 node_id = id,
                 base,
-                cloud_version,
+                cloud_version = cloud.version,
                 "supabase push: update rejected with no version conflict (RLS?)"
             ),
             ResolutionOutcome::PushMerged { target_version } => {
+                // Local won the tie-break (≥ cloud modified_at). Re-push the local
+                // patch rebased onto the current cloud version. NOTE: this carries
+                // content/properties/version/modified_at only — for a
+                // `StructuralAndContent` win the local *move* (a changed has_child
+                // parent) is detected but NOT yet re-propagated here (would need a
+                // delete-old + insert-new parent edge). Structural remediation is a
+                // tracked follow-up (#120); today detection is classification-only.
                 let target = target_version as i64;
                 match self
                     .writer
-                    .update_node(&self.token(), id, patch, target, target + 1)
+                    .update_node(&self.token(), id, &push.row, target, target + 1)
                     .await
                 {
                     Ok(WriteOutcome::Applied { cloud_version }) => {
-                        debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase)")
+                        debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)")
                     }
                     Ok(WriteOutcome::NotApplied) => warn!(
                         node_id = id,
@@ -357,7 +382,7 @@ where
                 }
             }
             ResolutionOutcome::MoveToRecoveredItems { reason } => {
-                warn!(node_id = id, %reason, "supabase push conflict: cloud delete wins (Recovered Items is T18)")
+                warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — local edit to Recovered Items (T18)")
             }
         }
     }
@@ -434,23 +459,36 @@ mod tests {
         assert_eq!(strip_thing("relationship:r1"), "r1");
     }
 
+    fn ts(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).expect("valid ts")
+    }
+
     /// The conflict-resolution decision the `NotApplied` UPDATE path runs:
     /// `conflict_info` + `ConflictResolver::detect_and_resolve` must classify the
-    /// real push cases. (The probe + re-push I/O is exercised live.)
+    /// real push cases under true LWW. (The probe + re-push I/O is exercised live.)
     #[test]
     fn conflict_wiring_classifies_update_cases() {
-        // Cloud advanced past the base we pushed against → rebase + re-push at
-        // the current cloud version (local content wins, LWW).
-        let local = conflict_info("n1", 2); // we tried to write v2
-        let cloud = conflict_info("n1", 3); // cloud is already at v3
+        // Cloud advanced past base AND the local edit is newer → rebase + re-push
+        // at the current cloud version (local wins, LWW).
+        let local = conflict_info("n1", 2, ts(2000), None); // we tried to write v2
+        let cloud = conflict_info("n1", 3, ts(1000), None); // cloud is already at v3
         match ConflictResolver::detect_and_resolve(&local, &cloud, 1) {
             ResolutionOutcome::PushMerged { target_version } => assert_eq!(target_version, 3),
             other => panic!("expected PushMerged{{3}}, got {other:?}"),
         }
 
+        // Same divergence but the cloud edit is newer → cloud wins; the local edit
+        // is preserved in Recovered Items rather than clobbering the remote.
+        let local_old = conflict_info("n1", 2, ts(1000), None);
+        let cloud_new = conflict_info("n1", 3, ts(2000), None);
+        assert!(matches!(
+            ConflictResolver::detect_and_resolve(&local_old, &cloud_new, 1),
+            ResolutionOutcome::MoveToRecoveredItems { .. }
+        ));
+
         // Cloud unchanged at base → the UPDATE failed for a non-OCC reason (RLS);
         // nothing to rebase.
-        let cloud_same = conflict_info("n1", 1);
+        let cloud_same = conflict_info("n1", 1, ts(1000), None);
         assert_eq!(
             ConflictResolver::detect_and_resolve(&local, &cloud_same, 1),
             ResolutionOutcome::NoConflict
@@ -460,8 +498,8 @@ mod tests {
     #[test]
     fn conflict_info_floors_negative_version() {
         // A corrupt negative version must not wrap to ~u64::MAX in the comparison.
-        assert_eq!(conflict_info("n1", -5).version, 0);
-        assert_eq!(conflict_info("n1", 7).version, 7);
+        assert_eq!(conflict_info("n1", -5, ts(0), None).version, 0);
+        assert_eq!(conflict_info("n1", 7, ts(0), None).version, 7);
     }
 
     #[test]
