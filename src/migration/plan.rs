@@ -8,12 +8,13 @@
 //! [`super::push`]). The plan owns no gRPC types; the nodespaced-pro handler maps
 //! [`MigrationPhase`] onto the `MigrationProgressEvent::Phase` proto enum.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use nodespace_core::{NodeFilter, NodeService};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::migration::push::{is_migratable_id, push_children_edges, push_node};
+use crate::migration::push::{is_migratable_id, push_children_edges, push_node, NodePushOutcome};
 use crate::migration::verify::{verify_counts, VerifyReport};
 use crate::push::postgrest::PostgrestWriter;
 
@@ -45,20 +46,24 @@ pub struct MigrationEvent {
 }
 
 impl MigrationEvent {
-    fn scanning(total: usize) -> Self {
+    fn scanning(migratable: usize, non_migratable: usize) -> Self {
         Self {
             phase: MigrationPhase::Scanning,
             processed: 0,
-            total: total as i64,
-            detail: format!("scanned {total} local nodes"),
+            total: migratable as i64,
+            detail: format!(
+                "{migratable} migratable nodes ({non_migratable} non-UUID system/date nodes skipped)"
+            ),
         }
     }
-    fn pushed_nodes(pushed: usize, skipped: usize, total: usize) -> Self {
+    fn pushed_nodes(pushed: usize, already: usize, rls_rejected: usize, total: usize) -> Self {
         Self {
             phase: MigrationPhase::Stamping,
-            processed: pushed as i64,
+            processed: (pushed + already) as i64,
             total: total as i64,
-            detail: format!("pushed {pushed} nodes ({skipped} already present)"),
+            detail: format!(
+                "pushed {pushed} nodes ({already} already present, {rls_rejected} RLS-rejected)"
+            ),
         }
     }
     fn pushed_edges(edges: usize) -> Self {
@@ -77,17 +82,17 @@ impl MigrationEvent {
             } else {
                 MigrationPhase::Error
             },
-            processed: v.cloud_total as i64,
+            processed: v.cloud_present as i64,
             total: v.local_total as i64,
             detail: if ok {
                 format!(
-                    "verified: {} cloud nodes cover {} local",
-                    v.cloud_total, v.local_total
+                    "verified: all {} migrated nodes present in cloud",
+                    v.local_total
                 )
             } else {
                 format!(
-                    "count mismatch: {} cloud vs {} local (delta {})",
-                    v.cloud_total,
+                    "incomplete: {} of {} migrated nodes present in cloud (delta {})",
+                    v.cloud_present,
                     v.local_total,
                     v.delta()
                 )
@@ -95,13 +100,19 @@ impl MigrationEvent {
         }
     }
     fn done(r: &MigrationReport) -> Self {
+        let skipped = r.non_migratable_skipped;
+        let tail = if skipped > 0 {
+            format!("; {skipped} non-UUID nodes (incl. date pages) could not be migrated")
+        } else {
+            String::new()
+        };
         Self {
             phase: MigrationPhase::Done,
-            processed: r.verify.cloud_total as i64,
+            processed: r.verify.cloud_present as i64,
             total: r.local_total as i64,
             detail: format!(
-                "migration complete — {} nodes, {} edges in cloud",
-                r.pushed, r.edges_pushed
+                "migration complete — {} nodes, {} edges in cloud{tail}",
+                r.verify.cloud_present, r.edges_pushed
             ),
         }
     }
@@ -115,20 +126,32 @@ pub struct MigrationConfig {
     pub collection: String,
 }
 
-/// Outcome of a migration run.
+/// Outcome of a migration run. Surfaces every class of dropped/skipped node so
+/// the caller can tell the user "N nodes couldn't be migrated" rather than
+/// reporting an unqualified success.
 #[derive(Debug, Clone)]
 pub struct MigrationReport {
+    /// Migratable (UUID-keyed) local nodes — what we attempted to push.
     pub local_total: usize,
+    /// Local nodes excluded at scan because their id isn't a UUID (system/config
+    /// scaffolding, date pages). NOT migrated — surfaced so they aren't silent.
+    pub non_migratable_skipped: usize,
+    /// Newly inserted into cloud.
     pub pushed: usize,
-    pub skipped: usize,
+    /// Already in cloud (benign idempotent re-run skip).
+    pub already_present: usize,
+    /// Rejected by RLS — did NOT land. A real drop.
+    pub rls_rejected: usize,
     pub edges_pushed: usize,
     pub verify: VerifyReport,
 }
 
 impl MigrationReport {
-    /// The push covered every local node (cloud count ≥ local count).
+    /// A clean migration: every migratable node is present in cloud AND nothing
+    /// was RLS-dropped. (`non_migratable_skipped` is reported but not a failure —
+    /// those nodes are intentionally out of scope; see [`is_migratable_id`].)
     pub fn ok(&self) -> bool {
-        self.verify.ok()
+        self.verify.ok() && self.rls_rejected == 0
     }
 }
 
@@ -154,6 +177,7 @@ impl MigrationPlan {
         ns: &NodeService,
         writer: &PostgrestWriter,
         jwt: &str,
+        cancel: &CancellationToken,
     ) -> Result<MigrationReport> {
         let collection = &self.config.collection;
         info!(%collection, "migration: starting bulk push");
@@ -173,40 +197,56 @@ impl MigrationPlan {
             .filter(|n| is_migratable_id(&n.id))
             .collect();
         let local_total = nodes.len();
-        if scanned != local_total {
-            info!(
+        let non_migratable_skipped = scanned - local_total;
+        if non_migratable_skipped > 0 {
+            warn!(
                 scanned,
                 migratable = local_total,
-                "migration: skipping {} non-UUID (system/date) nodes",
-                scanned - local_total
+                "migration: {non_migratable_skipped} non-UUID (system/date) nodes are NOT migratable — skipping"
             );
         }
+        let migratable_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let _ = self
             .progress
-            .send(MigrationEvent::scanning(local_total))
+            .send(MigrationEvent::scanning(
+                local_total,
+                non_migratable_skipped,
+            ))
             .await;
 
         // --- Push every node (atomic node+member_of into the collection) ---
         let mut pushed = 0;
-        let mut skipped = 0;
+        let mut already_present = 0;
+        let mut rls_rejected = 0;
         for node in &nodes {
-            if push_node(writer, jwt, node, collection)
+            if cancel.is_cancelled() {
+                bail!("migration: cancelled mid-push");
+            }
+            match push_node(writer, jwt, node, collection)
                 .await
                 .context("migration: push node")?
             {
-                pushed += 1;
-            } else {
-                skipped += 1;
+                NodePushOutcome::Pushed => pushed += 1,
+                NodePushOutcome::AlreadyPresent => already_present += 1,
+                NodePushOutcome::RlsRejected => rls_rejected += 1,
             }
         }
         let _ = self
             .progress
-            .send(MigrationEvent::pushed_nodes(pushed, skipped, local_total))
+            .send(MigrationEvent::pushed_nodes(
+                pushed,
+                already_present,
+                rls_rejected,
+                local_total,
+            ))
             .await;
 
         // --- Push the has_child tree (after all nodes exist) ---
         let mut edges_pushed = 0;
         for node in &nodes {
+            if cancel.is_cancelled() {
+                bail!("migration: cancelled mid-edge-push");
+            }
             edges_pushed += push_children_edges(ns, writer, jwt, &node.id)
                 .await
                 .context("migration: push edges")?;
@@ -216,27 +256,32 @@ impl MigrationPlan {
             .send(MigrationEvent::pushed_edges(edges_pushed))
             .await;
 
-        // --- Verify: cloud count must cover local ---
-        let cloud_total = writer
-            .count_nodes(jwt)
+        // --- Verify: the MIGRATED ids must be present in cloud (scoped to the
+        //     pushed set so unrelated pre-existing rows can't mask a drop) ---
+        let cloud_present = writer
+            .count_present(jwt, &migratable_ids)
             .await
-            .context("migration: count cloud nodes")?;
-        let verify = verify_counts(local_total, cloud_total);
+            .context("migration: verify migrated nodes present")?;
+        let verify = verify_counts(local_total, cloud_present);
         let _ = self.progress.send(MigrationEvent::verifying(&verify)).await;
 
         let report = MigrationReport {
             local_total,
+            non_migratable_skipped,
             pushed,
-            skipped,
+            already_present,
+            rls_rejected,
             edges_pushed,
             verify,
         };
         if !report.ok() {
             warn!(
                 local_total,
-                cloud_total,
+                cloud_present,
+                rls_rejected,
+                non_migratable_skipped,
                 delta = report.verify.delta(),
-                "migration: count mismatch — incomplete"
+                "migration: incomplete — some nodes did not land"
             );
             return Ok(report);
         }
@@ -244,7 +289,7 @@ impl MigrationPlan {
         let _ = self.progress.send(MigrationEvent::done(&report)).await;
         info!(
             local_total,
-            pushed, skipped, edges_pushed, cloud_total, "migration: done"
+            pushed, already_present, edges_pushed, non_migratable_skipped, "migration: done"
         );
         Ok(report)
     }
@@ -254,11 +299,26 @@ impl MigrationPlan {
 mod tests {
     use super::*;
 
+    fn report(local_total: usize, rls_rejected: usize, cloud_present: usize) -> MigrationReport {
+        MigrationReport {
+            local_total,
+            non_migratable_skipped: 0,
+            pushed: local_total - rls_rejected,
+            already_present: 0,
+            rls_rejected,
+            edges_pushed: 0,
+            verify: verify_counts(local_total, cloud_present),
+        }
+    }
+
     #[test]
     fn event_constructors_carry_expected_phases() {
-        assert_eq!(MigrationEvent::scanning(5).phase, MigrationPhase::Scanning);
         assert_eq!(
-            MigrationEvent::pushed_nodes(3, 2, 5).phase,
+            MigrationEvent::scanning(5, 2).phase,
+            MigrationPhase::Scanning
+        );
+        assert_eq!(
+            MigrationEvent::pushed_nodes(3, 1, 1, 5).phase,
             MigrationPhase::Stamping
         );
         assert_eq!(
@@ -266,23 +326,32 @@ mod tests {
             MigrationPhase::Stamping
         );
 
-        // verify event: Verifying when cloud covers local, Error otherwise.
+        // verify event: Verifying when all migrated nodes present, Error otherwise.
         let ok = verify_counts(5, 5);
         assert_eq!(
             MigrationEvent::verifying(&ok).phase,
             MigrationPhase::Verifying
         );
-        let bad = verify_counts(5, 3);
-        assert_eq!(MigrationEvent::verifying(&bad).phase, MigrationPhase::Error);
+        assert_eq!(
+            MigrationEvent::verifying(&verify_counts(5, 3)).phase,
+            MigrationPhase::Error
+        );
+    }
 
-        let report = MigrationReport {
-            local_total: 5,
-            pushed: 5,
-            skipped: 0,
-            edges_pushed: 4,
-            verify: ok,
-        };
-        assert!(report.ok());
-        assert_eq!(MigrationEvent::done(&report).phase, MigrationPhase::Done);
+    #[test]
+    fn report_ok_requires_all_present_and_no_rls_drop() {
+        // All present, nothing dropped → ok, Done.
+        let clean = report(5, 0, 5);
+        assert!(clean.ok());
+        assert_eq!(MigrationEvent::done(&clean).phase, MigrationPhase::Done);
+
+        // An RLS drop leaves a node absent in cloud → not ok.
+        let dropped = report(5, 1, 4);
+        assert!(!dropped.ok());
+
+        // non_migratable_skipped alone is reported but NOT a failure.
+        let mut skipped_only = report(5, 0, 5);
+        skipped_only.non_migratable_skipped = 3;
+        assert!(skipped_only.ok());
     }
 }

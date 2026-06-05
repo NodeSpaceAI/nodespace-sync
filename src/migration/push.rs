@@ -40,31 +40,43 @@ pub fn node_row(node: &Node) -> Value {
     })
 }
 
+/// What happened when migrating one node — distinguished so the report can tell a
+/// benign re-run skip apart from a real RLS drop (a lost node).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodePushOutcome {
+    /// Newly inserted into cloud.
+    Pushed,
+    /// Already in cloud (idempotent `23505` skip) — counts as landed.
+    AlreadyPresent,
+    /// RLS rejected the insert (0 rows) — the node did **not** land. A real drop
+    /// the caller must surface, not bucket with benign skips.
+    RlsRejected,
+}
+
 /// Push one node via the atomic node+`member_of` insert into `collection`.
 ///
-/// Returns `true` if newly inserted, `false` if skipped (already present or
-/// RLS-rejected). A `23505` duplicate-PK means the node was already migrated —
-/// an idempotent skip, so a re-run after a partial migration is safe.
+/// A `23505` duplicate-PK means the node was already migrated — an idempotent
+/// `AlreadyPresent`, so a re-run after a partial migration is safe.
 pub async fn push_node(
     writer: &PostgrestWriter,
     jwt: &str,
     node: &Node,
     collection: &str,
-) -> Result<bool> {
+) -> Result<NodePushOutcome> {
     match writer
         .insert_node_with_member_of(jwt, &node_row(node), collection, node.version)
         .await
     {
-        Ok(WriteOutcome::Applied { .. }) => Ok(true),
+        Ok(WriteOutcome::Applied { .. }) => Ok(NodePushOutcome::Pushed),
         Ok(WriteOutcome::NotApplied) => {
-            warn!(node_id = %node.id, "migration: node insert RLS-rejected — skipping");
-            Ok(false)
+            warn!(node_id = %node.id, "migration: node insert RLS-rejected — NOT migrated");
+            Ok(NodePushOutcome::RlsRejected)
         }
         // A duplicate primary key ⇒ already migrated. classify_insert surfaces it
         // as an error carrying the SQLSTATE; treat it as an idempotent skip.
         Err(e) if e.to_string().contains(SQLSTATE_UNIQUE_VIOLATION) => {
-            debug!(node_id = %node.id, "migration: node already present (23505) — skipping");
-            Ok(false)
+            debug!(node_id = %node.id, "migration: node already present (23505)");
+            Ok(NodePushOutcome::AlreadyPresent)
         }
         Err(e) => Err(e),
     }

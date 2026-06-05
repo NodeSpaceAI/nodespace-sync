@@ -86,8 +86,9 @@ async fn main() -> Result<()> {
         },
         tx,
     );
+    let cancel = tokio_util::sync::CancellationToken::new();
     let report = plan
-        .run(&ns, &writer, &jwt)
+        .run(&ns, &writer, &jwt, &cancel)
         .await
         .context("migration run")?;
 

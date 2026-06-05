@@ -63,9 +63,12 @@ const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
     let phase = match ev.phase {
         MigrationPhase::Scanning => PbMigrationPhase::Scanning,
+        // NOTE: under the Supabase rewrite (T16) `Stamping` means **pushing nodes
+        // to cloud** — the proto name is kept only to avoid a frontend break; there
+        // is no more access_tags stamping.
         MigrationPhase::Stamping => PbMigrationPhase::Stamping,
         // The proto enum has no separate VERIFYING phase — surface as UPLOADING
-        // (the post-stamp readiness step) so the UI shows a final phase before
+        // (the post-push readiness step) so the UI shows a final phase before
         // DONE without inventing a new variant.
         MigrationPhase::Verifying => PbMigrationPhase::Uploading,
         MigrationPhase::Done => PbMigrationPhase::Done,
@@ -1045,18 +1048,21 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             Arc::new(EchoGuard::new()),
         );
         let node_service = self.node_service.clone();
+        let cancel = self.cancel.clone();
 
         let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
         let plan = MigrationPlan::new(MigrationConfig { collection }, tx);
 
         let plan_handle = tokio::spawn(async move {
-            match plan.run(&node_service, &writer, &jwt).await {
+            match plan.run(&node_service, &writer, &jwt, &cancel).await {
                 Ok(r) if r.ok() => Ok(()),
                 Ok(r) => Err(anyhow!(
-                    "migration count mismatch: {} cloud vs {} local (delta {})",
-                    r.verify.cloud_total,
+                    "migration incomplete: {} of {} migrated nodes present in cloud \
+                     ({} RLS-rejected, {} non-UUID skipped)",
+                    r.verify.cloud_present,
                     r.verify.local_total,
-                    r.verify.delta()
+                    r.rls_rejected,
+                    r.non_migratable_skipped
                 )),
                 Err(e) => Err(e),
             }

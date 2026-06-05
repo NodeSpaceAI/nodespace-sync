@@ -82,7 +82,11 @@ impl std::fmt::Debug for PostgrestConfig {
 }
 
 impl PostgrestConfig {
-    pub fn new(base_url: impl Into<String>, anon_key: impl Into<String>, schema: impl Into<String>) -> Self {
+    pub fn new(
+        base_url: impl Into<String>,
+        anon_key: impl Into<String>,
+        schema: impl Into<String>,
+    ) -> Self {
         Self {
             base_url: base_url.into(),
             anon_key: anon_key.into(),
@@ -98,7 +102,11 @@ pub fn table_url(base_url: &str, table: &str) -> String {
 
 /// URL of a stored-procedure resource: `{base}/rest/v1/rpc/{fn}`.
 pub fn rpc_url(base_url: &str, function: &str) -> String {
-    format!("{}/rest/v1/rpc/{}", base_url.trim_end_matches('/'), function)
+    format!(
+        "{}/rest/v1/rpc/{}",
+        base_url.trim_end_matches('/'),
+        function
+    )
 }
 
 /// Optimistic-concurrency filter as PostgREST query params: the row must still
@@ -129,7 +137,9 @@ pub fn is_rls_rejection(status: u16, body: &str) -> bool {
 /// wrote (no read-back); `42501` → `NotApplied`; anything else is an error.
 pub fn classify_insert(status: u16, body: &str, written_version: i64) -> Result<WriteOutcome> {
     if (200..300).contains(&status) {
-        return Ok(WriteOutcome::Applied { cloud_version: written_version });
+        return Ok(WriteOutcome::Applied {
+            cloud_version: written_version,
+        });
     }
     if is_rls_rejection(status, body) {
         return Ok(WriteOutcome::NotApplied);
@@ -222,7 +232,10 @@ impl PostgrestWriter {
     pub async fn insert_node(&self, jwt: &str, node: &Value, version: i64) -> Result<WriteOutcome> {
         let id = require_id(node)?;
         let resp = self
-            .auth(self.http.post(table_url(&self.config.base_url, "nodes")), jwt)
+            .auth(
+                self.http.post(table_url(&self.config.base_url, "nodes")),
+                jwt,
+            )
             .header("Content-Profile", &self.config.schema)
             .header("Prefer", "return=minimal")
             .json(node)
@@ -233,7 +246,8 @@ impl PostgrestWriter {
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_insert(status, &body, version)?;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
-            self.echo.record_cloud_write(id, cloud_version_for_echo(version, id));
+            self.echo
+                .record_cloud_write(id, cloud_version_for_echo(version, id));
         }
         Ok(outcome)
     }
@@ -257,7 +271,10 @@ impl PostgrestWriter {
             map.insert("version".to_string(), serde_json::json!(new_version));
         }
         let resp = self
-            .auth(self.http.patch(table_url(&self.config.base_url, "nodes")), jwt)
+            .auth(
+                self.http.patch(table_url(&self.config.base_url, "nodes")),
+                jwt,
+            )
             .query(&occ_query(id, expected_version))
             .header("Content-Profile", &self.config.schema)
             .header("Accept-Profile", &self.config.schema)
@@ -270,7 +287,8 @@ impl PostgrestWriter {
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_mutation(status, &body, new_version)?;
         if let WriteOutcome::Applied { cloud_version } = &outcome {
-            self.echo.record_cloud_write(id, cloud_version_for_echo(*cloud_version, id));
+            self.echo
+                .record_cloud_write(id, cloud_version_for_echo(*cloud_version, id));
         }
         Ok(outcome)
     }
@@ -280,7 +298,10 @@ impl PostgrestWriter {
     /// delete deliberately beats a racing concurrent update.
     pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
         let resp = self
-            .auth(self.http.delete(table_url(&self.config.base_url, "nodes")), jwt)
+            .auth(
+                self.http.delete(table_url(&self.config.base_url, "nodes")),
+                jwt,
+            )
             .query(&[("id", format!("eq.{id}"))])
             .header("Content-Profile", &self.config.schema)
             .header("Accept-Profile", &self.config.schema)
@@ -307,7 +328,8 @@ impl PostgrestWriter {
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
         let resp = self
             .auth(
-                self.http.post(rpc_url(&self.config.base_url, "insert_node_with_member_of")),
+                self.http
+                    .post(rpc_url(&self.config.base_url, "insert_node_with_member_of")),
                 jwt,
             )
             .header("Content-Profile", &self.config.schema)
@@ -320,7 +342,8 @@ impl PostgrestWriter {
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_insert(status, &body, version)?;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
-            self.echo.record_cloud_write(id, cloud_version_for_echo(version, id));
+            self.echo
+                .record_cloud_write(id, cloud_version_for_echo(version, id));
         }
         Ok(outcome)
     }
@@ -329,7 +352,11 @@ impl PostgrestWriter {
     /// `NotApplied`. Uses `return=minimal`.
     pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
         let resp = self
-            .auth(self.http.post(table_url(&self.config.base_url, "relationships")), jwt)
+            .auth(
+                self.http
+                    .post(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
             .header("Content-Profile", &self.config.schema)
             .header("Prefer", "return=minimal")
             .json(edge)
@@ -345,7 +372,11 @@ impl PostgrestWriter {
     /// DELETE a relationship edge by id. Zero affected rows → `NotApplied`.
     pub async fn delete_relationship(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
         let resp = self
-            .auth(self.http.delete(table_url(&self.config.base_url, "relationships")), jwt)
+            .auth(
+                self.http
+                    .delete(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
             .query(&[("id", format!("eq.{id}"))])
             .header("Content-Profile", &self.config.schema)
             .header("Accept-Profile", &self.config.schema)
@@ -365,7 +396,10 @@ impl PostgrestWriter {
     /// `NotApplied` UPDATE (T8).
     pub async fn probe_node_version(&self, jwt: &str, id: &str) -> Result<Option<i64>> {
         let resp = self
-            .auth(self.http.get(table_url(&self.config.base_url, "nodes")), jwt)
+            .auth(
+                self.http.get(table_url(&self.config.base_url, "nodes")),
+                jwt,
+            )
             .query(&[
                 ("id".to_string(), format!("eq.{id}")),
                 ("select".to_string(), "version".to_string()),
@@ -386,28 +420,42 @@ impl PostgrestWriter {
             .and_then(Value::as_i64))
     }
 
-    /// Count the `nodes` rows visible to the acting user (RLS-gated) via PostgREST's
-    /// `select=count` aggregate → `[{"count": N}]`. Used by the Core→Pro migration
-    /// (T16) to verify every local node landed in cloud.
-    pub async fn count_nodes(&self, jwt: &str) -> Result<usize> {
-        let resp = self
-            .auth(self.http.get(table_url(&self.config.base_url, "nodes")), jwt)
-            .query(&[("select".to_string(), "count".to_string())])
-            .header("Accept-Profile", &self.config.schema)
-            .send()
-            .await
-            .context("count nodes request")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        if !(200..300).contains(&status) {
-            bail!("PostgREST count failed: HTTP {status}: {body}");
+    /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
+    /// by the Core→Pro migration (T16) to verify the **migrated set** specifically
+    /// landed — scoped to the pushed ids so unrelated pre-existing rows can't mask
+    /// a dropped node (a plain `count(*)` would). Queries in batches (PostgREST
+    /// `id=in.(…)` + `select=count`) to bound URL length.
+    pub async fn count_present(&self, jwt: &str, ids: &[String]) -> Result<usize> {
+        const BATCH: usize = 100;
+        let mut found = 0usize;
+        for chunk in ids.chunks(BATCH) {
+            let in_list = format!("in.({})", chunk.join(","));
+            let resp = self
+                .auth(
+                    self.http.get(table_url(&self.config.base_url, "nodes")),
+                    jwt,
+                )
+                .query(&[
+                    ("id".to_string(), in_list),
+                    ("select".to_string(), "count".to_string()),
+                ])
+                .header("Accept-Profile", &self.config.schema)
+                .send()
+                .await
+                .context("count_present request")?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                bail!("PostgREST count_present failed: HTTP {status}: {body}");
+            }
+            let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+            found += rows
+                .first()
+                .and_then(|r| r.get("count"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
         }
-        let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
-        Ok(rows
-            .first()
-            .and_then(|r| r.get("count"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize)
+        Ok(found)
     }
 }
 
@@ -434,8 +482,14 @@ mod tests {
 
     #[test]
     fn urls_are_rest_v1_scoped() {
-        assert_eq!(table_url("https://x.supabase.co", "nodes"), "https://x.supabase.co/rest/v1/nodes");
-        assert_eq!(table_url("https://x.supabase.co/", "nodes"), "https://x.supabase.co/rest/v1/nodes");
+        assert_eq!(
+            table_url("https://x.supabase.co", "nodes"),
+            "https://x.supabase.co/rest/v1/nodes"
+        );
+        assert_eq!(
+            table_url("https://x.supabase.co/", "nodes"),
+            "https://x.supabase.co/rest/v1/nodes"
+        );
         assert_eq!(
             rpc_url("https://x.supabase.co", "insert_node_with_member_of"),
             "https://x.supabase.co/rest/v1/rpc/insert_node_with_member_of"
@@ -445,12 +499,21 @@ mod tests {
     #[test]
     fn occ_query_matches_id_and_version() {
         let q = occ_query("abc", 4);
-        assert_eq!(q, vec![("id".into(), "eq.abc".into()), ("version".into(), "eq.4".into())]);
+        assert_eq!(
+            q,
+            vec![
+                ("id".into(), "eq.abc".into()),
+                ("version".into(), "eq.4".into())
+            ]
+        );
     }
 
     #[test]
     fn detects_rls_rejection_from_code_or_text() {
-        assert!(is_rls_rejection(403, r#"{"code":"42501","message":"new row violates row-level security policy"}"#));
+        assert!(is_rls_rejection(
+            403,
+            r#"{"code":"42501","message":"new row violates row-level security policy"}"#
+        ));
         assert!(is_rls_rejection(401, "ERROR: 42501 permission denied"));
         assert!(!is_rls_rejection(200, "{}"));
         assert!(!is_rls_rejection(409, r#"{"code":"23505"}"#)); // unique violation, not RLS
@@ -478,7 +541,10 @@ mod tests {
 
     #[test]
     fn detects_unique_violation_only_on_409_23505() {
-        assert!(is_unique_violation(409, r#"{"code":"23505","message":"dup key"}"#));
+        assert!(is_unique_violation(
+            409,
+            r#"{"code":"23505","message":"dup key"}"#
+        ));
         assert!(!is_unique_violation(409, r#"{"code":"42501"}"#)); // RLS, not unique
         assert!(!is_unique_violation(403, r#"{"code":"23505"}"#)); // wrong status
         assert!(!is_unique_violation(201, ""));
@@ -492,7 +558,10 @@ mod tests {
             classify_edge_insert(409, r#"{"code":"23505","message":"dup key"}"#).unwrap(),
             WriteOutcome::Applied { .. }
         ));
-        assert!(matches!(classify_edge_insert(201, "").unwrap(), WriteOutcome::Applied { .. }));
+        assert!(matches!(
+            classify_edge_insert(201, "").unwrap(),
+            WriteOutcome::Applied { .. }
+        ));
         assert!(matches!(
             classify_edge_insert(403, r#"{"code":"42501"}"#).unwrap(),
             WriteOutcome::NotApplied
@@ -551,22 +620,35 @@ mod tests {
         let url = std::env::var("SUPABASE_URL").expect("SUPABASE_URL");
         let anon = std::env::var("SUPABASE_ANON_KEY").expect("SUPABASE_ANON_KEY");
         let schema = std::env::var("SUPABASE_TEST_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
-        let collection = std::env::var("SUPABASE_TEST_COLLECTION").expect("SUPABASE_TEST_COLLECTION");
+        let collection =
+            std::env::var("SUPABASE_TEST_COLLECTION").expect("SUPABASE_TEST_COLLECTION");
         let owner = std::env::var("SUPABASE_OWNER_JWT").expect("SUPABASE_OWNER_JWT");
         let stranger = std::env::var("SUPABASE_STRANGER_JWT").expect("SUPABASE_STRANGER_JWT");
 
-        let writer = PostgrestWriter::new(PostgrestConfig::new(url, anon, schema), Arc::new(EchoGuard::new()));
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(url, anon, schema),
+            Arc::new(EchoGuard::new()),
+        );
         let id = uuid::Uuid::new_v4().to_string();
         let node = json!({ "id": id, "node_type": "text", "content": "t4 live", "version": 1 });
 
         // Atomic insert as owner → Applied.
-        let o = writer.insert_node_with_member_of(&owner, &node, &collection, 1).await.unwrap();
-        assert!(matches!(o, WriteOutcome::Applied { .. }), "atomic insert: {o:?}");
+        let o = writer
+            .insert_node_with_member_of(&owner, &node, &collection, 1)
+            .await
+            .unwrap();
+        assert!(
+            matches!(o, WriteOutcome::Applied { .. }),
+            "atomic insert: {o:?}"
+        );
 
         // OCC happy: version 1 → 2.
         let patch = json!({ "content": "t4 live v2", "version": 2 });
         let o = writer.update_node(&owner, &id, &patch, 1, 2).await.unwrap();
-        assert!(matches!(o, WriteOutcome::Applied { cloud_version: 2 }), "occ update: {o:?}");
+        assert!(
+            matches!(o, WriteOutcome::Applied { cloud_version: 2 }),
+            "occ update: {o:?}"
+        );
 
         // OCC stale: expected version 1 no longer matches (now 2) → NotApplied.
         let patch = json!({ "content": "stale", "version": 9 });
@@ -576,7 +658,10 @@ mod tests {
         // Unprivileged INSERT → 42501 → NotApplied (id required by the writer).
         let orphan = json!({ "id": uuid::Uuid::new_v4().to_string(), "node_type": "text", "content": "hack", "version": 1 });
         let o = writer.insert_node(&stranger, &orphan, 1).await.unwrap();
-        assert!(matches!(o, WriteOutcome::NotApplied), "stranger insert: {o:?}");
+        assert!(
+            matches!(o, WriteOutcome::NotApplied),
+            "stranger insert: {o:?}"
+        );
 
         // Delete as owner → Applied.
         let o = writer.delete_node(&owner, &id).await.unwrap();
