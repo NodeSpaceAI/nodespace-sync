@@ -44,11 +44,14 @@ use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
 ///
 /// `modified_at` is the true-LWW tie-break key and `parent_id` drives
-/// structural-conflict detection (#114) — both are now real values threaded from
-/// the local node (push side) and the cloud probe (`probe_node`). `content` is
-/// unused by `detect`/`resolve` so it stays empty; `is_deleted` is always `false`
-/// here — a cloud hard-delete surfaces as a `probe_node` `None`, handled before
-/// this is called (the `nodes` table has no soft-delete column).
+/// structural-conflict detection (#114) — both are real values threaded from the
+/// local node (push side) and the cloud probe (`probe_node`). The comparison is
+/// only meaningful because the push path replicates the writer's `modified_at`
+/// into the row, so an UPDATE advances the cloud column to the originating edit
+/// time (a conflict always implies a prior UPDATE, so it never compares against a
+/// frozen insert-time value). `content` is unused by `detect`/`resolve` so it
+/// stays empty; `is_deleted` is always `false` here — a cloud hard-delete surfaces
+/// as a `probe_node` `None`, handled before this is called.
 fn conflict_info(
     id: &str,
     version: i64,
@@ -355,6 +358,13 @@ where
                 "supabase push: update rejected with no version conflict (RLS?)"
             ),
             ResolutionOutcome::PushMerged { target_version } => {
+                // Local won the tie-break (≥ cloud modified_at). Re-push the local
+                // patch rebased onto the current cloud version. NOTE: this carries
+                // content/properties/version/modified_at only — for a
+                // `StructuralAndContent` win the local *move* (a changed has_child
+                // parent) is detected but NOT yet re-propagated here (would need a
+                // delete-old + insert-new parent edge). Structural remediation is a
+                // tracked follow-up (#120); today detection is classification-only.
                 let target = target_version as i64;
                 match self
                     .writer

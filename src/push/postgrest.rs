@@ -365,6 +365,11 @@ impl PostgrestWriter {
     /// structural-conflict detection. `Ok(None)` ⇒ the row is absent (hard-deleted
     /// on cloud, or RLS-hidden — the `nodes` table has no soft-delete column). Used
     /// to disambiguate a `NotApplied` UPDATE (T8).
+    ///
+    /// NOTE: this is two sequential RLS GETs (`nodes` then `relationships`) read at
+    /// different instants — not a consistent snapshot. Fine for a best-effort
+    /// conflict path; if it ever matters, a single embedded-resource select would
+    /// fold both into one round-trip.
     pub async fn probe_node(&self, jwt: &str, id: &str) -> Result<Option<CloudNodeProbe>> {
         let resp = self
             .auth(self.http.get(table_url(&self.config.base_url, "nodes")), jwt)

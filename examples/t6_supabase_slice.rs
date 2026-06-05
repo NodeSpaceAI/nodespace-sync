@@ -178,6 +178,9 @@ async fn spawn_device(
                 "content": node.content,
                 "properties": node.properties,
                 "version": node.version,
+                // Carry the writer's edit time so a content UPDATE advances cloud
+                // modified_at — the true-LWW (#114) tie-break input.
+                "modified_at": node.modified_at.to_rfc3339(),
             });
             let expected = if node.version <= 1 {
                 None
