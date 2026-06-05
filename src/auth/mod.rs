@@ -1,30 +1,13 @@
-//! Auth integration for the sync service.
+//! Auth integration for the sync service (Supabase Auth / GoTrue, ADR-036).
 //!
-//! Under Path A (ADR-025 § Amendment 2026-05-11), session tokens are
-//! always minted by SurrealDB during `db.signin(Record { … })`. There are
-//! two ways the sync service can obtain such a token:
-//!
-//! - **Production (Worker-brokered):** the desktop runs OAuth PKCE, hands
-//!   the IdP code/subject to the `nodespace-cloud` Worker's `/signin`
-//!   endpoint, and the Worker performs the SurrealDB signin server-side.
-//!   Implemented in #11.
-//!
-//! - **Dev (this module's `dev` sub-module):** the sync service performs
-//!   `db.signup(...)` / `db.signin(...)` directly against the same
-//!   `user_access` record access. Bypasses the Worker. Behind the
-//!   `dev-auth` Cargo feature so the production Pro binary cannot ship
-//!   it. Used by the local two-client demo harness (#29).
-//!
-//! Both paths produce a `surrealdb::opt::auth::Token` and authenticate the
-//! `Surreal<Any>` connection in-place; downstream code (push, pull,
-//! reconnect) does not need to know which path produced the session.
+//! The user JWT that drives Postgres RLS is obtained either via the production
+//! Worker-brokered OAuth PKCE flow (handled daemon-side) or the password grant
+//! ([`supabase::sign_in_password`]); the refresh loop ([`refresh`]) keeps it
+//! fresh. (The old SurrealDB `db.signin` dev path was removed with the SurrealDB
+//! surface in T19.)
 
-#[cfg(feature = "dev-auth")]
-pub mod dev;
-
-/// Supabase Auth (GoTrue) sign-in for the ADR-036 migration. Unlike [`dev`],
-/// this is a real migration path (not feature-gated) — the slice and the
-/// eventual Supabase orchestrator authenticate through it.
+/// Supabase Auth (GoTrue) sign-in for the ADR-036 migration: the password grant
+/// the slice and the orchestrator authenticate through.
 pub mod supabase;
 
 /// JWT-refresh loop (T9): keeps the shared access-token bus fresh past the

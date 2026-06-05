@@ -105,7 +105,7 @@ async fn main() -> Result<()> {
     }
     // Every seeded node is present in cloud.
     for id in &ids {
-        if writer.probe_node_version(&jwt, id).await?.is_none() {
+        if writer.probe_node(&jwt, id).await?.is_none() {
             ok = false;
             eprintln!("❌ seeded node {id} not found in cloud");
         }

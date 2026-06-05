@@ -6,8 +6,8 @@
 //!   when the user signs in. Same primitives as the original #11 ship.
 //! - [`token`] — in-memory holder for the current JWT, its expiry, and
 //!   (optionally) a refresh token. Single source of truth for the
-//!   reauth path; the running `Surreal<Any>` handle's auth state is
-//!   driven *from* this holder, not the other way round.
+//!   reauth path; the Supabase push/pull paths read the acting JWT from
+//!   here, not the other way round.
 //! - [`state`] — [`state::AuthState`] machine — `Authenticated /
 //!   Refreshing / ReauthRequired / AuthUnavailable`. Drives a
 //!   `tokio::sync::watch` channel the orchestrator and gRPC status
