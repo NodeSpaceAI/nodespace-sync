@@ -92,21 +92,32 @@ async fn main() -> Result<()> {
     let anon = env("SUPABASE_ANON_KEY")?;
     let schema = std::env::var("SUPABASE_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
     let collection = env("SUPABASE_COLLECTION")?;
-    let email = env("SUPABASE_OWNER_EMAIL")?;
-    let password = env("SUPABASE_OWNER_PASSWORD")?;
 
-    // Password grant → a session with BOTH an access token and a refresh token.
-    let session = sign_in_password(&base_url, &anon, &email, &password)
-        .await
-        .context("owner sign-in")?;
-    let refresh_token = session
-        .refresh_token
-        .clone()
-        .context("password grant returned no refresh_token (can't prove refresh)")?;
-    info!(%email, "signed in — have refresh token");
+    // Two ways to obtain the owner session (both yield an access + refresh token):
+    //   - SUPABASE_OWNER_JWT + SUPABASE_OWNER_REFRESH_TOKEN — a pre-minted session
+    //     (e.g. via the admin generate_link→verify flow; no password needed).
+    //   - SUPABASE_OWNER_EMAIL + SUPABASE_OWNER_PASSWORD — the password grant.
+    let (access_token, refresh_token) = if let Ok(jwt) = std::env::var("SUPABASE_OWNER_JWT") {
+        let rt = env("SUPABASE_OWNER_REFRESH_TOKEN")
+            .context("SUPABASE_OWNER_JWT set but SUPABASE_OWNER_REFRESH_TOKEN missing")?;
+        info!("using pre-acquired SUPABASE_OWNER_JWT + refresh token");
+        (jwt, rt)
+    } else {
+        let email = env("SUPABASE_OWNER_EMAIL")?;
+        let password = env("SUPABASE_OWNER_PASSWORD")?;
+        let session = sign_in_password(&base_url, &anon, &email, &password)
+            .await
+            .context("owner sign-in")?;
+        let rt = session
+            .refresh_token
+            .clone()
+            .context("password grant returned no refresh_token (can't prove refresh)")?;
+        info!(%email, "signed in — have refresh token");
+        (session.access_token, rt)
+    };
 
     // The token bus, seeded with the initial (OLD) access token.
-    let (token_tx, token_rx) = watch::channel(session.access_token.clone());
+    let (token_tx, token_rx) = watch::channel(access_token.clone());
 
     // Realtime on the `nodes` channel, reading from the bus.
     let (changes_tx, mut changes_rx) = mpsc::channel::<PostgresChange>(64);
@@ -115,7 +126,7 @@ async fn main() -> Result<()> {
     let client = RealtimeClient::new(RealtimeConfig::new(
         &base_url,
         &anon,
-        session.access_token.clone(),
+        access_token.clone(),
         &schema,
         vec!["nodes".into()],
     ))
@@ -143,29 +154,30 @@ async fn main() -> Result<()> {
         Arc::new(EchoGuard::new()),
     );
 
+    // Supabase confirms `phx_join` (which flips `established`) slightly BEFORE the
+    // `postgres_changes` CDC subscription is actually live, so an insert in that
+    // window is missed. Settle before the first write. (Product steady-state isn't
+    // affected — this is just the cold-start race a test triggers.)
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
     // Leg 1 — live delivery under the OLD token.
-    let id_old = insert_and_await_live(
-        &writer,
-        &session.access_token,
-        &collection,
-        &mut changes_rx,
-        "OLD",
-    )
-    .await?;
+    let id_old =
+        insert_and_await_live(&writer, &access_token, &collection, &mut changes_rx, "OLD").await?;
 
     // --- Refresh: rotate the token and publish it (client leaves + re-joins) ---
     let fresh = refresh_session(&base_url, &anon, &refresh_token)
         .await
         .context("refresh_session")?;
-    if fresh.access_token == session.access_token {
+    if fresh.access_token == access_token {
         bail!("refresh returned the same access token — can't prove a real rotation");
     }
     info!("refreshed access token; publishing onto the bus (triggers identity reset)");
     token_tx
         .send(fresh.access_token.clone())
         .context("token bus closed")?;
-    // Give the client a beat to leave + re-join under the new identity.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Let the client leave + re-join under the new identity AND the CDC
+    // subscription re-activate before the next write (same cold-start race).
+    tokio::time::sleep(Duration::from_secs(5)).await;
 
     // Leg 2 — live delivery under the NEW token (proves leave+rejoin worked AND
     // the push path accepts the rotated token).

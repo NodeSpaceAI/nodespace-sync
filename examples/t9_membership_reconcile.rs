@@ -54,13 +54,19 @@ async fn main() -> Result<()> {
     let anon = env("SUPABASE_ANON_KEY")?;
     let schema = std::env::var("SUPABASE_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
     let collection = env("SUPABASE_COLLECTION")?;
-    let email = env("SUPABASE_OWNER_EMAIL")?;
-    let password = env("SUPABASE_OWNER_PASSWORD")?;
 
-    let session = sign_in_password(&base_url, &anon, &email, &password)
-        .await
-        .context("owner sign-in")?;
-    let jwt = session.access_token;
+    // Pre-acquired SUPABASE_OWNER_JWT (e.g. minted headlessly) or the password grant.
+    let jwt = if let Ok(jwt) = std::env::var("SUPABASE_OWNER_JWT") {
+        info!("using pre-acquired SUPABASE_OWNER_JWT");
+        jwt
+    } else {
+        let email = env("SUPABASE_OWNER_EMAIL")?;
+        let password = env("SUPABASE_OWNER_PASSWORD")?;
+        sign_in_password(&base_url, &anon, &email, &password)
+            .await
+            .context("owner sign-in")?
+            .access_token
+    };
     let http = reqwest::Client::new();
 
     // --- 1. RPC: the user's live collection set ---
