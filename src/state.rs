@@ -44,6 +44,15 @@ pub struct SyncStateData {
 
     /// Timestamp of the last successful full sync cycle.
     pub last_full_sync: Option<DateTime<Utc>>,
+
+    /// Collections the user was a member of as of the last reconnect (T9).
+    ///
+    /// Reconnect diffs this against the live `my_collection_ids()` set to find
+    /// collections gained (replay their pre-cursor rows) or lost (drop their
+    /// local rows) during an outage — the gap neither realtime nor cursor replay
+    /// can close. `Default` is empty ⇒ a first sync gains everything.
+    #[serde(default)]
+    pub known_collections: Vec<String>,
 }
 
 /// Manages sync state persistence to and from a JSON file on disk.
@@ -104,6 +113,20 @@ impl SyncStateManager {
         if cursor > current {
             self.state.last_sync_cursor = Some(cursor);
         }
+    }
+
+    /// The collection set recorded at the last reconnect (T9 membership reconcile).
+    pub fn known_collections(&self) -> &[String] {
+        &self.state.known_collections
+    }
+
+    /// Replace the known collection set after reconciling membership on reconnect.
+    /// Stored sorted/deduped so the persisted set is canonical (the diff is
+    /// order-insensitive regardless).
+    pub fn set_known_collections(&mut self, mut collections: Vec<String>) {
+        collections.sort();
+        collections.dedup();
+        self.state.known_collections = collections;
     }
 
     // ── Per-node state ────────────────────────────────────────────────────────
@@ -309,6 +332,29 @@ mod tests {
                 .unwrap()
                 .last_synced_cloud_version,
             7
+        );
+    }
+
+    #[test]
+    fn known_collections_round_trip_sorted_and_deduped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(
+            mgr.known_collections().is_empty(),
+            "empty until first reconcile"
+        );
+        // Out of order + a duplicate → stored canonical (sorted, deduped).
+        mgr.set_known_collections(vec!["c-b".into(), "c-a".into(), "c-b".into()]);
+        assert_eq!(mgr.known_collections(), ["c-a", "c-b"]);
+        mgr.save().unwrap();
+
+        let mgr2 = SyncStateManager::load(path).unwrap();
+        assert_eq!(
+            mgr2.known_collections(),
+            ["c-a", "c-b"],
+            "persisted across load"
         );
     }
 

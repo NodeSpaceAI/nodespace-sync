@@ -13,6 +13,7 @@
 //! together. This module depends on **no** nodespace-core service — only the
 //! `Node` model and `EchoGuard` — keeping the surface small and unit-testable.
 
+pub mod membership;
 pub mod realtime;
 pub mod replay;
 pub mod supabase;

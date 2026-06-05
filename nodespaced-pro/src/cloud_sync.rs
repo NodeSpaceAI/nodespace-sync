@@ -26,6 +26,9 @@ use nodespace_core::{NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
+use nodespace_sync::pull::membership::{
+    diff_membership, fetch_my_collections, is_suspicious_wholesale_loss,
+};
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
@@ -301,6 +304,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let iter_start = std::time::Instant::now();
         let jwt = token.access_token;
         run_reconnect_replay(&config, &jwt, &sync_service_local, &handles.sync_state).await;
+        // Membership reconcile: catch collections gained/lost while offline — the
+        // gap neither the live socket nor cursor replay can close (T9, #95).
+        reconcile_membership(&config, &jwt, &sync_service_local, &handles.sync_state).await;
 
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
@@ -328,6 +334,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             domain_events,
             fetch,
             apply,
+            // No in-service refresh loop here: the daemon owns refresh via the
+            // Worker-brokered token_store + refresh_lock (Step 1.5 above, T13).
+            // Letting the service ALSO refresh directly against GoTrue would race
+            // two owners on the same rotating refresh token. The service still
+            // reads its seed JWT from the token bus; if it expires mid-session the
+            // socket drops and the outer loop refreshes + rebuilds. Graceful
+            // in-session refresh for the daemon (bus fed from token_store) is a
+            // follow-up that belongs with the daemon's auth owner.
+            session: None,
             cancel: cancel.clone(),
         });
 
@@ -507,6 +522,193 @@ async fn run_reconnect_replay(
         }
         Err(e) => warn!(error = %e, "reconnect replay failed — continuing with live sync"),
     }
+}
+
+/// Reconcile collection membership on reconnect (T9, #95).
+///
+/// Realtime only streams post-join changes and cursor replay only ever *adds*
+/// rows (`sync_seq > cursor`), so a membership change during an outage is invisible
+/// to both: a **gained** collection's rows predate the cursor, and a **lost**
+/// collection's rows are simply hidden by RLS (never seen as deleted). This closes
+/// the gap by diffing the live `my_collection_ids()` set against the last-known set:
+///
+/// - **gained** → replay from cursor 0 so the now-visible pre-cursor rows land
+///   (idempotent: `apply_node_upsert`'s stale-version gate skips rows already
+///   current locally). Bounded by RLS to what the user may see.
+/// - **lost** → drop that collection's local content. The daemon does not store
+///   `member_of` edges (membership lives server-side), so locally a collection's
+///   content is its `has_child` subtree; [`drop_collection_subtree`] removes it.
+///
+/// Best-effort: a failed fetch leaves the known set untouched and is retried next
+/// reconnect. A collection is folded into / removed from the persisted set ONLY
+/// once its catch-up replay / subtree drop actually succeeded — a failure is
+/// retried next reconnect, never swallowed (the same silent-gap guard the cursor
+/// replay uses).
+async fn reconcile_membership(
+    config: &ProConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    // Timeout-bounded so a hung RPC can't stall the reconnect indefinitely.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let current = match fetch_my_collections(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, "membership reconcile: fetch failed — keeping known set");
+            return;
+        }
+    };
+
+    let known = sync_state.lock().await.known_collections().to_vec();
+
+    // Wholesale-loss guard: an empty `current` when we previously knew memberships
+    // is far more likely a transient bad-but-200 RPC than the user genuinely
+    // leaving every collection. Treat it as suspect — skip (no drops, no persist)
+    // and re-fetch next reconnect, rather than hard-deleting ALL local data on one
+    // successful-looking GET.
+    if is_suspicious_wholesale_loss(&known, &current) {
+        warn!(
+            known = known.len(),
+            "membership reconcile: my_collection_ids returned empty but memberships were known — treating as suspect, skipping"
+        );
+        return;
+    }
+
+    let delta = diff_membership(&known, &current);
+    if delta.is_empty() {
+        // Steady state: `known` already equals `current` (both stored canonical).
+        return;
+    }
+    info!(gained = ?delta.gained, lost = ?delta.lost, "membership reconcile: applying delta");
+
+    // Build the next known set incrementally so only *successfully* reconciled
+    // collections are folded in / out; a failure leaves the set unchanged for that
+    // collection and is retried next reconnect.
+    let mut new_known: std::collections::BTreeSet<String> = known.iter().cloned().collect();
+
+    // Gained: one from-0 replay covers ALL gained collections at once. It re-pulls
+    // the entire RLS-visible set — the `nodes` table has no collection column to
+    // scope by — but the stale-version gate makes re-applying already-current rows
+    // a cheap no-op. So it is correct but O(visible rows) on any reconnect with a
+    // gain; deliberate, noted here so it isn't mistaken for a bug. The gained
+    // collections are marked known only if every row applied.
+    if !delta.gained.is_empty() {
+        match replay_nodes_since(
+            &http,
+            &config.base_url,
+            &config.anon_key,
+            &config.schema,
+            jwt,
+            Some(0),
+        )
+        .await
+        {
+            Ok((applies, _)) => {
+                let n = applies.len();
+                let mut all_applied = true;
+                for change in applies {
+                    if apply_change(ns, change).await.is_err() {
+                        all_applied = false;
+                    }
+                }
+                if all_applied {
+                    for g in &delta.gained {
+                        new_known.insert(g.clone());
+                    }
+                    info!(
+                        replayed = n,
+                        gained = delta.gained.len(),
+                        "membership reconcile: caught up gained collections"
+                    );
+                } else {
+                    warn!("membership reconcile: some gained-collection rows failed to apply — retrying next reconnect");
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "membership reconcile: gained-collection replay failed — retrying next reconnect")
+            }
+        }
+    }
+
+    // Lost: drop each lost collection's local subtree; only forget it once the drop
+    // fully succeeded (a partial drop is retried next reconnect).
+    for collection in &delta.lost {
+        if drop_collection_subtree(ns, collection).await {
+            new_known.remove(collection);
+        } else {
+            warn!(collection = %collection, "membership reconcile: lost-collection drop incomplete — retrying next reconnect");
+        }
+    }
+
+    {
+        let mut st = sync_state.lock().await;
+        st.set_known_collections(new_known.into_iter().collect());
+        if let Err(e) = st.save() {
+            warn!(error = %e, "membership reconcile: known-collections save failed");
+        }
+    }
+}
+
+/// Delete a collection's local content: its `has_child` descendants (leaves first)
+/// then the collection node itself. A no-op for any id not present locally, so a
+/// collection that was never synced is harmless to "drop".
+///
+/// Membership lives server-side (no local `member_of`), so this uses the local
+/// `has_child` tree as the collection's footprint. Caveat: a node reachable from
+/// two collections' trees would be removed with the first lost one; `has_child` is
+/// effectively a single-parent hierarchy, so that overlap is not expected in
+/// practice.
+///
+/// Returns `true` when the drop fully succeeded (including the vacuous "nothing
+/// local to drop" case), `false` if any delete errored — the caller keeps a
+/// partially-dropped collection in the known set so it is retried next reconnect.
+async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
+    // Gather the subtree (parents before children) via iterative DFS, guarding
+    // against cycles, then delete in reverse so children go before their parents.
+    let mut stack = vec![collection_id.to_string()];
+    let mut order: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Ok(children) = ns.get_children(&id).await {
+            for c in children {
+                stack.push(c.id.clone());
+            }
+        }
+        order.push(id);
+    }
+
+    let mut dropped = 0usize;
+    let mut all_ok = true;
+    for id in order.iter().rev() {
+        if let Some(existing) = ns.get_node(id).await.ok().flatten() {
+            match ns.delete_node(id, existing.version).await {
+                Ok(_) => dropped += 1,
+                Err(e) => {
+                    all_ok = false;
+                    warn!(node_id = %id, error = %e, "membership reconcile: drop failed");
+                }
+            }
+        }
+    }
+    if dropped > 0 {
+        info!(collection = %collection_id, dropped, "membership reconcile: dropped lost-collection subtree");
+    }
+    all_ok
 }
 
 /// Pull-apply: write a decoded [`RemoteApply`] to the local DB via a
@@ -969,5 +1171,61 @@ mod tests {
         let c = make_test_config();
         assert_eq!(c.schema, "tenant_demo");
         assert!(c.base_url.starts_with("https://"));
+    }
+
+    /// The lost-collection drop removes the collection's whole `has_child` subtree
+    /// (collection + descendants) and reports success; a collection with nothing
+    /// local is a vacuous success (no-op), never an error.
+    #[tokio::test]
+    async fn drop_collection_subtree_removes_tree_and_reports_success() {
+        use nodespace_core::{Node, SurrealStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SurrealStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        // collection → child → grandchild, linked by has_child edges.
+        let mk = |id: &str, content: &str| {
+            Node::new_with_id(
+                id.to_string(),
+                "text".to_string(),
+                content.to_string(),
+                serde_json::json!({}),
+            )
+        };
+        ns.create_node(mk("col", "collection")).await.unwrap();
+        ns.create_node(mk("child", "child")).await.unwrap();
+        ns.create_parent_edge("child", "col", None).await.unwrap();
+        ns.create_node(mk("grandchild", "grandchild"))
+            .await
+            .unwrap();
+        ns.create_parent_edge("grandchild", "child", None)
+            .await
+            .unwrap();
+
+        assert!(
+            drop_collection_subtree(&ns, "col").await,
+            "drop of a fully-present subtree reports success"
+        );
+        for id in ["col", "child", "grandchild"] {
+            assert!(
+                ns.get_node(id).await.ok().flatten().is_none(),
+                "{id} should be removed"
+            );
+        }
+
+        // Dropping a collection with nothing local is a vacuous success.
+        assert!(drop_collection_subtree(&ns, "not-present").await);
     }
 }

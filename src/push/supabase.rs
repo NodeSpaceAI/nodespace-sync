@@ -33,7 +33,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -137,10 +137,11 @@ pub struct SupabasePushConsumer<F, Fut> {
     rx: broadcast::Receiver<EventEnvelope>,
     echo: Arc<EchoGuard>,
     writer: PostgrestWriter,
-    /// Acting user's access-token JWT. Every write is evaluated by Postgres RLS
-    /// as this user. Held for the session; JWT refresh is the reconnect layer's
-    /// job (T9), not this consumer's.
-    jwt: String,
+    /// Live source of the acting user's access-token JWT. Every write reads the
+    /// current value so a mid-session refresh (T9, [`crate::auth::refresh`])
+    /// rotates the `Authorization` header transparently. Each write is evaluated
+    /// by Postgres RLS as this user.
+    token_rx: watch::Receiver<String>,
     fetch: F,
     cancel: CancellationToken,
     // `fn() -> Fut` so the consumer is Send + Sync regardless of `Fut` — `Fut` is
@@ -157,7 +158,7 @@ where
         rx: broadcast::Receiver<EventEnvelope>,
         echo: Arc<EchoGuard>,
         writer: PostgrestWriter,
-        jwt: impl Into<String>,
+        token_rx: watch::Receiver<String>,
         fetch: F,
         cancel: CancellationToken,
     ) -> Self {
@@ -165,11 +166,17 @@ where
             rx,
             echo,
             writer,
-            jwt: jwt.into(),
+            token_rx,
             fetch,
             cancel,
             _phantom: PhantomData,
         }
+    }
+
+    /// The acting user's current access-token JWT, read fresh from the bus so
+    /// refreshes take effect on the very next write.
+    fn token(&self) -> String {
+        self.token_rx.borrow().clone()
     }
 
     /// Run until cancelled or the broadcast sender drops. Recoverable errors are
@@ -257,7 +264,7 @@ where
                 };
                 let outcome = self
                     .writer
-                    .insert_node_with_member_of(&self.jwt, &push.row, collection, push.version)
+                    .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
                     .await?;
                 match outcome {
                     WriteOutcome::Applied { cloud_version } => {
@@ -273,7 +280,7 @@ where
             Some(expected) => {
                 let outcome = self
                     .writer
-                    .update_node(&self.jwt, &node_id, &push.row, expected, push.version)
+                    .update_node(&self.token(), &node_id, &push.row, expected, push.version)
                     .await?;
                 match outcome {
                     WriteOutcome::Applied { cloud_version } => {
@@ -310,7 +317,7 @@ where
         base: i64,
         local_version: i64,
     ) {
-        let cloud_version = match self.writer.probe_node_version(&self.jwt, id).await {
+        let cloud_version = match self.writer.probe_node_version(&self.token(), id).await {
             Ok(Some(v)) => v,
             Ok(None) => {
                 warn!(node_id = id, "supabase push conflict: cloud row gone (deleted) — local edit lost; Recovered Items is T18");
@@ -336,7 +343,7 @@ where
                 let target = target_version as i64;
                 match self
                     .writer
-                    .update_node(&self.jwt, id, patch, target, target + 1)
+                    .update_node(&self.token(), id, patch, target, target + 1)
                     .await
                 {
                     Ok(WriteOutcome::Applied { cloud_version }) => {
@@ -365,7 +372,7 @@ where
         }
         // Delete-wins (ADR-026) — no OCC guard. Re-deleting an absent row is a
         // benign NotApplied.
-        match self.writer.delete_node(&self.jwt, &node_id).await? {
+        match self.writer.delete_node(&self.token(), &node_id).await? {
             WriteOutcome::Applied { .. } => debug!(node_id, "supabase push: deleted"),
             WriteOutcome::NotApplied => {
                 debug!(node_id, "supabase push delete: absent / RLS-rejected")
@@ -390,7 +397,11 @@ where
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
         // L2 echo key for edges (no version column); the pull side re-applies via
         // a sync-tagged NodeService so the L1 origin gate breaks the loop.
-        match self.writer.insert_relationship(&self.jwt, &edge).await? {
+        match self
+            .writer
+            .insert_relationship(&self.token(), &edge)
+            .await?
+        {
             WriteOutcome::Applied { .. } => {
                 debug!(rel_id = %rel.id, "supabase push: has_child edge applied")
             }
