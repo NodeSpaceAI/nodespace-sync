@@ -32,11 +32,9 @@ use nodespace_sync::pull::membership::{
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
-use nodespace_sync::push::postgrest::PostgrestConfig;
+use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::push::supabase::PushNode;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
-use surrealdb::engine::any::Any;
-use surrealdb::Surreal;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
@@ -65,9 +63,12 @@ const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
     let phase = match ev.phase {
         MigrationPhase::Scanning => PbMigrationPhase::Scanning,
+        // NOTE: under the Supabase rewrite (T16) `Stamping` means **pushing nodes
+        // to cloud** — the proto name is kept only to avoid a frontend break; there
+        // is no more access_tags stamping.
         MigrationPhase::Stamping => PbMigrationPhase::Stamping,
         // The proto enum has no separate VERIFYING phase — surface as UPLOADING
-        // (the post-stamp readiness step) so the UI shows a final phase before
+        // (the post-push readiness step) so the UI shows a final phase before
         // DONE without inventing a new variant.
         MigrationPhase::Verifying => PbMigrationPhase::Uploading,
         MigrationPhase::Done => PbMigrationPhase::Done,
@@ -107,10 +108,6 @@ pub struct CloudSyncSvc {
     /// Local NodeService — drives both push (subscribe to domain events) and the
     /// pull apply closure.
     pub node_service: Arc<NodeService>,
-    /// Local SurrealDB handle, used by `initiate_migration` to bulk-stamp the
-    /// legacy `access_tags` directly (the Core→Pro migration is still SurrealDB;
-    /// its Supabase rewrite is T16).
-    pub local_db: Arc<Surreal<Any>>,
     /// Cancellation hands shutdown down to spawned orchestrator loops.
     pub cancel: CancellationToken,
     token_store: TokenStore,
@@ -127,7 +124,6 @@ impl CloudSyncSvc {
     pub fn new(
         config: ProConfig,
         node_service: Arc<NodeService>,
-        local_db: Arc<Surreal<Any>>,
         sync_state: Arc<Mutex<SyncStateManager>>,
         cancel: CancellationToken,
     ) -> Self {
@@ -142,7 +138,6 @@ impl CloudSyncSvc {
         Self {
             config,
             node_service,
-            local_db,
             cancel,
             token_store: TokenStore::new(),
             auth_state_tx,
@@ -1044,25 +1039,39 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 "MigrationRequest.collection must be non-empty",
             ));
         }
-        let user_tag = format!("user:{}", self.config.user_id);
-        info!(user_tag = %user_tag, collection = %collection, "InitiateMigration: starting");
+        info!(collection = %collection, "InitiateMigration: starting bulk push");
+
+        // The migration pushes as the signed-in user (RLS gates every write).
+        let Some(token) = self.token_store.current().await else {
+            return Err(Status::failed_precondition(
+                "not signed in — cannot migrate",
+            ));
+        };
+        let jwt = token.access_token;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(
+                self.config.base_url.clone(),
+                self.config.anon_key.clone(),
+                self.config.schema.clone(),
+            ),
+            Arc::new(EchoGuard::new()),
+        );
+        let node_service = self.node_service.clone();
+        let cancel = self.cancel.clone();
 
         let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
-        let plan = MigrationPlan::new(
-            MigrationConfig {
-                user_tag: user_tag.clone(),
-            },
-            tx,
-        );
-        let db = self.local_db.clone();
+        let plan = MigrationPlan::new(MigrationConfig { collection }, tx);
 
         let plan_handle = tokio::spawn(async move {
-            match plan.run(&db).await {
-                Ok(v) if v.is_clean() => Ok(()),
-                Ok(v) => Err(anyhow!(
-                    "verification failed: {} nodes + {} embeddings missing tag",
-                    v.nodes_missing_tag,
-                    v.embeddings_missing_tag
+            match plan.run(&node_service, &writer, &jwt, &cancel).await {
+                Ok(r) if r.ok() => Ok(()),
+                Ok(r) => Err(anyhow!(
+                    "migration incomplete: {} of {} migrated nodes present in cloud \
+                     ({} RLS-rejected, {} non-UUID skipped)",
+                    r.verify.cloud_present,
+                    r.verify.local_total,
+                    r.rls_rejected,
+                    r.non_migratable_skipped
                 )),
                 Err(e) => Err(e),
             }

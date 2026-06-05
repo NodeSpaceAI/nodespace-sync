@@ -243,11 +243,6 @@ async fn main() -> Result<()> {
         email: args.email.clone(),
         password: args.password.clone(),
     };
-    // Pull the local DB handle off the store; the migration RPC needs
-    // it to stamp `access_tags` directly. Cheap clone: it's an Arc
-    // around the same `Surreal<Any>` the NodeService is using.
-    let local_db = store.db().clone();
-
     // File-backed per-user sync state — the reconnect-replay cursor (T9/T10).
     let sync_state_path = cloud_sync::sync_state_path(&pro_config.user_id)?;
     if let Some(parent) = sync_state_path.parent() {
@@ -263,7 +258,6 @@ async fn main() -> Result<()> {
     let cloud_sync = CloudSyncSvc::new(
         pro_config.clone(),
         node_service.clone(),
-        local_db,
         sync_state,
         cancel.clone(),
     );
