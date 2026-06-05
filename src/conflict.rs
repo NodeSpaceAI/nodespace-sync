@@ -2,8 +2,10 @@
 //!
 //! NodeSpace uses **Optimistic Concurrency Control (OCC)** to detect conflicts:
 //! a conflict exists when both local and cloud have diverged from the same base
-//! version. Resolution uses **Last-Write-Wins (LWW)** — the cloud state is
-//! accepted as the new base and local changes are re-applied on top.
+//! version. Resolution uses **true Last-Writer-Wins (LWW)** — the side with the
+//! newer `modified_at` wins. When local is at least as recent it is rebased onto
+//! the cloud version and re-pushed; when the cloud edit is strictly newer it
+//! stands and the local change is preserved in Recovered Items (T18).
 //!
 //! This module is pure logic — it operates on `NodeVersionInfo` structs and
 //! produces `ResolutionOutcome` values without performing any I/O.
@@ -114,11 +116,16 @@ impl ConflictResolver {
         }
     }
 
-    /// Resolve a detected conflict using LWW strategy.
+    /// Resolve a detected conflict using **true** Last-Writer-Wins: the side with
+    /// the newer `modified_at` wins, not the local side unconditionally.
     ///
-    /// - `ContentOnly` / `StructuralAndContent` → `PushMerged` with
-    ///   `target_version = cloud.version`. The caller re-reads cloud state,
-    ///   applies the local diff, then pushes with `WHERE version = cloud.version`.
+    /// - `ContentOnly` / `StructuralAndContent`:
+    ///   - local `modified_at` ≥ cloud's → `PushMerged` (the local edit is at
+    ///     least as recent; rebase it onto `cloud.version` and re-push). Ties
+    ///     favour local so an in-flight local edit isn't dropped.
+    ///   - cloud `modified_at` strictly newer → `MoveToRecoveredItems` — the
+    ///     remote edit is fresher, so it stands and the local change is preserved
+    ///     in Recovered Items (T18) rather than clobbering it.
     /// - `DeleteConflict` → `MoveToRecoveredItems` (cloud deletion wins).
     pub fn resolve(
         conflict_type: &ConflictType,
@@ -127,8 +134,18 @@ impl ConflictResolver {
     ) -> ResolutionOutcome {
         match conflict_type {
             ConflictType::ContentOnly | ConflictType::StructuralAndContent => {
-                ResolutionOutcome::PushMerged {
-                    target_version: cloud.version,
+                if local.modified_at >= cloud.modified_at {
+                    ResolutionOutcome::PushMerged {
+                        target_version: cloud.version,
+                    }
+                } else {
+                    ResolutionOutcome::MoveToRecoveredItems {
+                        reason: format!(
+                            "Node '{}' had a newer remote edit (cloud modified {} \
+                             > local {}); local changes moved to Recovered Items.",
+                            local.node_id, cloud.modified_at, local.modified_at
+                        ),
+                    }
                 }
             }
             ConflictType::DeleteConflict => ResolutionOutcome::MoveToRecoveredItems {
@@ -173,6 +190,21 @@ mod tests {
         }
     }
 
+    /// Like [`node`] but with an explicit `modified_at` (epoch seconds) — needed
+    /// by the LWW tie-break tests where the winner depends on the timestamp.
+    fn node_at(
+        id: &str,
+        version: u64,
+        parent: Option<&str>,
+        deleted: bool,
+        ts_secs: i64,
+    ) -> NodeVersionInfo {
+        NodeVersionInfo {
+            modified_at: DateTime::from_timestamp(ts_secs, 0).expect("valid ts"),
+            ..node(id, version, parent, deleted)
+        }
+    }
+
     // ── No-conflict cases ─────────────────────────────────────────────────────
 
     #[test]
@@ -211,9 +243,34 @@ mod tests {
     }
 
     #[test]
-    fn resolves_content_only_as_push_merged() {
-        let local = node("n1", 6, Some("root"), false);
-        let cloud = node("n1", 7, Some("root"), false);
+    fn resolves_content_only_local_newer_as_push_merged() {
+        // Local edit is newer than cloud's → local wins, rebase onto cloud.version.
+        let local = node_at("n1", 6, Some("root"), false, 2000);
+        let cloud = node_at("n1", 7, Some("root"), false, 1000);
+        assert_eq!(
+            ConflictResolver::resolve(&ConflictType::ContentOnly, &local, &cloud),
+            ResolutionOutcome::PushMerged { target_version: 7 }
+        );
+    }
+
+    #[test]
+    fn resolves_content_only_cloud_newer_moves_to_recovered() {
+        // Cloud edit is strictly newer → cloud wins, local preserved (true LWW).
+        let local = node_at("n1", 6, Some("root"), false, 1000);
+        let cloud = node_at("n1", 7, Some("root"), false, 2000);
+        match ConflictResolver::resolve(&ConflictType::ContentOnly, &local, &cloud) {
+            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+                assert!(reason.contains("newer remote edit"));
+            }
+            other => panic!("expected MoveToRecoveredItems, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolves_content_only_tie_favours_local() {
+        // Equal timestamps favour local so an in-flight edit isn't dropped.
+        let local = node_at("n1", 6, Some("root"), false, 1500);
+        let cloud = node_at("n1", 7, Some("root"), false, 1500);
         assert_eq!(
             ConflictResolver::resolve(&ConflictType::ContentOnly, &local, &cloud),
             ResolutionOutcome::PushMerged { target_version: 7 }
@@ -233,13 +290,23 @@ mod tests {
     }
 
     #[test]
-    fn resolves_structural_and_content_as_push_merged() {
-        let local = node("n1", 6, Some("parent-a"), false);
-        let cloud = node("n1", 7, Some("parent-b"), false);
+    fn resolves_structural_local_newer_as_push_merged() {
+        let local = node_at("n1", 6, Some("parent-a"), false, 2000);
+        let cloud = node_at("n1", 7, Some("parent-b"), false, 1000);
         assert_eq!(
             ConflictResolver::resolve(&ConflictType::StructuralAndContent, &local, &cloud),
             ResolutionOutcome::PushMerged { target_version: 7 }
         );
+    }
+
+    #[test]
+    fn resolves_structural_cloud_newer_moves_to_recovered() {
+        let local = node_at("n1", 6, Some("parent-a"), false, 1000);
+        let cloud = node_at("n1", 7, Some("parent-b"), false, 2000);
+        match ConflictResolver::resolve(&ConflictType::StructuralAndContent, &local, &cloud) {
+            ResolutionOutcome::MoveToRecoveredItems { .. } => {}
+            other => panic!("expected MoveToRecoveredItems, got {other:?}"),
+        }
     }
 
     // ── DeleteConflict ────────────────────────────────────────────────────────
@@ -295,8 +362,9 @@ mod tests {
 
     #[test]
     fn detect_and_resolve_returns_resolution_when_conflict_exists() {
-        let local = node("n1", 6, Some("root"), false);
-        let cloud = node("n1", 8, Some("root"), false);
+        // Local newer ⇒ true-LWW rebases local onto the cloud version.
+        let local = node_at("n1", 6, Some("root"), false, 2000);
+        let cloud = node_at("n1", 8, Some("root"), false, 1000);
         assert_eq!(
             ConflictResolver::detect_and_resolve(&local, &cloud, 5),
             ResolutionOutcome::PushMerged { target_version: 8 }

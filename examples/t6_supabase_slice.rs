@@ -185,11 +185,14 @@ async fn spawn_device(
                 Some(node.version - 1)
             };
             let collection_id = expected.is_none().then(|| collection.clone());
+            let local_parent_id = ns.get_parent(&node_id).await.ok().flatten().map(|p| p.id);
             Ok(Some(PushNode {
                 row,
                 expected_cloud_version: expected,
                 collection_id,
                 version: node.version,
+                local_modified_at: node.modified_at,
+                local_parent_id,
             }))
         }
     };
