@@ -30,6 +30,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::auth::refresh::run_refresh_loop;
+use crate::auth::supabase::SupabaseSession;
 use crate::echo::EchoGuard;
 use crate::pull::realtime::{RealtimeClient, RealtimeConfig};
 use crate::pull::supabase::{ApplySupabase, SupabaseApplyLoop};
@@ -54,14 +56,20 @@ where
     Fut: Future<Output = Result<Option<PushNode>>> + Send,
     A: ApplySupabase,
 {
-    /// Pull transport config (URL, anon key, **user JWT** for RLS-filtered
-    /// `phx_join`, schema, tables). Its `jwt` is the single source of truth for
-    /// the acting user — the push path reuses it, so pull and push can never
-    /// authenticate as different identities.
+    /// Pull transport config (URL, anon key, **seed user JWT** for RLS-filtered
+    /// `phx_join`, schema, tables). The seed jwt feeds a shared token bus that
+    /// both pull and push read, so the two directions can never authenticate as
+    /// different identities — and a mid-session refresh rotates both at once.
     pub realtime: RealtimeConfig,
-    /// Push transport config (URL, anon key, schema). The per-write JWT is taken
-    /// from [`RealtimeConfig::jwt`], not stored separately.
+    /// Push transport config (URL, anon key, schema). The per-write JWT comes from
+    /// the shared token bus, not stored separately.
     pub postgrest: PostgrestConfig,
+    /// Initial auth session (T9). When it carries a `refresh_token`, the
+    /// orchestrator spawns the JWT-refresh loop ([`crate::auth::refresh`]) and
+    /// publishes rotations onto the token bus — keeping the identity alive past
+    /// the ~60-min access-token lifetime (realtime leaves+re-joins on each
+    /// rotation). `None` (or no refresh token) ⇒ the seed jwt is used statically.
+    pub session: Option<SupabaseSession>,
     /// Shared echo gate backing both directions.
     pub echo: Arc<EchoGuard>,
     /// Local domain-event subscription (push input).
@@ -128,15 +136,19 @@ where
             domain_events,
             fetch,
             apply,
+            session,
             cancel,
         } = config;
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
         let _ = status_tx.send(SyncStatus::Connecting);
 
-        // Push reuses the pull JWT — one identity for both directions. Clone it
-        // out before `realtime` is moved into the transport.
-        let jwt = realtime.jwt.clone();
+        // Shared token bus: pull and push both read the current access token from
+        // it, so they are always one identity and a refresh rotates both at once.
+        // Seeded with the pull JWT; the refresh loop publishes later rotations.
+        let (token_tx, token_rx) = watch::channel(realtime.jwt.clone());
+        // Captured before `realtime` is moved into the transport, for refresh.
+        let refresh_endpoint = (realtime.supabase_url.clone(), realtime.anon_key.clone());
 
         // Pull: Realtime transport → channel → apply loop. The `established`
         // signal gates `Connected` on a real, confirmed channel join rather than
@@ -144,13 +156,42 @@ where
         // `Connecting` (honest) instead of falsely reporting `Connected`.
         let (tx, rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
         let (established_tx, mut established_rx) = watch::channel(false);
-        let client = RealtimeClient::new(realtime).with_established_signal(established_tx);
+        let client = RealtimeClient::new(realtime)
+            .with_established_signal(established_tx)
+            .with_token_source(token_rx.clone());
         let apply_loop = SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone());
 
-        // Push: domain events → PostgREST writer.
+        // Push: domain events → PostgREST writer. Reads its JWT from the bus.
         let writer = PostgrestWriter::new(postgrest, echo.clone());
-        let push =
-            SupabasePushConsumer::new(domain_events, echo, writer, jwt, fetch, cancel.clone());
+        let push = SupabasePushConsumer::new(
+            domain_events,
+            echo,
+            writer,
+            token_rx.clone(),
+            fetch,
+            cancel.clone(),
+        );
+
+        // JWT-refresh loop: only meaningful when we have a refresh token. Owns the
+        // bus sender; cancellation stops it. Without a session it never spawns and
+        // the seed token rides out its life (e.g. short-lived test runs).
+        let refresh_handle = match session {
+            Some(s) if s.refresh_token.is_some() => {
+                let (base_url, anon_key) = refresh_endpoint;
+                let token_tx = token_tx;
+                let refresh_cancel = cancel.clone();
+                Some(tokio::spawn(async move {
+                    run_refresh_loop(base_url, anon_key, s, token_tx, refresh_cancel).await;
+                }))
+            }
+            _ => {
+                // No refresh loop: drop the sender. Receivers still read the seed
+                // via `borrow()`; realtime treats the closed bus as "no further
+                // rotations" and rides out the seed token.
+                drop(token_tx);
+                None
+            }
+        };
 
         let realtime_cancel = cancel.clone();
         let realtime_handle = tokio::spawn(async move {
@@ -207,6 +248,10 @@ where
         for task in remaining {
             let _ = task.await;
         }
+        // The refresh loop is cancellation-driven; join it so it can't outlive run.
+        if let Some(h) = refresh_handle {
+            let _ = h.await;
+        }
 
         if degraded {
             let reason = format!("{label} task exited before cancellation");
@@ -254,6 +299,7 @@ mod tests {
             domain_events: rx,
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,
+            session: None,
             cancel: CancellationToken::new(),
         })
     }
@@ -285,6 +331,7 @@ mod tests {
             domain_events: rx,
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,
+            session: None,
             cancel: cancel.clone(),
         });
         let mut status = svc.subscribe_status();

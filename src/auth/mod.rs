@@ -26,3 +26,7 @@ pub mod dev;
 /// this is a real migration path (not feature-gated) — the slice and the
 /// eventual Supabase orchestrator authenticate through it.
 pub mod supabase;
+
+/// JWT-refresh loop (T9): keeps the shared access-token bus fresh past the
+/// ~60-minute access-token lifetime so the pull/push identity never expires.
+pub mod refresh;

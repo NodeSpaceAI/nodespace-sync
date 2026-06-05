@@ -60,6 +60,39 @@ pub async fn sign_in_password(
     serde_json::from_str(&body).context("supabase auth: decode token response")
 }
 
+/// Exchange a refresh token for a fresh session via
+/// `POST /auth/v1/token?grant_type=refresh_token`.
+///
+/// GoTrue rotates the refresh token on every call, so the returned
+/// [`SupabaseSession`] carries a *new* `refresh_token` that the caller must use
+/// for the next refresh — replaying the old one fails. Drives the JWT-refresh
+/// loop ([`super::refresh`]) that keeps the pull/push identity alive past the
+/// ~60-minute access-token lifetime (T9).
+pub async fn refresh_session(
+    base_url: &str,
+    anon_key: &str,
+    refresh_token: &str,
+) -> Result<SupabaseSession> {
+    let url = format!(
+        "{}/auth/v1/token?grant_type=refresh_token",
+        base_url.trim_end_matches('/')
+    );
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({ "refresh_token": refresh_token }))
+        .send()
+        .await
+        .context("supabase auth: refresh request")?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!("supabase auth: refresh failed ({status}): {body}");
+    }
+    serde_json::from_str(&body).context("supabase auth: decode refresh response")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

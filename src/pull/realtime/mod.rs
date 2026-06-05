@@ -16,8 +16,15 @@
 //! `NodeService` is the apply leg's job (T5); this module is intentionally just
 //! the transport + protocol so its surface stays small and testable.
 //!
-//! JWT refresh (≈45 min) belongs to the reconnect rework (T9); this client takes
-//! a fixed token and re-uses it across reconnects.
+//! ## Token source & identity reset (T9)
+//! The user JWT is carried in every `phx_join`, so it must stay valid across the
+//! socket's lifetime. The client reads its token from one of two sources: a fixed
+//! string ([`RealtimeConfig::jwt`], used by tests / single-shot probes) or — when
+//! [`RealtimeClient::with_token_source`] is set — a [`watch`] receiver fed by the
+//! auth refresh loop ([`crate::auth::refresh`]). On a token change the client
+//! `phx_leave`s every channel and re-`phx_join`s with the new token, so WALRUS
+//! re-binds Postgres RLS to the fresh identity rather than letting the old token
+//! expire mid-session.
 
 pub mod protocol;
 
@@ -54,7 +61,9 @@ pub struct RealtimeConfig {
     pub supabase_url: String,
     /// Project anon/publishable key (the `apikey` query param).
     pub anon_key: String,
-    /// User access-token JWT carried in `phx_join` (drives RLS filtering).
+    /// Seed user access-token JWT carried in `phx_join` (drives RLS filtering).
+    /// Used as-is unless a dynamic token source is attached via
+    /// [`RealtimeClient::with_token_source`], in which case the live token wins.
     pub jwt: String,
     /// Tenant schema, e.g. `tenant_demo`.
     pub schema: String,
@@ -90,6 +99,10 @@ pub struct RealtimeClient {
     /// orchestrator can gate `Connected` on a *real* connection rather than on
     /// task spawn (see [`crate::supabase_sync::SupabaseSyncService`]).
     established_tx: Option<tokio::sync::watch::Sender<bool>>,
+    /// Optional live token source (auth refresh loop). When present, its current
+    /// value is used for `phx_join` and a change triggers a leave+re-join so RLS
+    /// re-binds to the fresh identity. When absent, [`RealtimeConfig::jwt`] is used.
+    token_rx: Option<tokio::sync::watch::Receiver<String>>,
 }
 
 /// Why a single connection ended — decides reconnect vs stop.
@@ -155,6 +168,7 @@ impl RealtimeClient {
         Self {
             config,
             established_tx: None,
+            token_rx: None,
         }
     }
 
@@ -164,11 +178,31 @@ impl RealtimeClient {
         self
     }
 
+    /// Attach a live token source. Its current value is used for `phx_join`, and
+    /// a change drives a leave+re-join (WALRUS identity reset) — see the module
+    /// docs. Without it the client uses the fixed [`RealtimeConfig::jwt`].
+    pub fn with_token_source(mut self, rx: tokio::sync::watch::Receiver<String>) -> Self {
+        self.token_rx = Some(rx);
+        self
+    }
+
+    /// The token to present right now: the live source if attached, else the seed.
+    fn current_token(&self, token_rx: &Option<tokio::sync::watch::Receiver<String>>) -> String {
+        match token_rx {
+            Some(rx) => rx.borrow().clone(),
+            None => self.config.jwt.clone(),
+        }
+    }
+
     /// Run until `cancel` fires (or the receiver behind `tx` is dropped),
     /// reconnecting with jittered exponential backoff on transport failure. The
     /// backoff **resets** after any connection that actually established, so a
     /// drop following a long-healthy session retries fast rather than at the cap.
-    pub async fn run(&self, cancel: CancellationToken, tx: mpsc::Sender<PostgresChange>) -> Result<()> {
+    pub async fn run(
+        &self,
+        cancel: CancellationToken,
+        tx: mpsc::Sender<PostgresChange>,
+    ) -> Result<()> {
         let mut backoff = RECONNECT_BASE;
         loop {
             if cancel.is_cancelled() {
@@ -204,20 +238,33 @@ impl RealtimeClient {
         let url = build_ws_url(&self.config.supabase_url, &self.config.anon_key);
         let (ws, _resp) = match connect_async(url.as_str()).await {
             Ok(ok) => ok,
-            Err(e) => return (SessionEnd::Disconnected(anyhow::Error::new(e).context("ws connect")), false),
+            Err(e) => {
+                return (
+                    SessionEnd::Disconnected(anyhow::Error::new(e).context("ws connect")),
+                    false,
+                )
+            }
         };
         info!(schema = %self.config.schema, tables = ?self.config.tables, "realtime: connected, joining channels");
         let (mut write, mut read) = ws.split();
         let mut state = SessionState::default();
 
+        // Per-session view of the token bus so we can react to refreshes; cloned
+        // because `changed()` needs `&mut`. The seed value is already current.
+        let mut token_rx = self.token_rx.clone();
+        let mut current_token = self.current_token(&token_rx);
+
         // Join every table channel (explicit — no auto-rejoin on reconnect).
-        for table in &self.config.tables {
-            let r = state.alloc_ref();
-            state.join_refs.insert(r.clone());
-            let join = join_message(&self.config.schema, table, &self.config.jwt, &r);
-            if let Err(e) = send(&mut write, &join).await {
-                return (SessionEnd::Disconnected(e.context(format!("phx_join {table}"))), state.established);
-            }
+        if let Err(e) = join_all(
+            &mut write,
+            &self.config.schema,
+            &self.config.tables,
+            &current_token,
+            &mut state,
+        )
+        .await
+        {
+            return (SessionEnd::Disconnected(e), state.established);
         }
 
         let mut hb = interval(self.config.heartbeat);
@@ -227,12 +274,30 @@ impl RealtimeClient {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     // Best-effort leave on graceful shutdown.
-                    for table in &self.config.tables {
-                        let topic = protocol::channel_topic(&self.config.schema, table);
-                        let r = state.alloc_ref();
-                        let _ = send(&mut write, &leave_message(&topic, &r)).await;
-                    }
+                    leave_all(&mut write, &self.config.schema, &self.config.tables, &mut state).await;
                     return (SessionEnd::Stop, state.established);
+                }
+                changed = wait_token_change(&mut token_rx) => {
+                    match changed {
+                        Ok(()) => {
+                            // Identity reset: the access token rotated (auth
+                            // refresh). Leave every channel and re-join with the
+                            // new token so WALRUS re-binds RLS to the fresh
+                            // identity before the old token expires.
+                            current_token = self.current_token(&token_rx);
+                            leave_all(&mut write, &self.config.schema, &self.config.tables, &mut state).await;
+                            state.join_refs.clear();
+                            if let Err(e) = join_all(
+                                &mut write, &self.config.schema, &self.config.tables, &current_token, &mut state,
+                            ).await {
+                                return (SessionEnd::Disconnected(e.context("re-join after token refresh")), state.established);
+                            }
+                            info!("realtime: access token refreshed — re-joined channels with new identity");
+                        }
+                        // Token bus closed (refresh loop ended) — stop reacting;
+                        // the current token rides out the rest of the session.
+                        Err(_) => token_rx = None,
+                    }
                 }
                 _ = hb.tick() => {
                     if !state.heartbeat_due() {
@@ -295,7 +360,11 @@ impl RealtimeClient {
                     return Step::Stop;
                 }
             }
-            Inbound::Reply { msg_ref, status, response } => {
+            Inbound::Reply {
+                msg_ref,
+                status,
+                response,
+            } => {
                 let r = msg_ref.as_deref();
                 if r.is_some() && r == state.last_heartbeat_ref.as_deref() {
                     state.awaiting_heartbeat = false;
@@ -337,6 +406,56 @@ fn next_backoff(current: Duration) -> Duration {
     (current * 2).min(RECONNECT_MAX)
 }
 
+/// `phx_join` every table channel with `token`, recording each join ref so a
+/// reply can be matched back. Used for both the initial join and the post-refresh
+/// re-join (identity reset).
+async fn join_all<S>(
+    write: &mut S,
+    schema: &str,
+    tables: &[String],
+    token: &str,
+    state: &mut SessionState,
+) -> Result<()>
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
+{
+    for table in tables {
+        let r = state.alloc_ref();
+        state.join_refs.insert(r.clone());
+        send(write, &join_message(schema, table, token, &r))
+            .await
+            .with_context(|| format!("phx_join {table}"))?;
+    }
+    Ok(())
+}
+
+/// Best-effort `phx_leave` every table channel (graceful shutdown or identity
+/// reset). Errors are ignored — we are tearing the channels down regardless.
+async fn leave_all<S>(write: &mut S, schema: &str, tables: &[String], state: &mut SessionState)
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
+{
+    for table in tables {
+        let topic = protocol::channel_topic(schema, table);
+        let r = state.alloc_ref();
+        let _ = send(write, &leave_message(&topic, &r)).await;
+    }
+}
+
+/// Await the next token change. With no token source attached this never
+/// resolves, so the caller's `select!` arm is simply inert. On a change the
+/// caller leaves+re-joins; on sender-drop (`Err`) the caller stops reacting.
+async fn wait_token_change(
+    rx: &mut Option<tokio::sync::watch::Receiver<String>>,
+) -> Result<(), tokio::sync::watch::error::RecvError> {
+    match rx {
+        Some(r) => r.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Encode + send a Phoenix message as a websocket text frame.
 async fn send<S>(write: &mut S, msg: &PhxMessage) -> Result<()>
 where
@@ -374,13 +493,22 @@ mod tests {
 
     #[test]
     fn config_defaults_to_25s_heartbeat() {
-        let c = RealtimeConfig::new("https://x.supabase.co", "anon", "jwt", "tenant_demo", vec!["nodes".into()]);
+        let c = RealtimeConfig::new(
+            "https://x.supabase.co",
+            "anon",
+            "jwt",
+            "tenant_demo",
+            vec!["nodes".into()],
+        );
         assert_eq!(c.heartbeat, DEFAULT_HEARTBEAT);
     }
 
     #[test]
     fn backoff_doubles_and_caps() {
-        assert_eq!(next_backoff(Duration::from_millis(500)), Duration::from_secs(1));
+        assert_eq!(
+            next_backoff(Duration::from_millis(500)),
+            Duration::from_secs(1)
+        );
         assert_eq!(next_backoff(Duration::from_secs(1)), Duration::from_secs(2));
         assert_eq!(next_backoff(Duration::from_secs(20)), RECONNECT_MAX); // 40s capped at 30s
         assert_eq!(next_backoff(RECONNECT_MAX), RECONNECT_MAX);
@@ -409,6 +537,102 @@ mod tests {
         assert_eq!(s.alloc_ref(), "1");
         assert_eq!(s.alloc_ref(), "2");
         assert_eq!(s.alloc_ref(), "3");
+    }
+
+    /// A `Sink<Message>` that just records every frame, so join/leave sequencing
+    /// is testable without a socket. Unpin (plain `Vec`), infallible.
+    #[derive(Default)]
+    struct RecordingSink(Vec<Message>);
+
+    impl futures::Sink<Message> for RecordingSink {
+        type Error = std::convert::Infallible;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            self.0.push(item);
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn sent_text(sink: &RecordingSink) -> Vec<String> {
+        sink.0
+            .iter()
+            .filter_map(|m| match m {
+                Message::Text(t) => Some(t.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The identity-reset sequence: an initial join carries the old token; after a
+    /// refresh we leave every channel and re-join carrying the NEW token, with a
+    /// fresh set of join refs (so the new joins' replies are matched).
+    #[tokio::test]
+    async fn token_change_leaves_then_rejoins_with_new_token() {
+        let tables = vec!["nodes".to_string(), "relationships".to_string()];
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::default();
+
+        join_all(&mut sink, "tenant_demo", &tables, "OLD_TOKEN", &mut state)
+            .await
+            .expect("initial join");
+        assert_eq!(state.join_refs.len(), 2, "one join ref per table");
+        let after_join = sent_text(&sink).len();
+        assert_eq!(after_join, 2, "two phx_join frames");
+        assert!(
+            sent_text(&sink).iter().all(|t| t.contains("OLD_TOKEN")),
+            "initial joins carry the old token"
+        );
+
+        // Refresh: leave all, reset refs, re-join with the new token.
+        leave_all(&mut sink, "tenant_demo", &tables, &mut state).await;
+        state.join_refs.clear();
+        join_all(&mut sink, "tenant_demo", &tables, "NEW_TOKEN", &mut state)
+            .await
+            .expect("re-join");
+
+        let all = sent_text(&sink);
+        let leaves = all.iter().filter(|t| t.contains("phx_leave")).count();
+        let new_joins: Vec<_> = all
+            .iter()
+            .filter(|t| t.contains("phx_join") && t.contains("NEW_TOKEN"))
+            .collect();
+        assert_eq!(leaves, 2, "left both channels before re-joining");
+        assert_eq!(
+            new_joins.len(),
+            2,
+            "re-joined both channels with the new token"
+        );
+        assert!(
+            !all.iter().any(|t| t.contains("phx_join")
+                && t.contains("OLD_TOKEN")
+                && t.contains("NEW_TOKEN")),
+            "no frame mixes tokens"
+        );
+        assert_eq!(
+            state.join_refs.len(),
+            2,
+            "fresh join refs for the new identity"
+        );
     }
 
     /// Live smoke test against a real Supabase project. Ignored by default;

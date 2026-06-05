@@ -201,6 +201,7 @@ async fn spawn_device(
         domain_events,
         fetch,
         apply: LocalApply { ns: sync_ns },
+        session: None,
         cancel,
     });
     let status = svc.subscribe_status();

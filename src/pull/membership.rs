@@ -1,0 +1,126 @@
+//! Membership reconciliation primitives (T9, epic NodeSpaceAI/nodespace-sync#88).
+//!
+//! Realtime only delivers post-join changes and cursor replay only ever *adds*
+//! rows (see [`super::replay`]). Neither catches a membership change that happened
+//! while the daemon was offline: a collection the user **gained** has rows whose
+//! `sync_seq` predates the cursor (so replay skips them), and a collection the
+//! user **lost** leaves stale rows the user can no longer see (RLS hides them, so
+//! they never appear to be deleted). Reconnect must therefore diff the user's
+//! current collection set against the last-known one and act on the delta.
+//!
+//! The current set comes from the `my_collection_ids()` RPC — a SECURITY DEFINER
+//! function that returns only the caller's own memberships (the tenant's
+//! `collection_members` view is private; see nodespace-cloud#19). This module is
+//! just the fetch + the pure set-diff; the daemon owns applying the delta (replay
+//! gained collections, drop lost ones).
+
+use std::collections::BTreeSet;
+
+use anyhow::{bail, Context, Result};
+
+/// The user's current collection memberships, via `POST /rest/v1/rpc/my_collection_ids`.
+///
+/// RLS-gated to the acting user by the function body (`cm.user_id = auth.uid()`),
+/// so it returns exactly the collections this JWT may see — nothing about other
+/// users. Returns collection ids as strings (UUID text).
+pub async fn fetch_my_collections(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+) -> Result<Vec<String>> {
+    let url = format!(
+        "{}/rest/v1/rpc/my_collection_ids",
+        base_url.trim_end_matches('/')
+    );
+    let resp = http
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        // RPC reads from the tenant schema; PostgREST resolves it via the profile.
+        .header("Accept-Profile", schema)
+        .header("Content-Profile", schema)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .context("rpc my_collection_ids")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("my_collection_ids failed: HTTP {status}: {body}");
+    }
+    serde_json::from_str(&body).context("decode my_collection_ids response")
+}
+
+/// The membership delta between the last-known set and the current set.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MembershipDelta {
+    /// Collections now visible that weren't before — need a catch-up replay
+    /// (their rows predate the cursor).
+    pub gained: Vec<String>,
+    /// Collections no longer visible — their local rows should be dropped.
+    pub lost: Vec<String>,
+}
+
+impl MembershipDelta {
+    /// `true` when nothing changed (no replay or drop needed).
+    pub fn is_empty(&self) -> bool {
+        self.gained.is_empty() && self.lost.is_empty()
+    }
+}
+
+/// Pure diff: what was gained / lost going from `known` to `current`. Order- and
+/// duplicate-insensitive; results are sorted for determinism.
+pub fn diff_membership(known: &[String], current: &[String]) -> MembershipDelta {
+    let known: BTreeSet<&String> = known.iter().collect();
+    let current: BTreeSet<&String> = current.iter().collect();
+    MembershipDelta {
+        gained: current.difference(&known).map(|s| (*s).clone()).collect(),
+        lost: known.difference(&current).map(|s| (*s).clone()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_change_is_empty() {
+        let d = diff_membership(&v(&["a", "b"]), &v(&["b", "a"]));
+        assert!(d.is_empty(), "same set (any order) ⇒ no delta");
+    }
+
+    #[test]
+    fn detects_gained_and_lost() {
+        let d = diff_membership(&v(&["a", "b"]), &v(&["b", "c"]));
+        assert_eq!(d.gained, v(&["c"]));
+        assert_eq!(d.lost, v(&["a"]));
+    }
+
+    #[test]
+    fn first_sync_gains_everything() {
+        let d = diff_membership(&[], &v(&["a", "b"]));
+        assert_eq!(d.gained, v(&["a", "b"]));
+        assert!(d.lost.is_empty());
+    }
+
+    #[test]
+    fn losing_all_drops_everything() {
+        let d = diff_membership(&v(&["a", "b"]), &[]);
+        assert!(d.gained.is_empty());
+        assert_eq!(d.lost, v(&["a", "b"]));
+    }
+
+    #[test]
+    fn duplicates_collapse() {
+        let d = diff_membership(&v(&["a", "a"]), &v(&["a", "b", "b"]));
+        assert_eq!(d.gained, v(&["b"]));
+        assert!(d.lost.is_empty());
+    }
+}
