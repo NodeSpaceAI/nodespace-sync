@@ -59,6 +59,13 @@ use nodespace_sync::state::SyncStateManager;
 /// Tables both sync directions replicate.
 const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 
+/// Safety cap on the live orphan-edge buffer (see [`DaemonApply::pending_edges`]).
+/// An edge whose endpoint node never arrives (e.g. the node is outside this user's
+/// access, or was deleted) would otherwise sit buffered for the daemon's lifetime.
+/// Bounded well above any realistic in-flight backlog; on overflow the oldest is
+/// dropped with a warning rather than growing without limit.
+const MAX_PENDING_EDGES: usize = 50_000;
+
 /// Map sync-crate migration phases onto the proto enum at the gRPC boundary.
 fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
     let phase = match ev.phase {
@@ -875,7 +882,14 @@ async fn apply_change(
                 // lands (drain_pending_edges), instead of dropping it and leaving
                 // the child orphaned / invisible under its parent forever.
                 debug!(parent = %parent, child = %child, error = %e, "apply: create_parent_edge failed (node not landed yet) — buffering edge for retry");
-                pending_edges.lock().await.push((child, parent));
+                let mut buf = pending_edges.lock().await;
+                if buf.len() >= MAX_PENDING_EDGES {
+                    // Drop the oldest rather than grow without bound — its node has
+                    // almost certainly never coming (inaccessible/deleted).
+                    let dropped = buf.remove(0);
+                    warn!(cap = MAX_PENDING_EDGES, dropped_child = %dropped.0, "apply: pending-edge buffer full — dropped oldest orphan");
+                }
+                buf.push((child, parent));
             }
         }
         // member_of is owned by the atomic node insert; mentions/custom and edge
@@ -1377,11 +1391,13 @@ mod tests {
         };
         ns.create_node(mk("col", "collection")).await.unwrap();
         ns.create_node(mk("child", "child")).await.unwrap();
-        ns.create_parent_edge("child", "col", None).await.unwrap();
+        ns.create_parent_edge("child", "col", InsertPosition::End)
+            .await
+            .unwrap();
         ns.create_node(mk("grandchild", "grandchild"))
             .await
             .unwrap();
-        ns.create_parent_edge("grandchild", "child", None)
+        ns.create_parent_edge("grandchild", "child", InsertPosition::End)
             .await
             .unwrap();
 

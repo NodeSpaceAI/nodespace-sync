@@ -210,6 +210,26 @@ mod tests {
         assert_eq!(max_cursor(&[node("a", 1, -5)]), None);
     }
 
+    #[test]
+    fn relationship_decodes_sync_seq_and_restores_symbolic_parent() {
+        // The relationship replay (replay_relationships_since) pages by `sync_seq`
+        // and the apply path restores a symbolic endpoint from `__sym_in` — a
+        // has_child edge whose date-page parent was mapped to a UUID for the cloud
+        // FK columns must come back attachable to the local `YYYY-MM-DD` page.
+        let rel: crate::pull::supabase::SupabaseRelationship = serde_json::from_value(json!({
+            "id": "e1",
+            "in_node": "bd8c0b08-f451-5391-b1b2-a7c142261d00",
+            "out_node": "11d24570-747d-4585-8b5e-40b4e298b977",
+            "relationship_type": "has_child",
+            "properties": { "__sym_in": "2026-06-08" },
+            "sync_seq": 368
+        }))
+        .unwrap();
+        assert_eq!(rel.sync_seq, 368);
+        assert_eq!(rel.local_in(), "2026-06-08");
+        assert_eq!(rel.local_out(), "11d24570-747d-4585-8b5e-40b4e298b977");
+    }
+
     /// Live replay against a seeded tenant. Insert a node, then replay from cursor
     /// 0 and assert it comes back with an advanced cursor. Ignored by default:
     ///
