@@ -69,14 +69,23 @@ impl SupabaseNode {
     /// computed by `NodeService` from the relationship table, not the node row,
     /// so they're left empty (same as the SurrealDB path).
     pub fn to_core_node(&self) -> Node {
+        // Restore the original symbolic id (e.g. a date page `2026-06-08`) carried
+        // in `__sym_id`, and strip the marker so it doesn't leak into the local
+        // node's properties. UUID nodes have no marker and pass through unchanged.
+        let mut properties = self.properties.clone();
+        let id = properties
+            .as_object_mut()
+            .and_then(|o| o.remove(crate::symbolic::SYM_ID))
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| self.id.clone());
         Node {
-            id: self.id.clone(),
+            id,
             node_type: self.node_type.clone(),
             content: self.content.clone(),
             version: self.version,
             created_at: self.created_at,
             modified_at: self.modified_at,
-            properties: self.properties.clone(),
+            properties,
             mentions: vec![],
             mentioned_in: vec![],
             title: self.title.clone(),
@@ -92,6 +101,31 @@ pub struct SupabaseRelationship {
     pub in_node: String,
     pub out_node: String,
     pub relationship_type: String,
+    /// Edge properties. Carries `__sym_in`/`__sym_out` when an endpoint was a
+    /// symbolic id (e.g. a date-page parent) mapped to a UUID for the cloud's
+    /// foreign-key columns — see [`crate::symbolic`].
+    #[serde(default)]
+    pub properties: Value,
+}
+
+impl SupabaseRelationship {
+    /// Local parent id for this edge: the original symbolic id if one was carried
+    /// in `__sym_in`, else the (UUID) `in_node` column verbatim.
+    pub fn local_in(&self) -> &str {
+        self.properties
+            .get(crate::symbolic::SYM_IN)
+            .and_then(Value::as_str)
+            .unwrap_or(&self.in_node)
+    }
+
+    /// Local child id for this edge: the original symbolic id if one was carried
+    /// in `__sym_out`, else the (UUID) `out_node` column verbatim.
+    pub fn local_out(&self) -> &str {
+        self.properties
+            .get(crate::symbolic::SYM_OUT)
+            .and_then(Value::as_str)
+            .unwrap_or(&self.out_node)
+    }
 }
 
 /// A decoded, Core-shaped change ready for the apply closure. The Supabase
@@ -152,7 +186,9 @@ pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
         TABLE_NODES => match change.kind {
             ChangeKind::Insert | ChangeKind::Update => {
                 let node: SupabaseNode = parse_record(&change.record, "nodes")?;
-                Ok(Some(RemoteApply::NodeUpsert { node: Box::new(node) }))
+                Ok(Some(RemoteApply::NodeUpsert {
+                    node: Box::new(node),
+                }))
             }
             ChangeKind::Delete => {
                 let id = delete_id(&change.old_record, "nodes")?;
@@ -218,7 +254,12 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         apply: A,
         cancel: CancellationToken,
     ) -> Self {
-        Self { rx, echo, apply, cancel }
+        Self {
+            rx,
+            echo,
+            apply,
+            cancel,
+        }
     }
 
     pub async fn run(mut self) {
@@ -305,7 +346,9 @@ mod tests {
             "version": 4, "sync_seq": 9,
             "created_at": "2026-06-03T10:00:00Z", "modified_at": "2026-06-03T10:05:00Z"
         });
-        let apply = map_change(&node_change("INSERT", rec, Value::Null)).unwrap().unwrap();
+        let apply = map_change(&node_change("INSERT", rec, Value::Null))
+            .unwrap()
+            .unwrap();
         match &apply {
             RemoteApply::NodeUpsert { node } => {
                 let core = node.to_core_node();
@@ -326,8 +369,12 @@ mod tests {
     fn node_record_defaults_missing_optional_fields() {
         // Minimal row: required id/node_type/version, everything else defaulted.
         let rec = json!({ "id": "x", "node_type": "text", "version": 1 });
-        let apply = map_change(&node_change("UPDATE", rec, Value::Null)).unwrap().unwrap();
-        let RemoteApply::NodeUpsert { node } = &apply else { panic!("expected upsert") };
+        let apply = map_change(&node_change("UPDATE", rec, Value::Null))
+            .unwrap()
+            .unwrap();
+        let RemoteApply::NodeUpsert { node } = &apply else {
+            panic!("expected upsert")
+        };
         assert_eq!(node.lifecycle_status, "active");
         assert_eq!(node.content, "");
         assert_eq!(node.title, None);
@@ -346,7 +393,9 @@ mod tests {
     #[test]
     fn negative_sync_seq_is_dropped() {
         let rec = json!({ "id": "x", "node_type": "text", "version": 1, "sync_seq": -5 });
-        let apply = map_change(&node_change("INSERT", rec, Value::Null)).unwrap().unwrap();
+        let apply = map_change(&node_change("INSERT", rec, Value::Null))
+            .unwrap()
+            .unwrap();
         assert_eq!(apply.sync_seq(), None);
     }
 
@@ -356,7 +405,9 @@ mod tests {
         let mut ins = node_change("INSERT", rel.clone(), Value::Null);
         ins.table = "relationships".into();
         let apply = map_change(&ins).unwrap().unwrap();
-        assert!(matches!(&apply, RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of"));
+        assert!(
+            matches!(&apply, RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of")
+        );
 
         let mut del = node_change("DELETE", Value::Null, rel);
         del.table = "relationships".into();
@@ -397,7 +448,10 @@ mod tests {
         applied: Arc<Mutex<Vec<String>>>,
     }
     impl ApplySupabase for RecordingApply {
-        fn apply(&self, change: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        fn apply(
+            &self,
+            change: RemoteApply,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
             let applied = self.applied.clone();
             Box::pin(async move {
                 applied.lock().unwrap().push(change.id().to_string());
@@ -418,10 +472,13 @@ mod tests {
     async fn loop_applies_changes_and_records_local_write() {
         let echo = Arc::new(EchoGuard::new());
         let applied = Arc::new(Mutex::new(Vec::new()));
-        let apply = RecordingApply { applied: applied.clone() };
+        let apply = RecordingApply {
+            applied: applied.clone(),
+        };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let handle = tokio::spawn(SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone()).run());
+        let handle =
+            tokio::spawn(SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone()).run());
 
         tx.send(upsert_change("n1", 3)).await.unwrap();
         // drop tx → channel closes → loop returns after draining.
@@ -440,7 +497,9 @@ mod tests {
         // Pretend we just pushed n1@5 to cloud.
         echo.record_cloud_write("n1", 5);
         let applied = Arc::new(Mutex::new(Vec::new()));
-        let apply = RecordingApply { applied: applied.clone() };
+        let apply = RecordingApply {
+            applied: applied.clone(),
+        };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let handle = tokio::spawn(SupabaseApplyLoop::new(rx, echo, apply, cancel).run());

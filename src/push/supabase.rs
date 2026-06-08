@@ -40,6 +40,7 @@ use tracing::{debug, error, info, warn};
 use crate::conflict::{ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
+use crate::symbolic::{to_cloud_id, SYM_IN, SYM_OUT};
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
 ///
@@ -122,13 +123,26 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
         // direction the recursive RLS access walk expects. The id is derived
         // deterministically so re-pushes are idempotent (#105).
         "has_child" => {
-            let in_node = strip_thing(&rel.from_id);
-            let out_node = strip_thing(&rel.to_id);
+            let in_local = strip_thing(&rel.from_id);
+            let out_local = strip_thing(&rel.to_id);
+            // Symbolic endpoints (e.g. a date-page parent `2026-06-08`) can't go in
+            // the UUID `in_node`/`out_node` columns — map them to a deterministic
+            // UUID and carry the original in `properties` so pull restores it.
+            let in_node = to_cloud_id(in_local);
+            let out_node = to_cloud_id(out_local);
+            let mut properties = json!({});
+            if in_node != in_local {
+                properties[SYM_IN] = json!(in_local);
+            }
+            if out_node != out_local {
+                properties[SYM_OUT] = json!(out_local);
+            }
             Some(json!({
-                "id": edge_id(in_node, out_node, "has_child"),
+                "id": edge_id(&in_node, &out_node, "has_child"),
                 "in_node": in_node,
                 "out_node": out_node,
                 "relationship_type": "has_child",
+                "properties": properties,
             }))
         }
         // member_of is written by the atomic node insert; mentions/custom violate
@@ -504,18 +518,47 @@ mod tests {
 
     #[test]
     fn has_child_maps_parent_in_child_out() {
+        // UUID endpoints pass through unchanged (no symbolic translation).
+        let p = "11111111-1111-4111-8111-111111111111";
+        let c = "22222222-2222-4222-8222-222222222222";
         let edge = pushable_edge_row(&rel(
             "relationship:r1",
-            "node:parent",
-            "node:child",
+            &format!("node:{p}"),
+            &format!("node:{c}"),
             "has_child",
         ))
         .expect("has_child is pushable");
-        assert_eq!(edge["in_node"], "parent");
-        assert_eq!(edge["out_node"], "child");
+        assert_eq!(edge["in_node"], p);
+        assert_eq!(edge["out_node"], c);
         assert_eq!(edge["relationship_type"], "has_child");
         // #105: the edge carries a deterministic id so re-pushes are idempotent.
-        assert_eq!(edge["id"], edge_id("parent", "child", "has_child"));
+        assert_eq!(edge["id"], edge_id(p, c, "has_child"));
+        // No symbolic endpoints → no `__sym_*` markers.
+        assert!(edge["properties"].get(SYM_IN).is_none());
+        assert!(edge["properties"].get(SYM_OUT).is_none());
+    }
+
+    #[test]
+    fn has_child_with_symbolic_parent_maps_to_uuid_and_carries_marker() {
+        // A child typed on a date page: parent id `2026-06-08` (symbolic) can't go
+        // in the UUID `in_node` column — it's mapped to a deterministic UUID and
+        // the original is carried in `__sym_in` for the pull side to restore.
+        let child = "22222222-2222-4222-8222-222222222222";
+        let edge = pushable_edge_row(&rel(
+            "relationship:r1",
+            "node:2026-06-08",
+            &format!("node:{child}"),
+            "has_child",
+        ))
+        .expect("has_child is pushable");
+        let mapped_parent = to_cloud_id("2026-06-08");
+        assert_eq!(edge["in_node"], mapped_parent);
+        assert!(uuid::Uuid::parse_str(edge["in_node"].as_str().unwrap()).is_ok());
+        assert_eq!(edge["out_node"], child); // UUID child unchanged
+        assert_eq!(edge["properties"][SYM_IN], "2026-06-08");
+        assert!(edge["properties"].get(SYM_OUT).is_none());
+        // Edge id derives from the mapped (UUID) endpoints, so both daemons agree.
+        assert_eq!(edge["id"], edge_id(&mapped_parent, child, "has_child"));
     }
 
     #[test]

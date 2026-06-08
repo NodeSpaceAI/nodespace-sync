@@ -31,7 +31,7 @@ pub mod pb {
     tonic::include_proto!("nodespace.pro.v1");
 }
 
-use nodespace_daemon::nodespace::{CreateNodeRequest, GetNodeRequest};
+use nodespace_daemon::nodespace::{CreateNodeRequest, GetChildrenRequest, GetNodeRequest};
 use nodespace_daemon::NodeServiceClient;
 use pb::cloud_sync_service_client::CloudSyncServiceClient;
 use pb::sync_status_event::State as PbState;
@@ -111,12 +111,91 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
 
-    if propagated {
-        println!("✓ propagated to B: id={node_id}");
-        println!("\nALL OK — two-daemon propagation works through nodespaced-pro.");
+    if !propagated {
+        anyhow::bail!("B did not see node {node_id} within 15s (last error: {last_err:?})");
+    }
+    println!("✓ propagated to B: id={node_id}");
+
+    // 4. Date-page child (the real two-window case, #119). A child typed on
+    //    today's date page has a SYMBOLIC parent id (`YYYY-MM-DD`) that can't sit
+    //    in the cloud's UUID columns. The symbolic bridge maps it to a
+    //    deterministic UUID on push and restores it on pull, so the child must
+    //    land on B *under the same date page* — verified via GetChildren.
+    // A date-page id (`YYYY-MM-DD`) exercises the symbolic→UUID bridge. Use a
+    // per-run future date so repeated runs don't pile up on one cloud row (the
+    // real app uses *today*; any YYYY-MM-DD travels the identical code path).
+    let nonce_days = (chrono::Utc::now().timestamp_millis() % 9000 + 1000) as i64;
+    let today = (chrono::Utc::now() + chrono::Duration::days(nonce_days))
+        .format("%Y-%m-%d")
+        .to_string();
+    // Materialise the date page first — mirrors the desktop app, which opens (and
+    // persists) today's page on launch. A pushes the date-page node (mapped to a
+    // UUID via the symbolic bridge) + its member_of edge, so the child's has_child
+    // edge passes the relationships INSERT RLS check.
+    let _ = node_a
+        .create_node(CreateNodeRequest {
+            node_type: "date".into(),
+            content: today.clone(),
+            parent_id: String::new(),
+            properties: "{}".into(),
+            collection: String::new(),
+            lifecycle_status: String::new(),
+            id: today.clone(),
+            insert_after_node_id: String::new(),
+        })
+        .await
+        .context("A.CreateNode (date page)")?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let dmarker = format!("datepage-test-{}", chrono::Utc::now().timestamp_millis());
+    let dchild = node_a
+        .create_node(CreateNodeRequest {
+            node_type: "text".into(),
+            content: dmarker.clone(),
+            parent_id: today.clone(),
+            properties: "{}".into(),
+            collection: String::new(),
+            lifecycle_status: String::new(),
+            id: String::new(),
+            insert_after_node_id: String::new(),
+        })
+        .await
+        .context("A.CreateNode (date-page child)")?
+        .into_inner()
+        .node_id;
+    println!("✓ created date-page child on A: id={dchild} parent={today}");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut last = String::new();
+    let dprop = loop {
+        // The child must appear on B AND be parented under B's local date page.
+        match node_b
+            .get_children(GetChildrenRequest {
+                node_id: today.clone(),
+            })
+            .await
+        {
+            Ok(resp) => {
+                if resp.into_inner().nodes.iter().any(|n| n.content == dmarker) {
+                    break true;
+                }
+            }
+            Err(e) => last = e.message().to_string(),
+        }
+        if std::time::Instant::now() > deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+
+    if dprop {
+        println!("✓ propagated to B under date page {today}: child id={dchild}");
+        println!("\nALL OK — two-daemon propagation works, including date-page children (#119).");
         Ok(())
     } else {
-        anyhow::bail!("B did not see node {node_id} within 15s (last error: {last_err:?})");
+        anyhow::bail!(
+            "B did not see date-page child {dchild} under {today} within 20s (last error: {last:?})"
+        );
     }
 }
 
