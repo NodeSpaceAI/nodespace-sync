@@ -19,6 +19,7 @@ use tower::service_fn;
 
 use nodespace_daemon::nodespace::{
     create_node_request::Position, CreateNodeRequest, GetChildrenRequest, GetNodeRequest,
+    UpdateNodeRequest,
 };
 use nodespace_daemon::NodeServiceClient;
 
@@ -124,6 +125,50 @@ async fn main() -> Result<()> {
     }
     println!("✓ Enter-ordering works on the live demo: new node landed after the middle, not the top");
 
-    println!("\nLIVE DEMO OK — the two windows' daemons sync A→B and order inserts correctly.");
+    // 3. Rapid edits — the "trailing words don't sync" bug. Create a line, let it
+    //    settle in cloud, then fire 30 back-to-back edits and assert B gets the
+    //    COMPLETE final sentence (every word incl. the last).
+    let rid = a
+        .create_node(mk("r0", None, None))
+        .await?
+        .into_inner()
+        .node_id;
+    let s = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < s {
+        if let Ok(r) = b.get_node(GetNodeRequest { node_id: rid.clone() }).await {
+            if r.into_inner().node_data.map(|d| d.content).as_deref() == Some("r0") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let mut fin = String::from("r0");
+    for i in 1..30 {
+        fin = format!("{fin} r{i}");
+        a.update_node(UpdateNodeRequest {
+            node_id: rid.clone(),
+            version: None,
+            content: Some(fin.clone()),
+            ..Default::default()
+        })
+        .await?;
+    }
+    let dl = std::time::Instant::now() + Duration::from_secs(25);
+    let mut ok = false;
+    while std::time::Instant::now() < dl {
+        if let Ok(r) = b.get_node(GetNodeRequest { node_id: rid.clone() }).await {
+            if r.into_inner().node_data.map(|d| d.content).as_deref() == Some(fin.as_str()) {
+                ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if !ok {
+        anyhow::bail!("trailing-words BUG on live demo: B did not get the complete final sentence");
+    }
+    println!("✓ rapid edits: window-B's daemon received the COMPLETE final sentence (all words)");
+
+    println!("\nLIVE DEMO OK — the two windows' daemons sync A→B, order inserts, and keep trailing words.");
     Ok(())
 }
