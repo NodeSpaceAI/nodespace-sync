@@ -869,16 +869,16 @@ async fn apply_node_upsert(
             // written and any has_child onto it would fail.
             let is_virtual_date = existing.node_type == "date" && existing.content == existing.id;
 
-            // True-LWW stale-echo gate (consistent with the push side, #114): skip
-            // only when the cloud row is NOT newer than local by wall-clock
-            // `modified_at`. Gating on `version` was wrong for two-window sync —
-            // each daemon keeps its OWN version counter, so a peer's genuinely-newer
-            // edit (higher modified_at, but a lower number on its independent
-            // counter) was skipped and the window never converged ("edit vanished").
-            // Our own echo carries the exact modified_at we wrote (the push
-            // replicates it), so it still short-circuits here.
-            if !is_virtual_date && core.modified_at <= existing.modified_at {
-                debug!(node_id = %id, local_mod = %existing.modified_at, cloud_mod = %core.modified_at, cloud_version, "apply: skip stale/echo upsert (cloud not newer by modified_at)");
+            // Stale-echo gate: if local already reached/passed the incoming cloud
+            // version, this is a re-delivery / our own echo — applying it would
+            // re-bump local and desync OCC. Short-circuit. (NOTE: this is correct
+            // for the single-writer-per-node path. Two-window editing of the SAME
+            // node converges by LWW only when one side stays passive; a robust
+            // peer-converge needs the cloud modified_at replicated into the local
+            // row on apply, which requires a NodeUpdate.modified_at field in core —
+            // tracked as the two-window-convergence follow-up.)
+            if !is_virtual_date && existing.version >= cloud_version {
+                debug!(node_id = %id, local = existing.version, cloud = cloud_version, "apply: skip stale/echo upsert");
                 return Ok(());
             }
             match ns.update_node(id, existing.version, update()).await {
