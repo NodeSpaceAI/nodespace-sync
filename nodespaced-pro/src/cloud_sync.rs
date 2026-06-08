@@ -30,7 +30,7 @@ use nodespace_sync::pull::membership::{
     diff_membership, fetch_my_collections, is_suspicious_wholesale_loss,
 };
 use nodespace_sync::pull::realtime::RealtimeConfig;
-use nodespace_sync::pull::replay::replay_nodes_since;
+use nodespace_sync::pull::replay::{replay_nodes_since, replay_relationships_since};
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::push::supabase::PushNode;
@@ -325,6 +325,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
+            pending_edges: Arc::new(Mutex::new(Vec::new())),
         };
 
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
@@ -522,15 +523,60 @@ async fn run_reconnect_replay(
             // replayed again on the next reconnect, never silently skipped.
             let mut applied_up_to = cursor;
             let mut halted = false;
+            // Buffer has_child edges that race ahead of their nodes within this
+            // replay batch; each NodeUpsert drains the now-applicable ones so a
+            // freshly-started daemon's children aren't left orphaned (see
+            // apply_change / drain_pending_edges).
+            let pending_edges = Arc::new(Mutex::new(Vec::new()));
             for change in applies {
                 let seq = change.sync_seq();
-                if apply_change(ns, change).await.is_ok() {
+                if apply_change(ns, &pending_edges, change).await.is_ok() {
                     if let Some(s) = seq {
                         applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
                     }
                 } else {
                     halted = true;
                     break;
+                }
+            }
+            // Relationship replay (orphan-edge repair). The node replay above only
+            // restores node CONTENT via NodeUpsert — it never recreates the
+            // `has_child` EDGE. An edge dropped on the live Realtime channel is
+            // otherwise never re-pulled, leaving the child orphaned / invisible
+            // under its parent.
+            //
+            // Sweep the FULL edge set (from 0), NOT `sync_seq > cursor`: a warm
+            // daemon whose node cursor is already advanced would otherwise never
+            // re-pull the OLDER edges it missed — the orphaned children predate the
+            // cursor (low `sync_seq`), which is exactly the bug seen in the live
+            // two-window demo. `create_parent_edge` is idempotent so re-applying
+            // existing edges is a no-op, and the edge set is bounded. (A dedicated
+            // relationship cursor could make this incremental — a later optimization
+            // tracked with the #95 reconcile work.)
+            match replay_relationships_since(
+                &http,
+                &config.base_url,
+                &config.anon_key,
+                &config.schema,
+                jwt,
+                None,
+            )
+            .await
+            {
+                Ok((rel_applies, _)) => {
+                    let rn = rel_applies.len();
+                    for change in rel_applies {
+                        let _ = apply_change(ns, &pending_edges, change).await;
+                    }
+                    if rn > 0 {
+                        info!(
+                            edges = rn,
+                            "reconnect replay: re-swept relationships (orphan-edge repair)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "reconnect relationship replay failed — continuing with live sync")
                 }
             }
             // Persist unconditionally: `set_sync_cursor` is monotonic, so this also
@@ -648,8 +694,9 @@ async fn reconcile_membership(
             Ok((applies, _)) => {
                 let n = applies.len();
                 let mut all_applied = true;
+                let pending_edges = Arc::new(Mutex::new(Vec::new()));
                 for change in applies {
-                    if apply_change(ns, change).await.is_err() {
+                    if apply_change(ns, &pending_edges, change).await.is_err() {
                         all_applied = false;
                     }
                 }
@@ -748,6 +795,14 @@ async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> 
 struct DaemonApply {
     ns: Arc<NodeService>,
     sync_state: Arc<Mutex<SyncStateManager>>,
+    /// has_child edges whose endpoint node hadn't landed yet when the edge
+    /// arrived. The `nodes` and `relationships` realtime streams are independent,
+    /// so an edge can beat its node — `create_parent_edge` then fails and (before
+    /// this) the edge was dropped on the floor, leaving the child ORPHANED and
+    /// invisible under its parent (e.g. a date-page line typed in the other window
+    /// that never appears here). Buffered as `(child, parent)` and retried when
+    /// the missing node lands. Replaces the never-implemented T10 sweep.
+    pending_edges: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl ApplySupabase for DaemonApply {
@@ -757,11 +812,12 @@ impl ApplySupabase for DaemonApply {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
         let ns = self.ns.clone();
         let sync_state = self.sync_state.clone();
+        let pending_edges = self.pending_edges.clone();
         Box::pin(async move {
             // Steady-state apply: log-and-continue on failure rather than tearing
             // down the long-running subscription.
             let seq = change.sync_seq();
-            let applied = apply_change(&ns, change).await.is_ok();
+            let applied = apply_change(&ns, &pending_edges, change).await.is_ok();
             // Advance the cursor only on a SUCCESSFUL apply, so a failed live
             // change isn't skipped — the next reconnect replays from a cursor that
             // never passed it. In-memory only (monotonic via set_sync_cursor);
@@ -782,7 +838,11 @@ impl ApplySupabase for DaemonApply {
 /// unapplied row (a failed row is retried next reconnect, not skipped forever).
 /// Relationship-apply failures are logged but return `Ok` (they carry no
 /// `sync_seq`, and an edge can legitimately race ahead of its node rows).
-async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) -> Result<(), ()> {
+async fn apply_change(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    change: RemoteApply,
+) -> Result<(), ()> {
     match change {
         RemoteApply::NodeUpsert { node } => {
             let core = node.to_core_node();
@@ -790,6 +850,10 @@ async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) -> Result<(), 
                 error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                 return Err(());
             }
+            // The node just landed — retry any has_child edges that arrived ahead
+            // of it (referencing it as child OR parent) and were buffered, so an
+            // orphaned child finally attaches under its parent in this window.
+            drain_pending_edges(ns, pending_edges, &core.id).await;
         }
         RemoteApply::NodeDelete { id } => {
             if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
@@ -800,36 +864,18 @@ async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) -> Result<(), 
             }
         }
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
-            // in_node = parent, out_node = child. Insert the child after the
-            // parent's current last child (append at end) — preserves causal
-            // order and avoids the "lands at top" receive-side bug (#77).
             // local_in/local_out restore a symbolic endpoint (e.g. a date-page
             // parent `2026-06-08`) from the edge's `__sym_*` props, so the child
             // attaches under the local date page rather than its cloud UUID.
-            let parent = rel.local_in();
-            let child = rel.local_out();
-            let insert_after = match ns.get_children(parent).await {
-                Ok(children) => children
-                    .iter()
-                    .rfind(|c| c.id != *child)
-                    .map(|c| c.id.clone()),
-                Err(e) => {
-                    warn!(parent = %parent, error = %e, "apply: get_children failed; appending with no hint");
-                    None
-                }
-            };
-            // New core takes InsertPosition (not Option<&str>); None now means
-            // "append after last child" via End, which is the correct receive-side
-            // ordering (#77) — never insert at the beginning.
-            let position = match insert_after.as_deref() {
-                Some(sib) => InsertPosition::After(sib),
-                None => InsertPosition::End,
-            };
-            if let Err(e) = ns.create_parent_edge(child, parent, position).await {
-                // Node and relationship streams are independent — the edge can
-                // beat the node rows. A reconciliation sweep (T10) repairs
-                // persistent gaps; here we log and move on.
-                debug!(parent = %parent, child = %child, error = %e, "apply: create_parent_edge failed (node may not have landed yet)");
+            let parent = rel.local_in().to_string();
+            let child = rel.local_out().to_string();
+            if let Err(e) = apply_has_child(ns, &parent, &child).await {
+                // Node and relationship realtime streams are independent — the edge
+                // can beat its node rows. Buffer it and retry when the missing node
+                // lands (drain_pending_edges), instead of dropping it and leaving
+                // the child orphaned / invisible under its parent forever.
+                debug!(parent = %parent, child = %child, error = %e, "apply: create_parent_edge failed (node not landed yet) — buffering edge for retry");
+                pending_edges.lock().await.push((child, parent));
             }
         }
         // member_of is owned by the atomic node insert; mentions/custom and edge
@@ -837,6 +883,66 @@ async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) -> Result<(), 
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
     Ok(())
+}
+
+/// Attach `child` under `parent` via a has_child edge, appended after the parent's
+/// current last child — preserves causal order and avoids the "lands at top"
+/// receive-side bug (#77); never insert at the beginning.
+async fn apply_has_child(
+    ns: &Arc<NodeService>,
+    parent: &str,
+    child: &str,
+) -> Result<(), NodeServiceError> {
+    let insert_after = match ns.get_children(parent).await {
+        Ok(children) => children
+            .iter()
+            .rfind(|c| c.id != child)
+            .map(|c| c.id.clone()),
+        Err(e) => {
+            warn!(parent = %parent, error = %e, "apply: get_children failed; appending with no hint");
+            None
+        }
+    };
+    let position = match insert_after.as_deref() {
+        Some(sib) => InsertPosition::After(sib),
+        None => InsertPosition::End,
+    };
+    ns.create_parent_edge(child, parent, position).await
+}
+
+/// A node just landed — retry any buffered has_child edges that reference it (as
+/// child OR parent). An edge still not applicable (its *other* endpoint also
+/// hasn't landed) is re-buffered until that node arrives too.
+async fn drain_pending_edges(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    node_id: &str,
+) {
+    let ready: Vec<(String, String)> = {
+        let mut buf = pending_edges.lock().await;
+        if buf.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut rest = Vec::new();
+        for (child, parent) in buf.drain(..) {
+            if child == node_id || parent == node_id {
+                ready.push((child, parent));
+            } else {
+                rest.push((child, parent));
+            }
+        }
+        *buf = rest;
+        ready
+    };
+    for (child, parent) in ready {
+        if let Err(e) = apply_has_child(ns, &parent, &child).await {
+            debug!(parent = %parent, child = %child, error = %e, "apply: buffered edge still not applicable — re-buffering");
+            pending_edges.lock().await.push((child, parent));
+        } else {
+            debug!(parent = %parent, child = %child, "apply: attached buffered has_child edge after node landed");
+        }
+    }
 }
 
 /// Apply a node Upsert with a single retry on the narrow race between `get_node`

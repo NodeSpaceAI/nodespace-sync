@@ -106,6 +106,10 @@ pub struct SupabaseRelationship {
     /// foreign-key columns — see [`crate::symbolic`].
     #[serde(default)]
     pub properties: Value,
+    /// Server-assigned monotonic cursor (T1 `sync_seq`), used by the relationship
+    /// replay to page and advance independent of the node cursor.
+    #[serde(default)]
+    pub sync_seq: i64,
 }
 
 impl SupabaseRelationship {

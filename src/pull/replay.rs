@@ -104,6 +104,71 @@ pub async fn replay_nodes_since(
     Ok((applies, cur))
 }
 
+/// Fetch + map the relationship replay: every `relationships` row with
+/// `sync_seq > cursor`, RLS-gated as the acting user, in `sync_seq` order, paged
+/// to completion, as [`RemoteApply::RelUpsert`]s plus the max `sync_seq`.
+///
+/// **Why this exists.** The node replay above re-pulls `nodes` rows, but a
+/// `NodeUpsert` only restores a node's *content* — it does NOT recreate the
+/// `has_child` edge that attaches it to its parent. The edge lives in the
+/// `relationships` table and is otherwise only ever delivered over the live
+/// Realtime channel; if that event is dropped or races its node (and is skipped),
+/// nothing ever re-pulls it and the child stays orphaned / invisible under its
+/// parent in this window. This sweep closes that gap on every reconnect. The
+/// caller applies the edges through the same orphan-edge buffer as the live path,
+/// and `create_parent_edge` is idempotent, so re-applying an edge already present
+/// is a no-op.
+pub async fn replay_relationships_since(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    cursor: Option<u64>,
+) -> Result<(Vec<RemoteApply>, Option<u64>)> {
+    let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
+    let mut applies = Vec::new();
+    let mut cur = cursor;
+    loop {
+        let mut params = since_query(cur);
+        params.push(("limit".to_string(), PAGE_SIZE.to_string()));
+        let resp = http
+            .get(&url)
+            .query(&params)
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("replay GET relationships")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST relationship replay failed: HTTP {status}: {body}");
+        }
+        let rels: Vec<crate::pull::supabase::SupabaseRelationship> =
+            serde_json::from_str(&body).context("decode replay relationships batch")?;
+        let got = rels.len();
+        let page_max = rels
+            .iter()
+            .filter(|r| r.sync_seq >= 0)
+            .map(|r| r.sync_seq as u64)
+            .max();
+        applies.extend(
+            rels.into_iter()
+                .map(|rel| RemoteApply::RelUpsert { rel: Box::new(rel) }),
+        );
+        match page_max {
+            Some(mx) if Some(mx) != cur => cur = Some(mx),
+            _ => break,
+        }
+        if got < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok((applies, cur))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -42,7 +42,15 @@ export NODESPACED_PRO_SUPABASE_URL="$URL" NODESPACED_PRO_ANON_KEY="$ANON" \
        NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLL" \
        NODESPACED_PRO_ACCESS_TOKEN="$JWT" RUST_LOG=info
 
-rm -rf /tmp/ns-demo-a /tmp/ns-demo-b "$SOCK_A" "$SOCK_B"
+# Wipe the daemon DBs, the per-app DBs, AND the per-user sync-state cursors.
+# The cursor lives at ~/.nodespace/sync-state-<user>.json — OUTSIDE the daemon DB
+# dir — so wiping only /tmp left a stale advanced cursor against an empty DB: the
+# daemon thought it was caught up and never re-pulled the date page, leaving it a
+# *virtual* (unpersisted) node that has_child edges can't attach to → typed lines
+# never appear in the other window. Wipe all three so each launch is truly fresh.
+rm -rf /tmp/ns-demo-a /tmp/ns-demo-b "$SOCK_A" "$SOCK_B" \
+       "$HOME/.nodespace/sync-state-demo-a.json" "$HOME/.nodespace/sync-state-demo-b.json" \
+       "$HOME/.nodespace/database/demo-a" "$HOME/.nodespace/database/demo-b"
 # --- two daemons over UDS (the app dials NODESPACED_SOCKET) ---
 NODESPACED_SOCKET="$SOCK_A" NODESPACED_DB_PATH=/tmp/ns-demo-a/db \
   "$DAEMON" --user-id demo-a --auto-signin >/tmp/ns-demo-a.log 2>&1 &
