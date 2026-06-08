@@ -2,7 +2,7 @@
 //!
 //! ## Composition
 //!
-//! - `SurrealStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
+//! - `SqliteStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
 //! - `nodespace_core::NodeService` over the store
 //! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`
 //!   (embeddings disabled)
@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nodespace_core::{NodeService as CoreNodeService, SurrealStore};
+use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
 use nodespace_daemon::{NodeServiceImpl, NodeServiceServer};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -230,9 +230,9 @@ async fn main() -> Result<()> {
 
     // --- Local services ---------------------------------------------
     let mut store = Arc::new(
-        SurrealStore::new(db_path.clone())
+        SqliteStore::new(db_path.clone())
             .await
-            .context("init SurrealStore")?,
+            .context("init SqliteStore")?,
     );
     let node_service = Arc::new(
         CoreNodeService::new(&mut store)

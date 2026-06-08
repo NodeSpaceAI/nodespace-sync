@@ -31,7 +31,9 @@ pub mod pb {
     tonic::include_proto!("nodespace.pro.v1");
 }
 
-use nodespace_daemon::nodespace::{CreateNodeRequest, GetChildrenRequest, GetNodeRequest};
+use nodespace_daemon::nodespace::{
+    create_node_request::Position, CreateNodeRequest, GetChildrenRequest, GetNodeRequest,
+};
 use nodespace_daemon::NodeServiceClient;
 use pb::cloud_sync_service_client::CloudSyncServiceClient;
 use pb::sync_status_event::State as PbState;
@@ -72,12 +74,12 @@ async fn main() -> Result<()> {
         .create_node(CreateNodeRequest {
             node_type: "text".into(),
             content: marker.clone(),
-            parent_id: String::new(),
+            parent_id: None,
             properties: "{}".into(),
-            collection: String::new(),
-            lifecycle_status: String::new(),
-            id: String::new(),
-            insert_after_node_id: String::new(),
+            collection: None,
+            lifecycle_status: None,
+            id: None,
+            position: None,
         })
         .await
         .context("A.CreateNode")?
@@ -136,12 +138,12 @@ async fn main() -> Result<()> {
         .create_node(CreateNodeRequest {
             node_type: "date".into(),
             content: today.clone(),
-            parent_id: String::new(),
+            parent_id: None,
             properties: "{}".into(),
-            collection: String::new(),
-            lifecycle_status: String::new(),
-            id: today.clone(),
-            insert_after_node_id: String::new(),
+            collection: None,
+            lifecycle_status: None,
+            id: Some(today.clone()),
+            position: None,
         })
         .await
         .context("A.CreateNode (date page)")?;
@@ -152,12 +154,12 @@ async fn main() -> Result<()> {
         .create_node(CreateNodeRequest {
             node_type: "text".into(),
             content: dmarker.clone(),
-            parent_id: today.clone(),
+            parent_id: Some(today.clone()),
             properties: "{}".into(),
-            collection: String::new(),
-            lifecycle_status: String::new(),
-            id: String::new(),
-            insert_after_node_id: String::new(),
+            collection: None,
+            lifecycle_status: None,
+            id: None,
+            position: None,
         })
         .await
         .context("A.CreateNode (date-page child)")?
@@ -188,15 +190,74 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
 
-    if dprop {
-        println!("✓ propagated to B under date page {today}: child id={dchild}");
-        println!("\nALL OK — two-daemon propagation works, including date-page children (#119).");
-        Ok(())
-    } else {
+    if !dprop {
         anyhow::bail!(
             "B did not see date-page child {dchild} under {today} within 20s (last error: {last:?})"
         );
     }
+    println!("✓ propagated to B under date page {today}: child id={dchild}");
+
+    // 5. Insert ORDERING (the "Enter jumps to line 1" bug). Pressing Enter on a
+    //    middle line makes the desktop app send position = After(<that line>).
+    //    The daemon must place the new node directly AFTER that sibling. If the
+    //    daemon doesn't understand the position field (the proto skew that caused
+    //    the bug), the node defaults to the FIRST position (the top). Create three
+    //    siblings, insert a fourth after the middle one, and assert index == 2.
+    let mk = |content: &str, parent: Option<String>, pos: Option<Position>| CreateNodeRequest {
+        node_type: "text".into(),
+        content: content.into(),
+        parent_id: parent,
+        properties: "{}".into(),
+        collection: None,
+        lifecycle_status: None,
+        id: None,
+        position: pos,
+    };
+    let oparent = node_a
+        .create_node(mk("order-parent", None, None))
+        .await?
+        .into_inner()
+        .node_id;
+    let mut sibs = Vec::new();
+    for i in 0..3 {
+        sibs.push(
+            node_a
+                .create_node(mk(&format!("sib-{i}"), Some(oparent.clone()), None))
+                .await?
+                .into_inner()
+                .node_id,
+        );
+    }
+    // Enter on the middle line → insert after sib-1.
+    let _ = node_a
+        .create_node(mk(
+            "inserted-after-middle",
+            Some(oparent.clone()),
+            Some(Position::After(sibs[1].clone())),
+        ))
+        .await?;
+    let order: Vec<String> = node_a
+        .get_children(GetChildrenRequest {
+            node_id: oparent.clone(),
+        })
+        .await?
+        .into_inner()
+        .nodes
+        .iter()
+        .map(|n| n.content.clone())
+        .collect();
+    let idx = order.iter().position(|c| c == "inserted-after-middle");
+    println!("  sibling order after insert-after-middle: {order:?}");
+    if idx == Some(2) {
+        println!("✓ ordering OK: new node landed directly after the middle sibling (index 2), not at the top");
+    } else {
+        anyhow::bail!(
+            "ordering BUG (Enter→line 1): inserted node at index {idx:?}, expected 2. order={order:?}"
+        );
+    }
+
+    println!("\nALL OK — two-daemon propagation (incl. date-page children, #119) AND insert ordering (#77) work.");
+    Ok(())
 }
 
 /// Subscribe to `WatchSyncStatus`, return when the state reaches

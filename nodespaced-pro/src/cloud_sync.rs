@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use nodespace_core::{NodeService, NodeServiceError, NodeUpdate};
+use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
@@ -812,10 +812,14 @@ async fn apply_change(ns: &Arc<NodeService>, change: RemoteApply) -> Result<(), 
                     None
                 }
             };
-            if let Err(e) = ns
-                .create_parent_edge(child, parent, insert_after.as_deref())
-                .await
-            {
+            // New core takes InsertPosition (not Option<&str>); None now means
+            // "append after last child" via End, which is the correct receive-side
+            // ordering (#77) — never insert at the beginning.
+            let position = match insert_after.as_deref() {
+                Some(sib) => InsertPosition::After(sib),
+                None => InsertPosition::End,
+            };
+            if let Err(e) = ns.create_parent_edge(child, parent, position).await {
                 // Node and relationship streams are independent — the edge can
                 // beat the node rows. A reconciliation sweep (T10) repairs
                 // persistent gaps; here we log and move on.
@@ -1228,11 +1232,11 @@ mod tests {
     /// local is a vacuous success (no-op), never an error.
     #[tokio::test]
     async fn drop_collection_subtree_removes_tree_and_reports_success() {
-        use nodespace_core::{Node, SurrealStore};
+        use nodespace_core::{Node, SqliteStore};
 
         let dir = tempfile::tempdir().unwrap();
         let mut store = Arc::new(
-            SurrealStore::new(dir.path().join("db"))
+            SqliteStore::new(dir.path().join("db"))
                 .await
                 .map_err(|e| e.to_string())
                 .unwrap(),
