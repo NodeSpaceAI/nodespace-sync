@@ -152,6 +152,11 @@ pub fn classify_insert(status: u16, body: &str, written_version: i64) -> Result<
 /// constraint.
 pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
 
+/// Namespace for deriving a deterministic `member_of` edge id (UUIDv5) so
+/// re-ensuring membership is idempotent. Stable forever.
+const MEMBER_OF_ID_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x6d65_6d62_6572_5f6f_665f_6e73_5f76_3501);
+
 /// Does the response indicate a unique / primary-key violation (`23505`)?
 /// PostgREST surfaces it as HTTP 409 with the SQLSTATE in the JSON `code`.
 pub fn is_unique_violation(status: u16, body: &str) -> bool {
@@ -341,12 +346,50 @@ impl PostgrestWriter {
             .context("rpc insert_node_with_member_of")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
+        // The node already exists in cloud (a re-push, or a leftover row from an
+        // earlier run — e.g. today's date page). The atomic RPC is all-or-nothing,
+        // so its member_of edge may be MISSING for such a row, which makes every
+        // has_child edge onto it RLS-reject and its children never nest. Ensure the
+        // membership edge idempotently and report success — the node IS present.
+        if is_unique_violation(status, &body) {
+            self.ensure_member_of(jwt, id, collection_id).await?;
+            self.echo
+                .record_cloud_write(id, cloud_version_for_echo(version, id));
+            return Ok(WriteOutcome::Applied {
+                cloud_version: version,
+            });
+        }
         let outcome = classify_insert(status, &body, version)?;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
             self.echo
                 .record_cloud_write(id, cloud_version_for_echo(version, id));
         }
         Ok(outcome)
+    }
+
+    /// Idempotently ensure a `member_of(collection → node)` edge exists. Uses a
+    /// deterministic edge id so a re-run collides on the PK (a benign 23505 the
+    /// edge classifier treats as success). Needed when a node already exists in
+    /// cloud without its membership edge — otherwise its children's has_child
+    /// edges RLS-reject.
+    pub async fn ensure_member_of(
+        &self,
+        jwt: &str,
+        node_id: &str,
+        collection_id: &str,
+    ) -> Result<WriteOutcome> {
+        let id = uuid::Uuid::new_v5(
+            &MEMBER_OF_ID_NAMESPACE,
+            format!("{collection_id}:{node_id}:member_of").as_bytes(),
+        )
+        .to_string();
+        let edge = serde_json::json!({
+            "id": id,
+            "in_node": collection_id,
+            "out_node": node_id,
+            "relationship_type": "member_of",
+        });
+        self.insert_relationship(jwt, &edge).await
     }
 
     /// INSERT a relationship edge (`has_child` / `member_of`). `42501` →

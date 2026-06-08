@@ -326,7 +326,60 @@ async fn main() -> Result<()> {
         );
     }
 
-    println!("\nALL OK — propagation (#119) + ordering (#77) + rapid-edit completeness (trailing words) all work.");
+    // 7. Create-race (the "typing into a freshly-created line doesn't sync" bug).
+    //    Create a node and IMMEDIATELY fire rapid edits with NO settle wait — the
+    //    version races past 1 before the create push runs, so it takes the UPDATE
+    //    path and the node is never inserted. The cloud-absent re-insert must
+    //    recover it so the line still syncs.
+    let race_id = node_a
+        .create_node(mk("c0", None, None))
+        .await?
+        .into_inner()
+        .node_id;
+    let mut rc = String::from("c0");
+    for i in 1..25 {
+        rc = format!("{rc} c{i}");
+        node_a
+            .update_node(UpdateNodeRequest {
+                node_id: race_id.clone(),
+                version: None,
+                content: Some(rc.clone()),
+                ..Default::default()
+            })
+            .await
+            .context("A.UpdateNode (create-race)")?;
+    }
+    println!("✓ created + immediately fired 24 edits (no settle) — the create-race");
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    let mut rgot = String::new();
+    let race_ok = loop {
+        if let Ok(r) = node_b
+            .get_node(GetNodeRequest {
+                node_id: race_id.clone(),
+            })
+            .await
+        {
+            if let Some(d) = r.into_inner().node_data {
+                rgot = d.content;
+                if rgot == rc {
+                    break true;
+                }
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    if race_ok {
+        println!("✓ create-race recovered: B received the freshly-created line's full content");
+    } else {
+        anyhow::bail!("create-race BUG: B never got the freshly-created line. got={rgot:?}");
+    }
+
+    println!(
+        "\nALL OK — propagation (#119) + ordering (#77) + trailing-words + create-race all work."
+    );
     Ok(())
 }
 

@@ -459,7 +459,13 @@ fn build_fetch(
             } else {
                 Some(node.version - 1)
             };
-            let collection_id = expected.is_none().then(|| collection.clone());
+            // Always carry the collection (not only on first push). On an UPDATE
+            // that finds the cloud row ABSENT — the create-race: a node typed into
+            // fast bumps its local version past 1 before its create event's push
+            // ran, so it takes the UPDATE path and was never inserted — the
+            // conflict path re-inserts it atomically with member_of, and needs the
+            // collection to do so.
+            let collection_id = Some(collection.clone());
             // Local parent (its has_child parent) for structural-conflict detection.
             let local_parent_id = ns.get_parent(&node_id).await.ok().flatten().map(|p| p.id);
             Ok(Some(PushNode {

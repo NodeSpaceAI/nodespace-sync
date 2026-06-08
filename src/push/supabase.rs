@@ -339,7 +339,41 @@ where
         let cloud = match self.writer.probe_node(&self.token(), id).await {
             Ok(Some(p)) => p,
             Ok(None) => {
-                warn!(node_id = id, "supabase push conflict: cloud row gone (deleted) — local edit lost; Recovered Items is T18");
+                // Cloud row ABSENT on an UPDATE. The dominant cause is the
+                // create-race: the node was created and then typed into fast, so
+                // its local version bumped past 1 before its create event was
+                // pushed — build_fetch then read version>1, took the UPDATE path,
+                // and the node was never inserted at all (so typing into a freshly
+                // created line never syncs). Recover by inserting it now (atomic
+                // node + member_of). A genuine cloud deletion also lands here;
+                // re-inserting our live local node is the right call until T18's
+                // Recovered-Items surface can distinguish the two.
+                if let Some(collection) = push.collection_id.as_deref() {
+                    match self
+                        .writer
+                        .insert_node_with_member_of(
+                            &self.token(),
+                            &push.row,
+                            collection,
+                            push.version,
+                        )
+                        .await
+                    {
+                        Ok(WriteOutcome::Applied { cloud_version }) => debug!(
+                            node_id = id,
+                            cloud_version,
+                            "supabase push: re-inserted node after cloud-absent (create race)"
+                        ),
+                        Ok(WriteOutcome::NotApplied) => {
+                            warn!(node_id = id, "supabase push: re-insert RLS-rejected")
+                        }
+                        Err(e) => {
+                            error!(error = %e, node_id = id, "supabase push: re-insert after cloud-absent errored")
+                        }
+                    }
+                } else {
+                    warn!(node_id = id, "supabase push conflict: cloud row gone and no collection — local edit lost (T18)");
+                }
                 return;
             }
             Err(e) => {
