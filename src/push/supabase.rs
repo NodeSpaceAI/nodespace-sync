@@ -365,12 +365,46 @@ where
             &cloud_info,
             cloud_version_for_echo(base, id),
         ) {
-            ResolutionOutcome::NoConflict => warn!(
-                node_id = id,
-                base,
-                cloud_version = cloud.version,
-                "supabase push: update rejected with no version conflict (RLS?)"
-            ),
+            ResolutionOutcome::NoConflict => {
+                // Single-writer catch-up (the "trailing words don't sync" bug).
+                // Our OCC base = local.version-1 overshot cloud because rapid
+                // keystrokes bumped the local version many times between network
+                // round-trips, so cloud fell behind and every UPDATE missed (0
+                // rows). NoConflict means cloud holds OUR OWN earlier write (not a
+                // foreign edit), so re-push the LATEST content onto cloud's actual
+                // version — cloud catches up to local in one write. Without this,
+                // cloud freezes at the last-matched version and all later edits are
+                // permanently dropped (each retry reads an even-higher local
+                // version, so the base only overshoots further).
+                if cloud.version < base {
+                    match self
+                        .writer
+                        .update_node(&self.token(), id, &push.row, cloud.version, push.version)
+                        .await
+                    {
+                        Ok(WriteOutcome::Applied { cloud_version }) => debug!(
+                            node_id = id,
+                            cloud_version,
+                            from = cloud.version,
+                            "supabase push: caught cloud up to local after rapid edits"
+                        ),
+                        Ok(WriteOutcome::NotApplied) => debug!(
+                            node_id = id,
+                            "supabase push: catch-up still 0 rows (cloud moved) — next event/sweep"
+                        ),
+                        Err(e) => {
+                            error!(error = %e, node_id = id, "supabase push: catch-up re-push errored")
+                        }
+                    }
+                } else {
+                    warn!(
+                        node_id = id,
+                        base,
+                        cloud_version = cloud.version,
+                        "supabase push: update rejected with no version conflict (RLS?)"
+                    );
+                }
+            }
             ResolutionOutcome::PushMerged { target_version } => {
                 // Local won the tie-break (≥ cloud modified_at). Re-push the local
                 // patch rebased onto the current cloud version. NOTE: this carries

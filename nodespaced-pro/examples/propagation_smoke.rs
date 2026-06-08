@@ -33,6 +33,7 @@ pub mod pb {
 
 use nodespace_daemon::nodespace::{
     create_node_request::Position, CreateNodeRequest, GetChildrenRequest, GetNodeRequest,
+    UpdateNodeRequest,
 };
 use nodespace_daemon::NodeServiceClient;
 use pb::cloud_sync_service_client::CloudSyncServiceClient;
@@ -256,7 +257,76 @@ async fn main() -> Result<()> {
         );
     }
 
-    println!("\nALL OK — two-daemon propagation (incl. date-page children, #119) AND insert ordering (#77) work.");
+    // 6. Rapid edits (the "trailing words don't sync" bug). Typing a long sentence
+    //    fast bumps the local version many times between network round-trips, so the
+    //    OCC base (local.version-1) overshoots cloud and every UPDATE misses unless
+    //    the push catches cloud up. Update one node 30× back-to-back (no sleep),
+    //    then assert B receives the FINAL content — every word, including the last.
+    let rapid_id = node_a
+        .create_node(mk("w0", None, None))
+        .await?
+        .into_inner()
+        .node_id;
+    // Let the node land in cloud first (mirrors a user creating a line, then
+    // typing into it — the create isn't racing the edits).
+    let cdl = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < cdl {
+        if let Ok(r) = node_b
+            .get_node(GetNodeRequest {
+                node_id: rapid_id.clone(),
+            })
+            .await
+        {
+            if r.into_inner().node_data.map(|d| d.content).as_deref() == Some("w0") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let mut final_content = String::from("w0");
+    for i in 1..30 {
+        final_content = format!("{final_content} w{i}");
+        node_a
+            .update_node(UpdateNodeRequest {
+                node_id: rapid_id.clone(),
+                version: None, // auto-fetch current — mirrors the editor's rapid writes
+                content: Some(final_content.clone()),
+                ..Default::default()
+            })
+            .await
+            .context("A.UpdateNode (rapid)")?;
+    }
+    println!("✓ fired 30 rapid edits on A; final ends with \"...w29\"");
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    let mut got = String::new();
+    let rapid_ok = loop {
+        if let Ok(r) = node_b
+            .get_node(GetNodeRequest {
+                node_id: rapid_id.clone(),
+            })
+            .await
+        {
+            if let Some(d) = r.into_inner().node_data {
+                got = d.content;
+                if got == final_content {
+                    break true;
+                }
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    if rapid_ok {
+        println!("✓ B received the COMPLETE final sentence (all 30 words incl. the last)");
+    } else {
+        anyhow::bail!(
+            "trailing-words BUG: B's content is truncated.\n  expected last word: w29\n  got: {got:?}"
+        );
+    }
+
+    println!("\nALL OK — propagation (#119) + ordering (#77) + rapid-edit completeness (trailing words) all work.");
     Ok(())
 }
 

@@ -53,6 +53,8 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+tower = "0.4"
+hyper-util = "0.1"
 
 [build-dependencies]
 tonic-build = "0.12"
