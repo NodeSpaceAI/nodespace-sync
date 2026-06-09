@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
-use nodespace_core::{Node, NodeService, NodeUpdate, SurrealStore};
+use nodespace_core::{Node, NodeService, NodeUpdate, SqliteStore};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::realtime::RealtimeConfig;
@@ -128,10 +128,10 @@ async fn spawn_device(
 ) -> Result<Device> {
     let dir = tempfile::tempdir().context("tempdir")?;
     let mut store = Arc::new(
-        SurrealStore::new(dir.path().join("db"))
+        SqliteStore::new(dir.path().join("db"))
             .await
             .map_err(|e| anyhow!(e.to_string()))
-            .context("init SurrealStore")?,
+            .context("init SqliteStore")?,
     );
     let user_ns = Arc::new(
         NodeService::new(&mut store)

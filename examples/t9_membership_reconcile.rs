@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use nodespace_core::{NodeService, SurrealStore};
+use nodespace_core::{NodeService, SqliteStore};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::membership::{diff_membership, fetch_my_collections};
@@ -100,7 +100,7 @@ async fn main() -> Result<()> {
     // --- 2. Fresh device: known = [] ⇒ everything is gained ⇒ replay catches up ---
     let dir = tempfile::tempdir().context("tempdir")?;
     let mut store = Arc::new(
-        SurrealStore::new(dir.path().join("db"))
+        SqliteStore::new(dir.path().join("db"))
             .await
             .map_err(|e| anyhow!(e.to_string()))?,
     );

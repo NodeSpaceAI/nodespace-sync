@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use nodespace_core::{NodeService, SurrealStore};
+use nodespace_core::{NodeService, SqliteStore};
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::RemoteApply;
@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
     // A local "device" that is OFFLINE — no live sync running.
     let dir = tempfile::tempdir().context("tempdir")?;
     let mut store = Arc::new(
-        SurrealStore::new(dir.path().join("db"))
+        SqliteStore::new(dir.path().join("db"))
             .await
             .map_err(|e| anyhow!(e.to_string()))?,
     );

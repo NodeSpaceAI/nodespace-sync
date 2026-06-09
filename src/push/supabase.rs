@@ -40,6 +40,7 @@ use tracing::{debug, error, info, warn};
 use crate::conflict::{ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
+use crate::symbolic::{to_cloud_id, SYM_IN, SYM_OUT};
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
 ///
@@ -122,13 +123,26 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
         // direction the recursive RLS access walk expects. The id is derived
         // deterministically so re-pushes are idempotent (#105).
         "has_child" => {
-            let in_node = strip_thing(&rel.from_id);
-            let out_node = strip_thing(&rel.to_id);
+            let in_local = strip_thing(&rel.from_id);
+            let out_local = strip_thing(&rel.to_id);
+            // Symbolic endpoints (e.g. a date-page parent `2026-06-08`) can't go in
+            // the UUID `in_node`/`out_node` columns — map them to a deterministic
+            // UUID and carry the original in `properties` so pull restores it.
+            let in_node = to_cloud_id(in_local);
+            let out_node = to_cloud_id(out_local);
+            let mut properties = json!({});
+            if in_node != in_local {
+                properties[SYM_IN] = json!(in_local);
+            }
+            if out_node != out_local {
+                properties[SYM_OUT] = json!(out_local);
+            }
             Some(json!({
-                "id": edge_id(in_node, out_node, "has_child"),
+                "id": edge_id(&in_node, &out_node, "has_child"),
                 "in_node": in_node,
                 "out_node": out_node,
                 "relationship_type": "has_child",
+                "properties": properties,
             }))
         }
         // member_of is written by the atomic node insert; mentions/custom violate
@@ -325,7 +339,41 @@ where
         let cloud = match self.writer.probe_node(&self.token(), id).await {
             Ok(Some(p)) => p,
             Ok(None) => {
-                warn!(node_id = id, "supabase push conflict: cloud row gone (deleted) — local edit lost; Recovered Items is T18");
+                // Cloud row ABSENT on an UPDATE. The dominant cause is the
+                // create-race: the node was created and then typed into fast, so
+                // its local version bumped past 1 before its create event was
+                // pushed — build_fetch then read version>1, took the UPDATE path,
+                // and the node was never inserted at all (so typing into a freshly
+                // created line never syncs). Recover by inserting it now (atomic
+                // node + member_of). A genuine cloud deletion also lands here;
+                // re-inserting our live local node is the right call until T18's
+                // Recovered-Items surface can distinguish the two.
+                if let Some(collection) = push.collection_id.as_deref() {
+                    match self
+                        .writer
+                        .insert_node_with_member_of(
+                            &self.token(),
+                            &push.row,
+                            collection,
+                            push.version,
+                        )
+                        .await
+                    {
+                        Ok(WriteOutcome::Applied { cloud_version }) => debug!(
+                            node_id = id,
+                            cloud_version,
+                            "supabase push: re-inserted node after cloud-absent (create race)"
+                        ),
+                        Ok(WriteOutcome::NotApplied) => {
+                            warn!(node_id = id, "supabase push: re-insert RLS-rejected")
+                        }
+                        Err(e) => {
+                            error!(error = %e, node_id = id, "supabase push: re-insert after cloud-absent errored")
+                        }
+                    }
+                } else {
+                    warn!(node_id = id, "supabase push conflict: cloud row gone and no collection — local edit lost (T18)");
+                }
                 return;
             }
             Err(e) => {
@@ -351,12 +399,46 @@ where
             &cloud_info,
             cloud_version_for_echo(base, id),
         ) {
-            ResolutionOutcome::NoConflict => warn!(
-                node_id = id,
-                base,
-                cloud_version = cloud.version,
-                "supabase push: update rejected with no version conflict (RLS?)"
-            ),
+            ResolutionOutcome::NoConflict => {
+                // Single-writer catch-up (the "trailing words don't sync" bug).
+                // Our OCC base = local.version-1 overshot cloud because rapid
+                // keystrokes bumped the local version many times between network
+                // round-trips, so cloud fell behind and every UPDATE missed (0
+                // rows). NoConflict means cloud holds OUR OWN earlier write (not a
+                // foreign edit), so re-push the LATEST content onto cloud's actual
+                // version — cloud catches up to local in one write. Without this,
+                // cloud freezes at the last-matched version and all later edits are
+                // permanently dropped (each retry reads an even-higher local
+                // version, so the base only overshoots further).
+                if cloud.version < base {
+                    match self
+                        .writer
+                        .update_node(&self.token(), id, &push.row, cloud.version, push.version)
+                        .await
+                    {
+                        Ok(WriteOutcome::Applied { cloud_version }) => debug!(
+                            node_id = id,
+                            cloud_version,
+                            from = cloud.version,
+                            "supabase push: caught cloud up to local after rapid edits"
+                        ),
+                        Ok(WriteOutcome::NotApplied) => debug!(
+                            node_id = id,
+                            "supabase push: catch-up still 0 rows (cloud moved) — next event/sweep"
+                        ),
+                        Err(e) => {
+                            error!(error = %e, node_id = id, "supabase push: catch-up re-push errored")
+                        }
+                    }
+                } else {
+                    warn!(
+                        node_id = id,
+                        base,
+                        cloud_version = cloud.version,
+                        "supabase push: update rejected with no version conflict (RLS?)"
+                    );
+                }
+            }
             ResolutionOutcome::PushMerged { target_version } => {
                 // Local won the tie-break (≥ cloud modified_at). Re-push the local
                 // patch rebased onto the current cloud version. NOTE: this carries
@@ -504,18 +586,47 @@ mod tests {
 
     #[test]
     fn has_child_maps_parent_in_child_out() {
+        // UUID endpoints pass through unchanged (no symbolic translation).
+        let p = "11111111-1111-4111-8111-111111111111";
+        let c = "22222222-2222-4222-8222-222222222222";
         let edge = pushable_edge_row(&rel(
             "relationship:r1",
-            "node:parent",
-            "node:child",
+            &format!("node:{p}"),
+            &format!("node:{c}"),
             "has_child",
         ))
         .expect("has_child is pushable");
-        assert_eq!(edge["in_node"], "parent");
-        assert_eq!(edge["out_node"], "child");
+        assert_eq!(edge["in_node"], p);
+        assert_eq!(edge["out_node"], c);
         assert_eq!(edge["relationship_type"], "has_child");
         // #105: the edge carries a deterministic id so re-pushes are idempotent.
-        assert_eq!(edge["id"], edge_id("parent", "child", "has_child"));
+        assert_eq!(edge["id"], edge_id(p, c, "has_child"));
+        // No symbolic endpoints → no `__sym_*` markers.
+        assert!(edge["properties"].get(SYM_IN).is_none());
+        assert!(edge["properties"].get(SYM_OUT).is_none());
+    }
+
+    #[test]
+    fn has_child_with_symbolic_parent_maps_to_uuid_and_carries_marker() {
+        // A child typed on a date page: parent id `2026-06-08` (symbolic) can't go
+        // in the UUID `in_node` column — it's mapped to a deterministic UUID and
+        // the original is carried in `__sym_in` for the pull side to restore.
+        let child = "22222222-2222-4222-8222-222222222222";
+        let edge = pushable_edge_row(&rel(
+            "relationship:r1",
+            "node:2026-06-08",
+            &format!("node:{child}"),
+            "has_child",
+        ))
+        .expect("has_child is pushable");
+        let mapped_parent = to_cloud_id("2026-06-08");
+        assert_eq!(edge["in_node"], mapped_parent);
+        assert!(uuid::Uuid::parse_str(edge["in_node"].as_str().unwrap()).is_ok());
+        assert_eq!(edge["out_node"], child); // UUID child unchanged
+        assert_eq!(edge["properties"][SYM_IN], "2026-06-08");
+        assert!(edge["properties"].get(SYM_OUT).is_none());
+        // Edge id derives from the mapped (UUID) endpoints, so both daemons agree.
+        assert_eq!(edge["id"], edge_id(&mapped_parent, child, "has_child"));
     }
 
     #[test]

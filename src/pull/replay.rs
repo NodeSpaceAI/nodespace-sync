@@ -104,6 +104,71 @@ pub async fn replay_nodes_since(
     Ok((applies, cur))
 }
 
+/// Fetch + map the relationship replay: every `relationships` row with
+/// `sync_seq > cursor`, RLS-gated as the acting user, in `sync_seq` order, paged
+/// to completion, as [`RemoteApply::RelUpsert`]s plus the max `sync_seq`.
+///
+/// **Why this exists.** The node replay above re-pulls `nodes` rows, but a
+/// `NodeUpsert` only restores a node's *content* — it does NOT recreate the
+/// `has_child` edge that attaches it to its parent. The edge lives in the
+/// `relationships` table and is otherwise only ever delivered over the live
+/// Realtime channel; if that event is dropped or races its node (and is skipped),
+/// nothing ever re-pulls it and the child stays orphaned / invisible under its
+/// parent in this window. This sweep closes that gap on every reconnect. The
+/// caller applies the edges through the same orphan-edge buffer as the live path,
+/// and `create_parent_edge` is idempotent, so re-applying an edge already present
+/// is a no-op.
+pub async fn replay_relationships_since(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    cursor: Option<u64>,
+) -> Result<(Vec<RemoteApply>, Option<u64>)> {
+    let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
+    let mut applies = Vec::new();
+    let mut cur = cursor;
+    loop {
+        let mut params = since_query(cur);
+        params.push(("limit".to_string(), PAGE_SIZE.to_string()));
+        let resp = http
+            .get(&url)
+            .query(&params)
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("replay GET relationships")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST relationship replay failed: HTTP {status}: {body}");
+        }
+        let rels: Vec<crate::pull::supabase::SupabaseRelationship> =
+            serde_json::from_str(&body).context("decode replay relationships batch")?;
+        let got = rels.len();
+        let page_max = rels
+            .iter()
+            .filter(|r| r.sync_seq >= 0)
+            .map(|r| r.sync_seq as u64)
+            .max();
+        applies.extend(
+            rels.into_iter()
+                .map(|rel| RemoteApply::RelUpsert { rel: Box::new(rel) }),
+        );
+        match page_max {
+            Some(mx) if Some(mx) != cur => cur = Some(mx),
+            _ => break,
+        }
+        if got < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok((applies, cur))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +208,26 @@ mod tests {
         // A corrupt negative seq must not become the cursor.
         assert_eq!(max_cursor(&[node("a", 1, 3), node("b", 1, -1)]), Some(3));
         assert_eq!(max_cursor(&[node("a", 1, -5)]), None);
+    }
+
+    #[test]
+    fn relationship_decodes_sync_seq_and_restores_symbolic_parent() {
+        // The relationship replay (replay_relationships_since) pages by `sync_seq`
+        // and the apply path restores a symbolic endpoint from `__sym_in` — a
+        // has_child edge whose date-page parent was mapped to a UUID for the cloud
+        // FK columns must come back attachable to the local `YYYY-MM-DD` page.
+        let rel: crate::pull::supabase::SupabaseRelationship = serde_json::from_value(json!({
+            "id": "e1",
+            "in_node": "bd8c0b08-f451-5391-b1b2-a7c142261d00",
+            "out_node": "11d24570-747d-4585-8b5e-40b4e298b977",
+            "relationship_type": "has_child",
+            "properties": { "__sym_in": "2026-06-08" },
+            "sync_seq": 368
+        }))
+        .unwrap();
+        assert_eq!(rel.sync_seq, 368);
+        assert_eq!(rel.local_in(), "2026-06-08");
+        assert_eq!(rel.local_out(), "11d24570-747d-4585-8b5e-40b4e298b977");
     }
 
     /// Live replay against a seeded tenant. Insert a node, then replay from cursor

@@ -2,7 +2,7 @@
 //!
 //! ## Composition
 //!
-//! - `SurrealStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
+//! - `SqliteStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
 //! - `nodespace_core::NodeService` over the store
 //! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`
 //!   (embeddings disabled)
@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nodespace_core::{NodeService as CoreNodeService, SurrealStore};
+use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
 use nodespace_daemon::{NodeServiceImpl, NodeServiceServer};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -113,10 +113,22 @@ struct Args {
     #[arg(long, env = "NODESPACED_PRO_PASSWORD", default_value = "")]
     password: String,
 
+    /// Pre-acquired access-token JWT (dev/test). When set with `--auto-signin`,
+    /// the daemon uses it directly instead of the password grant — for headless
+    /// harnesses that mint JWTs (two-daemon smoke, UI demo) without passwords.
+    #[arg(long, env = "NODESPACED_PRO_ACCESS_TOKEN", default_value = "")]
+    access_token: String,
+
     /// Skip the PKCE flow and bring up the sync orchestrator at boot via the
     /// Supabase password grant. Dev/test only.
     #[arg(long, env = "NODESPACED_PRO_AUTO_SIGNIN", default_value_t = false)]
     auto_signin: bool,
+
+    /// DEV/TEST: serve gRPC on this TCP address (e.g. `[::1]:50071`) instead of
+    /// the UDS. Production uses the UDS (ADR-033); this is for the headless
+    /// two-daemon smoke / CI where dialing a TCP port is simpler.
+    #[arg(long, env = "NODESPACED_ADDR")]
+    grpc_addr: Option<String>,
 }
 
 fn resolve_db_path(args: &Args) -> Result<PathBuf> {
@@ -218,9 +230,9 @@ async fn main() -> Result<()> {
 
     // --- Local services ---------------------------------------------
     let mut store = Arc::new(
-        SurrealStore::new(db_path.clone())
+        SqliteStore::new(db_path.clone())
             .await
-            .context("init SurrealStore")?,
+            .context("init SqliteStore")?,
     );
     let node_service = Arc::new(
         CoreNodeService::new(&mut store)
@@ -240,6 +252,7 @@ async fn main() -> Result<()> {
         user_id: args.user_id.clone(),
         email: args.email.clone(),
         password: args.password.clone(),
+        access_token: args.access_token.clone(),
     };
     // File-backed per-user sync state — the reconnect-replay cursor (T9/T10).
     let sync_state_path = cloud_sync::sync_state_path(&pro_config.user_id)?;
@@ -277,23 +290,36 @@ async fn main() -> Result<()> {
         });
     }
 
-    // --- gRPC bind (UDS) --------------------------------------------
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
-    info!(
-        socket = %socket_path.display(),
-        "gRPC: serving NodeService + CloudSyncService on UDS"
-    );
+    // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------
     let shutdown_cancel = cancel.clone();
-    Server::builder()
+    let shutdown = async move {
+        shutdown_signal().await;
+        shutdown_cancel.cancel();
+    };
+    let router = Server::builder()
         .add_service(NodeServiceServer::new(node_service_grpc))
-        .add_service(CloudSyncServiceServer::new(cloud_sync))
-        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async move {
-            shutdown_signal().await;
-            shutdown_cancel.cancel();
-        })
-        .await
-        .context("tonic server")?;
+        .add_service(CloudSyncServiceServer::new(cloud_sync));
+    if let Some(addr) = args.grpc_addr.clone() {
+        let sock: std::net::SocketAddr = addr
+            .parse()
+            .with_context(|| format!("invalid --grpc-addr {addr:?}"))?;
+        info!(%sock, "gRPC: serving NodeService + CloudSyncService on TCP (dev/test)");
+        router
+            .serve_with_shutdown(sock, shutdown)
+            .await
+            .context("tonic server (tcp)")?;
+    } else {
+        let listener = UnixListener::bind(&socket_path)
+            .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
+        info!(
+            socket = %socket_path.display(),
+            "gRPC: serving NodeService + CloudSyncService on UDS"
+        );
+        router
+            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
+            .await
+            .context("tonic server")?;
+    }
 
     // Don't unlink the socket on shutdown. The inode lingers but the
     // next startup's bind-time check (`is_unix_socket` → remove)

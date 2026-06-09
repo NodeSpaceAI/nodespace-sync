@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use nodespace_core::{Node, NodeService, SurrealStore};
+use nodespace_core::{InsertPosition, Node, NodeService, SqliteStore};
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
     // A fresh local "community" store with some content to migrate: root → 2 kids.
     let dir = tempfile::tempdir().context("tempdir")?;
     let mut store = Arc::new(
-        SurrealStore::new(dir.path().join("db"))
+        SqliteStore::new(dir.path().join("db"))
             .await
             .map_err(|e| anyhow!(e.to_string()))?,
     );
@@ -66,10 +66,10 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow!(e.to_string()))?;
     }
     // root = ids[0]; ids[1], ids[2] are its children.
-    ns.create_parent_edge(&ids[1], &ids[0], None)
+    ns.create_parent_edge(&ids[1], &ids[0], InsertPosition::End)
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
-    ns.create_parent_edge(&ids[2], &ids[0], None)
+    ns.create_parent_edge(&ids[2], &ids[0], InsertPosition::End)
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
     info!(seeded = ids.len(), "seeded a local tree to migrate");
