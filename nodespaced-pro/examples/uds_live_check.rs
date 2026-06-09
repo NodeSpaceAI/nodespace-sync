@@ -123,7 +123,9 @@ async fn main() -> Result<()> {
     if idx != Some(2) {
         anyhow::bail!("ordering BUG: inserted at index {idx:?}, expected 2 (after middle)");
     }
-    println!("✓ Enter-ordering works on the live demo: new node landed after the middle, not the top");
+    println!(
+        "✓ Enter-ordering works on the live demo: new node landed after the middle, not the top"
+    );
 
     // 3. Rapid edits — the "trailing words don't sync" bug. Create a line, let it
     //    settle in cloud, then fire 30 back-to-back edits and assert B gets the
@@ -135,7 +137,12 @@ async fn main() -> Result<()> {
         .node_id;
     let s = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < s {
-        if let Ok(r) = b.get_node(GetNodeRequest { node_id: rid.clone() }).await {
+        if let Ok(r) = b
+            .get_node(GetNodeRequest {
+                node_id: rid.clone(),
+            })
+            .await
+        {
             if r.into_inner().node_data.map(|d| d.content).as_deref() == Some("r0") {
                 break;
             }
@@ -156,7 +163,12 @@ async fn main() -> Result<()> {
     let dl = std::time::Instant::now() + Duration::from_secs(25);
     let mut ok = false;
     while std::time::Instant::now() < dl {
-        if let Ok(r) = b.get_node(GetNodeRequest { node_id: rid.clone() }).await {
+        if let Ok(r) = b
+            .get_node(GetNodeRequest {
+                node_id: rid.clone(),
+            })
+            .await
+        {
             if r.into_inner().node_data.map(|d| d.content).as_deref() == Some(fin.as_str()) {
                 ok = true;
                 break;
