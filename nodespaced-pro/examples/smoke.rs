@@ -58,12 +58,12 @@ async fn main() -> Result<()> {
         .create_node(CreateNodeRequest {
             node_type: "text".into(),
             content: format!("smoke node @ {}", chrono::Utc::now().to_rfc3339()),
-            parent_id: String::new(),
+            parent_id: None,
             properties: "{}".into(),
-            collection: String::new(),
-            lifecycle_status: String::new(),
-            id: String::new(),
-            insert_after_node_id: String::new(),
+            collection: None,
+            lifecycle_status: None,
+            id: None,
+            position: None,
         })
         .await
         .context("CreateNode")?;

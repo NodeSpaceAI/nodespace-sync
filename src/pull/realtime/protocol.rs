@@ -157,11 +157,7 @@ pub fn classify(msg: &PhxMessage) -> Inbound {
                 Some("ok") => ReplyStatus::Ok,
                 _ => ReplyStatus::Error,
             };
-            let response = msg
-                .payload
-                .get("response")
-                .cloned()
-                .unwrap_or(Value::Null);
+            let response = msg.payload.get("response").cloned().unwrap_or(Value::Null);
             Inbound::Reply {
                 msg_ref: msg.msg_ref.clone(),
                 status,
@@ -223,12 +219,16 @@ mod tests {
             "wss://abc.supabase.co/realtime/v1/websocket?apikey=anon123&vsn=1.0.0"
         );
         // trailing slash trimmed, http → ws
-        assert!(build_ws_url("http://localhost:54321/", "k").starts_with("ws://localhost:54321/realtime"));
+        assert!(build_ws_url("http://localhost:54321/", "k")
+            .starts_with("ws://localhost:54321/realtime"));
     }
 
     #[test]
     fn topic_is_schema_qualified() {
-        assert_eq!(channel_topic("tenant_demo", "nodes"), "realtime:tenant_demo:nodes");
+        assert_eq!(
+            channel_topic("tenant_demo", "nodes"),
+            "realtime:tenant_demo:nodes"
+        );
     }
 
     #[test]
@@ -270,7 +270,9 @@ mod tests {
         let raw = r#"{"topic":"realtime:s:t","event":"phx_reply","ref":"1","payload":{"status":"ok","response":{}}}"#;
         let msg = PhxMessage::decode(raw).unwrap();
         match classify(&msg) {
-            Inbound::Reply { msg_ref, status, .. } => {
+            Inbound::Reply {
+                msg_ref, status, ..
+            } => {
                 assert_eq!(msg_ref.as_deref(), Some("1"));
                 assert_eq!(status, ReplyStatus::Ok);
             }
@@ -284,7 +286,10 @@ mod tests {
         let msg = PhxMessage::decode(raw).unwrap();
         assert!(matches!(
             classify(&msg),
-            Inbound::Reply { status: ReplyStatus::Error, .. }
+            Inbound::Reply {
+                status: ReplyStatus::Error,
+                ..
+            }
         ));
     }
 
@@ -316,7 +321,9 @@ mod tests {
             "schema":"s","table":"nodes","type":"UPDATE",
             "record":{"id":"a","v":2},"old_record":{"id":"a","v":1}}}}"#;
         let msg = PhxMessage::decode(upd).unwrap();
-        let Inbound::Change(c) = classify(&msg) else { panic!("expected change") };
+        let Inbound::Change(c) = classify(&msg) else {
+            panic!("expected change")
+        };
         assert_eq!(c.kind, ChangeKind::Update);
         assert_eq!(c.old_record["v"], 1);
         assert_eq!(c.record["v"], 2);
@@ -325,7 +332,9 @@ mod tests {
             "schema":"s","table":"nodes","type":"DELETE",
             "record":null,"old_record":{"id":"a"}}}}"#;
         let msg = PhxMessage::decode(del).unwrap();
-        let Inbound::Change(c) = classify(&msg) else { panic!("expected change") };
+        let Inbound::Change(c) = classify(&msg) else {
+            panic!("expected change")
+        };
         assert_eq!(c.kind, ChangeKind::Delete);
         assert_eq!(c.old_record["id"], "a");
         assert!(c.record.is_null());
@@ -334,7 +343,10 @@ mod tests {
     #[test]
     fn classify_system_and_unknown() {
         let sys = r#"{"topic":"realtime:s:t","event":"system","ref":null,"payload":{"status":"ok","message":"Subscribed to PostgreSQL"}}"#;
-        assert!(matches!(classify(&PhxMessage::decode(sys).unwrap()), Inbound::System(_)));
+        assert!(matches!(
+            classify(&PhxMessage::decode(sys).unwrap()),
+            Inbound::System(_)
+        ));
         let other = r#"{"topic":"realtime:s:t","event":"presence_state","ref":null,"payload":{}}"#;
         assert!(matches!(
             classify(&PhxMessage::decode(other).unwrap()),
