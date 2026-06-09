@@ -36,6 +36,21 @@ pub struct SyncStateData {
     /// only advances — `set_sync_cursor` enforces this invariant.
     pub last_sync_cursor: Option<u64>,
 
+    /// Cursor for the `relationships` reconciliation sweep (T10, #96).
+    ///
+    /// Separate from `last_sync_cursor` because the node and relationship streams
+    /// have independent `sync_seq` sequences — the node cursor advancing past a
+    /// relationship's seq must not skip that edge. The reconnect sweep re-pulls
+    /// `relationships` rows with `sync_seq > last_rel_cursor` and advances it only to
+    /// the highest *contiguously applied* seq — it holds at the first edge that
+    /// buffers (endpoint not landed) or fails, so a deferred edge is re-pulled rather
+    /// than skipped. `None` ⇒ from the beginning (a fresh/wiped daemon re-pulls all
+    /// edges). Paired with `db_epoch` below, which resets both cursors if the DB is
+    /// reset without the state. Replaces the interim "sweep all edges from 0 every
+    /// reconnect" from #123.
+    #[serde(default)]
+    pub last_rel_cursor: Option<u64>,
+
     /// Per-node sync tracking: `node_id → NodeSyncState`.
     ///
     /// Drives the reconciliation sweep: nodes whose local version exceeds
@@ -53,6 +68,15 @@ pub struct SyncStateData {
     /// can close. `Default` is empty ⇒ a first sync gains everything.
     #[serde(default)]
     pub known_collections: Vec<String>,
+
+    /// Identity of the local DB this state tracks (the DB file's creation stamp).
+    /// If the DB is reset/replaced without also clearing this state file, the
+    /// cursors above would skip re-pulling rows the fresh DB never received (the
+    /// #123 orphaned-edge shape). `reset_cursors_if_db_changed` clears both cursors
+    /// when this changes, making the "wipe DB + state together" invariant
+    /// load-bearing rather than a convention the harness happens to follow.
+    #[serde(default)]
+    pub db_epoch: Option<String>,
 }
 
 /// Manages sync state persistence to and from a JSON file on disk.
@@ -113,6 +137,36 @@ impl SyncStateManager {
         if cursor > current {
             self.state.last_sync_cursor = Some(cursor);
         }
+    }
+
+    /// Return the last recorded `relationships` sweep cursor, if any (T10, #96).
+    pub fn last_rel_cursor(&self) -> Option<u64> {
+        self.state.last_rel_cursor
+    }
+
+    /// Advance the relationship-sweep cursor. Monotonic, like `set_sync_cursor`.
+    pub fn set_rel_cursor(&mut self, cursor: u64) {
+        let current = self.state.last_rel_cursor.unwrap_or(0);
+        if cursor > current {
+            self.state.last_rel_cursor = Some(cursor);
+        }
+    }
+
+    /// Clear both sync cursors when the underlying DB has changed identity (was
+    /// reset or replaced), so a stale advanced cursor can't skip rows the fresh DB
+    /// never received (#96/#123). `db_epoch` is a stable per-DB stamp (the DB
+    /// file's creation time). Returns `true` only when it actually dropped advanced
+    /// cursors (worth logging); the first run (no prior epoch) records the epoch
+    /// without a meaningful reset. Caller persists via `save`.
+    pub fn reset_cursors_if_db_changed(&mut self, db_epoch: &str) -> bool {
+        if self.state.db_epoch.as_deref() == Some(db_epoch) {
+            return false;
+        }
+        let dropped = self.state.last_sync_cursor.is_some() || self.state.last_rel_cursor.is_some();
+        self.state.last_sync_cursor = None;
+        self.state.last_rel_cursor = None;
+        self.state.db_epoch = Some(db_epoch.to_string());
+        dropped
     }
 
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
@@ -333,6 +387,56 @@ mod tests {
                 .last_synced_cloud_version,
             7
         );
+    }
+
+    #[test]
+    fn rel_cursor_is_monotonic_independent_and_persists() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.last_rel_cursor(), None);
+
+        mgr.set_rel_cursor(368);
+        assert_eq!(mgr.last_rel_cursor(), Some(368));
+        mgr.set_rel_cursor(100); // stale/reordered — ignored (monotonic)
+        assert_eq!(mgr.last_rel_cursor(), Some(368));
+        mgr.set_rel_cursor(500);
+        assert_eq!(mgr.last_rel_cursor(), Some(500));
+
+        // Independent of the node cursor.
+        mgr.set_sync_cursor(42);
+        assert_eq!(mgr.last_sync_cursor(), Some(42));
+        assert_eq!(mgr.last_rel_cursor(), Some(500));
+
+        // Round-trips to disk; an older state file (no field) loads as None.
+        mgr.save().unwrap();
+        assert_eq!(
+            SyncStateManager::load(path).unwrap().last_rel_cursor(),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn db_epoch_change_resets_cursors() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path).unwrap();
+
+        // First stamp: records the epoch, no advanced cursors to drop.
+        assert!(!mgr.reset_cursors_if_db_changed("epoch-A"));
+        // Same epoch again: no-op.
+        mgr.set_sync_cursor(42);
+        mgr.set_rel_cursor(99);
+        assert!(!mgr.reset_cursors_if_db_changed("epoch-A"));
+        assert_eq!(mgr.last_sync_cursor(), Some(42));
+        assert_eq!(mgr.last_rel_cursor(), Some(99));
+
+        // DB changed identity (reset without clearing state) → both cursors drop.
+        assert!(mgr.reset_cursors_if_db_changed("epoch-B"));
+        assert_eq!(mgr.last_sync_cursor(), None);
+        assert_eq!(mgr.last_rel_cursor(), None);
+        // Idempotent under the new epoch.
+        assert!(!mgr.reset_cursors_if_db_changed("epoch-B"));
     }
 
     #[test]

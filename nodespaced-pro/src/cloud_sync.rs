@@ -535,44 +535,74 @@ async fn run_reconnect_replay(
                     break;
                 }
             }
-            // Relationship replay (orphan-edge repair). The node replay above only
-            // restores node CONTENT via NodeUpsert — it never recreates the
+            // Relationship reconciliation sweep (T10, #96). The node replay above
+            // only restores node CONTENT via NodeUpsert — it never recreates the
             // `has_child` EDGE. An edge dropped on the live Realtime channel is
-            // otherwise never re-pulled, leaving the child orphaned / invisible
-            // under its parent.
+            // otherwise never re-pulled, leaving the child orphaned under its parent.
             //
-            // Sweep the FULL edge set (from 0), NOT `sync_seq > cursor`: a warm
-            // daemon whose node cursor is already advanced would otherwise never
-            // re-pull the OLDER edges it missed — the orphaned children predate the
-            // cursor (low `sync_seq`), which is exactly the bug seen in the live
-            // two-window demo. `create_parent_edge` is idempotent so re-applying
-            // existing edges is a no-op, and the edge set is bounded. (A dedicated
-            // relationship cursor could make this incremental — a later optimization
-            // tracked with the #95 reconcile work.)
+            // Re-pull `relationships` with `sync_seq > last_rel_cursor` via a
+            // DEDICATED cursor — the node and relationship `sync_seq` sequences are
+            // independent, so the node cursor can't track edges. The node replay ran
+            // first, so the endpoints are already present and edges APPLY rather than
+            // buffer; `create_parent_edge` is idempotent. A fresh/wiped daemon has
+            // `rel_cursor = None` and re-pulls every edge (consistent because both
+            // cursors live in the one state file and are wiped together). This
+            // replaces the interim "sweep all edges from 0 every reconnect" (#123).
+            let rel_cursor = sync_state.lock().await.last_rel_cursor();
             match replay_relationships_since(
                 &http,
                 &config.base_url,
                 &config.anon_key,
                 &config.schema,
                 jwt,
-                None,
+                rel_cursor,
             )
             .await
             {
-                Ok((rel_applies, _)) => {
+                Ok((rel_applies, rel_max)) => {
                     let rn = rel_applies.len();
+                    // Advance the cursor only to the max sync_seq of the contiguous
+                    // edges that DURABLY applied. Edges arrive in sync_seq order; the
+                    // first that buffers (endpoint not landed) or fails opens a gap —
+                    // past it the cursor must not move, or those edges are never
+                    // re-pulled (a buffered edge that doesn't survive restart would be
+                    // lost). A re-pull of an already-applied edge is idempotent.
+                    let mut applied_through: Option<u64> = None;
+                    let mut gap = false;
                     for change in rel_applies {
-                        let _ = apply_change(ns, &pending_edges, change).await;
+                        let seq = match &change {
+                            RemoteApply::RelUpsert { rel } if rel.sync_seq >= 0 => {
+                                Some(rel.sync_seq as u64)
+                            }
+                            _ => None,
+                        };
+                        match apply_change(ns, &pending_edges, change).await {
+                            Ok(true) if !gap => {
+                                if let Some(s) = seq {
+                                    applied_through = Some(applied_through.map_or(s, |m| m.max(s)));
+                                }
+                            }
+                            Ok(true) => {} // applied, but after a gap — hold the cursor
+                            _ => gap = true, // buffered (Ok(false)) or failed (Err)
+                        }
+                    }
+                    // No gap → safe to jump to the batch max (covers no-op RelUpserts
+                    // that carry a seq but apply trivially); otherwise the low-water mark.
+                    let advance = if gap { applied_through } else { rel_max };
+                    if let Some(rc) = advance {
+                        sync_state.lock().await.set_rel_cursor(rc);
                     }
                     if rn > 0 {
                         info!(
                             edges = rn,
-                            "reconnect replay: re-swept relationships (orphan-edge repair)"
+                            rel_cursor = ?advance,
+                            had_gap = gap,
+                            "reconnect replay: relationship reconciliation sweep"
                         );
                     }
                 }
                 Err(e) => {
-                    warn!(error = %e, "reconnect relationship replay failed — continuing with live sync")
+                    warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
                 }
             }
             // Persist unconditionally: `set_sync_cursor` is monotonic, so this also
@@ -834,11 +864,14 @@ impl ApplySupabase for DaemonApply {
 /// unapplied row (a failed row is retried next reconnect, not skipped forever).
 /// Relationship-apply failures are logged but return `Ok` (they carry no
 /// `sync_seq`, and an edge can legitimately race ahead of its node rows).
+/// Apply one remote change. `Ok(true)` = durably applied; `Ok(false)` = deferred
+/// (a `has_child` edge whose endpoint hasn't landed, buffered for retry — NOT yet
+/// in the DB, so a cursor must not advance past it); `Err(())` = hard failure.
 async fn apply_change(
     ns: &Arc<NodeService>,
     pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
     change: RemoteApply,
-) -> Result<(), ()> {
+) -> Result<bool, ()> {
     match change {
         RemoteApply::NodeUpsert { node } => {
             let core = node.to_core_node();
@@ -878,13 +911,14 @@ async fn apply_change(
                     warn!(cap = MAX_PENDING_EDGES, dropped_child = %dropped.0, "apply: pending-edge buffer full — dropped oldest orphan");
                 }
                 buf.push((child, parent));
+                return Ok(false); // deferred — buffered, not durably applied
             }
         }
         // member_of is owned by the atomic node insert; mentions/custom and edge
         // deletes are not yet routed (relationship-sync follow-up, #105).
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Attach `child` under `parent` via a has_child edge, appended after the parent's

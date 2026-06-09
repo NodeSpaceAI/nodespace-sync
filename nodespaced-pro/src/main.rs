@@ -265,6 +265,25 @@ async fn main() -> Result<()> {
         nodespace_sync::state::SyncStateManager::load(sync_state_path)
             .context("load sync state")?,
     ));
+    // #96/#123: if the DB was reset/replaced without also clearing this state file,
+    // a stale advanced cursor would skip rows the fresh DB never received. Stamp the
+    // DB identity (its file creation time) and drop both cursors when it changes —
+    // makes "wipe DB + state together" load-bearing instead of conventional.
+    let db_epoch = std::fs::metadata(&db_path)
+        .and_then(|m| m.created().or_else(|_| m.modified()))
+        .map(|t| format!("{t:?}"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    {
+        let mut st = sync_state.lock().await;
+        if st.reset_cursors_if_db_changed(&db_epoch) {
+            tracing::warn!(
+                "sync state: local DB changed identity (reset without clearing state) — \
+                 cursors reset so the reconnect sweep re-pulls from the start"
+            );
+        }
+        st.save()
+            .context("persist sync state after DB-epoch check")?;
+    }
 
     let cloud_sync = CloudSyncSvc::new(
         pro_config.clone(),
