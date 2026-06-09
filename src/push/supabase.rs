@@ -109,8 +109,8 @@ const EDGE_ID_NAMESPACE: uuid::Uuid =
 /// relationship deletes are wired (the #105 follow-up), the `DELETE ?id=eq.<id>`
 /// MUST recompute `edge_id(in, out, type)` with the identical inputs, or it won't
 /// find the row to remove.
-pub(crate) fn edge_id(in_node: &str, out_node: &str, rel_type: &str) -> String {
-    let name = format!("{in_node}:{out_node}:{rel_type}");
+pub(crate) fn edge_id(in_node: &str, out_node: &str, relationship_type: &str) -> String {
+    let name = format!("{in_node}:{out_node}:{relationship_type}");
     uuid::Uuid::new_v5(&EDGE_ID_NAMESPACE, name.as_bytes()).to_string()
 }
 
@@ -498,7 +498,7 @@ where
             return Ok(());
         }
         let Some(edge) = pushable_edge_row(&rel) else {
-            debug!(rel_id = %rel.id, rel_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of is atomic; mentions/custom unsupported)");
+            debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of is atomic; mentions/custom unsupported)");
             return Ok(());
         };
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
