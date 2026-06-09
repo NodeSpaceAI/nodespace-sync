@@ -318,7 +318,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // local PersonNode (seeded by core#133 as auth_status:"local") to this
         // Supabase identity — one idempotent `auth_identities` row keyed on the
         // node id. Upgrades the node in place; never recreated.
-        ensure_identity_bound(&config, &jwt, &node_service).await;
+        ensure_identity_bound(&config, &jwt, &node_service, &handles.sync_state).await;
 
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
@@ -787,44 +787,48 @@ fn jwt_subject(jwt: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Find the local PersonNode that still needs binding: the one seeded with
-/// `auth_status: "local"` and no `supabase_uid` yet. `None` once bound (or when
-/// the running core predates the #133 seed, in which case no person exists).
-async fn unbound_local_person(ns: &Arc<NodeService>) -> Option<nodespace_core::Node> {
+/// The local seed PersonNode awaiting bind: the one with `auth_status: "local"`.
+/// `None` once bound (it flips to `"bound"`) or when core predates the #133 seed.
+async fn local_seed_person(ns: &Arc<NodeService>) -> Option<nodespace_core::Node> {
     let people = ns.query_nodes_by_type("person", None).await.ok()?;
     people.into_iter().find(|n| {
-        let p = n.properties.get("person");
-        let is_local = p
+        n.properties
+            .get("person")
             .and_then(|p| p.get("auth_status"))
             .and_then(|v| v.as_str())
-            == Some("local");
-        let already_bound = p
-            .and_then(|p| p.get("supabase_uid"))
-            .and_then(|v| v.as_str())
-            .is_some();
-        is_local && !already_bound
+            == Some("local")
     })
 }
 
-/// Identity bind (#125, ADR-037). On the first authenticated sync, bind the
-/// local PersonNode to this Supabase identity: insert one `auth_identities` row
-/// `(person_node_id, supabase_uid)` (idempotent — a unique-violation means it is
-/// already bound), then upgrade the node in place (`auth_status: "bound"` +
-/// `supabase_uid`) so we don't re-attempt every reconnect. Best-effort: any
-/// failure leaves the node `"local"` so the next reconnect retries.
-async fn ensure_identity_bound(config: &ProConfig, jwt: &str, ns: &Arc<NodeService>) {
-    let Some(person) = unbound_local_person(ns).await else {
-        return; // already bound, or no seeded person (pre-#133 core)
+/// Identity bind (#125, ADR-037). On the first authenticated sync, bind the local
+/// PersonNode to this Supabase identity: insert one `auth_identities` row
+/// `(person_node_id, supabase_uid)`, then flip the node to `auth_status: "bound"`
+/// and record the bound id in local sync state. The **local record** is the guard,
+/// so once bound we never re-attempt. Best-effort: any failure leaves the node
+/// `"local"` so the next reconnect retries.
+async fn ensure_identity_bound(
+    config: &ProConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    if sync_state.lock().await.bound_person_id().is_some() {
+        return; // already bound on this device
+    }
+    let Some(person) = local_seed_person(ns).await else {
+        return; // no seeded local person (pre-#133 core)
     };
     let Some(uid) = jwt_subject(jwt) else {
         warn!("identity bind: JWT has no decodable `sub` claim — skipping");
         return;
     };
-
-    let http = reqwest::Client::builder()
+    let Ok(http) = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    else {
+        warn!("identity bind: HTTP client build failed — skipping this attempt");
+        return;
+    };
     let url = format!(
         "{}/rest/v1/auth_identities",
         config.base_url.trim_end_matches('/')
@@ -842,36 +846,53 @@ async fn ensure_identity_bound(config: &ProConfig, jwt: &str, ns: &Arc<NodeServi
         }))
         .send()
         .await;
-    match resp {
-        Ok(r) => {
-            let status = r.status().as_u16();
-            let body = r.text().await.unwrap_or_default();
-            // 23505 = unique violation: a row already binds this person/uid → done.
-            if (200..300).contains(&status) || body.contains("23505") {
-                mark_person_bound(ns, &person, &uid).await;
-                info!(person_node_id = %person.id, "identity bound to Supabase uid (#125)");
-            } else {
-                warn!(
-                    status,
-                    body, "identity bind: auth_identities INSERT rejected — will retry"
-                );
-            }
+    let (status, body) = match resp {
+        Ok(r) => (r.status().as_u16(), r.text().await.unwrap_or_default()),
+        Err(e) => {
+            warn!(error = %e, "identity bind: auth_identities INSERT failed — will retry");
+            return;
         }
-        Err(e) => warn!(error = %e, "identity bind: auth_identities INSERT failed — will retry"),
+    };
+    let dup = body.contains("23505");
+    if (200..300).contains(&status) || (dup && body.contains("person_node_id")) {
+        // Success, or a person_node_id unique-violation = this person already bound
+        // (idempotent — e.g. a prior reconnect inserted it before persisting state).
+        mark_person_bound(ns, &person, sync_state).await;
+        info!(person_node_id = %person.id, "identity bound to Supabase uid (#125)");
+    } else if dup && body.contains("supabase_uid") {
+        // This Supabase account is already bound to a DIFFERENT person_node_id — a
+        // cross-device seed conflict (each install seeds its own local PersonNode).
+        // Do NOT mark bound: surface it rather than have two persons claim one uid.
+        error!(
+            person_node_id = %person.id,
+            "identity bind: this Supabase account already binds a different PersonNode \
+             (cross-device seed conflict) — not binding; needs manual reconciliation"
+        );
+    } else {
+        warn!(
+            status,
+            body, "identity bind: auth_identities INSERT rejected — will retry"
+        );
     }
 }
 
-/// Upgrade the seeded PersonNode in place once bound: set `auth_status: "bound"`
-/// and record `supabase_uid`. Version-checked; a lost race just retries next
-/// reconnect (the node is still `"local"` until this lands).
-async fn mark_person_bound(ns: &Arc<NodeService>, person: &nodespace_core::Node, uid: &str) {
+/// Mark the seeded PersonNode bound: flip `auth_status` → `"bound"` (a non-sensitive
+/// marker) and record the bound id in **local** sync state. The private
+/// `supabase_uid` is deliberately NOT written to the node's replicated properties —
+/// a person node in an open collection is readable by any tenant user (cloud#23), so
+/// the authoritative mapping stays server-side in `auth_identities`.
+async fn mark_person_bound(
+    ns: &Arc<NodeService>,
+    person: &nodespace_core::Node,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
     let mut props = person.properties.clone();
-    let entry = props
+    if let Some(person_ns) = props
         .as_object_mut()
-        .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})));
-    if let Some(person_ns) = entry.and_then(|v| v.as_object_mut()) {
+        .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
+        .and_then(|v| v.as_object_mut())
+    {
         person_ns.insert("auth_status".into(), serde_json::json!("bound"));
-        person_ns.insert("supabase_uid".into(), serde_json::json!(uid));
     }
     let update = NodeUpdate {
         properties: Some(props),
@@ -879,6 +900,12 @@ async fn mark_person_bound(ns: &Arc<NodeService>, person: &nodespace_core::Node,
     };
     if let Err(e) = ns.update_node(&person.id, person.version, update).await {
         warn!(error = %e, "identity bind: marking person bound failed — will retry");
+        return;
+    }
+    let mut st = sync_state.lock().await;
+    st.set_bound_person_id(&person.id);
+    if let Err(e) = st.save() {
+        warn!(error = %e, "identity bind: persisting bound_person_id failed");
     }
 }
 
