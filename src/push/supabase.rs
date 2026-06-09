@@ -433,12 +433,11 @@ where
             }
             ResolutionOutcome::PushMerged { target_version } => {
                 // Local won the tie-break (≥ cloud modified_at). Re-push the local
-                // patch rebased onto the current cloud version. NOTE: this carries
-                // content/properties/version/modified_at only — for a
-                // `StructuralAndContent` win the local *move* (a changed has_child
-                // parent) is detected but NOT yet re-propagated here (would need a
-                // delete-old + insert-new parent edge). Structural remediation is a
-                // tracked follow-up (#120); today detection is classification-only.
+                // patch rebased onto the current cloud version. The content
+                // update_node carries content/properties/version/modified_at only;
+                // for a `StructuralAndContent` win the local *move* (a changed
+                // has_child parent) must be re-propagated separately — see
+                // `repush_parent_move` below (#120).
                 let target = target_version as i64;
                 match self
                     .writer
@@ -446,7 +445,15 @@ where
                     .await
                 {
                     Ok(WriteOutcome::Applied { cloud_version }) => {
-                        debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)")
+                        debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)");
+                        // #120: the content patch landed; now move the has_child
+                        // edge if the local parent differs from cloud's.
+                        self.repush_parent_move(
+                            id,
+                            cloud.parent_id.as_deref(),
+                            push.local_parent_id.as_deref(),
+                        )
+                        .await;
                     }
                     Ok(WriteOutcome::NotApplied) => warn!(
                         node_id = id,
@@ -457,6 +464,60 @@ where
             }
             ResolutionOutcome::MoveToRecoveredItems { reason } => {
                 warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — local edit to Recovered Items (T18)")
+            }
+        }
+    }
+
+    /// #120: re-propagate a structural move after an LWW content win. The content
+    /// `update_node` carries no edge change, so when the local parent differs from
+    /// cloud's we move the `has_child` edge too: insert the new parent edge first
+    /// (the node is never parentless mid-move), then delete the stale one. Both
+    /// endpoints are deterministic edge ids, so this is idempotent — a `23505` on
+    /// insert and a zero-row delete each mean "already converged". A `None` parent
+    /// is a root: nothing to insert (became root) or nothing to delete (was root).
+    async fn repush_parent_move(
+        &self,
+        id: &str,
+        old_parent: Option<&str>,
+        new_parent: Option<&str>,
+    ) {
+        let old = old_parent.map(strip_thing);
+        let new = new_parent.map(strip_thing);
+        if old == new {
+            return; // no structural change
+        }
+        if let Some(parent) = new {
+            let edge = json!({
+                "id": edge_id(parent, id, "has_child"),
+                "in_node": parent,
+                "out_node": id,
+                "relationship_type": "has_child",
+                "properties": json!({}),
+            });
+            match self.writer.insert_relationship(&self.token(), &edge).await {
+                Ok(WriteOutcome::Applied { .. }) => debug!(
+                    node_id = id,
+                    new_parent = parent,
+                    "supabase push: moved has_child edge to new parent (#120)"
+                ),
+                // NotApplied = the new-parent edge was RLS-rejected (42501) or an OCC
+                // miss — 0 rows written. Under open-default (cloud#23) moving a node
+                // under a restricted collection the actor can't write lands here. Do
+                // NOT delete the old edge, or the node is stranded parentless.
+                Ok(WriteOutcome::NotApplied) => {
+                    warn!(node_id = id, new_parent = parent, "supabase push: move-edge insert not applied (RLS reject / OCC) — keeping old parent edge");
+                    return;
+                }
+                Err(e) => {
+                    error!(error = %e, node_id = id, "supabase push: move-edge insert errored — leaving stale edge");
+                    return; // don't delete the old edge if the new one didn't land
+                }
+            }
+        }
+        if let Some(parent) = old {
+            let stale = edge_id(parent, id, "has_child");
+            if let Err(e) = self.writer.delete_relationship(&self.token(), &stale).await {
+                error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored");
             }
         }
     }
