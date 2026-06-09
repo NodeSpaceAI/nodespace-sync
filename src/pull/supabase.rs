@@ -69,15 +69,10 @@ impl SupabaseNode {
     /// computed by `NodeService` from the relationship table, not the node row,
     /// so they're left empty (same as the SurrealDB path).
     pub fn to_core_node(&self) -> Node {
-        // Restore the original symbolic id (e.g. a date page `2026-06-08`) carried
-        // in `__sym_id`, and strip the marker so it doesn't leak into the local
-        // node's properties. UUID nodes have no marker and pass through unchanged.
-        let mut properties = self.properties.clone();
-        let id = properties
-            .as_object_mut()
-            .and_then(|o| o.remove(crate::symbolic::SYM_ID))
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_else(|| self.id.clone());
+        // TEXT id columns: `nodes.id` IS the local id (date page `2026-06-08`,
+        // core-schema slug, or UUID) — no `__sym_id` restore (ADR-037 / #119).
+        let properties = self.properties.clone();
+        let id = self.id.clone();
         Node {
             id,
             node_type: self.node_type.clone(),
@@ -101,35 +96,14 @@ pub struct SupabaseRelationship {
     pub in_node: String,
     pub out_node: String,
     pub relationship_type: String,
-    /// Edge properties. Carries `__sym_in`/`__sym_out` when an endpoint was a
-    /// symbolic id (e.g. a date-page parent) mapped to a UUID for the cloud's
-    /// foreign-key columns — see [`crate::symbolic`].
+    /// Edge properties (currently always `{}` for `has_child` — TEXT ids removed
+    /// the `__sym_*` markers the symbolic bridge used).
     #[serde(default)]
     pub properties: Value,
     /// Server-assigned monotonic cursor (T1 `sync_seq`), used by the relationship
     /// replay to page and advance independent of the node cursor.
     #[serde(default)]
     pub sync_seq: i64,
-}
-
-impl SupabaseRelationship {
-    /// Local parent id for this edge: the original symbolic id if one was carried
-    /// in `__sym_in`, else the (UUID) `in_node` column verbatim.
-    pub fn local_in(&self) -> &str {
-        self.properties
-            .get(crate::symbolic::SYM_IN)
-            .and_then(Value::as_str)
-            .unwrap_or(&self.in_node)
-    }
-
-    /// Local child id for this edge: the original symbolic id if one was carried
-    /// in `__sym_out`, else the (UUID) `out_node` column verbatim.
-    pub fn local_out(&self) -> &str {
-        self.properties
-            .get(crate::symbolic::SYM_OUT)
-            .and_then(Value::as_str)
-            .unwrap_or(&self.out_node)
-    }
 }
 
 /// A decoded, Core-shaped change ready for the apply closure. The Supabase

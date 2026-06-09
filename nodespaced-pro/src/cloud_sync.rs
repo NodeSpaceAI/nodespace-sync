@@ -429,26 +429,15 @@ fn build_fetch(
             else {
                 return Ok(None);
             };
-            // Symbolic ids (date pages `YYYY-MM-DD`, `ai-chat`, …) can't go in the
-            // UUID `nodes.id` column — map to a deterministic UUID and carry the
-            // original in `__sym_id` so pull restores the local id. UUID ids are
-            // unchanged. (Both daemons derive the same UUID for the same date page,
-            // so their two pushes converge and child edges' FK resolves.)
-            let cloud_id = nodespace_sync::symbolic::to_cloud_id(&node.id);
-            let mut properties = node.properties.clone();
-            if cloud_id != node.id {
-                if let Some(obj) = properties.as_object_mut() {
-                    obj.insert(
-                        nodespace_sync::symbolic::SYM_ID.to_string(),
-                        serde_json::json!(node.id),
-                    );
-                }
-            }
+            // TEXT `nodes.id` column: the id (date page `YYYY-MM-DD`, core-schema
+            // slug, or UUID) is pushed verbatim — no mapping, no `__sym_id` marker
+            // (ADR-037 / #119). Both daemons push the same date page under the same
+            // TEXT id, so their writes converge and child edges' FK resolves.
             let row = serde_json::json!({
-                "id": cloud_id,
+                "id": node.id,
                 "node_type": node.node_type,
                 "content": node.content,
-                "properties": properties,
+                "properties": node.properties,
                 "version": node.version,
                 // Replicate the writer's edit time so a content UPDATE advances the
                 // cloud row's modified_at (no BEFORE UPDATE trigger does). Without
@@ -871,11 +860,10 @@ async fn apply_change(
             }
         }
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
-            // local_in/local_out restore a symbolic endpoint (e.g. a date-page
-            // parent `2026-06-08`) from the edge's `__sym_*` props, so the child
-            // attaches under the local date page rather than its cloud UUID.
-            let parent = rel.local_in().to_string();
-            let child = rel.local_out().to_string();
+            // TEXT id columns: in_node/out_node ARE the local ids (date-page parent
+            // `2026-06-08` etc.) — no symbolic restore needed (ADR-037 / #119).
+            let parent = rel.in_node.clone();
+            let child = rel.out_node.clone();
             if let Err(e) = apply_has_child(ns, &parent, &child).await {
                 // Node and relationship realtime streams are independent — the edge
                 // can beat its node rows. Buffer it and retry when the missing node
