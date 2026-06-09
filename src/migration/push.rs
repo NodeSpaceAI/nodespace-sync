@@ -16,15 +16,16 @@ use tracing::{debug, warn};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION};
 use crate::push::supabase::edge_id;
 
-/// Whether a local node id can be migrated to the UUID-keyed cloud `nodes` table.
+/// Whether a local node id can be migrated to the cloud `nodes` table.
 ///
-/// `NodeService` seeds symbolic-id scaffolding (e.g. `ai-chat` config nodes) and
-/// date pages keyed `YYYY-MM-DD`; the cloud `nodes.id` is `UUID`, so only
-/// UUID-keyed content rows are migratable. The rest are app scaffolding that the
-/// Pro tenant provides itself. (Date-page id mapping is a separate, cross-cutting
-/// sync concern affecting the live push path too — not solved here.)
+/// Now that `nodes.id` is `TEXT` (ADR-037 / #119), every node with a non-empty id
+/// is migratable: date pages (`YYYY-MM-DD`), core-schema slugs (`ai-chat`), and
+/// UUIDs all round-trip natively. The old UUID-only gate stranded every date
+/// page's daily notes on Core→Pro upgrade — exactly the content #119 makes
+/// representable in cloud — so it's removed. An empty id is the only non-pushable
+/// case (the cloud PK is `NOT NULL` and the daemon always supplies the real id).
 pub fn is_migratable_id(id: &str) -> bool {
-    uuid::Uuid::parse_str(id).is_ok()
+    !id.is_empty()
 }
 
 /// The cloud `nodes` row for a local node — only the columns the tenant schema
@@ -143,12 +144,14 @@ mod tests {
     }
 
     #[test]
-    fn only_uuid_ids_are_migratable() {
+    fn any_non_empty_id_is_migratable() {
         assert!(is_migratable_id("c0000000-0000-0000-0000-000000000001"));
         assert!(is_migratable_id(&uuid::Uuid::new_v4().to_string()));
-        // System scaffolding + date pages are not UUID-keyed → not migratable.
-        assert!(!is_migratable_id("ai-chat"));
-        assert!(!is_migratable_id("2026-06-05"));
+        // TEXT cloud ids (#119): date pages + core-schema slugs now migrate too —
+        // the daily-notes backfill gap is closed.
+        assert!(is_migratable_id("ai-chat"));
+        assert!(is_migratable_id("2026-06-05"));
+        // Only an empty id is non-pushable (cloud PK is NOT NULL).
         assert!(!is_migratable_id(""));
     }
 }
