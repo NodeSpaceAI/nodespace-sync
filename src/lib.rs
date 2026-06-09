@@ -22,7 +22,6 @@ pub mod pull;
 pub mod push;
 pub mod state;
 pub mod supabase_sync;
-pub mod symbolic;
 pub mod sync_service;
 
 pub use supabase_sync::{SupabaseSyncConfig, SupabaseSyncService};
