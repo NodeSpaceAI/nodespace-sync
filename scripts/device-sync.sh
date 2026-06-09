@@ -84,7 +84,9 @@ fi
 
 # ── Clean this device's previous run (NOT the demo's paths) ────────────────────
 pkill -f "nodespaced-pro --user-id $USER_ID" 2>/dev/null
-pkill -f "wrangler dev" 2>/dev/null
+# Scope the wrangler kill to THIS device's Worker port — an unscoped
+# `pkill -f "wrangler dev"` would also kill unrelated Workers on the dev box.
+pkill -f "wrangler dev --port $WORKER_PORT" 2>/dev/null
 rm -rf "/tmp/ns-$USER_ID" "$SOCK" "$DLOG" "$ALOG" "$WLOG"
 # Fresh local app+daemon state so the device re-pulls cleanly from cloud
 # (mirrors the two-window-demo cursor-wipe fix; keeps the device from booting with
