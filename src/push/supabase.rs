@@ -495,11 +495,19 @@ where
                 "properties": json!({}),
             });
             match self.writer.insert_relationship(&self.token(), &edge).await {
-                Ok(_) => debug!(
+                Ok(WriteOutcome::Applied { .. }) => debug!(
                     node_id = id,
                     new_parent = parent,
                     "supabase push: moved has_child edge to new parent (#120)"
                 ),
+                // NotApplied = the new-parent edge was RLS-rejected (42501) or an OCC
+                // miss — 0 rows written. Under open-default (cloud#23) moving a node
+                // under a restricted collection the actor can't write lands here. Do
+                // NOT delete the old edge, or the node is stranded parentless.
+                Ok(WriteOutcome::NotApplied) => {
+                    warn!(node_id = id, new_parent = parent, "supabase push: move-edge insert not applied (RLS reject / OCC) — keeping old parent edge");
+                    return;
+                }
                 Err(e) => {
                     error!(error = %e, node_id = id, "supabase push: move-edge insert errored — leaving stale edge");
                     return; // don't delete the old edge if the new one didn't land
