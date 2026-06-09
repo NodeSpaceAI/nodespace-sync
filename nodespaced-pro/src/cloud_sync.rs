@@ -535,44 +535,48 @@ async fn run_reconnect_replay(
                     break;
                 }
             }
-            // Relationship replay (orphan-edge repair). The node replay above only
-            // restores node CONTENT via NodeUpsert — it never recreates the
+            // Relationship reconciliation sweep (T10, #96). The node replay above
+            // only restores node CONTENT via NodeUpsert — it never recreates the
             // `has_child` EDGE. An edge dropped on the live Realtime channel is
-            // otherwise never re-pulled, leaving the child orphaned / invisible
-            // under its parent.
+            // otherwise never re-pulled, leaving the child orphaned under its parent.
             //
-            // Sweep the FULL edge set (from 0), NOT `sync_seq > cursor`: a warm
-            // daemon whose node cursor is already advanced would otherwise never
-            // re-pull the OLDER edges it missed — the orphaned children predate the
-            // cursor (low `sync_seq`), which is exactly the bug seen in the live
-            // two-window demo. `create_parent_edge` is idempotent so re-applying
-            // existing edges is a no-op, and the edge set is bounded. (A dedicated
-            // relationship cursor could make this incremental — a later optimization
-            // tracked with the #95 reconcile work.)
+            // Re-pull `relationships` with `sync_seq > last_rel_cursor` via a
+            // DEDICATED cursor — the node and relationship `sync_seq` sequences are
+            // independent, so the node cursor can't track edges. The node replay ran
+            // first, so the endpoints are already present and edges APPLY rather than
+            // buffer; `create_parent_edge` is idempotent. A fresh/wiped daemon has
+            // `rel_cursor = None` and re-pulls every edge (consistent because both
+            // cursors live in the one state file and are wiped together). This
+            // replaces the interim "sweep all edges from 0 every reconnect" (#123).
+            let rel_cursor = sync_state.lock().await.last_rel_cursor();
             match replay_relationships_since(
                 &http,
                 &config.base_url,
                 &config.anon_key,
                 &config.schema,
                 jwt,
-                None,
+                rel_cursor,
             )
             .await
             {
-                Ok((rel_applies, _)) => {
+                Ok((rel_applies, rel_max)) => {
                     let rn = rel_applies.len();
                     for change in rel_applies {
                         let _ = apply_change(ns, &pending_edges, change).await;
                     }
+                    if let Some(rc) = rel_max {
+                        sync_state.lock().await.set_rel_cursor(rc);
+                    }
                     if rn > 0 {
                         info!(
                             edges = rn,
-                            "reconnect replay: re-swept relationships (orphan-edge repair)"
+                            rel_cursor = ?rel_max,
+                            "reconnect replay: relationship reconciliation sweep"
                         );
                     }
                 }
                 Err(e) => {
-                    warn!(error = %e, "reconnect relationship replay failed — continuing with live sync")
+                    warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
                 }
             }
             // Persist unconditionally: `set_sync_cursor` is monotonic, so this also

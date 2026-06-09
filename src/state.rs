@@ -36,6 +36,19 @@ pub struct SyncStateData {
     /// only advances — `set_sync_cursor` enforces this invariant.
     pub last_sync_cursor: Option<u64>,
 
+    /// Cursor for the `relationships` reconciliation sweep (T10, #96).
+    ///
+    /// Separate from `last_sync_cursor` because the node and relationship streams
+    /// have independent `sync_seq` sequences — the node cursor advancing past a
+    /// relationship's seq must not skip that edge. The reconnect sweep re-pulls
+    /// `relationships` rows with `sync_seq > last_rel_cursor` and advances it to the
+    /// batch max; `None` ⇒ from the beginning (a fresh/wiped daemon re-pulls all
+    /// edges). Both cursors live in the same state file, so they're wiped together,
+    /// keeping an empty-DB restart consistent. Replaces the interim "sweep all edges
+    /// from 0 every reconnect" from #123.
+    #[serde(default)]
+    pub last_rel_cursor: Option<u64>,
+
     /// Per-node sync tracking: `node_id → NodeSyncState`.
     ///
     /// Drives the reconciliation sweep: nodes whose local version exceeds
@@ -112,6 +125,19 @@ impl SyncStateManager {
         let current = self.state.last_sync_cursor.unwrap_or(0);
         if cursor > current {
             self.state.last_sync_cursor = Some(cursor);
+        }
+    }
+
+    /// Return the last recorded `relationships` sweep cursor, if any (T10, #96).
+    pub fn last_rel_cursor(&self) -> Option<u64> {
+        self.state.last_rel_cursor
+    }
+
+    /// Advance the relationship-sweep cursor. Monotonic, like `set_sync_cursor`.
+    pub fn set_rel_cursor(&mut self, cursor: u64) {
+        let current = self.state.last_rel_cursor.unwrap_or(0);
+        if cursor > current {
+            self.state.last_rel_cursor = Some(cursor);
         }
     }
 
@@ -332,6 +358,33 @@ mod tests {
                 .unwrap()
                 .last_synced_cloud_version,
             7
+        );
+    }
+
+    #[test]
+    fn rel_cursor_is_monotonic_independent_and_persists() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.last_rel_cursor(), None);
+
+        mgr.set_rel_cursor(368);
+        assert_eq!(mgr.last_rel_cursor(), Some(368));
+        mgr.set_rel_cursor(100); // stale/reordered — ignored (monotonic)
+        assert_eq!(mgr.last_rel_cursor(), Some(368));
+        mgr.set_rel_cursor(500);
+        assert_eq!(mgr.last_rel_cursor(), Some(500));
+
+        // Independent of the node cursor.
+        mgr.set_sync_cursor(42);
+        assert_eq!(mgr.last_sync_cursor(), Some(42));
+        assert_eq!(mgr.last_rel_cursor(), Some(500));
+
+        // Round-trips to disk; an older state file (no field) loads as None.
+        mgr.save().unwrap();
+        assert_eq!(
+            SyncStateManager::load(path).unwrap().last_rel_cursor(),
+            Some(500)
         );
     }
 
