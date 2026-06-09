@@ -240,7 +240,12 @@ async fn main() -> Result<()> {
             .context("init NodeService")?,
     );
 
-    let node_service_grpc = NodeServiceImpl::new(node_service.clone(), None);
+    // Embeddings are disabled in the Pro daemon — pass an empty embedding-state
+    // handle (core's NodeServiceImpl::new now takes the shared state, not Option).
+    let node_service_grpc = NodeServiceImpl::new(
+        node_service.clone(),
+        Arc::new(tokio::sync::RwLock::new(None)),
+    );
 
     // --- Pro services -----------------------------------------------
     let cancel = CancellationToken::new();
