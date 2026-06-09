@@ -314,6 +314,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Membership reconcile: catch collections gained/lost while offline — the
         // gap neither the live socket nor cursor replay can close (T9, #95).
         reconcile_membership(&config, &jwt, &sync_service_local, &handles.sync_state).await;
+        // Identity bind (#125, ADR-037): on first authenticated sync, bind the
+        // local PersonNode (seeded by core#133 as auth_status:"local") to this
+        // Supabase identity — one idempotent `auth_identities` row keyed on the
+        // node id. Upgrades the node in place; never recreated.
+        ensure_identity_bound(&config, &jwt, &node_service, &handles.sync_state).await;
 
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
@@ -761,6 +766,146 @@ async fn reconcile_membership(
         if let Err(e) = st.save() {
             warn!(error = %e, "membership reconcile: known-collections save failed");
         }
+    }
+}
+
+/// Decode the `sub` (subject = Supabase user uid) claim from a JWT without
+/// verifying the signature — the token already passed GoTrue and drives RLS;
+/// we only need the uid it asserts. Returns `None` if the token is malformed.
+fn jwt_subject(jwt: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload_b64 = jwt.split('.').nth(1)?;
+    // JWT payloads are base64url; GoTrue emits them unpadded, but tolerate both.
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// The local seed PersonNode awaiting bind: the one with `auth_status: "local"`.
+/// `None` once bound (it flips to `"bound"`) or when core predates the #133 seed.
+async fn local_seed_person(ns: &Arc<NodeService>) -> Option<nodespace_core::Node> {
+    let people = ns.query_nodes_by_type("person", None).await.ok()?;
+    people.into_iter().find(|n| {
+        n.properties
+            .get("person")
+            .and_then(|p| p.get("auth_status"))
+            .and_then(|v| v.as_str())
+            == Some("local")
+    })
+}
+
+/// Identity bind (#125, ADR-037). On the first authenticated sync, bind the local
+/// PersonNode to this Supabase identity: insert one `auth_identities` row
+/// `(person_node_id, supabase_uid)`, then flip the node to `auth_status: "bound"`
+/// and record the bound id in local sync state. The **local record** is the guard,
+/// so once bound we never re-attempt. Best-effort: any failure leaves the node
+/// `"local"` so the next reconnect retries.
+async fn ensure_identity_bound(
+    config: &ProConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    if sync_state.lock().await.bound_person_id().is_some() {
+        return; // already bound on this device
+    }
+    let Some(person) = local_seed_person(ns).await else {
+        return; // no seeded local person (pre-#133 core)
+    };
+    let Some(uid) = jwt_subject(jwt) else {
+        warn!("identity bind: JWT has no decodable `sub` claim — skipping");
+        return;
+    };
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    else {
+        warn!("identity bind: HTTP client build failed — skipping this attempt");
+        return;
+    };
+    let url = format!(
+        "{}/rest/v1/auth_identities",
+        config.base_url.trim_end_matches('/')
+    );
+    let resp = http
+        .post(&url)
+        .header("apikey", &config.anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Content-Profile", &config.schema)
+        .header("Content-Type", "application/json")
+        .header("Prefer", "return=minimal")
+        .json(&serde_json::json!({
+            "person_node_id": person.id,
+            "supabase_uid": uid,
+        }))
+        .send()
+        .await;
+    let (status, body) = match resp {
+        Ok(r) => (r.status().as_u16(), r.text().await.unwrap_or_default()),
+        Err(e) => {
+            warn!(error = %e, "identity bind: auth_identities INSERT failed — will retry");
+            return;
+        }
+    };
+    let dup = body.contains("23505");
+    if (200..300).contains(&status) || (dup && body.contains("person_node_id")) {
+        // Success, or a person_node_id unique-violation = this person already bound
+        // (idempotent — e.g. a prior reconnect inserted it before persisting state).
+        mark_person_bound(ns, &person, sync_state).await;
+        info!(person_node_id = %person.id, "identity bound to Supabase uid (#125)");
+    } else if dup && body.contains("supabase_uid") {
+        // This Supabase account is already bound to a DIFFERENT person_node_id — a
+        // cross-device seed conflict (each install seeds its own local PersonNode).
+        // Do NOT mark bound: surface it rather than have two persons claim one uid.
+        error!(
+            person_node_id = %person.id,
+            "identity bind: this Supabase account already binds a different PersonNode \
+             (cross-device seed conflict) — not binding; needs manual reconciliation"
+        );
+    } else {
+        warn!(
+            status,
+            body, "identity bind: auth_identities INSERT rejected — will retry"
+        );
+    }
+}
+
+/// Mark the seeded PersonNode bound: flip `auth_status` → `"bound"` (a non-sensitive
+/// marker) and record the bound id in **local** sync state. The private
+/// `supabase_uid` is deliberately NOT written to the node's replicated properties —
+/// a person node in an open collection is readable by any tenant user (cloud#23), so
+/// the authoritative mapping stays server-side in `auth_identities`.
+async fn mark_person_bound(
+    ns: &Arc<NodeService>,
+    person: &nodespace_core::Node,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    let mut props = person.properties.clone();
+    if let Some(person_ns) = props
+        .as_object_mut()
+        .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
+        .and_then(|v| v.as_object_mut())
+    {
+        person_ns.insert("auth_status".into(), serde_json::json!("bound"));
+    }
+    let update = NodeUpdate {
+        properties: Some(props),
+        ..Default::default()
+    };
+    if let Err(e) = ns.update_node(&person.id, person.version, update).await {
+        warn!(error = %e, "identity bind: marking person bound failed — will retry");
+        return;
+    }
+    let mut st = sync_state.lock().await;
+    st.set_bound_person_id(&person.id);
+    if let Err(e) = st.save() {
+        warn!(error = %e, "identity bind: persisting bound_person_id failed");
     }
 }
 
@@ -1340,6 +1485,26 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn jwt_subject_decodes_sub_claim() {
+        use base64::Engine as _;
+        // header.payload.signature; payload = base64url({"sub":"...","role":"authenticated"}).
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"sub":"11111111-2222-3333-4444-555555555555","role":"authenticated"}"#);
+        let jwt = format!("hdr.{payload}.sig");
+        assert_eq!(
+            jwt_subject(&jwt).as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+    }
+
+    #[test]
+    fn jwt_subject_rejects_malformed() {
+        assert_eq!(jwt_subject("not-a-jwt"), None); // no second segment
+        assert_eq!(jwt_subject("a.@@@.c"), None); // payload not base64
+        assert_eq!(jwt_subject("hdr.e30.sig"), None); // payload {} has no `sub`
+    }
 
     fn make_test_config() -> ProConfig {
         ProConfig {

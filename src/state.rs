@@ -77,6 +77,16 @@ pub struct SyncStateData {
     /// load-bearing rather than a convention the harness happens to follow.
     #[serde(default)]
     pub db_epoch: Option<String>,
+
+    /// This device's bound PersonNode id (#125). Recorded **locally** when the
+    /// daemon binds the local PersonNode to its Supabase identity, so the actor
+    /// is identifiable across restarts without writing the (private) `supabase_uid`
+    /// into the PersonNode's replicated `properties` — a person node in an open
+    /// collection is readable by any tenant user (cloud#23), so the uid must not
+    /// ride along there. The authoritative person↔uid mapping lives server-side in
+    /// `auth_identities`; this is just the local "which person is me" pointer.
+    #[serde(default)]
+    pub bound_person_id: Option<String>,
 }
 
 /// Manages sync state persistence to and from a JSON file on disk.
@@ -167,6 +177,16 @@ impl SyncStateManager {
         self.state.last_rel_cursor = None;
         self.state.db_epoch = Some(db_epoch.to_string());
         dropped
+    }
+
+    /// This device's bound PersonNode id, if the identity bind has completed (#125).
+    pub fn bound_person_id(&self) -> Option<&str> {
+        self.state.bound_person_id.as_deref()
+    }
+
+    /// Record this device's bound PersonNode id after the identity bind lands.
+    pub fn set_bound_person_id(&mut self, person_node_id: &str) {
+        self.state.bound_person_id = Some(person_node_id.to_string());
     }
 
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
