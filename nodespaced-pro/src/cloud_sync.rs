@@ -1107,8 +1107,20 @@ async fn apply_change(
                 return Ok(false); // deferred — buffered, not durably applied
             }
         }
-        // member_of is owned by the atomic node insert; mentions/custom and edge
-        // deletes are not yet routed (relationship-sync follow-up, #105).
+        // A remote has_child edge DELETE (a node moved/unparented on another
+        // device) → remove the local edge so the child detaches here too (#105).
+        // Best-effort: a missing local edge (already gone, or never landed) is a
+        // no-op. Endpoints are raw TEXT ids (#119), matching the local ids.
+        RemoteApply::RelDelete { rel } if rel.relationship_type == "has_child" => {
+            if let Err(e) = ns
+                .delete_relationship(&rel.in_node, "has_child", &rel.out_node)
+                .await
+            {
+                debug!(parent = %rel.in_node, child = %rel.out_node, error = %e, "apply: has_child edge delete — local edge absent, skipping");
+            }
+        }
+        // member_of membership lives server-side (no local edge); mentions/custom
+        // edges aren't routed here.
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
     Ok(true)
