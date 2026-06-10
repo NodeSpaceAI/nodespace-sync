@@ -127,7 +127,7 @@ async fn main() -> Result<()> {
     // A date-page id (`YYYY-MM-DD`) exercises the symbolic→UUID bridge. Use a
     // per-run future date so repeated runs don't pile up on one cloud row (the
     // real app uses *today*; any YYYY-MM-DD travels the identical code path).
-    let nonce_days = (chrono::Utc::now().timestamp_millis() % 9000 + 1000) as i64;
+    let nonce_days = chrono::Utc::now().timestamp_millis() % 9000 + 1000;
     let today = (chrono::Utc::now() + chrono::Duration::days(nonce_days))
         .format("%Y-%m-%d")
         .to_string();
