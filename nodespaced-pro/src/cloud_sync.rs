@@ -835,10 +835,53 @@ async fn ensure_identity_bound(
         warn!("identity bind: HTTP client build failed — skipping this attempt");
         return;
     };
-    let url = format!(
-        "{}/rest/v1/auth_identities",
-        config.base_url.trim_end_matches('/')
-    );
+    let base = config.base_url.trim_end_matches('/');
+
+    // The `auth_identities.person_node_id` FK requires the PersonNode row to exist
+    // in cloud.nodes first. The seed runs at NodeService construction — before the
+    // live push consumer subscribes — so its create event is missed and the node is
+    // never pushed; the bind would then 23503 on the FK. Push it here, idempotently,
+    // before binding. A standalone person node (no restricted ancestor) passes
+    // nodes_insert under open-default.
+    let node_row = serde_json::json!({
+        "id": person.id,
+        "node_type": person.node_type,
+        "content": person.content,
+        "properties": person.properties,
+        "version": person.version,
+    });
+    match http
+        .post(format!("{base}/rest/v1/nodes"))
+        .header("apikey", &config.anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Content-Profile", &config.schema)
+        .header("Content-Type", "application/json")
+        .header("Prefer", "return=minimal")
+        .json(&node_row)
+        .send()
+        .await
+    {
+        Ok(r) if (200..300).contains(&r.status().as_u16()) => {}
+        Ok(r) => {
+            let s = r.status().as_u16();
+            let b = r.text().await.unwrap_or_default();
+            if !b.contains("23505") {
+                // 23505 = already in cloud (fine). Anything else (RLS, etc.) → retry.
+                warn!(
+                    status = s,
+                    body = b,
+                    "identity bind: PersonNode push (pre-bind) rejected — will retry"
+                );
+                return;
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "identity bind: PersonNode push failed — will retry");
+            return;
+        }
+    }
+
+    let url = format!("{base}/rest/v1/auth_identities");
     let resp = http
         .post(&url)
         .header("apikey", &config.anon_key)
