@@ -29,10 +29,19 @@
 #   3. Toolchain: Rust (cargo), bun, and wrangler (`npx wrangler`).
 #   4. Desktop app built (NodeSpace.app). This script builds it if missing.
 #
-# ⚠️ NOT YET VERIFIED END-TO-END. The two-window demo proves the SYNC TRANSPORT;
-#    this script is the harness to prove the REAL AUTH path (pill → Worker → daemon
-#    → sync), which has never been exercised live. Treat the first run as a test:
-#    if sign-in stalls, check /tmp/ns-device-*.log and the wrangler dev output.
+# ✅ VERIFIED so far (against live tenant_demo, 2026-06-10): the sync transport,
+#    the ADR-037 TEXT-id schema + open-by-default RLS, the PersonNode identity bind
+#    (#125), and the restricted-collection enforcement (#126/#28/#30). The deployed
+#    auth Worker is T13-validated. The one piece THIS harness exercises that the
+#    headless smokes don't is the REAL AUTH PILL path: app sign-in → daemon
+#    InitiateOAuth → local Worker → Supabase → JWT/refresh → sync. Treat the first
+#    run as the test of that path; if sign-in stalls, check $WLOG + $DLOG.
+#
+# NOTE on two devices, ONE Supabase account: each install seeds its OWN local
+#    PersonNode, so only the FIRST device to sign in binds it (auth_identities);
+#    the second logs a benign "cross-device seed conflict" and does NOT bind. Sync
+#    still works fully (it rides the JWT + open-collection access, not the person
+#    binding). A shared single identity across devices is future work (#75).
 #
 #   Usage:  bash scripts/device-sync.sh
 # ──────────────────────────────────────────────────────────────────────────────
@@ -72,14 +81,19 @@ ALOG="/tmp/ns-$USER_ID-app.log"
 ANON_KEY="$(grep -E '^SUPABASE_ANON_KEY' "$WORKER_DIR/.dev.vars" | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs)"
 [ -n "$ANON_KEY" ] || { echo "SUPABASE_ANON_KEY not found in $WORKER_DIR/.dev.vars"; exit 1; }
 
-# ── Build if needed ────────────────────────────────────────────────────────────
-if [ ! -x "$DAEMON" ]; then
-  echo "▶ building daemon (cargo build -p nodespaced-pro)…"
-  ( cd "$SYNC" && cargo build -p nodespaced-pro --bin nodespaced-pro ) || exit 1
-fi
-if [ ! -x "$APP_BIN" ]; then
+# ── Build ──────────────────────────────────────────────────────────────────────
+# Daemon: ALWAYS rebuild (incremental cargo is fast) so the device picks up the
+# latest core dep + sync fixes — the ADR-037 bind/auto-admin only work on a daemon
+# built against core ≥ 0f5ce70. App: only when missing or REBUILD_APP=1 (tauri
+# build is slow); rebuild it after a core change so the UI matches the daemon.
+echo "▶ building daemon (cargo build -p nodespaced-pro)…"
+( cd "$SYNC" && cargo build -p nodespaced-pro --bin nodespaced-pro ) || exit 1
+if [ ! -x "$APP_BIN" ] || [ "${REBUILD_APP:-0}" = "1" ]; then
   echo "▶ building desktop app (bunx tauri build) — this takes a while…"
-  ( cd "$CORE/packages/desktop-app" && bunx tauri build ) || exit 1
+  # NB: the final bundle_dmg.sh step exits non-zero (harmless — only the optional
+  # .dmg fails); the .app itself is complete, so don't abort on it — verify it.
+  ( cd "$CORE/packages/desktop-app" && bunx tauri build ) || true
+  [ -x "$APP_BIN" ] || { echo "app build failed (no $APP_BIN)"; exit 1; }
 fi
 
 # ── Clean this device's previous run (NOT the demo's paths) ────────────────────
