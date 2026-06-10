@@ -319,12 +319,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Supabase identity — one idempotent `auth_identities` row keyed on the
         // node id. Upgrades the node in place; never recreated.
         ensure_identity_bound(&config, &jwt, &node_service, &handles.sync_state).await;
-        // Auto-admin bootstrap (#126, ADR-037 §6): make the local actor an admin of
-        // every restricted collection it owns, so flipping restrictedToMembers→true
-        // can never lock everyone out. Idempotent; pairs with the cloud Last-Admin
-        // trigger (nodespace-cloud#25) that then keeps ≥1 admin.
-        ensure_actor_admin_on_restricted(&config, &jwt, &node_service, &handles.sync_state, &echo)
-            .await;
+        // Auto-admin bootstrap (#126, ADR-037 §6) is handled server-side: the cloud
+        // `auto_admin_on_restrict` trigger grants the actor admin atomically when a
+        // collection flips restrictedToMembers→true. A client-side INSERT here would
+        // also be RLS-rejected for a non-admin (`can_modify_membership`), so there is
+        // no daemon-side bootstrap.
 
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
@@ -958,80 +957,6 @@ async fn mark_person_bound(
     }
 }
 
-/// Is this collection node restricted? ADR-037 stores the flag namespaced under
-/// the collection type: `properties.collection.restrictedToMembers == true`.
-fn is_restricted_collection(node: &nodespace_core::Node) -> bool {
-    node.properties
-        .get("collection")
-        .and_then(|c| c.get("restrictedToMembers"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-}
-
-/// Auto-admin bootstrap (#126, ADR-037 §6). Membership lives server-side, so on
-/// each authenticated reconnect we ensure the local actor is an **admin**
-/// `member_of` every restricted collection it holds locally — upserting one edge
-/// per collection in the cloud. Idempotent and best-effort: a failed upsert just
-/// retries next reconnect. Together with the cloud Last-Admin trigger
-/// (nodespace-cloud#25), restricting a collection can never lock everyone out.
-///
-/// No-op until the deps are live: needs the local PersonNode (core#133) and the
-/// `restrictedToMembers` field (core#1372). On pre-dep core, no person exists and
-/// no collection carries the flag, so the loop finds nothing.
-async fn ensure_actor_admin_on_restricted(
-    config: &ProConfig,
-    jwt: &str,
-    ns: &Arc<NodeService>,
-    sync_state: &Arc<Mutex<SyncStateManager>>,
-    echo: &Arc<EchoGuard>,
-) {
-    // The actor is this device's bound PersonNode (#125 records its id in local
-    // state — no `supabase_uid` on the synced node to key off), falling back to the
-    // still-unbound local seed before the bind lands. Other users' person nodes can
-    // sync down once a collection is shared, so this must NOT just pick any person.
-    let person_id = match sync_state.lock().await.bound_person_id() {
-        Some(id) => id.to_string(),
-        None => match local_seed_person(ns).await {
-            Some(p) => p.id,
-            None => return, // no actor yet (pre-#133 core / not signed in)
-        },
-    };
-    let restricted: Vec<String> = match ns.query_nodes_by_type("collection", None).await {
-        Ok(cols) => cols
-            .into_iter()
-            .filter(is_restricted_collection)
-            .map(|c| c.id)
-            .collect(),
-        Err(e) => {
-            warn!(error = %e, "auto-admin: collection query failed — skipping");
-            return;
-        }
-    };
-    if restricted.is_empty() {
-        return;
-    }
-
-    let writer = PostgrestWriter::new(
-        PostgrestConfig::new(
-            config.base_url.clone(),
-            config.anon_key.clone(),
-            config.schema.clone(),
-        ),
-        echo.clone(),
-    );
-    for collection_id in restricted {
-        match writer
-            .ensure_member_of_admin(jwt, &person_id, &collection_id)
-            .await
-        {
-            Ok(_) => info!(%collection_id, "auto-admin: actor ensured admin (#126)"),
-            Err(e) => {
-                warn!(error = %e, %collection_id, "auto-admin: admin upsert failed — will retry")
-            }
-        }
-    }
-}
-
 /// Delete a collection's local content: its `has_child` descendants (leaves first)
 /// then the collection node itself. A no-op for any id not present locally, so a
 /// collection that was never synced is harmless to "drop".
@@ -1620,27 +1545,6 @@ mod tests {
             jwt_subject(&jwt).as_deref(),
             Some("11111111-2222-3333-4444-555555555555")
         );
-    }
-
-    #[test]
-    fn is_restricted_collection_reads_namespaced_flag() {
-        let restricted = nodespace_core::Node::new(
-            "collection".into(),
-            "Secret".into(),
-            serde_json::json!({ "collection": { "restrictedToMembers": true } }),
-        );
-        assert!(is_restricted_collection(&restricted));
-
-        // Default / open: flag false, absent, or wrong shape → not restricted.
-        let open = nodespace_core::Node::new(
-            "collection".into(),
-            "Open".into(),
-            serde_json::json!({ "collection": { "restrictedToMembers": false } }),
-        );
-        assert!(!is_restricted_collection(&open));
-        let bare =
-            nodespace_core::Node::new("collection".into(), "Bare".into(), serde_json::json!({}));
-        assert!(!is_restricted_collection(&bare));
     }
 
     #[test]

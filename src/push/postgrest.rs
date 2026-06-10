@@ -392,47 +392,6 @@ impl PostgrestWriter {
         self.insert_relationship(jwt, &edge).await
     }
 
-    /// Auto-admin bootstrap (ADR-037 §6, #126): ensure `node_id` is an **admin**
-    /// member of `collection_id`. Upserts the `member_of` edge with
-    /// `permission: "admin"` (`Prefer: resolution=merge-duplicates`), so a
-    /// pre-existing plain membership is *upgraded* rather than left stale and a
-    /// re-run is idempotent. Same deterministic edge id as [`Self::ensure_member_of`]
-    /// so both paths address the one row.
-    pub async fn ensure_member_of_admin(
-        &self,
-        jwt: &str,
-        node_id: &str,
-        collection_id: &str,
-    ) -> Result<WriteOutcome> {
-        let id = uuid::Uuid::new_v5(
-            &MEMBER_OF_ID_NAMESPACE,
-            format!("{collection_id}:{node_id}:member_of").as_bytes(),
-        )
-        .to_string();
-        let edge = serde_json::json!({
-            "id": id,
-            "in_node": collection_id,
-            "out_node": node_id,
-            "relationship_type": "member_of",
-            "properties": { "permission": "admin" },
-        });
-        let resp = self
-            .auth(
-                self.http
-                    .post(table_url(&self.config.base_url, "relationships")),
-                jwt,
-            )
-            .header("Content-Profile", &self.config.schema)
-            .header("Prefer", "resolution=merge-duplicates,return=minimal")
-            .json(&edge)
-            .send()
-            .await
-            .context("UPSERT member_of admin request")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        classify_edge_insert(status, &body)
-    }
-
     /// INSERT a relationship edge (`has_child` / `member_of`). `42501` →
     /// `NotApplied`. Uses `return=minimal`.
     pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
