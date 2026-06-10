@@ -9,6 +9,7 @@
 //!      (nested + symbolic-id), and
 //!   3. inserting a node `After` the middle sibling lands it at index 2, not the
 //!      top (the Enter→line-1 ordering fix).
+//!
 //! Run it WHILE the demo windows are open — it does not disturb them.
 
 use anyhow::{Context, Result};
