@@ -20,8 +20,19 @@
 #   - THIS runs ONE daemon + ONE app per device and uses the REAL pill → Worker
 #     auth, so it exercises the production sign-in path across TWO devices.
 #
-# No local Worker needed anymore: the release app talks to the deployed
-# pro.nodespace.ai directly (the old per-device `wrangler dev` step is gone).
+# No local Worker needed: the release app talks to the deployed pro.nodespace.ai
+# directly (the old per-device `wrangler dev` step is gone).
+#
+# ── Logs (for debugging a broken run later) ────────────────────────────────────
+#   Everything lands in a DURABLE, timestamped per-run dir:
+#       ~/nodespace/logs/device-sync/<device>/<YYYYmmdd-HHMMSS>/
+#         ├── manifest.txt   device, config, git commits, binary versions, status
+#         ├── daemon.log      nodespaced-pro (RUST_LOG, default info)
+#         ├── app.log         the desktop app (gRPC connect, sign-in, sync)
+#         └── run.log         this script's own output + checkpoints
+#   `…/<device>/latest` symlinks the newest run. For deeper traces:
+#   `RUST_LOG=debug bash scripts/device-sync.sh`. To share for debugging:
+#   `tar -czf device-logs.tgz -C ~/nodespace/logs/device-sync <device>/latest/`.
 #
 # ── Prereqs on each device ─────────────────────────────────────────────────────
 #   1. Repo checked out with the sibling layout: ~/nodespace/{sync,core}
@@ -56,8 +67,19 @@ USER_ID="device-$DEVICE"
 SOCK="/tmp/ns-$USER_ID.sock"
 DB="/tmp/ns-$USER_ID/db"
 APP_DB="$HOME/.nodespace/database/$USER_ID"
-DLOG="/tmp/ns-$USER_ID-daemon.log"
-ALOG="/tmp/ns-$USER_ID-app.log"
+
+# ── Durable per-run log dir ────────────────────────────────────────────────────
+RUN_TS="$(date +%Y%m%d-%H%M%S)"
+LOGDIR="$ROOT/logs/device-sync/$DEVICE/$RUN_TS"
+mkdir -p "$LOGDIR"
+ln -sfn "$LOGDIR" "$ROOT/logs/device-sync/$DEVICE/latest" 2>/dev/null || true
+DLOG="$LOGDIR/daemon.log"
+ALOG="$LOGDIR/app.log"
+MANIFEST="$LOGDIR/manifest.txt"
+RUNLOG="$LOGDIR/run.log"
+# Mirror this script's own stdout/stderr into run.log for later debugging.
+exec > >(tee -a "$RUNLOG") 2>&1
+echo "▶ device-sync run $RUN_TS on device '$DEVICE' — logs: $LOGDIR"
 
 # ── Anon key (publishable; the daemon's Supabase data apikey) ──────────────────
 [ -f "$ROOT/.env" ] || { echo "missing $ROOT/.env (needs SUPABASE_ACCESS_TOKEN) — set NODESPACE_ROOT?"; exit 1; }
@@ -79,9 +101,31 @@ if [ ! -x "$APP_BIN" ] || [ "${REBUILD_APP:-0}" = "1" ]; then
   [ -x "$APP_BIN" ] || { echo "app build failed (no $APP_BIN)"; exit 1; }
 fi
 
+# ── Write the run manifest (what's running — for debugging later) ──────────────
+RUST_LOG_LEVEL="${RUST_LOG:-info}"
+{
+  echo "run            : $RUN_TS"
+  echo "device         : $DEVICE"
+  echo "user_id        : $USER_ID"
+  echo "socket         : $SOCK"
+  echo "daemon_db      : $DB"
+  echo "app_db         : $APP_DB"
+  echo "supabase_url   : $SUPABASE_URL"
+  echo "schema         : $SCHEMA"
+  echo "collection     : $COLLECTION"
+  echo "auth_worker    : https://pro.nodespace.ai (release app default)"
+  echo "RUST_LOG       : $RUST_LOG_LEVEL"
+  echo "sync_commit    : $(git -C "$SYNC" rev-parse --short HEAD 2>/dev/null)  ($(git -C "$SYNC" rev-parse --abbrev-ref HEAD 2>/dev/null))"
+  echo "core_commit    : $(git -C "$CORE" rev-parse --short HEAD 2>/dev/null)  ($(git -C "$CORE" rev-parse --abbrev-ref HEAD 2>/dev/null))"
+  echo "daemon_bin     : $DAEMON  (mtime $(stat -f '%Sm' "$DAEMON" 2>/dev/null || stat -c '%y' "$DAEMON" 2>/dev/null))"
+  echo "app_bin        : $APP_BIN  (mtime $(stat -f '%Sm' "$APP_BIN" 2>/dev/null || stat -c '%y' "$APP_BIN" 2>/dev/null))"
+  echo "pro_healthz    : $(curl -s -o /dev/null -w '%{http_code}' --max-time 8 https://pro.nodespace.ai/healthz 2>/dev/null)"
+} > "$MANIFEST"
+echo "✓ wrote manifest: $MANIFEST"
+
 # ── Clean this device's previous run (NOT the demo's paths) ────────────────────
 pkill -f "nodespaced-pro --user-id $USER_ID" 2>/dev/null
-rm -rf "/tmp/ns-$USER_ID" "$SOCK" "$DLOG" "$ALOG"
+rm -rf "/tmp/ns-$USER_ID" "$SOCK"
 # Fresh local app+daemon state so the device re-pulls cleanly from cloud (avoids
 # an empty DB booting with a stale sync cursor — the two-window-demo wipe fix).
 rm -rf "$APP_DB" "$HOME/.nodespace/sync-state-$USER_ID.json"
@@ -91,7 +135,7 @@ echo "▶ starting daemon ($USER_ID)…"
 NODESPACED_SOCKET="$SOCK" NODESPACED_DB_PATH="$DB" \
 NODESPACED_PRO_SUPABASE_URL="$SUPABASE_URL" NODESPACED_PRO_ANON_KEY="$ANON_KEY" \
 NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLLECTION" \
-RUST_LOG=info \
+RUST_LOG="$RUST_LOG_LEVEL" \
   "$DAEMON" --user-id "$USER_ID" >"$DLOG" 2>&1 &
 PID_D=$!
 sleep 3
@@ -120,11 +164,14 @@ NodeSpace Pro is up on this device ($DEVICE).
   sign in binds it (auth_identities); the second logs a benign cross-device-seed
   conflict and rides the JWT + open-collection access. Sync still works fully.
 
-  Logs:  daemon=$DLOG  app=$ALOG
+  Logs (durable, this run):  $LOGDIR
+    manifest.txt · daemon.log · app.log · run.log
+  Share for debugging:  tar -czf device-logs.tgz -C "$ROOT/logs/device-sync" "$DEVICE/$RUN_TS"
   Stop:  Ctrl-C (kills daemon + app for this device)
 ────────────────────────────────────────────────────────────────────────────────
 EOF
 
-trap 'kill $PID_A $PID_D 2>/dev/null' INT TERM
+trap 'echo "stopped at $(date +%H:%M:%S)" >> "$MANIFEST"; kill $PID_A $PID_D 2>/dev/null' INT TERM
 wait $PID_A
+echo "app exited at $(date +%H:%M:%S)" >> "$MANIFEST"
 kill $PID_D 2>/dev/null
