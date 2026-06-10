@@ -179,8 +179,18 @@ pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
                 Ok(Some(RemoteApply::RelUpsert { rel: Box::new(rel) }))
             }
             ChangeKind::Delete => {
-                let rel: SupabaseRelationship = parse_record(&change.old_record, "relationships")?;
-                Ok(Some(RemoteApply::RelDelete { rel: Box::new(rel) }))
+                // REPLICA IDENTITY FULL carries the old row; we only need the edge
+                // endpoints to remove the local has_child relationship. A partial
+                // old_record (e.g. a Realtime hiccup during a mass cascade) is
+                // skipped gracefully rather than erroring — a stale local edge is
+                // reconciled by the relationship sweep (#96).
+                match serde_json::from_value::<SupabaseRelationship>(change.old_record.clone()) {
+                    Ok(rel) => Ok(Some(RemoteApply::RelDelete { rel: Box::new(rel) })),
+                    Err(e) => {
+                        debug!(error = %e, "pull: relationship DELETE old_record incomplete — skipping");
+                        Ok(None)
+                    }
+                }
             }
         },
         // Embeddings flow through the dedicated embedding apply path, not here.
@@ -391,6 +401,16 @@ mod tests {
         del.table = "relationships".into();
         let apply = map_change(&del).unwrap().unwrap();
         assert!(matches!(&apply, RemoteApply::RelDelete { rel } if rel.id == "r1"));
+    }
+
+    #[test]
+    fn relationship_delete_with_partial_old_record_is_skipped_not_errored() {
+        // A DELETE whose old_record lacks the edge endpoints (a Realtime hiccup
+        // under a mass cascade) must skip gracefully (Ok(None)), NOT error — else
+        // it spams ERROR logs. The relationship sweep (#96) reconciles the edge.
+        let mut del = node_change("DELETE", Value::Null, json!({"id": "r1"}));
+        del.table = "relationships".into();
+        assert!(map_change(&del).unwrap().is_none());
     }
 
     #[test]
