@@ -95,8 +95,13 @@ pub async fn redeem_my_invites(
 /// Generic PostgREST call for a membership-operation RPC (M5, #147): `POST
 /// /rest/v1/rpc/<rpc>` with `args` as the JSON body, forwarding the caller's JWT
 /// so the cloud RPC's own admin / last-admin / open-vs-restricted gates apply
-/// (the daemon adds no authorization of its own). Returns the raw response body
-/// (the caller parses what it needs — most return `null`, a scalar, or rows).
+/// (the daemon adds no authorization of its own).
+///
+/// Returns the raw `(http_status, body)` — a transport failure is `Err`, but an
+/// HTTP error (incl. a gate rejection) is `Ok((status, body))` so the caller can
+/// read the PostgREST error `code` and map it to a precise status (a `42501`
+/// permission denial must NOT look like a retryable server fault). On 2xx the
+/// body is what the RPC returned (`null`, a scalar, or rows).
 pub async fn call_membership_rpc(
     http: &reqwest::Client,
     base_url: &str,
@@ -105,7 +110,7 @@ pub async fn call_membership_rpc(
     jwt: &str,
     rpc: &str,
     args: &serde_json::Value,
-) -> Result<String> {
+) -> Result<(u16, String)> {
     let url = format!("{}/rest/v1/rpc/{}", base_url.trim_end_matches('/'), rpc);
     let resp = http
         .post(&url)
@@ -120,10 +125,7 @@ pub async fn call_membership_rpc(
         .with_context(|| format!("rpc {rpc}"))?;
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
-    if !(200..300).contains(&status) {
-        bail!("{rpc} failed: HTTP {status}: {body}");
-    }
-    Ok(body)
+    Ok((status, body))
 }
 
 /// The membership delta between the last-known set and the current set.

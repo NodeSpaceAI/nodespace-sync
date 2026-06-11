@@ -157,7 +157,9 @@ message ApproveRequestRequest {
   // Optional tier override; empty => the requested tier.
   string permission = 2;
 }
-// Generic ack for membership mutations (carries an "ok"/collection-id detail).
+// Generic ack for membership mutations. `detail` is "ok" for SetMember /
+// RemoveMember / LeaveCollection / ApproveRequest; for AcceptInvite it is the
+// joined collection id (so the caller can pull it).
 message MembershipAck {
   string detail = 1;
 }

@@ -1725,9 +1725,13 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
 
 impl CloudSyncSvc {
     /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
-    /// user (M5, #147). UNAUTHENTICATED if not signed in; an RPC error (incl. a
-    /// server-side gate's 42501/403) maps to INTERNAL with the message. Returns the
-    /// raw response body for the caller to parse.
+    /// user (M5, #147), mapping the outcome to a precise gRPC status:
+    /// UNAUTHENTICATED if not signed in; a transport failure → UNAVAILABLE
+    /// (retryable); and a PostgREST error code →
+    /// `42501`→PERMISSION_DENIED (gate rejection — NOT a retryable fault),
+    /// `23514`→FAILED_PRECONDITION (last-admin protection),
+    /// `22023`→INVALID_ARGUMENT (bad permission / invalid-or-expired code / no such
+    /// request); anything else → INTERNAL. On success returns the raw body.
     async fn membership_call(&self, rpc: &str, args: serde_json::Value) -> Result<String, Status> {
         let jwt = self
             .token_store
@@ -1738,8 +1742,8 @@ impl CloudSyncSvc {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        call_membership_rpc(
+            .map_err(|e| Status::internal(format!("http client: {e}")))?;
+        let (status, body) = call_membership_rpc(
             &http,
             &self.config.base_url,
             &self.config.anon_key,
@@ -1749,7 +1753,24 @@ impl CloudSyncSvc {
             &args,
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))
+        .map_err(|e| Status::unavailable(format!("{rpc}: {e}")))?;
+        if (200..300).contains(&status) {
+            return Ok(body);
+        }
+        // PostgREST error: { "code": "<SQLSTATE>", "message": "...", ... }.
+        let err: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let code = err.get("code").and_then(|c| c.as_str()).unwrap_or_default();
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{rpc}: HTTP {status}"));
+        Err(match code {
+            "42501" => Status::permission_denied(msg),
+            "23514" => Status::failed_precondition(msg),
+            "22023" => Status::invalid_argument(msg),
+            _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
+        })
     }
 }
 
