@@ -22,7 +22,7 @@ default = []
 # Public repo — HTTPS form works anonymously and avoids needing SSH
 # auth in CI (the older ssh:// form failed on a 2026-05-18 CI run when
 # the deploy-key route stopped resolving).
-nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "0f5ce702d2d6607617f1b2dcff7a90d8ad504ed6" }
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "257af1a350943a148328bfb4ff80f6835793fac8" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
