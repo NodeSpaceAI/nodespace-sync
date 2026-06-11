@@ -27,7 +27,8 @@ use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::pull::membership::{
-    diff_membership, fetch_my_collections, is_suspicious_wholesale_loss, redeem_my_invites,
+    call_membership_rpc, diff_membership, fetch_my_collections, is_suspicious_wholesale_loss,
+    redeem_my_invites,
 };
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::replay::{replay_nodes_since, replay_relationships_since};
@@ -50,7 +51,10 @@ use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGr
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
-    InitiateOAuthRequest, InitiateOAuthResponse, MigrationProgressEvent, MigrationRequest,
+    AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
+    InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest, ListMembersRequest,
+    ListMembersResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
+    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, SetMemberRequest,
     SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
@@ -1574,6 +1578,178 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 "TriggerSync: refresh transient failure: {e}"
             ))),
         }
+    }
+
+    // --- Team membership (M5, #147) — thin adapters over the cloud RPCs. The
+    // daemon forwards the signed-in JWT and adds no authorization of its own; the
+    // server-side gate (admin / last-admin / open-vs-restricted) decides, surfacing
+    // a 42501/403 as an RPC error mapped to a gRPC status. ---
+
+    async fn set_member(
+        &self,
+        req: Request<SetMemberRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "set_member",
+            serde_json::json!({"p_collection": r.collection_id, "p_person": r.person_id, "p_permission": r.permission}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn remove_member(
+        &self,
+        req: Request<RemoveMemberRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "remove_member",
+            serde_json::json!({"p_collection": r.collection_id, "p_person": r.person_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn leave_collection(
+        &self,
+        req: Request<LeaveCollectionRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "leave_collection",
+            serde_json::json!({"p_collection": r.collection_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn list_members(
+        &self,
+        req: Request<ListMembersRequest>,
+    ) -> Result<Response<ListMembersResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "list_members",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_members: {e}")))?;
+        let members = rows
+            .iter()
+            .map(|m| Member {
+                person_id: m
+                    .get("person_node_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                permission: m
+                    .get("permission")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect();
+        Ok(Response::new(ListMembersResponse { members }))
+    }
+
+    async fn create_invite(
+        &self,
+        req: Request<CreateInviteRequest>,
+    ) -> Result<Response<CreateInviteResponse>, Status> {
+        let r = req.into_inner();
+        let mut args =
+            serde_json::json!({"p_collection": r.collection_id, "p_permission": r.permission});
+        if !r.email.is_empty() {
+            args["p_email"] = serde_json::Value::String(r.email);
+        }
+        if r.ttl_secs > 0 {
+            args["p_ttl_secs"] = serde_json::Value::from(r.ttl_secs);
+        }
+        let body = self.membership_call("create_invite", args).await?;
+        let code: String = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode create_invite: {e}")))?;
+        Ok(Response::new(CreateInviteResponse { code }))
+    }
+
+    async fn accept_invite(
+        &self,
+        req: Request<AcceptInviteRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call("accept_invite", serde_json::json!({"p_code": r.code}))
+            .await?;
+        let collection: String = serde_json::from_str(&body).unwrap_or_default();
+        Ok(Response::new(MembershipAck { detail: collection }))
+    }
+
+    async fn request_join(
+        &self,
+        req: Request<RequestJoinRequest>,
+    ) -> Result<Response<RequestJoinResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "request_join",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let request_id: String = serde_json::from_str(&body).unwrap_or_default();
+        Ok(Response::new(RequestJoinResponse { request_id }))
+    }
+
+    async fn approve_request(
+        &self,
+        req: Request<ApproveRequestRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        let mut args = serde_json::json!({"p_request_id": r.request_id});
+        if !r.permission.is_empty() {
+            args["p_permission"] = serde_json::Value::String(r.permission);
+        }
+        self.membership_call("approve_request", args).await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+}
+
+impl CloudSyncSvc {
+    /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
+    /// user (M5, #147). UNAUTHENTICATED if not signed in; an RPC error (incl. a
+    /// server-side gate's 42501/403) maps to INTERNAL with the message. Returns the
+    /// raw response body for the caller to parse.
+    async fn membership_call(&self, rpc: &str, args: serde_json::Value) -> Result<String, Status> {
+        let jwt = self
+            .token_store
+            .current()
+            .await
+            .map(|t| t.access_token)
+            .ok_or_else(|| Status::unauthenticated("not signed in"))?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        call_membership_rpc(
+            &http,
+            &self.config.base_url,
+            &self.config.anon_key,
+            &self.config.schema,
+            &jwt,
+            rpc,
+            &args,
+        )
+        .await
+        .map_err(|e| Status::internal(e.to_string()))
     }
 }
 

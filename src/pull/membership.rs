@@ -92,6 +92,40 @@ pub async fn redeem_my_invites(
     serde_json::from_str(&body).context("decode redeem_my_invites response")
 }
 
+/// Generic PostgREST call for a membership-operation RPC (M5, #147): `POST
+/// /rest/v1/rpc/<rpc>` with `args` as the JSON body, forwarding the caller's JWT
+/// so the cloud RPC's own admin / last-admin / open-vs-restricted gates apply
+/// (the daemon adds no authorization of its own). Returns the raw response body
+/// (the caller parses what it needs — most return `null`, a scalar, or rows).
+pub async fn call_membership_rpc(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    rpc: &str,
+    args: &serde_json::Value,
+) -> Result<String> {
+    let url = format!("{}/rest/v1/rpc/{}", base_url.trim_end_matches('/'), rpc);
+    let resp = http
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", schema)
+        .header("Content-Profile", schema)
+        .header("Content-Type", "application/json")
+        .body(args.to_string())
+        .send()
+        .await
+        .with_context(|| format!("rpc {rpc}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("{rpc} failed: HTTP {status}: {body}");
+    }
+    Ok(body)
+}
+
 /// The membership delta between the last-known set and the current set.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MembershipDelta {
