@@ -129,6 +129,14 @@ rm -rf "/tmp/ns-$USER_ID" "$SOCK"
 # Fresh local app+daemon state so the device re-pulls cleanly from cloud (avoids
 # an empty DB booting with a stale sync cursor — the two-window-demo wipe fix).
 rm -rf "$APP_DB" "$HOME/.nodespace/sync-state-$USER_ID.json"
+# #154: by default also drop the persisted Pro session for a clean run. Set
+# KEEP_SESSION=1 to preserve it and exercise the resume-without-re-login path
+# across runs (the daemon refreshes the saved token at boot — no pill).
+if [ "${KEEP_SESSION:-0}" = "1" ]; then
+  echo "  KEEP_SESSION=1 — preserving persisted Pro session (resume path)"
+else
+  rm -f "$HOME/.nodespace/session-$USER_ID.json"
+fi
 
 # ── 1. Daemon — Supabase config, NO --auto-signin (waits for the real pill PKCE) ─
 echo "▶ starting daemon ($USER_ID)…"
