@@ -71,10 +71,16 @@ done
 # ── 2. Build the app (Pro edition) ─────────────────────────────────────────────
 echo "▶ bun install (core)…"
 ( cd "$CORE" && bun install ) || exit 1
+# core is a cargo WORKSPACE, so artifacts land in core/target, NOT the per-crate
+# src-tauri/target. (the .dmg styler bundle_dmg.sh leaves read-write temp images on
+# failure — clean them + detach any mounted volume so it starts from a clean slate.)
+BUNDLE="$CORE/target/release/bundle"
+rm -f "$BUNDLE/macos/"rw.*.dmg 2>/dev/null
+hdiutil detach "/Volumes/NodeSpace" 2>/dev/null || true
+
 echo "▶ tauri build (Pro edition — config + baked NODESPACE_PRO_*)…"
-BUILD_START="$(date +%s)"
-# The final bundle_dmg.sh step can exit non-zero (harmless styling); we verify the
-# artifacts below rather than abort.
+# The final bundle_dmg.sh step can exit non-zero (only the optional .dmg styling —
+# the .app is complete); we verify the artifacts below rather than abort.
 ( cd "$APP" \
     && NODESPACE_PRO_SUPABASE_URL="$PRO_SUPABASE_URL" \
        NODESPACE_PRO_ANON_KEY="$PRO_ANON_KEY" \
@@ -83,18 +89,24 @@ BUILD_START="$(date +%s)"
        bunx tauri build --config src-tauri/tauri.pro.conf.json ) || true
 
 # ── 3. Report ──────────────────────────────────────────────────────────────────
-BUNDLE="$APP/src-tauri/target/release/bundle"
 APP_OUT="$BUNDLE/macos/NodeSpace.app"
-# Only a .dmg produced by THIS run (newer than build start) — never a stale one.
-DMG_OUT="$(find "$BUNDLE/dmg" -name '*.dmg' -newermt "@$BUILD_START" 2>/dev/null | head -1)"
+[ -d "$APP_OUT" ] || { echo "✗ app NOT built ($APP_OUT)"; exit 1; }
+# Always produce a reliable shareable artifact by zipping the .app — hdiutil/
+# bundle_dmg.sh is flaky in CI/headless, so don't depend on the .dmg.
+ZIP_OUT="$ROOT/NodeSpace-pro-$TRIPLE.zip"
+rm -f "$ZIP_OUT"
+( cd "$BUNDLE/macos" && ditto -c -k --sequesterRsrc --keepParent NodeSpace.app "$ZIP_OUT" )
+# A .dmg only if bundle_dmg.sh actually produced a compressed image (not a rw.* temp).
+DMG_OUT="$(find "$BUNDLE/dmg" -name '*.dmg' ! -name 'rw.*' 2>/dev/null | head -1)"
 echo ""
 echo "────────────────────────────────────────────────────────────────────────────────"
-if [ -d "$APP_OUT" ]; then echo "✓ app : $APP_OUT"; else echo "✗ app NOT built ($APP_OUT)"; exit 1; fi
-[ -n "$DMG_OUT" ] && echo "✓ dmg : $DMG_OUT" || echo "… no fresh .dmg (the .app above is still shareable)"
+echo "✓ app : $APP_OUT"
+echo "✓ zip : $ZIP_OUT   ← share this ($(du -h "$ZIP_OUT" 2>/dev/null | cut -f1))"
+[ -n "$DMG_OUT" ] && echo "✓ dmg : $DMG_OUT" || echo "… .dmg styling (bundle_dmg.sh) flaked — share the .zip above instead"
 cat <<EOF
 
-Built for $TRIPLE. Share the .dmg (or zip the .app) with same-arch Macs. UNSIGNED,
-so on the receiving Mac, once, before first launch:
+Built for $TRIPLE. Share the .zip (or .dmg) with same-arch Macs. UNSIGNED, so on the
+receiving Mac, once, after unzipping into /Applications, before first launch:
 
     xattr -dr com.apple.quarantine "/Applications/NodeSpace.app"
 
