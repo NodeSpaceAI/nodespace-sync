@@ -37,22 +37,42 @@ pub fn save(user_id: &str, refresh_token: &str, worker_url: &str) -> Result<()> 
         refresh_token: refresh_token.to_string(),
         worker_url: worker_url.to_string(),
     })?;
-    #[cfg(unix)]
+
+    // Write to a sibling temp at 0600, fsync, then atomically rename over the
+    // target. Two reasons (it's a credential at rest):
+    //   - atomicity: a crash mid-write never leaves a torn file — readers see the
+    //     old or the new session, never a truncated middle.
+    //   - perms: the final file IS the freshly-created 0600 temp's inode, so a
+    //     pre-existing target with looser perms (older build / manual copy /
+    //     restore-from-backup) can never persist a world-readable token. (`.mode`
+    //     only applies on creation, so a plain rewrite-in-place would not retighten.)
+    let tmp_path = path.with_extension("tmp");
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("open session file {path:?}"))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("open temp session file {tmp_path:?}"))?;
+        // Re-tighten in case a stale temp pre-existed with looser perms (mode on
+        // OpenOptions only applies when the file is created).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .ok();
+        }
         f.write_all(&json)
-            .with_context(|| format!("write session file {path:?}"))?;
+            .with_context(|| format!("write temp session file {tmp_path:?}"))?;
+        f.sync_all().ok();
     }
-    #[cfg(not(unix))]
-    std::fs::write(&path, &json).with_context(|| format!("write session file {path:?}"))?;
+    std::fs::rename(&tmp_path, &path)
+        .with_context(|| format!("persist session {tmp_path:?} -> {path:?}"))?;
     Ok(())
 }
 
@@ -91,12 +111,17 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(session_path("u1").unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            let p = session_path("u1").unwrap();
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "session file must be 0600");
+
+            // Rewrite over a pre-existing LOOSER-perm file must re-tighten to 0600
+            // (the atomic temp+rename replaces the inode, so old perms can't stick).
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            save("u1", "rt-2", "https://pro.nodespace.ai").unwrap();
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "rewrite must re-tighten to 0600");
+            assert_eq!(load("u1").unwrap().refresh_token, "rt-2");
         }
 
         clear("u1");
