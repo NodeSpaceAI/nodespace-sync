@@ -89,3 +89,38 @@ Every run writes a **durable, timestamped** dir per device:
 > The daemon talks to the **deployed** `pro.nodespace.ai` (release app default) —
 > no local Worker is started. If you ever need the *local* worker path (debug
 > builds → `127.0.0.1:8787`), that's a separate dev setup, not this runbook.
+
+## Team RBAC demo — admin invites a member (M6, #148)
+
+The two devices can also play **different roles** on a *restricted* collection —
+device A as the admin (`demo@nodespace.dev`), device B as an invited member
+(`user@nodespace.dev`):
+
+1. **Restrict + invite (device A, admin).** Sign in as `demo@nodespace.dev`. Make a
+   collection restricted (sets `properties.collection.restrictedToMembers=true` —
+   the actor is auto-granted `admin`). Invite `user@nodespace.dev` as `readOnly`:
+   either the worker email path
+   `POST https://pro.nodespace.ai/members/invite { tenant_id, collection_id, email, permission }`
+   (admin JWT), or the daemon's `CreateInvite` gRPC + share the code.
+2. **Join (device B, member).** Sign in as `user@nodespace.dev`. The daemon
+   auto-redeems the email-matched invite at bind (`redeem_my_invites`) → the
+   collection appears **read-only**: edits don't sync out (server rejects the write).
+3. **Promote.** On device A, `SetMember(collection, user-person, "modify")` → device B
+   can now edit and changes sync both ways.
+4. **Kick.** On device A, `RemoveMember(collection, user-person)` → device B's next
+   reconcile drops the collection from `my_collection_ids()` and
+   `drop_collection_subtree` **wipes its local copy**; further edits are rejected.
+   (The last admin can't be removed — `enforce_last_admin`.)
+
+**Headless proof.** The whole lifecycle (invite → readOnly → promote → kick → wipe →
+last-admin-protected) runs non-destructively as a single `BEGIN…ROLLBACK` matrix —
+[`docs/rbac-e2e.sql`](./rbac-e2e.sql) — verified green on `tenant_demo`:
+
+```
+OK [1/6]: non-member blocked from restricted content
+OK [2/6]: invited as readOnly — reads; real RLS write rejected (0 rows)
+OK [3/6]: promoted to modify — real RLS write succeeds (1 row)
+OK [4/6]: kicked — access + write revoked
+OK [5/6]: my_collection_ids empty post-kick (daemon wipes locally)
+OK [6/6]: last admin protected
+```
