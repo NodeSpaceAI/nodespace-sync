@@ -4,9 +4,9 @@ Run two NodeSpace desktop windows, each driven by its own `nodespaced-pro` daemo
 syncing through **Supabase** (Realtime + PostgREST). An edit in one window appears
 in the other and survives a disconnect/reconnect.
 
-This supersedes the old SurrealDB `two-window-runbook.md` (which used
-`surreal start memory` + `sync-bootstrap` + a local `cloud-worker:8787` — all
-removed in T19). Infra is now the Supabase project `tenant_demo`. The demo path is
+This replaces the old SurrealDB two-window flow (which used `surreal start memory`
++ `sync-bootstrap` + a local `cloud-worker:8787` — all removed in T19; the runbook
+itself removed in #145). Infra is now the Supabase project `tenant_demo`. The demo path is
 fully headless on auth: it mints an owner JWT directly via the admin API and never
 touches the OAuth worker (that's only for the real in-app PKCE sign-in).
 
