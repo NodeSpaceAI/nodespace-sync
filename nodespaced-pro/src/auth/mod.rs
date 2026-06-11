@@ -42,6 +42,7 @@
 
 pub mod pkce;
 pub mod refresh;
+pub mod session;
 pub mod state;
 pub mod token;
 

@@ -293,8 +293,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             )
             .await
             {
-                Ok(RefreshOutcome::Refreshed) | Ok(RefreshOutcome::Skipped) => {}
+                // The refresh token rotates on success, so re-persist the latest (#154).
+                Ok(RefreshOutcome::Refreshed) => persist_session(&config.user_id, &handles).await,
+                Ok(RefreshOutcome::Skipped) => {}
                 Ok(RefreshOutcome::ReauthRequired) => {
+                    // The saved refresh token is dead — drop it so we don't retry it
+                    // every boot; fall back to a real sign-in.
+                    crate::auth::session::clear(&config.user_id);
                     let _ = status_tx.send(SyncStatusEvent {
                         state: PbState::AuthRequired as i32,
                         detail: "refresh failed — awaiting re-sign-in".into(),
@@ -673,6 +678,24 @@ async fn redeem_pending_invites(config: &ProConfig, jwt: &str) {
         }
         Ok(_) => {}
         Err(e) => debug!(error = %e, "redeem invites: skipped (transient / none)"),
+    }
+}
+
+/// Persist the current session — the rotating refresh token + worker URL — so the
+/// daemon resumes without a new sign-in after a restart (#154). Best-effort:
+/// called after sign-in and after each successful refresh (the refresh token
+/// rotates, so the latest must be saved). Does nothing without a refresh token.
+async fn persist_session(user_id: &str, handles: &OrchestratorHandles) {
+    let worker = handles.last_worker_url.lock().await.clone();
+    let refresh = handles
+        .token_store
+        .current()
+        .await
+        .and_then(|e| e.refresh_token);
+    if let (Some(worker), Some(rt)) = (worker, refresh) {
+        if let Err(e) = crate::auth::session::save(user_id, &rt, &worker) {
+            debug!(error = %e, "persist session: skipped");
+        }
     }
 }
 
@@ -1442,6 +1465,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 })
                 .await;
             *handles.last_worker_url.lock().await = Some(worker_url.clone());
+            // #154: persist so a daemon restart resumes without re-signing-in.
+            persist_session(&config.user_id, &handles).await;
             let _ = handles.auth_state_tx.send(AuthState::Authenticated);
 
             let _ = status_tx.send(SyncStatusEvent {
