@@ -27,7 +27,7 @@ use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::pull::membership::{
-    diff_membership, fetch_my_collections, is_suspicious_wholesale_loss,
+    diff_membership, fetch_my_collections, is_suspicious_wholesale_loss, redeem_my_invites,
 };
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::replay::{replay_nodes_since, replay_relationships_since};
@@ -311,14 +311,21 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let iter_start = std::time::Instant::now();
         let jwt = token.access_token;
         run_reconnect_replay(&config, &jwt, &sync_service_local, &handles.sync_state).await;
-        // Membership reconcile: catch collections gained/lost while offline — the
-        // gap neither the live socket nor cursor replay can close (T9, #95).
-        reconcile_membership(&config, &jwt, &sync_service_local, &handles.sync_state).await;
         // Identity bind (#125, ADR-037): on first authenticated sync, bind the
         // local PersonNode (seeded by core#133 as auth_status:"local") to this
         // Supabase identity — one idempotent `auth_identities` row keyed on the
-        // node id. Upgrades the node in place; never recreated.
+        // node id. Upgrades the node in place; never recreated. Runs BEFORE the
+        // membership steps below so they resolve this user's identity/email.
         ensure_identity_bound(&config, &jwt, &node_service, &handles.sync_state).await;
+        // Redeem any pending email-bound invites for this user (M4, #146) now that
+        // the identity is bound — turns an admin's emailed invite into a live
+        // membership with no manual code entry; the reconcile below then pulls it.
+        redeem_pending_invites(&config, &jwt).await;
+        // Membership reconcile: catch collections gained (incl. just-redeemed) / lost
+        // while offline — the gap neither the live socket nor cursor replay can close
+        // (T9, #95). A kicked user's collection drops out of my_collection_ids here →
+        // the lost path wipes its local subtree.
+        reconcile_membership(&config, &jwt, &sync_service_local, &handles.sync_state).await;
         // Auto-admin bootstrap (#126, ADR-037 §6) is handled server-side: the cloud
         // `auto_admin_on_restrict` trigger grants the actor admin atomically when a
         // collection flips restrictedToMembers→true. A client-side INSERT here would
@@ -633,6 +640,35 @@ async fn run_reconnect_replay(
             }
         }
         Err(e) => warn!(error = %e, "reconnect replay failed — continuing with live sync"),
+    }
+}
+
+/// Auto-redeem the user's pending email-bound invites at sign-in (M4, #146).
+///
+/// Best-effort: a failure just means an emailed invite isn't live yet — the next
+/// reconnect retries. Runs after `ensure_identity_bound` (so `auth.email()` and the
+/// person resolve) and before `reconcile_membership` (which then replays the
+/// just-gained collections). Logs the gained collections so the subsequent replay
+/// is explainable.
+async fn redeem_pending_invites(config: &ProConfig, jwt: &str) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match redeem_my_invites(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+    )
+    .await
+    {
+        Ok(gained) if !gained.is_empty() => {
+            info!(collections = ?gained, "redeemed pending email invites")
+        }
+        Ok(_) => {}
+        Err(e) => debug!(error = %e, "redeem invites: skipped (transient / none)"),
     }
 }
 

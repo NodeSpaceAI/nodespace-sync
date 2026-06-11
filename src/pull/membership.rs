@@ -54,6 +54,44 @@ pub async fn fetch_my_collections(
     serde_json::from_str(&body).context("decode my_collection_ids response")
 }
 
+/// Auto-redeem the caller's pending **email-bound** invites, via
+/// `POST /rest/v1/rpc/redeem_my_invites` (M4, NodeSpaceAI/nodespace-sync#146).
+///
+/// The SECURITY DEFINER function matches `auth.email()` against pending invites,
+/// creates the `member_of` edge for each, marks them accepted, and returns the
+/// gained collection ids. Called once per reconnect right after identity bind;
+/// the subsequent membership reconcile then replays the gained collections.
+/// Returns the redeemed collection ids (often empty — the steady state).
+pub async fn redeem_my_invites(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+) -> Result<Vec<String>> {
+    let url = format!(
+        "{}/rest/v1/rpc/redeem_my_invites",
+        base_url.trim_end_matches('/')
+    );
+    let resp = http
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", schema)
+        .header("Content-Profile", schema)
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .context("rpc redeem_my_invites")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("redeem_my_invites failed: HTTP {status}: {body}");
+    }
+    serde_json::from_str(&body).context("decode redeem_my_invites response")
+}
+
 /// The membership delta between the last-known set and the current set.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MembershipDelta {
