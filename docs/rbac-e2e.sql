@@ -25,8 +25,10 @@ INSERT INTO nodes (id, node_type, content, properties, version) VALUES
   ('e2e-doc',    'text',       'secret doc', '{}', 1),
   ('e2e-admin',  'person',     'Demo',       '{}', 1),
   ('e2e-member', 'person',     'User',       '{}', 1);
-INSERT INTO relationships (id, in_node, out_node, relationship_type) VALUES
-  (member_of_edge_id('e2e-coll', 'e2e-doc'), 'e2e-coll', 'e2e-doc', 'member_of');
+-- Content hangs off the collection via has_child (the real containment edge);
+-- member_of is the person->collection edge, set later by joining.
+INSERT INTO relationships (in_node, out_node, relationship_type) VALUES
+  ('e2e-coll', 'e2e-doc', 'has_child');
 INSERT INTO auth_identities (person_node_id, supabase_uid) VALUES
   ('e2e-admin',  '11111111-0000-0000-0000-0000000000a1'),
   ('e2e-member', '22222222-0000-0000-0000-0000000000b2');
@@ -55,14 +57,26 @@ SELECT set_config('request.jwt.claims',
 SELECT redeem_my_invites();
 RESET role;
 
--- [2/6] Invited as readOnly: reads the content, cannot write it.
+-- [2/6] Invited as readOnly: can read, but a REAL write through the RLS policy is
+-- rejected (drives nodes_update's USING = user_can_write_node, not just the helper).
 DO $$ BEGIN
   ASSERT user_can_access_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
     'readOnly member must access';
   ASSERT NOT user_can_write_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
     'readOnly member must not write';
-  RAISE NOTICE 'OK [2/6]: invited as readOnly — reads, cannot write';
 END $$;
+SET LOCAL role authenticated;
+SELECT set_config('request.jwt.claims',
+  '{"sub":"22222222-0000-0000-0000-0000000000b2","role":"authenticated"}', true);
+DO $$
+DECLARE n INT;
+BEGIN
+  UPDATE nodes SET content = 'hacked-by-readonly' WHERE id = 'e2e-doc';
+  GET DIAGNOSTICS n = ROW_COUNT;
+  ASSERT n = 0, format('readOnly member UPDATE must be RLS-rejected (0 rows), got %s', n);
+  RAISE NOTICE 'OK [2/6]: invited as readOnly — reads; real RLS write rejected (0 rows)';
+END $$;
+RESET role;
 
 -- Admin promotes the member to modify.
 SET LOCAL role authenticated;
@@ -71,12 +85,21 @@ SELECT set_config('request.jwt.claims',
 SELECT set_member('e2e-coll', 'e2e-member', 'modify');
 RESET role;
 
--- [3/6] Now writable.
-DO $$ BEGIN
+-- [3/6] Now a REAL write through the RLS policy succeeds.
+SET LOCAL role authenticated;
+SELECT set_config('request.jwt.claims',
+  '{"sub":"22222222-0000-0000-0000-0000000000b2","role":"authenticated"}', true);
+DO $$
+DECLARE n INT;
+BEGIN
   ASSERT user_can_write_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
     'modify member must write';
-  RAISE NOTICE 'OK [3/6]: promoted to modify — can write';
+  UPDATE nodes SET content = 'edited-by-member' WHERE id = 'e2e-doc';
+  GET DIAGNOSTICS n = ROW_COUNT;
+  ASSERT n = 1, format('modify member UPDATE must succeed (1 row), got %s', n);
+  RAISE NOTICE 'OK [3/6]: promoted to modify — real RLS write succeeds (1 row)';
 END $$;
+RESET role;
 
 -- Admin kicks the member.
 SET LOCAL role authenticated;

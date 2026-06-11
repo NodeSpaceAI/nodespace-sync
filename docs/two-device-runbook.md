@@ -118,8 +118,8 @@ last-admin-protected) runs non-destructively as a single `BEGIN…ROLLBACK` matr
 
 ```
 OK [1/6]: non-member blocked from restricted content
-OK [2/6]: invited as readOnly — reads, cannot write
-OK [3/6]: promoted to modify — can write
+OK [2/6]: invited as readOnly — reads; real RLS write rejected (0 rows)
+OK [3/6]: promoted to modify — real RLS write succeeds (1 row)
 OK [4/6]: kicked — access + write revoked
 OK [5/6]: my_collection_ids empty post-kick (daemon wipes locally)
 OK [6/6]: last admin protected
