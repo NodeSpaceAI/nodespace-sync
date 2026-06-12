@@ -140,6 +140,21 @@ async fn main() -> Result<()> {
         blocked_by: None,
     });
 
+    // ── Check 2b: the originator's OWN order must NOT shift when the cloud echoes
+    // its edge back (the "Enter jumps to top" regression). Give the echo a moment to
+    // round-trip, then re-read A — smid must still sit between s1 and s2 on A. ──
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let a_after_echo = only(
+        &children_contents(&mut a, &dpage).await,
+        &["s0", "s1", "smid", "s2"],
+    );
+    checks.push(Check {
+        name: "originator order stable after echo (Enter doesn't jump to top)",
+        pass: a_after_echo == ["s0", "s1", "smid", "s2"],
+        detail: format!("A order after echo round-trip: {a_after_echo:?}"),
+        blocked_by: None,
+    });
+
     // ── Check 3: REPARENT / indent (move s2 under s1) round-trips (G5 → S3). ──
     let v = version(&mut a, &sib_ids[2]).await?;
     a.move_node(MoveNodeRequest {
