@@ -461,8 +461,8 @@ async fn build_refresh_config(handles: &OrchestratorHandles) -> Option<RefreshCo
 
 /// Push-side resolver: `node_id` → cloud-row payload. First push (version 1) has
 /// no expected cloud version ⇒ atomic node+`member_of` into the collection. The
-/// row carries only the columns the tenant `nodes` table has (no `title` /
-/// `lifecycle_status` — those are local-only Core fields).
+/// row carries the columns the tenant `nodes` table has, including
+/// `lifecycle_status` (trash/archive, S7); `title` stays local-only (derived).
 fn build_fetch(
     node_service: Arc<NodeService>,
     collection: String,
@@ -491,6 +491,9 @@ fn build_fetch(
                 "content": node.content,
                 "properties": node.properties,
                 "version": node.version,
+                // Replicate trash/archive across devices (epic #162 / S7). `title`
+                // stays local (derived); `lifecycle_status` is real shared state.
+                "lifecycle_status": node.lifecycle_status,
                 // Replicate the writer's edit time so a content UPDATE advances the
                 // cloud row's modified_at (no BEFORE UPDATE trigger does). Without
                 // this the cloud timestamp is frozen at insert and true LWW (#114)
@@ -1424,14 +1427,14 @@ async fn apply_node_upsert(
 ) -> Result<(), NodeServiceError> {
     // Apply ALL cloud-replicated fields, not just content — a remote edit that
     // changed only `properties` (or `node_type`) would otherwise be dropped while
-    // the version still bumped, silently losing the change. `title`/
-    // `lifecycle_status` are intentionally NOT applied: the tenant schema doesn't
-    // replicate them (the pulled row defaults them), so writing them would clobber
-    // the local values with defaults.
+    // the version still bumped, silently losing the change. `lifecycle_status` is
+    // replicated so trash/archive crosses devices (epic #162 / S7). `title` stays
+    // local-only (derived) — the tenant schema doesn't carry it.
     let update = || NodeUpdate {
         content: Some(core.content.clone()),
         properties: Some(core.properties.clone()),
         node_type: Some(core.node_type.clone()),
+        lifecycle_status: Some(core.lifecycle_status.clone()),
         ..Default::default()
     };
     match ns.get_node(id).await.ok().flatten() {

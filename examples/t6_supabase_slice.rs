@@ -101,7 +101,9 @@ impl ApplySupabase for LocalApply {
                 }
                 // Relationships are secondary to the node round-trip the slice
                 // proves; membership is created atomically with the node.
-                RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
+                RemoteApply::RelUpsert { .. }
+                | RemoteApply::RelDelete { .. }
+                | RemoteApply::RelDeleteById { .. } => {}
             }
             Ok(())
         })
