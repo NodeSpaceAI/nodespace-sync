@@ -1,10 +1,10 @@
 //! Structural-sync diagnostic harness (epic #162, ticket S1 / #163).
 //!
 //! The propagation smoke proves node *content* round-trips A→B. This harness
-//! proves (or, today, DISPROVES) that the **graph structure** round-trips:
-//! parent/child linkage, sibling **ordering**, reparent (indent), reorder, and
-//! outdent / move-to-root. It is the repro for the user's "press Tab to make a
-//! node a child doesn't sync" report and the regression gate for S2–S7.
+//! proves the **graph structure** round-trips too: parent/child linkage, sibling
+//! **ordering**, reparent (indent), reorder, outdent / move-to-root, and mentions.
+//! It is the repro for the user's "press Tab to make a node a child doesn't sync"
+//! report and the regression gate for the full-graph sync epic (#162).
 //!
 //! Shape mirrors `propagation_smoke` — two `nodespaced-pro` daemons already
 //! running with `--auto-signin` against a shared cloud collection (driven by
@@ -12,9 +12,10 @@
 //! **date page** (the proven-RLS-safe parent: its `member_of` edge lets child
 //! `has_child` edges pass the relationships INSERT check).
 //!
-//! Output: a PASS/FAIL matrix. Checks tagged `blocked_by: Some("S#")` are KNOWN
-//! GAPS (expected ❌ until that ticket lands) and do NOT fail the run unless
-//! `STRICT=1`. Untagged baseline checks failing DO fail the run (a real regression).
+//! Output: a PASS/FAIL matrix. All checks are now baseline (`blocked_by: None`) —
+//! the epic's gaps are closed, so any failure is a real regression. A check may be
+//! tagged `blocked_by: Some("S#")` while its fix is in flight (fails only under
+//! `STRICT=1`); the harness exits non-zero on any baseline failure.
 
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
@@ -27,7 +28,7 @@ pub mod pb {
 use nodespace_daemon::nodespace::{
     create_node_request::Position, move_node_request::Position as MovePos,
     reorder_node_request::Position as ReorderPos, CreateNodeRequest, GetChildrenRequest,
-    GetNodeRequest, MoveNodeRequest, ReorderNodeRequest,
+    GetNodeRequest, MentionTargetRequest, MoveNodeRequest, ReorderNodeRequest, UpdateNodeRequest,
 };
 use nodespace_daemon::NodeServiceClient;
 use pb::cloud_sync_service_client::CloudSyncServiceClient;
@@ -221,6 +222,64 @@ async fn main() -> Result<()> {
         name: "outdent / move-to-root: parent link removed on B",
         pass: ok,
         detail: format!("B children of date page still: {got:?}"),
+        blocked_by: None,
+    });
+
+    // ── Check 6: MENTIONS round-trip (S5). Mentions are derived from content
+    // (`nodespace://<id>`), so they should propagate via content sync — the
+    // receiver re-derives them. Create a target + a node, then EDIT the node's
+    // content to mention the target (mentions derive on update, not create), and
+    // assert B reports the same outgoing mention. ──
+    let target = a
+        .create_node(mk(
+            "text",
+            "mention-target",
+            Some(dpage.clone()),
+            None,
+            None,
+        ))
+        .await
+        .context("A.create mention target")?
+        .into_inner()
+        .node_id;
+    let src = a
+        .create_node(mk("text", "mention-src", Some(dpage.clone()), None, None))
+        .await
+        .context("A.create mention src")?
+        .into_inner()
+        .node_id;
+    let v = version(&mut a, &src).await?;
+    a.update_node(UpdateNodeRequest {
+        node_id: src.clone(),
+        version: Some(v),
+        content: Some(format!("see nodespace://{target}")),
+        ..Default::default()
+    })
+    .await
+    .context("A.update src with mention")?;
+    let deadline = Instant::now() + PROP_TIMEOUT;
+    let mut b_mentions = Vec::new();
+    let ok = loop {
+        if let Ok(r) = b
+            .get_outgoing_mentions(MentionTargetRequest {
+                node_id: src.clone(),
+            })
+            .await
+        {
+            b_mentions = r.into_inner().node_ids;
+            if b_mentions.iter().any(|m| m == &target) {
+                break true;
+            }
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    checks.push(Check {
+        name: "mentions round-trip (re-derived from synced content on B)",
+        pass: ok,
+        detail: format!("B outgoing mentions of src: {b_mentions:?} (want {target})"),
         blocked_by: None,
     });
 
