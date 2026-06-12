@@ -62,10 +62,15 @@ echo "✓ launched daemons A($PID_DA) B($PID_DB); waiting to bind + sign in..."
 sleep 6
 
 # --- two desktop windows, each on its own daemon socket ---
+# NS_FRONTEND_LOG captures each window's Svelte console to a file (the app's
+# frontend_log command) — invaluable for diagnosing cross-window sync in the GUI.
+rm -f /tmp/ns-fe-a.log /tmp/ns-fe-b.log
 NODESPACED_SOCKET="$SOCK_A" NODESPACE_DB_PATH="$HOME/.nodespace/database/demo-a" \
+  NS_FRONTEND_LOG=/tmp/ns-fe-a.log \
   "$APP_BIN" >/tmp/ns-window-a.log 2>&1 &
 PID_WA=$!
 NODESPACED_SOCKET="$SOCK_B" NODESPACE_DB_PATH="$HOME/.nodespace/database/demo-b" \
+  NS_FRONTEND_LOG=/tmp/ns-fe-b.log \
   "$APP_BIN" >/tmp/ns-window-b.log 2>&1 &
 PID_WB=$!
 echo "✓ launched two NodeSpace windows (A=$PID_WA on $SOCK_A, B=$PID_WB on $SOCK_B)"
