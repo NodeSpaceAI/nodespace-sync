@@ -392,8 +392,15 @@ impl PostgrestWriter {
         self.insert_relationship(jwt, &edge).await
     }
 
-    /// INSERT a relationship edge (`has_child` / `member_of`). `42501` →
-    /// `NotApplied`. Uses `return=minimal`.
+    /// UPSERT a relationship edge (`has_child` / `member_of`). `42501` →
+    /// `NotApplied`. Uses `return=minimal` + `resolution=merge-duplicates`.
+    ///
+    /// The edge `id` is a deterministic UUIDv5 of its endpoints, so a re-pushed edge
+    /// hits the same PK row. A plain INSERT then 23505-conflicts and the existing
+    /// row is left untouched — which silently drops a **reorder** (a has_child whose
+    /// only change is `properties.order`), since the row already exists (epic #162 /
+    /// S2). `merge-duplicates` turns the conflict into an UPDATE so the new order
+    /// lands. INSERT of a brand-new edge is unaffected.
     pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
         let resp = self
             .auth(
@@ -402,14 +409,14 @@ impl PostgrestWriter {
                 jwt,
             )
             .header("Content-Profile", &self.config.schema)
-            .header("Prefer", "return=minimal")
+            .header("Prefer", "return=minimal, resolution=merge-duplicates")
             .json(edge)
             .send()
             .await
-            .context("INSERT relationships request")?;
+            .context("UPSERT relationships request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        // Deterministic edge id (#105): a 23505 duplicate is idempotent success.
+        // merge-duplicates updates on PK conflict; a stray 23505 is still idempotent.
         classify_edge_insert(status, &body)
     }
 

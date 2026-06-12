@@ -16,13 +16,16 @@
 //! removed with the SurrealDB transport in T6; the Realtime client keeps
 //! socket-level reconnect, and the full Supabase reconnect/cursor work is T9/T10.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
+use nodespace_core::{
+    InsertPosition, InsertPositionOwned, NodeService, NodeServiceError, NodeUpdate,
+};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
@@ -69,6 +72,15 @@ const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 /// Bounded well above any realistic in-flight backlog; on overflow the oldest is
 /// dropped with a warning rather than growing without limit.
 const MAX_PENDING_EDGES: usize = 50_000;
+
+/// Cloud `order` (fractional sibling index) for `has_child` edges seen on pull,
+/// keyed by `(parent, child)` (epic #162 / S2). Local edge orders are assigned
+/// independently by the fractional calculator, so they don't equal the sender's
+/// floats — this remembers each child's authoritative cloud order so an arriving
+/// edge is placed *after* the local sibling whose cloud order is the greatest one
+/// below it, reproducing the sender's sibling order. Reconnect replay re-applies
+/// every edge, so a cold cache (restart) refills before it matters.
+type OrderCache = Arc<Mutex<HashMap<(String, String), f64>>>;
 
 /// Map sync-crate migration phases onto the proto enum at the gRPC boundary.
 fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
@@ -359,6 +371,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
             pending_edges: Arc::new(Mutex::new(Vec::new())),
+            order_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
@@ -550,9 +563,13 @@ async fn run_reconnect_replay(
             // freshly-started daemon's children aren't left orphaned (see
             // apply_change / drain_pending_edges).
             let pending_edges = Arc::new(Mutex::new(Vec::new()));
+            let order_cache: OrderCache = Arc::new(Mutex::new(HashMap::new()));
             for change in applies {
                 let seq = change.sync_seq();
-                if apply_change(ns, &pending_edges, change).await.is_ok() {
+                if apply_change(ns, &pending_edges, &order_cache, change)
+                    .await
+                    .is_ok()
+                {
                     if let Some(s) = seq {
                         applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
                     }
@@ -602,7 +619,7 @@ async fn run_reconnect_replay(
                             }
                             _ => None,
                         };
-                        match apply_change(ns, &pending_edges, change).await {
+                        match apply_change(ns, &pending_edges, &order_cache, change).await {
                             Ok(true) if !gap => {
                                 if let Some(s) = seq {
                                     applied_through = Some(applied_through.map_or(s, |m| m.max(s)));
@@ -794,8 +811,12 @@ async fn reconcile_membership(
                 let n = applies.len();
                 let mut all_applied = true;
                 let pending_edges = Arc::new(Mutex::new(Vec::new()));
+                let order_cache: OrderCache = Arc::new(Mutex::new(HashMap::new()));
                 for change in applies {
-                    if apply_change(ns, &pending_edges, change).await.is_err() {
+                    if apply_change(ns, &pending_edges, &order_cache, change)
+                        .await
+                        .is_err()
+                    {
                         all_applied = false;
                     }
                 }
@@ -1085,6 +1106,8 @@ struct DaemonApply {
     /// that never appears here). Buffered as `(child, parent)` and retried when
     /// the missing node lands. Replaces the never-implemented T10 sweep.
     pending_edges: Arc<Mutex<Vec<(String, String)>>>,
+    /// Authoritative cloud sibling order for has_child edges (epic #162 / S2).
+    order_cache: OrderCache,
 }
 
 impl ApplySupabase for DaemonApply {
@@ -1095,11 +1118,14 @@ impl ApplySupabase for DaemonApply {
         let ns = self.ns.clone();
         let sync_state = self.sync_state.clone();
         let pending_edges = self.pending_edges.clone();
+        let order_cache = self.order_cache.clone();
         Box::pin(async move {
             // Steady-state apply: log-and-continue on failure rather than tearing
             // down the long-running subscription.
             let seq = change.sync_seq();
-            let applied = apply_change(&ns, &pending_edges, change).await.is_ok();
+            let applied = apply_change(&ns, &pending_edges, &order_cache, change)
+                .await
+                .is_ok();
             // Advance the cursor only on a SUCCESSFUL apply, so a failed live
             // change isn't skipped — the next reconnect replays from a cursor that
             // never passed it. In-memory only (monotonic via set_sync_cursor);
@@ -1126,6 +1152,7 @@ impl ApplySupabase for DaemonApply {
 async fn apply_change(
     ns: &Arc<NodeService>,
     pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    order_cache: &OrderCache,
     change: RemoteApply,
 ) -> Result<bool, ()> {
     match change {
@@ -1138,7 +1165,7 @@ async fn apply_change(
             // The node just landed — retry any has_child edges that arrived ahead
             // of it (referencing it as child OR parent) and were buffered, so an
             // orphaned child finally attaches under its parent in this window.
-            drain_pending_edges(ns, pending_edges, &core.id).await;
+            drain_pending_edges(ns, pending_edges, order_cache, &core.id).await;
         }
         RemoteApply::NodeDelete { id } => {
             if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
@@ -1153,7 +1180,10 @@ async fn apply_change(
             // `2026-06-08` etc.) — no symbolic restore needed (ADR-037 / #119).
             let parent = rel.in_node.clone();
             let child = rel.out_node.clone();
-            if let Err(e) = apply_has_child(ns, &parent, &child).await {
+            // The sender's authoritative sibling order (epic #162 / S2). Absent on
+            // legacy edges → apply_has_child falls back to append-at-end.
+            let order = rel.properties.get("order").and_then(|v| v.as_f64());
+            if let Err(e) = apply_has_child(ns, order_cache, &parent, &child, order).await {
                 // Node and relationship realtime streams are independent — the edge
                 // can beat its node rows. Buffer it and retry when the missing node
                 // lands (drain_pending_edges), instead of dropping it and leaving
@@ -1189,27 +1219,85 @@ async fn apply_change(
     Ok(true)
 }
 
-/// Attach `child` under `parent` via a has_child edge, appended after the parent's
-/// current last child — preserves causal order and avoids the "lands at top"
-/// receive-side bug (#77); never insert at the beginning.
+/// Attach `child` under `parent` via a has_child edge, positioned by the sender's
+/// authoritative cloud `order` so the receiver reproduces the sibling order (epic
+/// #162 / S2) — for create, insert-in-middle, AND reorder, all of which arrive as
+/// a has_child upsert carrying the new order.
+///
+/// Placement: record this edge's cloud order, then insert `child` directly after
+/// the local sibling whose cloud order is the greatest one strictly below it
+/// (`Beginning` if none, `End` if some sibling's order is unknown and nothing
+/// qualifies). `create_parent_edge` with `After`/`Beginning` repositions an
+/// existing edge too, so a pure reorder is applied the same way.
 async fn apply_has_child(
     ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
     parent: &str,
     child: &str,
+    order: Option<f64>,
 ) -> Result<(), NodeServiceError> {
-    let insert_after = match ns.get_children(parent).await {
-        Ok(children) => children
-            .iter()
-            .rfind(|c| c.id != child)
-            .map(|c| c.id.clone()),
-        Err(e) => {
-            warn!(parent = %parent, error = %e, "apply: get_children failed; appending with no hint");
-            None
+    let key = (parent.to_string(), child.to_string());
+    // Effective order = the incoming one (remembered for later reorders / buffered
+    // retries) or a previously-remembered one (a buffered edge being re-applied by
+    // drain_pending_edges passes order=None but its order is already cached).
+    let effective_order = {
+        let mut cache = order_cache.lock().await;
+        if let Some(o) = order {
+            cache.insert(key.clone(), o);
+        }
+        cache.get(&key).copied()
+    };
+
+    let position_owned = match effective_order {
+        Some(o) => {
+            // Insert `child` directly after the local sibling whose KNOWN cloud
+            // order is the greatest one strictly below `o` (Beginning if none),
+            // reproducing the sender's sibling order. create_parent_edge with
+            // After/Beginning repositions an existing edge too, so a pure reorder
+            // (which arrives as a has_child upsert with a new order) is applied here.
+            let children = ns.get_children(parent).await.unwrap_or_default();
+            let cache = order_cache.lock().await;
+            let prev = children
+                .iter()
+                .filter(|c| c.id != child)
+                .filter_map(|c| {
+                    cache
+                        .get(&(parent.to_string(), c.id.clone()))
+                        .map(|co| (c.id.clone(), *co))
+                })
+                .filter(|(_, co)| *co < o)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id);
+            match prev {
+                Some(sib) => InsertPositionOwned::After(sib),
+                None => InsertPositionOwned::Beginning,
+            }
+        }
+        // TODO(sync-epic #162): legacy append-at-end fallback — kept for edges that
+        // predate S2 (no order in payload, none cached). Remove once the epic is Done
+        // and every pushed has_child edge carries an order. Preserves the #77 "never
+        // insert at the beginning with no hint" semantic.
+        None => {
+            let insert_after = match ns.get_children(parent).await {
+                Ok(children) => children
+                    .iter()
+                    .rfind(|c| c.id != child)
+                    .map(|c| c.id.clone()),
+                Err(e) => {
+                    warn!(parent = %parent, error = %e, "apply: get_children failed; appending with no hint");
+                    None
+                }
+            };
+            match insert_after {
+                Some(sib) => InsertPositionOwned::After(sib),
+                None => InsertPositionOwned::End,
+            }
         }
     };
-    let position = match insert_after.as_deref() {
-        Some(sib) => InsertPosition::After(sib),
-        None => InsertPosition::End,
+    let position = match &position_owned {
+        InsertPositionOwned::Beginning => InsertPosition::Beginning,
+        InsertPositionOwned::End => InsertPosition::End,
+        InsertPositionOwned::After(sib) => InsertPosition::After(sib),
     };
     ns.create_parent_edge(child, parent, position).await
 }
@@ -1220,6 +1308,7 @@ async fn apply_has_child(
 async fn drain_pending_edges(
     ns: &Arc<NodeService>,
     pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    order_cache: &OrderCache,
     node_id: &str,
 ) {
     let ready: Vec<(String, String)> = {
@@ -1240,7 +1329,9 @@ async fn drain_pending_edges(
         ready
     };
     for (child, parent) in ready {
-        if let Err(e) = apply_has_child(ns, &parent, &child).await {
+        // order=None → apply_has_child reuses the order it cached when the edge was
+        // first attempted (before it buffered), so a re-applied edge keeps its slot.
+        if let Err(e) = apply_has_child(ns, order_cache, &parent, &child, None).await {
             debug!(parent = %parent, child = %child, error = %e, "apply: buffered edge still not applicable — re-buffering");
             pending_edges.lock().await.push((child, parent));
         } else {

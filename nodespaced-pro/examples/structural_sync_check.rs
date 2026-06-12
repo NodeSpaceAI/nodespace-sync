@@ -174,7 +174,9 @@ async fn main() -> Result<()> {
         blocked_by: Some("S3"),
     });
 
-    // ── Check 4: pure REORDER (move s0 after s1, same parent) round-trips (G3 → S3). ──
+    // ── Check 4: pure REORDER (move s0 after s1, same parent) round-trips. Fixed in
+    // S2 (reorder already emits RelationshipUpdated; it just needed the order carried
+    // + applied + an upsert so the existing edge's order updates). ──
     let v = version(&mut a, &sib_ids[0]).await?;
     a.reorder_node(ReorderNodeRequest {
         node_id: sib_ids[0].clone(),
@@ -198,7 +200,7 @@ async fn main() -> Result<()> {
             "A order={a_order:?}  vs  B order={:?}",
             only(&got, &["s0", "s1", "smid"])
         ),
-        blocked_by: Some("S3"),
+        blocked_by: Some("S2"),
     });
 
     // ── Check 5: OUTDENT / move-to-root (s1 → root) propagates removal (G4/G6 → S3/S4). ──
