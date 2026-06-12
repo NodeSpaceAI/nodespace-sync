@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
             "A order={a_order:?}  vs  B order={:?}",
             only(&got, &["s0", "s1", "smid", "s2"])
         ),
-        blocked_by: Some("S2"),
+        blocked_by: None,
     });
 
     // ── Check 3: REPARENT / indent (move s2 under s1) round-trips (G5 → S3). ──
@@ -160,7 +160,7 @@ async fn main() -> Result<()> {
             "B children of s1: {:?}",
             children_contents(&mut b, &sib_ids[1]).await
         ),
-        blocked_by: Some("S3"),
+        blocked_by: None,
     });
     // 3b: old linkage removed on B (s2 no longer a direct child of the date page).
     let (ok_old, got_old) = wait_children(&mut b, &dpage, Duration::from_secs(6), |c| {
@@ -171,7 +171,7 @@ async fn main() -> Result<()> {
         name: "indent/reparent: OLD parent link removed on B (no stale edge)",
         pass: ok_old,
         detail: format!("B children of date page still: {got_old:?}"),
-        blocked_by: Some("S3"),
+        blocked_by: None,
     });
 
     // ── Check 4: pure REORDER (move s0 after s1, same parent) round-trips. Fixed in
@@ -200,7 +200,7 @@ async fn main() -> Result<()> {
             "A order={a_order:?}  vs  B order={:?}",
             only(&got, &["s0", "s1", "smid"])
         ),
-        blocked_by: Some("S2"),
+        blocked_by: None,
     });
 
     // ── Check 5: OUTDENT / move-to-root (s1 → root) propagates removal (G4/G6 → S3/S4). ──
@@ -221,7 +221,7 @@ async fn main() -> Result<()> {
         name: "outdent / move-to-root: parent link removed on B",
         pass: ok,
         detail: format!("B children of date page still: {got:?}"),
-        blocked_by: Some("S4"),
+        blocked_by: None,
     });
 
     print_matrix(&checks)

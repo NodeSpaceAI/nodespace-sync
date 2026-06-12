@@ -73,14 +73,26 @@ const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 /// dropped with a warning rather than growing without limit.
 const MAX_PENDING_EDGES: usize = 50_000;
 
-/// Cloud `order` (fractional sibling index) for `has_child` edges seen on pull,
-/// keyed by `(parent, child)` (epic #162 / S2). Local edge orders are assigned
-/// independently by the fractional calculator, so they don't equal the sender's
-/// floats — this remembers each child's authoritative cloud order so an arriving
-/// edge is placed *after* the local sibling whose cloud order is the greatest one
-/// below it, reproducing the sender's sibling order. Reconnect replay re-applies
-/// every edge, so a cold cache (restart) refills before it matters.
-type OrderCache = Arc<Mutex<HashMap<(String, String), f64>>>;
+/// Apply-side cache for has_child edges seen on pull (epic #162).
+#[derive(Default)]
+struct EdgeCache {
+    /// Cloud `order` (fractional sibling index) keyed by `(parent, child)` (S2).
+    /// Local edge orders are assigned independently by the fractional calculator,
+    /// so they don't equal the sender's floats — this remembers each child's
+    /// authoritative cloud order so an arriving edge is placed *after* the local
+    /// sibling whose cloud order is the greatest one below it, reproducing the
+    /// sender's sibling order.
+    order: HashMap<(String, String), f64>,
+    /// Deterministic cloud edge `id` → `(parent, child)` (S4 / #105). Supabase
+    /// Realtime delivers only the PK on DELETE (REPLICA IDENTITY FULL is not
+    /// reflected in its payload), so a relationship DELETE can't carry endpoints —
+    /// this resolves the id (recorded on every upsert) back to them.
+    endpoints: HashMap<String, (String, String)>,
+}
+
+/// Reconnect replay re-applies every edge, so a cold cache (restart) refills
+/// before it matters.
+type OrderCache = Arc<Mutex<EdgeCache>>;
 
 /// Map sync-crate migration phases onto the proto enum at the gRPC boundary.
 fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
@@ -371,7 +383,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
             pending_edges: Arc::new(Mutex::new(Vec::new())),
-            order_cache: Arc::new(Mutex::new(HashMap::new())),
+            order_cache: Arc::new(Mutex::new(EdgeCache::default())),
         };
 
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
@@ -563,7 +575,7 @@ async fn run_reconnect_replay(
             // freshly-started daemon's children aren't left orphaned (see
             // apply_change / drain_pending_edges).
             let pending_edges = Arc::new(Mutex::new(Vec::new()));
-            let order_cache: OrderCache = Arc::new(Mutex::new(HashMap::new()));
+            let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             for change in applies {
                 let seq = change.sync_seq();
                 if apply_change(ns, &pending_edges, &order_cache, change)
@@ -811,7 +823,7 @@ async fn reconcile_membership(
                 let n = applies.len();
                 let mut all_applied = true;
                 let pending_edges = Arc::new(Mutex::new(Vec::new()));
-                let order_cache: OrderCache = Arc::new(Mutex::new(HashMap::new()));
+                let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
                 for change in applies {
                     if apply_change(ns, &pending_edges, &order_cache, change)
                         .await
@@ -1180,6 +1192,13 @@ async fn apply_change(
             // `2026-06-08` etc.) — no symbolic restore needed (ADR-037 / #119).
             let parent = rel.in_node.clone();
             let child = rel.out_node.clone();
+            // Remember the deterministic edge id → endpoints so a later PK-only
+            // realtime DELETE for this edge can be resolved (S4 / #105).
+            order_cache
+                .lock()
+                .await
+                .endpoints
+                .insert(rel.id.clone(), (parent.clone(), child.clone()));
             // The sender's authoritative sibling order (epic #162 / S2). Absent on
             // legacy edges → apply_has_child falls back to append-at-end.
             let order = rel.properties.get("order").and_then(|v| v.as_f64());
@@ -1205,11 +1224,19 @@ async fn apply_change(
         // Best-effort: a missing local edge (already gone, or never landed) is a
         // no-op. Endpoints are raw TEXT ids (#119), matching the local ids.
         RemoteApply::RelDelete { rel } if rel.relationship_type == "has_child" => {
-            if let Err(e) = ns
-                .delete_relationship(&rel.in_node, "has_child", &rel.out_node)
-                .await
-            {
-                debug!(parent = %rel.in_node, child = %rel.out_node, error = %e, "apply: has_child edge delete — local edge absent, skipping");
+            detach_has_child(ns, &rel.in_node, &rel.out_node).await;
+        }
+        // PK-only realtime DELETE (the common case — see EdgeCache::endpoints):
+        // resolve the deterministic edge id to its endpoints and detach. An id not
+        // in the cache (never applied this session, or not a has_child edge) is a
+        // no-op; the relationship sweep reconciles it on the next reconnect.
+        RemoteApply::RelDeleteById { id } => {
+            let endpoints = order_cache.lock().await.endpoints.get(&id).cloned();
+            match endpoints {
+                Some((parent, child)) => detach_has_child(ns, &parent, &child).await,
+                None => {
+                    debug!(edge_id = %id, "apply: has_child edge delete (by id) — endpoints not cached, skipping")
+                }
             }
         }
         // member_of membership lives server-side (no local edge); mentions/custom
@@ -1217,6 +1244,15 @@ async fn apply_change(
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
     Ok(true)
+}
+
+/// Remove the local has_child edge `parent → child` (a remote unparent / move-to-
+/// root). Best-effort: an absent local edge (already gone, or never landed) is a
+/// no-op. Endpoints are raw TEXT ids (#119), matching the local ids.
+async fn detach_has_child(ns: &Arc<NodeService>, parent: &str, child: &str) {
+    if let Err(e) = ns.delete_relationship(parent, "has_child", child).await {
+        debug!(parent = %parent, child = %child, error = %e, "apply: has_child edge delete — local edge absent, skipping");
+    }
 }
 
 /// Attach `child` under `parent` via a has_child edge, positioned by the sender's
@@ -1243,9 +1279,9 @@ async fn apply_has_child(
     let effective_order = {
         let mut cache = order_cache.lock().await;
         if let Some(o) = order {
-            cache.insert(key.clone(), o);
+            cache.order.insert(key.clone(), o);
         }
-        cache.get(&key).copied()
+        cache.order.get(&key).copied()
     };
 
     let position_owned = match effective_order {
@@ -1262,6 +1298,7 @@ async fn apply_has_child(
                 .filter(|c| c.id != child)
                 .filter_map(|c| {
                     cache
+                        .order
                         .get(&(parent.to_string(), c.id.clone()))
                         .map(|co| (c.id.clone(), *co))
                 })

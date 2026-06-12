@@ -118,6 +118,11 @@ pub enum RemoteApply {
     RelUpsert { rel: Box<SupabaseRelationship> },
     /// DELETE on `relationships` — drop the edge locally.
     RelDelete { rel: Box<SupabaseRelationship> },
+    /// DELETE on `relationships` where Realtime delivered only the PK (the table's
+    /// REPLICA IDENTITY FULL is not reflected in the realtime DELETE payload, so
+    /// `old_record` carries just `id`). The deterministic cloud edge id is resolved
+    /// to its endpoints from the apply-side cache populated on upsert (#105).
+    RelDeleteById { id: String },
 }
 
 impl RemoteApply {
@@ -127,6 +132,7 @@ impl RemoteApply {
             RemoteApply::NodeUpsert { node } => &node.id,
             RemoteApply::NodeDelete { id } => id,
             RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => &rel.id,
+            RemoteApply::RelDeleteById { id } => id,
         }
     }
 
@@ -186,10 +192,17 @@ pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
                 // reconciled by the relationship sweep (#96).
                 match serde_json::from_value::<SupabaseRelationship>(change.old_record.clone()) {
                     Ok(rel) => Ok(Some(RemoteApply::RelDelete { rel: Box::new(rel) })),
-                    Err(e) => {
-                        debug!(error = %e, "pull: relationship DELETE old_record incomplete — skipping");
-                        Ok(None)
-                    }
+                    // Realtime usually delivers only the PK on DELETE (REPLICA IDENTITY
+                    // FULL is not reflected in its payload), so the full decode fails on
+                    // `in_node`. Fall back to a by-id delete resolved against the
+                    // apply-side edge-id→endpoints cache (#105).
+                    Err(_) => match change.old_record.get("id").and_then(|v| v.as_str()) {
+                        Some(id) => Ok(Some(RemoteApply::RelDeleteById { id: id.to_string() })),
+                        None => {
+                            debug!("pull: relationship DELETE old_record has no id — skipping");
+                            Ok(None)
+                        }
+                    },
                 }
             }
         },
@@ -404,11 +417,23 @@ mod tests {
     }
 
     #[test]
-    fn relationship_delete_with_partial_old_record_is_skipped_not_errored() {
-        // A DELETE whose old_record lacks the edge endpoints (a Realtime hiccup
-        // under a mass cascade) must skip gracefully (Ok(None)), NOT error — else
-        // it spams ERROR logs. The relationship sweep (#96) reconciles the edge.
+    fn relationship_delete_with_pk_only_old_record_yields_by_id_delete() {
+        // Realtime delivers only the PK on DELETE (REPLICA IDENTITY FULL is not
+        // reflected in its payload), so the full decode fails on `in_node`. We fall
+        // back to a by-id delete (#105) resolved against the apply-side endpoints
+        // cache — NOT a skip, or move-to-root / unparent would never propagate.
         let mut del = node_change("DELETE", Value::Null, json!({"id": "r1"}));
+        del.table = "relationships".into();
+        assert!(
+            matches!(map_change(&del).unwrap(), Some(RemoteApply::RelDeleteById { id }) if id == "r1")
+        );
+    }
+
+    #[test]
+    fn relationship_delete_with_no_id_is_skipped_not_errored() {
+        // A DELETE old_record with neither endpoints nor an id (a Realtime hiccup
+        // under a mass cascade) skips gracefully (Ok(None)) rather than erroring.
+        let mut del = node_change("DELETE", Value::Null, json!({"foo": "bar"}));
         del.table = "relationships".into();
         assert!(map_change(&del).unwrap().is_none());
     }
