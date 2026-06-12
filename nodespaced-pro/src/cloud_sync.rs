@@ -24,9 +24,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use nodespace_core::services::node_service::extract_mentions;
-use nodespace_core::{
-    InsertPosition, InsertPositionOwned, NodeService, NodeServiceError, NodeUpdate,
-};
+use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
@@ -1293,16 +1291,29 @@ async fn detach_has_child(ns: &Arc<NodeService>, parent: &str, child: &str) {
     }
 }
 
+/// Where the sender's cloud `order` says `child` belongs among `parent`'s children.
+enum Placement {
+    /// Directly after this local sibling (its cloud order is the greatest below).
+    After(String),
+    /// At the front — used ONLY when every sibling's order is known and all exceed
+    /// `child`'s, i.e. we are confident it is genuinely first.
+    Beginning,
+    /// Position can't be determined confidently (no order, or some siblings have an
+    /// unknown cloud order). For a NEW edge → append at the end (the #77-safe
+    /// fallback — never guess Beginning); for an EXISTING edge → leave it put.
+    Uncertain,
+}
+
 /// Attach `child` under `parent` via a has_child edge, positioned by the sender's
 /// authoritative cloud `order` so the receiver reproduces the sibling order (epic
-/// #162 / S2) — for create, insert-in-middle, AND reorder, all of which arrive as
-/// a has_child upsert carrying the new order.
+/// #162 / S2) — create, insert-in-middle, and reorder all arrive as a has_child
+/// upsert carrying the new order.
 ///
-/// Placement: record this edge's cloud order, then insert `child` directly after
-/// the local sibling whose cloud order is the greatest one strictly below it
-/// (`Beginning` if none, `End` if some sibling's order is unknown and nothing
-/// qualifies). `create_parent_edge` with `After`/`Beginning` repositions an
-/// existing edge too, so a pure reorder is applied the same way.
+/// Crucially this only **repositions an existing edge when it is actually out of
+/// place**. The realtime stream echoes a device's OWN edge back to it, and the
+/// originator's order cache doesn't hold the orders of its locally-created
+/// siblings — so blindly re-placing on every upsert would yank a just-typed line
+/// to the top on the device that created it (the Enter-jumps-to-top regression).
 async fn apply_has_child(
     ns: &Arc<NodeService>,
     order_cache: &OrderCache,
@@ -1312,7 +1323,7 @@ async fn apply_has_child(
 ) -> Result<(), NodeServiceError> {
     let key = (parent.to_string(), child.to_string());
     // Effective order = the incoming one (remembered for later reorders / buffered
-    // retries) or a previously-remembered one (a buffered edge being re-applied by
+    // retries) or a previously-remembered one (a buffered edge re-applied by
     // drain_pending_edges passes order=None but its order is already cached).
     let effective_order = {
         let mut cache = order_cache.lock().await;
@@ -1322,57 +1333,74 @@ async fn apply_has_child(
         cache.order.get(&key).copied()
     };
 
-    let position_owned = match effective_order {
+    let children = ns.get_children(parent).await.unwrap_or_default();
+    let already_child = children.iter().any(|c| c.id == child);
+
+    // Decide the target placement from the cloud order + the cloud orders we know
+    // for the *other* local children.
+    let placement = match effective_order {
         Some(o) => {
-            // Insert `child` directly after the local sibling whose KNOWN cloud
-            // order is the greatest one strictly below `o` (Beginning if none),
-            // reproducing the sender's sibling order. create_parent_edge with
-            // After/Beginning repositions an existing edge too, so a pure reorder
-            // (which arrives as a has_child upsert with a new order) is applied here.
-            let children = ns.get_children(parent).await.unwrap_or_default();
             let cache = order_cache.lock().await;
-            let prev = children
+            let siblings: Vec<_> = children.iter().filter(|c| c.id != child).collect();
+            let cached: Vec<(String, f64)> = siblings
                 .iter()
-                .filter(|c| c.id != child)
                 .filter_map(|c| {
                     cache
                         .order
                         .get(&(parent.to_string(), c.id.clone()))
                         .map(|co| (c.id.clone(), *co))
                 })
+                .collect();
+            match cached
+                .iter()
                 .filter(|(_, co)| *co < o)
                 .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(id, _)| id);
-            match prev {
-                Some(sib) => InsertPositionOwned::After(sib),
-                None => InsertPositionOwned::Beginning,
-            }
-        }
-        // TODO(sync-epic #162): legacy append-at-end fallback — kept for edges that
-        // predate S2 (no order in payload, none cached). Remove once the epic is Done
-        // and every pushed has_child edge carries an order. Preserves the #77 "never
-        // insert at the beginning with no hint" semantic.
-        None => {
-            let insert_after = match ns.get_children(parent).await {
-                Ok(children) => children
-                    .iter()
-                    .rfind(|c| c.id != child)
-                    .map(|c| c.id.clone()),
-                Err(e) => {
-                    warn!(parent = %parent, error = %e, "apply: get_children failed; appending with no hint");
-                    None
+            {
+                Some((sib, _)) => Placement::After(sib.clone()),
+                // No known sibling sits below it: only call it "first" when EVERY
+                // sibling's order is known (else an uncached sibling could really
+                // precede it — the source of the jump-to-top bug).
+                None if !cached.is_empty() && cached.len() == siblings.len() => {
+                    Placement::Beginning
                 }
-            };
-            match insert_after {
-                Some(sib) => InsertPositionOwned::After(sib),
-                None => InsertPositionOwned::End,
+                None => Placement::Uncertain,
             }
         }
+        None => Placement::Uncertain,
     };
-    let position = match &position_owned {
-        InsertPositionOwned::Beginning => InsertPosition::Beginning,
-        InsertPositionOwned::End => InsertPosition::End,
-        InsertPositionOwned::After(sib) => InsertPosition::After(sib),
+
+    if already_child {
+        // Reposition only if the edge is genuinely mis-placed — otherwise no-op, so
+        // a device's own echoed edge (and any already-correct edge) is left alone.
+        let idx = children.iter().position(|c| c.id == child);
+        let current_pred = idx
+            .filter(|&i| i > 0)
+            .and_then(|i| children.get(i - 1))
+            .map(|c| c.id.clone());
+        let needs_move = match &placement {
+            Placement::After(sib) => current_pred.as_deref() != Some(sib.as_str()),
+            Placement::Beginning => current_pred.is_some(),
+            Placement::Uncertain => false,
+        };
+        if !needs_move {
+            return Ok(());
+        }
+    }
+
+    // Resolve to an InsertPosition. Uncertain → append after the last sibling (the
+    // #77-safe "never Beginning with no hint" fallback) for a new edge; an existing
+    // edge already returned above.
+    let last_sibling = children
+        .iter()
+        .rfind(|c| c.id != child)
+        .map(|c| c.id.clone());
+    let position = match &placement {
+        Placement::After(sib) => InsertPosition::After(sib),
+        Placement::Beginning => InsertPosition::Beginning,
+        Placement::Uncertain => match &last_sibling {
+            Some(sib) => InsertPosition::After(sib),
+            None => InsertPosition::End,
+        },
     };
     ns.create_parent_edge(child, parent, position).await
 }
