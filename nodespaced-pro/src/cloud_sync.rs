@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
+use nodespace_core::services::node_service::extract_mentions;
 use nodespace_core::{
     InsertPosition, InsertPositionOwned, NodeService, NodeServiceError, NodeUpdate,
 };
@@ -1174,6 +1175,11 @@ async fn apply_change(
                 error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                 return Err(());
             }
+            // Re-derive this node's outgoing mentions from its content (epic #162 /
+            // S5). Mentions are a pure function of content (`nodespace://<id>`) and
+            // are never replicated as edges — the receiver reproduces them locally,
+            // the same derivation the editor does, so backlinks stay consistent.
+            reconcile_mentions(ns, &core.id, &core.content).await;
             // The node just landed — retry any has_child edges that arrived ahead
             // of it (referencing it as child OR parent) and were buffered, so an
             // orphaned child finally attaches under its parent in this window.
@@ -1244,6 +1250,35 @@ async fn apply_change(
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
     Ok(true)
+}
+
+/// Re-derive `src`'s outgoing mentions from its (just-applied) content so backlinks
+/// propagate across devices WITHOUT replicating mention edges (epic #162 / S5).
+/// Mentions are a pure function of content; this mirrors the editor's local
+/// `sync_mentions`. Best-effort: `create_mention` validates both endpoints exist,
+/// so a mention to a not-yet-synced target is skipped and reconciled on `src`'s
+/// next content sync. Mentions are never pushed (pushable_edge_row skips them) and
+/// the pull applies via a sync-tagged NodeService, so this creates no echo.
+async fn reconcile_mentions(ns: &Arc<NodeService>, src: &str, content: &str) {
+    let desired: std::collections::HashSet<String> =
+        extract_mentions(content).into_iter().collect();
+    let existing: std::collections::HashSet<String> = match ns.get_mentions(src).await {
+        Ok(m) => m.into_iter().collect(),
+        Err(_) => return,
+    };
+    if desired == existing {
+        return; // fast path — the overwhelmingly common no-change case
+    }
+    for target in desired.difference(&existing) {
+        if target == src {
+            continue; // create_mention rejects self-references
+        }
+        // Err = target absent (FK) or a self/root guard — best-effort skip.
+        let _ = ns.create_mention(src, target).await;
+    }
+    for target in existing.difference(&desired) {
+        let _ = ns.delete_mention(src, target).await;
+    }
 }
 
 /// Remove the local has_child edge `parent → child` (a remote unparent / move-to-
