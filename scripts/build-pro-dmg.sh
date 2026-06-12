@@ -91,6 +91,20 @@ echo "▶ tauri build (Pro edition — config + baked NODESPACE_PRO_*)…"
 # ── 3. Report ──────────────────────────────────────────────────────────────────
 APP_OUT="$BUNDLE/macos/NodeSpace.app"
 [ -d "$APP_OUT" ] || { echo "✗ app NOT built ($APP_OUT)"; exit 1; }
+# The app's daemon_setup extractor resolves sidecars from Contents/Resources/binaries/
+# <name>-<triple> (BaseDirectory::Resource), NOT Contents/MacOS where externalBin lands.
+# tauri.pro.conf.json ships them via bundle.resources so they end up here. Verify both the
+# Pro daemon and the CLI are present — otherwise the app builds fine but shows "background
+# service not running" because it can't stage the daemon into ~/.nodespace/bin.
+RES_BIN="$APP_OUT/Contents/Resources/binaries"
+for b in "nodespaced-pro-$TRIPLE" "nodespace-$TRIPLE"; do
+  [ -s "$RES_BIN/$b" ] || {
+    echo "✗ daemon sidecar missing from bundle: Contents/Resources/binaries/$b"
+    echo "  (the app extracts from here — check bundle.resources in tauri.pro.conf.json)"
+    exit 1
+  }
+done
+echo "✓ daemon sidecars staged in bundle Resources/binaries ($TRIPLE)"
 # Always produce a reliable shareable artifact by zipping the .app — hdiutil/
 # bundle_dmg.sh is flaky in CI/headless, so don't depend on the .dmg.
 ZIP_OUT="$ROOT/NodeSpace-pro-$TRIPLE.zip"
