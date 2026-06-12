@@ -129,12 +129,22 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
             // so both daemons derive the same edge id and converge.
             let in_node = strip_thing(&rel.from_id).to_string();
             let out_node = strip_thing(&rel.to_id).to_string();
+            // Carry the sibling `order` (fractional index) so the receiver can place
+            // the child in the same position instead of appending at the end (epic
+            // #162 / S2). The core event's properties hold `{"order": <f64>}` for
+            // has_child; project just that key so unrelated fields don't leak into
+            // the cloud row. Absent order (legacy/edge cases) → empty object, and the
+            // pull side falls back to append-at-end.
+            let props = match rel.properties.get("order") {
+                Some(order) => json!({ "order": order }),
+                None => json!({}),
+            };
             Some(json!({
                 "id": edge_id(&in_node, &out_node, "has_child"),
                 "in_node": in_node,
                 "out_node": out_node,
                 "relationship_type": "has_child",
-                "properties": json!({}),
+                "properties": props,
             }))
         }
         // member_of is written by the atomic node insert; mentions/custom violate
