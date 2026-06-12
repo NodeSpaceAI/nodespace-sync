@@ -247,12 +247,14 @@ where
             | DomainEvent::RelationshipUpdated { relationship } => {
                 self.handle_rel_upsert(relationship, source).await
             }
-            DomainEvent::RelationshipDeleted { .. } => {
-                // has_child delete isn't wired on the pull apply side yet, and a
-                // server-generated edge id can't be correlated back from a core
-                // `relationship:<id>`. Deferred to the relationship-sync follow-up.
-                debug!("supabase push: relationship delete not yet wired (follow-up)");
-                Ok(())
+            DomainEvent::RelationshipDeleted {
+                from_id,
+                to_id,
+                relationship_type,
+                ..
+            } => {
+                self.handle_rel_delete(&from_id, &to_id, &relationship_type, source)
+                    .await
             }
         }
     }
@@ -577,6 +579,53 @@ where
             }
             WriteOutcome::NotApplied => {
                 warn!(rel_id = %rel.id, "supabase push: has_child edge RLS-rejected")
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete a has_child edge in the cloud when a node is unparented to root or
+    /// reparented (epic #162 / S4). The edge `id` is a deterministic UUIDv5 of its
+    /// endpoints, so we can correlate it from the event's from_id/to_id without a
+    /// server-assigned id — which is why this can now be wired (the old "can't
+    /// correlate" blocker doesn't apply to has_child). Only has_child is pushed
+    /// (member_of is owned by the membership RPC; mentions/custom aren't pushed). A
+    /// zero-row delete (already gone / never landed) is idempotent success.
+    async fn handle_rel_delete(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        relationship_type: &str,
+        source: Option<String>,
+    ) -> Result<()> {
+        if EchoGuard::is_own_event(source.as_deref()) {
+            debug!(from = %from_id, to = %to_id, "supabase push skip rel delete: L1 origin tag = sync-service");
+            return Ok(());
+        }
+        if relationship_type != "has_child" {
+            debug!(
+                relationship_type,
+                "supabase push: rel delete type not pushed (only has_child)"
+            );
+            return Ok(());
+        }
+        let in_node = strip_thing(from_id);
+        let out_node = strip_thing(to_id);
+        let id = edge_id(in_node, out_node, "has_child");
+        match self.writer.delete_relationship(&self.token(), &id).await? {
+            WriteOutcome::Applied { .. } => {
+                debug!(
+                    parent = in_node,
+                    child = out_node,
+                    "supabase push: has_child edge deleted"
+                )
+            }
+            WriteOutcome::NotApplied => {
+                debug!(
+                    parent = in_node,
+                    child = out_node,
+                    "supabase push: has_child edge delete 0 rows (already gone)"
+                )
             }
         }
         Ok(())
