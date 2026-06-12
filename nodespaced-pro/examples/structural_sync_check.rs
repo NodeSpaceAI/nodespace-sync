@@ -28,7 +28,8 @@ pub mod pb {
 use nodespace_daemon::nodespace::{
     create_node_request::Position, move_node_request::Position as MovePos,
     reorder_node_request::Position as ReorderPos, CreateNodeRequest, GetChildrenRequest,
-    GetNodeRequest, MentionTargetRequest, MoveNodeRequest, ReorderNodeRequest, UpdateNodeRequest,
+    GetNodeRequest, MentionTargetRequest, MoveNodeRequest, NodeData, ReorderNodeRequest,
+    UpdateNodeRequest,
 };
 use nodespace_daemon::NodeServiceClient;
 use pb::cloud_sync_service_client::CloudSyncServiceClient;
@@ -283,6 +284,47 @@ async fn main() -> Result<()> {
         blocked_by: None,
     });
 
+    // ── Check 7: lifecycle_status (trash/archive) round-trips (S7). Archive a node
+    // on A; B must reflect the new lifecycle_status. ──
+    let life = a
+        .create_node(mk(
+            "text",
+            "lifecycle-node",
+            Some(dpage.clone()),
+            None,
+            None,
+        ))
+        .await
+        .context("A.create lifecycle node")?
+        .into_inner()
+        .node_id;
+    let (landed, _) = wait_node(&mut b, &life, PROP_TIMEOUT, |d| {
+        d.content == "lifecycle-node"
+    })
+    .await;
+    let v = version(&mut a, &life).await?;
+    a.update_node(UpdateNodeRequest {
+        node_id: life.clone(),
+        version: Some(v),
+        lifecycle_status: Some("archived".into()),
+        ..Default::default()
+    })
+    .await
+    .context("A.archive lifecycle node")?;
+    let (ok, last) = wait_node(&mut b, &life, PROP_TIMEOUT, |d| {
+        d.lifecycle_status == "archived"
+    })
+    .await;
+    checks.push(Check {
+        name: "lifecycle_status (trash/archive) round-trips",
+        pass: ok && landed,
+        detail: format!(
+            "B lifecycle_status: {:?} (want \"archived\")",
+            last.map(|d| d.lifecycle_status)
+        ),
+        blocked_by: None,
+    });
+
     print_matrix(&checks)
 }
 
@@ -304,6 +346,33 @@ fn mk(
         lifecycle_status: None,
         id,
         position,
+    }
+}
+
+/// Poll a node on the given daemon until `pred` holds or timeout. Returns the last
+/// observed NodeData (if any).
+async fn wait_node(
+    node: &mut NodeServiceClient<Channel>,
+    id: &str,
+    timeout: Duration,
+    pred: impl Fn(&NodeData) -> bool,
+) -> (bool, Option<NodeData>) {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        if let Ok(r) = node.get_node(GetNodeRequest { node_id: id.into() }).await {
+            if let Some(d) = r.into_inner().node_data {
+                let ok = pred(&d);
+                last = Some(d);
+                if ok {
+                    return (true, last);
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            return (false, last);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
