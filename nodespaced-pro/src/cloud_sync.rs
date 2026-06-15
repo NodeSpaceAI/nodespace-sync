@@ -35,7 +35,7 @@ use nodespace_sync::pull::membership::{
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::replay::{replay_nodes_since, replay_relationships_since};
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
+use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
 use nodespace_sync::push::supabase::PushNode;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
 use tokio::sync::{mpsc, watch, Mutex};
@@ -59,7 +59,7 @@ use crate::pb::{
     RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, SetMemberRequest,
     SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use nodespace_sync::state::SyncStateManager;
 
 /// Tables both sync directions replicate.
@@ -364,6 +364,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // also be RLS-rejected for a non-admin (`can_modify_membership`), so there is
         // no daemon-side bootstrap.
 
+        // Clone the JWT for the embedding-push sweep before RealtimeConfig moves it.
+        let emb_jwt = jwt.clone();
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
             config.anon_key.clone(),
@@ -421,9 +423,31 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             }
         });
 
+        // Embedding push sweep (#97): a periodic, independent task that mirrors
+        // locally-computed vectors into Supabase `embeddings`. Embeddings have no
+        // `sync_seq`, so it sweeps `modified_at`. Runs alongside svc.run(); any
+        // failure is logged and never blocks node/edge sync.
+        let embedding_sweep = {
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(
+                    config.base_url.clone(),
+                    config.anon_key.clone(),
+                    config.schema.clone(),
+                ),
+                echo.clone(),
+            );
+            let ns = node_service.clone();
+            let state = handles.sync_state.clone();
+            let sweep_cancel = cancel.clone();
+            tokio::spawn(async move {
+                run_embedding_push_sweep(writer, emb_jwt, ns, state, sweep_cancel).await
+            })
+        };
+
         let _ = handles.auth_state_tx.send(AuthState::Authenticated);
         let result = svc.run().await;
         bridge.abort();
+        embedding_sweep.abort();
         let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
@@ -448,6 +472,141 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             backoff = (backoff * 2).min(BACKOFF_CAP);
         }
     }
+}
+
+/// How often the embedding-push sweep runs (#97). Embeddings are generated
+/// asynchronously after a node lands, so a periodic sweep catches them; the
+/// interval trades push latency against idle query load.
+const EMBEDDING_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+
+fn epoch() -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch is a valid timestamp")
+}
+
+/// Periodic embedding-push sweep (#97). Independent of node/edge sync: every
+/// error is logged and the loop continues, so a Supabase hiccup or an RLS
+/// rejection on embeddings never stalls text sync. Exits on cancellation.
+async fn run_embedding_push_sweep(
+    writer: PostgrestWriter,
+    jwt: String,
+    node_service: Arc<NodeService>,
+    sync_state: Arc<Mutex<SyncStateManager>>,
+    cancel: CancellationToken,
+) {
+    loop {
+        if let Err(e) = embedding_push_once(&writer, &jwt, &node_service, &sync_state).await {
+            warn!(error = %e, "embedding push sweep errored — node/edge sync unaffected");
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(EMBEDDING_SWEEP_INTERVAL) => {}
+        }
+    }
+}
+
+/// One sweep pass: push every node's vectors modified since the cursor, then
+/// advance + persist the cursor to the max `modified_at` seen.
+async fn embedding_push_once(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    node_service: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> anyhow::Result<()> {
+    let since = {
+        let st = sync_state.lock().await;
+        st.last_embedding_cursor()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(epoch)
+    };
+
+    let embeddings = node_service
+        .embeddings_modified_since(since)
+        .await
+        .map_err(|e| anyhow::anyhow!("read embeddings since cursor: {e}"))?;
+    if embeddings.is_empty() {
+        return Ok(());
+    }
+
+    // Group ready (non-stale) vectors by node, tracking the max `modified_at`
+    // SEEN — including stale rows — so the cursor advances past stale markers
+    // instead of re-scanning them forever. A stale row carries an outdated or
+    // placeholder vector; it pushes once recomputed (which bumps modified_at).
+    let mut by_node: std::collections::HashMap<String, Vec<nodespace_core::models::Embedding>> =
+        std::collections::HashMap::new();
+    let mut max_modified: Option<DateTime<Utc>> = None;
+    for e in embeddings {
+        max_modified = Some(max_modified.map_or(e.modified_at, |m| m.max(e.modified_at)));
+        if e.stale {
+            continue;
+        }
+        by_node.entry(e.node.clone()).or_default().push(e);
+    }
+
+    // Earliest `modified_at` among nodes whose push ERRORED this sweep. The
+    // cursor must not advance past it, or that node is never re-read (the write
+    // is a non-atomic DELETE+INSERT, so a failed INSERT-after-DELETE would strand
+    // the node's vectors — deleted from cloud, never re-pushed until locally
+    // recomputed). RLS `NotApplied` is NOT a failure (a readOnly push just
+    // re-rejects), so only `Err` holds the cursor.
+    let mut failed_floor: Option<DateTime<Utc>> = None;
+    for (node_id, mut chunks) in by_node {
+        chunks.sort_by_key(|e| e.chunk_index);
+        // All of a node's chunks are written together, so they share modified_at.
+        let node_modified = chunks.first().map(|e| e.modified_at);
+        // `embeddings.content` is NOT NULL. Use the node's content (whole) for
+        // each chunk — exact for the common single-chunk case, harmlessly
+        // redundant otherwise, and free of UTF-8 byte-boundary slicing hazards.
+        let content = node_service
+            .get_node(&node_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.content)
+            .unwrap_or_default();
+        let rows: Vec<(i32, String, Vec<f32>)> = chunks
+            .into_iter()
+            .map(|e| (e.chunk_index, content.clone(), e.vector))
+            .collect();
+        match writer.replace_node_embeddings(jwt, &node_id, &rows).await {
+            Ok(WriteOutcome::Applied { .. }) => {
+                debug!(node = %node_id, chunks = rows.len(), "embedding push: applied")
+            }
+            Ok(WriteOutcome::NotApplied) => {
+                debug!(node = %node_id, "embedding push: RLS-rejected (read-only access)")
+            }
+            Err(e) => {
+                warn!(node = %node_id, error = %e, "embedding push: write failed — holding cursor for retry");
+                if let Some(m) = node_modified {
+                    failed_floor = Some(failed_floor.map_or(m, |f| f.min(m)));
+                }
+            }
+        }
+    }
+
+    if let Some(advance) = next_embedding_cursor(max_modified, failed_floor) {
+        let mut st = sync_state.lock().await;
+        st.set_embedding_cursor(advance.to_rfc3339());
+        if let Err(e) = st.save() {
+            warn!(error = %e, "embedding push: cursor save failed");
+        }
+    }
+    Ok(())
+}
+
+/// Decide where the embedding-push cursor advances after a sweep.
+///
+/// `max_seen` is the highest `modified_at` read this sweep; `failed_floor` is the
+/// earliest `modified_at` of a node whose push errored (if any). When a node
+/// errored we hold the cursor at its timestamp so the next sweep
+/// (`modified_at >= cursor`) re-reads and retries it (plus anything after, which
+/// is idempotent) — never advancing past a failure and silently dropping it.
+/// With no failures the cursor advances past everything seen.
+fn next_embedding_cursor(
+    max_seen: Option<DateTime<Utc>>,
+    failed_floor: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    failed_floor.or(max_seen)
 }
 
 /// Build the [`RefreshConfig`] for the proactive-refresh call. Returns `None` on
@@ -1997,6 +2156,30 @@ impl CloudSyncSvc {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn embedding_cursor_holds_at_earliest_failure() {
+        let t1 = ts("2026-06-15T10:00:00+00:00");
+        let t2 = ts("2026-06-15T10:01:00+00:00");
+        let t3 = ts("2026-06-15T10:02:00+00:00");
+
+        // No failures → advance past everything seen.
+        assert_eq!(next_embedding_cursor(Some(t3), None), Some(t3));
+
+        // A node failed at t2 while later work reached t3 → hold at t2 so the
+        // failed node (and t3) re-sweep; never advance past the failure.
+        assert_eq!(next_embedding_cursor(Some(t3), Some(t2)), Some(t2));
+
+        // The earliest row failed → cursor holds (no forward progress this sweep).
+        assert_eq!(next_embedding_cursor(Some(t3), Some(t1)), Some(t1));
+
+        // Nothing read → nothing to advance.
+        assert_eq!(next_embedding_cursor(None, None), None);
+    }
 
     #[test]
     fn jwt_subject_decodes_sub_claim() {
