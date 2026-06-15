@@ -4,8 +4,8 @@
 //!
 //! - `SqliteStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
 //! - `nodespace_core::NodeService` over the store
-//! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`
-//!   (embeddings disabled)
+//! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`,
+//!   with background embedding generation when the NLP model is present (#180)
 //! - gRPC `nodespace.pro.v1.CloudSyncService` via this crate's
 //!   [`cloud_sync::CloudSyncSvc`]
 //!
@@ -43,9 +43,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nodespace_core::services::{EmbeddingProcessor, NodeAccessor, NodeEmbeddingService};
 use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
+use nodespace_daemon::services::embeddings_service::EmbeddingReady;
 use nodespace_daemon::{NodeServiceImpl, NodeServiceServer};
 use tokio::net::UnixListener;
+use tokio::sync::RwLock;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
@@ -240,15 +243,28 @@ async fn main() -> Result<()> {
             .context("init NodeService")?,
     );
 
-    // Embeddings are disabled in the Pro daemon — pass an empty embedding-state
-    // handle (core's NodeServiceImpl::new now takes the shared state, not Option).
-    let node_service_grpc = NodeServiceImpl::new(
-        node_service.clone(),
-        Arc::new(tokio::sync::RwLock::new(None)),
-    );
+    let cancel = CancellationToken::new();
+
+    // Embedding generation (#180): mirror the community daemon. A background task
+    // loads the NLP model (if present) and wires the EmbeddingProcessor so node
+    // edits generate root embeddings; the push sweep then mirrors them to Supabase
+    // and the pull sweep applies them on other devices. Absent model → stays
+    // disabled (warned, non-fatal); the embedding sync data plane is unaffected.
+    let embedding_state: Arc<RwLock<Option<EmbeddingReady>>> = Arc::new(RwLock::new(None));
+    let node_service_grpc = NodeServiceImpl::new(node_service.clone(), embedding_state.clone());
+
+    if let Some(model_path) = resolve_model_path() {
+        let state = embedding_state.clone();
+        let store_for_emb = store.clone();
+        let ns_for_emb = node_service.clone();
+        let load_cancel = cancel.clone();
+        tokio::spawn(async move {
+            load_embedding_model_bg(model_path, store_for_emb, ns_for_emb, state, load_cancel)
+                .await;
+        });
+    }
 
     // --- Pro services -----------------------------------------------
-    let cancel = CancellationToken::new();
     let pro_config = ProConfig {
         base_url: args.supabase_url.clone(),
         anon_key: args.anon_key.clone(),
@@ -368,6 +384,10 @@ async fn main() -> Result<()> {
             .context("tonic server")?;
     }
 
+    // Release the GPU/NLP context before exit (#180), mirroring the community
+    // daemon's drain protocol: drop the processor task first, then the engine.
+    drain_gpu(embedding_state).await;
+
     // Don't unlink the socket on shutdown. The inode lingers but the
     // next startup's bind-time check (`is_unix_socket` → remove)
     // cleans it up. Removing here would race a supervisor restart
@@ -378,6 +398,112 @@ async fn main() -> Result<()> {
 
     info!("nodespaced-pro: shutdown complete");
     Ok(())
+}
+
+/// Resolve the NLP model path without loading it (#180). `NODESPACED_MODEL_PATH`
+/// overrides the default `~/.nodespace/models/nomic-embed-text-v1.5.Q8_0.gguf`.
+/// Returns `None` (semantic search disabled) when the file is absent.
+fn resolve_model_path() -> Option<PathBuf> {
+    let p = if let Ok(custom) = std::env::var("NODESPACED_MODEL_PATH") {
+        PathBuf::from(custom)
+    } else {
+        let home = std::env::var("HOME").ok()?;
+        PathBuf::from(home)
+            .join(".nodespace")
+            .join("models")
+            .join("nomic-embed-text-v1.5.Q8_0.gguf")
+    };
+    if !p.exists() {
+        info!(path = %p.display(), "NLP model not found — embedding generation disabled");
+        return None;
+    }
+    Some(p)
+}
+
+/// Background task (#180): load the NLP model and wire the `EmbeddingProcessor`
+/// so node edits generate root embeddings. Non-fatal — logs and leaves `state`
+/// `None` if anything fails, so the daemon (and the embedding sync data plane)
+/// keep working without generation.
+async fn load_embedding_model_bg(
+    model_path: PathBuf,
+    store: Arc<SqliteStore>,
+    node_service: Arc<CoreNodeService>,
+    state: Arc<RwLock<Option<EmbeddingReady>>>,
+    cancel: CancellationToken,
+) {
+    use nodespace_nlp_engine::{EmbeddingConfig, EmbeddingService};
+
+    info!(path = %model_path.display(), "Loading embedding model in background");
+    let config = EmbeddingConfig {
+        model_path: Some(model_path),
+        ..Default::default()
+    };
+
+    // `new` + `initialize` are synchronous CPU/IO-bound (~6-8s) — keep them off a
+    // tokio worker thread.
+    let nlp = match tokio::task::spawn_blocking(move || {
+        let mut svc = EmbeddingService::new(config)?;
+        svc.initialize()?;
+        Ok::<_, nodespace_nlp_engine::EmbeddingError>(svc)
+    })
+    .await
+    {
+        Ok(Ok(svc)) => Arc::new(svc),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Failed to load NLP model — embedding generation disabled");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "NLP model load task panicked — embedding generation disabled");
+            return;
+        }
+    };
+
+    let node_accessor: Arc<dyn NodeAccessor> = Arc::new((*node_service).clone());
+    let behaviors = node_service.behaviors().clone();
+    let embedding_service = Arc::new(NodeEmbeddingService::new(
+        nlp,
+        store,
+        node_accessor,
+        behaviors,
+    ));
+
+    let processor = match EmbeddingProcessor::new(embedding_service.clone()) {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to init EmbeddingProcessor — embedding generation disabled");
+            return;
+        }
+    };
+
+    // If shutdown landed during the ~6-8s load, don't activate — otherwise we'd
+    // store an `EmbeddingReady` after `drain_gpu` already ran (saw `None`), and
+    // its GPU context would never be released.
+    if cancel.is_cancelled() {
+        info!("shutdown during model load — skipping embedding activation");
+        return;
+    }
+
+    // Wire wake-on-change, then process anything that went stale during the load.
+    node_service.set_embedding_waker(processor.waker());
+    processor.wake();
+
+    *state.write().await = Some(EmbeddingReady {
+        embedding_service,
+        processor,
+    });
+    info!("Embedding model loaded — generation active (push sweep will mirror to cloud)");
+}
+
+/// GPU drain (#180): drop the processor (shuts down its background task), then
+/// release the NLP engine's GPU context. No-op if generation never came up.
+async fn drain_gpu(state: Arc<RwLock<Option<EmbeddingReady>>>) {
+    if let Some(ready) = state.write().await.take() {
+        drop(ready.processor);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ready.embedding_service.nlp_engine().release_gpu_context();
+        info!("NLP/GPU context released");
+    }
 }
 
 #[cfg(unix)]
