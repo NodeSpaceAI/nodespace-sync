@@ -364,8 +364,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // also be RLS-rejected for a non-admin (`can_modify_membership`), so there is
         // no daemon-side bootstrap.
 
-        // Clone the JWT for the embedding-push sweep before RealtimeConfig moves it.
+        // Clone the JWT for the embedding push/pull sweeps before RealtimeConfig moves it.
         let emb_jwt = jwt.clone();
+        let emb_pull_jwt = jwt.clone();
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
             config.anon_key.clone(),
@@ -444,10 +445,28 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             })
         };
 
+        // Embedding pull sweep (#97): the receiving half. The cloud `embeddings`
+        // table has no `modified_at`/`sync_seq` cursor (and Realtime DELETEs are
+        // PK-only), so rather than fight the realtime apply loop this polls the
+        // RLS-visible embeddings and upserts any a local node is missing or whose
+        // chunk set changed. Independent + best-effort like the push sweep.
+        let embedding_pull_sweep = {
+            let base_url = config.base_url.clone();
+            let anon_key = config.anon_key.clone();
+            let schema = config.schema.clone();
+            let ns = node_service.clone();
+            let sweep_cancel = cancel.clone();
+            tokio::spawn(async move {
+                run_embedding_pull_sweep(base_url, anon_key, schema, emb_pull_jwt, ns, sweep_cancel)
+                    .await
+            })
+        };
+
         let _ = handles.auth_state_tx.send(AuthState::Authenticated);
         let result = svc.run().await;
         bridge.abort();
         embedding_sweep.abort();
+        embedding_pull_sweep.abort();
         let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
@@ -607,6 +626,191 @@ fn next_embedding_cursor(
     failed_floor: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
     failed_floor.or(max_seen)
+}
+
+/// A cloud `embeddings` row as returned by PostgREST. `vector` comes back in
+/// pgvector's text form (`"[f1,f2,…]"`).
+#[derive(Debug, serde::Deserialize)]
+struct CloudEmbeddingRow {
+    node_id: String,
+    chunk_index: i32,
+    #[serde(default)]
+    content: String,
+    vector: String,
+}
+
+/// Parse pgvector's text form `[f1,f2,…]` into a `Vec<f32>`. Tolerant of
+/// surrounding whitespace. Errors on a malformed component rather than dropping
+/// it — a silently-shortened vector would be the wrong dimension, a worse failure
+/// than skipping the row.
+fn parse_pgvector(s: &str) -> anyhow::Result<Vec<f32>> {
+    s.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            t.parse::<f32>()
+                .map_err(|e| anyhow::anyhow!("malformed pgvector component {t:?}: {e}"))
+        })
+        .collect()
+}
+
+/// Stable hash of a chunk's content, used as the local `content_hash` for pulled
+/// embeddings (the cloud row stores `content`, not the hash core writes locally).
+/// Only used for local change-detection; any deterministic function of content works.
+fn content_hash(content: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// How often the embedding-pull sweep runs (#97).
+const EMBEDDING_PULL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Periodic embedding-pull sweep (#97): the receiving half. Independent + best-
+/// effort — every error is logged and the loop continues, so it never stalls
+/// node/edge sync. Exits on cancellation.
+async fn run_embedding_pull_sweep(
+    base_url: String,
+    anon_key: String,
+    schema: String,
+    jwt: String,
+    node_service: Arc<NodeService>,
+    cancel: CancellationToken,
+) {
+    let http = reqwest::Client::new();
+    loop {
+        if let Err(e) =
+            embedding_pull_once(&http, &base_url, &anon_key, &schema, &jwt, &node_service).await
+        {
+            warn!(error = %e, "embedding pull sweep errored — node/edge sync unaffected");
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(EMBEDDING_PULL_INTERVAL) => {}
+        }
+    }
+}
+
+/// PostgREST page size for the pull. The server caps each response at its
+/// `db-max-rows` (1000 by default); the loop advances by the rows actually
+/// returned, so it drains correctly even if the server's cap is lower.
+const EMBEDDING_PULL_PAGE: usize = 1000;
+/// Defensive upper bound on rows pulled in one sweep, so a runaway can't loop
+/// forever. Far above any realistic per-user embedding count.
+const EMBEDDING_PULL_MAX_ROWS: usize = 200_000;
+
+/// One pull pass: fetch ALL RLS-visible cloud embeddings (paged — PostgREST caps
+/// a single response at `db-max-rows`, so without paging the tail is silently
+/// dropped and, on a no-generation receiver, lost forever), group by node, and
+/// upsert any whose local vectors differ. The change check compares every
+/// chunk's vector (not just the first) so a later-chunk edit isn't skipped.
+async fn embedding_pull_once(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    node_service: &Arc<NodeService>,
+) -> anyhow::Result<()> {
+    let base = base_url.trim_end_matches('/');
+    let mut rows: Vec<CloudEmbeddingRow> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        // Stable `order` so limit/offset paging can't shift rows between pages.
+        let url = format!(
+            "{base}/rest/v1/embeddings?select=node_id,chunk_index,content,vector\
+             &order=node_id,chunk_index&limit={EMBEDDING_PULL_PAGE}&offset={offset}"
+        );
+        let resp = http
+            .get(&url)
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("GET embeddings request")?;
+        if !resp.status().is_success() {
+            anyhow::bail!("GET embeddings: status {}", resp.status());
+        }
+        let page: Vec<CloudEmbeddingRow> = resp.json().await.context("decode embeddings rows")?;
+        let n = page.len();
+        if n == 0 {
+            break;
+        }
+        rows.extend(page);
+        offset += n;
+        if offset >= EMBEDDING_PULL_MAX_ROWS {
+            warn!(
+                rows = offset,
+                "embedding pull: hit the {EMBEDDING_PULL_MAX_ROWS}-row cap — applying a partial set"
+            );
+            break;
+        }
+    }
+
+    let mut by_node: std::collections::HashMap<String, Vec<CloudEmbeddingRow>> =
+        std::collections::HashMap::new();
+    for r in rows {
+        by_node.entry(r.node_id.clone()).or_default().push(r);
+    }
+
+    for (node_id, mut chunks) in by_node {
+        chunks.sort_by_key(|c| c.chunk_index);
+
+        // Parse every chunk's vector up front; a malformed one would be the wrong
+        // dimension, so skip the whole node rather than apply a corrupt vector.
+        let cloud_vecs: Vec<Vec<f32>> = match chunks
+            .iter()
+            .map(|c| parse_pgvector(&c.vector))
+            .collect::<anyhow::Result<_>>()
+        {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(node = %node_id, error = %e, "embedding pull: malformed vector — skipping node");
+                continue;
+            }
+        };
+
+        // Skip if the local copy already matches across ALL chunks (same count
+        // and every vector identical) — avoids re-applying our own pushes, and
+        // (unlike a first-vector-only check) catches a later-chunk edit.
+        let local = node_service
+            .get_embeddings(&node_id)
+            .await
+            .unwrap_or_default();
+        let unchanged = local.len() == cloud_vecs.len()
+            && local.iter().zip(&cloud_vecs).all(|(l, c)| l.vector == *c);
+        if unchanged {
+            continue;
+        }
+
+        let total = chunks.len() as i32;
+        let new_embs: Vec<nodespace_core::models::NewEmbedding> = chunks
+            .iter()
+            .zip(cloud_vecs)
+            .map(|(c, vector)| nodespace_core::models::NewEmbedding {
+                node_id: node_id.clone(),
+                vector,
+                model_name: None,
+                chunk_index: c.chunk_index,
+                chunk_start: 0,
+                chunk_end: c.content.len() as i32,
+                total_chunks: total,
+                content_hash: content_hash(&c.content),
+                token_count: 0,
+            })
+            .collect();
+        if let Err(e) = node_service.upsert_embeddings(&node_id, new_embs).await {
+            warn!(node = %node_id, error = %e, "embedding pull: local upsert failed");
+        } else {
+            debug!(node = %node_id, chunks = total, "embedding pull: applied");
+        }
+    }
+    Ok(())
 }
 
 /// Build the [`RefreshConfig`] for the proactive-refresh call. Returns `None` on
@@ -2159,6 +2363,20 @@ mod tests {
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn parse_pgvector_roundtrips_text_form() {
+        assert_eq!(parse_pgvector("[]").unwrap(), Vec::<f32>::new());
+        assert_eq!(parse_pgvector("[1]").unwrap(), vec![1.0]);
+        assert_eq!(
+            parse_pgvector("[0.5,-1.25,2]").unwrap(),
+            vec![0.5, -1.25, 2.0]
+        );
+        // Tolerant of whitespace.
+        assert_eq!(parse_pgvector(" [ 1 , 2 ] ").unwrap(), vec![1.0, 2.0]);
+        // A malformed component errors (wrong-dimension is worse than skipping).
+        assert!(parse_pgvector("[1,bad,3]").is_err());
     }
 
     #[test]
