@@ -467,6 +467,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         bridge.abort();
         embedding_sweep.abort();
         embedding_pull_sweep.abort();
+        // Await the aborted sweeps before the next iteration spawns replacements
+        // (#183-C1). `abort()` only flags cancellation at the next poll, so a sweep
+        // parked mid-HTTP could otherwise complete one more cloud write / cursor
+        // save concurrently with its fresh replacement — double-pushing. Awaiting
+        // the handles guarantees the old tasks are gone first (returns promptly:
+        // the dropped future cancels the in-flight request).
+        let _ = bridge.await;
+        let _ = embedding_sweep.await;
+        let _ = embedding_pull_sweep.await;
         let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
@@ -804,8 +813,13 @@ async fn embedding_pull_once(
                 token_count: 0,
             })
             .collect();
-        if let Err(e) = node_service.upsert_embeddings(&node_id, new_embs).await {
-            warn!(node = %node_id, error = %e, "embedding pull: local upsert failed");
+        // Tag pulled vectors `origin = 'remote'` (#182/#183) so the push sweep
+        // (which reads only local-origin rows) never bounces them back to cloud.
+        if let Err(e) = node_service
+            .apply_remote_embeddings(&node_id, new_embs)
+            .await
+        {
+            warn!(node = %node_id, error = %e, "embedding pull: local apply failed");
         } else {
             debug!(node = %node_id, chunks = total, "embedding pull: applied");
         }
