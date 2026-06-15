@@ -12,8 +12,8 @@ path = "src/main.rs"
 [dependencies]
 # Pull in core types directly, and the daemon crate for its gRPC
 # `NodeServiceImpl` so we don't duplicate the tonic ↔ core adapter.
-nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "d5c1aeb47260f1d9125c9819c50842b93c8a1893" }
-nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "d5c1aeb47260f1d9125c9819c50842b93c8a1893" }
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "3802ef35545e9450738d2dffc223d66f6da31dbd" }
+nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "3802ef35545e9450738d2dffc223d66f6da31dbd" }
 
 # In-process sync orchestrator + auth primitives.
 nodespace-sync = { path = ".." }
