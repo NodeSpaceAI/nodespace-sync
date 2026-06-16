@@ -210,6 +210,7 @@ async fn spawn_device(
         fetch,
         apply: LocalApply { ns: sync_ns },
         session: None,
+        external_token_rx: None,
         cancel,
     });
     let status = svc.subscribe_status();
