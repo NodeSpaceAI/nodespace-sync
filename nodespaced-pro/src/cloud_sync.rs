@@ -227,6 +227,62 @@ pub fn sync_state_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
         .join(format!("sync-state-{user_id}.json")))
 }
 
+/// Per-user **local-only** recovered-items log (core#1303 population). When a
+/// conflict-loss is about to overwrite a genuine local edit on apply, the superseded
+/// content is snapshotted here — one JSON object per line. It stays on THIS device
+/// (never synced — collaborators must not see another user's superseded edit); a
+/// future desktop viewer reads it back. Loser-preservation, not silent drop.
+pub fn recovery_log_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
+    let home = std::env::var("HOME").context("HOME unset; cannot resolve recovery-log path")?;
+    Ok(std::path::PathBuf::from(home)
+        .join(".nodespace")
+        .join(format!("recovered-items-{user_id}.jsonl")))
+}
+
+/// Process-global recovery-log path, set once at daemon startup so the free-function
+/// apply path can record without threading it through every call site.
+static RECOVERY_LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Initialise the recovery-log path for this daemon's user (first set wins).
+fn init_recovery_log(user_id: &str) {
+    let _ = RECOVERY_LOG.set(recovery_log_path(user_id).ok());
+}
+
+/// Append one superseded local edit to the recovery log. Best-effort: a recovery
+/// failure (or an uninitialised log, e.g. in a unit test) must never break sync.
+fn record_recovered_item(
+    node_id: &str,
+    superseded_content: &str,
+    superseded_modified_at: DateTime<Utc>,
+    winning_content: &str,
+    winning_modified_at: DateTime<Utc>,
+) {
+    let Some(Some(path)) = RECOVERY_LOG.get() else {
+        return;
+    };
+    let line = serde_json::json!({
+        "node_id": node_id,
+        "superseded_content": superseded_content,
+        "superseded_modified_at": superseded_modified_at.to_rfc3339(),
+        "winning_content": winning_content,
+        "winning_modified_at": winning_modified_at.to_rfc3339(),
+        "recovered_at": Utc::now().to_rfc3339(),
+    })
+    .to_string();
+    use std::io::Write as _;
+    let appended = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{line}"));
+    match appended {
+        Ok(()) => {
+            info!(node_id, log = %path.display(), "recovered-items: snapshotted superseded local edit before LWW overwrite")
+        }
+        Err(e) => warn!(node_id, error = %e, "recovered-items: append failed (sync unaffected)"),
+    }
+}
+
 /// Spawn the Supabase orchestrator loop.
 ///
 /// Each iteration: read the current JWT from [`TokenStore`] (proactively
@@ -276,6 +332,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         status_tx,
         cancel,
     } = ctx;
+
+    // Local-only recovered-items log for this user (core#1303 population).
+    init_recovery_log(&config.user_id);
 
     const BACKOFF_BASE: Duration = Duration::from_secs(2);
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
@@ -2019,6 +2078,19 @@ async fn apply_node_upsert(
             {
                 debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale / echo / local-newer on version tie)");
                 return Ok(());
+            }
+            // We're applying. On a version TIE with differing content, a genuine
+            // local edit is being superseded by the LWW winner — snapshot it to the
+            // local-only recovery log before it's overwritten (core#1303), so the
+            // loser's content is preserved rather than silently dropped.
+            if existing.version == cloud_version && existing.content != core.content {
+                record_recovered_item(
+                    id,
+                    &existing.content,
+                    existing.modified_at,
+                    &core.content,
+                    core.modified_at,
+                );
             }
             match ns.update_node(id, existing.version, update()).await {
                 Ok(_) => Ok(()),

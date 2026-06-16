@@ -37,7 +37,8 @@ echo "✓ minted owner JWT"
 ( cd "$SYNC" && cargo build -q -p nodespaced-pro --bin nodespaced-pro --example conflict_offline_probe ) || exit 1
 
 rm -rf /tmp/co-a /tmp/co-b "$SOCK_A" "$SOCK_B" \
-       "$HOME/.nodespace/sync-state-co-a.json" "$HOME/.nodespace/sync-state-co-b.json"
+       "$HOME/.nodespace/sync-state-co-a.json" "$HOME/.nodespace/sync-state-co-b.json" \
+       "$HOME/.nodespace/recovered-items-co-a.jsonl" "$HOME/.nodespace/recovered-items-co-b.jsonl"
 export NODESPACED_PRO_SUPABASE_URL="$URL" NODESPACED_PRO_ANON_KEY="$ANON" \
        NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLL" \
        NODESPACED_PRO_ACCESS_TOKEN="$JWT" RUST_LOG="warn"
@@ -91,9 +92,20 @@ B_CONTENT=$(NS_SOCK="$SOCK_B" NS_OP=read NS_NODE_ID="$ID" NS_DATE="$DATE" probe 
 echo "════════════ OFFLINE A-NEWER CONVERGENCE (node $ID) ════════════"
 echo "B local content after reconnect: ${B_CONTENT:-<empty>}"
 echo "═══════════════════════════════════════════════════════════════"
-if [ "$B_CONTENT" = "edited-by-A-online-newer" ]; then
-  echo "✅ PASS — B converged to A's newer edit (offline pull-before-push, #191 gate)"
-else
+if [ "$B_CONTENT" != "edited-by-A-online-newer" ]; then
   echo "❌ FAIL — B stranded on '${B_CONTENT}' (divergence: the version-tie gate skipped A's newer edit)"
+  exit 1
+fi
+echo "✅ PASS — B converged to A's newer edit (offline pull-before-push, #191 gate)"
+
+# Loser-preservation (core#1303): B's superseded offline edit must be captured in
+# B's local-only recovery log, not silently dropped.
+REC="$HOME/.nodespace/recovered-items-co-b.jsonl"
+echo "──────────── RECOVERED ITEMS (core#1303 population) ────────────"
+if [ -s "$REC" ] && grep -q 'B-offline-edit' "$REC"; then
+  echo "✅ PASS — B's superseded edit preserved in $REC:"
+  grep 'B-offline-edit' "$REC" | tail -1
+else
+  echo "❌ FAIL — superseded edit 'B-offline-edit' not found in recovery log $REC"
   exit 1
 fi
