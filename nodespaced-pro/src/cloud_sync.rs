@@ -1946,6 +1946,32 @@ async fn drain_pending_edges(
     }
 }
 
+/// Decide whether an incoming cloud upsert should be SKIPPED rather than written
+/// locally. Pure so the LWW tie-break is unit-testable (#189):
+///
+/// - local **strictly ahead** in version ⇒ skip (stale re-delivery).
+/// - version **tie** ⇒ Last-Writer-Wins by `modified_at`: skip when local is at
+///   least as recent (our own echo when the times are equal, or a concurrent local
+///   edit that should win on the push side when local is newer); apply only when
+///   the cloud row is **strictly newer**. The old `local.version >= cloud` gate
+///   skipped *every* tie, stranding the offline-reconnect loser (B's unpushed edit
+///   and A's cloud edit are the same version) on its losing content forever.
+/// - local **behind** ⇒ apply (normal catch-up).
+fn skip_cloud_upsert(
+    local_version: i64,
+    local_modified_at: DateTime<Utc>,
+    cloud_version: i64,
+    cloud_modified_at: DateTime<Utc>,
+) -> bool {
+    if local_version > cloud_version {
+        return true;
+    }
+    if local_version == cloud_version {
+        return local_modified_at >= cloud_modified_at;
+    }
+    false
+}
+
 /// Apply a node Upsert with a single retry on the narrow race between `get_node`
 /// and the subsequent write, plus a stale-echo / virtual-date guard. Operates
 /// purely on the local NodeService (backend-agnostic), so it is reused verbatim
@@ -1976,16 +2002,22 @@ async fn apply_node_upsert(
             // written and any has_child onto it would fail.
             let is_virtual_date = existing.node_type == "date" && existing.content == existing.id;
 
-            // Stale-echo gate: if local already reached/passed the incoming cloud
-            // version, this is a re-delivery / our own echo — applying it would
-            // re-bump local and desync OCC. Short-circuit. (NOTE: this is correct
-            // for the single-writer-per-node path. Two-window editing of the SAME
-            // node converges by LWW only when one side stays passive; a robust
-            // peer-converge needs the cloud modified_at replicated into the local
-            // row on apply, which requires a NodeUpdate.modified_at field in core —
-            // tracked as the two-window-convergence follow-up.)
-            if !is_virtual_date && existing.version >= cloud_version {
-                debug!(node_id = %id, local = existing.version, cloud = cloud_version, "apply: skip stale/echo upsert");
+            // Stale / echo / LWW gate (#189): skip a re-delivery (local strictly
+            // ahead) or our own echo (version tie + same `modified_at`). On a
+            // version TIE with a strictly-newer cloud `modified_at`, APPLY — this is
+            // the offline-reconnect convergence fix: when B's unpushed edit and A's
+            // cloud edit land at the same version, the old `>=` gate skipped forever
+            // and B stayed stranded on its losing content. A locally-NEWER edit on a
+            // tie is still skipped here so the push-side LWW can defend/rebase it.
+            if !is_virtual_date
+                && skip_cloud_upsert(
+                    existing.version,
+                    existing.modified_at,
+                    cloud_version,
+                    core.modified_at,
+                )
+            {
+                debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale / echo / local-newer on version tie)");
                 return Ok(());
             }
             match ns.update_node(id, existing.version, update()).await {
@@ -2503,6 +2535,24 @@ mod tests {
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn skip_cloud_upsert_lww_tiebreak() {
+        let older = ts("2026-06-16T10:00:00+00:00");
+        let newer = ts("2026-06-16T10:05:00+00:00");
+        // Local strictly ahead in version ⇒ skip (stale re-delivery).
+        assert!(skip_cloud_upsert(3, newer, 2, older));
+        // Local behind ⇒ apply (normal catch-up).
+        assert!(!skip_cloud_upsert(1, newer, 2, older));
+        // Version TIE, cloud strictly newer ⇒ APPLY — the offline-reconnect fix
+        // (old `>=` gate skipped this and stranded the loser forever).
+        assert!(!skip_cloud_upsert(2, older, 2, newer));
+        // Version TIE, local strictly newer ⇒ skip (push-side LWW defends/rebases
+        // the local edit; never let an older cloud row clobber a newer local one).
+        assert!(skip_cloud_upsert(2, newer, 2, older));
+        // Version TIE, equal modified_at (our own echo) ⇒ skip.
+        assert!(skip_cloud_upsert(2, older, 2, older));
     }
 
     /// A minimal `OrchestratorHandles` for the in-session-refresh tests (#186).
