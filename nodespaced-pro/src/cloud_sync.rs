@@ -364,9 +364,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // also be RLS-rejected for a non-admin (`can_modify_membership`), so there is
         // no daemon-side bootstrap.
 
-        // Clone the JWT for the embedding push/pull sweeps before RealtimeConfig moves it.
-        let emb_jwt = jwt.clone();
-        let emb_pull_jwt = jwt.clone();
+        // Live token bus for THIS connection (#186). The in-session refresh task
+        // (spawned below) publishes each rotation here; the realtime channel
+        // (leave+re-join via `with_token_source`), the push path, and both
+        // embedding sweeps all read the current JWT from it — so the socket never
+        // rides an expired token. Seeded with the JWT we connect with.
+        let (token_tx, token_rx) = watch::channel(jwt.clone());
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
             config.anon_key.clone(),
@@ -395,15 +398,14 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             domain_events,
             fetch,
             apply,
-            // No in-service refresh loop here: the daemon owns refresh via the
-            // Worker-brokered token_store + refresh_lock (Step 1.5 above, T13).
-            // Letting the service ALSO refresh directly against GoTrue would race
-            // two owners on the same rotating refresh token. The service still
-            // reads its seed JWT from the token bus; if it expires mid-session the
-            // socket drops and the outer loop refreshes + rebuilds. Graceful
-            // in-session refresh for the daemon (bus fed from token_store) is a
-            // follow-up that belongs with the daemon's auth owner.
+            // The daemon owns refresh (Worker-brokered token_store + refresh_lock),
+            // so we drive the service's token bus externally rather than letting it
+            // refresh against GoTrue too (which would race two owners on the rotating
+            // refresh token). `run_in_session_token_refresh` below publishes each
+            // rotation onto `token_tx`; the service consumes `token_rx` for realtime
+            // (leave+re-join) and push, keeping the session alive until logout (#186).
             session: None,
+            external_token_rx: Some(token_rx.clone()),
             cancel: cancel.clone(),
         });
 
@@ -440,8 +442,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let ns = node_service.clone();
             let state = handles.sync_state.clone();
             let sweep_cancel = cancel.clone();
+            let sweep_token_rx = token_rx.clone();
             tokio::spawn(async move {
-                run_embedding_push_sweep(writer, emb_jwt, ns, state, sweep_cancel).await
+                run_embedding_push_sweep(writer, sweep_token_rx, ns, state, sweep_cancel).await
             })
         };
 
@@ -456,9 +459,31 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let schema = config.schema.clone();
             let ns = node_service.clone();
             let sweep_cancel = cancel.clone();
+            let sweep_token_rx = token_rx.clone();
             tokio::spawn(async move {
-                run_embedding_pull_sweep(base_url, anon_key, schema, emb_pull_jwt, ns, sweep_cancel)
-                    .await
+                run_embedding_pull_sweep(
+                    base_url,
+                    anon_key,
+                    schema,
+                    sweep_token_rx,
+                    ns,
+                    sweep_cancel,
+                )
+                .await
+            })
+        };
+
+        // In-session token refresh (#186): keep THIS connection's JWT fresh for its
+        // whole life — not just at orchestrator-iteration boundaries — and publish
+        // each rotation on the live bus so realtime/push/embeddings switch to the
+        // new token before the old one is rejected. Single auth owner (token_store +
+        // refresh_lock), so no GoTrue race with the boundary refresh (Step 1.5).
+        let token_refresh = {
+            let handles = handles.clone();
+            let user_id = config.user_id.clone();
+            let refresh_cancel = cancel.clone();
+            tokio::spawn(async move {
+                run_in_session_token_refresh(handles, user_id, token_tx, refresh_cancel).await
             })
         };
 
@@ -467,6 +492,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         bridge.abort();
         embedding_sweep.abort();
         embedding_pull_sweep.abort();
+        token_refresh.abort();
         // Await the aborted sweeps before the next iteration spawns replacements
         // (#183-C1). `abort()` only flags cancellation at the next poll, so a sweep
         // parked mid-HTTP could otherwise complete one more cloud write / cursor
@@ -476,6 +502,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let _ = bridge.await;
         let _ = embedding_sweep.await;
         let _ = embedding_pull_sweep.await;
+        let _ = token_refresh.await;
         let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
@@ -516,12 +543,15 @@ fn epoch() -> DateTime<Utc> {
 /// rejection on embeddings never stalls text sync. Exits on cancellation.
 async fn run_embedding_push_sweep(
     writer: PostgrestWriter,
-    jwt: String,
+    token_rx: watch::Receiver<String>,
     node_service: Arc<NodeService>,
     sync_state: Arc<Mutex<SyncStateManager>>,
     cancel: CancellationToken,
 ) {
     loop {
+        // Read the current JWT each pass so a mid-session refresh (#186) is picked
+        // up — otherwise the sweep keeps 401ing on an expired token.
+        let jwt = token_rx.borrow().clone();
         if let Err(e) = embedding_push_once(&writer, &jwt, &node_service, &sync_state).await {
             warn!(error = %e, "embedding push sweep errored — node/edge sync unaffected");
         }
@@ -686,12 +716,14 @@ async fn run_embedding_pull_sweep(
     base_url: String,
     anon_key: String,
     schema: String,
-    jwt: String,
+    token_rx: watch::Receiver<String>,
     node_service: Arc<NodeService>,
     cancel: CancellationToken,
 ) {
     let http = reqwest::Client::new();
     loop {
+        // Refresh-aware: re-read the JWT each pass (#186).
+        let jwt = token_rx.borrow().clone();
         if let Err(e) =
             embedding_pull_once(&http, &base_url, &anon_key, &schema, &jwt, &node_service).await
         {
@@ -832,6 +864,100 @@ async fn embedding_pull_once(
 async fn build_refresh_config(handles: &OrchestratorHandles) -> Option<RefreshConfig> {
     let worker_url = handles.last_worker_url.lock().await.clone()?;
     Some(RefreshConfig::new(worker_url))
+}
+
+/// Keep one live sync connection's access token fresh for its WHOLE lifetime —
+/// not just at orchestrator-iteration boundaries — and publish each rotation on
+/// the live token bus (`token_tx`) so the realtime channel (leave+re-join via
+/// `with_token_source`), the push path, and the embedding sweeps switch to the new
+/// JWT *before* the old one is rejected. Without this the seed token expired
+/// (~60 min), realtime's `phx_join` was rejected, and the internal reconnect loop
+/// spun on the stale token forever (the iteration never returned to refresh) —
+/// sync silently died until a manual restart (#186).
+///
+/// The session therefore lasts **until logout** (or until the refresh token dies),
+/// never the access-token lifetime. Single auth owner: it refreshes through the
+/// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5), so the
+/// two never race the rotating refresh token. Stops on cancel, a closed bus
+/// (sync service gone), a cleared store (logout), or a dead refresh token.
+/// Wake inside `refresh_if_due`'s 3-min proactive window so the refresh actually
+/// fires and the rotated token reaches the socket before expiry.
+const WAKE_BEFORE_EXPIRY: ChronoDuration = ChronoDuration::minutes(2);
+/// Never sleep less than this — guards against a busy loop on an already-expired
+/// or oddly short token.
+const IN_SESSION_MIN_SLEEP: Duration = Duration::from_secs(30);
+/// Back-off after a transient/debounced refresh failure before retrying.
+const IN_SESSION_ERR_RETRY: Duration = Duration::from_secs(30);
+
+/// How long to sleep before the next refresh, given the token's wall-clock expiry.
+/// Pure so the schedule is unit-testable: `expires_at − WAKE_BEFORE_EXPIRY − now`,
+/// floored at [`IN_SESSION_MIN_SLEEP`] (also covers already-expired tokens).
+fn in_session_refresh_delay(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (expires_at - WAKE_BEFORE_EXPIRY - now)
+        .to_std()
+        .unwrap_or(IN_SESSION_MIN_SLEEP)
+        .max(IN_SESSION_MIN_SLEEP)
+}
+
+async fn run_in_session_token_refresh(
+    handles: OrchestratorHandles,
+    user_id: String,
+    token_tx: watch::Sender<String>,
+    cancel: CancellationToken,
+) {
+    loop {
+        // Sleep until shortly before the current token expires.
+        let sleep_dur = match handles.token_store.current().await {
+            Some(entry) => in_session_refresh_delay(entry.expires_at, Utc::now()),
+            // No token: logged out / cleared — the outer loop owns re-auth.
+            None => return,
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+
+        let Some(rc) = build_refresh_config(&handles).await else {
+            // Password-grant / auto-signin path has no Worker URL to refresh against.
+            return;
+        };
+        match refresh_if_due(
+            &handles.token_store,
+            &handles.refresh_lock,
+            &handles.auth_state_tx,
+            &rc,
+        )
+        .await
+        {
+            Ok(RefreshOutcome::Refreshed) => {
+                // Rotating refresh token changed — re-persist the latest (#154).
+                persist_session(&user_id, &handles).await;
+                match handles.token_store.current().await {
+                    Some(entry) => {
+                        // Publishing drives the realtime leave+re-join and rotates the
+                        // push / embedding-sweep JWT. A closed bus means the sync
+                        // service is gone — stop.
+                        if token_tx.send(entry.access_token).is_err() {
+                            return;
+                        }
+                        info!("in-session refresh: rotated token published to live sync");
+                    }
+                    None => return,
+                }
+            }
+            // Not due yet (clock skew); the next loop recomputes the sleep.
+            Ok(RefreshOutcome::Skipped) => {}
+            // Dead refresh token — the outer loop escalates to re-auth.
+            Ok(RefreshOutcome::ReauthRequired) => return,
+            Err(_) => {
+                // Transient / debounced — back off briefly and retry.
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(IN_SESSION_ERR_RETRY) => {}
+                }
+            }
+        }
+    }
 }
 
 /// Push-side resolver: `node_id` → cloud-row payload. First push (version 1) has
@@ -2377,6 +2503,86 @@ mod tests {
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    /// A minimal `OrchestratorHandles` for the in-session-refresh tests (#186).
+    /// The returned `TempDir` must outlive it (backs the sync-state file).
+    fn test_handles() -> (OrchestratorHandles, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth_state_tx, _rx) = watch::channel(AuthState::ReauthRequired {
+            reason: ReauthReason::NeverAuthenticated,
+        });
+        let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let handles = OrchestratorHandles {
+            token_store: TokenStore::new(),
+            auth_state_tx,
+            last_worker_url: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
+            sync_state: Arc::new(Mutex::new(sync_state)),
+        };
+        (handles, dir)
+    }
+
+    #[test]
+    fn in_session_refresh_delay_floors_and_schedules() {
+        let now = ts("2026-06-16T10:00:00+00:00");
+        // 60-min token ⇒ wake 2 min before expiry = 58 min out.
+        let exp = ts("2026-06-16T11:00:00+00:00");
+        assert_eq!(
+            in_session_refresh_delay(exp, now),
+            Duration::from_secs(58 * 60)
+        );
+        // Already-expired (or exactly-now) ⇒ floored at MIN_SLEEP, never zero/neg.
+        assert_eq!(in_session_refresh_delay(now, now), IN_SESSION_MIN_SLEEP);
+        assert_eq!(
+            in_session_refresh_delay(ts("2026-06-16T09:00:00+00:00"), now),
+            IN_SESSION_MIN_SLEEP
+        );
+        // Token expiring inside the 2-min wake margin ⇒ floored too.
+        assert_eq!(
+            in_session_refresh_delay(ts("2026-06-16T10:01:00+00:00"), now),
+            IN_SESSION_MIN_SLEEP
+        );
+    }
+
+    #[tokio::test]
+    async fn in_session_refresh_returns_when_logged_out() {
+        // Empty token store = logged out ⇒ the loop returns immediately (the outer
+        // orchestrator owns re-auth); it must not spin.
+        let (handles, _dir) = test_handles();
+        let (token_tx, _rx) = watch::channel(String::new());
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_in_session_token_refresh(handles, "u".into(), token_tx, CancellationToken::new()),
+        )
+        .await;
+        assert!(res.is_ok(), "should return promptly when logged out");
+    }
+
+    #[tokio::test]
+    async fn in_session_refresh_stops_on_cancel() {
+        // With a valid token the loop parks in its pre-expiry sleep; cancelling must
+        // wake it and return (clean shutdown / reconnect).
+        let (handles, _dir) = test_handles();
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let (token_tx, _rx) = watch::channel(String::new());
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(run_in_session_token_refresh(
+            handles,
+            "u".into(),
+            token_tx,
+            cancel.clone(),
+        ));
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        assert!(res.is_ok(), "should stop on cancel");
     }
 
     #[test]

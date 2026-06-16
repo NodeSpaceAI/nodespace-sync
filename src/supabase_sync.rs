@@ -69,7 +69,18 @@ where
     /// publishes rotations onto the token bus — keeping the identity alive past
     /// the ~60-min access-token lifetime (realtime leaves+re-joins on each
     /// rotation). `None` (or no refresh token) ⇒ the seed jwt is used statically.
+    ///
+    /// Ignored when [`Self::external_token_rx`] is `Some` (the caller owns refresh).
     pub session: Option<SupabaseSession>,
+    /// Externally-driven token bus. When `Some`, the service reads the live access
+    /// token from this receiver for both realtime (`with_token_source` → leave+
+    /// re-join on each change) and push, and does **not** create its own bus or
+    /// spawn the in-service refresh loop — the caller's auth owner publishes
+    /// rotations. This is how the Pro daemon keeps a session alive until logout
+    /// without two owners racing the rotating refresh token (#186). `None` keeps
+    /// the original behavior: an internal bus seeded from `realtime.jwt`, refreshed
+    /// in-service from `session` if it carries a refresh token.
+    pub external_token_rx: Option<watch::Receiver<String>>,
     /// Shared echo gate backing both directions.
     pub echo: Arc<EchoGuard>,
     /// Local domain-event subscription (push input).
@@ -137,18 +148,28 @@ where
             fetch,
             apply,
             session,
+            external_token_rx,
             cancel,
         } = config;
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
         let _ = status_tx.send(SyncStatus::Connecting);
 
-        // Shared token bus: pull and push both read the current access token from
-        // it, so they are always one identity and a refresh rotates both at once.
-        // Seeded with the pull JWT; the refresh loop publishes later rotations.
-        let (token_tx, token_rx) = watch::channel(realtime.jwt.clone());
         // Captured before `realtime` is moved into the transport, for refresh.
         let refresh_endpoint = (realtime.supabase_url.clone(), realtime.anon_key.clone());
+
+        // Shared token bus: pull and push both read the current access token from
+        // it, so they are always one identity and a refresh rotates both at once.
+        // Either the CALLER drives the bus (the Pro daemon owns refresh, #186) or
+        // we own an internal one seeded from the seed JWT and refreshed in-service
+        // from `session`. When the caller drives it, no in-service refresh runs.
+        let (token_rx, internal_token_tx) = match external_token_rx {
+            Some(rx) => (rx, None),
+            None => {
+                let (tx, rx) = watch::channel(realtime.jwt.clone());
+                (rx, Some(tx))
+            }
+        };
 
         // Pull: Realtime transport → channel → apply loop. The `established`
         // signal gates `Connected` on a real, confirmed channel join rather than
@@ -172,23 +193,28 @@ where
             cancel.clone(),
         );
 
-        // JWT-refresh loop: only meaningful when we have a refresh token. Owns the
-        // bus sender; cancellation stops it. Without a session it never spawns and
-        // the seed token rides out its life (e.g. short-lived test runs).
-        let refresh_handle = match session {
-            Some(s) if s.refresh_token.is_some() => {
+        // In-service JWT-refresh loop: only for the internal bus, and only when a
+        // session carries a refresh token. Owns the bus sender; cancellation stops
+        // it. With an external bus the caller's auth owner publishes rotations, so
+        // we never spawn here (avoids two owners racing the rotating refresh token).
+        let refresh_handle = match (internal_token_tx, session) {
+            (Some(token_tx), Some(s)) if s.refresh_token.is_some() => {
                 let (base_url, anon_key) = refresh_endpoint;
-                let token_tx = token_tx;
                 let refresh_cancel = cancel.clone();
                 Some(tokio::spawn(async move {
                     run_refresh_loop(base_url, anon_key, s, token_tx, refresh_cancel).await;
                 }))
             }
-            _ => {
-                // No refresh loop: drop the sender. Receivers still read the seed
-                // via `borrow()`; realtime treats the closed bus as "no further
-                // rotations" and rides out the seed token.
+            (Some(token_tx), _) => {
+                // Internal bus, no refresh source: drop the sender. Receivers still
+                // read the seed via `borrow()`; realtime treats the closed bus as
+                // "no further rotations" and rides out the seed token.
                 drop(token_tx);
+                None
+            }
+            (None, _) => {
+                // External bus: the caller's auth owner publishes rotations onto the
+                // receiver we were handed. Nothing to spawn here.
                 None
             }
         };
@@ -300,6 +326,7 @@ mod tests {
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,
             session: None,
+            external_token_rx: None,
             cancel: CancellationToken::new(),
         })
     }
@@ -332,6 +359,7 @@ mod tests {
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,
             session: None,
+            external_token_rx: None,
             cancel: cancel.clone(),
         });
         let mut status = svc.subscribe_status();
