@@ -1140,6 +1140,12 @@ async fn run_reconnect_replay(
             // apply_change / drain_pending_edges).
             let pending_edges = Arc::new(Mutex::new(Vec::new()));
             let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            // #188: coalesce the per-node domain events from this replay batch into a
+            // single flush. `begin_batch_emit` buffers events per node (last-write-wins)
+            // and broadcasts them all when the guard drops, so the desktop app renders
+            // the caught-up set in one burst instead of re-rendering once per node as
+            // they trickle in across the per-node `apply_change` awaits.
+            let node_batch = ns.begin_batch_emit();
             for change in applies {
                 let seq = change.sync_seq();
                 if apply_change(ns, &pending_edges, &order_cache, change)
@@ -1154,6 +1160,10 @@ async fn run_reconnect_replay(
                     break;
                 }
             }
+            // Flush the node-replay burst before the (networked) relationship sweep so
+            // the caught-up nodes render promptly as one batch rather than waiting on
+            // the edge fetch (#188).
+            drop(node_batch);
             // Relationship reconciliation sweep (T10, #96). The node replay above
             // only restores node CONTENT via NodeUpsert — it never recreates the
             // `has_child` EDGE. An edge dropped on the live Realtime channel is
@@ -1188,6 +1198,9 @@ async fn run_reconnect_replay(
                     // lost). A re-pull of an already-applied edge is idempotent.
                     let mut applied_through: Option<u64> = None;
                     let mut gap = false;
+                    // #188: same render-coalescing for the edge sweep — one burst, not
+                    // one re-render per edge.
+                    let rel_batch = ns.begin_batch_emit();
                     for change in rel_applies {
                         let seq = match &change {
                             RemoteApply::RelUpsert { rel } if rel.sync_seq >= 0 => {
@@ -1205,8 +1218,9 @@ async fn run_reconnect_replay(
                             _ => gap = true, // buffered (Ok(false)) or failed (Err)
                         }
                     }
-                    // No gap → safe to jump to the batch max (covers no-op RelUpserts
-                    // that carry a seq but apply trivially); otherwise the low-water mark.
+                    drop(rel_batch); // flush the coalesced edge-apply burst (#188)
+                                     // No gap → safe to jump to the batch max (covers no-op RelUpserts
+                                     // that carry a seq but apply trivially); otherwise the low-water mark.
                     let advance = if gap { applied_through } else { rel_max };
                     if let Some(rc) = advance {
                         sync_state.lock().await.set_rel_cursor(rc);
@@ -1388,6 +1402,8 @@ async fn reconcile_membership(
                 let mut all_applied = true;
                 let pending_edges = Arc::new(Mutex::new(Vec::new()));
                 let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+                // #188: coalesce the gained-collection catch-up into one render burst.
+                let gained_batch = ns.begin_batch_emit();
                 for change in applies {
                     if apply_change(ns, &pending_edges, &order_cache, change)
                         .await
@@ -1396,6 +1412,7 @@ async fn reconcile_membership(
                         all_applied = false;
                     }
                 }
+                drop(gained_batch); // flush the coalesced burst (#188)
                 if all_applied {
                     for g in &delta.gained {
                         new_known.insert(g.clone());
