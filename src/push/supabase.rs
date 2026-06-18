@@ -56,6 +56,7 @@ fn conflict_info(
     id: &str,
     version: i64,
     modified_at: DateTime<Utc>,
+    is_deleted: bool,
     parent_id: Option<String>,
 ) -> NodeVersionInfo {
     NodeVersionInfo {
@@ -63,7 +64,7 @@ fn conflict_info(
         version: cloud_version_for_echo(version, id),
         content: String::new(),
         modified_at,
-        is_deleted: false,
+        is_deleted,
         parent_id,
     }
 }
@@ -390,12 +391,14 @@ where
             id,
             push.version,
             push.local_modified_at,
+            false, // a local push is never a delete
             push.local_parent_id.clone(),
         );
         let cloud_info = conflict_info(
             id,
             cloud.version,
             cloud.modified_at,
+            cloud.is_deleted, // tombstone → DeleteConflict (cloud-delete wins)
             cloud.parent_id.clone(),
         );
         match ConflictResolver::detect_and_resolve(
@@ -664,8 +667,8 @@ mod tests {
     fn conflict_wiring_classifies_update_cases() {
         // Cloud advanced past base AND the local edit is newer → rebase + re-push
         // at the current cloud version (local wins, LWW).
-        let local = conflict_info("n1", 2, ts(2000), None); // we tried to write v2
-        let cloud = conflict_info("n1", 3, ts(1000), None); // cloud is already at v3
+        let local = conflict_info("n1", 2, ts(2000), false, None); // we tried to write v2
+        let cloud = conflict_info("n1", 3, ts(1000), false, None); // cloud is already at v3
         match ConflictResolver::detect_and_resolve(&local, &cloud, 1) {
             ResolutionOutcome::PushMerged { target_version } => assert_eq!(target_version, 3),
             other => panic!("expected PushMerged{{3}}, got {other:?}"),
@@ -673,8 +676,8 @@ mod tests {
 
         // Same divergence but the cloud edit is newer → cloud wins; the local edit
         // is preserved in Recovered Items rather than clobbering the remote.
-        let local_old = conflict_info("n1", 2, ts(1000), None);
-        let cloud_new = conflict_info("n1", 3, ts(2000), None);
+        let local_old = conflict_info("n1", 2, ts(1000), false, None);
+        let cloud_new = conflict_info("n1", 3, ts(2000), false, None);
         assert!(matches!(
             ConflictResolver::detect_and_resolve(&local_old, &cloud_new, 1),
             ResolutionOutcome::MoveToRecoveredItems { .. }
@@ -682,18 +685,28 @@ mod tests {
 
         // Cloud unchanged at base → the UPDATE failed for a non-OCC reason (RLS);
         // nothing to rebase.
-        let cloud_same = conflict_info("n1", 1, ts(1000), None);
+        let cloud_same = conflict_info("n1", 1, ts(1000), false, None);
         assert_eq!(
             ConflictResolver::detect_and_resolve(&local, &cloud_same, 1),
             ResolutionOutcome::NoConflict
         );
+
+        // ADR-042 / #193: a soft-delete tombstone on cloud (is_deleted = true)
+        // beats a concurrent local edit — DeleteConflict → cloud-delete wins, so
+        // the local edit is NOT re-pushed (no resurrect), only preserved.
+        let local_edit = conflict_info("n1", 2, ts(2000), false, None);
+        let cloud_tombstone = conflict_info("n1", 2, ts(1000), true, None);
+        assert!(matches!(
+            ConflictResolver::detect_and_resolve(&local_edit, &cloud_tombstone, 1),
+            ResolutionOutcome::MoveToRecoveredItems { .. }
+        ));
     }
 
     #[test]
     fn conflict_info_floors_negative_version() {
         // A corrupt negative version must not wrap to ~u64::MAX in the comparison.
-        assert_eq!(conflict_info("n1", -5, ts(0), None).version, 0);
-        assert_eq!(conflict_info("n1", 7, ts(0), None).version, 7);
+        assert_eq!(conflict_info("n1", -5, ts(0), false, None).version, 0);
+        assert_eq!(conflict_info("n1", 7, ts(0), false, None).version, 7);
     }
 
     #[test]

@@ -62,6 +62,12 @@ pub struct SupabaseNode {
     /// reconnect/reconciliation sweep; the apply path doesn't interpret it.
     #[serde(default)]
     pub sync_seq: i64,
+    /// Soft-delete tombstone (ADR-042 / #193). When `true` this row is a delete
+    /// the apply path must honor by REMOVING the local node (delete-wins) rather
+    /// than upserting it — see `apply_change`. Replicates through Realtime (as an
+    /// UPDATE) and reconnect catch-up (as a normal `sync_seq > cursor` row).
+    #[serde(default)]
+    pub is_deleted: bool,
 }
 
 impl SupabaseNode {

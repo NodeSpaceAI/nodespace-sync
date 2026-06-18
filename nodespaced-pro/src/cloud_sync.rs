@@ -1750,6 +1750,33 @@ async fn apply_change(
 ) -> Result<bool, ()> {
     match change {
         RemoteApply::NodeUpsert { node } => {
+            // Tombstone (ADR-042 / #193): a soft-deleted cloud row arrives here as
+            // an upsert (Realtime UPDATE, or a `sync_seq > cursor` catch-up row).
+            // A delete WINS over any concurrent local edit, so remove the local
+            // node unconditionally — no version / modified_at gate. This is the
+            // only path that delivers a delete to a peer that was offline or had a
+            // concurrent edit (the upsert-only catch-up never carried a hard
+            // DELETE). The superseded local edit is preserved to the local-only
+            // Recovered-Items log first, so the text is recoverable (the node is
+            // not).
+            if node.is_deleted {
+                if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
+                    if !existing.content.is_empty() {
+                        record_recovered_item(
+                            &node.id,
+                            &existing.content,
+                            existing.modified_at,
+                            "(node deleted)",
+                            node.modified_at,
+                        );
+                    }
+                    if let Err(e) = ns.delete_node(&node.id, existing.version).await {
+                        error!(node_id = %node.id, error = %e, "apply: tombstone delete failed");
+                        return Err(());
+                    }
+                }
+                return Ok(true);
+            }
             let core = node.to_core_node();
             if let Err(e) = apply_node_upsert(ns, &core.id, &core, core.version).await {
                 error!(node_id = %core.id, error = %e, "apply: node upsert failed");

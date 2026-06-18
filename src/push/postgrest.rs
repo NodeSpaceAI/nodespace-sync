@@ -318,18 +318,26 @@ impl PostgrestWriter {
     /// no OCC/version guard — delete-wins is the ADR-026 LWW tie-break, so a
     /// delete deliberately beats a racing concurrent update.
     pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
+        // Delete-wins via SOFT delete (ADR-042 / #193): set the tombstone instead
+        // of removing the row, so the delete replicates through Realtime AND the
+        // upsert-only reconnect catch-up (a hard DELETE is invisible to a
+        // `sync_seq > cursor` select, so an offline/concurrently-editing peer would
+        // never learn of it). No OCC — a delete always wins; the `sync_seq` trigger
+        // bumps the cursor on this UPDATE.
+        let patch = serde_json::json!({ "is_deleted": true, "deleted_at": Utc::now() });
         let resp = self
             .auth(
-                self.http.delete(table_url(&self.config.base_url, "nodes")),
+                self.http.patch(table_url(&self.config.base_url, "nodes")),
                 jwt,
             )
             .query(&[("id", format!("eq.{id}"))])
             .header("Content-Profile", &self.config.schema)
             .header("Accept-Profile", &self.config.schema)
             .header("Prefer", "return=representation")
+            .json(&patch)
             .send()
             .await
-            .context("DELETE nodes request")?;
+            .context("soft-delete nodes request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         classify_mutation(status, &body, 0)
@@ -546,7 +554,10 @@ impl PostgrestWriter {
             )
             .query(&[
                 ("id".to_string(), format!("eq.{id}")),
-                ("select".to_string(), "version,modified_at".to_string()),
+                (
+                    "select".to_string(),
+                    "version,modified_at,is_deleted".to_string(),
+                ),
             ])
             .header("Accept-Profile", &self.config.schema)
             .send()
@@ -574,10 +585,18 @@ impl PostgrestWriter {
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
+        // Soft-delete tombstone (ADR-042). A `true` here routes the push conflict
+        // to `DeleteConflict` (cloud-delete wins) so a concurrent local edit does
+        // NOT resurrect the node by re-pushing onto the tombstone row.
+        let is_deleted = row
+            .get("is_deleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let parent_id = self.probe_parent(jwt, id).await?;
         Ok(Some(CloudNodeProbe {
             version,
             modified_at,
+            is_deleted,
             parent_id,
         }))
     }
@@ -659,6 +678,10 @@ impl PostgrestWriter {
 pub struct CloudNodeProbe {
     pub version: i64,
     pub modified_at: DateTime<Utc>,
+    /// `true` when the cloud row is a soft-delete tombstone (ADR-042). Drives the
+    /// `DeleteConflict` classification so a concurrent local edit loses to the
+    /// delete instead of re-creating the node.
+    pub is_deleted: bool,
     pub parent_id: Option<String>,
 }
 
