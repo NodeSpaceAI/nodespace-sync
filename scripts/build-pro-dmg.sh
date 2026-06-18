@@ -46,11 +46,14 @@ CORE="$ROOT/core"
 APP="$CORE/packages/desktop-app"
 SIDE_DIR="$APP/src-tauri/binaries"
 
-# Tenant/cloud config (matches scripts/device-sync.sh).
+# Tenant/cloud config (matches scripts/device-sync.sh). PRO_SCHEMA / PRO_COLLECTION
+# are env-overridable so one machine can cut a build per tenant; BUILD_LABEL names
+# the artifact (NodeSpace-<label>.zip) so the shared builds are self-describing —
+# e.g. `PRO_SCHEMA=tenant_deutnet BUILD_LABEL=deutnet UNIVERSAL=1 bash scripts/build-pro-dmg.sh`.
 REF="vorydxpabgkmikbhwdse"
 PRO_SUPABASE_URL="https://$REF.supabase.co"
-PRO_SCHEMA="tenant_demo"
-PRO_COLLECTION="c0000000-0000-0000-0000-000000000001"
+PRO_SCHEMA="${PRO_SCHEMA:-tenant_demo}"
+PRO_COLLECTION="${PRO_COLLECTION:-c0000000-0000-0000-0000-000000000001}"
 
 TRIPLE="$(rustc -vV | sed -n 's/host: //p')"
 [ -n "$TRIPLE" ] || { echo "could not determine target triple from rustc"; exit 1; }
@@ -190,7 +193,9 @@ fi
 # Always produce a reliable shareable artifact by zipping the .app — hdiutil/
 # bundle_dmg.sh is flaky in CI/headless, so don't depend on the .dmg.
 [ "$UNIVERSAL" = 1 ] && ARTIFACT_TAG="universal" || ARTIFACT_TAG="$TRIPLE"
-ZIP_OUT="$ROOT/NodeSpace-pro-$ARTIFACT_TAG.zip"
+# BUILD_LABEL (e.g. a tenant name) makes the shared artifact self-describing:
+# NodeSpace-<label>.zip; otherwise the generic NodeSpace-pro-<arch>.zip.
+ZIP_OUT="$ROOT/NodeSpace-${BUILD_LABEL:-pro-$ARTIFACT_TAG}.zip"
 rm -f "$ZIP_OUT"
 ( cd "$BUNDLE/macos" && ditto -c -k --sequesterRsrc --keepParent NodeSpace.app "$ZIP_OUT" )
 # A .dmg only if bundle_dmg.sh actually produced a compressed image (not a rw.* temp).
