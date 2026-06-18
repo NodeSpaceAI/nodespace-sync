@@ -13,7 +13,9 @@ use tokio::net::UnixStream;
 use tonic::transport::{Endpoint, Uri};
 use tower::service_fn;
 
-use nodespace_daemon::nodespace::{CreateNodeRequest, GetChildrenRequest, UpdateNodeRequest};
+use nodespace_daemon::nodespace::{
+    CreateNodeRequest, DeleteNodeRequest, GetChildrenRequest, UpdateNodeRequest,
+};
 use nodespace_daemon::NodeServiceClient;
 
 async fn connect(sock: String) -> Result<NodeServiceClient<tonic::transport::Channel>> {
@@ -79,6 +81,16 @@ async fn main() -> Result<()> {
             })
             .await
             .context("edit node")?;
+            println!("OK");
+        }
+        "delete" => {
+            let id = std::env::var("NS_NODE_ID").context("NS_NODE_ID required")?;
+            cli.delete_node(DeleteNodeRequest {
+                node_id: id,
+                version: None,
+            })
+            .await
+            .context("delete node")?;
             println!("OK");
         }
         "read" => {
