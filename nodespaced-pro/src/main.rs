@@ -48,14 +48,16 @@ use nodespace_agent::pty::PtySessionManager;
 use nodespace_core::services::{EmbeddingProcessor, NodeAccessor, NodeEmbeddingService};
 use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
 use nodespace_daemon::services::embeddings_service::EmbeddingReady;
-// #207: the Pro daemon must register the same community services as the
-// community daemon (these were missing → Unimplemented for import / settings /
-// agent sessions / local agent). All four impls + server types are re-exported
-// from `nodespace_daemon`.
+// #209 (ADR-043): build the base gRPC router from the shared `build_base_router`
+// factory — the single source of truth for which community services a NodeSpace
+// daemon registers — then chain the Pro-only CloudSyncService. This replaces the
+// hand-maintained `.add_service()` list that silently drifted from the community
+// daemon (#207's missing Import/Settings/AgentSession/LocalAgent services were
+// exactly that drift; EmbeddingsService was missing too). Adding a field to
+// `BaseServices` now fails this crate's build until it provides the impl.
 use nodespace_daemon::{
-    AgentSessionHandler, AgentSessionServiceServer, ImportServiceImpl, ImportServiceServer,
-    LocalAgentServiceImpl, LocalAgentServiceServer, NodeServiceImpl, NodeServiceServer,
-    SettingsServiceImpl, SettingsServiceServer,
+    build_base_router, AgentSessionHandler, BaseServices, EmbeddingsServiceImpl, ImportServiceImpl,
+    LocalAgentServiceImpl, NodeServiceImpl, SettingsServiceImpl,
 };
 use tokio::net::UnixListener;
 use tokio::sync::RwLock;
@@ -269,24 +271,37 @@ async fn main() -> Result<()> {
         Arc::new(RwLock::new(None));
     let node_service_grpc = NodeServiceImpl::new(node_service.clone(), embedding_state.clone());
 
-    if let Some(model_path) = resolve_model_path() {
-        let state = embedding_state.clone();
-        let svc_state = embedding_svc_state.clone();
-        let store_for_emb = store.clone();
-        let ns_for_emb = node_service.clone();
-        let load_cancel = cancel.clone();
-        tokio::spawn(async move {
-            load_embedding_model_bg(
-                model_path,
-                store_for_emb,
-                ns_for_emb,
-                state,
-                svc_state,
-                load_cancel,
-            )
-            .await;
-        });
-    }
+    // #209: register EmbeddingsService too (the community daemon does; the old
+    // manual Pro wiring omitted it). The service reads from `embedding_state`, so
+    // it's registered up front whenever a model file exists and answers once the
+    // background load below populates the state. No model file → `None`, and
+    // `build_base_router` skips the service (semantic search disabled), exactly as
+    // in the community daemon.
+    let embeddings = match resolve_model_path() {
+        Some(model_path) => {
+            let state = embedding_state.clone();
+            let svc_state = embedding_svc_state.clone();
+            let store_for_emb = store.clone();
+            let ns_for_emb = node_service.clone();
+            let load_cancel = cancel.clone();
+            tokio::spawn(async move {
+                load_embedding_model_bg(
+                    model_path,
+                    store_for_emb,
+                    ns_for_emb,
+                    state,
+                    svc_state,
+                    load_cancel,
+                )
+                .await;
+            });
+            Some(EmbeddingsServiceImpl::new(
+                node_service.clone(),
+                embedding_state.clone(),
+            ))
+        }
+        None => None,
+    };
 
     // --- Pro services -----------------------------------------------
     let pro_config = ProConfig {
@@ -377,11 +392,12 @@ async fn main() -> Result<()> {
         );
     }
 
-    // --- Community gRPC services (#207) -----------------------------
-    // The Pro daemon previously registered only NodeService + CloudSyncService, so
-    // every other community endpoint returned `Unimplemented` (e.g. markdown import
-    // failed for Pro users). Construct + register the same four services the
-    // community daemon does; the impls live in the pinned `nodespace-core` rev.
+    // --- Base community service impls (#209) ------------------------
+    // Construct the community service impls the shared `build_base_router` factory
+    // expects in `BaseServices` (NodeService + Embeddings built above; the rest
+    // here). The impls live in the pinned `nodespace-core` rev; the factory owns
+    // the actual `.add_service` registration so Pro stays in lock-step with
+    // community (the #207 Unimplemented bug came from hand-maintaining this list).
     let import_svc = ImportServiceImpl::new(node_service.clone());
     let settings_svc = SettingsServiceImpl::with_default_path()
         .map_err(|e| anyhow::anyhow!("init SettingsService: {e}"))?;
@@ -410,18 +426,25 @@ async fn main() -> Result<()> {
         shutdown_signal().await;
         shutdown_cancel.cancel();
     };
-    let router = Server::builder()
-        .add_service(NodeServiceServer::new(node_service_grpc))
-        .add_service(AgentSessionServiceServer::new(agent_session))
-        .add_service(ImportServiceServer::new(import_svc))
-        .add_service(SettingsServiceServer::new(settings_svc))
-        .add_service(LocalAgentServiceServer::new(local_agent))
+    // #209: all base (community) services come from `build_base_router`; the Pro
+    // daemon only chains its own CloudSyncService on top. `BaseServices` is the
+    // contract — a new community service added to it breaks this build until wired,
+    // so Pro can no longer silently fall behind community (the #207 bug class).
+    let base_services = BaseServices {
+        node_service: node_service_grpc,
+        agent_session,
+        import: import_svc,
+        settings: settings_svc,
+        local_agent,
+        embeddings,
+    };
+    let router = build_base_router(Server::builder(), base_services)
         .add_service(CloudSyncServiceServer::new(cloud_sync));
     if let Some(addr) = args.grpc_addr.clone() {
         let sock: std::net::SocketAddr = addr
             .parse()
             .with_context(|| format!("invalid --grpc-addr {addr:?}"))?;
-        info!(%sock, "gRPC: serving NodeService + AgentSession + Import + Settings + LocalAgent + CloudSyncService on TCP (dev/test)");
+        info!(%sock, "gRPC: serving base community services + CloudSyncService on TCP (dev/test)");
         router
             .serve_with_shutdown(sock, shutdown)
             .await
@@ -431,7 +454,7 @@ async fn main() -> Result<()> {
             .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
         info!(
             socket = %socket_path.display(),
-            "gRPC: serving NodeService + AgentSession + Import + Settings + LocalAgent + CloudSyncService on UDS"
+            "gRPC: serving base community services + CloudSyncService on UDS"
         );
         router
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
