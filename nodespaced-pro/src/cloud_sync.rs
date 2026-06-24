@@ -24,9 +24,13 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use nodespace_core::services::node_service::extract_mentions;
-use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
+use nodespace_core::{
+    DomainEvent, EventEnvelope, InsertPosition, NodeFilter, NodeService, NodeServiceError,
+    NodeUpdate,
+};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::migration::push::{is_migratable_id, push_children_edges, push_node, NodePushOutcome};
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::pull::membership::{
     call_membership_rpc, diff_membership, fetch_my_collections, is_suspicious_wholesale_loss,
@@ -38,7 +42,7 @@ use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
 use nodespace_sync::push::supabase::PushNode;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio_stream::wrappers::WatchStream;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -532,6 +536,43 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             })
         };
 
+        // Post-import push-unsynced sweep (#212). The bulk-import path notifies
+        // root-only (`bulk_create_hierarchy_root_notify`), so the live event-driven
+        // push never sees the child content nodes and they stay local-only. This
+        // independent task closes that gap: a connect-time heal pass plus a
+        // debounced pass after each settled burst of local node-create events. It
+        // pushes any cloud-missing node via the idempotent atomic node+member_of
+        // insert, then the `has_child` edges. Like the embedding sweeps, every
+        // error is logged and never stalls node/edge sync.
+        let unsynced_sweep = {
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(
+                    config.base_url.clone(),
+                    config.anon_key.clone(),
+                    config.schema.clone(),
+                ),
+                echo.clone(),
+            );
+            let ns = node_service.clone();
+            let state = handles.sync_state.clone();
+            let collection = config.collection.clone();
+            let events = node_service.subscribe_to_events();
+            let sweep_cancel = cancel.clone();
+            let sweep_token_rx = token_rx.clone();
+            tokio::spawn(async move {
+                run_unsynced_push_sweep(
+                    writer,
+                    sweep_token_rx,
+                    ns,
+                    state,
+                    collection,
+                    events,
+                    sweep_cancel,
+                )
+                .await
+            })
+        };
+
         // In-session token refresh (#186): keep THIS connection's JWT fresh for its
         // whole life — not just at orchestrator-iteration boundaries — and publish
         // each rotation on the live bus so realtime/push/embeddings switch to the
@@ -551,6 +592,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         bridge.abort();
         embedding_sweep.abort();
         embedding_pull_sweep.abort();
+        unsynced_sweep.abort();
         token_refresh.abort();
         // Await the aborted sweeps before the next iteration spawns replacements
         // (#183-C1). `abort()` only flags cancellation at the next poll, so a sweep
@@ -561,6 +603,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let _ = bridge.await;
         let _ = embedding_sweep.await;
         let _ = embedding_pull_sweep.await;
+        let _ = unsynced_sweep.await;
         let _ = token_refresh.await;
         let uptime = iter_start.elapsed();
 
@@ -595,6 +638,201 @@ const EMBEDDING_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
 fn epoch() -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch is a valid timestamp")
+}
+
+/// After the last local node-create event, wait this long with no further events
+/// before sweeping (#212). A bulk import emits a burst of root NodeCreated events;
+/// debouncing coalesces them into a single sweep once the import settles, instead
+/// of one sweep per event.
+const UNSYNCED_SWEEP_DEBOUNCE: Duration = Duration::from_secs(3);
+
+/// Whether a domain event is a *local* (not sync-applied) node CREATE — the only
+/// event class that can leave cloud-missing nodes behind under root-only-notify
+/// bulk import. Sync-applied events carry the sync-service origin tag (L1) and are
+/// ignored so the sweep doesn't re-fire on everything we just pulled down.
+fn is_local_node_create(env: &EventEnvelope) -> bool {
+    matches!(env.event, DomainEvent::NodeCreated { .. })
+        && !EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
+}
+
+/// Post-import "push unsynced" sweep (#212). The bulk-import path
+/// (`bulk_create_hierarchy_root_notify`) emits a `NodeCreated` event only for each
+/// document ROOT, not the child content nodes, while the Pro push is event-driven
+/// — so imported children never push and stay local-only (1477 created, ~129
+/// reached the tenant in the repro). This independent task closes the gap:
+///
+/// 1. a **connect-time heal** pass (catches imports done while the socket was down);
+/// 2. a **debounced pass after each settled burst** of local node-create events
+///    (catches an in-session import — Michael's case).
+///
+/// Each pass scans local nodes, pushes any the cloud is missing via the idempotent
+/// atomic node+`member_of` insert (a `23505` means already present), then the
+/// `has_child` edges. `mark_synced`/`find_unsynced_nodes` bookkeeping keeps
+/// steady-state passes cheap — only genuinely cloud-missing nodes are pushed, so an
+/// idle session does no network work. Best-effort like the embedding sweeps: every
+/// error is logged and never stalls node/edge sync. Exits on cancellation.
+async fn run_unsynced_push_sweep(
+    writer: PostgrestWriter,
+    token_rx: watch::Receiver<String>,
+    node_service: Arc<NodeService>,
+    sync_state: Arc<Mutex<SyncStateManager>>,
+    collection: String,
+    mut events: broadcast::Receiver<EventEnvelope>,
+    cancel: CancellationToken,
+) {
+    // Connect-time heal: push anything imported while the socket was down.
+    {
+        let jwt = token_rx.borrow().clone();
+        if let Err(e) =
+            push_unsynced_once(&writer, &jwt, &node_service, &sync_state, &collection, &cancel).await
+        {
+            warn!(error = %e, "unsynced push sweep (connect heal) errored — node/edge sync unaffected");
+        }
+    }
+
+    loop {
+        // Wait for a local node-create that may have left unsynced descendants.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            ev = events.recv() => match ev {
+                Ok(env) if is_local_node_create(&env) => {}
+                Ok(_) => continue, // sync-applied / update / edge / delete — not our trigger
+                Err(broadcast::error::RecvError::Lagged(_)) => {} // missed events — sweep to be safe
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        }
+        // Debounce: drain the rest of the burst until the stream is quiet for the
+        // window, so a 1000-node import sweeps once, not 1000 times.
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                drained = events.recv() => match drained {
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = tokio::time::sleep(UNSYNCED_SWEEP_DEBOUNCE) => break,
+            }
+        }
+        let jwt = token_rx.borrow().clone();
+        if let Err(e) =
+            push_unsynced_once(&writer, &jwt, &node_service, &sync_state, &collection, &cancel).await
+        {
+            warn!(error = %e, "unsynced push sweep errored — node/edge sync unaffected");
+        }
+    }
+}
+
+/// One sweep pass: find every local node the cloud is missing (`local_version >
+/// last_synced`), push it via the atomic node+`member_of` insert, mark it synced,
+/// then push the `has_child` edges for the landed set and their parents.
+async fn push_unsynced_once(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    node_service: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    collection: &str,
+    cancel: &CancellationToken,
+) -> anyhow::Result<()> {
+    // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
+    // hold is skipped (same gate the migration push uses).
+    let all = node_service
+        .query_nodes(NodeFilter::default())
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let mut local_versions: HashMap<String, u64> = HashMap::new();
+    let mut by_id: HashMap<String, nodespace_core::Node> = HashMap::new();
+    for n in all {
+        if !is_migratable_id(&n.id) {
+            continue;
+        }
+        local_versions.insert(n.id.clone(), n.version.max(0) as u64);
+        by_id.insert(n.id.clone(), n);
+    }
+
+    let unsynced = sync_state.lock().await.find_unsynced_nodes(&local_versions);
+    if unsynced.is_empty() {
+        return Ok(());
+    }
+    info!(
+        count = unsynced.len(),
+        "unsynced push sweep: pushing cloud-missing nodes (#212)"
+    );
+
+    // Push nodes first so the edges below find their endpoints present.
+    let mut pushed = 0;
+    let mut already_present = 0;
+    let mut rls_rejected = 0;
+    let mut landed: Vec<String> = Vec::new();
+    for id in &unsynced {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let Some(node) = by_id.get(id) else { continue };
+        match push_node(writer, jwt, node, collection).await {
+            Ok(NodePushOutcome::Pushed) => {
+                pushed += 1;
+                landed.push(id.clone());
+            }
+            // Already in cloud (idempotent 23505) — record it so we stop re-trying.
+            Ok(NodePushOutcome::AlreadyPresent) => {
+                already_present += 1;
+                landed.push(id.clone());
+            }
+            // RLS rejected the insert — the node did NOT land. Leave it unsynced so a
+            // later sweep (once access is granted) retries rather than marking a drop
+            // as done.
+            Ok(NodePushOutcome::RlsRejected) => rls_rejected += 1,
+            Err(e) => {
+                warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep")
+            }
+        }
+    }
+
+    // Mark the landed nodes synced at their local version so steady-state sweeps
+    // skip them (find_unsynced compares local_v > last_synced).
+    {
+        let mut st = sync_state.lock().await;
+        for id in &landed {
+            if let Some(&v) = local_versions.get(id) {
+                st.mark_synced(id, v);
+            }
+        }
+        if let Err(e) = st.save() {
+            warn!(error = %e, "unsynced push sweep: state save failed");
+        }
+    }
+
+    // Push has_child edges. A landed child's parent→child edge is owned by the
+    // PARENT (which may already be synced and thus not in `landed`), so sweep edges
+    // for the landed set ∪ their parents. Idempotent via the deterministic edge id
+    // (a 23505 / zero-row result is a no-op).
+    let mut edge_parents: std::collections::HashSet<String> = landed.iter().cloned().collect();
+    for id in &landed {
+        if let Ok(Some(parent)) = node_service.get_parent(id).await {
+            edge_parents.insert(parent.id);
+        }
+    }
+    let mut edges = 0;
+    for parent in edge_parents {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        match push_children_edges(node_service, writer, jwt, &parent).await {
+            Ok(n) => edges += n,
+            Err(e) => {
+                warn!(parent = %parent, error = %e, "unsynced push sweep: edge push errored")
+            }
+        }
+    }
+
+    info!(
+        pushed,
+        already_present, rls_rejected, edges, "unsynced push sweep: complete (#212)"
+    );
+    Ok(())
 }
 
 /// Periodic embedding-push sweep (#97). Independent of node/edge sync: every
@@ -2677,6 +2915,44 @@ mod tests {
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {
+        EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: source.map(|s| s.to_string()),
+                playbook_context: None,
+            },
+        }
+    }
+
+    /// #212 sweep trigger: fire only on LOCAL node-CREATE events. Sync-applied
+    /// creates (L1 origin tag) and updates/deletes must not arm the sweep, or it
+    /// re-fires on everything we pull down and on edits the live path already
+    /// handles.
+    #[test]
+    fn unsynced_sweep_triggers_only_on_local_node_create() {
+        let created = || DomainEvent::NodeCreated {
+            node_id: "n1".into(),
+            node_type: "text".into(),
+        };
+        // A local create (desktop UI / import) — the trigger case.
+        assert!(is_local_node_create(&envelope(created(), Some("desktop-ui"))));
+        assert!(is_local_node_create(&envelope(created(), None)));
+        // A sync-applied create (pull path) carries the sync-service origin → skip.
+        assert!(!is_local_node_create(&envelope(
+            created(),
+            Some(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
+        )));
+        // A delete is not a create — never the trigger.
+        assert!(!is_local_node_create(&envelope(
+            DomainEvent::NodeDeleted {
+                id: "n1".into(),
+                node_type: "text".into(),
+            },
+            Some("desktop-ui"),
+        )));
     }
 
     #[test]
