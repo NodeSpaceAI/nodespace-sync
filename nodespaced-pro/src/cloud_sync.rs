@@ -30,10 +30,13 @@ use nodespace_core::{
 };
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::echo::EchoGuard;
-use nodespace_sync::migration::push::{is_migratable_id, push_children_edges, push_node, NodePushOutcome};
+use nodespace_sync::migration::push::{
+    is_migratable_id, push_children_edges, push_node, NodePushOutcome,
+};
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::pull::membership::{
-    call_membership_rpc, diff_membership, fetch_my_collections, is_suspicious_wholesale_loss,
+    call_membership_rpc, diff_membership, diff_membership_with_access,
+    fetch_accessible_collections, fetch_my_collections, is_suspicious_wholesale_loss,
     redeem_my_invites,
 };
 use nodespace_sync::pull::realtime::RealtimeConfig;
@@ -683,8 +686,15 @@ async fn run_unsynced_push_sweep(
     // Connect-time heal: push anything imported while the socket was down.
     {
         let jwt = token_rx.borrow().clone();
-        if let Err(e) =
-            push_unsynced_once(&writer, &jwt, &node_service, &sync_state, &collection, &cancel).await
+        if let Err(e) = push_unsynced_once(
+            &writer,
+            &jwt,
+            &node_service,
+            &sync_state,
+            &collection,
+            &cancel,
+        )
+        .await
         {
             warn!(error = %e, "unsynced push sweep (connect heal) errored — node/edge sync unaffected");
         }
@@ -717,8 +727,15 @@ async fn run_unsynced_push_sweep(
             }
         }
         let jwt = token_rx.borrow().clone();
-        if let Err(e) =
-            push_unsynced_once(&writer, &jwt, &node_service, &sync_state, &collection, &cancel).await
+        if let Err(e) = push_unsynced_once(
+            &writer,
+            &jwt,
+            &node_service,
+            &sync_state,
+            &collection,
+            &cancel,
+        )
+        .await
         {
             warn!(error = %e, "unsynced push sweep errored — node/edge sync unaffected");
         }
@@ -1606,9 +1623,51 @@ async fn reconcile_membership(
         return;
     }
 
-    let delta = diff_membership(&known, &current);
+    // #47: key the delta on ACCESSIBILITY (RLS truth), not raw membership. A
+    // sub-collection re-parented under a now-restricted ancestor the user isn't a
+    // member of loses access to its whole subtree, yet stays in `my_collection_ids`
+    // — so the membership-only diff never drops it and the cursor catch-up
+    // (upsert-only) never re-pulls the now-hidden rows. Probe which of the candidate
+    // collections (known ∪ current) are still RLS-visible and treat inaccessible-
+    // but-still-member collections as lost. The probe is fail-safe: on transport
+    // failure OR a suspicious wholesale invisibility (a transient RLS/JWT hiccup
+    // hiding everything), fall back to the membership-only diff so it can never
+    // mass-drop on a blip.
+    let candidate: Vec<String> = known
+        .iter()
+        .chain(current.iter())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let delta = match fetch_accessible_collections(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+        &candidate,
+    )
+    .await
+    {
+        Ok(accessible) if !is_suspicious_wholesale_loss(&candidate, &accessible) => {
+            diff_membership_with_access(&known, &current, &accessible)
+        }
+        Ok(accessible) => {
+            warn!(
+                candidate = candidate.len(),
+                accessible = accessible.len(),
+                "membership reconcile: accessibility probe looks like a wholesale loss — suspect, using membership-only diff"
+            );
+            diff_membership(&known, &current)
+        }
+        Err(e) => {
+            warn!(error = %e, "membership reconcile: accessibility probe failed — using membership-only diff");
+            diff_membership(&known, &current)
+        }
+    };
     if delta.is_empty() {
-        // Steady state: `known` already equals `current` (both stored canonical).
+        // Steady state: `known` already equals the accessible set.
         return;
     }
     info!(gained = ?delta.gained, lost = ?delta.lost, "membership reconcile: applying delta");
@@ -2938,7 +2997,10 @@ mod tests {
             node_type: "text".into(),
         };
         // A local create (desktop UI / import) — the trigger case.
-        assert!(is_local_node_create(&envelope(created(), Some("desktop-ui"))));
+        assert!(is_local_node_create(&envelope(
+            created(),
+            Some("desktop-ui")
+        )));
         assert!(is_local_node_create(&envelope(created(), None)));
         // A sync-applied create (pull path) carries the sync-service origin → skip.
         assert!(!is_local_node_create(&envelope(

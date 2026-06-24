@@ -54,6 +54,65 @@ pub async fn fetch_my_collections(
     serde_json::from_str(&body).context("decode my_collection_ids response")
 }
 
+/// The RLS-visible subset of `ids` among the tenant's collection nodes, via
+/// `GET /rest/v1/nodes?id=in.(...)&node_type=eq.collection&is_deleted=eq.false`
+/// (cloud#47).
+///
+/// `my_collection_ids()` returns raw MEMBERSHIPS, which a transitive access change
+/// doesn't touch: a `has_child` re-parent that puts a sub-collection under a
+/// now-restricted ancestor the user isn't a member of revokes access to its whole
+/// subtree, yet the user's `member_of` edge — and so `my_collection_ids` — is
+/// unchanged. RLS is the source of truth for *access*, so this probes it directly:
+/// the returned ids are exactly the collections in `ids` the JWT can still see. The
+/// reconcile keys "lost" on this (an inaccessible-but-still-member collection is
+/// dropped) so the cursor catch-up's blind spot (it's upsert-only and never
+/// re-pulls a now-hidden row) is closed. Chunked to keep the `in.(...)` URL bounded;
+/// an empty input skips the call.
+pub async fn fetch_accessible_collections(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    ids: &[String],
+) -> Result<Vec<String>> {
+    /// Cap the `id=in.(...)` list per request so the URL stays well under server
+    /// limits; a user's collection set is small, but chunk defensively.
+    const CHUNK: usize = 100;
+    let base = base_url.trim_end_matches('/');
+    let mut accessible = Vec::new();
+    for chunk in ids.chunks(CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let in_list = chunk.join(",");
+        let url = format!(
+            "{base}/rest/v1/nodes?select=id&node_type=eq.collection&is_deleted=eq.false&id=in.({in_list})"
+        );
+        let resp = http
+            .get(&url)
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("get accessible collections")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("accessible collections fetch failed: HTTP {status}: {body}");
+        }
+        #[derive(serde::Deserialize)]
+        struct Row {
+            id: String,
+        }
+        let rows: Vec<Row> =
+            serde_json::from_str(&body).context("decode accessible collections response")?;
+        accessible.extend(rows.into_iter().map(|r| r.id));
+    }
+    Ok(accessible)
+}
+
 /// Auto-redeem the caller's pending **email-bound** invites, via
 /// `POST /rest/v1/rpc/redeem_my_invites` (M4, NodeSpaceAI/nodespace-sync#146).
 ///
@@ -187,6 +246,40 @@ pub fn diff_membership(known: &[String], current: &[String]) -> MembershipDelta 
     }
 }
 
+/// Access-aware diff (cloud#47): keyed on ACCESSIBILITY, not raw membership.
+/// `accessible` is the RLS-visible subset of `known ∪ current` (from
+/// [`fetch_accessible_collections`]). Versus [`diff_membership`]:
+///
+/// - **gained** = newly a member (`current − known`) AND actually accessible — so a
+///   membership to a collection that's shadowed/invisible isn't replayed.
+/// - **lost** = any known collection no longer accessible (`known − accessible`) —
+///   covering BOTH a removed membership AND a collection still in `my_collection_ids`
+///   that a newly-restricted ancestor has transitively hidden (the #47 gap).
+///
+/// `new_known` therefore converges to `accessible ∩ (known ∪ current)` = `accessible`,
+/// so a shadowed collection neither replays nor lingers (no flip-flop). Sorted for
+/// determinism.
+pub fn diff_membership_with_access(
+    known: &[String],
+    current: &[String],
+    accessible: &[String],
+) -> MembershipDelta {
+    let known: BTreeSet<&String> = known.iter().collect();
+    let current: BTreeSet<&String> = current.iter().collect();
+    let accessible: BTreeSet<&String> = accessible.iter().collect();
+    MembershipDelta {
+        gained: current
+            .difference(&known)
+            .filter(|c| accessible.contains(*c))
+            .map(|s| (*s).clone())
+            .collect(),
+        lost: known
+            .difference(&accessible)
+            .map(|s| (*s).clone())
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +320,66 @@ mod tests {
         let d = diff_membership(&v(&["a", "a"]), &v(&["a", "b", "b"]));
         assert_eq!(d.gained, v(&["b"]));
         assert!(d.lost.is_empty());
+    }
+
+    #[test]
+    fn access_diff_drops_shadowed_membership() {
+        // #47: `b` is still a member (in current) but no longer accessible
+        // (transitively shadowed by a restricted ancestor) ⇒ lost, even though the
+        // plain membership diff would keep it.
+        let known = v(&["a", "b"]);
+        let current = v(&["a", "b"]); // membership unchanged
+        let accessible = v(&["a"]); // b now invisible to RLS
+        let d = diff_membership_with_access(&known, &current, &accessible);
+        assert!(d.gained.is_empty());
+        assert_eq!(
+            d.lost,
+            v(&["b"]),
+            "shadowed member collection must be dropped"
+        );
+        // Plain membership diff misses it (the bug being fixed).
+        assert!(diff_membership(&known, &current).is_empty());
+    }
+
+    #[test]
+    fn access_diff_gains_only_accessible() {
+        // A newly-member collection that's accessible replays; one that's invisible
+        // (shadowed at the moment of join) does not.
+        let d = diff_membership_with_access(&v(&["a"]), &v(&["a", "b", "c"]), &v(&["a", "b"]));
+        assert_eq!(
+            d.gained,
+            v(&["b"]),
+            "only the accessible new member is gained"
+        );
+        assert!(
+            d.lost.is_empty(),
+            "a still-accessible known collection is kept"
+        );
+    }
+
+    #[test]
+    fn access_diff_no_flip_flop_for_shadowed() {
+        // After `b` is dropped (no longer known) but still a member, the next pass
+        // must NOT re-gain it while it stays inaccessible — else replay/drop churns
+        // every reconnect.
+        let d = diff_membership_with_access(&v(&["a"]), &v(&["a", "b"]), &v(&["a"]));
+        assert!(
+            d.gained.is_empty(),
+            "a shadowed member must not be re-gained"
+        );
+        assert!(d.lost.is_empty());
+    }
+
+    #[test]
+    fn access_diff_keeps_open_non_member() {
+        // Membership to an OPEN collection removed, but it stays RLS-accessible
+        // (open-by-default) ⇒ keep it (accessibility, not membership, is the gate).
+        let d = diff_membership_with_access(&v(&["a", "o"]), &v(&["a"]), &v(&["a", "o"]));
+        assert!(
+            d.lost.is_empty(),
+            "an open collection still accessible is not dropped"
+        );
+        assert!(d.gained.is_empty());
     }
 
     #[test]
