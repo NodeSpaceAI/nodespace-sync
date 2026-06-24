@@ -145,13 +145,35 @@ impl MembershipDelta {
     }
 }
 
-/// `true` when the freshly-fetched set is empty but memberships were previously
-/// known — almost always a transient bad-but-200 RPC (RLS/JWT hiccup, half-applied
-/// server state, regression) rather than the user genuinely leaving every
-/// collection. The caller treats this as suspect and skips destructive
-/// lost-handling (which would otherwise drop ALL local data) until corroborated.
+/// Minimum known-set size before the proportional wholesale-loss guard engages.
+/// Below this, a majority drop is plausibly a real membership change (a user in
+/// 1–3 collections leaving most of them), so we don't treat it as suspect.
+const WHOLESALE_LOSS_MIN_SET: usize = 4;
+
+/// `true` when a freshly-fetched membership set looks like a transient bad-but-200
+/// RPC (RLS/JWT hiccup, half-applied server state, regression) rather than a real
+/// change — so the caller skips destructive lost-handling (which would otherwise
+/// `drop_collection_subtree` every dropped collection) until corroborated.
+///
+/// Two cases (#204):
+/// 1. The fetch is **empty** but memberships were previously known.
+/// 2. The fetch drops **more than half** of a reasonably-sized known set
+///    (`>= WHOLESALE_LOSS_MIN_SET`). The old guard only covered the empty case, so
+///    a flaky RPC returning a single stale collection passed it and wiped all the
+///    others. Small known sets are exempt (a majority drop there is plausibly real).
 pub fn is_suspicious_wholesale_loss(known: &[String], current: &[String]) -> bool {
-    current.is_empty() && !known.is_empty()
+    if known.is_empty() {
+        return false;
+    }
+    if current.is_empty() {
+        return true;
+    }
+    if known.len() < WHOLESALE_LOSS_MIN_SET {
+        return false;
+    }
+    let retained = current.iter().filter(|c| known.contains(c)).count();
+    let dropped = known.len() - retained;
+    dropped * 2 > known.len()
 }
 
 /// Pure diff: what was gained / lost going from `known` to `current`. Order- and
@@ -217,5 +239,36 @@ mod tests {
         assert!(!is_suspicious_wholesale_loss(&[], &[]));
         // Empty known with a real current is a normal first-sync gain.
         assert!(!is_suspicious_wholesale_loss(&[], &v(&["a"])));
+    }
+
+    #[test]
+    fn wholesale_loss_guard_is_proportional() {
+        // #204: a flaky-but-200 RPC returning ONE stale collection out of many must
+        // be suspect (the old empty-only guard let this wipe all the others).
+        assert!(is_suspicious_wholesale_loss(
+            &v(&["a", "b", "c", "d", "e"]),
+            &v(&["a"])
+        ));
+        // Dropping more than half of a large set ⇒ suspect.
+        assert!(is_suspicious_wholesale_loss(
+            &v(&["a", "b", "c", "d"]),
+            &v(&["a"])
+        ));
+        // Dropping exactly half (or fewer) of a large set ⇒ a plausible real change.
+        assert!(!is_suspicious_wholesale_loss(
+            &v(&["a", "b", "c", "d"]),
+            &v(&["a", "b"])
+        ));
+        // Small known sets are exempt — a majority drop there is plausibly real.
+        assert!(!is_suspicious_wholesale_loss(
+            &v(&["a", "b", "c"]),
+            &v(&["a"])
+        ));
+        // A current containing only NEW (gained) collections still counts the known
+        // ones as fully dropped ⇒ suspect for a large known set.
+        assert!(is_suspicious_wholesale_loss(
+            &v(&["a", "b", "c", "d"]),
+            &v(&["z"])
+        ));
     }
 }
