@@ -126,11 +126,20 @@ pub fn rpc_url(base_url: &str, function: &str) -> String {
 }
 
 /// Optimistic-concurrency filter as PostgREST query params: the row must still
-/// match both `id` and the `expected_version` for the write to land.
+/// match `id`, the `expected_version`, AND be live (`is_deleted=false`) for the
+/// write to land.
+///
+/// The `is_deleted=false` term makes resurrection protection *enforced* rather
+/// than implicit: a soft delete (#193) does not bump `version`, so an OCC keyed
+/// on `id`+`version` alone would still match a tombstoned row and write live
+/// content + a bumped version into it. Excluding tombstones means an update onto
+/// a deleted row affects zero rows → `NotApplied` → the caller routes to the
+/// conflict probe and resolves it as a `DeleteConflict` (delete-wins, ADR-026).
 pub fn occ_query(id: &str, expected_version: i64) -> Vec<(String, String)> {
     vec![
         ("id".to_string(), format!("eq.{id}")),
         ("version".to_string(), format!("eq.{expected_version}")),
+        ("is_deleted".to_string(), "eq.false".to_string()),
     ]
 }
 
@@ -378,9 +387,18 @@ impl PostgrestWriter {
             .context("DELETE embeddings request")?;
         let del_status = del.status().as_u16();
         let del_body = del.text().await.unwrap_or_default();
+        // A `readOnly` member can't write embeddings: the DELETE is RLS-rejected,
+        // nothing was removed, so it's safe to report NotApplied and let the cursor
+        // advance (embeddings ride their own path; the read-only push just re-rejects).
         if is_rls_rejection(del_status, &del_body) {
             return Ok(WriteOutcome::NotApplied);
         }
+        // Any other non-success DELETE is a real error — bail so the cursor holds.
+        // We must know the DELETE's outcome before the INSERT half (#203).
+        if !(200..300).contains(&del_status) {
+            bail!("DELETE embeddings failed: HTTP {del_status}: {del_body}");
+        }
+        // Past this point the DELETE SUCCEEDED — the node's cloud vectors are gone.
 
         if rows.is_empty() {
             return Ok(WriteOutcome::Applied { cloud_version: 0 });
@@ -412,7 +430,21 @@ impl PostgrestWriter {
             .context("INSERT embeddings request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        classify_insert(status, &body, 0)
+        // #203: the replace is a non-atomic DELETE-then-INSERT and the DELETE above
+        // already succeeded (a readOnly member returned NotApplied before any
+        // deletion). If the INSERT half is `NotApplied` now, the cloud is left with
+        // NO vectors for this node while `Ok(NotApplied)` would let the sweep advance
+        // its cursor past the node — the vectors are silently lost until a local
+        // recompute. Surface it as an error so the embedding cursor HOLDS and the
+        // replace is retried next sweep (the embedding cursor is independent of
+        // node/edge sync, so this never blocks them).
+        match classify_insert(status, &body, 0)? {
+            WriteOutcome::NotApplied => bail!(
+                "replace_node_embeddings: INSERT not applied after the DELETE succeeded — \
+                 holding cursor to avoid losing node {node_id}'s cloud vectors"
+            ),
+            applied => Ok(applied),
+        }
     }
 
     /// Atomically INSERT a new node together with its `member_of` edge, via the
@@ -730,13 +762,17 @@ mod tests {
     }
 
     #[test]
-    fn occ_query_matches_id_and_version() {
+    fn occ_query_matches_id_version_and_excludes_tombstones() {
         let q = occ_query("abc", 4);
         assert_eq!(
             q,
             vec![
                 ("id".into(), "eq.abc".into()),
-                ("version".into(), "eq.4".into())
+                ("version".into(), "eq.4".into()),
+                // Guards against resurrecting a soft-deleted row: an OCC update
+                // onto a tombstone must miss (zero rows) so it routes to the
+                // conflict probe instead of writing live content into a delete.
+                ("is_deleted".into(), "eq.false".into()),
             ]
         );
     }

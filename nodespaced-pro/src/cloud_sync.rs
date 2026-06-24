@@ -1400,11 +1400,25 @@ async fn reconcile_membership(
             Ok((applies, _)) => {
                 let n = applies.len();
                 let mut all_applied = true;
+                let mut skipped_deletes = 0usize;
                 let pending_edges = Arc::new(Mutex::new(Vec::new()));
                 let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
                 // #188: coalesce the gained-collection catch-up into one render burst.
                 let gained_batch = ns.begin_batch_emit();
                 for change in applies {
+                    // #202: the from-0 gained replay must NOT apply deletes. The
+                    // tombstone branch of `apply_change` deletes the local node with
+                    // no version / membership gate (a delete always wins), so a
+                    // tombstone row surfaced by this RLS-wide re-pull can wipe a live
+                    // local node that is independently reachable via ANOTHER
+                    // collection. Deletes belong on the cursor/live path, which
+                    // carries the proper gating and per-collection scoping; the
+                    // gained replay is purely additive (we just gained access — pull
+                    // what's present), so drop tombstone upserts and hard deletes.
+                    if is_node_delete(&change) {
+                        skipped_deletes += 1;
+                        continue;
+                    }
                     if apply_change(ns, &pending_edges, &order_cache, change)
                         .await
                         .is_err()
@@ -1419,6 +1433,7 @@ async fn reconcile_membership(
                     }
                     info!(
                         replayed = n,
+                        skipped_deletes,
                         gained = delta.gained.len(),
                         "membership reconcile: caught up gained collections"
                     );
@@ -1732,6 +1747,17 @@ impl ApplySupabase for DaemonApply {
             Ok(())
         })
     }
+}
+
+/// Does this change carry a node deletion (a soft-delete tombstone upsert or a
+/// hard `nodes` DELETE)? Used by the from-0 *gained* replay (#202) to skip
+/// deletes: that path is additive and RLS-wide, and `apply_change`'s delete
+/// branch is ungated (delete always wins), so applying a delete there can wipe a
+/// live local node still reachable via another collection. Deletes belong on the
+/// cursor/live path, which gates and scopes them.
+fn is_node_delete(change: &RemoteApply) -> bool {
+    matches!(change, RemoteApply::NodeUpsert { node } if node.is_deleted)
+        || matches!(change, RemoteApply::NodeDelete { .. })
 }
 
 /// Apply one decoded change. Returns `Err(())` only when a **node** upsert/delete
@@ -2669,6 +2695,46 @@ mod tests {
         assert!(skip_cloud_upsert(2, newer, 2, older));
         // Version TIE, equal modified_at (our own echo) ⇒ skip.
         assert!(skip_cloud_upsert(2, older, 2, older));
+    }
+
+    #[test]
+    fn gained_replay_treats_only_deletes_as_deletes() {
+        use nodespace_sync::pull::supabase::{SupabaseNode, SupabaseRelationship};
+        // #202: the from-0 gained replay must skip deletes (tombstone upserts +
+        // hard node deletes) so it can't wipe a live local node reachable via
+        // another collection. Live node upserts and edges must NOT be skipped.
+        let node_json = |is_deleted: bool| -> Box<SupabaseNode> {
+            Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "n1",
+                    "node_type": "text",
+                    "version": 2,
+                    "is_deleted": is_deleted,
+                }))
+                .unwrap(),
+            )
+        };
+
+        // Deletes → skipped.
+        assert!(is_node_delete(&RemoteApply::NodeUpsert {
+            node: node_json(true)
+        }));
+        assert!(is_node_delete(&RemoteApply::NodeDelete { id: "n1".into() }));
+
+        // Live content → applied (not a delete).
+        assert!(!is_node_delete(&RemoteApply::NodeUpsert {
+            node: node_json(false)
+        }));
+        let rel: Box<SupabaseRelationship> = Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "e1",
+                "in_node": "p",
+                "out_node": "n1",
+                "relationship_type": "has_child",
+            }))
+            .unwrap(),
+        );
+        assert!(!is_node_delete(&RemoteApply::RelUpsert { rel }));
     }
 
     /// A minimal `OrchestratorHandles` for the in-session-refresh tests (#186).
