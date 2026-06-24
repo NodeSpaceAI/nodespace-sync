@@ -43,10 +43,20 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nodespace_agent::acp::context_assembly::GraphContextAssembler;
+use nodespace_agent::pty::PtySessionManager;
 use nodespace_core::services::{EmbeddingProcessor, NodeAccessor, NodeEmbeddingService};
 use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
 use nodespace_daemon::services::embeddings_service::EmbeddingReady;
-use nodespace_daemon::{NodeServiceImpl, NodeServiceServer};
+// #207: the Pro daemon must register the same community services as the
+// community daemon (these were missing → Unimplemented for import / settings /
+// agent sessions / local agent). All four impls + server types are re-exported
+// from `nodespace_daemon`.
+use nodespace_daemon::{
+    AgentSessionHandler, AgentSessionServiceServer, ImportServiceImpl, ImportServiceServer,
+    LocalAgentServiceImpl, LocalAgentServiceServer, NodeServiceImpl, NodeServiceServer,
+    SettingsServiceImpl, SettingsServiceServer,
+};
 use tokio::net::UnixListener;
 use tokio::sync::RwLock;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -251,16 +261,30 @@ async fn main() -> Result<()> {
     // and the pull sweep applies them on other devices. Absent model → stays
     // disabled (warned, non-fatal); the embedding sync data plane is unaffected.
     let embedding_state: Arc<RwLock<Option<EmbeddingReady>>> = Arc::new(RwLock::new(None));
+    // #207: a separate handle holding just `Arc<NodeEmbeddingService>` once the
+    // model loads — what LocalAgentService and the agent-session GraphContextAssembler
+    // consume (None until loaded; both degrade gracefully). Populated by the
+    // background load task alongside `embedding_state`, mirroring the community daemon.
+    let embedding_svc_state: Arc<RwLock<Option<Arc<NodeEmbeddingService>>>> =
+        Arc::new(RwLock::new(None));
     let node_service_grpc = NodeServiceImpl::new(node_service.clone(), embedding_state.clone());
 
     if let Some(model_path) = resolve_model_path() {
         let state = embedding_state.clone();
+        let svc_state = embedding_svc_state.clone();
         let store_for_emb = store.clone();
         let ns_for_emb = node_service.clone();
         let load_cancel = cancel.clone();
         tokio::spawn(async move {
-            load_embedding_model_bg(model_path, store_for_emb, ns_for_emb, state, load_cancel)
-                .await;
+            load_embedding_model_bg(
+                model_path,
+                store_for_emb,
+                ns_for_emb,
+                state,
+                svc_state,
+                load_cancel,
+            )
+            .await;
         });
     }
 
@@ -353,6 +377,33 @@ async fn main() -> Result<()> {
         );
     }
 
+    // --- Community gRPC services (#207) -----------------------------
+    // The Pro daemon previously registered only NodeService + CloudSyncService, so
+    // every other community endpoint returned `Unimplemented` (e.g. markdown import
+    // failed for Pro users). Construct + register the same four services the
+    // community daemon does; the impls live in the pinned `nodespace-core` rev.
+    let import_svc = ImportServiceImpl::new(node_service.clone());
+    let settings_svc = SettingsServiceImpl::with_default_path()
+        .map_err(|e| anyhow::anyhow!("init SettingsService: {e}"))?;
+    let local_agent = LocalAgentServiceImpl::new(node_service.clone(), embedding_svc_state.clone());
+    local_agent.start_event_watcher();
+
+    let pty_manager = Arc::new(PtySessionManager::new());
+    let assembler = Arc::new(GraphContextAssembler::new(
+        node_service.clone(),
+        embedding_svc_state.clone(),
+    ));
+    let capture_config_path = {
+        let home = std::env::var("HOME").unwrap_or_default();
+        PathBuf::from(home).join(".nodespace").join("daemon.toml")
+    };
+    let agent_session = AgentSessionHandler::new(
+        pty_manager,
+        assembler,
+        node_service.clone(),
+        capture_config_path,
+    );
+
     // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------
     let shutdown_cancel = cancel.clone();
     let shutdown = async move {
@@ -361,12 +412,16 @@ async fn main() -> Result<()> {
     };
     let router = Server::builder()
         .add_service(NodeServiceServer::new(node_service_grpc))
+        .add_service(AgentSessionServiceServer::new(agent_session))
+        .add_service(ImportServiceServer::new(import_svc))
+        .add_service(SettingsServiceServer::new(settings_svc))
+        .add_service(LocalAgentServiceServer::new(local_agent))
         .add_service(CloudSyncServiceServer::new(cloud_sync));
     if let Some(addr) = args.grpc_addr.clone() {
         let sock: std::net::SocketAddr = addr
             .parse()
             .with_context(|| format!("invalid --grpc-addr {addr:?}"))?;
-        info!(%sock, "gRPC: serving NodeService + CloudSyncService on TCP (dev/test)");
+        info!(%sock, "gRPC: serving NodeService + AgentSession + Import + Settings + LocalAgent + CloudSyncService on TCP (dev/test)");
         router
             .serve_with_shutdown(sock, shutdown)
             .await
@@ -376,7 +431,7 @@ async fn main() -> Result<()> {
             .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
         info!(
             socket = %socket_path.display(),
-            "gRPC: serving NodeService + CloudSyncService on UDS"
+            "gRPC: serving NodeService + AgentSession + Import + Settings + LocalAgent + CloudSyncService on UDS"
         );
         router
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
@@ -429,6 +484,9 @@ async fn load_embedding_model_bg(
     store: Arc<SqliteStore>,
     node_service: Arc<CoreNodeService>,
     state: Arc<RwLock<Option<EmbeddingReady>>>,
+    // #207: also publish the bare embedding-service handle for LocalAgentService +
+    // the agent-session GraphContextAssembler, mirroring the community daemon.
+    svc_state: Arc<RwLock<Option<Arc<NodeEmbeddingService>>>>,
     cancel: CancellationToken,
 ) {
     use nodespace_nlp_engine::{EmbeddingConfig, EmbeddingService};
@@ -488,6 +546,9 @@ async fn load_embedding_model_bg(
     node_service.set_embedding_waker(processor.waker());
     processor.wake();
 
+    // #207: publish the bare service handle for LocalAgent / agent-session context
+    // assembly (clone before `embedding_service` moves into EmbeddingReady).
+    *svc_state.write().await = Some(embedding_service.clone());
     *state.write().await = Some(EmbeddingReady {
         embedding_service,
         processor,
