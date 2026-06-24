@@ -126,11 +126,20 @@ pub fn rpc_url(base_url: &str, function: &str) -> String {
 }
 
 /// Optimistic-concurrency filter as PostgREST query params: the row must still
-/// match both `id` and the `expected_version` for the write to land.
+/// match `id`, the `expected_version`, AND be live (`is_deleted=false`) for the
+/// write to land.
+///
+/// The `is_deleted=false` term makes resurrection protection *enforced* rather
+/// than implicit: a soft delete (#193) does not bump `version`, so an OCC keyed
+/// on `id`+`version` alone would still match a tombstoned row and write live
+/// content + a bumped version into it. Excluding tombstones means an update onto
+/// a deleted row affects zero rows → `NotApplied` → the caller routes to the
+/// conflict probe and resolves it as a `DeleteConflict` (delete-wins, ADR-026).
 pub fn occ_query(id: &str, expected_version: i64) -> Vec<(String, String)> {
     vec![
         ("id".to_string(), format!("eq.{id}")),
         ("version".to_string(), format!("eq.{expected_version}")),
+        ("is_deleted".to_string(), "eq.false".to_string()),
     ]
 }
 
@@ -730,13 +739,17 @@ mod tests {
     }
 
     #[test]
-    fn occ_query_matches_id_and_version() {
+    fn occ_query_matches_id_version_and_excludes_tombstones() {
         let q = occ_query("abc", 4);
         assert_eq!(
             q,
             vec![
                 ("id".into(), "eq.abc".into()),
-                ("version".into(), "eq.4".into())
+                ("version".into(), "eq.4".into()),
+                // Guards against resurrecting a soft-deleted row: an OCC update
+                // onto a tombstone must miss (zero rows) so it routes to the
+                // conflict probe instead of writing live content into a delete.
+                ("is_deleted".into(), "eq.false".into()),
             ]
         );
     }
