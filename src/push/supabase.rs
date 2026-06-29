@@ -33,7 +33,9 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Mutex};
+
+use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -160,6 +162,27 @@ fn strip_thing(thing: &str) -> &str {
     thing.split_once(':').map(|(_, key)| key).unwrap_or(thing)
 }
 
+/// Record a successful live push in sync state (#214) so the connect-heal sweep's
+/// `find_unsynced_nodes` skips this node. In-memory only — no per-push file write
+/// (that would defeat the optimization); the existing save points (cursor advance,
+/// etc.) persist it opportunistically. A negative `cloud_version` (never expected
+/// on `Applied`) and a `None` state handle are both no-ops.
+async fn record_pushed(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    node_id: &str,
+    cloud_version: i64,
+) {
+    if cloud_version < 0 {
+        return;
+    }
+    if let Some(state) = state {
+        state
+            .lock()
+            .await
+            .mark_synced(node_id, cloud_version as u64);
+    }
+}
+
 /// Domain-event → PostgREST push consumer. One per running sync session.
 pub struct SupabasePushConsumer<F, Fut> {
     rx: broadcast::Receiver<EventEnvelope>,
@@ -172,6 +195,13 @@ pub struct SupabasePushConsumer<F, Fut> {
     token_rx: watch::Receiver<String>,
     fetch: F,
     cancel: CancellationToken,
+    /// Sync-state bookkeeping (#214). On a successful live push, record
+    /// `mark_synced(node_id, cloud_version)` so the connect-heal sweep's
+    /// `find_unsynced_nodes` agrees with what the live path already pushed —
+    /// otherwise every reconnect re-probes the whole migratable graph via INSERT
+    /// (each already-present node → `23505`) until it's been swept once. `None`
+    /// disables the bookkeeping (tests / a session without a state handle).
+    sync_state: Option<Arc<Mutex<SyncStateManager>>>,
     // `fn() -> Fut` so the consumer is Send + Sync regardless of `Fut` — `Fut` is
     // only ever a return-type witness, never stored (mirrors `EventConsumer`).
     _phantom: PhantomData<fn() -> Fut>,
@@ -182,6 +212,7 @@ where
     F: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Option<PushNode>>> + Send,
 {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         rx: broadcast::Receiver<EventEnvelope>,
         echo: Arc<EchoGuard>,
@@ -189,6 +220,7 @@ where
         token_rx: watch::Receiver<String>,
         fetch: F,
         cancel: CancellationToken,
+        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
     ) -> Self {
         Self {
             rx,
@@ -197,8 +229,15 @@ where
             token_rx,
             fetch,
             cancel,
+            sync_state,
             _phantom: PhantomData,
         }
+    }
+
+    /// Record a successful live push in sync state (#214) so the connect-heal
+    /// sweep treats this node as already synced. Delegates to [`record_pushed`].
+    async fn mark_pushed(&self, node_id: &str, cloud_version: i64) {
+        record_pushed(&self.sync_state, node_id, cloud_version).await;
     }
 
     /// The acting user's current access-token JWT, read fresh from the bus so
@@ -298,7 +337,8 @@ where
                     .await?;
                 match outcome {
                     WriteOutcome::Applied { cloud_version } => {
-                        debug!(node_id, cloud_version, "supabase push: inserted")
+                        debug!(node_id, cloud_version, "supabase push: inserted");
+                        self.mark_pushed(&node_id, cloud_version).await;
                     }
                     // An INSERT 0-rows is an RLS rejection (stranger / lost access),
                     // not an OCC conflict — there's nothing to rebase onto.
@@ -314,7 +354,8 @@ where
                     .await?;
                 match outcome {
                     WriteOutcome::Applied { cloud_version } => {
-                        debug!(node_id, cloud_version, "supabase push: updated")
+                        debug!(node_id, cloud_version, "supabase push: updated");
+                        self.mark_pushed(&node_id, cloud_version).await;
                     }
                     // OCC miss / RLS reject / absent — probe cloud and run the
                     // ConflictResolver (T8) to rebase-and-re-push or surface a loss.
@@ -364,11 +405,14 @@ where
                         )
                         .await
                     {
-                        Ok(WriteOutcome::Applied { cloud_version }) => debug!(
-                            node_id = id,
-                            cloud_version,
-                            "supabase push: re-inserted node after cloud-absent (create race)"
-                        ),
+                        Ok(WriteOutcome::Applied { cloud_version }) => {
+                            debug!(
+                                node_id = id,
+                                cloud_version,
+                                "supabase push: re-inserted node after cloud-absent (create race)"
+                            );
+                            self.mark_pushed(id, cloud_version).await;
+                        }
                         Ok(WriteOutcome::NotApplied) => {
                             warn!(node_id = id, "supabase push: re-insert RLS-rejected")
                         }
@@ -423,12 +467,15 @@ where
                         .update_node(&self.token(), id, &push.row, cloud.version, push.version)
                         .await
                     {
-                        Ok(WriteOutcome::Applied { cloud_version }) => debug!(
-                            node_id = id,
-                            cloud_version,
-                            from = cloud.version,
-                            "supabase push: caught cloud up to local after rapid edits"
-                        ),
+                        Ok(WriteOutcome::Applied { cloud_version }) => {
+                            debug!(
+                                node_id = id,
+                                cloud_version,
+                                from = cloud.version,
+                                "supabase push: caught cloud up to local after rapid edits"
+                            );
+                            self.mark_pushed(id, cloud_version).await;
+                        }
                         Ok(WriteOutcome::NotApplied) => debug!(
                             node_id = id,
                             "supabase push: catch-up still 0 rows (cloud moved) — next event/sweep"
@@ -461,6 +508,7 @@ where
                 {
                     Ok(WriteOutcome::Applied { cloud_version }) => {
                         debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)");
+                        self.mark_pushed(id, cloud_version).await;
                         // #120: the content patch landed; now move the has_child
                         // edge if the local parent differs from cloud's.
                         self.repush_parent_move(
@@ -654,6 +702,40 @@ mod tests {
         assert_eq!(strip_thing("node:abc-123"), "abc-123");
         assert_eq!(strip_thing("abc-123"), "abc-123"); // already bare
         assert_eq!(strip_thing("relationship:r1"), "r1");
+    }
+
+    /// #214: a successful live push records `mark_synced`, so the connect-heal
+    /// sweep's `find_unsynced_nodes` no longer treats the node as unsynced —
+    /// which is what stops every reconnect from re-probing the whole graph.
+    #[tokio::test]
+    async fn record_pushed_marks_node_synced() {
+        use crate::state::SyncStateManager;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let opt = Some(state.clone());
+        let local = HashMap::from([("n1".to_string(), 5u64)]);
+
+        // Before any push, the live local node looks unsynced to the sweep.
+        assert_eq!(state.lock().await.find_unsynced_nodes(&local), vec!["n1"]);
+
+        // A successful push at the local version clears it.
+        record_pushed(&opt, "n1", 5).await;
+        assert!(state.lock().await.find_unsynced_nodes(&local).is_empty());
+
+        // A later local edit (v6) makes it unsynced again until that push lands.
+        let local_ahead = HashMap::from([("n1".to_string(), 6u64)]);
+        assert_eq!(
+            state.lock().await.find_unsynced_nodes(&local_ahead),
+            vec!["n1"]
+        );
+
+        // Negative version and a None handle are both no-ops (no panic).
+        record_pushed(&opt, "n1", -1).await;
+        record_pushed(&None, "n1", 9).await;
     }
 
     fn ts(secs: i64) -> DateTime<Utc> {

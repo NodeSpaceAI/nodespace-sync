@@ -505,6 +505,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             session: None,
             external_token_rx: Some(token_rx.clone()),
             cancel: cancel.clone(),
+            // Live-push bookkeeping (#214): mark_synced on each successful push so
+            // the connect-heal sweep skips the already-synced graph next reconnect.
+            sync_state: Some(handles.sync_state.clone()),
         });
 
         // Bridge svc status → gRPC status, scoped to this iteration.
