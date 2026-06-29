@@ -1,0 +1,139 @@
+# Build + publish a per-tenant NodeSpace app image to GHCR (#217).
+#
+# Automates the previously-manual `scripts/build-pro-dmg.sh` + hand `oras push`:
+# builds the UNIVERSAL Pro app for the chosen tenant and pushes it to
+# `ghcr.io/nodespaceai/nodespace-app:<tenant>`. The existing
+# `Install-NodeSpace-<tenant>.command` installers pull `:<tenant>` by tag, so a
+# same-tag re-push auto-updates installs — no installer change needed.
+#
+# Required repository/org secrets:
+#   SUPABASE_ACCESS_TOKEN  — reads the project's PUBLISHABLE anon key (baked into
+#                            the app; safe to ship). Same token in ~/nodespace/.env.
+#   CORE_REPO_PAT          — token with `repo` read scope to check out the private
+#                            NodeSpaceAI/nodespace-core (the app + community daemons).
+#   GHCR_WRITE_TOKEN       — PAT with `write:packages` to push to GHCR. (The pull
+#                            side uses a separate read-only token baked in the .command.)
+#
+# Code-signing (Developer ID notarize) is a separate follow-up (#156) — installs
+# stay unsigned and the `.command` clears the quarantine xattr.
+#
+# Trigger: on demand (workflow_dispatch). An on-push-to-main trigger is left out by
+# default so a daemon change doesn't silently spend macOS-runner minutes on every
+# tenant; add a `push:` trigger here if/when continuous rebuilds are wanted.
+
+name: Build tenant app image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tenant:
+        description: Tenant to build (sets the schema + the :<tag>)
+        type: choice
+        required: true
+        options:
+          - nodespace-internal
+          - deutnet
+          - demo
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  # One build per tenant at a time; a newer dispatch supersedes an in-flight one.
+  group: build-tenant-${{ github.event.inputs.tenant }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: macos-14 # Apple Silicon — cross-compiles x86_64 for the universal build
+    timeout-minutes: 90
+    steps:
+      - name: Check out sync
+        uses: actions/checkout@v4
+        with:
+          path: ns/sync
+
+      - name: Check out core (private)
+        uses: actions/checkout@v4
+        with:
+          repository: NodeSpaceAI/nodespace-core
+          token: ${{ secrets.CORE_REPO_PAT }}
+          path: ns/core
+
+      - name: Resolve tenant config
+        id: cfg
+        run: |
+          case "${{ github.event.inputs.tenant }}" in
+            nodespace-internal) schema=tenant_nodespace_internal ;;
+            deutnet)            schema=tenant_deutnet ;;
+            demo)               schema=tenant_demo ;;
+            *) echo "::error::unknown tenant '${{ github.event.inputs.tenant }}'"; exit 1 ;;
+          esac
+          echo "schema=$schema" >> "$GITHUB_OUTPUT"
+          echo "label=${{ github.event.inputs.tenant }}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust + Apple targets
+        # SHA-pinned (not @stable, a mutable branch ref): this job holds
+        # write:packages + the core/GHCR secrets, so a moved tag/branch must not be
+        # able to run new code with them in scope. Bump deliberately. (= stable as of
+        # 2026-06-29.) GitHub-owned actions below stay on major tags.
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ns/sync/target
+            ns/core/target
+          key: tenant-build-${{ runner.os }}-${{ hashFiles('ns/sync/Cargo.lock', 'ns/core/Cargo.lock') }}
+          restore-keys: tenant-build-${{ runner.os }}-
+
+      - name: Install bun
+        # SHA-pinned (= v2 as of 2026-06-29) — same secret-exposure reasoning.
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+
+      - name: Install oras
+        run: brew install oras
+
+      - name: Write .env (Supabase token → publishable anon key)
+        run: |
+          umask 077
+          printf 'SUPABASE_ACCESS_TOKEN=%s\n' '${{ secrets.SUPABASE_ACCESS_TOKEN }}' \
+            > "$GITHUB_WORKSPACE/ns/.env"
+
+      - name: Build universal Pro app for the tenant
+        env:
+          NODESPACE_ROOT: ${{ github.workspace }}/ns
+          PRO_SCHEMA: ${{ steps.cfg.outputs.schema }}
+          # Each tenant schema seeds its own default collection under this same id.
+          PRO_COLLECTION: c0000000-0000-0000-0000-000000000001
+          BUILD_LABEL: ${{ steps.cfg.outputs.label }}
+          UNIVERSAL: "1"
+        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-pro-dmg.sh"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NodeSpace-${{ steps.cfg.outputs.label }}
+          path: ns/NodeSpace-${{ steps.cfg.outputs.label }}.zip
+          if-no-files-found: error
+
+      - name: Push image to GHCR
+        env:
+          GHCR_WRITE_TOKEN: ${{ secrets.GHCR_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          zip="$GITHUB_WORKSPACE/ns/NodeSpace-${{ steps.cfg.outputs.label }}.zip"
+          [ -s "$zip" ] || { echo "::error::build artifact missing: $zip"; exit 1; }
+          echo "$GHCR_WRITE_TOKEN" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+          cd "$(dirname "$zip")"
+          # Single zip layer (application/zip) + the oras config blob — the same
+          # 2-blob manifest the installers' `sed -n '2p'` (zip = 2nd sha256) expects.
+          oras push "ghcr.io/nodespaceai/nodespace-app:${{ github.event.inputs.tenant }}" \
+            "$(basename "$zip"):application/zip"
+          echo "✓ pushed ghcr.io/nodespaceai/nodespace-app:${{ github.event.inputs.tenant }}"
