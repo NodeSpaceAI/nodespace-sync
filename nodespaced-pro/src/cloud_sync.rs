@@ -302,6 +302,29 @@ fn record_recovered_item(
 /// refreshing if a Worker is configured), build a [`SupabaseSyncService`] on it,
 /// run until it exits `Degraded`, then back off and loop. Reconnect/replay/sweep
 /// are deferred to T9/T10 — the Realtime client handles socket-level reconnect.
+/// Seed a resumed Pro session (#199 S3) into the orchestrator handles so the
+/// proactive-refresh step mints a fresh JWT and starts sync with no sign-in UI.
+/// Loads the saved **refresh token** into the token bus as an already-expired
+/// entry (so the first refresh tick fires immediately) and records the worker URL
+/// the refresh grant targets. A revoked/expired token simply fails that refresh →
+/// the orchestrator surfaces `ReauthRequired` and falls back to a normal sign-in
+/// (no crash, no spin). Identity correctness on resume is guaranteed by the
+/// reconciling bind (#199 1a); the tenant-recognition gate is S4.
+pub async fn seed_resumed_session(
+    handles: &OrchestratorHandles,
+    session: crate::auth::session::PersistedSession,
+) {
+    handles
+        .token_store
+        .set(TokenEntry {
+            access_token: String::new(),
+            refresh_token: Some(session.refresh_token),
+            expires_at: chrono::Utc::now(),
+        })
+        .await;
+    *handles.last_worker_url.lock().await = Some(session.worker_url);
+}
+
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -3531,6 +3554,40 @@ mod tests {
         assert!(
             local_seed_person(&ns).await.is_none(),
             "no `auth_status: local` person should remain after adoption"
+        );
+    }
+
+    /// #199 S3: resuming a persisted session loads the saved refresh token into the
+    /// bus as an already-expired entry (so the proactive refresh fires at once and
+    /// mints a fresh JWT) and records the worker URL — the contract the no-UI
+    /// auto-auth launch depends on.
+    #[tokio::test]
+    async fn seed_resumed_session_loads_refresh_token_into_bus() {
+        let (handles, _dir) = test_handles();
+        let before = Utc::now();
+        seed_resumed_session(
+            &handles,
+            crate::auth::session::PersistedSession {
+                refresh_token: "rt-resume".into(),
+                worker_url: "https://pro.nodespace.ai".into(),
+            },
+        )
+        .await;
+
+        let entry = handles.token_store.current().await.expect("token seeded");
+        assert_eq!(entry.refresh_token.as_deref(), Some("rt-resume"));
+        assert!(
+            entry.access_token.is_empty(),
+            "no JWT yet — the refresh grant mints it"
+        );
+        assert!(
+            entry.expires_at <= Utc::now() && entry.expires_at >= before,
+            "seeded already-expired so the first refresh tick fires immediately"
+        );
+        assert_eq!(
+            handles.last_worker_url.lock().await.as_deref(),
+            Some("https://pro.nodespace.ai"),
+            "worker URL recorded for the refresh grant"
         );
     }
 }

@@ -375,21 +375,13 @@ async fn main() -> Result<()> {
         &auth::keychain::KeychainStore::new(&pro_config.schema),
         &pro_config.user_id,
     ) {
-        // #154: resume without the pill. Seed an already-expired entry carrying
-        // the saved (rotating) refresh token; the orchestrator's proactive-refresh
-        // step mints a fresh JWT on the first tick. A revoked/expired refresh token
-        // simply fails the refresh → falls back to the normal sign-in wait.
+        // #154 + #199 S3: resume without the pill. Seed the saved refresh token
+        // into the bus (already-expired so the proactive-refresh step mints a fresh
+        // JWT on the first tick) and start sync — no sign-in UI. A revoked/expired
+        // token simply fails the refresh → falls back to the normal sign-in wait.
         info!("resuming persisted Pro session — refreshing without sign-in");
         let handles = cloud_sync.handles();
-        handles
-            .token_store
-            .set(auth::TokenEntry {
-                access_token: String::new(),
-                refresh_token: Some(sess.refresh_token),
-                expires_at: chrono::Utc::now(),
-            })
-            .await;
-        *handles.last_worker_url.lock().await = Some(sess.worker_url);
+        cloud_sync::seed_resumed_session(&handles, sess).await;
         cloud_sync::spawn_orchestrator(
             handles,
             node_service.clone(),
