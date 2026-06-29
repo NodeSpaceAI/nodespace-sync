@@ -209,6 +209,7 @@ impl CloudSyncSvc {
             last_worker_url: self.last_worker_url.clone(),
             refresh_lock: self.refresh_lock.clone(),
             sync_state: self.sync_state.clone(),
+            schema: self.config.schema.clone(),
         }
     }
 }
@@ -223,6 +224,11 @@ pub struct OrchestratorHandles {
     /// Per-user sync state — the `sync_seq` cursor the reconnect replay (T9/T10)
     /// reads and advances.
     pub sync_state: Arc<Mutex<SyncStateManager>>,
+    /// Tenant schema — scopes the keychain session item so two tenants on one
+    /// machine don't collide (#199 S2). Lets `persist_session` build the
+    /// tenant-scoped `KeychainStore` without threading config through the refresh
+    /// loop.
+    pub schema: String,
 }
 
 /// Per-user sync-state file path. Mirrors the per-user socket convention so two
@@ -389,7 +395,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     // The saved refresh token is dead — drop it so we don't retry it
                     // every boot; fall back to a real sign-in.
                     crate::auth::session::clear(
-                        &crate::auth::keychain::KeychainStore,
+                        &crate::auth::keychain::KeychainStore::new(&config.schema),
                         &config.user_id,
                     );
                     let _ = status_tx.send(SyncStatusEvent {
@@ -1558,9 +1564,8 @@ async fn persist_session(user_id: &str, handles: &OrchestratorHandles) {
         .await
         .and_then(|e| e.refresh_token);
     if let (Some(worker), Some(rt)) = (worker, refresh) {
-        if let Err(e) =
-            crate::auth::session::save(&crate::auth::keychain::KeychainStore, user_id, &rt, &worker)
-        {
+        let store = crate::auth::keychain::KeychainStore::new(&handles.schema);
+        if let Err(e) = crate::auth::session::save(&store, user_id, &rt, &worker) {
             debug!(error = %e, "persist session: skipped");
         }
     }
@@ -3237,6 +3242,7 @@ mod tests {
             last_worker_url: Arc::new(Mutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             sync_state: Arc::new(Mutex::new(sync_state)),
+            schema: "tenant_test".to_string(),
         };
         (handles, dir)
     }

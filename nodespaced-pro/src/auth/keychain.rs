@@ -11,11 +11,6 @@
 
 use anyhow::{Context, Result};
 
-/// Keychain *service* under which all Pro session items live; the *account* is the
-/// daemon's stable `user_id` (the local identity handle from S1). One item per
-/// identity, addressed by `(SERVICE, user_id)`.
-const SERVICE: &str = "nodespace-pro-session";
-
 /// A secret store keyed by an opaque account string. Values are the rotating
 /// refresh token (wrapped in the session JSON by `session.rs`). `None` from
 /// [`get`](SecretStore::get) means "no item" — distinct from an error.
@@ -26,18 +21,35 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// The real macOS keychain (generic password item) via the `keyring` crate.
-pub struct KeychainStore;
+///
+/// **Tenant-scoped:** items live under `service = "nodespace.<tenant_schema>"`
+/// (the S1 contract) so two tenants on one machine never collide — without the
+/// schema scope, two daemons sharing a `user_id` (the account) would resolve to
+/// the same item and clobber each other's refresh token. The account is the
+/// daemon's stable `user_id`, the one value available at launch before any
+/// session/JWT exists (so it, not the `supabase_uid`, keys the bootstrap item).
+pub struct KeychainStore {
+    service: String,
+}
+
+impl KeychainStore {
+    pub fn new(tenant_schema: &str) -> Self {
+        Self {
+            service: format!("nodespace.{tenant_schema}"),
+        }
+    }
+}
 
 impl SecretStore for KeychainStore {
     fn set(&self, account: &str, secret: &str) -> Result<()> {
-        keyring::Entry::new(SERVICE, account)
+        keyring::Entry::new(&self.service, account)
             .context("open keychain entry")?
             .set_password(secret)
             .context("write keychain secret")
     }
 
     fn get(&self, account: &str) -> Result<Option<String>> {
-        match keyring::Entry::new(SERVICE, account)
+        match keyring::Entry::new(&self.service, account)
             .context("open keychain entry")?
             .get_password()
         {
@@ -48,7 +60,7 @@ impl SecretStore for KeychainStore {
     }
 
     fn delete(&self, account: &str) -> Result<()> {
-        match keyring::Entry::new(SERVICE, account)
+        match keyring::Entry::new(&self.service, account)
             .context("open keychain entry")?
             .delete_credential()
         {

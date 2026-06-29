@@ -353,6 +353,10 @@ async fn main() -> Result<()> {
     );
     let status_tx_for_auto = cloud_sync.status_tx_handle();
 
+    // One-time cleanup of any legacy #154 plaintext session file (superseded by
+    // keychain storage, #199 S2) — runs whichever launch path follows.
+    auth::session::purge_legacy_file(&pro_config.user_id);
+
     // --- Optional auto-signin (dev/test), else resume a persisted session ----
     if args.auto_signin {
         let auto = AutoSignin {
@@ -367,9 +371,10 @@ async fn main() -> Result<()> {
                 error!(error = %e, "auto-signin failed");
             }
         });
-    } else if let Some(sess) =
-        auth::session::load(&auth::keychain::KeychainStore, &pro_config.user_id)
-    {
+    } else if let Some(sess) = auth::session::load(
+        &auth::keychain::KeychainStore::new(&pro_config.schema),
+        &pro_config.user_id,
+    ) {
         // #154: resume without the pill. Seed an already-expired entry carrying
         // the saved (rotating) refresh token; the orchestrator's proactive-refresh
         // step mints a fresh JWT on the first tick. A revoked/expired refresh token

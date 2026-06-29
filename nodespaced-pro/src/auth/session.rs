@@ -49,6 +49,19 @@ pub fn clear(store: &dyn SecretStore, user_id: &str) {
     let _ = store.delete(user_id);
 }
 
+/// One-time cleanup of the legacy #154 plaintext session file, superseded by
+/// keychain storage (#199 S2). A pre-existing install left a long-lived refresh
+/// token in `~/.nodespace/session-<user_id>.json`; delete it so no credential
+/// lingers on disk. Best-effort, no-op if absent. Called once at daemon startup.
+pub fn purge_legacy_file(user_id: &str) {
+    if let Ok(home) = std::env::var("HOME") {
+        let path = std::path::PathBuf::from(home)
+            .join(".nodespace")
+            .join(format!("session-{user_id}.json"));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
