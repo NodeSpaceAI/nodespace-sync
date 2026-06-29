@@ -367,7 +367,9 @@ async fn main() -> Result<()> {
                 error!(error = %e, "auto-signin failed");
             }
         });
-    } else if let Some(sess) = auth::session::load(&pro_config.user_id) {
+    } else if let Some(sess) =
+        auth::session::load(&auth::keychain::KeychainStore, &pro_config.user_id)
+    {
         // #154: resume without the pill. Seed an already-expired entry carrying
         // the saved (rotating) refresh token; the orchestrator's proactive-refresh
         // step mints a fresh JWT on the first tick. A revoked/expired refresh token

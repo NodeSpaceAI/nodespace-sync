@@ -21,12 +21,14 @@
 //!   reconnect loop needs the "retry after seeing auth error"
 //!   shape — #57.)
 //!
+//! - [`keychain`] — OS keychain-backed secret storage for the rotating
+//!   refresh token (#199 S2). [`session`] persists/loads the token here
+//!   instead of a `0600` file, so no credential ever touches disk or the
+//!   DB. Dependency-injected ([`keychain::SecretStore`]) so tests use an
+//!   in-memory store and never touch the real keychain.
+//!
 //! ## What's deferred
 //!
-//! - **OS keychain refresh-token storage** (`keyring` crate from #11's
-//!   spec). Today the refresh token lives in [`token::TokenStore`]'s
-//!   in-memory `Arc<Mutex<…>>` alongside the access token. Daemon
-//!   restart loses both → user re-runs PKCE. Tracked as a follow-up.
 //! - **Proactive scheduler task** (#11's "wake T-3min before expiry").
 //!   The primitive is here; the loop that calls it isn't, because
 //!   that loop *is* the reconnect loop from #57. Same code path —
@@ -40,6 +42,7 @@
 //!   so the desktop prompts for re-login. Real refresh becomes
 //!   functional the moment the Worker grows the grant.
 
+pub mod keychain;
 pub mod pkce;
 pub mod refresh;
 pub mod session;

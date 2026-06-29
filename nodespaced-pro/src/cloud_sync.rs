@@ -388,7 +388,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 Ok(RefreshOutcome::ReauthRequired) => {
                     // The saved refresh token is dead — drop it so we don't retry it
                     // every boot; fall back to a real sign-in.
-                    crate::auth::session::clear(&config.user_id);
+                    crate::auth::session::clear(
+                        &crate::auth::keychain::KeychainStore,
+                        &config.user_id,
+                    );
                     let _ = status_tx.send(SyncStatusEvent {
                         state: PbState::AuthRequired as i32,
                         detail: "refresh failed — awaiting re-sign-in".into(),
@@ -1555,7 +1558,9 @@ async fn persist_session(user_id: &str, handles: &OrchestratorHandles) {
         .await
         .and_then(|e| e.refresh_token);
     if let (Some(worker), Some(rt)) = (worker, refresh) {
-        if let Err(e) = crate::auth::session::save(user_id, &rt, &worker) {
+        if let Err(e) =
+            crate::auth::session::save(&crate::auth::keychain::KeychainStore, user_id, &rt, &worker)
+        {
             debug!(error = %e, "persist session: skipped");
         }
     }
