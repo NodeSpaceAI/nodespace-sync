@@ -99,7 +99,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn mk(node_type: &str, content: &str, parent: Option<String>, id: Option<String>) -> CreateNodeRequest {
+fn mk(
+    node_type: &str,
+    content: &str,
+    parent: Option<String>,
+    id: Option<String>,
+) -> CreateNodeRequest {
     CreateNodeRequest {
         node_type: node_type.into(),
         content: content.into(),

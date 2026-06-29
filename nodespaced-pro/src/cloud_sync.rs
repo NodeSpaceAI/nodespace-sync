@@ -1898,13 +1898,39 @@ async fn ensure_identity_bound(
         info!(person_node_id = %person.id, "identity bound to Supabase uid (#125)");
     } else if dup && body.contains("supabase_uid") {
         // This Supabase account is already bound to a DIFFERENT person_node_id — a
-        // cross-device seed conflict (each install seeds its own local PersonNode).
-        // Do NOT mark bound: surface it rather than have two persons claim one uid.
-        error!(
-            person_node_id = %person.id,
-            "identity bind: this Supabase account already binds a different PersonNode \
-             (cross-device seed conflict) — not binding; needs manual reconciliation"
-        );
+        // cross-device seed conflict (each install seeds its own random local
+        // PersonNode, and tenants pre-seed `person-<name>`). Reconcile (#199 1a):
+        // adopt the cloud-bound person as THIS device's identity and retire the
+        // local random seed, so exactly one person claims the uid and "who-am-I"
+        // is correct — rather than leaving two persons and erroring out.
+        // Best-effort: any failure leaves the seed `"local"` so the next reconnect
+        // retries.
+        let Some(bound_id) = fetch_bound_person_id(&http, config, jwt).await else {
+            warn!(
+                "identity bind: account bound to another PersonNode, but its id was \
+                 not readable — will retry"
+            );
+            return;
+        };
+        if bound_id == person.id {
+            // The bound person already IS our seed (a prior reconnect inserted the
+            // row, then we failed to read it back above) — mark bound idempotently.
+            mark_person_bound(ns, &person, sync_state).await;
+            info!(person_node_id = %person.id, "identity bind: already bound to this person (idempotent)");
+            return;
+        }
+        let Some(cloud_person) = fetch_cloud_node(&http, config, jwt, &bound_id).await else {
+            warn!(bound_id = %bound_id, "identity bind: cloud-bound PersonNode not yet readable — will retry");
+            return;
+        };
+        match adopt_cloud_person(ns, sync_state, &cloud_person, &person).await {
+            Ok(()) => info!(
+                adopted = %bound_id,
+                retired_seed = %person.id,
+                "identity bind: adopted the cloud-bound PersonNode as this device's identity (#199 1a)"
+            ),
+            Err(e) => warn!(error = %e, "identity bind: adopting cloud person failed — will retry"),
+        }
     } else {
         warn!(
             status,
@@ -1944,6 +1970,123 @@ async fn mark_person_bound(
     if let Err(e) = st.save() {
         warn!(error = %e, "identity bind: persisting bound_person_id failed");
     }
+}
+
+/// Read the PersonNode id this Supabase account is already bound to —
+/// `auth_identities[uid].person_node_id`. RLS (`auth_identities_self`) returns
+/// only the caller's own row, so a bare select yields the one bound id. `None`
+/// on any transport/decode failure or an empty result, so the caller retries on
+/// the next reconnect rather than acting on a half-read.
+async fn fetch_bound_person_id(
+    http: &reqwest::Client,
+    config: &ProConfig,
+    jwt: &str,
+) -> Option<String> {
+    let base = config.base_url.trim_end_matches('/');
+    let url = format!("{base}/rest/v1/auth_identities?select=person_node_id&limit=1");
+    let resp = http
+        .get(&url)
+        .header("apikey", &config.anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", &config.schema)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        let s = resp.status().as_u16();
+        let b = resp.text().await.unwrap_or_default();
+        warn!(
+            status = s,
+            body = b,
+            "identity bind: reading auth_identities failed"
+        );
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    #[derive(serde::Deserialize)]
+    struct Row {
+        person_node_id: String,
+    }
+    let rows: Vec<Row> = serde_json::from_str(&body).ok()?;
+    rows.into_iter().next().map(|r| r.person_node_id)
+}
+
+/// Fetch a single cloud `nodes` row by id, shaped for the local apply path. Used
+/// to pull the cloud-bound PersonNode during identity adoption; `can_see_person`'s
+/// self-branch grants the read once `auth_identities[uid]` points at it. `None` if
+/// the row is absent / not visible / the fetch failed (→ caller retries).
+async fn fetch_cloud_node(
+    http: &reqwest::Client,
+    config: &ProConfig,
+    jwt: &str,
+    id: &str,
+) -> Option<nodespace_core::Node> {
+    let base = config.base_url.trim_end_matches('/');
+    let url = format!("{base}/rest/v1/nodes?id=eq.{id}&limit=1");
+    let resp = http
+        .get(&url)
+        .header("apikey", &config.anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", &config.schema)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        let s = resp.status().as_u16();
+        let b = resp.text().await.unwrap_or_default();
+        warn!(
+            status = s,
+            body = b,
+            "identity bind: fetching cloud person failed"
+        );
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let rows: Vec<nodespace_sync::pull::supabase::SupabaseNode> =
+        serde_json::from_str(&body).ok()?;
+    rows.into_iter().next().map(|n| n.to_core_node())
+}
+
+/// Adopt the cloud-bound PersonNode as this device's local identity (#199 1a).
+/// Cross-device, each install seeds its OWN random PersonNode, so a user whose
+/// Supabase account is already bound to a cloud person would otherwise leave two
+/// persons claiming one uid. Resolve it by making the cloud-bound person THE local
+/// identity and retiring the random local seed:
+///   1. upsert the cloud person into the local DB (it may already be present via
+///      open-collection sync — apply handles create-or-update);
+///   2. flip it to `auth_status: "bound"` and record it as `bound_person_id`;
+///   3. delete the local random seed (warn, don't fail, if it carried content — a
+///      fresh install's seed is empty).
+///
+/// Idempotent: a second reconnect no-ops at the `bound_person_id` guard.
+async fn adopt_cloud_person(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    cloud_person: &nodespace_core::Node,
+    local_seed: &nodespace_core::Node,
+) -> Result<(), NodeServiceError> {
+    // 1. Land the adopted person locally (create, or update if already pulled).
+    apply_node_upsert(ns, &cloud_person.id, cloud_person, cloud_person.version).await?;
+    // 2. Mark it bound + persist it as this device's identity. Re-read to use the
+    //    just-written version (apply_node_upsert may have created/updated it).
+    let adopted = ns
+        .get_node(&cloud_person.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cloud_person.clone());
+    mark_person_bound(ns, &adopted, sync_state).await;
+    // 3. Retire the local random seed — exactly one identity must remain.
+    if !local_seed.content.is_empty() {
+        warn!(
+            seed = %local_seed.id,
+            "identity adopt: discarding non-empty local seed person while adopting cloud identity"
+        );
+    }
+    if let Err(e) = ns.delete_node(&local_seed.id, local_seed.version).await {
+        warn!(seed = %local_seed.id, error = %e, "identity adopt: deleting local seed person failed (left as orphan)");
+    }
+    Ok(())
 }
 
 /// Delete a collection's local content: its `has_child` descendants (leaves first)
@@ -3304,5 +3447,79 @@ mod tests {
 
         // Dropping a collection with nothing local is a vacuous success.
         assert!(drop_collection_subtree(&ns, "not-present").await);
+    }
+
+    /// #199 1a: when the Supabase account is already bound to a cloud PersonNode,
+    /// adoption makes THAT person the local identity and retires the random seed —
+    /// exactly one person remains, marked bound, recorded in sync-state.
+    #[tokio::test]
+    async fn adopt_cloud_person_replaces_local_seed() {
+        use nodespace_core::{Node, SqliteStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let state_dir = tempfile::tempdir().unwrap();
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(state_dir.path().join("state.json")).unwrap(),
+        ));
+
+        // Local random seed (auth_status: "local") — what the app seeds on a fresh
+        // install — plus the cloud-bound person the account actually maps to.
+        let seed = Node::new_with_id(
+            "local-random-uuid".into(),
+            "person".into(),
+            String::new(),
+            serde_json::json!({ "person": { "auth_status": "local" } }),
+        );
+        ns.create_node(seed).await.unwrap();
+        let cloud = Node::new_with_id(
+            "person-michael".into(),
+            "person".into(),
+            "Michael".into(),
+            serde_json::json!({ "person": { "auth_status": "bound" } }),
+        );
+        let seed_local = ns.get_node("local-random-uuid").await.unwrap().unwrap();
+
+        adopt_cloud_person(&ns, &sync_state, &cloud, &seed_local)
+            .await
+            .unwrap();
+
+        // Adopted person present; random seed gone; sync-state points at the adopted id.
+        let adopted = ns.get_node("person-michael").await.unwrap();
+        assert!(adopted.is_some(), "adopted cloud person should be local");
+        assert!(
+            ns.get_node("local-random-uuid").await.unwrap().is_none(),
+            "the random local seed should be retired"
+        );
+        assert_eq!(
+            sync_state.lock().await.bound_person_id(),
+            Some("person-michael")
+        );
+        // Adopted node carries auth_status: "bound", and no "local" person lingers.
+        assert_eq!(
+            adopted
+                .unwrap()
+                .properties
+                .get("person")
+                .and_then(|p| p.get("auth_status"))
+                .and_then(|v| v.as_str()),
+            Some("bound")
+        );
+        assert!(
+            local_seed_person(&ns).await.is_none(),
+            "no `auth_status: local` person should remain after adoption"
+        );
     }
 }
