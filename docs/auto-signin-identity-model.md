@@ -38,11 +38,16 @@ sign-in screen) — replicating the handle leaks nothing.
 |---|---|
 | token item | the Supabase **refresh/bootstrap token** (decision 2026-06-18: never a plaintext password) |
 
-**Keying:** the keychain item is addressed by a tuple that is stable across launches and unique
-per tenant identity: `service = "nodespace.<tenant_schema>"`, `account = <supabase_uid>`, and the
-item is cross-referenced by the node's `keychain_ref`. Multi-tenant safe (distinct items per
-tenant schema). The exact Security-framework attributes are S2's concern; S1 fixes only the
-addressing contract: **(tenant_schema, supabase_uid) ↔ keychain_ref**.
+**Keying:** the keychain item is addressed by `service = "nodespace.<tenant_schema>"`,
+`account = <user_id>` (the daemon's stable local-identity tag). The tenant schema in the service
+makes it multi-tenant safe (distinct items per tenant — two tenants on one machine never collide).
+
+The account is `user_id`, **not** `supabase_uid`, deliberately: the item is the *bootstrap* secret
+read at launch **before any session/JWT exists**, so its key must be derivable from local config
+alone — `(tenant_schema, user_id)` is, whereas `supabase_uid` requires an already-obtained token
+(a chicken-and-egg). `keychain_ref` on the node is a non-secret correlation handle for the app/UI;
+the daemon itself resolves the item directly from `(tenant_schema, user_id)`, so the addressing
+contract is **(tenant_schema, user_id) → token item**.
 
 ### sync-state (local-only, non-secret) — existing
 | Field | Meaning |
@@ -63,7 +68,7 @@ sync-state.bound_person_id  ──▶  PersonNode (local DB)
                                    └─ properties.person.keychain_ref
                                                    │
                                                    ▼
-                                   keychain[(tenant_schema, supabase_uid)] = refresh token
+                                   keychain[(tenant_schema, user_id)] = refresh token
                                                    │
                                                    ▼
                           refresh-token grant ─▶ session JWT ─▶ ensure_identity_bound
@@ -101,7 +106,7 @@ everywhere. `keychain_ref` is likewise replicated. The authoritative uid mapping
 
 - This ratified spec (the contract S2/S3 build on).
 - The `keychain_ref` field placement on the PersonNode and the keychain addressing tuple
-  `(tenant_schema, supabase_uid) ↔ keychain_ref`.
+  `(tenant_schema, user_id) → token item` (account = `user_id`, resolvable at launch).
 - The launch-resolution sequence and the fall-through rule.
 - The bound-flip-to-cloud decision.
 
