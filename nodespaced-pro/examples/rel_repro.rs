@@ -21,27 +21,53 @@ use tonic::transport::Channel;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let ch_a = Channel::from_static("http://[::1]:50071").connect().await.context("connect A")?;
-    let ch_b = Channel::from_static("http://[::1]:50072").connect().await.context("connect B")?;
+    let ch_a = Channel::from_static("http://[::1]:50071")
+        .connect()
+        .await
+        .context("connect A")?;
+    let ch_b = Channel::from_static("http://[::1]:50072")
+        .connect()
+        .await
+        .context("connect B")?;
     let mut a = NodeServiceClient::new(ch_a);
     let mut b = NodeServiceClient::new(ch_b);
 
     // Fresh per-run date page so we don't fight accumulated state.
     let nonce = chrono::Utc::now().timestamp_millis() % 9000 + 1000;
-    let dpage = (chrono::Utc::now() + chrono::Duration::days(nonce)).format("%Y-%m-%d").to_string();
-    a.create_node(mk("date", &dpage, None, Some(dpage.clone()))).await.context("date page")?;
+    let dpage = (chrono::Utc::now() + chrono::Duration::days(nonce))
+        .format("%Y-%m-%d")
+        .to_string();
+    a.create_node(mk("date", &dpage, None, Some(dpage.clone())))
+        .await
+        .context("date page")?;
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     // 1. Type "rel test" → node1 under the date page.
-    let n1 = a.create_node(mk("text", "rel test", Some(dpage.clone()), None)).await?.into_inner().node_id;
+    let n1 = a
+        .create_node(mk("text", "rel test", Some(dpage.clone()), None))
+        .await?
+        .into_inner()
+        .node_id;
     eprintln!("A: created node1 (rel test) = {n1}");
 
     // 2. Enter → node2, EMPTY, sibling of node1 under the date page.
-    let n2 = a.create_node(mk("text", "", Some(dpage.clone()), None)).await?.into_inner().node_id;
+    let n2 = a
+        .create_node(mk("text", "", Some(dpage.clone()), None))
+        .await?
+        .into_inner()
+        .node_id;
     eprintln!("A: created node2 (empty) = {n2}");
 
     // 3. Tab → indent node2 under node1 (the preceding sibling), as indentNode does.
-    let v = a.get_node(GetNodeRequest { node_id: n2.clone() }).await?.into_inner().node_data.unwrap().version;
+    let v = a
+        .get_node(GetNodeRequest {
+            node_id: n2.clone(),
+        })
+        .await?
+        .into_inner()
+        .node_data
+        .unwrap()
+        .version;
     a.move_node(MoveNodeRequest {
         node_id: n2.clone(),
         version: v,
@@ -53,7 +79,15 @@ async fn main() -> Result<()> {
     eprintln!("A: moved node2 under node1 (Tab)");
 
     // 4. Type "child of rel test" → node2 content.
-    let v = a.get_node(GetNodeRequest { node_id: n2.clone() }).await?.into_inner().node_data.unwrap().version;
+    let v = a
+        .get_node(GetNodeRequest {
+            node_id: n2.clone(),
+        })
+        .await?
+        .into_inner()
+        .node_data
+        .unwrap()
+        .version;
     a.update_node(UpdateNodeRequest {
         node_id: n2.clone(),
         version: Some(v),
@@ -73,21 +107,37 @@ async fn main() -> Result<()> {
         let not_sibling = !under_dp.iter().any(|(id, _)| id == &n2);
         if child_ok && not_sibling {
             eprintln!("\n✅ B: node2 is a CHILD of node1 (correct).");
-            eprintln!("   B children of node1: {:?}", under_n1.iter().map(|(_, c)| c).collect::<Vec<_>>());
+            eprintln!(
+                "   B children of node1: {:?}",
+                under_n1.iter().map(|(_, c)| c).collect::<Vec<_>>()
+            );
             return Ok(());
         }
         if Instant::now() > deadline {
             eprintln!("\n❌ B WRONG after 20s:");
-            eprintln!("   B children of date page: {:?}", under_dp.iter().map(|(_, c)| c).collect::<Vec<_>>());
-            eprintln!("   B children of node1:     {:?}", under_n1.iter().map(|(_, c)| c).collect::<Vec<_>>());
-            eprintln!("   (node2={n2})  child_under_n1={child_ok}  removed_from_datepage={not_sibling}");
+            eprintln!(
+                "   B children of date page: {:?}",
+                under_dp.iter().map(|(_, c)| c).collect::<Vec<_>>()
+            );
+            eprintln!(
+                "   B children of node1:     {:?}",
+                under_n1.iter().map(|(_, c)| c).collect::<Vec<_>>()
+            );
+            eprintln!(
+                "   (node2={n2})  child_under_n1={child_ok}  removed_from_datepage={not_sibling}"
+            );
             anyhow::bail!("repro failed: node2 not nested under node1 on B");
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
-fn mk(node_type: &str, content: &str, parent: Option<String>, id: Option<String>) -> CreateNodeRequest {
+fn mk(
+    node_type: &str,
+    content: &str,
+    parent: Option<String>,
+    id: Option<String>,
+) -> CreateNodeRequest {
     CreateNodeRequest {
         node_type: node_type.into(),
         content: content.into(),
@@ -101,8 +151,18 @@ fn mk(node_type: &str, content: &str, parent: Option<String>, id: Option<String>
 }
 
 async fn children(node: &mut NodeServiceClient<Channel>, parent: &str) -> Vec<(String, String)> {
-    match node.get_children(GetChildrenRequest { node_id: parent.into() }).await {
-        Ok(r) => r.into_inner().nodes.into_iter().map(|n| (n.id, n.content)).collect(),
+    match node
+        .get_children(GetChildrenRequest {
+            node_id: parent.into(),
+        })
+        .await
+    {
+        Ok(r) => r
+            .into_inner()
+            .nodes
+            .into_iter()
+            .map(|n| (n.id, n.content))
+            .collect(),
         Err(_) => vec![],
     }
 }
