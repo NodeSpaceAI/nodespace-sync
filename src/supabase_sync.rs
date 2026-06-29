@@ -26,7 +26,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use futures::future::select_all;
 use nodespace_core::EventEnvelope;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
+
+use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -92,6 +94,11 @@ where
     pub apply: A,
     /// Graceful-shutdown signal. Cancelling stops all loops; `run` joins them.
     pub cancel: CancellationToken,
+    /// Sync-state handle for live-push bookkeeping (#214). When `Some`, a
+    /// successful live push records `mark_synced(node_id, cloud_version)` so the
+    /// connect-heal sweep doesn't re-probe the already-synced graph each
+    /// reconnect. `None` disables it (tests).
+    pub sync_state: Option<Arc<Mutex<SyncStateManager>>>,
 }
 
 /// Orchestrator handle. Construct via [`SupabaseSyncService::new`], drive with
@@ -150,6 +157,7 @@ where
             session,
             external_token_rx,
             cancel,
+            sync_state,
         } = config;
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
@@ -191,6 +199,7 @@ where
             token_rx.clone(),
             fetch,
             cancel.clone(),
+            sync_state,
         );
 
         // In-service JWT-refresh loop: only for the internal bus, and only when a
@@ -328,6 +337,7 @@ mod tests {
             session: None,
             external_token_rx: None,
             cancel: CancellationToken::new(),
+            sync_state: None,
         })
     }
 
@@ -361,6 +371,7 @@ mod tests {
             session: None,
             external_token_rx: None,
             cancel: cancel.clone(),
+            sync_state: None,
         });
         let mut status = svc.subscribe_status();
         let handle = tokio::spawn(svc.run());
