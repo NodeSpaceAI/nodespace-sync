@@ -58,10 +58,10 @@ chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# OS keychain for the Pro session refresh token (#199 S2). `apple-native` uses the
-# macOS Security framework directly (no C deps) — matches the macOS-only product
-# target and the universal Pro build.
-keyring = { version = "3", features = ["apple-native"] }
+# OS keychain for the Pro session refresh token (#199 S2). The backend is selected
+# per-OS so the Pro daemon builds on every target the installers ship (#210):
+# macOS Security framework, Windows Credential Manager, Linux Secret Service. The
+# `keyring::Entry` API is identical across backends, so keychain.rs is unchanged.
 
 [dev-dependencies]
 tempfile = "3"
@@ -71,3 +71,13 @@ hyper-util = "0.1"
 [build-dependencies]
 tonic-build = "0.12"
 protoc-bin-vendored = "3"
+
+# Per-OS keychain backend (see the note by the #199 S2 dependencies above).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
