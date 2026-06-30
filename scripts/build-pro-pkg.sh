@@ -1,0 +1,179 @@
+#!/bin/bash
+# build-pro-pkg.sh — build a (signed + notarized) macOS .pkg installer for
+# NodeSpace **Pro**, mirroring the community installer from nodespace-core's
+# scripts/build-pkg.sh (#210). Produces a flat package that installs:
+#
+#   /usr/local/bin/nodespace                       (CLI)
+#   /usr/local/bin/nodespaced-pro                  (Pro daemon)
+#   /Applications/NodeSpace.app                    (Pro GUI)
+#   /Library/LaunchAgents/com.nodespace.daemon.plist
+#
+# The .pkg is PER-TENANT: the tenant's cloud config is substituted into the
+# LaunchAgent plist (the daemon reads NODESPACED_PRO_* from its environment; the
+# per-user JWT comes from the keychain session, not the plist). Run this AFTER
+# build-pro-dmg.sh has produced the Pro .app + the lipo'd sidecar binaries.
+#
+# Usage (from repo root, after build-pro-dmg.sh with UNIVERSAL=1):
+#   PRO_SCHEMA=tenant_demo BUILD_LABEL=demo bash scripts/build-pro-pkg.sh
+#
+# Signing (all optional — omit for a local UNSIGNED .pkg):
+#   APPLE_SIGNING_IDENTITY    — "Developer ID Application: … (TEAMID)" (binaries + app)
+#   APPLE_INSTALLER_IDENTITY  — "Developer ID Installer: … (TEAMID)"   (the .pkg)
+#   APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID — notarization creds
+#   SKIP_NOTARIZATION=1       — skip notarytool (implied when unsigned)
+
+set -euo pipefail
+
+# ── Configuration ──────────────────────────────────────────────────────────────
+ROOT="${NODESPACE_ROOT:-$HOME/nodespace}"
+SYNC="$ROOT/sync"
+CORE="$ROOT/core"
+SIDE_DIR="$CORE/packages/desktop-app/src-tauri/binaries"
+SCRIPTS_DIR="$SYNC/scripts"
+PKG_RESOURCES="$SCRIPTS_DIR/pkg-resources"
+
+UNIVERSAL="${UNIVERSAL:-1}"
+if [ "$UNIVERSAL" = 1 ]; then
+    APP_TRIPLE="universal-apple-darwin"
+    BIN_TRIPLE="universal-apple-darwin"
+    BUNDLE_BASE="$CORE/target/universal-apple-darwin/release/bundle"
+else
+    APP_TRIPLE="$(rustc -vV | sed -n 's/host: //p')"
+    BIN_TRIPLE="$APP_TRIPLE"
+    BUNDLE_BASE="$CORE/target/release/bundle"
+fi
+
+TAURI_APP_PATH="${PRO_APP:-$BUNDLE_BASE/macos/NodeSpace.app}"
+NODESPACED_PRO_BIN="${PRO_DAEMON_BIN:-$SIDE_DIR/nodespaced-pro-$BIN_TRIPLE}"
+NODESPACE_CLI_BIN="${PRO_CLI_BIN:-$SIDE_DIR/nodespace-$BIN_TRIPLE}"
+
+# Tenant cloud config (same source as build-pro-dmg.sh). Baked into the plist.
+REF="vorydxpabgkmikbhwdse"
+PRO_SUPABASE_URL="https://$REF.supabase.co"
+PRO_SCHEMA="${PRO_SCHEMA:-tenant_demo}"
+PRO_COLLECTION="${PRO_COLLECTION:-c0000000-0000-0000-0000-000000000001}"
+LABEL="${BUILD_LABEL:-$PRO_SCHEMA}"
+
+# Version from nodespaced-pro's crate.
+PKG_VERSION="${PKG_VERSION:-$(grep '^version' "$SYNC/nodespaced-pro/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/')}"
+
+BUILD_DIR="$SYNC/target/pkg-build"
+PAYLOAD_ROOT="$BUILD_DIR/payload"
+OUTPUT_DIR="$SYNC/target/pkg-output"
+PKG_NAME="NodeSpace-Pro_${PKG_VERSION}_${LABEL}_${APP_TRIPLE}.pkg"
+COMPONENT_PKG="$BUILD_DIR/NodeSpace-Pro-component.pkg"
+FINAL_PKG="$OUTPUT_DIR/$PKG_NAME"
+
+echo "==> Building NodeSpace Pro .pkg installer"
+echo "    Version : $PKG_VERSION"
+echo "    Tenant  : $PRO_SCHEMA (label '$LABEL')"
+echo "    Triple  : $APP_TRIPLE"
+echo "    Output  : $FINAL_PKG"
+
+# ── Prereqs ────────────────────────────────────────────────────────────────────
+for tool in pkgbuild productbuild codesign; do
+    command -v "$tool" &>/dev/null || { echo "error: '$tool' not found — install Xcode Command Line Tools" >&2; exit 1; }
+done
+[ -d "$TAURI_APP_PATH" ] || { echo "error: NodeSpace.app not found at $TAURI_APP_PATH — run build-pro-dmg.sh first" >&2; exit 1; }
+for bin in "$NODESPACED_PRO_BIN" "$NODESPACE_CLI_BIN"; do
+    [ -s "$bin" ] || { echo "error: binary not found: $bin — run build-pro-dmg.sh (UNIVERSAL=$UNIVERSAL) first" >&2; exit 1; }
+done
+
+# ── Anon key (publishable) for the plist — same fetch as build-pro-dmg.sh ───────
+PRO_ANON_KEY="${PRO_ANON_KEY:-}"
+if [ -z "$PRO_ANON_KEY" ]; then
+    [ -f "$ROOT/.env" ] || { echo "error: missing $ROOT/.env (needs SUPABASE_ACCESS_TOKEN) or pass PRO_ANON_KEY" >&2; exit 1; }
+    SUPABASE_ACCESS_TOKEN="$(grep -E '^SUPABASE_ACCESS_TOKEN=' "$ROOT/.env" | head -1 | cut -d= -f2-)"
+    PRO_ANON_KEY="$(curl -s "https://api.supabase.com/v1/projects/$REF/api-keys?reveal=true" \
+        -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
+        | python3 -c "import sys,json;print(next((k['api_key'] for k in json.load(sys.stdin) if k['name']=='anon'),''))" 2>/dev/null)"
+fi
+[ -n "$PRO_ANON_KEY" ] || { echo "error: failed to resolve the publishable anon key" >&2; exit 1; }
+
+# ── Sign binaries + app (only if an identity is provided) ───────────────────────
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+    echo "==> Signing binaries + app with '$APPLE_SIGNING_IDENTITY'"
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$NODESPACED_PRO_BIN"
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$NODESPACE_CLI_BIN"
+    codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$TAURI_APP_PATH"
+else
+    echo "==> No APPLE_SIGNING_IDENTITY — building an UNSIGNED .pkg (local validation)"
+fi
+
+# ── Assemble payload ────────────────────────────────────────────────────────────
+echo "==> Assembling payload"
+rm -rf "$BUILD_DIR"
+mkdir -p "$PAYLOAD_ROOT/usr/local/bin" "$PAYLOAD_ROOT/Applications" "$PAYLOAD_ROOT/Library/LaunchAgents"
+cp "$NODESPACE_CLI_BIN"  "$PAYLOAD_ROOT/usr/local/bin/nodespace"
+cp "$NODESPACED_PRO_BIN" "$PAYLOAD_ROOT/usr/local/bin/nodespaced-pro"
+cp -R "$TAURI_APP_PATH"  "$PAYLOAD_ROOT/Applications/NodeSpace.app"
+chmod 755 "$PAYLOAD_ROOT/usr/local/bin/nodespace" "$PAYLOAD_ROOT/usr/local/bin/nodespaced-pro"
+
+# Substitute the tenant config into the LaunchAgent plist.
+sed -e "s|__NODESPACED_PRO_SUPABASE_URL__|$PRO_SUPABASE_URL|g" \
+    -e "s|__NODESPACED_PRO_ANON_KEY__|$PRO_ANON_KEY|g" \
+    -e "s|__NODESPACED_PRO_SCHEMA__|$PRO_SCHEMA|g" \
+    -e "s|__NODESPACED_PRO_COLLECTION__|$PRO_COLLECTION|g" \
+    "$PKG_RESOURCES/com.nodespace.daemon.plist" \
+    > "$PAYLOAD_ROOT/Library/LaunchAgents/com.nodespace.daemon.plist"
+
+# ── Component package (postinstall lives in pkg-resources) ──────────────────────
+echo "==> Building component .pkg"
+pkgbuild \
+    --root "$PAYLOAD_ROOT" \
+    --identifier "com.nodespace.pro.pkg" \
+    --version "$PKG_VERSION" \
+    --scripts "$PKG_RESOURCES" \
+    --install-location "/" \
+    "$COMPONENT_PKG"
+
+# ── Flat distribution package ───────────────────────────────────────────────────
+echo "==> Building distribution .pkg"
+mkdir -p "$OUTPUT_DIR"
+DIST_XML="$BUILD_DIR/distribution.xml"
+cat > "$DIST_XML" <<DIST_XML_EOF
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+    <title>NodeSpace Pro ${PKG_VERSION}</title>
+    <organization>com.nodespace</organization>
+    <domains enable_localSystem="true"/>
+    <options customize="never" require-scripts="true" rootVolumeOnly="true"/>
+    <pkg-ref id="com.nodespace.pro.pkg"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.nodespace.pro.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.nodespace.pro.pkg" visible="false">
+        <pkg-ref id="com.nodespace.pro.pkg"/>
+    </choice>
+    <pkg-ref id="com.nodespace.pro.pkg" version="${PKG_VERSION}" onConclusion="none">NodeSpace-Pro-component.pkg</pkg-ref>
+</installer-gui-script>
+DIST_XML_EOF
+
+if [ -n "${APPLE_INSTALLER_IDENTITY:-}" ]; then
+    productbuild --distribution "$DIST_XML" --package-path "$BUILD_DIR" \
+        --sign "$APPLE_INSTALLER_IDENTITY" --timestamp "$FINAL_PKG"
+else
+    echo "    (no APPLE_INSTALLER_IDENTITY — unsigned flat package)"
+    productbuild --distribution "$DIST_XML" --package-path "$BUILD_DIR" "$FINAL_PKG"
+fi
+
+# ── Notarize + staple (skipped when unsigned or SKIP_NOTARIZATION=1) ────────────
+if [ -z "${APPLE_INSTALLER_IDENTITY:-}" ] || [ "${SKIP_NOTARIZATION:-0}" = 1 ]; then
+    echo "==> Skipping notarization (unsigned or SKIP_NOTARIZATION=1)"
+else
+    echo "==> Notarizing (1-5 minutes)…"
+    xcrun notarytool submit "$FINAL_PKG" \
+        --apple-id "${APPLE_ID:?APPLE_ID must be set}" \
+        --password "${APPLE_PASSWORD:?APPLE_PASSWORD must be set}" \
+        --team-id "${APPLE_TEAM_ID:?APPLE_TEAM_ID must be set}" --wait
+    echo "==> Stapling"
+    xcrun stapler staple "$FINAL_PKG"
+    echo "==> Verifying Gatekeeper"
+    spctl --assess --type install --verbose "$FINAL_PKG" && echo "    ✓ Gatekeeper: OK"
+fi
+
+echo ""
+echo "✓ Package ready: $FINAL_PKG"

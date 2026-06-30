@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+    "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Same label as the community daemon (#210): a Pro .pkg replaces the
+         community service under this label rather than running a second daemon
+         that would fight for the SQLite lock (ADR-031: one daemon owns the DB;
+         the GUI + CLI connect to it over the socket). -->
+    <key>Label</key>
+    <string>com.nodespace.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/nodespaced-pro</string>
+    </array>
+
+    <!-- Per-tenant cloud config baked at build time (build-pro-pkg.sh substitutes
+         these placeholders for the dispatched tenant). The anon key is the
+         PUBLISHABLE key (safe to ship); the per-user JWT is NOT here — the daemon
+         resumes its session from the macOS keychain (#154 / auto-sign-in epic). -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>NODESPACED_PRO_SUPABASE_URL</key>
+        <string>__NODESPACED_PRO_SUPABASE_URL__</string>
+        <key>NODESPACED_PRO_ANON_KEY</key>
+        <string>__NODESPACED_PRO_ANON_KEY__</string>
+        <key>NODESPACED_PRO_SCHEMA</key>
+        <string>__NODESPACED_PRO_SCHEMA__</string>
+        <key>NODESPACED_PRO_COLLECTION</key>
+        <string>__NODESPACED_PRO_COLLECTION__</string>
+    </dict>
+
+    <!-- Restart the daemon automatically if it exits for any reason. -->
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Start at login; do not require the user to manually launch. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Log to the standard macOS user log directory. launchd expands ~ for
+         LaunchAgent plists. -->
+    <key>StandardOutPath</key>
+    <string>~/Library/Logs/com.nodespace/nodespaced-pro.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>~/Library/Logs/com.nodespace/nodespaced-pro.log</string>
+
+    <!-- Throttle rapid restart loops (e.g. crash on startup) to 10s. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+</dict>
+</plist>

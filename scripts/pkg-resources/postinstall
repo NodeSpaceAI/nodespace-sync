@@ -1,0 +1,74 @@
+#!/bin/bash
+# postinstall — runs as root after the Pro .pkg payload is extracted.
+#
+# Payload layout (relative to the install location /):
+#   usr/local/bin/nodespace          (CLI)
+#   usr/local/bin/nodespaced-pro     (Pro daemon)
+#   Applications/NodeSpace.app
+#   Library/LaunchAgents/com.nodespace.daemon.plist
+#
+# This script:
+#   1. Detects a community daemon already registered under the same launchd
+#      label and logs that the Pro daemon is taking it over (Pro-over-Community
+#      is an upgrade — no prompt; the inverse, Community-over-Pro, is guarded in
+#      the community installer via `nodespaced --edition`).
+#   2. Fixes ownership/permissions on the installed files.
+#   3. (Re)loads the launchd service pointing at nodespaced-pro for the user.
+
+set -euo pipefail
+
+INSTALL_PREFIX="/usr/local/bin"
+LAUNCHD_PLIST="/Library/LaunchAgents/com.nodespace.daemon.plist"
+LAUNCHD_LABEL="com.nodespace.daemon"
+COMMUNITY_DAEMON="${INSTALL_PREFIX}/nodespaced"
+PRO_DAEMON="${INSTALL_PREFIX}/nodespaced-pro"
+
+# ---------------------------------------------------------------------------
+# Community → Pro takeover notice. If a community daemon is installed, the Pro
+# service replaces it under the shared label; log the swap so it is visible.
+# ---------------------------------------------------------------------------
+if [[ -x "${COMMUNITY_DAEMON}" ]]; then
+    EXISTING_EDITION="unknown"
+    if codesign --verify --quiet "${COMMUNITY_DAEMON}" 2>/dev/null; then
+        EXISTING_EDITION="$("${COMMUNITY_DAEMON}" --edition 2>/dev/null || echo "unknown")"
+    fi
+    if [[ "${EXISTING_EDITION}" == "community" ]]; then
+        echo "NodeSpace Pro: replacing the community daemon under launchd label ${LAUNCHD_LABEL}." >&2
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Log directory for the LaunchAgent (must exist before bootstrap so the daemon
+# can write logs on first start).
+# ---------------------------------------------------------------------------
+INSTALLING_USER="${USER:-$(logname 2>/dev/null || echo "")}"
+if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
+    INSTALLING_USER_HOME=$(eval echo "~${INSTALLING_USER}" 2>/dev/null || echo "")
+    if [[ -n "${INSTALLING_USER_HOME}" && -d "${INSTALLING_USER_HOME}" ]]; then
+        mkdir -p "${INSTALLING_USER_HOME}/Library/Logs/com.nodespace"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Permissions: binaries must be executable by all users.
+# ---------------------------------------------------------------------------
+chmod 755 "${INSTALL_PREFIX}/nodespace" || true
+chmod 755 "${PRO_DAEMON}" || true
+chown root:wheel "${INSTALL_PREFIX}/nodespace" || true
+chown root:wheel "${PRO_DAEMON}" || true
+
+# ---------------------------------------------------------------------------
+# LaunchAgent: (re)load the Pro service for the installing (GUI) user. Boot out
+# any existing registration first — community or a prior Pro install — so the
+# new plist (pointing at nodespaced-pro) takes effect; only one daemon runs
+# under the label, avoiding a SQLite-lock fight (ADR-031).
+# ---------------------------------------------------------------------------
+if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
+    USER_UID=$(id -u "${INSTALLING_USER}" 2>/dev/null || echo "")
+    if [[ -n "${USER_UID}" ]]; then
+        launchctl bootout "gui/${USER_UID}/${LAUNCHD_LABEL}" 2>/dev/null || true
+        launchctl bootstrap "gui/${USER_UID}" "${LAUNCHD_PLIST}"
+    fi
+fi
+
+exit 0
