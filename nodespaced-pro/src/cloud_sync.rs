@@ -1608,9 +1608,12 @@ async fn persist_session(user_id: &str, handles: &OrchestratorHandles) {
 /// - **gained** → replay from cursor 0 so the now-visible pre-cursor rows land
 ///   (idempotent: `apply_node_upsert`'s stale-version gate skips rows already
 ///   current locally). Bounded by RLS to what the user may see.
-/// - **lost** → drop that collection's local content. The daemon does not store
-///   `member_of` edges (membership lives server-side), so locally a collection's
-///   content is its `has_child` subtree; [`drop_collection_subtree`] removes it.
+/// - **lost** → drop that collection's local content via its `has_child` subtree
+///   ([`drop_collection_subtree`]). NOTE: `member_of` edges are now replicated
+///   locally (#233, so collections are browsable), but the lost-path drop still
+///   walks only `has_child` — dropping `member_of`-grouped members on collection
+///   loss is many-to-many (a node may belong to a still-accessible collection too)
+///   and is deferred to the membership-epic lost path (#143).
 ///
 /// Best-effort: a failed fetch leaves the known set untouched and is retried next
 /// reconnect. A collection is folded into / removed from the persisted set ONLY
@@ -2129,11 +2132,13 @@ async fn adopt_cloud_person(
 /// then the collection node itself. A no-op for any id not present locally, so a
 /// collection that was never synced is harmless to "drop".
 ///
-/// Membership lives server-side (no local `member_of`), so this uses the local
-/// `has_child` tree as the collection's footprint. Caveat: a node reachable from
-/// two collections' trees would be removed with the first lost one; `has_child` is
-/// effectively a single-parent hierarchy, so that overlap is not expected in
-/// practice.
+/// Uses the local `has_child` tree as the collection's footprint. `member_of`
+/// members (now replicated locally for browsing, #233) are intentionally NOT
+/// dropped here: membership is many-to-many, so a member may also belong to a
+/// still-accessible collection — that drop is deferred to the membership-epic lost
+/// path (#143). Caveat (has_child): a node reachable from two collections' trees
+/// would be removed with the first lost one; `has_child` is effectively a
+/// single-parent hierarchy, so that overlap is not expected in practice.
 ///
 /// Returns `true` when the drop fully succeeded (including the vacuous "nothing
 /// local to drop" case), `false` if any delete errored — the caller keeps a
@@ -2354,8 +2359,52 @@ async fn apply_change(
                 }
             }
         }
-        // member_of membership lives server-side (no local edge); mentions/custom
-        // edges aren't routed here.
+        // member_of (collection membership). The desktop app resolves a
+        // collection's contents from its members' `member_of` edges, so a
+        // recipient that only got node CONTENT (NodeUpsert never carries the edge)
+        // renders every collection empty — clicking a synced collection shows
+        // nothing (#233). Reproduce the edge locally so membership is browsable.
+        //
+        // Direction: the cloud stores member_of as in_node=collection,
+        // out_node=member; core stores it reversed (source=member,
+        // target=collection — sqlite_store: "in_node = child/member, out_node =
+        // parent/collection"). So map out_node→source, in_node→target.
+        // `create_relationship` validates the target is a collection node and is
+        // idempotent (a re-pulled or self-echoed edge is a no-op); the empty
+        // edge_data takes the atomic auto-order `add_to_collection` path. This is
+        // echo-safe both ways: `pushable_edge_row` deliberately skips member_of
+        // (it's written by the atomic node insert, not as a separate edge), and
+        // the apply NodeService is `sync-service`-tagged so the emitted event is
+        // L1-dropped by the push consumer.
+        RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of" => {
+            let member = rel.out_node.clone();
+            let collection = rel.in_node.clone();
+            if let Err(e) = ns
+                .create_relationship(&member, "member_of", &collection, serde_json::json!({}))
+                .await
+            {
+                // The node replay runs to completion before this sweep, so on a
+                // full catch-up both endpoints are already present. A failure here
+                // means a live member_of edge beat its node (or its collection):
+                // hold the cursor (Ok(false)) so the next reconnect re-pulls it
+                // once the node has landed, exactly as has_child buffering does.
+                debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — deferring");
+                return Ok(false);
+            }
+        }
+        // A remote member_of DELETE (a node left / was removed from a collection
+        // elsewhere) → drop the local edge so the collection's contents match.
+        // Best-effort: a missing local edge is a no-op. Endpoints mirror the
+        // create mapping (member = out_node, collection = in_node).
+        RemoteApply::RelDelete { rel } if rel.relationship_type == "member_of" => {
+            if let Err(e) = ns
+                .delete_relationship(&rel.out_node, "member_of", &rel.in_node)
+                .await
+            {
+                debug!(member = %rel.out_node, collection = %rel.in_node, error = %e, "apply: member_of edge delete — local edge absent, skipping");
+            }
+        }
+        // mentions/custom edges aren't routed through the sync apply path.
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
     Ok(true)
@@ -3484,6 +3533,166 @@ mod tests {
 
         // Dropping a collection with nothing local is a vacuous success.
         assert!(drop_collection_subtree(&ns, "not-present").await);
+    }
+
+    /// #233: a pulled `member_of` edge must be reproduced locally so the desktop
+    /// app's collection view (which lists `get_collection_members`) shows the
+    /// member — and a `member_of` DELETE must remove it. Direction: the cloud
+    /// stores in_node=collection / out_node=member; the local edge is the reverse,
+    /// so `get_collection_members(collection)` (WHERE out_node = collection) finds it.
+    #[tokio::test]
+    async fn apply_member_of_populates_then_clears_collection() {
+        use nodespace_core::{Node, SqliteStore};
+        use nodespace_sync::pull::supabase::SupabaseRelationship;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+
+        // Both endpoints already landed (the node replay runs before the edge
+        // sweep): a "collection" node and a member text node.
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "doc".into(),
+            "text".into(),
+            "a document".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let rel = |kind: &str| -> Box<SupabaseRelationship> {
+            Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "e1",
+                    "in_node": "coll",   // cloud: in = collection
+                    "out_node": "doc",   // cloud: out = member
+                    "relationship_type": kind,
+                }))
+                .unwrap(),
+            )
+        };
+
+        // Upsert: the member shows up in the collection (the UI's exact query).
+        let applied = apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelUpsert {
+                rel: rel("member_of"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            applied,
+            "member_of upsert with both endpoints present applies"
+        );
+        // `get_related_nodes(coll, member_of, "in")` runs the identical SQL to the
+        // app's `get_collection_members` (JOIN ON in_node WHERE out_node = coll).
+        let members = ns
+            .get_related_nodes("coll", "member_of", "in")
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1, "the collection now lists its member");
+        assert_eq!(members[0].id, "doc");
+
+        // Delete: the member is removed from the collection.
+        apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelDelete {
+                rel: rel("member_of"),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            ns.get_related_nodes("coll", "member_of", "in")
+                .await
+                .unwrap()
+                .is_empty(),
+            "member_of delete clears the collection membership"
+        );
+    }
+
+    /// A `member_of` edge whose member node hasn't landed yet must defer
+    /// (`Ok(false)`) so the reconnect sweep holds its cursor and re-pulls it —
+    /// never silently drop the membership.
+    #[tokio::test]
+    async fn apply_member_of_defers_when_endpoint_missing() {
+        use nodespace_core::{Node, SqliteStore};
+        use nodespace_sync::pull::supabase::SupabaseRelationship;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+
+        // Collection present, member node NOT yet applied.
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let rel: Box<SupabaseRelationship> = Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "e1",
+                "in_node": "coll",
+                "out_node": "missing-doc",
+                "relationship_type": "member_of",
+            }))
+            .unwrap(),
+        );
+        let applied = apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelUpsert { rel },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !applied,
+            "a member_of edge whose member is absent defers (holds the cursor)"
+        );
     }
 
     /// #199 1a: when the Supabase account is already bound to a cloud PersonNode,
