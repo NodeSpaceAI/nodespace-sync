@@ -217,6 +217,16 @@ impl SyncStateManager {
         self.state.bound_person_id = Some(person_node_id.to_string());
     }
 
+    /// Clear the bound PersonNode id, returning the device to the un-provisioned
+    /// identity state (#199 S1 invariant 3 — complete sign-out). Without this a
+    /// later sign-in by a *different* user would be short-circuited by
+    /// `ensure_identity_bound`'s `bound_person_id().is_some()` guard and the device
+    /// would stay identified as the previous user's PersonNode. Caller persists via
+    /// `save`.
+    pub fn clear_bound_person_id(&mut self) {
+        self.state.bound_person_id = None;
+    }
+
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
     pub fn known_collections(&self) -> &[String] {
         &self.state.known_collections
