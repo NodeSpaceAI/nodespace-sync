@@ -203,6 +203,22 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    // Early-exit flags handled before clap parsing (which requires the normal
+    // runtime args) so the installer postinstall can query the binary cheaply
+    // without spinning up the daemon. nodespaced-pro is always the Pro edition;
+    // the community `nodespaced` returns "community" from the same flag, which is
+    // how a Community .pkg's postinstall detects (and warns before overwriting) a
+    // Pro install — and vice-versa (#210).
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.iter().any(|a| a == "--edition") {
+        println!("pro");
+        return Ok(());
+    }
+    if raw_args.iter().any(|a| a == "--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     let args = Args::parse();
     let db_path = resolve_db_path(&args)?;
     let socket_path = resolve_socket_path(&args)?;

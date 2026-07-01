@@ -1,0 +1,361 @@
+# Build + publish a signed, notarized NodeSpace **Pro** installer to GitHub
+# Releases (#210), mirroring nodespace-core's release.yml. Produces a per-tenant
+# macOS .pkg (GUI + nodespace CLI + nodespaced-pro daemon + launchd service) plus
+# the universal .zip, and uploads them to the release.
+#
+# Required ORG-level secrets (shared with nodespace-core — provision at the org so
+# both repos inherit them):
+#   APPLE_CERTIFICATE / APPLE_CERTIFICATE_PASSWORD            — Developer ID Application .p12
+#   APPLE_INSTALLER_CERTIFICATE / APPLE_INSTALLER_CERTIFICATE_PASSWORD — Developer ID Installer .p12
+#   APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID                 — notarization creds
+# Required repo/org secrets (already used by build-tenant-image.yml):
+#   SUPABASE_ACCESS_TOKEN — reads the publishable anon key baked into the build
+#   CORE_REPO_PAT         — repo-read token to check out the private nodespace-core
+#
+# Without the APPLE_* secrets the build still runs and produces an UNSIGNED .pkg
+# (build-pro-pkg.sh degrades gracefully) — signing/notarization turn on the moment
+# the org secrets are present.
+
+name: Release Pro installer
+
+on:
+  release:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      tenant:
+        description: Tenant to build (sets the schema + artifact label)
+        type: choice
+        required: true
+        default: demo
+        options:
+          - nodespace-internal
+          - deutnet
+          - demo
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-pro-${{ github.event.inputs.tenant || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-pro-pkg-macos:
+    name: Build Pro .pkg (universal macOS)
+    runs-on: macos-14 # Apple Silicon — cross-compiles x86_64 for the universal build
+    timeout-minutes: 90
+    env:
+      APPLE_SIGNING_IDENTITY: "Developer ID Application: Michael Libio (F4M5J7YNLS)"
+      APPLE_INSTALLER_IDENTITY: "Developer ID Installer: Michael Libio (F4M5J7YNLS)"
+    steps:
+      - name: Check out sync
+        uses: actions/checkout@v4
+        with:
+          path: ns/sync
+
+      - name: Check out core (private)
+        uses: actions/checkout@v4
+        with:
+          repository: NodeSpaceAI/nodespace-core
+          token: ${{ secrets.CORE_REPO_PAT }}
+          path: ns/core
+
+      - name: Resolve tenant config
+        id: cfg
+        run: |
+          tenant="${{ github.event.inputs.tenant || 'demo' }}"
+          case "$tenant" in
+            nodespace-internal) schema=tenant_nodespace_internal ;;
+            deutnet)            schema=tenant_deutnet ;;
+            demo)               schema=tenant_demo ;;
+            *) echo "::error::unknown tenant '$tenant'"; exit 1 ;;
+          esac
+          echo "schema=$schema" >> "$GITHUB_OUTPUT"
+          echo "label=$tenant" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust + Apple targets
+        # SHA-pinned (= stable as of 2026-06-29) — this job holds the signing certs
+        # + core/release secrets, so a moved tag must not run new code with them.
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ns/sync/target
+            ns/core/target
+          key: release-pro-${{ runner.os }}-${{ hashFiles('ns/sync/Cargo.lock', 'ns/core/Cargo.lock') }}
+          restore-keys: release-pro-${{ runner.os }}-
+
+      - name: Install bun
+        # SHA-pinned (= v2 as of 2026-06-29) — same secret-exposure reasoning.
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+
+      - name: Install protobuf
+        run: |
+          export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
+          brew install protobuf
+
+      - name: Download embedding model for bundling
+        env:
+          GH_TOKEN: ${{ secrets.CORE_REPO_PAT }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ns/core/packages/desktop-app/src-tauri/resources/models"
+          gh release download models-v2 --repo NodeSpaceAI/nodespace-core \
+            --pattern "nomic-embed-text-v1.5.Q8_0.gguf" \
+            --dir "$GITHUB_WORKSPACE/ns/core/packages/desktop-app/src-tauri/resources/models/"
+
+      - name: Write .env (Supabase token → publishable anon key)
+        run: |
+          umask 077
+          printf 'SUPABASE_ACCESS_TOKEN=%s\n' '${{ secrets.SUPABASE_ACCESS_TOKEN }}' \
+            > "$GITHUB_WORKSPACE/ns/.env"
+
+      # `secrets` can't be read in a step `if:` (only in `env:`/`with:`), so detect
+      # signing availability here and gate later steps on these outputs.
+      - name: Detect signing secrets
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+        run: |
+          [ -n "${APPLE_CERTIFICATE:-}" ] && echo "app=true" >> "$GITHUB_OUTPUT" || echo "app=false" >> "$GITHUB_OUTPUT"
+          [ -n "${APPLE_INSTALLER_CERTIFICATE:-}" ] && echo "installer=true" >> "$GITHUB_OUTPUT" || echo "installer=false" >> "$GITHUB_OUTPUT"
+
+      - name: Import Apple Developer certificates
+        if: steps.signing.outputs.app == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_INSTALLER_CERTIFICATE: ${{ secrets.APPLE_INSTALLER_CERTIFICATE }}
+          APPLE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_INSTALLER_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          security import "$RUNNER_TEMP/app.p12" -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
+          if [ -n "${APPLE_INSTALLER_CERTIFICATE:-}" ]; then
+            echo "$APPLE_INSTALLER_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/installer.p12"
+            security import "$RUNNER_TEMP/installer.p12" -k "$KEYCHAIN_PATH" \
+              -P "$APPLE_INSTALLER_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
+          fi
+
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "$(security list-keychains -d user | xargs)"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+      - name: Build Pro app (universal)
+        env:
+          NODESPACE_ROOT: ${{ github.workspace }}/ns
+          PRO_SCHEMA: ${{ steps.cfg.outputs.schema }}
+          PRO_COLLECTION: c0000000-0000-0000-0000-000000000001
+          BUILD_LABEL: ${{ steps.cfg.outputs.label }}
+          UNIVERSAL: "1"
+        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-pro-dmg.sh"
+
+      - name: Build Pro .pkg installer
+        env:
+          NODESPACE_ROOT: ${{ github.workspace }}/ns
+          PRO_SCHEMA: ${{ steps.cfg.outputs.schema }}
+          PRO_COLLECTION: c0000000-0000-0000-0000-000000000001
+          BUILD_LABEL: ${{ steps.cfg.outputs.label }}
+          UNIVERSAL: "1"
+          # Signing is conditional in the script: with no APPLE_* identity it
+          # produces an unsigned .pkg. Pass the notarization creds through.
+          APPLE_SIGNING_IDENTITY: ${{ steps.signing.outputs.app == 'true' && env.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_INSTALLER_IDENTITY: ${{ steps.signing.outputs.installer == 'true' && env.APPLE_INSTALLER_IDENTITY || '' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-pro-pkg.sh"
+
+      - name: Upload installer artifacts (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NodeSpace-Pro-${{ steps.cfg.outputs.label }}
+          path: |
+            ns/sync/target/pkg-output/*.pkg
+            ns/NodeSpace-${{ steps.cfg.outputs.label }}.zip
+          if-no-files-found: error
+
+      - name: Upload installer to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG=$(ls "$GITHUB_WORKSPACE"/ns/sync/target/pkg-output/*.pkg | head -1)
+          ZIP="$GITHUB_WORKSPACE/ns/NodeSpace-${{ steps.cfg.outputs.label }}.zip"
+          gh release upload "${{ github.event.release.tag_name }}" "$PKG" "$ZIP" --clobber \
+            --repo "${{ github.repository }}"
+
+  build-pro-msi-windows:
+    name: Build Pro .msi (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out sync
+        uses: actions/checkout@v4
+        with:
+          path: ns/sync
+
+      - name: Check out core (private)
+        uses: actions/checkout@v4
+        with:
+          repository: NodeSpaceAI/nodespace-core
+          token: ${{ secrets.CORE_REPO_PAT }}
+          path: ns/core
+
+      - name: Resolve tenant config
+        id: cfg
+        shell: bash
+        run: |
+          tenant="${{ github.event.inputs.tenant || 'demo' }}"
+          case "$tenant" in
+            nodespace-internal) schema=tenant_nodespace_internal ;;
+            deutnet)            schema=tenant_deutnet ;;
+            demo)               schema=tenant_demo ;;
+            *) echo "::error::unknown tenant '$tenant'"; exit 1 ;;
+          esac
+          echo "schema=$schema" >> "$GITHUB_OUTPUT"
+          echo "label=$tenant" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust + Windows target
+        # SHA-pinned (= stable as of 2026-06-29) — same secret-exposure reasoning
+        # as the macOS job.
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ns/sync/target
+            ns/core/target
+          key: release-pro-win-${{ runner.os }}-${{ hashFiles('ns/sync/Cargo.lock', 'ns/core/Cargo.lock') }}
+          restore-keys: release-pro-win-${{ runner.os }}-
+
+      - name: Install bun
+        # SHA-pinned (= v2 as of 2026-06-29).
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+
+      - name: Install protobuf
+        shell: bash
+        run: choco install protoc --yes
+
+      - name: Download embedding model for bundling
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CORE_REPO_PAT }}
+        run: |
+          mkdir -p ns/core/packages/desktop-app/src-tauri/resources/models
+          gh release download models-v2 --repo NodeSpaceAI/nodespace-core \
+            --pattern "nomic-embed-text-v1.5.Q8_0.gguf" \
+            --dir ns/core/packages/desktop-app/src-tauri/resources/models/
+
+      - name: Resolve publishable anon key
+        id: anon
+        shell: bash
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          REF=vorydxpabgkmikbhwdse
+          KEY=$(curl -s "https://api.supabase.com/v1/projects/$REF/api-keys?reveal=true" \
+            -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
+            | python -c "import sys,json;print(next((k['api_key'] for k in json.load(sys.stdin) if k['name']=='anon'),''))")
+          [ -n "$KEY" ] || { echo "::error::failed to fetch publishable anon key"; exit 1; }
+          echo "::add-mask::$KEY"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Build daemon + sidecars (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRIPLE=x86_64-pc-windows-msvc
+          BIN_DIR="ns/core/packages/desktop-app/src-tauri/binaries"
+          mkdir -p "$BIN_DIR"
+          # Pro daemon (sync) + community daemon + CLI stub (core) — all three
+          # satisfy tauri.pro.conf.json externalBin for this triple. The CLI is a
+          # stub on Windows until Named-Pipe transport lands (nodespace-core#1452).
+          ( cd ns/sync && cargo build --release -p nodespaced-pro --bin nodespaced-pro --target "$TRIPLE" )
+          cp "ns/sync/target/$TRIPLE/release/nodespaced-pro.exe" "$BIN_DIR/nodespaced-pro-$TRIPLE.exe"
+          ( cd ns/core && cargo build --release -p nodespace-daemon -p nodespace-cli --target "$TRIPLE" )
+          cp "ns/core/target/$TRIPLE/release/nodespaced.exe" "$BIN_DIR/nodespaced-$TRIPLE.exe"
+          cp "ns/core/target/$TRIPLE/release/nodespace.exe"  "$BIN_DIR/nodespace-$TRIPLE.exe"
+
+      - name: Build Pro app (.msi + .exe)
+        shell: bash
+        env:
+          NODESPACE_PRO_SUPABASE_URL: https://vorydxpabgkmikbhwdse.supabase.co
+          NODESPACE_PRO_ANON_KEY: ${{ steps.anon.outputs.key }}
+          NODESPACE_PRO_SCHEMA: ${{ steps.cfg.outputs.schema }}
+          NODESPACE_PRO_COLLECTION: c0000000-0000-0000-0000-000000000001
+        run: |
+          set -euo pipefail
+          ( cd ns/core && bun install )
+          ( cd ns/core/packages/desktop-app \
+              && bunx tauri build --target x86_64-pc-windows-msvc --config src-tauri/tauri.pro.conf.json )
+
+      - name: Collect + label installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="ns/core/target/x86_64-pc-windows-msvc/release/bundle"
+          OUT="ns/out"; mkdir -p "$OUT"
+          LABEL="${{ steps.cfg.outputs.label }}"
+          shopt -s nullglob
+          for f in "$BUNDLE"/msi/*.msi "$BUNDLE"/nsis/*.exe; do
+            ext="${f##*.}"
+            cp "$f" "$OUT/NodeSpace-Pro_${LABEL}_x64.${ext}"
+          done
+          ls -la "$OUT"
+          [ -n "$(ls -A "$OUT" 2>/dev/null)" ] || { echo "::error::no Windows installers produced"; exit 1; }
+
+      - name: Upload installer artifacts (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: NodeSpace-Pro-${{ steps.cfg.outputs.label }}-windows
+          path: ns/out/*
+          if-no-files-found: error
+
+      - name: Upload installers to release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.event.release.tag_name }}" ns/out/* --clobber \
+            --repo "${{ github.repository }}"
+
+  notify-failure:
+    name: Notify on release-build failure
+    runs-on: ubuntu-22.04
+    needs: [build-pro-pkg-macos, build-pro-msi-windows]
+    if: failure()
+    steps:
+      - name: Post a GitHub issue on failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          TAG="${{ github.event.release.tag_name || github.ref_name }}"
+          gh issue create --repo "${{ github.repository }}" \
+            --title "Pro release build failed: ${TAG}" \
+            --body "Pro installer build failed. Tag/ref: ${TAG}. Run: ${RUN_URL}. Triggered by: ${{ github.event_name }}." \
+            --label "foundation"
