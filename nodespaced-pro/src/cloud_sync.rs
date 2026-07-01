@@ -63,8 +63,9 @@ use crate::pb::{
     AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
     InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest, ListMembersRequest,
     ListMembersResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
-    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, SetMemberRequest,
-    SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
+    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, SetMemberRequest, SignOutRequest,
+    SignOutResponse, SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse,
+    WatchSyncStatusRequest,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use nodespace_sync::state::SyncStateManager;
@@ -164,6 +165,16 @@ pub struct CloudSyncSvc {
     sync_state: Arc<Mutex<SyncStateManager>>,
     status_tx: watch::Sender<SyncStatusEvent>,
     status_rx: watch::Receiver<SyncStatusEvent>,
+    /// Bumped by `SignOut` to tear down the live connection: the orchestrator
+    /// loop selects on a subscriber of this and returns to its no-token path
+    /// (#199 S6). A generation counter (not a `Notify`) so a sign-out that
+    /// lands between iterations can't leave a stray permit that would drop a
+    /// later fresh session.
+    signout_tx: watch::Sender<u64>,
+    /// Current signed-in user's email (decoded from the JWT), stamped onto every
+    /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (#199
+    /// S6). Empty when signed out.
+    user_email_tx: watch::Sender<String>,
 }
 
 impl CloudSyncSvc {
@@ -176,11 +187,14 @@ impl CloudSyncSvc {
         let init = SyncStatusEvent {
             state: PbState::Disconnected as i32,
             detail: "daemon boot — no sign-in attempt yet".into(),
+            ..Default::default()
         };
         let (status_tx, status_rx) = watch::channel(init);
         let (auth_state_tx, _auth_state_rx) = watch::channel(AuthState::ReauthRequired {
             reason: ReauthReason::NeverAuthenticated,
         });
+        let (signout_tx, _) = watch::channel(0u64);
+        let (user_email_tx, _) = watch::channel(String::new());
         Self {
             config,
             node_service,
@@ -192,6 +206,8 @@ impl CloudSyncSvc {
             sync_state,
             status_tx,
             status_rx,
+            signout_tx,
+            user_email_tx,
         }
     }
 
@@ -210,6 +226,8 @@ impl CloudSyncSvc {
             refresh_lock: self.refresh_lock.clone(),
             sync_state: self.sync_state.clone(),
             schema: self.config.schema.clone(),
+            signout_rx: self.signout_tx.subscribe(),
+            user_email_tx: self.user_email_tx.clone(),
         }
     }
 }
@@ -229,6 +247,13 @@ pub struct OrchestratorHandles {
     /// tenant-scoped `KeychainStore` without threading config through the refresh
     /// loop.
     pub schema: String,
+    /// Sign-out signal (#199 S6): the loop selects on `changed()` to tear down
+    /// the current connection when the user signs out. A fresh subscriber per
+    /// `handles()` call.
+    pub signout_rx: watch::Receiver<u64>,
+    /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
+    /// onto outgoing events (#199 S6). The loop sets it on each connect.
+    pub user_email_tx: watch::Sender<String>,
 }
 
 /// Per-user sync-state file path. Mirrors the per-user socket convention so two
@@ -372,6 +397,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     // Local-only recovered-items log for this user (core#1303 population).
     init_recovery_log(&config.user_id);
 
+    // Sign-out signal (#199 S6): the connected phase selects on this to tear the
+    // live connection down when the user signs out.
+    let mut signout_rx = handles.signout_rx.clone();
+
     const BACKOFF_BASE: Duration = Duration::from_secs(2);
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
     const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
@@ -391,6 +420,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::AuthRequired as i32,
                 detail: "no token — awaiting sign-in".into(),
+                ..Default::default()
             });
             tokio::select! {
                 _ = cancel.cancelled() => continue,
@@ -424,6 +454,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     let _ = status_tx.send(SyncStatusEvent {
                         state: PbState::AuthRequired as i32,
                         detail: "refresh failed — awaiting re-sign-in".into(),
+                        ..Default::default()
                     });
                     wait_or_cancel(&cancel, backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_CAP);
@@ -440,6 +471,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         //     socket was down (sync_seq > cursor), then build the live service. ---
         let iter_start = std::time::Instant::now();
         let jwt = token.access_token;
+        // Surface the signed-in identity for the UI ("signed in as <email>", #199
+        // S6). Decoded from the JWT so it's present on the silent-resume path where
+        // the frontend never sees an OAuth response.
+        let _ = handles
+            .user_email_tx
+            .send(jwt_email(&jwt).unwrap_or_default());
         run_reconnect_replay(&config, &jwt, &sync_service_local, &handles.sync_state).await;
         // Identity bind (#125, ADR-037): on first authenticated sync, bind the
         // local PersonNode (seeded by core#133 as auth_status:"local") to this
@@ -626,7 +663,19 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         };
 
         let _ = handles.auth_state_tx.send(AuthState::Authenticated);
-        let result = svc.run().await;
+        // Run until the service exits OR the user signs out (#199 S6). Mark the
+        // current sign-out generation seen first, then react only to a NEW bump.
+        // On sign-out the token store is already cleared, so returning here falls
+        // through the teardown below and the next iteration's Step 1 reports
+        // AUTH_REQUIRED.
+        signout_rx.borrow_and_update();
+        let result = tokio::select! {
+            r = svc.run() => r,
+            _ = signout_rx.changed() => {
+                info!("orchestrator loop: sign-out requested — tearing down live connection");
+                Ok(())
+            }
+        };
         bridge.abort();
         embedding_sweep.abort();
         embedding_pull_sweep.abort();
@@ -1805,7 +1854,11 @@ async fn reconcile_membership(
 /// Decode the `sub` (subject = Supabase user uid) claim from a JWT without
 /// verifying the signature — the token already passed GoTrue and drives RLS;
 /// we only need the uid it asserts. Returns `None` if the token is malformed.
-fn jwt_subject(jwt: &str) -> Option<String> {
+/// Decode a string claim from a JWT payload. Unverified — GoTrue already signed
+/// the token; the daemon only reads non-authoritative fields (`sub`, `email`) for
+/// identity display / binding, never for an authorization decision (RLS does that
+/// server-side against the verified token).
+fn jwt_claim(jwt: &str, key: &str) -> Option<String> {
     use base64::Engine as _;
     let payload_b64 = jwt.split('.').nth(1)?;
     // JWT payloads are base64url; GoTrue emits them unpadded, but tolerate both.
@@ -1814,10 +1867,18 @@ fn jwt_subject(jwt: &str) -> Option<String> {
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
         .ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims
-        .get("sub")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+    claims.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// The Supabase user id (`sub`) — the stable identity key for `auth_identities`.
+fn jwt_subject(jwt: &str) -> Option<String> {
+    jwt_claim(jwt, "sub")
+}
+
+/// The signed-in user's email (`email` claim), for the "signed in as <email>"
+/// affordance (#199 S6). `None` if absent or empty.
+fn jwt_email(jwt: &str) -> Option<String> {
+    jwt_claim(jwt, "email").filter(|s| !s.is_empty())
 }
 
 /// The local seed PersonNode awaiting bind: the one with `auth_status: "local"`.
@@ -2747,6 +2808,7 @@ fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {
     SyncStatusEvent {
         state: state as i32,
         detail,
+        ..Default::default()
     }
 }
 
@@ -2766,6 +2828,7 @@ impl AutoSignin {
         let _ = self.status_tx.send(SyncStatusEvent {
             state: PbState::Authenticating as i32,
             detail: "auto-signin: supabase password grant".into(),
+            ..Default::default()
         });
 
         // Two ways to obtain the JWT: a pre-injected access token (headless
@@ -2832,6 +2895,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::Authenticating as i32,
                 detail: format!("opening browser to {worker_url}"),
+                ..Default::default()
             });
 
             let pkce = Pkce {
@@ -2846,6 +2910,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                     let _ = status_tx.send(SyncStatusEvent {
                         state: PbState::Error as i32,
                         detail: format!("PKCE failed: {e}"),
+                        ..Default::default()
                     });
                     return;
                 }
@@ -2868,6 +2933,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::Connecting as i32,
                 detail: "orchestrator: connecting to Supabase".into(),
+                ..Default::default()
             });
             spawn_orchestrator(handles, node_service, config, status_tx, cancel);
         });
@@ -2964,7 +3030,17 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<WatchSyncStatusRequest>,
     ) -> Result<Response<Self::WatchSyncStatusStream>, Status> {
-        let stream = WatchStream::new(self.status_rx.clone()).map(Ok);
+        // Stamp the current signed-in email onto every event so the UI can show
+        // "signed in as <email>" (#199 S6) — the internal emitters leave it empty
+        // (they don't know the identity); this read path injects the latest value,
+        // which is set on connect and cleared on sign-out.
+        let email_rx = self.user_email_tx.subscribe();
+        let stream = WatchStream::new(self.status_rx.clone())
+            .map(move |mut ev| {
+                ev.user_email = email_rx.borrow().clone();
+                ev
+            })
+            .map(Ok);
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -3142,9 +3218,43 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             detail: "ok".into(),
         }))
     }
+
+    async fn sign_out(
+        &self,
+        _req: Request<SignOutRequest>,
+    ) -> Result<Response<SignOutResponse>, Status> {
+        // Wipe the persisted refresh token from the tenant-scoped OS keychain so a
+        // daemon restart cannot silently resume this session (#199 S6).
+        self.do_sign_out(&crate::auth::keychain::KeychainStore::new(
+            &self.config.schema,
+        ))
+        .await;
+        Ok(Response::new(SignOutResponse {}))
+    }
 }
 
 impl CloudSyncSvc {
+    /// Sign-out core (#199 S6), with the secret store injected so tests exercise it
+    /// against an in-memory store instead of the real OS keychain. Clears the
+    /// persisted refresh token, drops the in-memory token (→ the loop's Step 1
+    /// requires a fresh sign-in), clears the surfaced identity, signals the live
+    /// connection to tear down, and reflects AUTH_REQUIRED immediately.
+    async fn do_sign_out(&self, store: &dyn crate::auth::keychain::SecretStore) {
+        crate::auth::session::clear(store, &self.config.user_id);
+        self.token_store.clear().await;
+        let _ = self.user_email_tx.send(String::new());
+        self.signout_tx.send_modify(|g| *g = g.wrapping_add(1));
+        let _ = self.auth_state_tx.send(AuthState::ReauthRequired {
+            reason: ReauthReason::NeverAuthenticated,
+        });
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::AuthRequired as i32,
+            detail: "signed out".into(),
+            ..Default::default()
+        });
+        info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
+    }
+
     /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
     /// user (M5, #147), mapping the outcome to a precise gRPC status:
     /// UNAUTHENTICATED if not signed in; a transport failure → UNAVAILABLE
@@ -3318,6 +3428,8 @@ mod tests {
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             sync_state: Arc::new(Mutex::new(sync_state)),
             schema: "tenant_test".to_string(),
+            signout_rx: watch::channel(0u64).1,
+            user_email_tx: watch::channel(String::new()).0,
         };
         (handles, dir)
     }
@@ -3436,6 +3548,94 @@ mod tests {
         assert_eq!(jwt_subject("not-a-jwt"), None); // no second segment
         assert_eq!(jwt_subject("a.@@@.c"), None); // payload not base64
         assert_eq!(jwt_subject("hdr.e30.sig"), None); // payload {} has no `sub`
+    }
+
+    #[test]
+    fn jwt_email_decodes_email_claim() {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"sub":"u1","email":"mayank@nodespace.dev","role":"authenticated"}"#);
+        assert_eq!(
+            jwt_email(&format!("hdr.{payload}.sig")).as_deref(),
+            Some("mayank@nodespace.dev")
+        );
+        // No `email` claim → None (UI shows nothing rather than an empty affordance).
+        let no_email = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sub":"u1"}"#);
+        assert_eq!(jwt_email(&format!("hdr.{no_email}.sig")), None);
+        assert_eq!(jwt_email("not-a-jwt"), None);
+    }
+
+    /// #199 S6: SignOut drops the in-memory token, wipes the persisted refresh
+    /// token from the keychain (so a restart won't auto-resume), clears the
+    /// surfaced identity, signals the live connection to tear down, and reflects
+    /// AUTH_REQUIRED immediately.
+    #[tokio::test]
+    async fn sign_out_clears_session_and_signals_teardown() {
+        use crate::auth::keychain::{InMemoryStore, SecretStore};
+        use nodespace_core::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let svc = CloudSyncSvc::new(
+            make_test_config(),
+            ns,
+            Arc::new(Mutex::new(sync_state)),
+            CancellationToken::new(),
+        );
+
+        // Simulate a live session: in-memory token + surfaced identity + a persisted
+        // refresh token in the (in-memory) keychain.
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let _ = svc.user_email_tx.send("mayank@nodespace.dev".into());
+        let secret = InMemoryStore::default();
+        crate::auth::session::save(&secret, &svc.config.user_id, "rt", "http://w").unwrap();
+        assert!(
+            secret.get(&svc.config.user_id).unwrap().is_some(),
+            "precondition: session persisted"
+        );
+
+        // A teardown subscriber mirrors the orchestrator loop's select.
+        let mut signout_rx = svc.signout_tx.subscribe();
+        signout_rx.borrow_and_update();
+
+        svc.do_sign_out(&secret).await;
+
+        assert!(
+            svc.token_store.current().await.is_none(),
+            "in-memory token cleared → next Step 1 requires re-auth"
+        );
+        assert!(
+            secret.get(&svc.config.user_id).unwrap().is_none(),
+            "persisted refresh token wiped → a restart won't auto-resume"
+        );
+        assert!(
+            svc.user_email_tx.subscribe().borrow().is_empty(),
+            "surfaced email cleared → UI drops 'signed in as …'"
+        );
+        assert!(
+            signout_rx.has_changed().unwrap(),
+            "live connection signalled to tear down"
+        );
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
+        assert_eq!(svc.status_rx.borrow().detail, "signed out");
     }
 
     fn make_test_config() -> ProConfig {
