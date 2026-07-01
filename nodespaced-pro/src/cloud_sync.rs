@@ -668,6 +668,14 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // On sign-out the token store is already cleared, so returning here falls
         // through the teardown below and the next iteration's Step 1 reports
         // AUTH_REQUIRED.
+        //
+        // Accepted edge: a SignOut that lands in the connect window — after the
+        // token was fetched (Step 2) but before this borrow_and_update, a span that
+        // covers run_reconnect_replay + ensure_identity_bound (can be seconds) — is
+        // consumed here, so the current svc.run() keeps running under the
+        // already-copied JWT until it exits on its own; the cleared token store then
+        // forces the NEXT iteration to re-auth. It's the user's own session, so no
+        // data exposure — just not an instant socket teardown in that narrow window.
         signout_rx.borrow_and_update();
         let result = tokio::select! {
             r = svc.run() => r,
@@ -3242,6 +3250,19 @@ impl CloudSyncSvc {
     async fn do_sign_out(&self, store: &dyn crate::auth::keychain::SecretStore) {
         crate::auth::session::clear(store, &self.config.user_id);
         self.token_store.clear().await;
+        // Clear the local identity binding too (#199 S1 invariant 3): a complete
+        // sign-out returns the device to the un-provisioned state, so a *different*
+        // user's next sign-in re-runs the bind/adopt path instead of being
+        // short-circuited by `ensure_identity_bound`'s `bound_person_id` guard (which
+        // would otherwise leave the device identified as the previous user — the
+        // who-am-i split #199 1a fixed).
+        {
+            let mut st = self.sync_state.lock().await;
+            st.clear_bound_person_id();
+            if let Err(e) = st.save() {
+                warn!(error = %e, "SignOut: persisting cleared bound_person_id failed");
+            }
+        }
         let _ = self.user_email_tx.send(String::new());
         self.signout_tx.send_modify(|g| *g = g.wrapping_add(1));
         let _ = self.auth_state_tx.send(AuthState::ReauthRequired {
@@ -3605,6 +3626,10 @@ mod tests {
             })
             .await;
         let _ = svc.user_email_tx.send("mayank@nodespace.dev".into());
+        svc.sync_state
+            .lock()
+            .await
+            .set_bound_person_id("person-mayank");
         let secret = InMemoryStore::default();
         crate::auth::session::save(&secret, &svc.config.user_id, "rt", "http://w").unwrap();
         assert!(
@@ -3625,6 +3650,10 @@ mod tests {
         assert!(
             secret.get(&svc.config.user_id).unwrap().is_none(),
             "persisted refresh token wiped → a restart won't auto-resume"
+        );
+        assert!(
+            svc.sync_state.lock().await.bound_person_id().is_none(),
+            "bound_person_id cleared → a different user's next sign-in re-binds (S1 invariant 3)"
         );
         assert!(
             svc.user_email_tx.subscribe().borrow().is_empty(),
