@@ -61,9 +61,11 @@ use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
-    InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest, ListMembersRequest,
-    ListMembersResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
-    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, SetMemberRequest, SignOutRequest,
+    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, Invite,
+    JoinRequest, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
+    ListMembersRequest, ListMembersResponse, ListRequestsRequest, ListRequestsResponse, Member,
+    MembershipAck, MigrationProgressEvent, MigrationRequest, RemoveMemberRequest,
+    RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest, SetMemberRequest, SignOutRequest,
     SignOutResponse, SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse,
     WatchSyncStatusRequest,
 };
@@ -3227,6 +3229,94 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
+    async fn list_invites(
+        &self,
+        req: Request<ListInvitesRequest>,
+    ) -> Result<Response<ListInvitesResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "list_invites",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_invites: {e}")))?;
+        let invites = rows
+            .iter()
+            .map(|v| Invite {
+                id: str_field(v, "id"),
+                code: str_field(v, "code"),
+                email: str_field(v, "email"),
+                permission: str_field(v, "permission"),
+                expires_at: str_field(v, "expires_at"),
+            })
+            .collect();
+        Ok(Response::new(ListInvitesResponse { invites }))
+    }
+
+    async fn list_requests(
+        &self,
+        req: Request<ListRequestsRequest>,
+    ) -> Result<Response<ListRequestsResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "list_requests",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_requests: {e}")))?;
+        let requests = rows
+            .iter()
+            .map(|v| JoinRequest {
+                id: str_field(v, "id"),
+                requested_by: str_field(v, "requested_by"),
+                created_at: str_field(v, "created_at"),
+            })
+            .collect();
+        Ok(Response::new(ListRequestsResponse { requests }))
+    }
+
+    async fn revoke_invite(
+        &self,
+        req: Request<RevokeInviteRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "revoke_invite",
+            serde_json::json!({"p_invite_id": r.invite_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn get_identity(
+        &self,
+        _req: Request<GetIdentityRequest>,
+    ) -> Result<Response<GetIdentityResponse>, Status> {
+        // #238/#239 caller identity — both fields are best-effort and may be empty
+        // (bind not yet landed / signed out). The UI treats an empty
+        // person_node_id as "role unknown" and hides admin controls, so this never
+        // errors on an un-bound device. person id is the LOCAL bound pointer;
+        // email mirrors what the status stream surfaces (`user_email_tx`).
+        let person_node_id = self
+            .sync_state
+            .lock()
+            .await
+            .bound_person_id()
+            .unwrap_or_default()
+            .to_string();
+        let email = self.user_email_tx.borrow().clone();
+        Ok(Response::new(GetIdentityResponse {
+            person_node_id,
+            email,
+        }))
+    }
+
     async fn sign_out(
         &self,
         _req: Request<SignOutRequest>,
@@ -3326,6 +3416,16 @@ impl CloudSyncSvc {
     }
 }
 
+/// Pull a string field from a PostgREST JSON row, defaulting to "" when the key
+/// is absent or null (mirrors the inline pattern in `list_members`; shared by the
+/// `list_invites` / `list_requests` row mappers, S2 #239).
+fn str_field(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3343,6 +3443,48 @@ mod tests {
                 playbook_context: None,
             },
         }
+    }
+
+    // S2 #239: the list_invites / list_requests handlers map PostgREST rows into
+    // proto messages via `str_field`. Assert that mapping tolerates absent/null
+    // fields (a bearer invite has no email; an invite may never expire) so a
+    // sparse row never panics or drops the whole listing.
+    #[test]
+    fn str_field_reads_present_and_defaults_missing() {
+        let row = serde_json::json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "code": "abc",
+            "email": null,          // bearer code — no bound email
+            "permission": "modify",
+        });
+        let inv = Invite {
+            id: str_field(&row, "id"),
+            code: str_field(&row, "code"),
+            email: str_field(&row, "email"),
+            permission: str_field(&row, "permission"),
+            expires_at: str_field(&row, "expires_at"), // key absent — never expires
+        };
+        assert_eq!(inv.id, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(inv.code, "abc");
+        assert_eq!(inv.email, ""); // null → ""
+        assert_eq!(inv.permission, "modify");
+        assert_eq!(inv.expires_at, ""); // absent → ""
+    }
+
+    #[test]
+    fn join_request_row_maps_fields() {
+        let row = serde_json::json!({
+            "id": "22222222-2222-2222-2222-222222222222",
+            "requested_by": "person-alice",
+            "created_at": "2026-07-02T00:00:00Z",
+        });
+        let jr = JoinRequest {
+            id: str_field(&row, "id"),
+            requested_by: str_field(&row, "requested_by"),
+            created_at: str_field(&row, "created_at"),
+        };
+        assert_eq!(jr.requested_by, "person-alice");
+        assert_eq!(jr.created_at, "2026-07-02T00:00:00Z");
     }
 
     /// #212 sweep trigger: fire only on LOCAL node-CREATE events. Sync-applied
