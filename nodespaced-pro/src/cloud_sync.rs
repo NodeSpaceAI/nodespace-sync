@@ -2892,8 +2892,9 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let req = req.into_inner();
         let worker_url = req.worker_url.clone();
         let user_hint = req.user_hint.clone();
+        let provider = req.provider.clone();
         let attempt_id = uuid::Uuid::new_v4().to_string();
-        info!(attempt = %attempt_id, worker = %worker_url, "InitiateOAuth: starting");
+        info!(attempt = %attempt_id, worker = %worker_url, provider = %provider, "InitiateOAuth: starting");
 
         let status_tx = self.status_tx.clone();
         let node_service = self.node_service.clone();
@@ -2902,9 +2903,14 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let handles = self.handles();
 
         tokio::spawn(async move {
+            let detail = if provider.is_empty() {
+                format!("opening browser to {worker_url}")
+            } else {
+                format!("opening browser to sign in with {provider}")
+            };
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::Authenticating as i32,
-                detail: format!("opening browser to {worker_url}"),
+                detail,
                 ..Default::default()
             });
 
@@ -2912,6 +2918,9 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 worker_url: worker_url.clone(),
                 user_hint,
                 timeout: Duration::from_secs(300),
+                provider,
+                supabase_url: config.base_url.clone(),
+                anon_key: config.anon_key.clone(),
             };
             let outcome = match pkce.run().await {
                 Ok(o) => o,
