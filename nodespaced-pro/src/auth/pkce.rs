@@ -1,8 +1,7 @@
-//! OAuth PKCE client. Ported from
-//! `archive/pro-app-monday/src-tauri/src/auth.rs` — the primitives
-//! are identical (RFC 7636 S256, localhost callback listener,
-//! `/token` exchange); only the trigger surface moves from a Tauri
-//! command to the `InitiateOAuth` gRPC handler.
+//! OAuth PKCE client — a from-scratch RFC 7636 S256 implementation:
+//! it generates the code verifier/challenge, runs a localhost callback
+//! listener for the redirect, and performs the `/token` exchange. The
+//! trigger surface is the `InitiateOAuth` gRPC handler.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;

@@ -9,10 +9,8 @@ edition = "2021"
 description = "NodeSpace cloud sync service — bridges the local NodeSpace database with Supabase Cloud"
 publish = false
 
-# Pro binary will be `nodespaced-pro` per ADR-031 / issue #40 —
-# a daemon binary composing `nodespace-daemon` (upstream) with
-# `CloudSyncService`. The previous Tauri-wrapper attempt is parked
-# under `archive/pro-app-monday/` for reference.
+# Pro binary is `nodespaced-pro` per ADR-031 — a daemon binary
+# composing `nodespace-daemon` (upstream) with `CloudSyncService`.
 
 [features]
 default = []

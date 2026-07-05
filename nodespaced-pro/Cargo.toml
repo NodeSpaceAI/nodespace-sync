@@ -43,7 +43,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # CLI.
 clap = { version = "4", features = ["derive", "env"] }
 
-# PKCE primitives — ported from archive/pro-app-monday/src-tauri/src/auth.rs.
+# Crypto/HTTP primitives for the from-scratch PKCE S256 client (src/auth/pkce.rs).
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"

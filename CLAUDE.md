@@ -38,11 +38,11 @@ nodespaced (Daemon)
 └── SyncService (THIS REPO)
     ├── CloudSyncService (Tokio task)
     ├── OAuth PKCE + session management
-    ├── LIVE SELECT bridge (cloud → local)
-    ├── Domain event consumer (local → cloud)
+    ├── Supabase Realtime bridge (cloud → local)
+    ├── Domain event consumer (local → cloud, PostgREST push)
     ├── Echo prevention (origin tag + version)
     ├── Conflict resolution coordination (OCC + LWW)
-    └── access_tags bulk stamping
+    └── membership reconcile + local-wipe on access loss
 ```
 
 ### Repository Relationships
@@ -54,24 +54,26 @@ nodespace-core (FSL)                      nodespace-sync (this repo)
 ├── All node types, schemas, behaviors    ├── Depends on nodespace-core (git dep)
 ├── Domain event system (broadcast)       ├── CloudSyncService (Tokio task)
 ├── NodeService, MCP, Embeddings          ├── Cloud auth (OAuth PKCE + session mgmt)
-├── Daemon binary (nodespaced)            ├── LIVE SELECT bridge
+├── Daemon binary (nodespaced)            ├── Supabase Realtime bridge
 └── Builds community edition              ├── Echo prevention, conflict resolution
-                                          ├── access_tags bulk stamping
+                                          ├── Membership reconcile + local wipe
                                           └── Extends daemon with sync capabilities
 
                                           nodespace-cloud (separate private repo)
                                           ├── Cloudflare Workers (auth, provisioning)
                                           ├── Stripe billing + webhooks
-                                          └── SurrealDB Cloud namespace management
+                                          └── Supabase Postgres tenant provisioning
 ```
 
-**Dependency direction:** `nodespace-sync` depends on `nodespace-core` via git tag. The public repo has ZERO references to this private repo.
+**Dependency direction:** `nodespace-sync` depends on `nodespace-core` via a pinned git rev. The public repo has ZERO references to this private repo.
 
 ```toml
 # nodespace-sync/Cargo.toml
 [dependencies]
-nodespace-core = { git = "ssh://git@github.com/NodeSpaceAI/nodespace-core.git", tag = "v0.1.0" }
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "<commit-sha>" }
 ```
+
+The HTTPS form works anonymously (no SSH auth needed in CI); pin a `rev` so builds are reproducible.
 
 ### Integration Surface with nodespace-core
 
@@ -121,21 +123,31 @@ If you start implementation work without completing the startup sequence:
 
 ## Architecture Documentation
 
-All architecture decisions and specifications live in `nodespace-docs` (sibling directory). Key documents:
+All architecture decisions and specifications live in `nodespace-docs` (sibling directory) — not in this repo. Start here:
 
 | Document | When to Read |
 |----------|-------------|
 | [`architecture/cloud-sync.md`](../nodespace-docs/architecture/cloud-sync.md) | Before any sync implementation work |
 | [`architecture/cloud-sync-error-handling.md`](../nodespace-docs/architecture/cloud-sync-error-handling.md) | When implementing error handling |
-| [`architecture/daemon-cli-overview.md`](../nodespace-docs/architecture/daemon-cli-overview.md) | For daemon process model and lifecycle |
-| [`architecture/daemon-cli-protocol.md`](../nodespace-docs/architecture/daemon-cli-protocol.md) | For gRPC protocol design |
-| [`decisions/025-cloud-sync-architecture.md`](../nodespace-docs/decisions/025-cloud-sync-architecture.md) | Stamped ACL, SurrealDB Cloud, feature boundaries |
-| [`decisions/026-write-flow-conflict-resolution.md`](../nodespace-docs/decisions/026-write-flow-conflict-resolution.md) | OCC + LWW conflict resolution |
-| [`decisions/027-local-first-sync-service.md`](../nodespace-docs/decisions/027-local-first-sync-service.md) | Local-first write path, echo prevention |
-| [`decisions/028-open-core-repo-separation.md`](../nodespace-docs/decisions/028-open-core-repo-separation.md) | Repo structure, dependency direction |
-| [`decisions/031-daemon-client-architecture.md`](../nodespace-docs/decisions/031-daemon-client-architecture.md) | Daemon process model (latest architecture) |
+| [`architecture/pro-auth-identity-model.md`](../nodespace-docs/architecture/pro-auth-identity-model.md) | Auto-sign-in identity, keychain token, bind invariants |
+| [`architecture/tenant-database-schema.md`](../nodespace-docs/architecture/tenant-database-schema.md) | Per-tenant Postgres schema, RLS, access functions |
+| [`architecture/daemon-cli-overview.md`](../nodespace-docs/architecture/daemon-cli-overview.md) | Daemon process model and lifecycle |
+| [`architecture/daemon-cli-protocol.md`](../nodespace-docs/architecture/daemon-cli-protocol.md) | gRPC protocol design |
+| [`operations/cloud-operations.md`](../nodespace-docs/operations/cloud-operations.md) | Cloudflare + Supabase account/credential/secret runbook |
+| [`development/pro-sync-runbooks.md`](../nodespace-docs/development/pro-sync-runbooks.md) | Two-device / two-window / membership-UI demo runbooks |
+
+Key ADRs: 025 (cloud-sync architecture), 026 (write-flow conflict resolution), 027 (local-first sync service), 031 (daemon-client architecture), 036 (Supabase Postgres cloud-sync backend), 037 (collection access model), 039 (open-core repo separation), 050 (provisioning-credential scoping).
 
 **Do not infer architecture from code comments — they may be stale. Always check the docs.**
+
+## Documentation Location (STRICT)
+
+This repo carries **only** a root `CLAUDE.md` and a root `README.md` for documentation. Everything else lives in `nodespace-docs`.
+
+- ❌ No `docs/` tree, no nested `README.md` files, no other `.md` documentation anywhere in this repo.
+- ❌ No GitHub issue/ticket numbers in `CLAUDE.md`, `README.md`, or any code comment. Describe the thing directly; reference decisions by ADR number/title, not by ticket.
+- ✅ New architecture, specs, runbooks, and decisions go into `nodespace-docs` — add or edit a page there and link to it from here.
+- `.claude/` tooling (skills, commands, settings) is not documentation and stays in this repo.
 
 ## Development Standards
 
@@ -197,7 +209,7 @@ cargo fmt
 #### Feature Branches
 
 - Branch naming: `feature/issue-<number>-brief-description`
-- Link commits to issues: `git commit -m "Add echo prevention layer (closes #4)"`
+- Link commits to issues: `git commit -m "Add echo prevention layer (closes #<issue>)"`
 
 #### AI Attribution Rule
 
@@ -240,7 +252,7 @@ Push WIP commits immediately so the next session can pull them.
 
 ## Autonomous Agent Workflow
 
-NodeSpace Sync uses a **semi-autonomous** workflow on the same infrastructure as ShipFarmy: engineers open issues on the NodeSpace project board (`#2`), Claude agents pick them up, implement them, and drive them through review and merge.
+NodeSpace Sync uses a **semi-autonomous** workflow on the same infrastructure as ShipFarmy: engineers open issues on the NodeSpace project board, Claude agents pick them up, implement them, and drive them through review and merge.
 
 - **Adam the Reviewer** (`adam-deutnet`) — runs every 15 minutes, reviews PRs via `/pragmatic-code-review`, posts findings to GitHub, and issues a binary APPROVE / REQUEST CHANGES verdict.
 - **Eva the Implementor** (`eva-deutnet`) — runs every 30 minutes, handles auto-merge, conflict resolution, CI fixes, review-feedback addressing, WIP resume, and new-issue implementation.
@@ -260,7 +272,7 @@ Eva handles merging, conflict resolution, and new issue implementation autonomou
 | **P0.7** | Non-approved PR with actionable CI failure | Fix CI and push (do NOT merge — reviewer takes over once CI is green) |
 | **P1**   | PR with `CHANGES_REQUESTED` review newer than the latest commit | Address feedback via `/address-review` |
 | **P1.5** | Orphaned feature branch with no PR | Resume interrupted work from the latest WIP commit |
-| **P2**   | Todo issue assigned to `eva-deutnet` on project #2 | Implement new issue with incremental WIP commits |
+| **P2**   | Todo issue assigned to `eva-deutnet` on the project board | Implement new issue with incremental WIP commits |
 
 **Key rules:**
 - A PR is **only** merged when it has an `APPROVED` review, all CI checks pass, and there are no merge conflicts.
@@ -280,7 +292,7 @@ Because a single run is bounded, long-running work (P1.5 resume, P2 new-issue im
 - If Eva is killed mid-flow, the next cycle's **P1.5** path finds the orphaned remote branch with no PR and resumes from the "Remaining Work" section of the latest WIP commit.
 
 **After a timeout kill, the script recovers automatically:**
-1. Scans for "In Progress" issues assigned to `eva-deutnet` on project #2 with no open PR.
+1. Scans for "In Progress" issues assigned to `eva-deutnet` on the project board with no open PR.
 2. If a remote branch exists but no PR → leaves it for P1.5 to resume next cycle.
 3. If no branch was pushed → moves the issue back to "Todo" on the project board.
 4. Tracks timeout strikes per issue in `/tmp/nodespace-sync-implementor-timeouts/`.
@@ -364,11 +376,11 @@ nodespace-sync/
 │   ├── sync_service.rs           # CloudSyncService (main Tokio task)
 │   ├── auth/                     # OAuth PKCE, token refresh, session management
 │   ├── push/                     # Local → cloud push path (domain event consumer)
-│   ├── pull/                     # Cloud → local pull path (LIVE SELECT bridge)
+│   ├── pull/                     # Cloud → local pull path (Supabase Realtime bridge)
 │   ├── echo/                     # Echo prevention (origin tagging + version cache)
 │   ├── conflict/                 # Conflict detection and LWW resolution
 │   ├── reconnect/                # 5-phase reconnect flow
-│   ├── migration/                # Core → Pro migration (access_tags stamping)
+│   ├── migration/                # Core → Pro migration (membership stamping)
 │   └── state/                    # Sync state persistence (cursors, version maps)
 ├── tests/                        # Integration tests
 ├── Cargo.toml                    # Dependencies (includes nodespace-core git dep)
