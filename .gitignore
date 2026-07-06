@@ -12,6 +12,7 @@ Cargo.lock
 # Environment / secrets
 .env
 .env.*
+!.env.example
 
 # `surreal sql` REPL history (written to cwd by default; can balloon when piping
 # large payloads through the CLI). Safe to delete anytime.

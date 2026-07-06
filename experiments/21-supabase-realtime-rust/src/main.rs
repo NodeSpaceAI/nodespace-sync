@@ -9,8 +9,13 @@
 /// experiment is purely about the Rust client protocol.
 ///
 /// Usage:
-///   Set env vars (see .env at nodespace-sync repo root):
-///     SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_KEY
+///   Set env vars (see .env at nodespace-sync repo root): SUPABASE_URL, SUPABASE_ANON_KEY.
+///   Seed the service-role key into the OS keychain once (never stored on disk).
+///   Fetch the key with SUPABASE_ACCESS_TOKEN (see nodespace-docs
+///   operations/cloud-operations.md §3a) — `supabase projects api-keys
+///   --project-ref vorydxpabgkmikbhwdse` prints it — then:
+///     security add-generic-password -s nodespace.dev-tools -a supabase-service-role \
+///       -w '<service-role key>' -U
 ///   Run:
 ///     cargo run --bin realtime-client
 ///     (from experiments/21-supabase-realtime-rust/)
@@ -80,8 +85,14 @@ async fn main() -> Result<()> {
 
     let supabase_url = std::env::var("SUPABASE_URL").context("SUPABASE_URL not set")?;
     let anon_key = std::env::var("SUPABASE_ANON_KEY").context("SUPABASE_ANON_KEY not set")?;
-    let service_key =
-        std::env::var("SUPABASE_SERVICE_KEY").context("SUPABASE_SERVICE_KEY not set")?;
+    let service_key = keyring::Entry::new("nodespace.dev-tools", "supabase-service-role")
+        .context("open keychain entry")?
+        .get_password()
+        .context(
+            "supabase-service-role not found in keychain; seed it with:\n  \
+             security add-generic-password -s nodespace.dev-tools -a supabase-service-role \
+             -w '<service-role key>' -U",
+        )?;
 
     let http = HttpClient::builder()
         .timeout(Duration::from_secs(15))

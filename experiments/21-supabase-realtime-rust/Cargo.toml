@@ -21,3 +21,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", features = ["rustls-tls", "json"] }
 dotenvy = "0.15"
 futures-util = "0.3"
+
+# OS keychain for the Supabase service-role key (dev-tools scope, see
+# nodespaced-pro/src/auth/keychain.rs `KeychainStore::global`). Per-OS backend
+# selection mirrors nodespaced-pro's Cargo.toml.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
