@@ -35,6 +35,7 @@ use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch, Mutex};
 
+use crate::error::NodeSyncState;
 use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -183,6 +184,13 @@ async fn record_pushed(
     }
 }
 
+/// Has this node landed a confirmed push before? `None` (no sync-state entry)
+/// and a fresh `NodeSyncState::new` (still at its `last_synced_cloud_version ==
+/// 0` default) both mean "never synced" — a create-race, not a delete.
+fn node_has_prior_sync(entry: Option<&NodeSyncState>) -> bool {
+    entry.is_some_and(|n| n.last_synced_cloud_version > 0)
+}
+
 /// Domain-event → PostgREST push consumer. One per running sync session.
 pub struct SupabasePushConsumer<F, Fut> {
     rx: broadcast::Receiver<EventEnvelope>,
@@ -238,6 +246,20 @@ where
     /// sweep treats this node as already synced. Delegates to [`record_pushed`].
     async fn mark_pushed(&self, node_id: &str, cloud_version: i64) {
         record_pushed(&self.sync_state, node_id, cloud_version).await;
+    }
+
+    /// Has `node_id` ever landed a confirmed push? Drives the hard-delete-vs
+    /// create-race disambiguation in `resolve_update_conflict`: a node with no
+    /// sync-state entry (or one still at its fresh `last_synced_cloud_version ==
+    /// 0` default) has never synced, so an absent cloud row is a create-race, not
+    /// a delete. No sync-state handle (tests / a session without one) can't
+    /// distinguish the two, so it defaults to "not previously synced" — the
+    /// pre-existing re-insert behavior.
+    async fn previously_synced(&self, node_id: &str) -> bool {
+        let Some(state) = &self.sync_state else {
+            return false;
+        };
+        node_has_prior_sync(state.lock().await.get_node_state(node_id))
     }
 
     /// The acting user's current access-token JWT, read fresh from the bus so
@@ -385,15 +407,24 @@ where
         let cloud = match self.writer.probe_node(&self.token(), id).await {
             Ok(Some(p)) => p,
             Ok(None) => {
-                // Cloud row ABSENT on an UPDATE. The dominant cause is the
-                // create-race: the node was created and then typed into fast, so
-                // its local version bumped past 1 before its create event was
-                // pushed — build_fetch then read version>1, took the UPDATE path,
-                // and the node was never inserted at all (so typing into a freshly
-                // created line never syncs). Recover by inserting it now (atomic
-                // node + member_of). A genuine cloud deletion also lands here;
-                // re-inserting our live local node is the right call until T18's
-                // Recovered-Items surface can distinguish the two.
+                // Cloud row ABSENT on an UPDATE. Two situations land here and must
+                // be told apart (ADR-042 delete-wins):
+                //
+                // - create-race: the node was created and then typed into fast, so
+                //   its local version bumped past 1 before its create event was
+                //   pushed — build_fetch then read version>1, took the UPDATE path,
+                //   and the node was never inserted at all. It has no prior
+                //   successful sync recorded, so re-inserting is correct.
+                // - genuine cloud hard-delete: the node WAS previously synced (sync
+                //   state remembers a `last_synced_cloud_version > 0`) and the row is
+                //   now gone. Re-inserting here would resurrect a node the delete
+                //   path meant to keep dead, so route the local edit to Recovered
+                //   Items instead (T18) — same outcome as the soft-delete tombstone
+                //   branch below.
+                if self.previously_synced(id).await {
+                    warn!(node_id = id, "supabase push conflict: cloud row hard-deleted after a prior sync — local edit to Recovered Items (T18)");
+                    return;
+                }
                 if let Some(collection) = push.collection_id.as_deref() {
                     match self
                         .writer
@@ -740,6 +771,55 @@ mod tests {
 
     fn ts(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).expect("valid ts")
+    }
+
+    /// #252: the absent-cloud-row branch must tell a never-synced (create-race)
+    /// node apart from one that landed a confirmed push and was later
+    /// hard-deleted in the cloud — only the latter should skip the re-insert.
+    #[test]
+    fn node_has_prior_sync_distinguishes_create_race_from_hard_delete() {
+        // No sync-state entry at all: never synced (create-race).
+        assert!(!node_has_prior_sync(None));
+
+        // A fresh entry (e.g. from `mark_pending_confirmation` before the ack
+        // ever landed) still reads as never-synced — `last_synced_cloud_version`
+        // stays at its `0` default until a push is actually confirmed.
+        let fresh = NodeSyncState::new("n1");
+        assert!(!node_has_prior_sync(Some(&fresh)));
+
+        // A node with a confirmed synced version has synced before — an absent
+        // cloud row now means hard-delete, not create-race.
+        let mut synced = NodeSyncState::new("n1");
+        synced.last_synced_cloud_version = 3;
+        assert!(node_has_prior_sync(Some(&synced)));
+    }
+
+    /// #252: `previously_synced` reads the same signal through the real
+    /// `SyncStateManager`/`mark_synced` path (not just the constructed struct
+    /// above), and a `None` state handle (tests / no-state session) degrades to
+    /// "not previously synced" — the pre-existing re-insert behavior.
+    #[tokio::test]
+    async fn previously_synced_reads_through_sync_state_manager() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+
+        // Never synced: no entry yet.
+        assert!(!node_has_prior_sync(
+            state.lock().await.get_node_state("n1")
+        ));
+
+        // After a confirmed push, the node reads as previously synced.
+        state.lock().await.mark_synced("n1", 5);
+        assert!(node_has_prior_sync(state.lock().await.get_node_state("n1")));
+
+        // A create-race node (never pushed) is unaffected by another node's state.
+        assert!(!node_has_prior_sync(
+            state.lock().await.get_node_state("n2")
+        ));
     }
 
     /// The conflict-resolution decision the `NotApplied` UPDATE path runs:
