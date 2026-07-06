@@ -13,6 +13,78 @@
 //! See `cloud-sync.md § Conflict Resolution` and ADR-026 for full rationale.
 
 use chrono::{DateTime, Utc};
+use moka::sync::Cache;
+use std::time::Duration;
+
+/// TTL for [`CloudTimeCache`] entries. Bounded to the same order as the echo
+/// cache ([`crate::echo`]) — a commit timestamp is only needed to disambiguate
+/// a conflict that surfaces shortly after the write it describes, not as a
+/// durable history.
+const CLOUD_TIME_TTL: Duration = Duration::from_secs(300);
+
+/// Bound on tracked node ids, mirroring the echo cache's sizing rationale.
+const CLOUD_TIME_MAX_CAPACITY: u64 = 10_000;
+
+/// Caches the Postgres-assigned commit timestamp for the most recent Realtime
+/// change observed per node, so the push-side conflict resolver can use it as
+/// the authoritative cloud time instead of the replicated client `modified_at`
+/// (ADR-026 amendment; NodeSpaceAI/nodespace-sync#257).
+///
+/// The pull apply loop ([`crate::pull::supabase::SupabaseApplyLoop`]) records
+/// an entry from `commit_timestamp` on every applied node change (INSERT,
+/// UPDATE, DELETE). The push-side conflict path
+/// ([`crate::push::supabase::SupabasePushConsumer`]) looks the id up when an
+/// OCC `UPDATE` misses, and uses the cached time in place of `cloud.modified_at`
+/// when present.
+///
+/// A miss (no Realtime event observed yet for this node, or an expired entry)
+/// falls back to the replicated `modified_at` — see `resolve_update_conflict`.
+/// This residual reliance on the client clock is bounded to nodes that have
+/// never round-tripped through Realtime since this cache was warmed; the
+/// window narrows to zero once every synced node has received at least one
+/// commit-timestamped event.
+#[derive(Clone)]
+pub struct CloudTimeCache {
+    inner: Cache<String, DateTime<Utc>>,
+}
+
+impl CloudTimeCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Cache::builder()
+                .time_to_live(CLOUD_TIME_TTL)
+                .max_capacity(CLOUD_TIME_MAX_CAPACITY)
+                .build(),
+        }
+    }
+
+    /// Record the server commit timestamp observed for `node_id`. A no-op if a
+    /// newer timestamp is already cached: Realtime delivers `postgres_changes`
+    /// for a given row in commit order (Postgres's WAL is a single ordered
+    /// stream per logical-replication slot), so an out-of-order call here would
+    /// mean a redelivery or reordering upstream — guard against regressing the
+    /// cache rather than trusting that invariant silently.
+    pub fn record(&self, node_id: &str, commit_timestamp: DateTime<Utc>) {
+        if self
+            .inner
+            .get(node_id)
+            .is_none_or(|existing| commit_timestamp > existing)
+        {
+            self.inner.insert(node_id.to_string(), commit_timestamp);
+        }
+    }
+
+    /// The most recently observed commit timestamp for `node_id`, if any.
+    pub fn get(&self, node_id: &str) -> Option<DateTime<Utc>> {
+        self.inner.get(node_id)
+    }
+}
+
+impl Default for CloudTimeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Minimal node state needed for conflict comparison.
 ///
@@ -178,6 +250,24 @@ impl ConflictResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_time_cache_ignores_out_of_order_record() {
+        let cache = CloudTimeCache::new();
+        let earlier = DateTime::from_timestamp(1000, 0).unwrap();
+        let later = DateTime::from_timestamp(2000, 0).unwrap();
+
+        cache.record("n1", later);
+        // An out-of-order/redelivered older commit_timestamp must not regress
+        // the cache — the resolver always sees the most recent one observed.
+        cache.record("n1", earlier);
+        assert_eq!(cache.get("n1"), Some(later));
+
+        // A genuinely newer timestamp still overwrites.
+        let newest = DateTime::from_timestamp(3000, 0).unwrap();
+        cache.record("n1", newest);
+        assert_eq!(cache.get("n1"), Some(newest));
+    }
 
     fn node(id: &str, version: u64, parent: Option<&str>, deleted: bool) -> NodeVersionInfo {
         NodeVersionInfo {

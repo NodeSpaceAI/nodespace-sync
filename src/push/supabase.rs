@@ -40,7 +40,7 @@ use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::conflict::{ConflictResolver, NodeVersionInfo, ResolutionOutcome};
+use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
 
@@ -48,13 +48,13 @@ use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
 ///
 /// `modified_at` is the true-LWW tie-break key and `parent_id` drives
 /// structural-conflict detection (#114) — both are real values threaded from the
-/// local node (push side) and the cloud probe (`probe_node`). The comparison is
-/// only meaningful because the push path replicates the writer's `modified_at`
-/// into the row, so an UPDATE advances the cloud column to the originating edit
-/// time (a conflict always implies a prior UPDATE, so it never compares against a
-/// frozen insert-time value). `content` is unused by `detect`/`resolve` so it
-/// stays empty; `is_deleted` is always `false` here — a cloud hard-delete surfaces
-/// as a `probe_node` `None`, handled before this is called.
+/// local node (push side) and the cloud probe (`probe_node`). For the cloud side,
+/// callers should prefer a [`CloudTimeCache`] hit (the Postgres commit timestamp,
+/// immune to the writer's own clock skew, #257) and only fall back to the
+/// replicated `modified_at` column when no Realtime event has been observed for
+/// the node yet. `content` is unused by `detect`/`resolve` so it stays empty;
+/// `is_deleted` is always `false` here — a cloud hard-delete surfaces as a
+/// `probe_node` `None`, handled before this is called.
 fn conflict_info(
     id: &str,
     version: i64,
@@ -70,6 +70,22 @@ fn conflict_info(
         is_deleted,
         parent_id,
     }
+}
+
+/// The authoritative cloud time for the LWW tie-break (#257): a [`CloudTimeCache`]
+/// hit (the Postgres commit timestamp, server-assigned and therefore immune to
+/// either writer's own clock skew) wins over `fallback_modified_at` — the
+/// replicated `modified_at` probed from the row, i.e. the writer's own local
+/// clock at push time. The fallback is used only when no Realtime event has
+/// been observed for this node yet (e.g. immediately after a fresh reconnect,
+/// before its first commit-timestamped event arrives). See ADR-026 amendment
+/// for the residual-skew rationale.
+fn authoritative_cloud_time(
+    cache: &CloudTimeCache,
+    node_id: &str,
+    fallback_modified_at: DateTime<Utc>,
+) -> DateTime<Utc> {
+    cache.get(node_id).unwrap_or(fallback_modified_at)
 }
 
 /// What the orchestrator resolves a `node_id` into so the consumer can push it.
@@ -195,6 +211,9 @@ fn node_has_prior_sync(entry: Option<&NodeSyncState>) -> bool {
 pub struct SupabasePushConsumer<F, Fut> {
     rx: broadcast::Receiver<EventEnvelope>,
     echo: Arc<EchoGuard>,
+    /// Server commit-timestamp cache (#257), authoritative over the replicated
+    /// client `modified_at` for the LWW tie-break — see `resolve_update_conflict`.
+    cloud_time: Arc<CloudTimeCache>,
     writer: PostgrestWriter,
     /// Live source of the acting user's access-token JWT. Every write reads the
     /// current value so a mid-session refresh (T9, [`crate::auth::refresh`])
@@ -224,6 +243,7 @@ where
     pub fn new(
         rx: broadcast::Receiver<EventEnvelope>,
         echo: Arc<EchoGuard>,
+        cloud_time: Arc<CloudTimeCache>,
         writer: PostgrestWriter,
         token_rx: watch::Receiver<String>,
         fetch: F,
@@ -233,6 +253,7 @@ where
         Self {
             rx,
             echo,
+            cloud_time,
             writer,
             token_rx,
             fetch,
@@ -466,10 +487,11 @@ where
             false, // a local push is never a delete
             push.local_parent_id.clone(),
         );
+        let cloud_modified_at = authoritative_cloud_time(&self.cloud_time, id, cloud.modified_at);
         let cloud_info = conflict_info(
             id,
             cloud.version,
-            cloud.modified_at,
+            cloud_modified_at,
             cloud.is_deleted, // tombstone → DeleteConflict (cloud-delete wins)
             cloud.parent_id.clone(),
         );
@@ -859,6 +881,61 @@ mod tests {
             ConflictResolver::detect_and_resolve(&local_edit, &cloud_tombstone, 1),
             ResolutionOutcome::MoveToRecoveredItems { .. }
         ));
+    }
+
+    /// #257: a [`CloudTimeCache`] hit overrides the probed `modified_at` for the
+    /// LWW comparison; a miss falls back to it unchanged.
+    #[test]
+    fn authoritative_cloud_time_prefers_cache_over_probed_value() {
+        let cache = CloudTimeCache::new();
+        let probed = ts(1000);
+
+        // No Realtime event observed yet for this node → fall back to probed.
+        assert_eq!(authoritative_cloud_time(&cache, "n1", probed), probed);
+
+        // A commit timestamp has been observed → it wins, even though it differs
+        // from (and in this case predates) the probed replicated value.
+        let commit_ts = ts(2000);
+        cache.record("n1", commit_ts);
+        assert_eq!(authoritative_cloud_time(&cache, "n1", probed), commit_ts);
+
+        // A different node id is unaffected by n1's cache entry.
+        assert_eq!(authoritative_cloud_time(&cache, "n2", probed), probed);
+    }
+
+    /// Acceptance criterion (#257): two writers with skewed wall clocks edit the
+    /// same node. Device A's clock runs fast (its `modified_at` claims it wrote
+    /// *after* B), but B's edit actually reached the server later, so the
+    /// Postgres commit timestamp observed via Realtime for B's write is the newer
+    /// one. Under the server-timestamp rule the genuinely later edit (B, the
+    /// local side here) wins the tie-break, reversing what the raw
+    /// `modified_at` comparison would have decided.
+    #[test]
+    fn skewed_writers_later_actual_edit_wins_under_server_timestamp_rule() {
+        // A's replicated modified_at (fast clock): claims writer A edited at t=5000.
+        let cloud_probed_modified_at = ts(5000);
+        // B's local write: wall clock (slow) stamps this edit at only t=3000, even
+        // though — per the server's own commit timestamp below — it landed AFTER
+        // A's write.
+        let local = conflict_info("n1", 3, ts(3000), false, None);
+        // Raw modified_at comparison alone would pick cloud (5000 > 3000) — the bug.
+        let cloud_naive = conflict_info("n1", 4, cloud_probed_modified_at, false, None);
+        assert!(matches!(
+            ConflictResolver::detect_and_resolve(&local, &cloud_naive, 2),
+            ResolutionOutcome::MoveToRecoveredItems { .. }
+        ));
+
+        // The server's commit timestamp for A's write (t=2000) is authoritative
+        // and, unlike the clients' clocks, is not skewed — it shows A's write
+        // actually landed BEFORE B's (t=3000), so B's edit should win.
+        let cache = CloudTimeCache::new();
+        cache.record("n1", ts(2000));
+        let cloud_time = authoritative_cloud_time(&cache, "n1", cloud_probed_modified_at);
+        let cloud_corrected = conflict_info("n1", 4, cloud_time, false, None);
+        assert_eq!(
+            ConflictResolver::detect_and_resolve(&local, &cloud_corrected, 2),
+            ResolutionOutcome::PushMerged { target_version: 4 }
+        );
     }
 
     #[test]

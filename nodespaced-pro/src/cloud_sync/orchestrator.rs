@@ -12,6 +12,7 @@ use anyhow::{anyhow, Context};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
 use nodespace_sync::auth::supabase::sign_in_password;
+use nodespace_sync::conflict::CloudTimeCache;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::push::{
     is_migratable_id, push_children_edges, push_node, NodePushOutcome,
@@ -52,12 +53,17 @@ pub fn spawn_orchestrator(
     // suppresses the resulting domain event from being re-pushed.
     let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
     let echo = Arc::new(EchoGuard::new());
+    // Lives for the whole orchestrator lifetime (not per-reconnect-iteration), so a
+    // reconnect doesn't drop previously-observed commit timestamps right when the
+    // conflict path needs them most (#257).
+    let cloud_time = Arc::new(CloudTimeCache::new());
 
     tokio::spawn(run_orchestrator_loop(OrchestratorContext {
         handles,
         node_service,
         sync_service_local,
         echo,
+        cloud_time,
         config,
         status_tx,
         cancel,
@@ -69,6 +75,7 @@ struct OrchestratorContext {
     node_service: Arc<NodeService>,
     sync_service_local: Arc<NodeService>,
     echo: Arc<EchoGuard>,
+    cloud_time: Arc<CloudTimeCache>,
     config: ProConfig,
     status_tx: watch::Sender<SyncStatusEvent>,
     cancel: CancellationToken,
@@ -80,6 +87,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         node_service,
         sync_service_local,
         echo,
+        cloud_time,
         config,
         status_tx,
         cancel,
@@ -215,6 +223,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             realtime,
             postgrest,
             echo: echo.clone(),
+            cloud_time: cloud_time.clone(),
             domain_events,
             fetch,
             apply,
