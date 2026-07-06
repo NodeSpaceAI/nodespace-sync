@@ -1,0 +1,817 @@
+//! `CloudSyncService` gRPC adapter: the tonic trait impl on [`CloudSyncSvc`],
+//! plus the small status/proto mapping helpers it uses.
+//!
+//! Owns the `watch::Sender<SyncStatusEvent>` driving the `WatchSyncStatus`
+//! stream. `InitiateOAuth` runs the PKCE flow (token brokered by the cloud
+//! Worker — T13 wires it to Supabase Auth), stores the resulting JWT, and hands
+//! off to [`spawn_orchestrator`], which builds a
+//! [`nodespace_sync::SupabaseSyncService`] on that JWT and bridges its status
+//! into the gRPC-facing watch channel.
+//!
+//! The boot path (`--auto-signin`) signs in via the Supabase Auth password grant
+//! ([`nodespace_sync::auth::supabase::sign_in_password`]) and calls
+//! [`spawn_orchestrator`] directly, so the daemon can come up with sync already
+//! running for the two-daemon smoke that has no browser.
+
+use std::time::Duration;
+
+use anyhow::anyhow;
+use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
+use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
+use nodespace_sync::SyncStatus;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::WatchStream;
+use tokio_stream::StreamExt;
+use tonic::{Request, Response, Status};
+use tracing::{error, info, warn};
+
+use crate::auth::{refresh_if_due, Pkce, RefreshConfig, RefreshOutcome, TokenEntry};
+use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
+use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
+use crate::pb::sync_status_event::State as PbState;
+use crate::pb::{
+    AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
+    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, Invite,
+    JoinRequest, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
+    ListMembersRequest, ListMembersResponse, ListRequestsRequest, ListRequestsResponse, Member,
+    MembershipAck, MigrationProgressEvent, MigrationRequest, RemoveMemberRequest,
+    RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest, SetMemberRequest, SignOutRequest,
+    SignOutResponse, SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse,
+    WatchSyncStatusRequest,
+};
+use chrono::{Duration as ChronoDuration, Utc};
+
+use super::orchestrator::{persist_session, spawn_orchestrator};
+use super::CloudSyncSvc;
+
+/// Map sync-crate migration phases onto the proto enum at the gRPC boundary.
+pub fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
+    let phase = match ev.phase {
+        MigrationPhase::Scanning => PbMigrationPhase::Scanning,
+        // NOTE: under the Supabase rewrite (T16) `Stamping` means **pushing nodes
+        // to cloud** — the proto name is kept only to avoid a frontend break; there
+        // is no more access_tags stamping.
+        MigrationPhase::Stamping => PbMigrationPhase::Stamping,
+        // The proto enum has no separate VERIFYING phase — surface as UPLOADING
+        // (the post-push readiness step) so the UI shows a final phase before
+        // DONE without inventing a new variant.
+        MigrationPhase::Verifying => PbMigrationPhase::Uploading,
+        MigrationPhase::Done => PbMigrationPhase::Done,
+        MigrationPhase::Error => PbMigrationPhase::Error,
+    };
+    MigrationProgressEvent {
+        phase: phase as i32,
+        nodes_processed: ev.processed,
+        nodes_total: ev.total,
+        detail: ev.detail.clone(),
+    }
+}
+
+pub fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {
+    let (state, detail) = match s {
+        SyncStatus::Disconnected => (PbState::Disconnected, String::new()),
+        SyncStatus::Connecting => (PbState::Connecting, String::new()),
+        SyncStatus::Connected => (PbState::Connected, String::new()),
+        SyncStatus::Degraded { reason } => (PbState::Error, reason.clone()),
+        SyncStatus::AuthRequired => (
+            PbState::AuthRequired,
+            "orchestrator reports AuthRequired".into(),
+        ),
+    };
+    SyncStatusEvent {
+        state: state as i32,
+        detail,
+        ..Default::default()
+    }
+}
+
+/// Pull a string field from a PostgREST JSON row, defaulting to "" when the key
+/// is absent or null (mirrors the inline pattern in `list_members`; shared by the
+/// `list_invites` / `list_requests` row mappers, S2 #239).
+fn str_field(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tonic::async_trait]
+impl CloudSyncServiceGrpc for CloudSyncSvc {
+    async fn initiate_o_auth(
+        &self,
+        req: Request<InitiateOAuthRequest>,
+    ) -> Result<Response<InitiateOAuthResponse>, Status> {
+        let req = req.into_inner();
+        let worker_url = req.worker_url.clone();
+        let user_hint = req.user_hint.clone();
+        let provider = req.provider.clone();
+        let attempt_id = uuid::Uuid::new_v4().to_string();
+        info!(attempt = %attempt_id, worker = %worker_url, provider = %provider, "InitiateOAuth: starting");
+
+        let status_tx = self.status_tx.clone();
+        let node_service = self.node_service.clone();
+        let config = self.config.clone();
+        let cancel = self.cancel.clone();
+        let handles = self.handles();
+
+        tokio::spawn(async move {
+            let detail = if provider.is_empty() {
+                format!("opening browser to {worker_url}")
+            } else {
+                format!("opening browser to sign in with {provider}")
+            };
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::Authenticating as i32,
+                detail,
+                ..Default::default()
+            });
+
+            let pkce = Pkce {
+                worker_url: worker_url.clone(),
+                user_hint,
+                timeout: Duration::from_secs(300),
+                provider,
+                supabase_url: config.base_url.clone(),
+                anon_key: config.anon_key.clone(),
+            };
+            let outcome = match pkce.run().await {
+                Ok(o) => o,
+                Err(e) => {
+                    error!(error = %e, "PKCE failed");
+                    let _ = status_tx.send(SyncStatusEvent {
+                        state: PbState::Error as i32,
+                        detail: format!("PKCE failed: {e}"),
+                        ..Default::default()
+                    });
+                    return;
+                }
+            };
+
+            let expires_in_secs = outcome.expires_in.unwrap_or(3600).max(60);
+            handles
+                .token_store
+                .set(TokenEntry {
+                    access_token: outcome.jwt,
+                    refresh_token: outcome.refresh_token,
+                    expires_at: Utc::now() + ChronoDuration::seconds(expires_in_secs),
+                })
+                .await;
+            *handles.last_worker_url.lock().await = Some(worker_url.clone());
+            // #154: persist so a daemon restart resumes without re-signing-in.
+            persist_session(&config.user_id, &handles).await;
+            let _ = handles
+                .auth_state_tx
+                .send(crate::auth::AuthState::Authenticated);
+
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::Connecting as i32,
+                detail: "orchestrator: connecting to Supabase".into(),
+                ..Default::default()
+            });
+            spawn_orchestrator(handles, node_service, config, status_tx, cancel);
+        });
+
+        Ok(Response::new(InitiateOAuthResponse { attempt_id }))
+    }
+
+    type InitiateMigrationStream = std::pin::Pin<
+        Box<
+            dyn tokio_stream::Stream<Item = Result<MigrationProgressEvent, Status>>
+                + Send
+                + 'static,
+        >,
+    >;
+
+    async fn initiate_migration(
+        &self,
+        req: Request<MigrationRequest>,
+    ) -> Result<Response<Self::InitiateMigrationStream>, Status> {
+        let collection = req.into_inner().collection;
+        if collection.is_empty() {
+            return Err(Status::invalid_argument(
+                "MigrationRequest.collection must be non-empty",
+            ));
+        }
+        info!(collection = %collection, "InitiateMigration: starting bulk push");
+
+        // The migration pushes as the signed-in user (RLS gates every write).
+        let Some(token) = self.token_store.current().await else {
+            return Err(Status::failed_precondition(
+                "not signed in — cannot migrate",
+            ));
+        };
+        let jwt = token.access_token;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(
+                self.config.base_url.clone(),
+                self.config.anon_key.clone(),
+                self.config.schema.clone(),
+            ),
+            Arc::new(EchoGuard::new()),
+        );
+        let node_service = self.node_service.clone();
+        let cancel = self.cancel.clone();
+
+        let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
+        let plan = MigrationPlan::new(MigrationConfig { collection }, tx);
+
+        let plan_handle = tokio::spawn(async move {
+            match plan.run(&node_service, &writer, &jwt, &cancel).await {
+                Ok(r) if r.ok() => Ok(()),
+                Ok(r) => Err(anyhow!(
+                    "migration incomplete: {} of {} migrated nodes present in cloud \
+                     ({} RLS-rejected, {} non-UUID skipped)",
+                    r.verify.cloud_present,
+                    r.verify.local_total,
+                    r.rls_rejected,
+                    r.non_migratable_skipped
+                )),
+                Err(e) => Err(e),
+            }
+        });
+
+        let (out_tx, out_rx) = mpsc::channel::<Result<MigrationProgressEvent, Status>>(32);
+        tokio::spawn(async move {
+            let mut rx = rx;
+            while let Some(ev) = rx.recv().await {
+                if out_tx.send(Ok(migration_event_to_pb(&ev))).await.is_err() {
+                    return;
+                }
+            }
+            if let Ok(Err(e)) = plan_handle.await {
+                warn!(error = %e, "migration: plan returned error after stream drained");
+                let _ = out_tx
+                    .send(Ok(MigrationProgressEvent {
+                        phase: PbMigrationPhase::Error as i32,
+                        nodes_processed: 0,
+                        nodes_total: 0,
+                        detail: format!("migration failed: {e}"),
+                    }))
+                    .await;
+            }
+        });
+
+        let stream = tokio_stream::wrappers::ReceiverStream::new(out_rx);
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    type WatchSyncStatusStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<SyncStatusEvent, Status>> + Send + 'static>,
+    >;
+
+    async fn watch_sync_status(
+        &self,
+        _req: Request<WatchSyncStatusRequest>,
+    ) -> Result<Response<Self::WatchSyncStatusStream>, Status> {
+        // Stamp the current signed-in email onto every event so the UI can show
+        // "signed in as <email>" (#199 S6) — the internal emitters leave it empty
+        // (they don't know the identity); this read path injects the latest value,
+        // which is set on connect and cleared on sign-out.
+        let email_rx = self.user_email_tx.subscribe();
+        let stream = WatchStream::new(self.status_rx.clone())
+            .map(move |mut ev| {
+                ev.user_email = email_rx.borrow().clone();
+                ev
+            })
+            .map(Ok);
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    /// Session-liveness check: refresh the token if due (Worker path), else a
+    /// no-op success. The reconciliation force-sync surface is T10.
+    async fn trigger_sync(
+        &self,
+        _req: Request<TriggerSyncRequest>,
+    ) -> Result<Response<TriggerSyncResponse>, Status> {
+        let Some(worker_url) = self.last_worker_url.lock().await.clone() else {
+            // Password-grant / no-Worker path: nothing to refresh.
+            return Ok(Response::new(TriggerSyncResponse {}));
+        };
+        let config = RefreshConfig::new(worker_url);
+        match refresh_if_due(
+            &self.token_store,
+            &self.refresh_lock,
+            &self.auth_state_tx,
+            &config,
+        )
+        .await
+        {
+            Ok(RefreshOutcome::Refreshed) => {
+                info!("TriggerSync: refresh round-trip completed");
+                Ok(Response::new(TriggerSyncResponse {}))
+            }
+            Ok(RefreshOutcome::Skipped) => Ok(Response::new(TriggerSyncResponse {})),
+            Ok(RefreshOutcome::ReauthRequired) => Err(Status::unauthenticated(
+                "TriggerSync: refresh failed — InitiateOAuth required",
+            )),
+            Err(e) => Err(Status::unavailable(format!(
+                "TriggerSync: refresh transient failure: {e}"
+            ))),
+        }
+    }
+
+    // --- Team membership (M5, #147) — thin adapters over the cloud RPCs. The
+    // daemon forwards the signed-in JWT and adds no authorization of its own; the
+    // server-side gate (admin / last-admin / open-vs-restricted) decides, surfacing
+    // a 42501/403 as an RPC error mapped to a gRPC status. ---
+
+    async fn set_member(
+        &self,
+        req: Request<SetMemberRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "set_member",
+            serde_json::json!({"p_collection": r.collection_id, "p_person": r.person_id, "p_permission": r.permission}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn remove_member(
+        &self,
+        req: Request<RemoveMemberRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "remove_member",
+            serde_json::json!({"p_collection": r.collection_id, "p_person": r.person_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn leave_collection(
+        &self,
+        req: Request<LeaveCollectionRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "leave_collection",
+            serde_json::json!({"p_collection": r.collection_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn list_members(
+        &self,
+        req: Request<ListMembersRequest>,
+    ) -> Result<Response<ListMembersResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "list_members",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_members: {e}")))?;
+        let members = rows
+            .iter()
+            .map(|m| Member {
+                person_id: m
+                    .get("person_node_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                permission: m
+                    .get("permission")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect();
+        Ok(Response::new(ListMembersResponse { members }))
+    }
+
+    async fn create_invite(
+        &self,
+        req: Request<CreateInviteRequest>,
+    ) -> Result<Response<CreateInviteResponse>, Status> {
+        let r = req.into_inner();
+        let mut args =
+            serde_json::json!({"p_collection": r.collection_id, "p_permission": r.permission});
+        if !r.email.is_empty() {
+            args["p_email"] = serde_json::Value::String(r.email);
+        }
+        if r.ttl_secs > 0 {
+            args["p_ttl_secs"] = serde_json::Value::from(r.ttl_secs);
+        }
+        let body = self.membership_call("create_invite", args).await?;
+        let code: String = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode create_invite: {e}")))?;
+        Ok(Response::new(CreateInviteResponse { code }))
+    }
+
+    async fn accept_invite(
+        &self,
+        req: Request<AcceptInviteRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call("accept_invite", serde_json::json!({"p_code": r.code}))
+            .await?;
+        let collection: String = serde_json::from_str(&body).unwrap_or_default();
+        Ok(Response::new(MembershipAck { detail: collection }))
+    }
+
+    async fn request_join(
+        &self,
+        req: Request<RequestJoinRequest>,
+    ) -> Result<Response<RequestJoinResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "request_join",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let request_id: String = serde_json::from_str(&body).unwrap_or_default();
+        Ok(Response::new(RequestJoinResponse { request_id }))
+    }
+
+    async fn approve_request(
+        &self,
+        req: Request<ApproveRequestRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        let mut args = serde_json::json!({"p_request_id": r.request_id});
+        if !r.permission.is_empty() {
+            args["p_permission"] = serde_json::Value::String(r.permission);
+        }
+        self.membership_call("approve_request", args).await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn list_invites(
+        &self,
+        req: Request<ListInvitesRequest>,
+    ) -> Result<Response<ListInvitesResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "list_invites",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_invites: {e}")))?;
+        let invites = rows
+            .iter()
+            .map(|v| Invite {
+                id: str_field(v, "id"),
+                code: str_field(v, "code"),
+                email: str_field(v, "email"),
+                permission: str_field(v, "permission"),
+                expires_at: str_field(v, "expires_at"),
+            })
+            .collect();
+        Ok(Response::new(ListInvitesResponse { invites }))
+    }
+
+    async fn list_requests(
+        &self,
+        req: Request<ListRequestsRequest>,
+    ) -> Result<Response<ListRequestsResponse>, Status> {
+        let r = req.into_inner();
+        let body = self
+            .membership_call(
+                "list_requests",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_requests: {e}")))?;
+        let requests = rows
+            .iter()
+            .map(|v| JoinRequest {
+                id: str_field(v, "id"),
+                requested_by: str_field(v, "requested_by"),
+                created_at: str_field(v, "created_at"),
+            })
+            .collect();
+        Ok(Response::new(ListRequestsResponse { requests }))
+    }
+
+    async fn revoke_invite(
+        &self,
+        req: Request<RevokeInviteRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "revoke_invite",
+            serde_json::json!({"p_invite_id": r.invite_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn get_identity(
+        &self,
+        _req: Request<GetIdentityRequest>,
+    ) -> Result<Response<GetIdentityResponse>, Status> {
+        // #238/#239 caller identity — both fields are best-effort and may be empty
+        // (bind not yet landed / signed out). The UI treats an empty
+        // person_node_id as "role unknown" and hides admin controls, so this never
+        // errors on an un-bound device. person id is the LOCAL bound pointer;
+        // email mirrors what the status stream surfaces (`user_email_tx`).
+        let person_node_id = self
+            .sync_state
+            .lock()
+            .await
+            .bound_person_id()
+            .unwrap_or_default()
+            .to_string();
+        let email = self.user_email_tx.borrow().clone();
+        Ok(Response::new(GetIdentityResponse {
+            person_node_id,
+            email,
+        }))
+    }
+
+    async fn sign_out(
+        &self,
+        _req: Request<SignOutRequest>,
+    ) -> Result<Response<SignOutResponse>, Status> {
+        // Wipe the persisted refresh token from the tenant-scoped OS keychain so a
+        // daemon restart cannot silently resume this session (#199 S6).
+        self.do_sign_out(&crate::auth::keychain::KeychainStore::new(
+            &self.config.schema,
+        ))
+        .await;
+        Ok(Response::new(SignOutResponse {}))
+    }
+}
+
+impl CloudSyncSvc {
+    /// Sign-out core (#199 S6), with the secret store injected so tests exercise it
+    /// against an in-memory store instead of the real OS keychain. Clears the
+    /// persisted refresh token, drops the in-memory token (→ the loop's Step 1
+    /// requires a fresh sign-in), clears the surfaced identity, signals the live
+    /// connection to tear down, and reflects AUTH_REQUIRED immediately.
+    pub(super) async fn do_sign_out(&self, store: &dyn crate::auth::keychain::SecretStore) {
+        crate::auth::session::clear(store, &self.config.user_id);
+        self.token_store.clear().await;
+        // Clear the local identity binding too (#199 S1 invariant 3): a complete
+        // sign-out returns the device to the un-provisioned state, so a *different*
+        // user's next sign-in re-runs the bind/adopt path instead of being
+        // short-circuited by `ensure_identity_bound`'s `bound_person_id` guard (which
+        // would otherwise leave the device identified as the previous user — the
+        // who-am-i split #199 1a fixed).
+        {
+            let mut st = self.sync_state.lock().await;
+            st.clear_bound_person_id();
+            if let Err(e) = st.save() {
+                warn!(error = %e, "SignOut: persisting cleared bound_person_id failed");
+            }
+        }
+        let _ = self.user_email_tx.send(String::new());
+        self.signout_tx.send_modify(|g| *g = g.wrapping_add(1));
+        let _ = self
+            .auth_state_tx
+            .send(crate::auth::AuthState::ReauthRequired {
+                reason: crate::auth::ReauthReason::NeverAuthenticated,
+            });
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::AuthRequired as i32,
+            detail: "signed out".into(),
+            ..Default::default()
+        });
+        info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
+    }
+
+    /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
+    /// user (M5, #147), mapping the outcome to a precise gRPC status:
+    /// UNAUTHENTICATED if not signed in; a transport failure → UNAVAILABLE
+    /// (retryable); and a PostgREST error code →
+    /// `42501`→PERMISSION_DENIED (gate rejection — NOT a retryable fault),
+    /// `23514`→FAILED_PRECONDITION (last-admin protection),
+    /// `22023`→INVALID_ARGUMENT (bad permission / invalid-or-expired code / no such
+    /// request); anything else → INTERNAL. On success returns the raw body.
+    pub(super) async fn membership_call(
+        &self,
+        rpc: &str,
+        args: serde_json::Value,
+    ) -> Result<String, Status> {
+        let jwt = self
+            .token_store
+            .current()
+            .await
+            .map(|t| t.access_token)
+            .ok_or_else(|| Status::unauthenticated("not signed in"))?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| Status::internal(format!("http client: {e}")))?;
+        let (status, body) = nodespace_sync::pull::membership::call_membership_rpc(
+            &http,
+            &self.config.base_url,
+            &self.config.anon_key,
+            &self.config.schema,
+            &jwt,
+            rpc,
+            &args,
+        )
+        .await
+        .map_err(|e| Status::unavailable(format!("{rpc}: {e}")))?;
+        if (200..300).contains(&status) {
+            return Ok(body);
+        }
+        // PostgREST error: { "code": "<SQLSTATE>", "message": "...", ... }.
+        let err: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let code = err.get("code").and_then(|c| c.as_str()).unwrap_or_default();
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{rpc}: HTTP {status}"));
+        Err(match code {
+            "42501" => Status::permission_denied(msg),
+            "23514" => Status::failed_precondition(msg),
+            "22023" => Status::invalid_argument(msg),
+            _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::TokenEntry;
+    use chrono::Duration as ChronoDuration;
+    use nodespace_core::NodeService;
+    use nodespace_sync::state::SyncStateManager;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    // S2 #239: the list_invites / list_requests handlers map PostgREST rows into
+    // proto messages via `str_field`. Assert that mapping tolerates absent/null
+    // fields (a bearer invite has no email; an invite may never expire) so a
+    // sparse row never panics or drops the whole listing.
+    #[test]
+    fn str_field_reads_present_and_defaults_missing() {
+        let row = serde_json::json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "code": "abc",
+            "email": null,          // bearer code — no bound email
+            "permission": "modify",
+        });
+        let inv = Invite {
+            id: str_field(&row, "id"),
+            code: str_field(&row, "code"),
+            email: str_field(&row, "email"),
+            permission: str_field(&row, "permission"),
+            expires_at: str_field(&row, "expires_at"), // key absent — never expires
+        };
+        assert_eq!(inv.id, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(inv.code, "abc");
+        assert_eq!(inv.email, ""); // null → ""
+        assert_eq!(inv.permission, "modify");
+        assert_eq!(inv.expires_at, ""); // absent → ""
+    }
+
+    #[test]
+    fn join_request_row_maps_fields() {
+        let row = serde_json::json!({
+            "id": "22222222-2222-2222-2222-222222222222",
+            "requested_by": "person-alice",
+            "created_at": "2026-07-02T00:00:00Z",
+        });
+        let jr = JoinRequest {
+            id: str_field(&row, "id"),
+            requested_by: str_field(&row, "requested_by"),
+            created_at: str_field(&row, "created_at"),
+        };
+        assert_eq!(jr.requested_by, "person-alice");
+        assert_eq!(jr.created_at, "2026-07-02T00:00:00Z");
+    }
+
+    /// Regression guard (ADR-045: do not sync embeddings). The cloud `embeddings`
+    /// table caused a cursorless full-table pull every 15s (~140 GB egress). We
+    /// deleted the pull/push sweeps outright; embeddings are regenerated locally
+    /// from synced node content. This pins the sync/subscription surface to
+    /// nodes+relationships only so an embedding sweep can't silently return.
+    #[test]
+    fn sync_tables_exclude_embeddings() {
+        assert_eq!(super::super::SYNC_TABLES, &["nodes", "relationships"]);
+        assert!(
+            !super::super::SYNC_TABLES.contains(&"embeddings"),
+            "embeddings must never be a synced/subscribed table (ADR-045)"
+        );
+    }
+
+    fn make_test_config() -> super::super::ProConfig {
+        super::super::ProConfig {
+            base_url: "https://127.0.0.1:1".into(),
+            anon_key: "anon".into(),
+            schema: "tenant_demo".into(),
+            collection: "c0000000-0000-0000-0000-000000000001".into(),
+            user_id: "alice".into(),
+            email: "alice@example.com".into(),
+            password: "pw".into(),
+            access_token: String::new(),
+        }
+    }
+
+    #[test]
+    fn config_carries_supabase_fields() {
+        let c = make_test_config();
+        assert_eq!(c.schema, "tenant_demo");
+        assert!(c.base_url.starts_with("https://"));
+    }
+
+    /// #199 S6: SignOut drops the in-memory token, wipes the persisted refresh
+    /// token from the keychain (so a restart won't auto-resume), clears the
+    /// surfaced identity, signals the live connection to tear down, and reflects
+    /// AUTH_REQUIRED immediately.
+    #[tokio::test]
+    async fn sign_out_clears_session_and_signals_teardown() {
+        use crate::auth::keychain::{InMemoryStore, SecretStore};
+        use nodespace_core::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let svc = CloudSyncSvc::new(
+            make_test_config(),
+            ns,
+            Arc::new(Mutex::new(sync_state)),
+            CancellationToken::new(),
+        );
+
+        // Simulate a live session: in-memory token + surfaced identity + a persisted
+        // refresh token in the (in-memory) keychain.
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let _ = svc.user_email_tx.send("mayank@nodespace.dev".into());
+        svc.sync_state
+            .lock()
+            .await
+            .set_bound_person_id("person-mayank", "uid-mayank");
+        let secret = InMemoryStore::default();
+        crate::auth::session::save(&secret, &svc.config.user_id, "rt", "http://w").unwrap();
+        assert!(
+            secret.get(&svc.config.user_id).unwrap().is_some(),
+            "precondition: session persisted"
+        );
+
+        // A teardown subscriber mirrors the orchestrator loop's select.
+        let mut signout_rx = svc.signout_tx.subscribe();
+        signout_rx.borrow_and_update();
+
+        svc.do_sign_out(&secret).await;
+
+        assert!(
+            svc.token_store.current().await.is_none(),
+            "in-memory token cleared → next Step 1 requires re-auth"
+        );
+        assert!(
+            secret.get(&svc.config.user_id).unwrap().is_none(),
+            "persisted refresh token wiped → a restart won't auto-resume"
+        );
+        assert!(
+            svc.sync_state.lock().await.bound_person_id().is_none(),
+            "bound_person_id cleared → a different user's next sign-in re-binds (S1 invariant 3)"
+        );
+        assert!(
+            svc.user_email_tx.subscribe().borrow().is_empty(),
+            "surfaced email cleared → UI drops 'signed in as …'"
+        );
+        assert!(
+            signout_rx.has_changed().unwrap(),
+            "live connection signalled to tear down"
+        );
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
+        assert_eq!(svc.status_rx.borrow().detail, "signed out");
+    }
+}
