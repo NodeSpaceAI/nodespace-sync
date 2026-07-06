@@ -1178,7 +1178,13 @@ async fn run_reconnect_replay(
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) {
     let cursor = sync_state.lock().await.last_sync_cursor();
-    let http = reqwest::Client::new();
+    // Bound the replay client with the same 30s timeout as the other startup-sweep
+    // steps. Replay pages the full history and gates `sweep_done`, so an untimed
+    // `.send().await` that stalled would leave the pill frozen on "Syncing…".
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     match replay_nodes_since(
         &http,
         &config.base_url,
