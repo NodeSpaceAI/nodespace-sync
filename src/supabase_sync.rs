@@ -34,6 +34,7 @@ use tracing::{info, warn};
 
 use crate::auth::refresh::run_refresh_loop;
 use crate::auth::supabase::SupabaseSession;
+use crate::conflict::CloudTimeCache;
 use crate::echo::EchoGuard;
 use crate::pull::realtime::{RealtimeClient, RealtimeConfig};
 use crate::pull::supabase::{ApplySupabase, SupabaseApplyLoop};
@@ -85,6 +86,10 @@ where
     pub external_token_rx: Option<watch::Receiver<String>>,
     /// Shared echo gate backing both directions.
     pub echo: Arc<EchoGuard>,
+    /// Shared cache of the last-observed Postgres commit timestamp per node
+    /// (#257), populated by the pull apply loop and consulted by the push-side
+    /// conflict resolver in place of the replicated client `modified_at`.
+    pub cloud_time: Arc<CloudTimeCache>,
     /// Local domain-event subscription (push input).
     pub domain_events: broadcast::Receiver<EventEnvelope>,
     /// Push-side resolver: `node_id` → cloud-row payload (`None` ⇒ gone locally).
@@ -151,6 +156,7 @@ where
             realtime,
             postgrest,
             echo,
+            cloud_time,
             domain_events,
             fetch,
             apply,
@@ -188,13 +194,15 @@ where
         let client = RealtimeClient::new(realtime)
             .with_established_signal(established_tx)
             .with_token_source(token_rx.clone());
-        let apply_loop = SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone());
+        let apply_loop =
+            SupabaseApplyLoop::new(rx, echo.clone(), cloud_time.clone(), apply, cancel.clone());
 
         // Push: domain events → PostgREST writer. Reads its JWT from the bus.
         let writer = PostgrestWriter::new(postgrest, echo.clone());
         let push = SupabasePushConsumer::new(
             domain_events,
             echo,
+            cloud_time,
             writer,
             token_rx.clone(),
             fetch,
@@ -331,6 +339,7 @@ mod tests {
             ),
             postgrest: PostgrestConfig::new("https://x.supabase.co", "anon", "tenant_demo"),
             echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
             domain_events: rx,
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,
@@ -365,6 +374,7 @@ mod tests {
             ),
             postgrest: PostgrestConfig::new("https://127.0.0.1:1", "anon", "tenant_demo"),
             echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
             domain_events: rx,
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,

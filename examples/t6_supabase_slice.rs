@@ -29,6 +29,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use nodespace_core::{Node, NodeService, NodeUpdate, SqliteStore};
 use nodespace_sync::auth::supabase::sign_in_password;
+use nodespace_sync::conflict::CloudTimeCache;
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
@@ -206,6 +207,7 @@ async fn spawn_device(
         realtime,
         postgrest,
         echo,
+        cloud_time: Arc::new(CloudTimeCache::new()),
         domain_events,
         fetch,
         apply: LocalApply { ns: sync_ns },

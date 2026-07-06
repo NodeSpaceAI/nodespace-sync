@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace};
 
+use crate::conflict::CloudTimeCache;
 use crate::echo::EchoGuard;
 use crate::pull::realtime::{ChangeKind, PostgresChange};
 
@@ -246,6 +247,7 @@ pub trait ApplySupabase: Send + Sync + 'static {
 pub struct SupabaseApplyLoop<A: ApplySupabase> {
     rx: mpsc::Receiver<PostgresChange>,
     echo: Arc<EchoGuard>,
+    cloud_time: Arc<CloudTimeCache>,
     apply: A,
     cancel: CancellationToken,
 }
@@ -254,12 +256,14 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
     pub fn new(
         rx: mpsc::Receiver<PostgresChange>,
         echo: Arc<EchoGuard>,
+        cloud_time: Arc<CloudTimeCache>,
         apply: A,
         cancel: CancellationToken,
     ) -> Self {
         Self {
             rx,
             echo,
+            cloud_time,
             apply,
             cancel,
         }
@@ -294,6 +298,23 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
                 return;
             }
         };
+
+        // Record the server commit timestamp for this node (#257) — even a change
+        // this loop otherwise skips as an echo is a genuine Postgres-assigned time
+        // for that id, and the push-side conflict resolver keys the cache by id
+        // alone. A node whose Realtime event never carries a commit_timestamp (or
+        // hasn't been seen yet) simply misses the cache; the conflict resolver
+        // falls back to the replicated `modified_at` in that case.
+        if change.table == TABLE_NODES {
+            if let Some(ts) = change
+                .commit_timestamp
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc))
+            {
+                self.cloud_time.record(apply.id(), ts);
+            }
+        }
 
         // L2 cloud-echo gate: a node change carrying the exact version we just
         // pushed to cloud is our own write coming back — skip it.
@@ -497,6 +518,12 @@ mod tests {
         )
     }
 
+    fn upsert_change_with_commit_timestamp(id: &str, version: i64, ts: &str) -> PostgresChange {
+        let mut change = upsert_change(id, version);
+        change.commit_timestamp = Some(ts.to_string());
+        change
+    }
+
     #[tokio::test]
     async fn loop_applies_changes_and_records_local_write() {
         let echo = Arc::new(EchoGuard::new());
@@ -506,8 +533,16 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let handle =
-            tokio::spawn(SupabaseApplyLoop::new(rx, echo.clone(), apply, cancel.clone()).run());
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(
+                rx,
+                echo.clone(),
+                Arc::new(CloudTimeCache::new()),
+                apply,
+                cancel.clone(),
+            )
+            .run(),
+        );
 
         tx.send(upsert_change("n1", 3)).await.unwrap();
         // drop tx → channel closes → loop returns after draining.
@@ -518,6 +553,43 @@ mod tests {
         // local write recorded ⇒ the domain event this local apply triggers is
         // recognised as our own echo and won't be re-pushed to cloud.
         assert!(echo.should_skip_domain_event("n1", 3, None));
+    }
+
+    /// #257: the apply loop records a node change's server `commit_timestamp`
+    /// into the shared [`CloudTimeCache`] — the push-side conflict resolver's
+    /// authoritative cloud time — even when the pull path has nothing else to
+    /// do with the timestamp itself.
+    #[tokio::test]
+    async fn loop_records_commit_timestamp_into_cloud_time_cache() {
+        let echo = Arc::new(EchoGuard::new());
+        let cloud_time = Arc::new(CloudTimeCache::new());
+        let apply = RecordingApply::default();
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(rx, echo, cloud_time.clone(), apply, cancel.clone()).run(),
+        );
+
+        tx.send(upsert_change_with_commit_timestamp(
+            "n1",
+            3,
+            "2026-06-03T10:05:00Z",
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(
+            cloud_time.get("n1"),
+            Some(
+                DateTime::parse_from_rfc3339("2026-06-03T10:05:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        // A node with no commit_timestamp observed yet has no cache entry.
+        assert_eq!(cloud_time.get("n2"), None);
     }
 
     #[tokio::test]
@@ -531,7 +603,9 @@ mod tests {
         };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let handle = tokio::spawn(SupabaseApplyLoop::new(rx, echo, apply, cancel).run());
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(rx, echo, Arc::new(CloudTimeCache::new()), apply, cancel).run(),
+        );
 
         tx.send(upsert_change("n1", 5)).await.unwrap(); // echo — must be skipped
         tx.send(upsert_change("n2", 1)).await.unwrap(); // genuine — applied
@@ -547,7 +621,16 @@ mod tests {
         let apply = RecordingApply::default();
         let (_tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
-        let handle = tokio::spawn(SupabaseApplyLoop::new(rx, echo, apply, cancel.clone()).run());
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(
+                rx,
+                echo,
+                Arc::new(CloudTimeCache::new()),
+                apply,
+                cancel.clone(),
+            )
+            .run(),
+        );
         cancel.cancel();
         // returns promptly rather than blocking on recv.
         tokio::time::timeout(std::time::Duration::from_secs(2), handle)
