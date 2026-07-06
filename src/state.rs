@@ -87,6 +87,16 @@ pub struct SyncStateData {
     /// `auth_identities`; this is just the local "which person is me" pointer.
     #[serde(default)]
     pub bound_person_id: Option<String>,
+
+    /// The Supabase uid (`sub`) that `bound_person_id` was bound for. Lets the
+    /// identity-bind step detect when a *different* user signs in on a device that
+    /// resumed a prior user's persisted session: if the signed-in uid differs from
+    /// this, the cached binding is stale and must be re-evaluated (cleared, then the
+    /// new user's PersonNode created/adopted) rather than short-circuited by the
+    /// `bound_person_id.is_some()` guard. The uid is non-authoritative here (RLS
+    /// enforces access server-side); this is only a local "who was I bound for" tag.
+    #[serde(default)]
+    pub bound_uid: Option<String>,
 }
 
 /// Manages sync state persistence to and from a JSON file on disk.
@@ -184,19 +194,29 @@ impl SyncStateManager {
         self.state.bound_person_id.as_deref()
     }
 
-    /// Record this device's bound PersonNode id after the identity bind lands.
-    pub fn set_bound_person_id(&mut self, person_node_id: &str) {
-        self.state.bound_person_id = Some(person_node_id.to_string());
+    /// The Supabase uid the current `bound_person_id` was bound for, if any. Used to
+    /// detect a different user signing in on a device that resumed a prior session.
+    pub fn bound_uid(&self) -> Option<&str> {
+        self.state.bound_uid.as_deref()
     }
 
-    /// Clear the bound PersonNode id, returning the device to the un-provisioned
-    /// identity state (#199 S1 invariant 3 — complete sign-out). Without this a
-    /// later sign-in by a *different* user would be short-circuited by
-    /// `ensure_identity_bound`'s `bound_person_id().is_some()` guard and the device
-    /// would stay identified as the previous user's PersonNode. Caller persists via
-    /// `save`.
+    /// Record this device's bound PersonNode id (and the Supabase uid it was bound
+    /// for) after the identity bind lands. The uid lets a later sign-in tell whether
+    /// the cached binding belongs to the current user or a previous one.
+    pub fn set_bound_person_id(&mut self, person_node_id: &str, uid: &str) {
+        self.state.bound_person_id = Some(person_node_id.to_string());
+        self.state.bound_uid = Some(uid.to_string());
+    }
+
+    /// Clear the bound PersonNode id (and its uid), returning the device to the
+    /// un-provisioned identity state (#199 S1 invariant 3 — complete sign-out, and
+    /// the #248 stale-session re-evaluation). Without this a later sign-in by a
+    /// *different* user would be short-circuited by `ensure_identity_bound`'s
+    /// `bound_person_id().is_some()` guard and the device would stay identified as
+    /// the previous user's PersonNode. Caller persists via `save`.
     pub fn clear_bound_person_id(&mut self) {
         self.state.bound_person_id = None;
+        self.state.bound_uid = None;
     }
 
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
