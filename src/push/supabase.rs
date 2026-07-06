@@ -248,13 +248,10 @@ where
         record_pushed(&self.sync_state, node_id, cloud_version).await;
     }
 
-    /// Has `node_id` ever landed a confirmed push? Drives the hard-delete-vs
-    /// create-race disambiguation in `resolve_update_conflict`: a node with no
-    /// sync-state entry (or one still at its fresh `last_synced_cloud_version ==
-    /// 0` default) has never synced, so an absent cloud row is a create-race, not
-    /// a delete. No sync-state handle (tests / a session without one) can't
-    /// distinguish the two, so it defaults to "not previously synced" — the
-    /// pre-existing re-insert behavior.
+    /// Has `node_id` ever landed a confirmed push? See [`node_has_prior_sync`]
+    /// for what counts. No sync-state handle (tests / a session without one)
+    /// can't distinguish create-race from delete, so it defaults to "not
+    /// previously synced" — the pre-existing re-insert behavior.
     async fn previously_synced(&self, node_id: &str) -> bool {
         let Some(state) = &self.sync_state else {
             return false;
