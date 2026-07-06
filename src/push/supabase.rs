@@ -74,17 +74,18 @@ fn conflict_info(
 
 /// The authoritative cloud time for the LWW tie-break (#257): a [`CloudTimeCache`]
 /// hit (the Postgres commit timestamp, server-assigned and therefore immune to
-/// either writer's own clock skew) wins over the replicated `modified_at` probed
-/// from the row. Falls back to `probed_modified_at` — the writer's local clock at
-/// push time — only when no Realtime event has been observed for this node yet
-/// (e.g. immediately after a fresh reconnect, before its first commit-timestamped
-/// event arrives). See ADR-026 amendment for the residual-skew rationale.
+/// either writer's own clock skew) wins over `fallback_modified_at` — the
+/// replicated `modified_at` probed from the row, i.e. the writer's own local
+/// clock at push time. The fallback is used only when no Realtime event has
+/// been observed for this node yet (e.g. immediately after a fresh reconnect,
+/// before its first commit-timestamped event arrives). See ADR-026 amendment
+/// for the residual-skew rationale.
 fn authoritative_cloud_time(
     cache: &CloudTimeCache,
     node_id: &str,
-    probed_modified_at: DateTime<Utc>,
+    fallback_modified_at: DateTime<Utc>,
 ) -> DateTime<Utc> {
-    cache.get(node_id).unwrap_or(probed_modified_at)
+    cache.get(node_id).unwrap_or(fallback_modified_at)
 }
 
 /// What the orchestrator resolves a `node_id` into so the consumer can push it.

@@ -305,6 +305,11 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         // alone. A node whose Realtime event never carries a commit_timestamp (or
         // hasn't been seen yet) simply misses the cache; the conflict resolver
         // falls back to the replicated `modified_at` in that case.
+        //
+        // Deliberately BEFORE the echo-gate skip below: an echoed-back change is
+        // still a genuine server commit for this node, so recording must happen
+        // unconditionally, not only on the branch that goes on to apply locally.
+        // Do not hoist this after the `return` on the echo-skip path.
         if change.table == TABLE_NODES {
             if let Some(ts) = change
                 .commit_timestamp
