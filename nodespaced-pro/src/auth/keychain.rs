@@ -8,6 +8,13 @@
 //! [`KeychainStore`] (the real macOS keychain), tests pass [`InMemoryStore`] — so
 //! the test suite never touches the real keychain (no prompts, no leftover items)
 //! and stays parallel-safe (no process-global state).
+//!
+//! Dev-tooling secrets that are not tenant-scoped (e.g. the Supabase
+//! service-role key used by `experiments/21-supabase-realtime-rust`) follow the
+//! same item shape under a fixed service name (`nodespace.dev-tools`) instead of
+//! `nodespace.<tenant_schema>`, so they never collide with a real session's
+//! refresh token. Those consumers build outside this crate/workspace, so they
+//! call `keyring::Entry` directly rather than through [`KeychainStore`].
 
 use anyhow::{Context, Result};
 
