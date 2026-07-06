@@ -109,8 +109,8 @@ impl ChangeKind {
 }
 
 /// A decoded `postgres_changes` row change. Transport-level shape — mapping to
-/// the pull pipeline's `RemoteChange` (node vs relationship vs embedding) is the
-/// apply leg's job (T5).
+/// the pull pipeline's `RemoteChange` (node vs relationship) is the apply leg's
+/// job (T5).
 #[derive(Debug, Clone)]
 pub struct PostgresChange {
     pub schema: String,
@@ -182,7 +182,7 @@ pub fn classify(msg: &PhxMessage) -> Inbound {
 ///
 /// `schema`/`table` fall back to empty strings when absent (fine for transport).
 /// T5: the apply leg should reject empty-schema/table changes rather than route
-/// them, since it dispatches on `table` to the node/relationship/embedding path.
+/// them, since it dispatches on `table` to the node/relationship path.
 pub fn decode_change(payload: &Value) -> Option<PostgresChange> {
     let data = payload.get("data")?;
     let kind = ChangeKind::parse(data.get("type")?.as_str()?)?;

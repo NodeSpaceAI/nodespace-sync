@@ -42,7 +42,7 @@ use nodespace_sync::pull::membership::{
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::replay::{replay_nodes_since, replay_relationships_since};
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::push::supabase::PushNode;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
@@ -503,9 +503,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
 
         // Live token bus for THIS connection (#186). The in-session refresh task
         // (spawned below) publishes each rotation here; the realtime channel
-        // (leave+re-join via `with_token_source`), the push path, and both
-        // embedding sweeps all read the current JWT from it — so the socket never
-        // rides an expired token. Seeded with the JWT we connect with.
+        // (leave+re-join via `with_token_source`) and the push path read the
+        // current JWT from it — so the socket never rides an expired token. Seeded
+        // with the JWT we connect with.
         let (token_tx, token_rx) = watch::channel(jwt.clone());
         let realtime = RealtimeConfig::new(
             config.base_url.clone(),
@@ -566,60 +566,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             }
         });
 
-        // Embedding push sweep (#97): a periodic, independent task that mirrors
-        // locally-computed vectors into Supabase `embeddings`. Embeddings have no
-        // `sync_seq`, so it sweeps `modified_at`. Runs alongside svc.run(); any
-        // failure is logged and never blocks node/edge sync.
-        let embedding_sweep = {
-            let writer = PostgrestWriter::new(
-                PostgrestConfig::new(
-                    config.base_url.clone(),
-                    config.anon_key.clone(),
-                    config.schema.clone(),
-                ),
-                echo.clone(),
-            );
-            let ns = node_service.clone();
-            let state = handles.sync_state.clone();
-            let sweep_cancel = cancel.clone();
-            let sweep_token_rx = token_rx.clone();
-            tokio::spawn(async move {
-                run_embedding_push_sweep(writer, sweep_token_rx, ns, state, sweep_cancel).await
-            })
-        };
-
-        // Embedding pull sweep (#97): the receiving half. The cloud `embeddings`
-        // table has no `modified_at`/`sync_seq` cursor (and Realtime DELETEs are
-        // PK-only), so rather than fight the realtime apply loop this polls the
-        // RLS-visible embeddings and upserts any a local node is missing or whose
-        // chunk set changed. Independent + best-effort like the push sweep.
-        let embedding_pull_sweep = {
-            let base_url = config.base_url.clone();
-            let anon_key = config.anon_key.clone();
-            let schema = config.schema.clone();
-            let ns = node_service.clone();
-            let sweep_cancel = cancel.clone();
-            let sweep_token_rx = token_rx.clone();
-            tokio::spawn(async move {
-                run_embedding_pull_sweep(
-                    base_url,
-                    anon_key,
-                    schema,
-                    sweep_token_rx,
-                    ns,
-                    sweep_cancel,
-                )
-                .await
-            })
-        };
-
         // Post-import push-unsynced sweep (#212). The bulk-import path notifies
         // root-only (`bulk_create_hierarchy_root_notify`), so the live event-driven
         // push never sees the child content nodes and they stay local-only. This
         // independent task closes that gap: a connect-time heal pass plus a
         // debounced pass after each settled burst of local node-create events. It
         // pushes any cloud-missing node via the idempotent atomic node+member_of
-        // insert, then the `has_child` edges. Like the embedding sweeps, every
+        // insert, then the `has_child` edges. Independent and best-effort: every
         // error is logged and never stalls node/edge sync.
         let unsynced_sweep = {
             let writer = PostgrestWriter::new(
@@ -652,7 +605,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
 
         // In-session token refresh (#186): keep THIS connection's JWT fresh for its
         // whole life — not just at orchestrator-iteration boundaries — and publish
-        // each rotation on the live bus so realtime/push/embeddings switch to the
+        // each rotation on the live bus so realtime/push switch to the
         // new token before the old one is rejected. Single auth owner (token_store +
         // refresh_lock), so no GoTrue race with the boundary refresh (Step 1.5).
         let token_refresh = {
@@ -687,19 +640,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             }
         };
         bridge.abort();
-        embedding_sweep.abort();
-        embedding_pull_sweep.abort();
         unsynced_sweep.abort();
         token_refresh.abort();
-        // Await the aborted sweeps before the next iteration spawns replacements
+        // Await the aborted sweep before the next iteration spawns a replacement
         // (#183-C1). `abort()` only flags cancellation at the next poll, so a sweep
-        // parked mid-HTTP could otherwise complete one more cloud write / cursor
-        // save concurrently with its fresh replacement — double-pushing. Awaiting
-        // the handles guarantees the old tasks are gone first (returns promptly:
-        // the dropped future cancels the in-flight request).
+        // parked mid-HTTP could otherwise complete one more cloud write
+        // concurrently with its fresh replacement — double-pushing. Awaiting the
+        // handle guarantees the old task is gone first (returns promptly: the
+        // dropped future cancels the in-flight request).
         let _ = bridge.await;
-        let _ = embedding_sweep.await;
-        let _ = embedding_pull_sweep.await;
         let _ = unsynced_sweep.await;
         let _ = token_refresh.await;
         let uptime = iter_start.elapsed();
@@ -726,15 +675,6 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             backoff = (backoff * 2).min(BACKOFF_CAP);
         }
     }
-}
-
-/// How often the embedding-push sweep runs (#97). Embeddings are generated
-/// asynchronously after a node lands, so a periodic sweep catches them; the
-/// interval trades push latency against idle query load.
-const EMBEDDING_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
-
-fn epoch() -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch is a valid timestamp")
 }
 
 /// After the last local node-create event, wait this long with no further events
@@ -766,8 +706,8 @@ fn is_local_node_create(env: &EventEnvelope) -> bool {
 /// atomic node+`member_of` insert (a `23505` means already present), then the
 /// `has_child` edges. `mark_synced`/`find_unsynced_nodes` bookkeeping keeps
 /// steady-state passes cheap — only genuinely cloud-missing nodes are pushed, so an
-/// idle session does no network work. Best-effort like the embedding sweeps: every
-/// error is logged and never stalls node/edge sync. Exits on cancellation.
+/// idle session does no network work. Best-effort: every error is logged and
+/// never stalls node/edge sync. Exits on cancellation.
 async fn run_unsynced_push_sweep(
     writer: PostgrestWriter,
     token_rx: watch::Receiver<String>,
@@ -946,327 +886,6 @@ async fn push_unsynced_once(
     Ok(())
 }
 
-/// Periodic embedding-push sweep (#97). Independent of node/edge sync: every
-/// error is logged and the loop continues, so a Supabase hiccup or an RLS
-/// rejection on embeddings never stalls text sync. Exits on cancellation.
-async fn run_embedding_push_sweep(
-    writer: PostgrestWriter,
-    token_rx: watch::Receiver<String>,
-    node_service: Arc<NodeService>,
-    sync_state: Arc<Mutex<SyncStateManager>>,
-    cancel: CancellationToken,
-) {
-    loop {
-        // Read the current JWT each pass so a mid-session refresh (#186) is picked
-        // up — otherwise the sweep keeps 401ing on an expired token.
-        let jwt = token_rx.borrow().clone();
-        if let Err(e) = embedding_push_once(&writer, &jwt, &node_service, &sync_state).await {
-            warn!(error = %e, "embedding push sweep errored — node/edge sync unaffected");
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(EMBEDDING_SWEEP_INTERVAL) => {}
-        }
-    }
-}
-
-/// One sweep pass: push every node's vectors modified since the cursor, then
-/// advance + persist the cursor to the max `modified_at` seen.
-async fn embedding_push_once(
-    writer: &PostgrestWriter,
-    jwt: &str,
-    node_service: &Arc<NodeService>,
-    sync_state: &Arc<Mutex<SyncStateManager>>,
-) -> anyhow::Result<()> {
-    let since = {
-        let st = sync_state.lock().await;
-        st.last_embedding_cursor()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(epoch)
-    };
-
-    let embeddings = node_service
-        .embeddings_modified_since(since)
-        .await
-        .map_err(|e| anyhow::anyhow!("read embeddings since cursor: {e}"))?;
-    if embeddings.is_empty() {
-        return Ok(());
-    }
-
-    // Group ready (non-stale) vectors by node, tracking the max `modified_at`
-    // SEEN — including stale rows — so the cursor advances past stale markers
-    // instead of re-scanning them forever. A stale row carries an outdated or
-    // placeholder vector; it pushes once recomputed (which bumps modified_at).
-    let mut by_node: std::collections::HashMap<String, Vec<nodespace_core::models::Embedding>> =
-        std::collections::HashMap::new();
-    let mut max_modified: Option<DateTime<Utc>> = None;
-    for e in embeddings {
-        max_modified = Some(max_modified.map_or(e.modified_at, |m| m.max(e.modified_at)));
-        if e.stale {
-            continue;
-        }
-        by_node.entry(e.node.clone()).or_default().push(e);
-    }
-
-    // Earliest `modified_at` among nodes whose push ERRORED this sweep. The
-    // cursor must not advance past it, or that node is never re-read (the write
-    // is a non-atomic DELETE+INSERT, so a failed INSERT-after-DELETE would strand
-    // the node's vectors — deleted from cloud, never re-pushed until locally
-    // recomputed). RLS `NotApplied` is NOT a failure (a readOnly push just
-    // re-rejects), so only `Err` holds the cursor.
-    let mut failed_floor: Option<DateTime<Utc>> = None;
-    for (node_id, mut chunks) in by_node {
-        chunks.sort_by_key(|e| e.chunk_index);
-        // All of a node's chunks are written together, so they share modified_at.
-        let node_modified = chunks.first().map(|e| e.modified_at);
-        // `embeddings.content` is NOT NULL. Use the node's content (whole) for
-        // each chunk — exact for the common single-chunk case, harmlessly
-        // redundant otherwise, and free of UTF-8 byte-boundary slicing hazards.
-        let content = node_service
-            .get_node(&node_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|n| n.content)
-            .unwrap_or_default();
-        let rows: Vec<(i32, String, Vec<f32>)> = chunks
-            .into_iter()
-            .map(|e| (e.chunk_index, content.clone(), e.vector))
-            .collect();
-        match writer.replace_node_embeddings(jwt, &node_id, &rows).await {
-            Ok(WriteOutcome::Applied { .. }) => {
-                debug!(node = %node_id, chunks = rows.len(), "embedding push: applied")
-            }
-            Ok(WriteOutcome::NotApplied) => {
-                debug!(node = %node_id, "embedding push: RLS-rejected (read-only access)")
-            }
-            Err(e) => {
-                warn!(node = %node_id, error = %e, "embedding push: write failed — holding cursor for retry");
-                if let Some(m) = node_modified {
-                    failed_floor = Some(failed_floor.map_or(m, |f| f.min(m)));
-                }
-            }
-        }
-    }
-
-    if let Some(advance) = next_embedding_cursor(max_modified, failed_floor) {
-        let mut st = sync_state.lock().await;
-        st.set_embedding_cursor(advance.to_rfc3339());
-        if let Err(e) = st.save() {
-            warn!(error = %e, "embedding push: cursor save failed");
-        }
-    }
-    Ok(())
-}
-
-/// Decide where the embedding-push cursor advances after a sweep.
-///
-/// `max_seen` is the highest `modified_at` read this sweep; `failed_floor` is the
-/// earliest `modified_at` of a node whose push errored (if any). When a node
-/// errored we hold the cursor at its timestamp so the next sweep
-/// (`modified_at >= cursor`) re-reads and retries it (plus anything after, which
-/// is idempotent) — never advancing past a failure and silently dropping it.
-/// With no failures the cursor advances past everything seen.
-fn next_embedding_cursor(
-    max_seen: Option<DateTime<Utc>>,
-    failed_floor: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
-    failed_floor.or(max_seen)
-}
-
-/// A cloud `embeddings` row as returned by PostgREST. `vector` comes back in
-/// pgvector's text form (`"[f1,f2,…]"`).
-#[derive(Debug, serde::Deserialize)]
-struct CloudEmbeddingRow {
-    node_id: String,
-    chunk_index: i32,
-    #[serde(default)]
-    content: String,
-    vector: String,
-}
-
-/// Parse pgvector's text form `[f1,f2,…]` into a `Vec<f32>`. Tolerant of
-/// surrounding whitespace. Errors on a malformed component rather than dropping
-/// it — a silently-shortened vector would be the wrong dimension, a worse failure
-/// than skipping the row.
-fn parse_pgvector(s: &str) -> anyhow::Result<Vec<f32>> {
-    s.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split(',')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| {
-            t.parse::<f32>()
-                .map_err(|e| anyhow::anyhow!("malformed pgvector component {t:?}: {e}"))
-        })
-        .collect()
-}
-
-/// Stable hash of a chunk's content, used as the local `content_hash` for pulled
-/// embeddings (the cloud row stores `content`, not the hash core writes locally).
-/// Only used for local change-detection; any deterministic function of content works.
-fn content_hash(content: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    content.hash(&mut h);
-    format!("{:016x}", h.finish())
-}
-
-/// How often the embedding-pull sweep runs (#97).
-const EMBEDDING_PULL_INTERVAL: Duration = Duration::from_secs(15);
-
-/// Periodic embedding-pull sweep (#97): the receiving half. Independent + best-
-/// effort — every error is logged and the loop continues, so it never stalls
-/// node/edge sync. Exits on cancellation.
-async fn run_embedding_pull_sweep(
-    base_url: String,
-    anon_key: String,
-    schema: String,
-    token_rx: watch::Receiver<String>,
-    node_service: Arc<NodeService>,
-    cancel: CancellationToken,
-) {
-    let http = reqwest::Client::new();
-    loop {
-        // Refresh-aware: re-read the JWT each pass (#186).
-        let jwt = token_rx.borrow().clone();
-        if let Err(e) =
-            embedding_pull_once(&http, &base_url, &anon_key, &schema, &jwt, &node_service).await
-        {
-            warn!(error = %e, "embedding pull sweep errored — node/edge sync unaffected");
-        }
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep(EMBEDDING_PULL_INTERVAL) => {}
-        }
-    }
-}
-
-/// PostgREST page size for the pull. The server caps each response at its
-/// `db-max-rows` (1000 by default); the loop advances by the rows actually
-/// returned, so it drains correctly even if the server's cap is lower.
-const EMBEDDING_PULL_PAGE: usize = 1000;
-/// Defensive upper bound on rows pulled in one sweep, so a runaway can't loop
-/// forever. Far above any realistic per-user embedding count.
-const EMBEDDING_PULL_MAX_ROWS: usize = 200_000;
-
-/// One pull pass: fetch ALL RLS-visible cloud embeddings (paged — PostgREST caps
-/// a single response at `db-max-rows`, so without paging the tail is silently
-/// dropped and, on a no-generation receiver, lost forever), group by node, and
-/// upsert any whose local vectors differ. The change check compares every
-/// chunk's vector (not just the first) so a later-chunk edit isn't skipped.
-async fn embedding_pull_once(
-    http: &reqwest::Client,
-    base_url: &str,
-    anon_key: &str,
-    schema: &str,
-    jwt: &str,
-    node_service: &Arc<NodeService>,
-) -> anyhow::Result<()> {
-    let base = base_url.trim_end_matches('/');
-    let mut rows: Vec<CloudEmbeddingRow> = Vec::new();
-    let mut offset = 0usize;
-    loop {
-        // Stable `order` so limit/offset paging can't shift rows between pages.
-        let url = format!(
-            "{base}/rest/v1/embeddings?select=node_id,chunk_index,content,vector\
-             &order=node_id,chunk_index&limit={EMBEDDING_PULL_PAGE}&offset={offset}"
-        );
-        let resp = http
-            .get(&url)
-            .header("apikey", anon_key)
-            .header("Authorization", format!("Bearer {jwt}"))
-            .header("Accept-Profile", schema)
-            .send()
-            .await
-            .context("GET embeddings request")?;
-        if !resp.status().is_success() {
-            anyhow::bail!("GET embeddings: status {}", resp.status());
-        }
-        let page: Vec<CloudEmbeddingRow> = resp.json().await.context("decode embeddings rows")?;
-        let n = page.len();
-        if n == 0 {
-            break;
-        }
-        rows.extend(page);
-        offset += n;
-        if offset >= EMBEDDING_PULL_MAX_ROWS {
-            warn!(
-                rows = offset,
-                "embedding pull: hit the {EMBEDDING_PULL_MAX_ROWS}-row cap — applying a partial set"
-            );
-            break;
-        }
-    }
-
-    let mut by_node: std::collections::HashMap<String, Vec<CloudEmbeddingRow>> =
-        std::collections::HashMap::new();
-    for r in rows {
-        by_node.entry(r.node_id.clone()).or_default().push(r);
-    }
-
-    for (node_id, mut chunks) in by_node {
-        chunks.sort_by_key(|c| c.chunk_index);
-
-        // Parse every chunk's vector up front; a malformed one would be the wrong
-        // dimension, so skip the whole node rather than apply a corrupt vector.
-        let cloud_vecs: Vec<Vec<f32>> = match chunks
-            .iter()
-            .map(|c| parse_pgvector(&c.vector))
-            .collect::<anyhow::Result<_>>()
-        {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(node = %node_id, error = %e, "embedding pull: malformed vector — skipping node");
-                continue;
-            }
-        };
-
-        // Skip if the local copy already matches across ALL chunks (same count
-        // and every vector identical) — avoids re-applying our own pushes, and
-        // (unlike a first-vector-only check) catches a later-chunk edit.
-        let local = node_service
-            .get_embeddings(&node_id)
-            .await
-            .unwrap_or_default();
-        let unchanged = local.len() == cloud_vecs.len()
-            && local.iter().zip(&cloud_vecs).all(|(l, c)| l.vector == *c);
-        if unchanged {
-            continue;
-        }
-
-        let total = chunks.len() as i32;
-        let new_embs: Vec<nodespace_core::models::NewEmbedding> = chunks
-            .iter()
-            .zip(cloud_vecs)
-            .map(|(c, vector)| nodespace_core::models::NewEmbedding {
-                node_id: node_id.clone(),
-                vector,
-                model_name: None,
-                chunk_index: c.chunk_index,
-                chunk_start: 0,
-                chunk_end: c.content.len() as i32,
-                total_chunks: total,
-                content_hash: content_hash(&c.content),
-                token_count: 0,
-            })
-            .collect();
-        // Tag pulled vectors `origin = 'remote'` (#182/#183) so the push sweep
-        // (which reads only local-origin rows) never bounces them back to cloud.
-        if let Err(e) = node_service
-            .apply_remote_embeddings(&node_id, new_embs)
-            .await
-        {
-            warn!(node = %node_id, error = %e, "embedding pull: local apply failed");
-        } else {
-            debug!(node = %node_id, chunks = total, "embedding pull: applied");
-        }
-    }
-    Ok(())
-}
-
 /// Build the [`RefreshConfig`] for the proactive-refresh call. Returns `None` on
 /// the password-grant / auto-signin path (no Worker URL recorded).
 async fn build_refresh_config(handles: &OrchestratorHandles) -> Option<RefreshConfig> {
@@ -1277,7 +896,7 @@ async fn build_refresh_config(handles: &OrchestratorHandles) -> Option<RefreshCo
 /// Keep one live sync connection's access token fresh for its WHOLE lifetime —
 /// not just at orchestrator-iteration boundaries — and publish each rotation on
 /// the live token bus (`token_tx`) so the realtime channel (leave+re-join via
-/// `with_token_source`), the push path, and the embedding sweeps switch to the new
+/// `with_token_source`) and the push path switch to the new
 /// JWT *before* the old one is rejected. Without this the seed token expired
 /// (~60 min), realtime's `phx_join` was rejected, and the internal reconnect loop
 /// spun on the stale token forever (the iteration never returned to refresh) —
@@ -1343,7 +962,7 @@ async fn run_in_session_token_refresh(
                 match handles.token_store.current().await {
                     Some(entry) => {
                         // Publishing drives the realtime leave+re-join and rotates the
-                        // push / embedding-sweep JWT. A closed bus means the sync
+                        // push JWT. A closed bus means the sync
                         // service is gone — stop.
                         if token_tx.send(entry.access_token).is_err() {
                             return;
@@ -3668,38 +3287,18 @@ mod tests {
         assert!(res.is_ok(), "should stop on cancel");
     }
 
+    /// Regression guard (ADR-045: do not sync embeddings). The cloud `embeddings`
+    /// table caused a cursorless full-table pull every 15s (~140 GB egress). We
+    /// deleted the pull/push sweeps outright; embeddings are regenerated locally
+    /// from synced node content. This pins the sync/subscription surface to
+    /// nodes+relationships only so an embedding sweep can't silently return.
     #[test]
-    fn parse_pgvector_roundtrips_text_form() {
-        assert_eq!(parse_pgvector("[]").unwrap(), Vec::<f32>::new());
-        assert_eq!(parse_pgvector("[1]").unwrap(), vec![1.0]);
-        assert_eq!(
-            parse_pgvector("[0.5,-1.25,2]").unwrap(),
-            vec![0.5, -1.25, 2.0]
+    fn sync_tables_exclude_embeddings() {
+        assert_eq!(SYNC_TABLES, &["nodes", "relationships"]);
+        assert!(
+            !SYNC_TABLES.contains(&"embeddings"),
+            "embeddings must never be a synced/subscribed table (ADR-045)"
         );
-        // Tolerant of whitespace.
-        assert_eq!(parse_pgvector(" [ 1 , 2 ] ").unwrap(), vec![1.0, 2.0]);
-        // A malformed component errors (wrong-dimension is worse than skipping).
-        assert!(parse_pgvector("[1,bad,3]").is_err());
-    }
-
-    #[test]
-    fn embedding_cursor_holds_at_earliest_failure() {
-        let t1 = ts("2026-06-15T10:00:00+00:00");
-        let t2 = ts("2026-06-15T10:01:00+00:00");
-        let t3 = ts("2026-06-15T10:02:00+00:00");
-
-        // No failures → advance past everything seen.
-        assert_eq!(next_embedding_cursor(Some(t3), None), Some(t3));
-
-        // A node failed at t2 while later work reached t3 → hold at t2 so the
-        // failed node (and t3) re-sweep; never advance past the failure.
-        assert_eq!(next_embedding_cursor(Some(t3), Some(t2)), Some(t2));
-
-        // The earliest row failed → cursor holds (no forward progress this sweep).
-        assert_eq!(next_embedding_cursor(Some(t3), Some(t1)), Some(t1));
-
-        // Nothing read → nothing to advance.
-        assert_eq!(next_embedding_cursor(None, None), None);
     }
 
     #[test]

@@ -101,21 +101,6 @@ pub fn table_url(base_url: &str, table: &str) -> String {
     format!("{}/rest/v1/{}", base_url.trim_end_matches('/'), table)
 }
 
-/// Format a vector in pgvector's text input form `[f1,f2,…]` (#97). PostgREST
-/// casts the string to the `vector` column type server-side.
-pub fn pgvector_text(vector: &[f32]) -> String {
-    let mut s = String::with_capacity(vector.len() * 8 + 2);
-    s.push('[');
-    for (i, v) in vector.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&v.to_string());
-    }
-    s.push(']');
-    s
-}
-
 /// URL of a stored-procedure resource: `{base}/rest/v1/rpc/{fn}`.
 pub fn rpc_url(base_url: &str, function: &str) -> String {
     format!(
@@ -350,101 +335,6 @@ impl PostgrestWriter {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         classify_mutation(status, &body, 0)
-    }
-
-    /// Replace a node's vectors in the cloud `embeddings` table (#97).
-    ///
-    /// There is no unique `(node_id, chunk_index)` to upsert on, and core's
-    /// `upsert_embeddings` replaces a node's vectors wholesale, so this mirrors
-    /// it: DELETE the node's rows, then INSERT the new set. Both writes are
-    /// RLS-gated by the caller's *write* access to the node (`embeddings_delete`
-    /// / `embeddings_insert` follow `user_can_write_node`), so a `readOnly`
-    /// member's push is silently rejected → `NotApplied`. Vectors are sent in
-    /// pgvector's text form (`"[f1,f2,…]"`); `id` is server-generated.
-    ///
-    /// `rows` are `(chunk_index, content, vector)`. Empty `rows` just clears the
-    /// node's cloud embeddings (the DELETE) — e.g. when a node is re-indexed to
-    /// fewer chunks. Embeddings ride their own path; a rejection here never
-    /// blocks node/edge sync.
-    pub async fn replace_node_embeddings(
-        &self,
-        jwt: &str,
-        node_id: &str,
-        rows: &[(i32, String, Vec<f32>)],
-    ) -> Result<WriteOutcome> {
-        let del = self
-            .auth(
-                self.http
-                    .delete(table_url(&self.config.base_url, "embeddings")),
-                jwt,
-            )
-            .query(&[("node_id", format!("eq.{node_id}"))])
-            .header("Content-Profile", &self.config.schema)
-            .header("Accept-Profile", &self.config.schema)
-            .header("Prefer", "return=minimal")
-            .send()
-            .await
-            .context("DELETE embeddings request")?;
-        let del_status = del.status().as_u16();
-        let del_body = del.text().await.unwrap_or_default();
-        // A `readOnly` member can't write embeddings: the DELETE is RLS-rejected,
-        // nothing was removed, so it's safe to report NotApplied and let the cursor
-        // advance (embeddings ride their own path; the read-only push just re-rejects).
-        if is_rls_rejection(del_status, &del_body) {
-            return Ok(WriteOutcome::NotApplied);
-        }
-        // Any other non-success DELETE is a real error — bail so the cursor holds.
-        // We must know the DELETE's outcome before the INSERT half (#203).
-        if !(200..300).contains(&del_status) {
-            bail!("DELETE embeddings failed: HTTP {del_status}: {del_body}");
-        }
-        // Past this point the DELETE SUCCEEDED — the node's cloud vectors are gone.
-
-        if rows.is_empty() {
-            return Ok(WriteOutcome::Applied { cloud_version: 0 });
-        }
-
-        let payload: Vec<Value> = rows
-            .iter()
-            .map(|(chunk_index, content, vector)| {
-                serde_json::json!({
-                    "node_id": node_id,
-                    "chunk_index": chunk_index,
-                    "content": content,
-                    "vector": pgvector_text(vector),
-                })
-            })
-            .collect();
-
-        let resp = self
-            .auth(
-                self.http
-                    .post(table_url(&self.config.base_url, "embeddings")),
-                jwt,
-            )
-            .header("Content-Profile", &self.config.schema)
-            .header("Prefer", "return=minimal")
-            .json(&payload)
-            .send()
-            .await
-            .context("INSERT embeddings request")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        // #203: the replace is a non-atomic DELETE-then-INSERT and the DELETE above
-        // already succeeded (a readOnly member returned NotApplied before any
-        // deletion). If the INSERT half is `NotApplied` now, the cloud is left with
-        // NO vectors for this node while `Ok(NotApplied)` would let the sweep advance
-        // its cursor past the node — the vectors are silently lost until a local
-        // recompute. Surface it as an error so the embedding cursor HOLDS and the
-        // replace is retried next sweep (the embedding cursor is independent of
-        // node/edge sync, so this never blocks them).
-        match classify_insert(status, &body, 0)? {
-            WriteOutcome::NotApplied => bail!(
-                "replace_node_embeddings: INSERT not applied after the DELETE succeeded — \
-                 holding cursor to avoid losing node {node_id}'s cloud vectors"
-            ),
-            applied => Ok(applied),
-        }
     }
 
     /// Atomically INSERT a new node together with its `member_of` edge, via the
@@ -736,13 +626,6 @@ mod tests {
         assert_eq!(require_id(&json!({"id": "abc", "x": 1})).unwrap(), "abc");
         assert!(require_id(&json!({"x": 1})).is_err());
         assert!(require_id(&json!({"id": ""})).is_err());
-    }
-
-    #[test]
-    fn pgvector_text_formats_bracketed_csv() {
-        assert_eq!(pgvector_text(&[]), "[]");
-        assert_eq!(pgvector_text(&[1.0]), "[1]");
-        assert_eq!(pgvector_text(&[0.5, -1.25, 2.0]), "[0.5,-1.25,2]");
     }
 
     #[test]
