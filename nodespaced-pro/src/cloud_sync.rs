@@ -1510,6 +1510,74 @@ fn jwt_email(jwt: &str) -> Option<String> {
     jwt_claim(jwt, "email").filter(|s| !s.is_empty())
 }
 
+/// The signed-in user's display name for a profile-provisioned PersonNode (#248).
+/// GoTrue puts the OAuth-provider name under `user_metadata` (Google emits both
+/// `full_name` and `name`); a top-level `name` is tolerated as a fallback. `None`
+/// when no non-empty name claim is present (the person is then created email-only,
+/// and `compute_display_name` falls back to the email).
+fn jwt_name(jwt: &str) -> Option<String> {
+    for key in ["full_name", "name"] {
+        if let Some(v) = jwt_user_metadata_str(jwt, key).filter(|s| !s.is_empty()) {
+            return Some(v);
+        }
+    }
+    jwt_claim(jwt, "name").filter(|s| !s.is_empty())
+}
+
+/// Read a string field from the JWT's nested `user_metadata` object (where GoTrue
+/// stashes OAuth-provider profile fields). Unverified, like [`jwt_claim`] — used
+/// only for identity display, never authorization.
+fn jwt_user_metadata_str(jwt: &str, key: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("user_metadata")?
+        .get(key)?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Create a fresh PersonNode from the OAuth/JWT profile for a brand-new user who has
+/// no local seed to bind (#248). Name/email come from the token claims; the node is
+/// seeded `auth_status: "local"` so the very next line of the bind flow treats it
+/// exactly like an install seed (push → `auth_identities` INSERT → flip to
+/// `"bound"`). Returns the persisted node, or `None` if creation failed (caller
+/// retries next reconnect). Only ever called when `local_seed_person` returned
+/// `None`, so this never produces a duplicate for an existing user.
+async fn create_person_from_profile(
+    ns: &Arc<NodeService>,
+    jwt: &str,
+) -> Option<nodespace_core::Node> {
+    let name = jwt_name(jwt);
+    let email = jwt_email(jwt);
+    let mut person_props = serde_json::Map::new();
+    person_props.insert("auth_status".into(), serde_json::json!("local"));
+    if let Some(name) = &name {
+        person_props.insert("name".into(), serde_json::json!(name));
+    }
+    if let Some(email) = &email {
+        person_props.insert("email".into(), serde_json::json!(email));
+    }
+    let node = nodespace_core::Node::new(
+        "person".to_string(),
+        String::new(),
+        serde_json::json!({ "person": person_props }),
+    );
+    let id = match ns.create_node(node).await {
+        Ok(id) => id,
+        Err(e) => {
+            warn!(error = %e, "identity bind: creating PersonNode from profile failed — will retry");
+            return None;
+        }
+    };
+    ns.get_node(&id).await.ok().flatten()
+}
+
 /// The local seed PersonNode awaiting bind: the one with `auth_status: "local"`.
 /// `None` once bound (it flips to `"bound"`) or when core predates the #133 seed.
 async fn local_seed_person(ns: &Arc<NodeService>) -> Option<nodespace_core::Node> {
@@ -1535,16 +1603,39 @@ async fn ensure_identity_bound(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) {
-    if sync_state.lock().await.bound_person_id().is_some() {
-        return; // already bound on this device
-    }
-    let Some(person) = local_seed_person(ns).await else {
-        return; // no seeded local person (pre-#133 core)
-    };
     let Some(uid) = jwt_subject(jwt) else {
         warn!("identity bind: JWT has no decodable `sub` claim — skipping");
         return;
     };
+
+    // Re-evaluate identity when the signed-in uid changed (#248). A device that
+    // resumed a *prior* user's persisted session carries that user's cached
+    // `bound_person_id`; without this, the `is_some()` guard below would
+    // short-circuit and a brand-new OAuth user would never get a PersonNode →
+    // `accept_invite` fails "no bound identity". If the cached binding was for a
+    // different uid, drop it so this user is (re-)bound / created below. An unknown
+    // prior uid (older state that predates `bound_uid`) is treated as stale too, so
+    // the current uid is authoritatively (re-)established.
+    {
+        let mut st = sync_state.lock().await;
+        if st.bound_person_id().is_some() {
+            let same_user = st.bound_uid() == Some(uid.as_str());
+            if same_user {
+                return; // already bound for THIS user on this device
+            }
+            info!(
+                new_uid = %uid,
+                "identity bind: signed-in uid differs from the cached binding — \
+                 re-evaluating identity for the new user (#248)"
+            );
+            st.clear_bound_person_id();
+            if let Err(e) = st.save() {
+                warn!(error = %e, "identity bind: clearing stale binding failed — will retry");
+                return;
+            }
+        }
+    }
+
     let Ok(http) = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -1553,6 +1644,29 @@ async fn ensure_identity_bound(
         return;
     };
     let base = config.base_url.trim_end_matches('/');
+
+    // Resolve the PersonNode to bind to this uid:
+    //   * the local seed (`auth_status: "local"`) core plants on install — the
+    //     normal first-Pro-upgrade path; OR
+    //   * for a genuinely NEW OAuth user (no local seed left — e.g. the seed was
+    //     already retired by a prior adoption on this device, or this uid simply has
+    //     no local person yet) create one from the OAuth/JWT profile (name + email
+    //     from the token claims) so `accept_invite` has a bound identity (#248).
+    // Never create when a seed exists → existing users bind/adopt their one seed, no
+    // duplicate PersonNode.
+    let person = match local_seed_person(ns).await {
+        Some(seed) => seed,
+        None => match create_person_from_profile(ns, jwt).await {
+            Some(created) => {
+                info!(person_node_id = %created.id, "identity bind: created PersonNode from OAuth profile for a new user (#248)");
+                created
+            }
+            None => {
+                warn!("identity bind: no local seed and could not create a person from profile — will retry");
+                return;
+            }
+        },
+    };
 
     // The `auth_identities.person_node_id` FK requires the PersonNode row to exist
     // in cloud.nodes first. The seed runs at NodeService construction — before the
@@ -1623,7 +1737,7 @@ async fn ensure_identity_bound(
     if (200..300).contains(&status) || (dup && body.contains("person_node_id")) {
         // Success, or a person_node_id unique-violation = this person already bound
         // (idempotent — e.g. a prior reconnect inserted it before persisting state).
-        mark_person_bound(ns, &person, sync_state).await;
+        mark_person_bound(ns, &person, sync_state, &uid).await;
         info!(person_node_id = %person.id, "identity bound to Supabase uid (#125)");
     } else if dup && body.contains("supabase_uid") {
         // This Supabase account is already bound to a DIFFERENT person_node_id — a
@@ -1644,7 +1758,7 @@ async fn ensure_identity_bound(
         if bound_id == person.id {
             // The bound person already IS our seed (a prior reconnect inserted the
             // row, then we failed to read it back above) — mark bound idempotently.
-            mark_person_bound(ns, &person, sync_state).await;
+            mark_person_bound(ns, &person, sync_state, &uid).await;
             info!(person_node_id = %person.id, "identity bind: already bound to this person (idempotent)");
             return;
         }
@@ -1652,7 +1766,7 @@ async fn ensure_identity_bound(
             warn!(bound_id = %bound_id, "identity bind: cloud-bound PersonNode not yet readable — will retry");
             return;
         };
-        match adopt_cloud_person(ns, sync_state, &cloud_person, &person).await {
+        match adopt_cloud_person(ns, sync_state, &cloud_person, &person, &uid).await {
             Ok(()) => info!(
                 adopted = %bound_id,
                 retired_seed = %person.id,
@@ -1677,6 +1791,7 @@ async fn mark_person_bound(
     ns: &Arc<NodeService>,
     person: &nodespace_core::Node,
     sync_state: &Arc<Mutex<SyncStateManager>>,
+    uid: &str,
 ) {
     let mut props = person.properties.clone();
     if let Some(person_ns) = props
@@ -1695,7 +1810,7 @@ async fn mark_person_bound(
         return;
     }
     let mut st = sync_state.lock().await;
-    st.set_bound_person_id(&person.id);
+    st.set_bound_person_id(&person.id, uid);
     if let Err(e) = st.save() {
         warn!(error = %e, "identity bind: persisting bound_person_id failed");
     }
@@ -1793,6 +1908,7 @@ async fn adopt_cloud_person(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     cloud_person: &nodespace_core::Node,
     local_seed: &nodespace_core::Node,
+    uid: &str,
 ) -> Result<(), NodeServiceError> {
     // 1. Land the adopted person locally (create, or update if already pulled).
     apply_node_upsert(ns, &cloud_person.id, cloud_person, cloud_person.version).await?;
@@ -1804,7 +1920,7 @@ async fn adopt_cloud_person(
         .ok()
         .flatten()
         .unwrap_or_else(|| cloud_person.clone());
-    mark_person_bound(ns, &adopted, sync_state).await;
+    mark_person_bound(ns, &adopted, sync_state, uid).await;
     // 3. Retire the local random seed — exactly one identity must remain.
     if !local_seed.content.is_empty() {
         warn!(
@@ -3379,7 +3495,7 @@ mod tests {
         svc.sync_state
             .lock()
             .await
-            .set_bound_person_id("person-mayank");
+            .set_bound_person_id("person-mayank", "uid-mayank");
         let secret = InMemoryStore::default();
         crate::auth::session::save(&secret, &svc.config.user_id, "rt", "http://w").unwrap();
         assert!(
@@ -3717,7 +3833,7 @@ mod tests {
         );
         let seed_local = ns.get_node("local-random-uuid").await.unwrap().unwrap();
 
-        adopt_cloud_person(&ns, &sync_state, &cloud, &seed_local)
+        adopt_cloud_person(&ns, &sync_state, &cloud, &seed_local, "uid-michael")
             .await
             .unwrap();
 
@@ -3731,6 +3847,11 @@ mod tests {
         assert_eq!(
             sync_state.lock().await.bound_person_id(),
             Some("person-michael")
+        );
+        assert_eq!(
+            sync_state.lock().await.bound_uid(),
+            Some("uid-michael"),
+            "adoption records the uid the person was bound for (#248 re-eval key)"
         );
         // Adopted node carries auth_status: "bound", and no "local" person lingers.
         assert_eq!(
@@ -3780,5 +3901,107 @@ mod tests {
             Some("https://pro.nodespace.ai"),
             "worker URL recorded for the refresh grant"
         );
+    }
+
+    /// #248: the display name for a profile-provisioned PersonNode is read from the
+    /// GoTrue `user_metadata` object (where OAuth-provider profile fields land),
+    /// preferring `full_name`, and is `None` when no name claim is present.
+    #[test]
+    fn jwt_name_reads_user_metadata() {
+        use base64::Engine as _;
+        let enc = |raw: &[u8]| {
+            let p = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+            format!("hdr.{p}.sig")
+        };
+        // Google shape: name under user_metadata.full_name.
+        let jwt = enc(br#"{"sub":"u1","email":"a@b.com","user_metadata":{"full_name":"Ada Lovelace","name":"ada"}}"#);
+        assert_eq!(jwt_name(&jwt).as_deref(), Some("Ada Lovelace"));
+        // Falls back to user_metadata.name, then top-level name.
+        let jwt2 = enc(br#"{"sub":"u1","user_metadata":{"name":"only-name"}}"#);
+        assert_eq!(jwt_name(&jwt2).as_deref(), Some("only-name"));
+        let jwt3 = enc(br#"{"sub":"u1","name":"top-level"}"#);
+        assert_eq!(jwt_name(&jwt3).as_deref(), Some("top-level"));
+        // No name claim anywhere → None (person created email-only).
+        let jwt4 = enc(br#"{"sub":"u1","email":"a@b.com"}"#);
+        assert_eq!(jwt_name(&jwt4), None);
+    }
+
+    /// #248: for a brand-NEW OAuth user with no local seed, the bind flow creates a
+    /// PersonNode from the JWT profile — name + email populated, seeded
+    /// `auth_status: "local"` so the very next bind step treats it like an install
+    /// seed. This is the create branch; the adopt/bind branches (tested above) run
+    /// only when a seed already exists, so no duplicate is ever produced.
+    #[tokio::test]
+    async fn create_person_from_profile_populates_name_and_email() {
+        use base64::Engine as _;
+        use nodespace_core::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        // Fresh NodeService seeds one empty local person (auth_status absent). Delete
+        // it so this test exercises the genuinely-no-seed create path in isolation.
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        for p in ns.query_nodes_by_type("person", None).await.unwrap() {
+            ns.delete_node(&p.id, p.version).await.unwrap();
+        }
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"sub":"new-uid","email":"new@user.dev","user_metadata":{"full_name":"New User"}}"#,
+        );
+        let jwt = format!("hdr.{payload}.sig");
+
+        let created = create_person_from_profile(&ns, &jwt)
+            .await
+            .expect("a person is created from the profile");
+        let person = created.properties.get("person").unwrap();
+        assert_eq!(
+            person.get("name").and_then(|v| v.as_str()),
+            Some("New User")
+        );
+        assert_eq!(
+            person.get("email").and_then(|v| v.as_str()),
+            Some("new@user.dev")
+        );
+        assert_eq!(
+            person.get("auth_status").and_then(|v| v.as_str()),
+            Some("local"),
+            "seeded local so the immediately-following bind step pushes + binds it"
+        );
+        // It IS the seed the bind step will pick up next.
+        assert_eq!(local_seed_person(&ns).await.map(|n| n.id), Some(created.id));
+    }
+
+    /// #248: identity re-evaluation key. A device that resumed a PRIOR user's session
+    /// carries that user's `bound_person_id` + `bound_uid`. The bind guard must
+    /// short-circuit only when the signed-in uid MATCHES the cached uid; a different
+    /// (or unknown) uid means the cached binding is stale and must be cleared so the
+    /// new user is bound/created. This asserts the pure-state decision the guard makes
+    /// (no network).
+    #[test]
+    fn stale_binding_detected_on_uid_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        st.set_bound_person_id("person-prev", "uid-prev");
+
+        // Same uid → binding is current, guard would short-circuit (no re-eval).
+        assert_eq!(st.bound_uid(), Some("uid-prev"));
+        assert!(st.bound_person_id().is_some());
+        // A different signed-in uid → stale; clearing returns to un-provisioned so
+        // the new user gets bound/created.
+        assert_ne!(st.bound_uid(), Some("uid-new"));
+        st.clear_bound_person_id();
+        assert!(st.bound_person_id().is_none());
+        assert!(st.bound_uid().is_none());
     }
 }
