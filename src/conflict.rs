@@ -58,9 +58,20 @@ impl CloudTimeCache {
         }
     }
 
-    /// Record the server commit timestamp observed for `node_id`.
+    /// Record the server commit timestamp observed for `node_id`. A no-op if a
+    /// newer timestamp is already cached: Realtime delivers `postgres_changes`
+    /// for a given row in commit order (Postgres's WAL is a single ordered
+    /// stream per logical-replication slot), so an out-of-order call here would
+    /// mean a redelivery or reordering upstream — guard against regressing the
+    /// cache rather than trusting that invariant silently.
     pub fn record(&self, node_id: &str, commit_timestamp: DateTime<Utc>) {
-        self.inner.insert(node_id.to_string(), commit_timestamp);
+        if self
+            .inner
+            .get(node_id)
+            .is_none_or(|existing| commit_timestamp > existing)
+        {
+            self.inner.insert(node_id.to_string(), commit_timestamp);
+        }
     }
 
     /// The most recently observed commit timestamp for `node_id`, if any.
@@ -239,6 +250,24 @@ impl ConflictResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_time_cache_ignores_out_of_order_record() {
+        let cache = CloudTimeCache::new();
+        let earlier = DateTime::from_timestamp(1000, 0).unwrap();
+        let later = DateTime::from_timestamp(2000, 0).unwrap();
+
+        cache.record("n1", later);
+        // An out-of-order/redelivered older commit_timestamp must not regress
+        // the cache — the resolver always sees the most recent one observed.
+        cache.record("n1", earlier);
+        assert_eq!(cache.get("n1"), Some(later));
+
+        // A genuinely newer timestamp still overwrites.
+        let newest = DateTime::from_timestamp(3000, 0).unwrap();
+        cache.record("n1", newest);
+        assert_eq!(cache.get("n1"), Some(newest));
+    }
 
     fn node(id: &str, version: u64, parent: Option<&str>, deleted: bool) -> NodeVersionInfo {
         NodeVersionInfo {
