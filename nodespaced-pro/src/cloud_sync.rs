@@ -1495,11 +1495,15 @@ async fn reconcile_membership(
     let mut new_known: std::collections::BTreeSet<String> = known.iter().cloned().collect();
 
     // Gained: one from-0 replay covers ALL gained collections at once. It re-pulls
-    // the entire RLS-visible set — the `nodes` table has no collection column to
-    // scope by — but the stale-version gate makes re-applying already-current rows
-    // a cheap no-op. So it is correct but O(visible rows) on any reconnect with a
-    // gain; deliberate, noted here so it isn't mistaken for a bug. The gained
-    // collections are marked known only if every row applied.
+    // the entire RLS-visible set — the `nodes` table has no collection column, and
+    // node access is reachability-based (has_child traversal), so it can't be scoped
+    // client-side by a flat membership list — but the stale-version gate makes
+    // re-applying already-current rows a cheap no-op. Correct but O(visible rows) on
+    // any reconnect with a gain; steady-state it fires once per real gain (the set is
+    // folded into `known` on success). The row PROJECTION is now narrowed (NODE_SELECT
+    // drops the unused `deleted_at`); scoping the row COUNT to just the gained
+    // collections' reachable ids needs a cloud-side reachability RPC — tracked as a
+    // follow-up. The gained collections are marked known only if every row applied.
     if !delta.gained.is_empty() {
         match replay_nodes_since(
             &http,
