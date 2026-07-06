@@ -78,14 +78,6 @@ pub struct SyncStateData {
     #[serde(default)]
     pub db_epoch: Option<String>,
 
-    /// Cursor for the embedding-push sweep (#97). Unlike nodes/relationships,
-    /// embeddings have no `sync_seq`, so the sweep advances over `modified_at`
-    /// (rfc3339 UTC string). The daemon pushes embeddings with `modified_at >=`
-    /// this and advances it to the max pushed. `None` ⇒ from the beginning.
-    /// Reset alongside the other cursors when the local DB is replaced.
-    #[serde(default)]
-    pub last_embedding_cursor: Option<String>,
-
     /// This device's bound PersonNode id (#125). Recorded **locally** when the
     /// daemon binds the local PersonNode to its Supabase identity, so the actor
     /// is identifiable across restarts without writing the (private) `supabase_uid`
@@ -170,25 +162,6 @@ impl SyncStateManager {
         }
     }
 
-    /// Return the embedding-push sweep cursor (rfc3339 UTC `modified_at`), if any (#97).
-    pub fn last_embedding_cursor(&self) -> Option<&str> {
-        self.state.last_embedding_cursor.as_deref()
-    }
-
-    /// Advance the embedding-push cursor. Monotonic: only moves forward. Compares
-    /// lexicographically, which equals chronological order for the UTC rfc3339
-    /// `modified_at` strings core writes (same invariant as `embeddings_modified_since`).
-    pub fn set_embedding_cursor(&mut self, cursor: String) {
-        let advances = self
-            .state
-            .last_embedding_cursor
-            .as_deref()
-            .is_none_or(|current| cursor.as_str() > current);
-        if advances {
-            self.state.last_embedding_cursor = Some(cursor);
-        }
-    }
-
     /// Clear both sync cursors when the underlying DB has changed identity (was
     /// reset or replaced), so a stale advanced cursor can't skip rows the fresh DB
     /// never received (#96/#123). `db_epoch` is a stable per-DB stamp (the DB
@@ -202,7 +175,6 @@ impl SyncStateManager {
         let dropped = self.state.last_sync_cursor.is_some() || self.state.last_rel_cursor.is_some();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
-        self.state.last_embedding_cursor = None;
         self.state.db_epoch = Some(db_epoch.to_string());
         dropped
     }
@@ -425,56 +397,6 @@ mod tests {
         assert!(mgr.last_sync_cursor().is_none());
         assert!(mgr.data().nodes.is_empty());
         assert!(mgr.data().last_full_sync.is_none());
-    }
-
-    #[test]
-    fn embedding_cursor_is_monotonic_and_persists() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("sync_state.json");
-        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
-        assert_eq!(mgr.last_embedding_cursor(), None);
-
-        mgr.set_embedding_cursor("2026-06-15T10:00:00+00:00".to_string());
-        assert_eq!(
-            mgr.last_embedding_cursor(),
-            Some("2026-06-15T10:00:00+00:00")
-        );
-
-        // An older timestamp must not move the cursor backward.
-        mgr.set_embedding_cursor("2026-06-15T09:00:00+00:00".to_string());
-        assert_eq!(
-            mgr.last_embedding_cursor(),
-            Some("2026-06-15T10:00:00+00:00")
-        );
-
-        // A newer one advances it, and it survives a save/load round-trip.
-        mgr.set_embedding_cursor("2026-06-15T11:00:00+00:00".to_string());
-        mgr.save().unwrap();
-        let mgr2 = SyncStateManager::load(path).unwrap();
-        assert_eq!(
-            mgr2.last_embedding_cursor(),
-            Some("2026-06-15T11:00:00+00:00")
-        );
-    }
-
-    #[test]
-    fn reset_cursors_clears_embedding_cursor_on_db_change() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("sync_state.json");
-        let mut mgr = SyncStateManager::load(path).unwrap();
-        mgr.reset_cursors_if_db_changed("epoch-1"); // record the initial DB identity
-        mgr.set_embedding_cursor("2026-06-15T10:00:00+00:00".to_string());
-
-        // Same DB identity → cursor preserved.
-        mgr.reset_cursors_if_db_changed("epoch-1");
-        assert_eq!(
-            mgr.last_embedding_cursor(),
-            Some("2026-06-15T10:00:00+00:00")
-        );
-
-        // DB replaced → cursor wiped so a stale cursor can't skip the fresh DB's rows.
-        mgr.reset_cursors_if_db_changed("epoch-2");
-        assert_eq!(mgr.last_embedding_cursor(), None);
     }
 
     #[test]

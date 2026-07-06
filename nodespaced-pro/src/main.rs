@@ -275,9 +275,9 @@ async fn main() -> Result<()> {
 
     // Embedding generation (#180): mirror the community daemon. A background task
     // loads the NLP model (if present) and wires the EmbeddingProcessor so node
-    // edits generate root embeddings; the push sweep then mirrors them to Supabase
-    // and the pull sweep applies them on other devices. Absent model → stays
-    // disabled (warned, non-fatal); the embedding sync data plane is unaffected.
+    // edits generate root embeddings LOCALLY. Embeddings are never replicated to
+    // the cloud (ADR-045); each device regenerates them from synced node content.
+    // Absent model → stays disabled (warned, non-fatal).
     let embedding_state: Arc<RwLock<Option<EmbeddingReady>>> = Arc::new(RwLock::new(None));
     // #207: a separate handle holding just `Arc<NodeEmbeddingService>` once the
     // model loads — what LocalAgentService and the agent-session GraphContextAssembler
@@ -514,9 +514,9 @@ fn resolve_model_path() -> Option<PathBuf> {
 }
 
 /// Background task (#180): load the NLP model and wire the `EmbeddingProcessor`
-/// so node edits generate root embeddings. Non-fatal — logs and leaves `state`
-/// `None` if anything fails, so the daemon (and the embedding sync data plane)
-/// keep working without generation.
+/// so node edits generate root embeddings locally. Non-fatal — logs and leaves
+/// `state` `None` if anything fails, so the daemon keeps working without
+/// generation.
 async fn load_embedding_model_bg(
     model_path: PathBuf,
     store: Arc<SqliteStore>,
@@ -591,7 +591,7 @@ async fn load_embedding_model_bg(
         embedding_service,
         processor,
     });
-    info!("Embedding model loaded — generation active (push sweep will mirror to cloud)");
+    info!("Embedding model loaded — local generation active");
 }
 
 /// GPU drain (#180): drop the processor (shuts down its background task), then

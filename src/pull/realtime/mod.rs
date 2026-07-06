@@ -67,7 +67,7 @@ pub struct RealtimeConfig {
     pub jwt: String,
     /// Tenant schema, e.g. `tenant_demo`.
     pub schema: String,
-    /// Replicated tables to subscribe to, e.g. `["nodes","relationships","embeddings"]`.
+    /// Replicated tables to subscribe to, e.g. `["nodes","relationships"]`.
     pub tables: Vec<String>,
     /// Heartbeat cadence.
     pub heartbeat: Duration,

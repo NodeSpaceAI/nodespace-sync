@@ -33,7 +33,6 @@ use crate::pull::realtime::{ChangeKind, PostgresChange};
 /// Table names the pull path applies. Anything else is ignored.
 pub const TABLE_NODES: &str = "nodes";
 pub const TABLE_RELATIONSHIPS: &str = "relationships";
-pub const TABLE_EMBEDDINGS: &str = "embeddings";
 
 fn default_lifecycle() -> String {
     "active".to_string()
@@ -162,9 +161,8 @@ impl RemoteApply {
 
 /// Map a raw `postgres_changes` row to a Core-shaped [`RemoteApply`].
 ///
-/// Returns `Ok(None)` for changes the pull path doesn't apply directly:
-/// - `embeddings` (applied via the embedding path, not the node apply loop)
-/// - any unknown table
+/// Returns `Ok(None)` for changes on any table the pull path doesn't apply
+/// directly (any table other than `nodes` / `relationships`).
 ///
 /// Errors on a structurally invalid row (missing table, or a record that fails
 /// to deserialize) so the caller can log + skip without crashing the loop.
@@ -212,8 +210,6 @@ pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
                 }
             }
         },
-        // Embeddings flow through the dedicated embedding apply path, not here.
-        TABLE_EMBEDDINGS => Ok(None),
         _ => Ok(None),
     }
 }
@@ -292,7 +288,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
     async fn handle(&self, change: PostgresChange) {
         let apply = match map_change(&change) {
             Ok(Some(a)) => a,
-            Ok(None) => return, // embeddings / unknown table — not applied here
+            Ok(None) => return, // unknown table — not applied here
             Err(e) => {
                 error!(error = %e, table = %change.table, "supabase pull: undecodable change, skipping");
                 return;
@@ -444,6 +440,10 @@ mod tests {
         assert!(map_change(&del).unwrap().is_none());
     }
 
+    // Regression guard (ADR-045): the cloud `embeddings` table is no longer
+    // synced or subscribed to. Even if an `embeddings` postgres_change somehow
+    // arrives, the pull path must never apply it — embeddings are regenerated
+    // locally, never replicated.
     #[test]
     fn embeddings_and_unknown_tables_are_ignored() {
         let mut emb = node_change("INSERT", json!({"id": "e1"}), Value::Null);
