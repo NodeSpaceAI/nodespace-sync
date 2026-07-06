@@ -1,6 +1,5 @@
 # Rust build artifacts
 /target/
-Cargo.lock
 
 # Editor and OS files
 .DS_Store
@@ -21,3 +20,5 @@ history.txt
 # Experiment harness dependencies and outputs
 experiments/*/harness/node_modules/
 experiments/*/transcripts/
+experiments/*/Cargo.lock
+experiments/*/target/
