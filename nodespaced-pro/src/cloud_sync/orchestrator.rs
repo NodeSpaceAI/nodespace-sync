@@ -1,0 +1,1087 @@
+//! Orchestrator loop: builds the [`SupabaseSyncService`] on the current JWT, runs
+//! it until it exits `Degraded`, and drives the background reconnect catch-up,
+//! post-import push-unsynced sweep, and in-session token refresh alongside it.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
+use nodespace_sync::auth::supabase::sign_in_password;
+use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::migration::push::{
+    is_migratable_id, push_children_edges, push_node, NodePushOutcome,
+};
+use nodespace_sync::pull::realtime::RealtimeConfig;
+use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
+use nodespace_sync::push::supabase::PushNode;
+use nodespace_sync::state::SyncStateManager;
+use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
+use tokio::sync::{broadcast, watch, Mutex};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
+
+use crate::auth::{AuthState, RefreshOutcome, TokenEntry};
+use crate::pb::sync_status_event::State as PbState;
+use crate::pb::SyncStatusEvent;
+
+use super::apply::{init_recovery_log, DaemonApply, EdgeCache};
+use super::grpc::sync_status_to_pb;
+use super::identity::{ensure_identity_bound, jwt_email};
+use super::reconnect::{reconcile_membership, redeem_pending_invites, run_reconnect_replay};
+use super::{OrchestratorHandles, ProConfig, SYNC_TABLES};
+
+/// After the last local node-create event, wait this long with no further events
+/// before sweeping (#212). A bulk import emits a burst of root NodeCreated events;
+/// debouncing coalesces them into a single sweep once the import settles, instead
+/// of one sweep per event.
+const UNSYNCED_SWEEP_DEBOUNCE: Duration = Duration::from_secs(3);
+
+pub fn spawn_orchestrator(
+    handles: OrchestratorHandles,
+    node_service: Arc<NodeService>,
+    config: ProConfig,
+    status_tx: watch::Sender<SyncStatusEvent>,
+    cancel: CancellationToken,
+) {
+    // Apply-side NodeService is tagged `sync-service` so the L1 echo gate
+    // suppresses the resulting domain event from being re-pushed.
+    let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
+    let echo = Arc::new(EchoGuard::new());
+
+    tokio::spawn(run_orchestrator_loop(OrchestratorContext {
+        handles,
+        node_service,
+        sync_service_local,
+        echo,
+        config,
+        status_tx,
+        cancel,
+    }));
+}
+
+struct OrchestratorContext {
+    handles: OrchestratorHandles,
+    node_service: Arc<NodeService>,
+    sync_service_local: Arc<NodeService>,
+    echo: Arc<EchoGuard>,
+    config: ProConfig,
+    status_tx: watch::Sender<SyncStatusEvent>,
+    cancel: CancellationToken,
+}
+
+async fn run_orchestrator_loop(ctx: OrchestratorContext) {
+    let OrchestratorContext {
+        handles,
+        node_service,
+        sync_service_local,
+        echo,
+        config,
+        status_tx,
+        cancel,
+    } = ctx;
+
+    // Local-only recovered-items log for this user (core#1303 population).
+    init_recovery_log(&config.user_id);
+
+    // Sign-out signal (#199 S6): the connected phase selects on this to tear the
+    // live connection down when the user signs out.
+    let mut signout_rx = handles.signout_rx.clone();
+
+    const BACKOFF_BASE: Duration = Duration::from_secs(2);
+    const BACKOFF_CAP: Duration = Duration::from_secs(60);
+    const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+    let mut backoff = BACKOFF_BASE;
+
+    loop {
+        if cancel.is_cancelled() {
+            info!("orchestrator loop: cancelled");
+            return;
+        }
+
+        // --- Step 1 — token or wait ---
+        if handles.current_token().await.is_none() {
+            let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
+                reason: crate::auth::ReauthReason::NeverAuthenticated,
+            });
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::AuthRequired as i32,
+                detail: "no token — awaiting sign-in".into(),
+                ..Default::default()
+            });
+            tokio::select! {
+                _ = cancel.cancelled() => continue,
+                _ = tokio::time::sleep(backoff) => {},
+                _ = handles.token_store.wait_for_change() => {},
+            }
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+            continue;
+        }
+
+        // --- Step 1.5 — proactive refresh BEFORE using the token (Worker path only) ---
+        if let Some(result) = handles.refresh_if_due().await {
+            match result {
+                // The refresh token rotates on success, so re-persist the latest (#154).
+                Ok(RefreshOutcome::Refreshed) => handles.persist_session(&config.user_id).await,
+                Ok(RefreshOutcome::Skipped) => {}
+                Ok(RefreshOutcome::ReauthRequired) => {
+                    // The saved refresh token is dead — drop it so we don't retry it
+                    // every boot; fall back to a real sign-in.
+                    crate::auth::session::clear(
+                        &crate::auth::keychain::KeychainStore::new(&config.schema),
+                        &config.user_id,
+                    );
+                    let _ = status_tx.send(SyncStatusEvent {
+                        state: PbState::AuthRequired as i32,
+                        detail: "refresh failed — awaiting re-sign-in".into(),
+                        ..Default::default()
+                    });
+                    wait_or_cancel(&cancel, backoff).await;
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                    continue;
+                }
+                Err(e) => debug!(error = %e, "proactive refresh: debounced / transient"),
+            }
+        }
+        let Some(token) = handles.current_token().await else {
+            continue;
+        };
+
+        // --- Step 2 — start the live service, then run the heavy startup catch-up
+        //     (reconnect replay + relationship reconciliation + membership
+        //     reconcile) in the BACKGROUND so first paint isn't gated on it. ---
+        //
+        // The local SQLite store is already fully served by the daemon at this
+        // point; the multi-minute catch-up (observed: replayed=24191,
+        // reconciliation edges=39179) must not block the UI from reading it. We
+        // surface a `Syncing` state on the pill while it runs (see the bridge
+        // below), instead of a blocking "Connecting"/"Loading..." (#249).
+        let iter_start = std::time::Instant::now();
+        let jwt = token.access_token;
+        // Surface the signed-in identity for the UI ("signed in as <email>", #199
+        // S6). Decoded from the JWT so it's present on the silent-resume path where
+        // the frontend never sees an OAuth response.
+        let user_email = jwt_email(&jwt).unwrap_or_default();
+        let _ = handles.user_email_tx.send(user_email.clone());
+        // Cloned for the background startup catch-up task below; `jwt` itself is
+        // moved into the live `RealtimeConfig` a few lines down.
+        let sweep_jwt = jwt.clone();
+        // Flip the pill to SYNCING immediately (carrying the identity) so it reads
+        // "Syncing…" the moment we're authenticated, rather than sitting on a stale
+        // "Connecting" for the whole background catch-up window (#249).
+        let _ = status_tx.send(SyncStatusEvent {
+            state: PbState::Syncing as i32,
+            detail: "catching up with cloud".into(),
+            user_email: user_email.clone(),
+        });
+        // Auto-admin bootstrap (#126, ADR-037 §6) is handled server-side: the cloud
+        // `auto_admin_on_restrict` trigger grants the actor admin atomically when a
+        // collection flips restrictedToMembers→true. A client-side INSERT here would
+        // also be RLS-rejected for a non-admin (`can_modify_membership`), so there is
+        // no daemon-side bootstrap.
+
+        // Live token bus for THIS connection (#186). The in-session refresh task
+        // (spawned below) publishes each rotation here; the realtime channel
+        // (leave+re-join via `with_token_source`) and the push path read the
+        // current JWT from it — so the socket never rides an expired token. Seeded
+        // with the JWT we connect with.
+        let (token_tx, token_rx) = watch::channel(jwt.clone());
+        let realtime = RealtimeConfig::new(
+            config.base_url.clone(),
+            config.anon_key.clone(),
+            jwt,
+            config.schema.clone(),
+            SYNC_TABLES.iter().map(|s| s.to_string()).collect(),
+        );
+        let postgrest = PostgrestConfig::new(
+            config.base_url.clone(),
+            config.anon_key.clone(),
+            config.schema.clone(),
+        );
+        let domain_events = node_service.subscribe_to_events();
+        let fetch = build_fetch(node_service.clone(), config.collection.clone());
+        let apply = DaemonApply {
+            ns: sync_service_local.clone(),
+            sync_state: handles.sync_state.clone(),
+            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            order_cache: Arc::new(Mutex::new(EdgeCache::default())),
+        };
+
+        let svc = SupabaseSyncService::new(SupabaseSyncConfig {
+            realtime,
+            postgrest,
+            echo: echo.clone(),
+            domain_events,
+            fetch,
+            apply,
+            // The daemon owns refresh (Worker-brokered token_store + refresh_lock),
+            // so we drive the service's token bus externally rather than letting it
+            // refresh against GoTrue too (which would race two owners on the rotating
+            // refresh token). `run_in_session_token_refresh` below publishes each
+            // rotation onto `token_tx`; the service consumes `token_rx` for realtime
+            // (leave+re-join) and push, keeping the session alive until logout (#186).
+            session: None,
+            external_token_rx: Some(token_rx.clone()),
+            cancel: cancel.clone(),
+            // Live-push bookkeeping (#214): mark_synced on each successful push so
+            // the connect-heal sweep skips the already-synced graph next reconnect.
+            sync_state: Some(handles.sync_state.clone()),
+        });
+
+        // Tracks whether the background startup catch-up (below) has finished. The
+        // status bridge reads this so the pill shows "Syncing…" (rather than
+        // "Synced") until BOTH the live socket is connected AND the catch-up is
+        // done — an honest signal that a background sweep is still filling in
+        // history (#249). Seeded `false`; the sweep task sets it `true` on
+        // completion.
+        let (sweep_done_tx, sweep_done_rx) = watch::channel(false);
+
+        // Bridge svc status → gRPC status, scoped to this iteration. While the
+        // background catch-up runs, a live-socket `Connected` is downgraded to
+        // `Syncing` so the pill doesn't flip to "Synced" before history has caught
+        // up; every other state (Connecting/Error/etc.) passes through unchanged.
+        // The bridge also wakes when the catch-up finishes (`sweep_done`), so a
+        // socket that is already `Connected` gets re-emitted as the real `Connected`
+        // then — otherwise the pill could stay "Syncing…" with no further socket
+        // event to trigger a re-evaluation (#249).
+        let mut svc_status_rx = svc.subscribe_status();
+        let bridge_status_tx = status_tx.clone();
+        let bridge_cancel = cancel.clone();
+        let mut bridge_sweep_done = sweep_done_rx.clone();
+        let bridge_email = user_email.clone();
+        let bridge = tokio::spawn(async move {
+            // Emit the current svc status, downgrading a premature `Connected` to
+            // `Syncing` until the background catch-up is done.
+            let emit = |bridge_status_tx: &watch::Sender<SyncStatusEvent>,
+                        s: &SyncStatus,
+                        sweep_done: bool| {
+                let mut ev = sync_status_to_pb(s);
+                if ev.state == PbState::Connected as i32 && !sweep_done {
+                    ev.state = PbState::Syncing as i32;
+                    ev.detail = "catching up with cloud".into();
+                }
+                if ev.user_email.is_empty() {
+                    ev.user_email = bridge_email.clone();
+                }
+                let _ = bridge_status_tx.send(ev);
+            };
+            loop {
+                tokio::select! {
+                    _ = bridge_cancel.cancelled() => return,
+                    changed = svc_status_rx.changed() => {
+                        if changed.is_err() { return; }
+                        let s = svc_status_rx.borrow().clone();
+                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow());
+                    }
+                    changed = bridge_sweep_done.changed() => {
+                        if changed.is_err() {
+                            // Sweep task dropped its sender without signalling done
+                            // (e.g. cancelled). Leave the last status as-is; the next
+                            // socket event or orchestrator iteration corrects it.
+                            continue;
+                        }
+                        // Catch-up finished — re-emit the current socket status so a
+                        // held-back `Connected` is promoted from `Syncing` to `Synced`.
+                        let s = svc_status_rx.borrow().clone();
+                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow());
+                    }
+                }
+            }
+        });
+
+        // Background startup catch-up (#249): reconnect replay + relationship
+        // reconciliation, identity bind, pending-invite redemption, and membership
+        // reconcile. These formerly ran inline BEFORE the live service was built,
+        // gating first paint on a multi-minute sweep. They run in the SAME ORDER as
+        // before — replay → identity-bind → redeem → reconcile — but now concurrently
+        // with the live socket, so the daemon serves local reads immediately.
+        //
+        // Race safety: every step here uses the same idempotent apply path the live
+        // pull uses (stale-version gate skips already-applied rows; edge creation is
+        // idempotent; cursors are monotonic behind the shared `sync_state` mutex), so
+        // concurrent replay + live-pull converge without corruption. Writes stay
+        // transactional/atomic exactly as before — nothing is chunked or streamed
+        // partially into the UI. On completion we mark `sweep_done` so the pill may
+        // flip to "Synced".
+        let startup_sweep = {
+            let config = config.clone();
+            let jwt = sweep_jwt;
+            let sync_service_local = sync_service_local.clone();
+            let node_service = node_service.clone();
+            let sync_state = handles.sync_state.clone();
+            let sweep_cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = sweep_cancel.cancelled() => {}
+                    _ = async {
+                        run_reconnect_replay(&config, &jwt, &sync_service_local, &sync_state).await;
+                        // Identity bind (#125, ADR-037): bind the local PersonNode to this
+                        // Supabase identity — one idempotent `auth_identities` row keyed on
+                        // the node id. Runs BEFORE the membership steps so they resolve this
+                        // user's identity/email.
+                        ensure_identity_bound(&config, &jwt, &node_service, &sync_state).await;
+                        // Redeem any pending email-bound invites (M4, #146) now that the
+                        // identity is bound — the reconcile below then pulls the collection.
+                        redeem_pending_invites(&config, &jwt).await;
+                        // Membership reconcile: catch collections gained/lost while offline
+                        // (T9, #95). A kicked user's collection drops out of my_collection_ids
+                        // here → the lost path wipes its local subtree.
+                        reconcile_membership(&config, &jwt, &sync_service_local, &sync_state).await;
+                    } => {
+                        let _ = sweep_done_tx.send(true);
+                    }
+                }
+            })
+        };
+
+        // Post-import push-unsynced sweep (#212). The bulk-import path notifies
+        // root-only (`bulk_create_hierarchy_root_notify`), so the live event-driven
+        // push never sees the child content nodes and they stay local-only. This
+        // independent task closes that gap: a connect-time heal pass plus a
+        // debounced pass after each settled burst of local node-create events. It
+        // pushes any cloud-missing node via the idempotent atomic node+member_of
+        // insert, then the `has_child` edges. Independent and best-effort: every
+        // error is logged and never stalls node/edge sync.
+        let unsynced_sweep = {
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(
+                    config.base_url.clone(),
+                    config.anon_key.clone(),
+                    config.schema.clone(),
+                ),
+                echo.clone(),
+            );
+            let sweep_ctx = PushSweepContext {
+                writer,
+                node_service: node_service.clone(),
+                sync_state: handles.sync_state.clone(),
+                collection: config.collection.clone(),
+            };
+            let events = node_service.subscribe_to_events();
+            let sweep_cancel = cancel.clone();
+            let sweep_token_rx = token_rx.clone();
+            tokio::spawn(async move { sweep_ctx.run(sweep_token_rx, events, sweep_cancel).await })
+        };
+
+        // In-session token refresh (#186): keep THIS connection's JWT fresh for its
+        // whole life — not just at orchestrator-iteration boundaries — and publish
+        // each rotation onto the live bus so realtime/push switch to the
+        // new token before the old one is rejected. Single auth owner (token_store +
+        // refresh_lock), so no GoTrue race with the boundary refresh (Step 1.5).
+        let token_refresh = {
+            let handles = handles.clone();
+            let user_id = config.user_id.clone();
+            let refresh_cancel = cancel.clone();
+            tokio::spawn(async move {
+                run_in_session_token_refresh(handles, user_id, token_tx, refresh_cancel).await
+            })
+        };
+
+        let _ = handles.auth_state_tx.send(AuthState::Authenticated);
+        // Run until the service exits OR the user signs out (#199 S6). Mark the
+        // current sign-out generation seen first, then react only to a NEW bump.
+        // On sign-out the token store is already cleared, so returning here falls
+        // through the teardown below and the next iteration's Step 1 reports
+        // AUTH_REQUIRED.
+        //
+        // Accepted edge: a SignOut that lands in the connect window — after the
+        // token was fetched (Step 2) but before this borrow_and_update, a span that
+        // covers run_reconnect_replay + ensure_identity_bound (can be seconds) — is
+        // consumed here, so the current svc.run() keeps running under the
+        // already-copied JWT until it exits on its own; the cleared token store then
+        // forces the NEXT iteration to re-auth. It's the user's own session, so no
+        // data exposure — just not an instant socket teardown in that narrow window.
+        signout_rx.borrow_and_update();
+        let result = tokio::select! {
+            r = svc.run() => r,
+            _ = signout_rx.changed() => {
+                info!("orchestrator loop: sign-out requested — tearing down live connection");
+                Ok(())
+            }
+        };
+        bridge.abort();
+        unsynced_sweep.abort();
+        token_refresh.abort();
+        startup_sweep.abort();
+        // Await the aborted sweep before the next iteration spawns a replacement
+        // (#183-C1). `abort()` only flags cancellation at the next poll, so a sweep
+        // parked mid-HTTP could otherwise complete one more cloud write
+        // concurrently with its fresh replacement — double-pushing. Awaiting the
+        // handle guarantees the old task is gone first (returns promptly: the
+        // dropped future cancels the in-flight request). The startup catch-up is
+        // awaited for the same reason — its replay/reconcile applies must not run
+        // concurrently with the next iteration's replacement.
+        let _ = bridge.await;
+        let _ = unsynced_sweep.await;
+        let _ = token_refresh.await;
+        let _ = startup_sweep.await;
+        let uptime = iter_start.elapsed();
+
+        if cancel.is_cancelled() {
+            info!("orchestrator loop: cancelled mid-run");
+            return;
+        }
+
+        match result {
+            Ok(()) => warn!(
+                uptime_secs = uptime.as_secs(),
+                "orchestrator loop: sync service exited — reconnecting"
+            ),
+            Err(e) => {
+                error!(error = %e, uptime_secs = uptime.as_secs(), "orchestrator loop: sync service errored — reconnecting")
+            }
+        }
+        // Reset backoff after a healthy run; otherwise grow it.
+        if uptime >= HEALTHY_UPTIME {
+            backoff = BACKOFF_BASE;
+        } else {
+            wait_or_cancel(&cancel, backoff).await;
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+        }
+    }
+}
+
+/// Whether a domain event is a *local* (not sync-applied) node CREATE — the only
+/// event class that can leave cloud-missing nodes behind under root-only-notify
+/// bulk import. Sync-applied events carry the sync-service origin tag (L1) and are
+/// ignored so the sweep doesn't re-fire on everything we just pulled down.
+fn is_local_node_create(env: &EventEnvelope) -> bool {
+    matches!(env.event, DomainEvent::NodeCreated { .. })
+        && !EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
+}
+
+/// Post-import "push unsynced" sweep (#212) state: the writer/node-service/
+/// sync-state/collection every pass needs, grouped so `run` and its helper don't
+/// thread five params by hand. The bulk-import path
+/// (`bulk_create_hierarchy_root_notify`) emits a `NodeCreated` event only for each
+/// document ROOT, not the child content nodes, while the Pro push is event-driven
+/// — so imported children never push and stay local-only (1477 created, ~129
+/// reached the tenant in the repro). This independent task closes the gap:
+///
+/// 1. a **connect-time heal** pass (catches imports done while the socket was down);
+/// 2. a **debounced pass after each settled burst** of local node-create events
+///    (catches an in-session import — Michael's case).
+struct PushSweepContext {
+    writer: PostgrestWriter,
+    node_service: Arc<NodeService>,
+    sync_state: Arc<Mutex<SyncStateManager>>,
+    collection: String,
+}
+
+impl PushSweepContext {
+    /// Drive both sweep passes until cancelled. `token_rx`/`events`/`cancel` are
+    /// per-invocation, not shared state, so they stay as run() args rather than
+    /// context fields.
+    async fn run(
+        &self,
+        token_rx: watch::Receiver<String>,
+        mut events: broadcast::Receiver<EventEnvelope>,
+        cancel: CancellationToken,
+    ) {
+        // Connect-time heal: push anything imported while the socket was down.
+        {
+            let jwt = token_rx.borrow().clone();
+            if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
+                warn!(error = %e, "unsynced push sweep (connect heal) errored — node/edge sync unaffected");
+            }
+        }
+
+        loop {
+            // Wait for a local node-create that may have left unsynced descendants.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                ev = events.recv() => match ev {
+                    Ok(env) if is_local_node_create(&env) => {}
+                    Ok(_) => continue, // sync-applied / update / edge / delete — not our trigger
+                    Err(broadcast::error::RecvError::Lagged(_)) => {} // missed events — sweep to be safe
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+            }
+            // Debounce: drain the rest of the burst until the stream is quiet for the
+            // window, so a 1000-node import sweeps once, not 1000 times.
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    drained = events.recv() => match drained {
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = tokio::time::sleep(UNSYNCED_SWEEP_DEBOUNCE) => break,
+                }
+            }
+            let jwt = token_rx.borrow().clone();
+            if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
+                warn!(error = %e, "unsynced push sweep errored — node/edge sync unaffected");
+            }
+        }
+    }
+
+    /// One sweep pass: find every local node the cloud is missing (`local_version >
+    /// last_synced`), push it via the atomic node+`member_of` insert, mark it synced,
+    /// then push the `has_child` edges for the landed set and their parents.
+    /// Idempotent — `mark_synced`/`find_unsynced_nodes` bookkeeping keeps
+    /// steady-state passes cheap — only genuinely cloud-missing nodes are pushed, so
+    /// an idle session does no network work. Best-effort: every error is logged and
+    /// never stalls node/edge sync.
+    async fn push_unsynced_once(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
+        // hold is skipped (same gate the migration push uses).
+        let all = self
+            .node_service
+            .query_nodes(NodeFilter::default())
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?;
+        let mut local_versions: HashMap<String, u64> = HashMap::new();
+        let mut by_id: HashMap<String, nodespace_core::Node> = HashMap::new();
+        for n in all {
+            if !is_migratable_id(&n.id) {
+                continue;
+            }
+            local_versions.insert(n.id.clone(), n.version.max(0) as u64);
+            by_id.insert(n.id.clone(), n);
+        }
+
+        let unsynced = self
+            .sync_state
+            .lock()
+            .await
+            .find_unsynced_nodes(&local_versions);
+        if unsynced.is_empty() {
+            return Ok(());
+        }
+        info!(
+            count = unsynced.len(),
+            "unsynced push sweep: pushing cloud-missing nodes (#212)"
+        );
+
+        // Push nodes first so the edges below find their endpoints present.
+        let mut pushed = 0;
+        let mut already_present = 0;
+        let mut rls_rejected = 0;
+        let mut landed: Vec<String> = Vec::new();
+        for id in &unsynced {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let Some(node) = by_id.get(id) else { continue };
+            match push_node(&self.writer, jwt, node, &self.collection).await {
+                Ok(NodePushOutcome::Pushed) => {
+                    pushed += 1;
+                    landed.push(id.clone());
+                }
+                // Already in cloud (idempotent 23505) — record it so we stop re-trying.
+                Ok(NodePushOutcome::AlreadyPresent) => {
+                    already_present += 1;
+                    landed.push(id.clone());
+                }
+                // RLS rejected the insert — the node did NOT land. Leave it unsynced so a
+                // later sweep (once access is granted) retries rather than marking a drop
+                // as done.
+                Ok(NodePushOutcome::RlsRejected) => rls_rejected += 1,
+                Err(e) => {
+                    warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep")
+                }
+            }
+        }
+
+        // Mark the landed nodes synced at their local version so steady-state sweeps
+        // skip them (find_unsynced compares local_v > last_synced).
+        {
+            let mut st = self.sync_state.lock().await;
+            for id in &landed {
+                if let Some(&v) = local_versions.get(id) {
+                    st.mark_synced(id, v);
+                }
+            }
+            if let Err(e) = st.save() {
+                warn!(error = %e, "unsynced push sweep: state save failed");
+            }
+        }
+
+        // Push has_child edges. A landed child's parent→child edge is owned by the
+        // PARENT (which may already be synced and thus not in `landed`), so sweep edges
+        // for the landed set ∪ their parents. Idempotent via the deterministic edge id
+        // (a 23505 / zero-row result is a no-op).
+        let mut edge_parents: std::collections::HashSet<String> = landed.iter().cloned().collect();
+        for id in &landed {
+            if let Ok(Some(parent)) = self.node_service.get_parent(id).await {
+                edge_parents.insert(parent.id);
+            }
+        }
+        let mut edges = 0;
+        for parent in edge_parents {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            match push_children_edges(&self.node_service, &self.writer, jwt, &parent).await {
+                Ok(n) => edges += n,
+                Err(e) => {
+                    warn!(parent = %parent, error = %e, "unsynced push sweep: edge push errored")
+                }
+            }
+        }
+
+        info!(
+            pushed,
+            already_present, rls_rejected, edges, "unsynced push sweep: complete (#212)"
+        );
+        Ok(())
+    }
+}
+
+/// Keep one live sync connection's access token fresh for its WHOLE lifetime —
+/// not just at orchestrator-iteration boundaries — and publish each rotation on
+/// the live token bus (`token_tx`) so the realtime channel (leave+re-join via
+/// `with_token_source`) and the push path switch to the new
+/// JWT *before* the old one is rejected. Without this the seed token expired
+/// (~60 min), realtime's `phx_join` was rejected, and the internal reconnect loop
+/// spun on the stale token forever (the iteration never returned to refresh) —
+/// sync silently died until a manual restart (#186).
+///
+/// The session therefore lasts **until logout** (or until the refresh token dies),
+/// never the access-token lifetime. Single auth owner: it refreshes through the
+/// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5), so the
+/// two never race the rotating refresh token. Stops on cancel, a closed bus
+/// (sync service gone), a cleared store (logout), or a dead refresh token.
+/// Wake inside `refresh_if_due`'s 3-min proactive window so the refresh actually
+/// fires and the rotated token reaches the socket before expiry.
+const WAKE_BEFORE_EXPIRY: ChronoDuration = ChronoDuration::minutes(2);
+/// Never sleep less than this — guards against a busy loop on an already-expired
+/// or oddly short token.
+const IN_SESSION_MIN_SLEEP: Duration = Duration::from_secs(30);
+/// Back-off after a transient/debounced refresh failure before retrying.
+const IN_SESSION_ERR_RETRY: Duration = Duration::from_secs(30);
+
+/// How long to sleep before the next refresh, given the token's wall-clock expiry.
+/// Pure so the schedule is unit-testable: `expires_at − WAKE_BEFORE_EXPIRY − now`,
+/// floored at [`IN_SESSION_MIN_SLEEP`] (also covers already-expired tokens).
+fn in_session_refresh_delay(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    (expires_at - WAKE_BEFORE_EXPIRY - now)
+        .to_std()
+        .unwrap_or(IN_SESSION_MIN_SLEEP)
+        .max(IN_SESSION_MIN_SLEEP)
+}
+
+async fn run_in_session_token_refresh(
+    handles: OrchestratorHandles,
+    user_id: String,
+    token_tx: watch::Sender<String>,
+    cancel: CancellationToken,
+) {
+    loop {
+        // Sleep until shortly before the current token expires.
+        let sleep_dur = match handles.current_token().await {
+            Some(entry) => in_session_refresh_delay(entry.expires_at, Utc::now()),
+            // No token: logged out / cleared — the outer loop owns re-auth.
+            None => return,
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+
+        let Some(result) = handles.refresh_if_due().await else {
+            // Password-grant / auto-signin path has no Worker URL to refresh against.
+            return;
+        };
+        match result {
+            Ok(RefreshOutcome::Refreshed) => {
+                // Rotating refresh token changed — re-persist the latest (#154).
+                handles.persist_session(&user_id).await;
+                match handles.current_token().await {
+                    Some(entry) => {
+                        // Publishing drives the realtime leave+re-join and rotates the
+                        // push JWT. A closed bus means the sync
+                        // service is gone — stop.
+                        if token_tx.send(entry.access_token).is_err() {
+                            return;
+                        }
+                        info!("in-session refresh: rotated token published to live sync");
+                    }
+                    None => return,
+                }
+            }
+            // Not due yet (clock skew); the next loop recomputes the sleep.
+            Ok(RefreshOutcome::Skipped) => {}
+            // Dead refresh token — the outer loop escalates to re-auth.
+            Ok(RefreshOutcome::ReauthRequired) => return,
+            Err(_) => {
+                // Transient / debounced — back off briefly and retry.
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(IN_SESSION_ERR_RETRY) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Push-side resolver: `node_id` → cloud-row payload. First push (version 1) has
+/// no expected cloud version ⇒ atomic node+`member_of` into the collection. The
+/// row carries the columns the tenant `nodes` table has, including
+/// `lifecycle_status` (trash/archive, S7); `title` stays local-only (derived).
+fn build_fetch(
+    node_service: Arc<NodeService>,
+    collection: String,
+) -> impl Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<PushNode>>> + Send>>
+       + Send
+       + Sync
+       + 'static {
+    move |node_id: String| {
+        let ns = node_service.clone();
+        let collection = collection.clone();
+        Box::pin(async move {
+            let Some(node) = ns
+                .get_node(&node_id)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            // TEXT `nodes.id` column: the id (date page `YYYY-MM-DD`, core-schema
+            // slug, or UUID) is pushed verbatim — no mapping, no `__sym_id` marker
+            // (ADR-037 / #119). Both daemons push the same date page under the same
+            // TEXT id, so their writes converge and child edges' FK resolves.
+            let row = serde_json::json!({
+                "id": node.id,
+                "node_type": node.node_type,
+                "content": node.content,
+                "properties": node.properties,
+                "version": node.version,
+                // Replicate trash/archive across devices (epic #162 / S7). `title`
+                // stays local (derived); `lifecycle_status` is real shared state.
+                "lifecycle_status": node.lifecycle_status,
+                // Replicate the writer's edit time so a content UPDATE advances the
+                // cloud row's modified_at (no BEFORE UPDATE trigger does). Without
+                // this the cloud timestamp is frozen at insert and true LWW (#114)
+                // degrades to local-wins — the OCC conflict path compares this.
+                "modified_at": node.modified_at.to_rfc3339(),
+            });
+            // OCC base = local.version - 1, valid only for the single-writer-per-
+            // node pattern (cloud's version tracks local's previous push). This is
+            // the load-bearing OCC `expected` value now, not a slice shortcut — a
+            // concurrent cross-writer edit makes the UPDATE miss, which is resolved
+            // by the ConflictResolver wired in #109 (T8). #108 must not face a real
+            // user without #109 stacked on top, or a NotApplied UPDATE is lost.
+            let expected = if node.version <= 1 {
+                None
+            } else {
+                Some(node.version - 1)
+            };
+            // Always carry the collection (not only on first push). On an UPDATE
+            // that finds the cloud row ABSENT — the create-race: a node typed into
+            // fast bumps its local version past 1 before its create event's push
+            // ran, so it takes the UPDATE path and was never inserted — the
+            // conflict path re-inserts it atomically with member_of, and needs the
+            // collection to do so.
+            let collection_id = Some(collection.clone());
+            // Local parent (its has_child parent) for structural-conflict detection.
+            let local_parent_id = ns.get_parent(&node_id).await.ok().flatten().map(|p| p.id);
+            Ok(Some(PushNode {
+                row,
+                expected_cloud_version: expected,
+                collection_id,
+                version: node.version,
+                local_modified_at: node.modified_at,
+                local_parent_id,
+            }))
+        }) as Pin<Box<dyn Future<Output = anyhow::Result<Option<PushNode>>> + Send>>
+    }
+}
+
+async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = tokio::time::sleep(dur) => {},
+    }
+}
+
+/// Spawn the Supabase orchestrator loop.
+///
+/// Each iteration: read the current JWT from [`crate::auth::TokenStore`]
+/// (proactively refreshing if a Worker is configured), build a
+/// [`SupabaseSyncService`] on it, run until it exits `Degraded`, then back off and
+/// loop. Reconnect/replay/sweep are deferred to T9/T10 — the Realtime client
+/// handles socket-level reconnect. Seed a resumed Pro session (#199 S3) into the
+/// orchestrator handles so the proactive-refresh step mints a fresh JWT and starts
+/// sync with no sign-in UI. Loads the saved **refresh token** into the token bus as
+/// an already-expired entry (so the first refresh tick fires immediately) and
+/// records the worker URL the refresh grant targets. A revoked/expired token
+/// simply fails that refresh → the orchestrator surfaces `ReauthRequired` and falls
+/// back to a normal sign-in (no crash, no spin). Identity correctness on resume is
+/// guaranteed by the reconciling bind (#199 1a); the tenant-recognition gate is S4.
+pub async fn seed_resumed_session(
+    handles: &OrchestratorHandles,
+    session: crate::auth::session::PersistedSession,
+) {
+    handles
+        .token_store
+        .set(TokenEntry {
+            access_token: String::new(),
+            refresh_token: Some(session.refresh_token),
+            expires_at: chrono::Utc::now(),
+        })
+        .await;
+    *handles.last_worker_url.lock().await = Some(session.worker_url);
+}
+
+/// Boot-time auto-signin path (dev/test). Signs in via the Supabase Auth password
+/// grant and starts the orchestrator without a browser. Used by the two-daemon
+/// smoke that can't open a browser.
+pub struct AutoSignin {
+    pub config: ProConfig,
+    pub node_service: Arc<NodeService>,
+    pub status_tx: watch::Sender<SyncStatusEvent>,
+    pub cancel: CancellationToken,
+    pub handles: OrchestratorHandles,
+}
+
+impl AutoSignin {
+    pub async fn run(self) -> anyhow::Result<()> {
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::Authenticating as i32,
+            detail: "auto-signin: supabase password grant".into(),
+            ..Default::default()
+        });
+
+        // Two ways to obtain the JWT: a pre-injected access token (headless
+        // harness / demo — no password needed) or the password grant.
+        let (access_token, refresh_token, expires_in) = if !self.config.access_token.is_empty() {
+            (self.config.access_token.clone(), None, 3600)
+        } else {
+            let session = sign_in_password(
+                &self.config.base_url,
+                &self.config.anon_key,
+                &self.config.email,
+                &self.config.password,
+            )
+            .await
+            .context("auto-signin: supabase password grant")?;
+            let exp = session.expires_in.unwrap_or(3600);
+            (session.access_token, session.refresh_token, exp)
+        };
+
+        // No Worker refresh path here; pin a generous expiry so proactive refresh
+        // no-ops. If the session actually expires, the next svc.run() fails and the
+        // loop falls into its backoff path.
+        let expires_in = expires_in.max(60);
+        self.handles
+            .token_store
+            .set(TokenEntry {
+                access_token,
+                refresh_token,
+                expires_at: Utc::now() + ChronoDuration::seconds(expires_in),
+            })
+            .await;
+        let _ = self.handles.auth_state_tx.send(AuthState::Authenticated);
+
+        spawn_orchestrator(
+            self.handles,
+            self.node_service,
+            self.config,
+            self.status_tx,
+            self.cancel,
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{ReauthReason, RefreshGate, TokenStore};
+    use nodespace_sync::state::SyncStateManager;
+    use std::time::Instant;
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {
+        EventEnvelope {
+            event,
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: source.map(|s| s.to_string()),
+                playbook_context: None,
+            },
+        }
+    }
+
+    /// #212 sweep trigger: fire only on LOCAL node-CREATE events. Sync-applied
+    /// creates (L1 origin tag) and updates/deletes must not arm the sweep, or it
+    /// re-fires on everything we pull down and on edits the live path already
+    /// handles.
+    #[test]
+    fn unsynced_sweep_triggers_only_on_local_node_create() {
+        let created = || DomainEvent::NodeCreated {
+            node_id: "n1".into(),
+            node_type: "text".into(),
+        };
+        // A local create (desktop UI / import) — the trigger case.
+        assert!(is_local_node_create(&envelope(
+            created(),
+            Some("desktop-ui")
+        )));
+        assert!(is_local_node_create(&envelope(created(), None)));
+        // A sync-applied create (pull path) carries the sync-service origin → skip.
+        assert!(!is_local_node_create(&envelope(
+            created(),
+            Some(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
+        )));
+        // A delete is not a create — never the trigger.
+        assert!(!is_local_node_create(&envelope(
+            DomainEvent::NodeDeleted {
+                id: "n1".into(),
+                node_type: "text".into(),
+            },
+            Some("desktop-ui"),
+        )));
+    }
+
+    /// A minimal `OrchestratorHandles` for the in-session-refresh tests (#186).
+    /// The returned `TempDir` must outlive it (backs the sync-state file).
+    fn test_handles() -> (OrchestratorHandles, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth_state_tx, _rx) = watch::channel(AuthState::ReauthRequired {
+            reason: ReauthReason::NeverAuthenticated,
+        });
+        let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let handles = OrchestratorHandles {
+            token_store: TokenStore::new(),
+            auth_state_tx,
+            last_worker_url: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
+            sync_state: Arc::new(Mutex::new(sync_state)),
+            schema: "tenant_test".to_string(),
+            signout_rx: watch::channel(0u64).1,
+            user_email_tx: watch::channel(String::new()).0,
+        };
+        (handles, dir)
+    }
+
+    #[test]
+    fn in_session_refresh_delay_floors_and_schedules() {
+        let now = ts("2026-06-16T10:00:00+00:00");
+        // 60-min token ⇒ wake 2 min before expiry = 58 min out.
+        let exp = ts("2026-06-16T11:00:00+00:00");
+        assert_eq!(
+            in_session_refresh_delay(exp, now),
+            Duration::from_secs(58 * 60)
+        );
+        // Already-expired (or exactly-now) ⇒ floored at MIN_SLEEP, never zero/neg.
+        assert_eq!(in_session_refresh_delay(now, now), IN_SESSION_MIN_SLEEP);
+        assert_eq!(
+            in_session_refresh_delay(ts("2026-06-16T09:00:00+00:00"), now),
+            IN_SESSION_MIN_SLEEP
+        );
+        // Token expiring inside the 2-min wake margin ⇒ floored too.
+        assert_eq!(
+            in_session_refresh_delay(ts("2026-06-16T10:01:00+00:00"), now),
+            IN_SESSION_MIN_SLEEP
+        );
+    }
+
+    #[tokio::test]
+    async fn in_session_refresh_returns_when_logged_out() {
+        // Empty token store = logged out ⇒ the loop returns immediately (the outer
+        // orchestrator owns re-auth); it must not spin.
+        let (handles, _dir) = test_handles();
+        let (token_tx, _rx) = watch::channel(String::new());
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_in_session_token_refresh(handles, "u".into(), token_tx, CancellationToken::new()),
+        )
+        .await;
+        assert!(res.is_ok(), "should return promptly when logged out");
+    }
+
+    #[tokio::test]
+    async fn in_session_refresh_stops_on_cancel() {
+        // With a valid token the loop parks in its pre-expiry sleep; cancelling must
+        // wake it and return (clean shutdown / reconnect).
+        let (handles, _dir) = test_handles();
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let (token_tx, _rx) = watch::channel(String::new());
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(run_in_session_token_refresh(
+            handles,
+            "u".into(),
+            token_tx,
+            cancel.clone(),
+        ));
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        assert!(res.is_ok(), "should stop on cancel");
+    }
+
+    #[tokio::test]
+    async fn wait_or_cancel_returns_immediately_on_cancellation() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let start = Instant::now();
+        wait_or_cancel(&cancel, Duration::from_secs(60)).await;
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn wait_or_cancel_sleeps_when_not_cancelled() {
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        wait_or_cancel(&cancel, Duration::from_millis(50)).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(40));
+        assert!(elapsed < Duration::from_millis(500));
+    }
+
+    /// #199 S3: resuming a persisted session loads the saved refresh token into the
+    /// bus as an already-expired entry (so the proactive refresh fires at once and
+    /// mints a fresh JWT) and records the worker URL — the contract the no-UI
+    /// auto-auth launch depends on.
+    #[tokio::test]
+    async fn seed_resumed_session_loads_refresh_token_into_bus() {
+        let (handles, _dir) = test_handles();
+        let before = Utc::now();
+        seed_resumed_session(
+            &handles,
+            crate::auth::session::PersistedSession {
+                refresh_token: "rt-resume".into(),
+                worker_url: "https://pro.nodespace.ai".into(),
+            },
+        )
+        .await;
+
+        let entry = handles.token_store.current().await.expect("token seeded");
+        assert_eq!(entry.refresh_token.as_deref(), Some("rt-resume"));
+        assert!(
+            entry.access_token.is_empty(),
+            "no JWT yet — the refresh grant mints it"
+        );
+        assert!(
+            entry.expires_at <= Utc::now() && entry.expires_at >= before,
+            "seeded already-expired so the first refresh tick fires immediately"
+        );
+        assert_eq!(
+            handles.last_worker_url.lock().await.as_deref(),
+            Some("https://pro.nodespace.ai"),
+            "worker URL recorded for the refresh grant"
+        );
+    }
+}
