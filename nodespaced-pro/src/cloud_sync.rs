@@ -469,33 +469,33 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             continue;
         };
 
-        // --- Step 2 — reconnect replay: catch up on changes missed while the
-        //     socket was down (sync_seq > cursor), then build the live service. ---
+        // --- Step 2 — start the live service, then run the heavy startup catch-up
+        //     (reconnect replay + relationship reconciliation + membership
+        //     reconcile) in the BACKGROUND so first paint isn't gated on it. ---
+        //
+        // The local SQLite store is already fully served by the daemon at this
+        // point; the multi-minute catch-up (observed: replayed=24191,
+        // reconciliation edges=39179) must not block the UI from reading it. We
+        // surface a `Syncing` state on the pill while it runs (see the bridge
+        // below), instead of a blocking "Connecting"/"Loading..." (#249).
         let iter_start = std::time::Instant::now();
         let jwt = token.access_token;
         // Surface the signed-in identity for the UI ("signed in as <email>", #199
         // S6). Decoded from the JWT so it's present on the silent-resume path where
         // the frontend never sees an OAuth response.
-        let _ = handles
-            .user_email_tx
-            .send(jwt_email(&jwt).unwrap_or_default());
-        run_reconnect_replay(&config, &jwt, &sync_service_local, &handles.sync_state).await;
-        // Identity bind (#125, ADR-037): on first authenticated sync, bind the local
-        // PersonNode (the empty-`{}` node core seeds on install, adopted in place) to
-        // this Supabase identity — one idempotent `auth_identities` row keyed on the
-        // node id. Adopts the existing seed; a new node is minted only when there is
-        // no local person at all. Runs BEFORE the membership steps below so they
-        // resolve this user's identity/email.
-        ensure_identity_bound(&config, &jwt, &node_service, &handles.sync_state).await;
-        // Redeem any pending email-bound invites for this user (M4, #146) now that
-        // the identity is bound — turns an admin's emailed invite into a live
-        // membership with no manual code entry; the reconcile below then pulls it.
-        redeem_pending_invites(&config, &jwt).await;
-        // Membership reconcile: catch collections gained (incl. just-redeemed) / lost
-        // while offline — the gap neither the live socket nor cursor replay can close
-        // (T9, #95). A kicked user's collection drops out of my_collection_ids here →
-        // the lost path wipes its local subtree.
-        reconcile_membership(&config, &jwt, &sync_service_local, &handles.sync_state).await;
+        let user_email = jwt_email(&jwt).unwrap_or_default();
+        let _ = handles.user_email_tx.send(user_email.clone());
+        // Cloned for the background startup catch-up task below; `jwt` itself is
+        // moved into the live `RealtimeConfig` a few lines down.
+        let sweep_jwt = jwt.clone();
+        // Flip the pill to SYNCING immediately (carrying the identity) so it reads
+        // "Syncing…" the moment we're authenticated, rather than sitting on a stale
+        // "Connecting" for the whole background catch-up window (#249).
+        let _ = status_tx.send(SyncStatusEvent {
+            state: PbState::Syncing as i32,
+            detail: "catching up with cloud".into(),
+            user_email: user_email.clone(),
+        });
         // Auto-admin bootstrap (#126, ADR-037 §6) is handled server-side: the cloud
         // `auto_admin_on_restrict` trigger grants the actor admin atomically when a
         // collection flips restrictedToMembers→true. A client-side INSERT here would
@@ -550,22 +550,111 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             sync_state: Some(handles.sync_state.clone()),
         });
 
-        // Bridge svc status → gRPC status, scoped to this iteration.
+        // Tracks whether the background startup catch-up (below) has finished. The
+        // status bridge reads this so the pill shows "Syncing…" (rather than
+        // "Synced") until BOTH the live socket is connected AND the catch-up is
+        // done — an honest signal that a background sweep is still filling in
+        // history (#249). Seeded `false`; the sweep task sets it `true` on
+        // completion.
+        let (sweep_done_tx, sweep_done_rx) = watch::channel(false);
+
+        // Bridge svc status → gRPC status, scoped to this iteration. While the
+        // background catch-up runs, a live-socket `Connected` is downgraded to
+        // `Syncing` so the pill doesn't flip to "Synced" before history has caught
+        // up; every other state (Connecting/Error/etc.) passes through unchanged.
+        // The bridge also wakes when the catch-up finishes (`sweep_done`), so a
+        // socket that is already `Connected` gets re-emitted as the real `Connected`
+        // then — otherwise the pill could stay "Syncing…" with no further socket
+        // event to trigger a re-evaluation (#249).
         let mut svc_status_rx = svc.subscribe_status();
         let bridge_status_tx = status_tx.clone();
         let bridge_cancel = cancel.clone();
+        let mut bridge_sweep_done = sweep_done_rx.clone();
+        let bridge_email = user_email.clone();
         let bridge = tokio::spawn(async move {
+            // Emit the current svc status, downgrading a premature `Connected` to
+            // `Syncing` until the background catch-up is done.
+            let emit = |bridge_status_tx: &watch::Sender<SyncStatusEvent>,
+                        s: &SyncStatus,
+                        sweep_done: bool| {
+                let mut ev = sync_status_to_pb(s);
+                if ev.state == PbState::Connected as i32 && !sweep_done {
+                    ev.state = PbState::Syncing as i32;
+                    ev.detail = "catching up with cloud".into();
+                }
+                if ev.user_email.is_empty() {
+                    ev.user_email = bridge_email.clone();
+                }
+                let _ = bridge_status_tx.send(ev);
+            };
             loop {
                 tokio::select! {
                     _ = bridge_cancel.cancelled() => return,
                     changed = svc_status_rx.changed() => {
                         if changed.is_err() { return; }
                         let s = svc_status_rx.borrow().clone();
-                        let _ = bridge_status_tx.send(sync_status_to_pb(&s));
+                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow());
+                    }
+                    changed = bridge_sweep_done.changed() => {
+                        if changed.is_err() {
+                            // Sweep task dropped its sender without signalling done
+                            // (e.g. cancelled). Leave the last status as-is; the next
+                            // socket event or orchestrator iteration corrects it.
+                            continue;
+                        }
+                        // Catch-up finished — re-emit the current socket status so a
+                        // held-back `Connected` is promoted from `Syncing` to `Synced`.
+                        let s = svc_status_rx.borrow().clone();
+                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow());
                     }
                 }
             }
         });
+
+        // Background startup catch-up (#249): reconnect replay + relationship
+        // reconciliation, identity bind, pending-invite redemption, and membership
+        // reconcile. These formerly ran inline BEFORE the live service was built,
+        // gating first paint on a multi-minute sweep. They run in the SAME ORDER as
+        // before — replay → identity-bind → redeem → reconcile — but now concurrently
+        // with the live socket, so the daemon serves local reads immediately.
+        //
+        // Race safety: every step here uses the same idempotent apply path the live
+        // pull uses (stale-version gate skips already-applied rows; edge creation is
+        // idempotent; cursors are monotonic behind the shared `sync_state` mutex), so
+        // concurrent replay + live-pull converge without corruption. Writes stay
+        // transactional/atomic exactly as before — nothing is chunked or streamed
+        // partially into the UI. On completion we mark `sweep_done` so the pill may
+        // flip to "Synced".
+        let startup_sweep = {
+            let config = config.clone();
+            let jwt = sweep_jwt;
+            let sync_service_local = sync_service_local.clone();
+            let node_service = node_service.clone();
+            let sync_state = handles.sync_state.clone();
+            let sweep_cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = sweep_cancel.cancelled() => {}
+                    _ = async {
+                        run_reconnect_replay(&config, &jwt, &sync_service_local, &sync_state).await;
+                        // Identity bind (#125, ADR-037): bind the local PersonNode to this
+                        // Supabase identity — one idempotent `auth_identities` row keyed on
+                        // the node id. Runs BEFORE the membership steps so they resolve this
+                        // user's identity/email.
+                        ensure_identity_bound(&config, &jwt, &node_service, &sync_state).await;
+                        // Redeem any pending email-bound invites (M4, #146) now that the
+                        // identity is bound — the reconcile below then pulls the collection.
+                        redeem_pending_invites(&config, &jwt).await;
+                        // Membership reconcile: catch collections gained/lost while offline
+                        // (T9, #95). A kicked user's collection drops out of my_collection_ids
+                        // here → the lost path wipes its local subtree.
+                        reconcile_membership(&config, &jwt, &sync_service_local, &sync_state).await;
+                    } => {
+                        let _ = sweep_done_tx.send(true);
+                    }
+                }
+            })
+        };
 
         // Post-import push-unsynced sweep (#212). The bulk-import path notifies
         // root-only (`bulk_create_hierarchy_root_notify`), so the live event-driven
@@ -643,15 +732,19 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         bridge.abort();
         unsynced_sweep.abort();
         token_refresh.abort();
+        startup_sweep.abort();
         // Await the aborted sweep before the next iteration spawns a replacement
         // (#183-C1). `abort()` only flags cancellation at the next poll, so a sweep
         // parked mid-HTTP could otherwise complete one more cloud write
         // concurrently with its fresh replacement — double-pushing. Awaiting the
         // handle guarantees the old task is gone first (returns promptly: the
-        // dropped future cancels the in-flight request).
+        // dropped future cancels the in-flight request). The startup catch-up is
+        // awaited for the same reason — its replay/reconcile applies must not run
+        // concurrently with the next iteration's replacement.
         let _ = bridge.await;
         let _ = unsynced_sweep.await;
         let _ = token_refresh.await;
+        let _ = startup_sweep.await;
         let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
