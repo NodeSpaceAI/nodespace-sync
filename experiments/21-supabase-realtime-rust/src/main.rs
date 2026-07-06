@@ -13,7 +13,7 @@
 ///   Seed the service-role key into the OS keychain once (never stored on disk).
 ///   Fetch the key with SUPABASE_ACCESS_TOKEN (see nodespace-docs
 ///   operations/cloud-operations.md §3a) — `supabase projects api-keys
-///   --project-ref vorydxpabgkmikbhwdse` prints it — then:
+///   --project-ref <project-ref>` prints it — then:
 ///     security add-generic-password -s nodespace.dev-tools -a supabase-service-role \
 ///       -w '<service-role key>' -U
 ///   Run:
@@ -85,14 +85,18 @@ async fn main() -> Result<()> {
 
     let supabase_url = std::env::var("SUPABASE_URL").context("SUPABASE_URL not set")?;
     let anon_key = std::env::var("SUPABASE_ANON_KEY").context("SUPABASE_ANON_KEY not set")?;
-    let service_key = keyring::Entry::new("nodespace.dev-tools", "supabase-service-role")
+    let service_key = match keyring::Entry::new("nodespace.dev-tools", "supabase-service-role")
         .context("open keychain entry")?
         .get_password()
-        .context(
+    {
+        Ok(secret) => secret,
+        Err(keyring::Error::NoEntry) => bail!(
             "supabase-service-role not found in keychain; seed it with:\n  \
              security add-generic-password -s nodespace.dev-tools -a supabase-service-role \
-             -w '<service-role key>' -U",
-        )?;
+             -w '<service-role key>' -U"
+        ),
+        Err(e) => return Err(anyhow::Error::new(e).context("read keychain secret")),
+    };
 
     let http = HttpClient::builder()
         .timeout(Duration::from_secs(15))

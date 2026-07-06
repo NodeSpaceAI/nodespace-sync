@@ -20,6 +20,12 @@ import * as path from "path";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
+// SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SERVICE_KEY must never be placed in this
+// .env again — it is an RLS-bypassing credential and belongs in the OS keychain
+// (security add-generic-password -s nodespace.dev-tools -a supabase-service-role
+// -w '<key>' -U), not a plaintext file. Pass it inline for a one-off run instead:
+//   SUPABASE_SERVICE_ROLE_KEY=$(security find-generic-password -s nodespace.dev-tools \
+//     -a supabase-service-role -w) bun run gap2
 const ENV_PATH = path.join(__dirname, "../../../.env");
 if (fs.existsSync(ENV_PATH)) {
   for (const line of fs.readFileSync(ENV_PATH, "utf8").split("\n")) {
