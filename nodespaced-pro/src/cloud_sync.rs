@@ -611,12 +611,28 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             }
         });
 
+        // Identity bind (#125, ADR-037) runs INLINE here — before the daemon
+        // advertises `Authenticated` below and before the background catch-up spawns.
+        // It is a single idempotent `auth_identities` row (one round-trip, not
+        // O(nodes)), so it doesn't meaningfully delay first paint. It MUST land before
+        // we report authenticated: the membership RPCs (`accept_invite` /
+        // `create_invite` / `GetIdentity`) resolve the caller server-side via
+        // `auth.uid()` → `auth_identities`, so an as-yet-unbound identity would 403
+        // "no bound identity" for anything a user does in the cold-start window — the
+        // very first thing a new user does is redeem an invite from the onboarding
+        // inbox. Keeping it inline (rather than first-in-the-sweep) also guarantees it
+        // precedes the redeem/reconcile steps below, which resolve this user's
+        // identity/email. Replay is independent of the bind (it pulls by JWT/RLS, not
+        // by local identity), so backgrounding it while the bind runs inline is safe.
+        ensure_identity_bound(&config, &sweep_jwt, &node_service, &handles.sync_state).await;
+
         // Background startup catch-up (#249): reconnect replay + relationship
-        // reconciliation, identity bind, pending-invite redemption, and membership
-        // reconcile. These formerly ran inline BEFORE the live service was built,
-        // gating first paint on a multi-minute sweep. They run in the SAME ORDER as
-        // before — replay → identity-bind → redeem → reconcile — but now concurrently
-        // with the live socket, so the daemon serves local reads immediately.
+        // reconciliation, pending-invite redemption, and membership reconcile. These
+        // formerly ran inline BEFORE the live service was built, gating first paint on
+        // a multi-minute sweep. They run in the SAME ORDER as before — replay → redeem
+        // → reconcile — but now concurrently with the live socket, so the daemon
+        // serves local reads immediately. (Identity bind was hoisted out to run inline
+        // above; the membership steps here still run strictly after it.)
         //
         // Race safety: every step here uses the same idempotent apply path the live
         // pull uses (stale-version gate skips already-applied rows; edge creation is
@@ -629,7 +645,6 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let config = config.clone();
             let jwt = sweep_jwt;
             let sync_service_local = sync_service_local.clone();
-            let node_service = node_service.clone();
             let sync_state = handles.sync_state.clone();
             let sweep_cancel = cancel.clone();
             tokio::spawn(async move {
@@ -637,13 +652,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     _ = sweep_cancel.cancelled() => {}
                     _ = async {
                         run_reconnect_replay(&config, &jwt, &sync_service_local, &sync_state).await;
-                        // Identity bind (#125, ADR-037): bind the local PersonNode to this
-                        // Supabase identity — one idempotent `auth_identities` row keyed on
-                        // the node id. Runs BEFORE the membership steps so they resolve this
-                        // user's identity/email.
-                        ensure_identity_bound(&config, &jwt, &node_service, &sync_state).await;
                         // Redeem any pending email-bound invites (M4, #146) now that the
-                        // identity is bound — the reconcile below then pulls the collection.
+                        // identity is bound (inline, above) — the reconcile below then
+                        // pulls the collection.
                         redeem_pending_invites(&config, &jwt).await;
                         // Membership reconcile: catch collections gained/lost while offline
                         // (T9, #95). A kicked user's collection drops out of my_collection_ids
@@ -716,11 +727,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         //
         // Accepted edge: a SignOut that lands in the connect window — after the
         // token was fetched (Step 2) but before this borrow_and_update, a span that
-        // covers run_reconnect_replay + ensure_identity_bound (can be seconds) — is
-        // consumed here, so the current svc.run() keeps running under the
-        // already-copied JWT until it exits on its own; the cleared token store then
-        // forces the NEXT iteration to re-auth. It's the user's own session, so no
-        // data exposure — just not an instant socket teardown in that narrow window.
+        // now covers only the inline `ensure_identity_bound` (one round-trip; replay
+        // and reconcile were moved to the cancellable background sweep) — is consumed
+        // here, so the current svc.run() keeps running under the already-copied JWT
+        // until it exits on its own; the cleared token store then forces the NEXT
+        // iteration to re-auth. It's the user's own session, so no data exposure —
+        // just not an instant socket teardown in that narrow window.
         signout_rx.borrow_and_update();
         let result = tokio::select! {
             r = svc.run() => r,
