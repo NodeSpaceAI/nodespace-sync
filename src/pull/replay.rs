@@ -17,15 +17,30 @@ use anyhow::{bail, Context, Result};
 
 use crate::pull::supabase::{RemoteApply, SupabaseNode};
 
-/// PostgREST query params selecting "nodes changed since `cursor`", ordered by
+/// Explicit column projection for the node replay — only the columns
+/// [`SupabaseNode`] actually deserializes. Replaces a blanket `select=*`, which
+/// also streamed `deleted_at` (unused by the apply path) on every row of every
+/// replay, including the from-0 gained-collection re-pull. `title` is deliberately
+/// absent: it is local-only and not a cloud `nodes` column (a `select=title` would
+/// 400). Keep this in lockstep with the `nodes` table columns and `SupabaseNode`.
+pub const NODE_SELECT: &str =
+    "id,node_type,content,properties,lifecycle_status,version,created_at,modified_at,sync_seq,is_deleted";
+
+/// Explicit column projection for the relationship replay — only the columns
+/// [`crate::pull::supabase::SupabaseRelationship`] deserializes. `select=*` also
+/// streamed the unused `version` and `created_at`.
+pub const REL_SELECT: &str = "id,in_node,out_node,relationship_type,properties,sync_seq";
+
+/// PostgREST query params selecting "rows changed since `cursor`", projected to
+/// `select` (the caller passes [`NODE_SELECT`] / [`REL_SELECT`]), ordered by
 /// `sync_seq` ascending so the caller can advance the cursor monotonically as it
 /// applies. `None` ⇒ from the beginning (`> 0`).
-pub fn since_query(cursor: Option<u64>) -> Vec<(String, String)> {
+pub fn since_query(cursor: Option<u64>, select: &str) -> Vec<(String, String)> {
     let gt = cursor.unwrap_or(0);
     vec![
         ("sync_seq".to_string(), format!("gt.{gt}")),
         ("order".to_string(), "sync_seq.asc".to_string()),
-        ("select".to_string(), "*".to_string()),
+        ("select".to_string(), select.to_string()),
     ]
 }
 
@@ -68,7 +83,7 @@ pub async fn replay_nodes_since(
     let mut applies = Vec::new();
     let mut cur = cursor;
     loop {
-        let mut params = since_query(cur);
+        let mut params = since_query(cur, NODE_SELECT);
         params.push(("limit".to_string(), PAGE_SIZE.to_string()));
         let resp = http
             .get(&url)
@@ -130,7 +145,7 @@ pub async fn replay_relationships_since(
     let mut applies = Vec::new();
     let mut cur = cursor;
     loop {
-        let mut params = since_query(cur);
+        let mut params = since_query(cur, REL_SELECT);
         params.push(("limit".to_string(), PAGE_SIZE.to_string()));
         let resp = http
             .get(&url)
@@ -185,17 +200,33 @@ mod tests {
     #[test]
     fn since_query_uses_gt_and_order() {
         assert_eq!(
-            since_query(None),
+            since_query(None, NODE_SELECT),
             vec![
                 ("sync_seq".into(), "gt.0".into()),
                 ("order".into(), "sync_seq.asc".into()),
-                ("select".into(), "*".into()),
+                ("select".into(), NODE_SELECT.into()),
             ]
         );
         assert_eq!(
-            since_query(Some(42))[0],
+            since_query(Some(42), NODE_SELECT)[0],
             ("sync_seq".into(), "gt.42".into())
         );
+    }
+
+    #[test]
+    fn projections_are_explicit_not_wildcard() {
+        // The select must be an explicit column list, never `*` (which over-fetched
+        // `deleted_at` on nodes and `version`/`created_at` on relationships).
+        assert!(!NODE_SELECT.contains('*'));
+        assert!(!REL_SELECT.contains('*'));
+        // `content` is required (a NodeUpsert restores node text) and must stay.
+        assert!(NODE_SELECT.contains("content"));
+        // `title` is local-only — not a cloud column — so it must NOT be projected
+        // (a `select=title` would 400).
+        assert!(!NODE_SELECT.contains("title"));
+        // The cursor column is needed to page/advance.
+        assert!(NODE_SELECT.contains("sync_seq"));
+        assert!(REL_SELECT.contains("sync_seq"));
     }
 
     #[test]
