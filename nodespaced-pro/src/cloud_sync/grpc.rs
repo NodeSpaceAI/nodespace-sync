@@ -43,7 +43,7 @@ use crate::pb::{
 };
 use chrono::{Duration as ChronoDuration, Utc};
 
-use super::orchestrator::{persist_session, spawn_orchestrator};
+use super::orchestrator::spawn_orchestrator;
 use super::CloudSyncSvc;
 
 /// Map sync-crate migration phases onto the proto enum at the gRPC boundary.
@@ -160,7 +160,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 .await;
             *handles.last_worker_url.lock().await = Some(worker_url.clone());
             // #154: persist so a daemon restart resumes without re-signing-in.
-            persist_session(&config.user_id, &handles).await;
+            handles.persist_session(&config.user_id).await;
             let _ = handles
                 .auth_state_tx
                 .send(crate::auth::AuthState::Authenticated);

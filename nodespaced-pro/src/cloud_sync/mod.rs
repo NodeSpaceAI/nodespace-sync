@@ -34,7 +34,9 @@ use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{AuthState, RefreshGate, TokenStore};
+use crate::auth::{
+    refresh_if_due, AuthState, RefreshConfig, RefreshGate, RefreshOutcome, TokenEntry, TokenStore,
+};
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::SyncStatusEvent;
 
@@ -171,6 +173,52 @@ pub struct OrchestratorHandles {
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
     /// onto outgoing events (#199 S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,
+}
+
+impl OrchestratorHandles {
+    /// The current JWT + refresh-token entry, or `None` if signed out.
+    pub async fn current_token(&self) -> Option<TokenEntry> {
+        self.token_store.current().await
+    }
+
+    /// Proactive refresh through this handle's `token_store` + `refresh_lock` +
+    /// `auth_state_tx` — the trio that always travels together at every refresh
+    /// call site (boundary refresh, in-session refresh). Returns `None` on the
+    /// password-grant / auto-signin path (no Worker URL recorded, so there is
+    /// nothing to refresh against).
+    pub async fn refresh_if_due(&self) -> Option<Result<RefreshOutcome, anyhow::Error>> {
+        let worker_url = self.last_worker_url.lock().await.clone()?;
+        let config = RefreshConfig::new(worker_url);
+        Some(
+            refresh_if_due(
+                &self.token_store,
+                &self.refresh_lock,
+                &self.auth_state_tx,
+                &config,
+            )
+            .await,
+        )
+    }
+
+    /// Persist the current session — the rotating refresh token + worker URL —
+    /// so the daemon resumes without a new sign-in after a restart (#154).
+    /// Best-effort: called after sign-in and after each successful refresh (the
+    /// refresh token rotates, so the latest must be saved). Does nothing without
+    /// a refresh token.
+    pub async fn persist_session(&self, user_id: &str) {
+        let worker = self.last_worker_url.lock().await.clone();
+        let refresh = self
+            .token_store
+            .current()
+            .await
+            .and_then(|e| e.refresh_token);
+        if let (Some(worker), Some(rt)) = (worker, refresh) {
+            let store = crate::auth::keychain::KeychainStore::new(&self.schema);
+            if let Err(e) = crate::auth::session::save(&store, user_id, &rt, &worker) {
+                tracing::debug!(error = %e, "persist session: skipped");
+            }
+        }
+    }
 }
 
 /// Per-user sync-state file path. Mirrors the per-user socket convention so two
