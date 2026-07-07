@@ -207,6 +207,12 @@ jobs:
 
   build-pro-msi-windows:
     name: Build Pro .msi (Windows x64)
+    # Disabled for now: the Windows build is broken (core#1452 —
+    # tokio::net::UnixListener unresolved on Windows) and was failing the whole
+    # release run, which blocked shipping the fully-working macOS .pkg. macOS is
+    # the only supported platform today, so one passing platform now yields a
+    # release. Re-enable by removing this `if: false` once core#1452 lands.
+    if: false
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -350,7 +356,7 @@ jobs:
   notify-failure:
     name: Notify on release-build failure
     runs-on: ubuntu-22.04
-    needs: [build-pro-pkg-macos, build-pro-msi-windows]
+    needs: [build-pro-pkg-macos]
     if: failure()
     steps:
       - name: Post a GitHub issue on failure
