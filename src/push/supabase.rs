@@ -25,6 +25,7 @@
 //! duplicate). Only `has_child` edges are pushed; `mentions`/custom types violate
 //! the tenant schema's `relationship_type` CHECK and are skipped.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -207,6 +208,66 @@ fn node_has_prior_sync(entry: Option<&NodeSyncState>) -> bool {
     entry.is_some_and(|n| n.last_synced_cloud_version > 0)
 }
 
+/// The node id a node-level event terminally targets — a create/update (upsert) or
+/// a delete all name one node. Relationship events are not node-terminal (they
+/// never supersede a node's content push) and return `None`. Used to coalesce a
+/// drained burst so only the last event per node survives.
+fn node_event_target(event: &DomainEvent) -> Option<&str> {
+    match event {
+        DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
+            Some(node_id)
+        }
+        DomainEvent::NodeDeleted { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+/// Whether an event is a node upsert (create/update) — the only kind safe to drop
+/// when a later event supersedes it, because the push path re-fetches the node's
+/// CURRENT local state at handle time, so only the terminal state matters.
+fn is_node_upsert(event: &DomainEvent) -> bool {
+    matches!(
+        event,
+        DomainEvent::NodeCreated { .. } | DomainEvent::NodeUpdated { .. }
+    )
+}
+
+/// Collapse a drained burst so repeated updates to the same node coalesce into a
+/// single push. A node upsert is dropped when a later event in the batch also
+/// targets that node id: the push path fetches the node's current local state, so
+/// only the terminal event per node needs handling. Keeping the LAST occurrence
+/// preserves ordering against an interleaved delete — update-then-delete collapses
+/// to just the delete, while delete-then-recreate stays `[delete, upsert]`. Deletes
+/// and relationship events are always kept, in order; distinct nodes never coalesce
+/// with each other. This bounds cloud writes to one-per-node per drained burst
+/// regardless of local edit rate.
+fn coalesce_push_batch(batch: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
+    if batch.len() < 2 {
+        return batch;
+    }
+    // Last index at which each node id is targeted by a node-level event.
+    let mut last_idx: HashMap<String, usize> = HashMap::new();
+    for (i, env) in batch.iter().enumerate() {
+        if let Some(id) = node_event_target(&env.event) {
+            last_idx.insert(id.to_string(), i);
+        }
+    }
+    batch
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, env)| {
+            let keep = if is_node_upsert(&env.event) {
+                // An upsert survives only if it is the last event for its node.
+                node_event_target(&env.event).and_then(|id| last_idx.get(id)) == Some(&i)
+            } else {
+                // Deletes and relationship events are always kept.
+                true
+            };
+            keep.then_some(env)
+        })
+        .collect()
+}
+
 /// Domain-event → PostgREST push consumer. One per running sync session.
 pub struct SupabasePushConsumer<F, Fut> {
     rx: broadcast::Receiver<EventEnvelope>,
@@ -292,26 +353,54 @@ where
     pub async fn run(mut self) {
         info!("supabase push consumer started");
         loop {
-            tokio::select! {
+            // Block for the first event of the next burst (or shutdown).
+            let first = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => {
                     info!("supabase push consumer: cancelled");
                     return;
                 }
                 event = self.rx.recv() => match event {
-                    Ok(ev) => {
-                        if let Err(e) = self.handle_event(ev).await {
-                            error!(error = %e, "supabase push: event handler errored");
-                        }
-                    }
+                    Ok(ev) => ev,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(missed = n, "supabase push: lagged behind broadcast — relying on reconciliation sweep");
+                        continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         info!("supabase push consumer: broadcast closed, stopping");
                         return;
                     }
                 },
+            };
+
+            // Drain the rest of the already-queued burst without blocking, then
+            // coalesce repeated same-node upserts to a single latest-state push. A
+            // rapid edit that arrives faster than pushes complete piles up in the
+            // broadcast buffer while the previous push is in flight; draining it here
+            // collapses that write amplification. There is no artificial delay, so a
+            // single spaced edit keeps its current push latency.
+            let mut batch = vec![first];
+            loop {
+                match self.rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(broadcast::error::TryRecvError::Empty) => break,
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        warn!(missed = n, "supabase push: lagged behind broadcast — relying on reconciliation sweep");
+                    }
+                    Err(broadcast::error::TryRecvError::Closed) => break,
+                }
+            }
+
+            for env in coalesce_push_batch(batch) {
+                // Stay responsive to shutdown mid-burst; anything not yet pushed is
+                // recovered by the connect-heal reconciliation sweep.
+                if self.cancel.is_cancelled() {
+                    info!("supabase push consumer: cancelled mid-burst");
+                    return;
+                }
+                if let Err(e) = self.handle_event(env).await {
+                    error!(error = %e, "supabase push: event handler errored");
+                }
             }
         }
     }
@@ -752,6 +841,100 @@ mod tests {
         assert_eq!(strip_thing("node:abc-123"), "abc-123");
         assert_eq!(strip_thing("abc-123"), "abc-123"); // already bare
         assert_eq!(strip_thing("relationship:r1"), "r1");
+    }
+
+    fn env_upsert(id: &str) -> EventEnvelope {
+        use nodespace_core::EventMetadata;
+        EventEnvelope {
+            event: DomainEvent::NodeCreated {
+                node_id: id.into(),
+                node_type: "text".into(),
+            },
+            metadata: EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        }
+    }
+
+    fn env_delete(id: &str) -> EventEnvelope {
+        use nodespace_core::EventMetadata;
+        EventEnvelope {
+            event: DomainEvent::NodeDeleted {
+                id: id.into(),
+                node_type: "text".into(),
+            },
+            metadata: EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        }
+    }
+
+    /// (node id, is_upsert) for each surviving event, in order.
+    fn shape(batch: Vec<EventEnvelope>) -> Vec<(String, bool)> {
+        batch
+            .iter()
+            .map(|e| {
+                (
+                    node_event_target(&e.event).unwrap().to_string(),
+                    is_node_upsert(&e.event),
+                )
+            })
+            .collect()
+    }
+
+    /// #256: a rapid-edit burst on one node collapses to a single latest-state push.
+    #[test]
+    fn coalesce_collapses_same_node_upsert_burst_to_one() {
+        let out = coalesce_push_batch(vec![
+            env_upsert("x"),
+            env_upsert("x"),
+            env_upsert("x"),
+            env_upsert("x"),
+            env_upsert("x"),
+        ]);
+        assert_eq!(out.len(), 1, "5 upserts to one node → one push");
+        assert_eq!(node_event_target(&out[0].event), Some("x"));
+    }
+
+    /// #256: distinct nodes are not blocked by each other's coalescing; each keeps
+    /// its own (last) push and relative order is preserved.
+    #[test]
+    fn coalesce_keeps_distinct_nodes_independent() {
+        let out = coalesce_push_batch(vec![env_upsert("x"), env_upsert("y"), env_upsert("x")]);
+        assert_eq!(
+            shape(out),
+            vec![("y".into(), true), ("x".into(), true)],
+            "x collapses to its last occurrence; y kept; order [y, x]"
+        );
+    }
+
+    /// #256: an update burst followed by a delete collapses to just the delete —
+    /// the intermediate upserts are moot once the node is removed.
+    #[test]
+    fn coalesce_update_burst_then_delete_is_just_the_delete() {
+        let out = coalesce_push_batch(vec![env_upsert("x"), env_upsert("x"), env_delete("x")]);
+        assert_eq!(shape(out), vec![("x".into(), false)]);
+    }
+
+    /// #256: delete-then-recreate must keep BOTH, in order — coalescing to the last
+    /// upsert must not reorder it ahead of the delete.
+    #[test]
+    fn coalesce_delete_then_recreate_preserves_order() {
+        let out = coalesce_push_batch(vec![env_upsert("x"), env_delete("x"), env_upsert("x")]);
+        assert_eq!(
+            shape(out),
+            vec![("x".into(), false), ("x".into(), true)],
+            "stays [delete, upsert]"
+        );
+    }
+
+    /// #256: empty and singleton batches pass through unchanged (fast path).
+    #[test]
+    fn coalesce_noop_for_empty_and_singleton() {
+        assert!(coalesce_push_batch(vec![]).is_empty());
+        assert_eq!(coalesce_push_batch(vec![env_upsert("x")]).len(), 1);
     }
 
     /// #214: a successful live push records `mark_synced`, so the connect-heal
