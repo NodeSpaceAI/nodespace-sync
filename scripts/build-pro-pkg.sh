@@ -165,10 +165,29 @@ if [ -z "${APPLE_INSTALLER_IDENTITY:-}" ] || [ "${SKIP_NOTARIZATION:-0}" = 1 ]; 
     echo "==> Skipping notarization (unsigned or SKIP_NOTARIZATION=1)"
 else
     echo "==> Notarizing (1-5 minutes)…"
+    : "${APPLE_ID:?APPLE_ID must be set}" "${APPLE_PASSWORD:?APPLE_PASSWORD must be set}" "${APPLE_TEAM_ID:?APPLE_TEAM_ID must be set}"
+    # Capture the submission so that, on a non-Accepted result, we can pull the
+    # notary log — `notarytool submit --wait` only prints "status: Invalid" without
+    # saying WHY. `notarytool log <id>` returns the exact per-file rejection issues.
+    NOTARY_LOG="$BUILD_DIR/notarytool-submit.txt"
+    set +e
     xcrun notarytool submit "$FINAL_PKG" \
-        --apple-id "${APPLE_ID:?APPLE_ID must be set}" \
-        --password "${APPLE_PASSWORD:?APPLE_PASSWORD must be set}" \
-        --team-id "${APPLE_TEAM_ID:?APPLE_TEAM_ID must be set}" --wait
+        --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+        --wait 2>&1 | tee "$NOTARY_LOG"
+    NOTARY_RC=${PIPESTATUS[0]}
+    set -e
+    SUBMISSION_ID="$(grep -Eio '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "$NOTARY_LOG" | head -1)"
+    NOTARY_STATUS="$(grep -E '^ *status:' "$NOTARY_LOG" | tail -1 | awk '{print $2}')"
+    if [ "$NOTARY_STATUS" != "Accepted" ]; then
+        echo "==> Notarization did not succeed (status='${NOTARY_STATUS:-unknown}', rc=$NOTARY_RC)."
+        if [ -n "$SUBMISSION_ID" ]; then
+            echo "==> notarytool log $SUBMISSION_ID — exact rejection reasons:"
+            xcrun notarytool log "$SUBMISSION_ID" \
+                --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+        fi
+        echo "error: notarization failed — the Developer-ID-signed (un-notarized) .pkg is at $FINAL_PKG" >&2
+        exit 1
+    fi
     echo "==> Stapling"
     xcrun stapler staple "$FINAL_PKG"
     echo "==> Verifying Gatekeeper"
