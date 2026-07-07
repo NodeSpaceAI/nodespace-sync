@@ -34,12 +34,12 @@ use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
     GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, Invite,
-    JoinRequest, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
-    ListMembersRequest, ListMembersResponse, ListRequestsRequest, ListRequestsResponse, Member,
-    MembershipAck, MigrationProgressEvent, MigrationRequest, RemoveMemberRequest,
-    RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest, SetMemberRequest, SignOutRequest,
-    SignOutResponse, SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse,
-    WatchSyncStatusRequest,
+    JoinCollectionRequest, JoinRequest, LeaveCollectionRequest, ListInvitesRequest,
+    ListInvitesResponse, ListMembersRequest, ListMembersResponse, ListRequestsRequest,
+    ListRequestsResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
+    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
+    SetMemberRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TriggerSyncRequest,
+    TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 
@@ -437,6 +437,21 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             .await?;
         let request_id: String = serde_json::from_str(&body).unwrap_or_default();
         Ok(Response::new(RequestJoinResponse { request_id }))
+    }
+
+    async fn join_collection(
+        &self,
+        req: Request<JoinCollectionRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "join_collection",
+            serde_json::json!({"p_collection": r.collection_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
     }
 
     async fn approve_request(
