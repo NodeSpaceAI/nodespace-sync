@@ -93,9 +93,26 @@ fi
 # ── Sign binaries + app (only if an identity is provided) ───────────────────────
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     echo "==> Signing binaries + app with '$APPLE_SIGNING_IDENTITY'"
+    # Standalone CLI + daemon that land in /usr/local/bin.
     codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$NODESPACED_PRO_BIN"
     codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$NODESPACE_CLI_BIN"
-    codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$TAURI_APP_PATH"
+    # Sign the .app INSIDE-OUT. Notarization requires EVERY nested Mach-O to carry
+    # the hardened runtime + a secure timestamp; the Tauri externalBin sidecars live
+    # at Contents/Resources/binaries/<triple>. `codesign --deep` does NOT reliably
+    # apply --options runtime / --timestamp to that nested code — it left the
+    # per-arch sidecars unsigned / hardened-runtime-less, so notarization returned
+    # "Invalid" (e.g. "The binary is not signed", "does not have the hardened
+    # runtime enabled" on Resources/binaries/nodespaced-pro-*). Sign each nested
+    # Mach-O explicitly first, then seal the bundle last WITHOUT --deep.
+    while IFS= read -r nested; do
+        if file "$nested" | grep -q 'Mach-O'; then
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$nested"
+        fi
+    done < <(find "$TAURI_APP_PATH/Contents" -type f \
+        \( -path '*/Resources/binaries/*' -o -name '*.dylib' -o -name '*.so' \) 2>/dev/null)
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$TAURI_APP_PATH"
+    # Fail fast if anything nested is still unsigned / not hardened.
+    codesign --verify --deep --strict --verbose=2 "$TAURI_APP_PATH"
 else
     echo "==> No APPLE_SIGNING_IDENTITY — building an UNSIGNED .pkg (local validation)"
 fi
@@ -165,10 +182,29 @@ if [ -z "${APPLE_INSTALLER_IDENTITY:-}" ] || [ "${SKIP_NOTARIZATION:-0}" = 1 ]; 
     echo "==> Skipping notarization (unsigned or SKIP_NOTARIZATION=1)"
 else
     echo "==> Notarizing (1-5 minutes)…"
+    : "${APPLE_ID:?APPLE_ID must be set}" "${APPLE_PASSWORD:?APPLE_PASSWORD must be set}" "${APPLE_TEAM_ID:?APPLE_TEAM_ID must be set}"
+    # Capture the submission so that, on a non-Accepted result, we can pull the
+    # notary log — `notarytool submit --wait` only prints "status: Invalid" without
+    # saying WHY. `notarytool log <id>` returns the exact per-file rejection issues.
+    NOTARY_LOG="$BUILD_DIR/notarytool-submit.txt"
+    set +e
     xcrun notarytool submit "$FINAL_PKG" \
-        --apple-id "${APPLE_ID:?APPLE_ID must be set}" \
-        --password "${APPLE_PASSWORD:?APPLE_PASSWORD must be set}" \
-        --team-id "${APPLE_TEAM_ID:?APPLE_TEAM_ID must be set}" --wait
+        --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+        --wait 2>&1 | tee "$NOTARY_LOG"
+    NOTARY_RC=${PIPESTATUS[0]}
+    set -e
+    SUBMISSION_ID="$(grep -Eio '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' "$NOTARY_LOG" | head -1)"
+    NOTARY_STATUS="$(grep -E '^ *status:' "$NOTARY_LOG" | tail -1 | awk '{print $2}')"
+    if [ "$NOTARY_STATUS" != "Accepted" ]; then
+        echo "==> Notarization did not succeed (status='${NOTARY_STATUS:-unknown}', rc=$NOTARY_RC)."
+        if [ -n "$SUBMISSION_ID" ]; then
+            echo "==> notarytool log $SUBMISSION_ID — exact rejection reasons:"
+            xcrun notarytool log "$SUBMISSION_ID" \
+                --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+        fi
+        echo "error: notarization failed — the Developer-ID-signed (un-notarized) .pkg is at $FINAL_PKG" >&2
+        exit 1
+    fi
     echo "==> Stapling"
     xcrun stapler staple "$FINAL_PKG"
     echo "==> Verifying Gatekeeper"
