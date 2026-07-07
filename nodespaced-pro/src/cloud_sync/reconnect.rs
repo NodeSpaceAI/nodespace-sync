@@ -388,12 +388,55 @@ pub async fn reconcile_membership(
                     }
                 }
                 drop(gained_batch); // flush the coalesced burst (#188)
+
+                // The from-0 NODE replay above restores node CONTENT but never the
+                // has_child / member_of EDGES. On an already-running daemon whose
+                // rel_cursor has advanced past the gained collection's pre-existing
+                // edges, neither this branch nor the reconnect sweep (which only pulls
+                // sync_seq > rel_cursor) would re-pull them, leaving the gained nodes
+                // orphaned under their parent until a live edit re-broadcasts an edge.
+                // Mirror the node from-0 approach and re-pull edges from 0: additive
+                // and idempotent (create_parent_edge), and the upsert-only sync_seq
+                // select can't carry a delete, so — unlike nodes — no tombstone gate is
+                // needed. Nodes were applied first, so endpoints exist and edges apply
+                // rather than buffer (reusing pending_edges / order_cache).
+                let mut rel_n = 0usize;
+                match replay_relationships_since(
+                    &http,
+                    &config.base_url,
+                    &config.anon_key,
+                    &config.schema,
+                    jwt,
+                    Some(0),
+                )
+                .await
+                {
+                    Ok((rel_applies, _)) => {
+                        rel_n = rel_applies.len();
+                        let rel_batch = ns.begin_batch_emit();
+                        for change in rel_applies {
+                            if apply_change(ns, &pending_edges, &order_cache, change)
+                                .await
+                                .is_err()
+                            {
+                                all_applied = false;
+                            }
+                        }
+                        drop(rel_batch);
+                    }
+                    Err(e) => {
+                        all_applied = false;
+                        warn!(error = %e, "membership reconcile: gained-collection edge replay failed — retrying next reconnect");
+                    }
+                }
+
                 if all_applied {
                     for g in &delta.gained {
                         new_known.insert(g.clone());
                     }
                     info!(
                         replayed = n,
+                        edges = rel_n,
                         skipped_deletes,
                         gained = delta.gained.len(),
                         "membership reconcile: caught up gained collections"
