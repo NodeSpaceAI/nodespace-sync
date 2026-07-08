@@ -34,8 +34,9 @@ use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
     GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, Invite,
-    JoinCollectionRequest, JoinRequest, LeaveCollectionRequest, ListInvitesRequest,
-    ListInvitesResponse, ListMembersRequest, ListMembersResponse, ListRequestsRequest,
+    JoinCollectionRequest, JoinRequest, JoinableCollection, LeaveCollectionRequest,
+    ListInvitesRequest, ListInvitesResponse, ListJoinableCollectionsRequest,
+    ListJoinableCollectionsResponse, ListMembersRequest, ListMembersResponse, ListRequestsRequest,
     ListRequestsResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
     RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
     SetMemberRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TriggerSyncRequest,
@@ -393,6 +394,33 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         Ok(Response::new(ListMembersResponse { members }))
     }
 
+    async fn list_joinable_collections(
+        &self,
+        _req: Request<ListJoinableCollectionsRequest>,
+    ) -> Result<Response<ListJoinableCollectionsResponse>, Status> {
+        let body = self
+            .membership_call("list_joinable_collections", serde_json::json!({}))
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_joinable_collections: {e}")))?;
+        let collections = rows
+            .iter()
+            .map(|c| JoinableCollection {
+                id: str_field(c, "id"),
+                name: str_field(c, "name"),
+                // `restricted` is a real SQL boolean from the RPC; default to
+                // the safe side (needs a request) if it is somehow absent.
+                restricted: c
+                    .get("restricted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            })
+            .collect();
+        Ok(Response::new(ListJoinableCollectionsResponse {
+            collections,
+        }))
+    }
+
     async fn create_invite(
         &self,
         req: Request<CreateInviteRequest>,
@@ -713,6 +741,44 @@ mod tests {
         };
         assert_eq!(jr.requested_by, "person-alice");
         assert_eq!(jr.created_at, "2026-07-02T00:00:00Z");
+    }
+
+    // Collection discovery: the list_joinable_collections handler maps each
+    // PostgREST row into a JoinableCollection. `restricted` is a real SQL
+    // boolean (the cloud RPC COALESCEs the absent property to false), so an
+    // open collection reads false and a restricted one reads true; a missing
+    // flag defaults to the safe side (needs a request).
+    #[test]
+    fn joinable_collection_row_maps_fields() {
+        let open = serde_json::json!({
+            "id": "c-open",
+            "name": "Marketing",
+            "restricted": false,
+        });
+        let jc = JoinableCollection {
+            id: str_field(&open, "id"),
+            name: str_field(&open, "name"),
+            restricted: open
+                .get("restricted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        };
+        assert_eq!(jc.id, "c-open");
+        assert_eq!(jc.name, "Marketing");
+        assert!(!jc.restricted);
+
+        let restricted = serde_json::json!({ "id": "c-r", "name": "Legal", "restricted": true });
+        assert!(restricted
+            .get("restricted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true));
+
+        // Missing flag → defaults to restricted (safe side).
+        let sparse = serde_json::json!({ "id": "c-x", "name": "?" });
+        assert!(sparse
+            .get("restricted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true));
     }
 
     /// Regression guard (ADR-045: do not sync embeddings). The cloud `embeddings`
