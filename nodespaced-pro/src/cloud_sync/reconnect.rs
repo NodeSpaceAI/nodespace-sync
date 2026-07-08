@@ -11,9 +11,12 @@ use std::time::Duration;
 use nodespace_core::NodeService;
 use nodespace_sync::pull::membership::{
     diff_membership, diff_membership_with_access, fetch_accessible_collections,
-    fetch_my_collections, is_suspicious_wholesale_loss, redeem_my_invites,
+    fetch_my_collections, fetch_reachable_node_ids, is_suspicious_wholesale_loss,
+    redeem_my_invites,
 };
-use nodespace_sync::pull::replay::{replay_nodes_since, replay_relationships_since};
+use nodespace_sync::pull::replay::{
+    replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
+};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -337,28 +340,93 @@ pub async fn reconcile_membership(
     // collection and is retried next reconnect.
     let mut new_known: std::collections::BTreeSet<String> = known.iter().cloned().collect();
 
-    // Gained: one from-0 replay covers ALL gained collections at once. It re-pulls
-    // the entire RLS-visible set — the `nodes` table has no collection column, and
-    // node access is reachability-based (has_child traversal), so it can't be scoped
-    // client-side by a flat membership list — but the stale-version gate makes
-    // re-applying already-current rows a cheap no-op. Correct but O(visible rows) on
-    // any reconnect with a gain; steady-state it fires once per real gain (the set is
-    // folded into `known` on success). The row PROJECTION is now narrowed (NODE_SELECT
-    // drops the unused `deleted_at`); scoping the row COUNT to just the gained
-    // collections' reachable ids needs a cloud-side reachability RPC — tracked as a
-    // follow-up. The gained collections are marked known only if every row applied.
+    // Gained: catch up the newly-visible content for all gained collections. SCOPED
+    // (cloud#67) — the `nodes` table has no collection column and access is
+    // reachability-based, so the daemon can't scope by a flat membership list; the
+    // cloud `collection_reachable_node_ids` RPC walks the gained collections'
+    // has_child/member_of subtree and returns a SUPERSET of the newly-visible ids, and
+    // `replay_nodes_by_ids` pulls just those instead of the entire RLS-visible set.
+    // RLS still filters the read (over-inclusion is harmless) and the stale-version
+    // gate makes re-applying already-current rows a no-op. Fail-safe: on ANY RPC/pull
+    // error OR an empty id set (e.g. the RPC isn't deployed on this tenant, or a
+    // membership race) fall back to the full from-0 re-pull, so a scoped miss can
+    // never silently skip just-gained content. Steady-state this fires once per real
+    // gain (the set is folded into `known` on success). The gained collections are
+    // marked known only if every row applied.
     if !delta.gained.is_empty() {
-        match replay_nodes_since(
+        let node_pull = match fetch_reachable_node_ids(
             &http,
             &config.base_url,
             &config.anon_key,
             &config.schema,
             jwt,
-            Some(0),
+            &delta.gained,
         )
         .await
         {
-            Ok((applies, _)) => {
+            Ok(ids) if !ids.is_empty() => match replay_nodes_by_ids(
+                &http,
+                &config.base_url,
+                &config.anon_key,
+                &config.schema,
+                jwt,
+                &ids,
+            )
+            .await
+            {
+                Ok(applies) => {
+                    debug!(
+                        reachable_ids = ids.len(),
+                        pulled = applies.len(),
+                        "membership reconcile: scoped gained node pull"
+                    );
+                    Ok(applies)
+                }
+                Err(e) => {
+                    warn!(error = %e, "membership reconcile: scoped gained node pull failed — full from-0 re-pull");
+                    replay_nodes_since(
+                        &http,
+                        &config.base_url,
+                        &config.anon_key,
+                        &config.schema,
+                        jwt,
+                        Some(0),
+                    )
+                    .await
+                    .map(|(a, _)| a)
+                }
+            },
+            Ok(_) => {
+                debug!(
+                    "membership reconcile: reachability RPC returned no ids — full from-0 re-pull"
+                );
+                replay_nodes_since(
+                    &http,
+                    &config.base_url,
+                    &config.anon_key,
+                    &config.schema,
+                    jwt,
+                    Some(0),
+                )
+                .await
+                .map(|(a, _)| a)
+            }
+            Err(e) => {
+                warn!(error = %e, "membership reconcile: reachability RPC unavailable — full from-0 re-pull");
+                replay_nodes_since(
+                    &http,
+                    &config.base_url,
+                    &config.anon_key,
+                    &config.schema,
+                    jwt,
+                    Some(0),
+                )
+                .await
+                .map(|(a, _)| a)
+            }
+        };
+        match node_pull {
+            Ok(applies) => {
                 let n = applies.len();
                 let mut all_applied = true;
                 let mut skipped_deletes = 0usize;
@@ -389,17 +457,25 @@ pub async fn reconcile_membership(
                 }
                 drop(gained_batch); // flush the coalesced burst (#188)
 
-                // The from-0 NODE replay above restores node CONTENT but never the
-                // has_child / member_of EDGES. On an already-running daemon whose
-                // rel_cursor has advanced past the gained collection's pre-existing
-                // edges, neither this branch nor the reconnect sweep (which only pulls
-                // sync_seq > rel_cursor) would re-pull them, leaving the gained nodes
-                // orphaned under their parent until a live edit re-broadcasts an edge.
-                // Mirror the node from-0 approach and re-pull edges from 0: additive
-                // and idempotent (create_parent_edge), and the upsert-only sync_seq
-                // select can't carry a delete, so — unlike nodes — no tombstone gate is
-                // needed. Nodes were applied first, so endpoints exist and edges apply
-                // rather than buffer (reusing pending_edges / order_cache).
+                // The NODE pull above restores node CONTENT but never the has_child /
+                // member_of EDGES. On an already-running daemon whose rel_cursor has
+                // advanced past the gained collection's pre-existing edges, neither this
+                // branch nor the reconnect sweep (which only pulls sync_seq > rel_cursor)
+                // would re-pull them, leaving the gained nodes orphaned under their
+                // parent until a live edit re-broadcasts an edge. Re-pull edges from 0:
+                // additive and idempotent (create_parent_edge), and the upsert-only
+                // sync_seq select can't carry a delete, so — unlike nodes — no tombstone
+                // gate is needed. Nodes were applied first, so endpoints exist and edges
+                // apply rather than buffer (reusing pending_edges / order_cache).
+                //
+                // Edges stay UNSCOPED (from 0) even though nodes are now scoped
+                // (cloud#67): edge rows carry no content (id + endpoints + type), so they
+                // are cheap to re-pull, and a from-0 sweep is the simplest way to
+                // guarantee every gained-subtree edge lands (an id-scoped edge filter
+                // would have to union in_node/out_node membership and risk missing a
+                // connecting edge). apply buffers any edge whose endpoints aren't local,
+                // and the endpoints of edges outside the gained subtree were pulled by
+                // prior sync — so a scoped node set plus a full edge sweep is consistent.
                 let mut rel_n = 0usize;
                 match replay_relationships_since(
                     &http,

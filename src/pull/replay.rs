@@ -119,6 +119,71 @@ pub async fn replay_nodes_since(
     Ok((applies, cur))
 }
 
+/// Cap the `id=in.(...)` list per request so the URL stays well under server
+/// limits (a reachable subtree can be large; chunk it). 100 ids ≈ a few KB.
+const ID_CHUNK: usize = 100;
+
+/// PostgREST params selecting exactly the rows whose `id` is in `chunk`, projected
+/// to [`NODE_SELECT`]. No `sync_seq` filter and no order — every id is a PK, so the
+/// result is at most one row per id in any order.
+fn ids_in_query(chunk: &[String]) -> Vec<(String, String)> {
+    let in_list = chunk.join(",");
+    vec![
+        ("id".to_string(), format!("in.({in_list})")),
+        ("select".to_string(), NODE_SELECT.to_string()),
+    ]
+}
+
+/// Fetch + map a node replay SCOPED to an explicit id set, as
+/// [`RemoteApply::NodeUpsert`]s (cloud#67 / sync residual-egress follow-up).
+///
+/// Unlike [`replay_nodes_since`] this takes no cursor and applies no `sync_seq`
+/// filter — it pulls every row for the given ids (`GET /nodes?id=in.(...)`), so the
+/// gained-membership catch-up re-pulls just the newly-reachable subtree instead of
+/// the entire RLS-visible set. Each id is a PK, so a chunk of N ids returns ≤ N rows
+/// (no paging within a chunk). Still RLS-gated by the JWT: an id the caller can't
+/// read simply returns no row, so passing a deliberate SUPERSET of ids (what the
+/// reachability RPC returns) is safe. Returns the upserts; the caller does NOT
+/// advance the node cursor from this (the gained branch tracks progress via the
+/// known-collections set, not the cursor).
+pub async fn replay_nodes_by_ids(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    ids: &[String],
+) -> Result<Vec<RemoteApply>> {
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/rest/v1/nodes");
+    let mut applies = Vec::new();
+    for chunk in ids.chunks(ID_CHUNK) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let resp = http
+            .get(&url)
+            .query(&ids_in_query(chunk))
+            .header("apikey", anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", schema)
+            .send()
+            .await
+            .context("replay GET nodes by id")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST scoped node replay failed: HTTP {status}: {body}");
+        }
+        let nodes: Vec<SupabaseNode> =
+            serde_json::from_str(&body).context("decode scoped replay nodes batch")?;
+        applies.extend(nodes.into_iter().map(|node| RemoteApply::NodeUpsert {
+            node: Box::new(node),
+        }));
+    }
+    Ok(applies)
+}
+
 /// Fetch + map the relationship replay: every `relationships` row with
 /// `sync_seq > cursor`, RLS-gated as the acting user, in `sync_seq` order, paged
 /// to completion, as [`RemoteApply::RelUpsert`]s plus the max `sync_seq`.
@@ -227,6 +292,26 @@ mod tests {
         // The cursor column is needed to page/advance.
         assert!(NODE_SELECT.contains("sync_seq"));
         assert!(REL_SELECT.contains("sync_seq"));
+    }
+
+    #[test]
+    fn ids_in_query_builds_in_filter_and_projection() {
+        let q = ids_in_query(&["a".into(), "2026-06-08".into(), "c".into()]);
+        assert_eq!(q[0], ("id".into(), "in.(a,2026-06-08,c)".into()));
+        // Same explicit projection as the cursor replay — never `*`.
+        assert_eq!(q[1], ("select".into(), NODE_SELECT.into()));
+        assert!(!q[1].1.contains('*'));
+    }
+
+    #[test]
+    fn id_chunking_bounds_the_in_list() {
+        // A reachable subtree larger than one page must split into multiple requests
+        // so the `id=in.(...)` URL stays bounded.
+        let ids: Vec<String> = (0..250).map(|i| format!("n{i}")).collect();
+        let chunks: Vec<_> = ids.chunks(ID_CHUNK).collect();
+        assert_eq!(chunks.len(), 3); // 100 + 100 + 50
+        assert_eq!(chunks[0].len(), ID_CHUNK);
+        assert_eq!(chunks[2].len(), 50);
     }
 
     #[test]
