@@ -113,6 +113,53 @@ pub async fn fetch_accessible_collections(
     Ok(accessible)
 }
 
+/// The node ids reachable under the given collections, via
+/// `POST /rest/v1/rpc/collection_reachable_node_ids` (cloud reachability RPC).
+///
+/// Used to SCOPE the gained-membership catch-up: instead of re-pulling the entire
+/// RLS-visible `nodes` set from cursor 0 on every gain, the reconnect flow pulls
+/// only the ids this returns. The server walks the gained collections' `has_child`
+/// / `member_of` subtree (the downward inverse of `user_can_access_node`) and
+/// returns a **superset** of the newly-visible nodes — the subsequent read is still
+/// RLS-gated, so over-inclusion is harmless and under-inclusion is guarded by the
+/// caller's fail-safe fallback to the full from-0 re-pull. The function gates on the
+/// caller's own membership, so a tenant without it deployed simply 404s → the caller
+/// falls back. Empty input skips the call.
+pub async fn fetch_reachable_node_ids(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    collection_ids: &[String],
+) -> Result<Vec<String>> {
+    if collection_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!(
+        "{}/rest/v1/rpc/collection_reachable_node_ids",
+        base_url.trim_end_matches('/')
+    );
+    let body = serde_json::json!({ "collection_ids": collection_ids });
+    let resp = http
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", schema)
+        .header("Content-Profile", schema)
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .context("rpc collection_reachable_node_ids")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("collection_reachable_node_ids failed: HTTP {status}: {body}");
+    }
+    serde_json::from_str(&body).context("decode collection_reachable_node_ids response")
+}
+
 /// Auto-redeem the caller's pending **email-bound** invites, via
 /// `POST /rest/v1/rpc/redeem_my_invites` (M4, NodeSpaceAI/nodespace-sync#146).
 ///
@@ -292,6 +339,17 @@ mod tests {
     fn no_change_is_empty() {
         let d = diff_membership(&v(&["a", "b"]), &v(&["b", "a"]));
         assert!(d.is_empty(), "same set (any order) ⇒ no delta");
+    }
+
+    #[tokio::test]
+    async fn fetch_reachable_empty_input_skips_call() {
+        // No gained collections ⇒ no RPC round trip (the unroutable URL would error
+        // if the guard didn't short-circuit).
+        let http = reqwest::Client::new();
+        let r = fetch_reachable_node_ids(&http, "http://127.0.0.1:1", "k", "tenant_x", "jwt", &[])
+            .await
+            .expect("empty input returns Ok without calling out");
+        assert!(r.is_empty());
     }
 
     #[test]
