@@ -56,8 +56,9 @@ use nodespace_daemon::services::embeddings_service::EmbeddingReady;
 // exactly that drift; EmbeddingsService was missing too). Adding a field to
 // `BaseServices` now fails this crate's build until it provides the impl.
 use nodespace_daemon::{
-    build_base_router, AgentSessionHandler, BaseServices, EmbeddingsServiceImpl, ImportServiceImpl,
-    LocalAgentServiceImpl, NodeServiceImpl, SettingsServiceImpl,
+    build_base_router, AgentSessionHandler, BaseServices, DatabaseManager, DatabaseServiceImpl,
+    EmbeddingsServiceImpl, ImportServiceImpl, LocalAgentServiceImpl, NodeServiceImpl,
+    SettingsServiceImpl, SharedContext,
 };
 use tokio::net::UnixListener;
 use tokio::sync::RwLock;
@@ -420,6 +421,30 @@ async fn main() -> Result<()> {
     local_agent.start_event_watcher();
 
     let pty_manager = Arc::new(PtySessionManager::new());
+
+    // ADR-053: the community `DatabaseService` is part of `BaseServices`, so the
+    // Pro daemon must provide it. The Pro daemon serves a single database wired to
+    // cloud sync and installs no per-request routing layer, so this registry
+    // manager is a truthful view of that one active database — `List` reports it
+    // as the default. Serving multiple local databases under one cloud-sync
+    // session is deferred (undefined tenant mapping), so the manager is never
+    // routed through; its build context is inert (no model, never opened).
+    let (_db_model_tx, db_model_rx) = tokio::sync::watch::channel(None);
+    let database_manager = Arc::new(
+        DatabaseManager::load(
+            DatabaseManager::default_registry_path()?,
+            SharedContext {
+                pty_manager: pty_manager.clone(),
+                model: db_model_rx,
+                has_model: false,
+            },
+        )
+        .await?,
+    );
+    database_manager
+        .ensure_default_registered("Default".to_string(), db_path.clone())
+        .await?;
+
     let assembler = Arc::new(GraphContextAssembler::new(
         node_service.clone(),
         embedding_svc_state.clone(),
@@ -452,6 +477,7 @@ async fn main() -> Result<()> {
         settings: settings_svc,
         local_agent,
         embeddings,
+        database: DatabaseServiceImpl::new(database_manager),
     };
     let router = build_base_router(Server::builder(), base_services)
         .add_service(CloudSyncServiceServer::new(cloud_sync));
