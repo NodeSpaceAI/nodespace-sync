@@ -3027,8 +3027,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-agent"
-version = "0.1.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=44ed4bb38443dc9668da0194ac78a89a3d11e3ee#44ed4bb38443dc9668da0194ac78a89a3d11e3ee"
+version = "0.2.0"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3059,8 +3059,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-core"
-version = "0.1.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=44ed4bb38443dc9668da0194ac78a89a3d11e3ee#44ed4bb38443dc9668da0194ac78a89a3d11e3ee"
+version = "0.2.0"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3090,8 +3090,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-daemon"
-version = "0.1.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=44ed4bb38443dc9668da0194ac78a89a3d11e3ee#44ed4bb38443dc9668da0194ac78a89a3d11e3ee"
+version = "0.2.0"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3100,6 +3100,7 @@ dependencies = [
  "dirs 5.0.1",
  "hyper-util",
  "image",
+ "libc",
  "nodespace-agent",
  "nodespace-core",
  "nodespace-nlp-engine",
@@ -3117,13 +3118,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "ulid",
  "uuid",
 ]
 
 [[package]]
 name = "nodespace-nlp-engine"
-version = "0.1.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=44ed4bb38443dc9668da0194ac78a89a3d11e3ee#44ed4bb38443dc9668da0194ac78a89a3d11e3ee"
+version = "0.2.0"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -3140,8 +3142,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-proto"
-version = "0.1.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=44ed4bb38443dc9668da0194ac78a89a3d11e3ee#44ed4bb38443dc9668da0194ac78a89a3d11e3ee"
+version = "0.2.0"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
 dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
@@ -3176,8 +3178,8 @@ dependencies = [
 
 [[package]]
 name = "nodespace-types"
-version = "0.1.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=44ed4bb38443dc9668da0194ac78a89a3d11e3ee#44ed4bb38443dc9668da0194ac78a89a3d11e3ee"
+version = "0.2.0"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
 dependencies = [
  "chrono",
  "serde",
@@ -5734,6 +5736,16 @@ dependencies = [
  "memoffset 0.9.1",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ulid"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "470dbf6591da1b39d43c14523b2b469c86879a53e8b758c8e090a470fe7b1fbe"
+dependencies = [
+ "rand 0.9.4",
+ "web-time",
 ]
 
 [[package]]
