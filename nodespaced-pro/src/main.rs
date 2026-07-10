@@ -105,8 +105,12 @@ struct Args {
     #[arg(long, env = "NODESPACED_PRO_ANON_KEY", default_value = "")]
     anon_key: String,
 
-    /// Tenant schema.
-    #[arg(long, env = "NODESPACED_PRO_SCHEMA", default_value = "tenant_demo")]
+    /// Tenant schema this database syncs to. Defaults to the public NodeSpace
+    /// workspace: a fresh, unbound database seeds its binding from this value
+    /// (ADR-053 per-database cloud sync), so most installs sync to the public
+    /// tenant with no configuration. Private tenants (e.g. internal deployments)
+    /// are selected by passing this explicitly; dev/test harnesses override it.
+    #[arg(long, env = "NODESPACED_PRO_SCHEMA", default_value = "tenant_public")]
     schema: String,
 
     /// User identity — drives per-user socket/state paths. Two daemons MUST use
