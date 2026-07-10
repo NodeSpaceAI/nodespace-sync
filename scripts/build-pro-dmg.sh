@@ -46,14 +46,13 @@ CORE="$ROOT/core"
 APP="$CORE/packages/desktop-app"
 SIDE_DIR="$APP/src-tauri/binaries"
 
-# Tenant/cloud config (matches scripts/device-sync.sh). PRO_SCHEMA / PRO_COLLECTION
-# are env-overridable so one machine can cut a build per tenant; BUILD_LABEL names
-# the artifact (NodeSpace-<label>.zip) so the shared builds are self-describing —
-# e.g. `PRO_SCHEMA=tenant_deutnet BUILD_LABEL=deutnet UNIVERSAL=1 bash scripts/build-pro-dmg.sh`.
+# Deployment-wide Supabase endpoint (matches scripts/device-sync.sh). Only the
+# project URL + publishable anon key are baked into the Pro app; the tenant a
+# database syncs to is bound per database at runtime, not at build time. BUILD_LABEL
+# names the artifact (NodeSpace-<label>.zip) so shared builds are self-describing —
+# e.g. `BUILD_LABEL=demo UNIVERSAL=1 bash scripts/build-pro-dmg.sh`.
 REF="vorydxpabgkmikbhwdse"
 PRO_SUPABASE_URL="https://$REF.supabase.co"
-PRO_SCHEMA="${PRO_SCHEMA:-tenant_demo}"
-PRO_COLLECTION="${PRO_COLLECTION:-c0000000-0000-0000-0000-000000000001}"
 
 TRIPLE="$(rustc -vV | sed -n 's/host: //p')"
 [ -n "$TRIPLE" ] || { echo "could not determine target triple from rustc"; exit 1; }
@@ -144,14 +143,12 @@ BUNDLE="$BUNDLE_BASE"
 rm -f "$BUNDLE/macos/"rw.*.dmg 2>/dev/null
 hdiutil detach "/Volumes/NodeSpace" 2>/dev/null || true
 
-echo "▶ tauri build (Pro edition — config + baked NODESPACE_PRO_*)…"
+echo "▶ tauri build (Pro edition — config + baked Supabase URL/anon)…"
 # The final bundle_dmg.sh step can exit non-zero (only the optional .dmg styling —
 # the .app is complete); we verify the artifacts below rather than abort.
 ( cd "$APP" \
     && NODESPACE_PRO_SUPABASE_URL="$PRO_SUPABASE_URL" \
        NODESPACE_PRO_ANON_KEY="$PRO_ANON_KEY" \
-       NODESPACE_PRO_SCHEMA="$PRO_SCHEMA" \
-       NODESPACE_PRO_COLLECTION="$PRO_COLLECTION" \
        bunx tauri build ${TAURI_TARGET[@]+"${TAURI_TARGET[@]}"} --config src-tauri/tauri.pro.conf.json ) || true
 
 # ── 3. Report ──────────────────────────────────────────────────────────────────
@@ -214,8 +211,8 @@ receiving Mac, once, after unzipping into /Applications, before first launch:
 
     xattr -dr com.apple.quarantine "/Applications/NodeSpace.app"
 
-then open normally. (Friction-free distribution → Apple Developer ID sign+notarize,
-#156.) Sign in via the pill; the app launches the bundled nodespaced-pro pointed at
-$PRO_SUPABASE_URL / $PRO_SCHEMA, and the session persists across restarts (#154).
+then open normally. (Friction-free distribution → Apple Developer ID sign+notarize.)
+Sign in via the pill; the app launches the bundled nodespaced-pro pointed at
+$PRO_SUPABASE_URL, and the session persists across restarts.
 ────────────────────────────────────────────────────────────────────────────────
 EOF
