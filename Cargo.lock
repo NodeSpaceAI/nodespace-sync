@@ -3028,7 +3028,7 @@ dependencies = [
 [[package]]
 name = "nodespace-agent"
 version = "0.2.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=9c69dc2274ac2ae7ef0b0249c713cdd613251983#9c69dc2274ac2ae7ef0b0249c713cdd613251983"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3060,7 +3060,7 @@ dependencies = [
 [[package]]
 name = "nodespace-core"
 version = "0.2.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=9c69dc2274ac2ae7ef0b0249c713cdd613251983#9c69dc2274ac2ae7ef0b0249c713cdd613251983"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3091,7 +3091,7 @@ dependencies = [
 [[package]]
 name = "nodespace-daemon"
 version = "0.2.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=9c69dc2274ac2ae7ef0b0249c713cdd613251983#9c69dc2274ac2ae7ef0b0249c713cdd613251983"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3125,7 +3125,7 @@ dependencies = [
 [[package]]
 name = "nodespace-nlp-engine"
 version = "0.2.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=9c69dc2274ac2ae7ef0b0249c713cdd613251983#9c69dc2274ac2ae7ef0b0249c713cdd613251983"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -3143,7 +3143,7 @@ dependencies = [
 [[package]]
 name = "nodespace-proto"
 version = "0.2.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=9c69dc2274ac2ae7ef0b0249c713cdd613251983#9c69dc2274ac2ae7ef0b0249c713cdd613251983"
 dependencies = [
  "prost 0.13.5",
  "protoc-bin-vendored",
@@ -3179,7 +3179,7 @@ dependencies = [
 [[package]]
 name = "nodespace-types"
 version = "0.2.0"
-source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=b82c899c2d88a26df64b245697e7112f82f4bdce#b82c899c2d88a26df64b245697e7112f82f4bdce"
+source = "git+https://github.com/NodeSpaceAI/nodespace-core.git?rev=9c69dc2274ac2ae7ef0b0249c713cdd613251983#9c69dc2274ac2ae7ef0b0249c713cdd613251983"
 dependencies = [
  "chrono",
  "serde",

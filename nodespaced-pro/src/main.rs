@@ -45,7 +45,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nodespace_agent::acp::context_assembly::GraphContextAssembler;
 use nodespace_agent::pty::PtySessionManager;
-use nodespace_core::services::{EmbeddingProcessor, NodeAccessor, NodeEmbeddingService};
+use nodespace_core::services::{
+    EmbeddingProcessor, EmbeddingScheduler, NodeAccessor, NodeEmbeddingService,
+};
 use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
 use nodespace_daemon::services::embeddings_service::EmbeddingReady;
 // #209 (ADR-043): build the base gRPC router from the shared `build_base_router`
@@ -65,7 +67,7 @@ use tokio::sync::RwLock;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 mod auth;
 mod cloud_sync;
@@ -153,6 +155,17 @@ fn resolve_db_path(args: &Args) -> Result<PathBuf> {
     }
     let home = std::env::var("HOME").context("HOME unset and --db-path not provided")?;
     Ok(PathBuf::from(home).join(".nodespace").join("daemon-pro-db"))
+}
+
+/// The cloud tenant a database syncs to: a persisted per-database binding wins over
+/// the CLI/env tenant; when there is no binding, the CLI/env tenant is used (and
+/// seeded as the binding by the caller). ADR-053 per-database cloud sync.
+fn effective_tenant(
+    bound: Option<(String, String)>,
+    cli_schema: &str,
+    cli_collection: &str,
+) -> (String, String) {
+    bound.unwrap_or_else(|| (cli_schema.to_string(), cli_collection.to_string()))
 }
 
 fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
@@ -286,7 +299,17 @@ async fn main() -> Result<()> {
     // background load task alongside `embedding_state`, mirroring the community daemon.
     let embedding_svc_state: Arc<RwLock<Option<Arc<NodeEmbeddingService>>>> =
         Arc::new(RwLock::new(None));
-    let node_service_grpc = NodeServiceImpl::new(node_service.clone(), embedding_state.clone());
+    // Process-global embedding scheduler (ADR-053: per-database compute scoping).
+    // The Pro daemon serves a single database, so it never contends — but core's
+    // NodeServiceImpl / EmbeddingProcessor require the shared handle. The sole
+    // database never defers, so no active-database signal is needed here.
+    let scheduler = Arc::new(EmbeddingScheduler::new());
+
+    let node_service_grpc = NodeServiceImpl::new(
+        node_service.clone(),
+        embedding_state.clone(),
+        scheduler.clone(),
+    );
 
     // #209: register EmbeddingsService too (the community daemon does; the old
     // manual Pro wiring omitted it). The service reads from `embedding_state`, so
@@ -300,6 +323,7 @@ async fn main() -> Result<()> {
             let svc_state = embedding_svc_state.clone();
             let store_for_emb = store.clone();
             let ns_for_emb = node_service.clone();
+            let scheduler_for_emb = scheduler.clone();
             let load_cancel = cancel.clone();
             tokio::spawn(async move {
                 load_embedding_model_bg(
@@ -308,6 +332,7 @@ async fn main() -> Result<()> {
                     ns_for_emb,
                     state,
                     svc_state,
+                    scheduler_for_emb,
                     load_cancel,
                 )
                 .await;
@@ -320,12 +345,44 @@ async fn main() -> Result<()> {
         None => None,
     };
 
+    // Resolve the cloud tenant this database is bound to (ADR-053 per-database cloud
+    // sync). A persisted binding on the DatabaseSettingsNode wins; when the database
+    // is unbound, fall back to the CLI/env tenant and seed it as the binding so later
+    // runs read it back. The CLI/env tenant is a seed, not the runtime source — the
+    // tenant resolved at sign-in takes its place once that lands. An empty tenant is
+    // left unbound (no cloud sync target yet).
+    let bound_tenant = match node_service.get_bound_tenant().await {
+        Ok(bound) => bound,
+        Err(e) => {
+            warn!(error = %e, "failed to read bound cloud tenant; using CLI/env config");
+            None
+        }
+    };
+    if bound_tenant.is_none() && !args.schema.is_empty() && !args.collection.is_empty() {
+        match node_service
+            .set_bound_tenant(&args.schema, &args.collection)
+            .await
+        {
+            Ok(()) => info!(
+                schema = %args.schema,
+                collection = %args.collection,
+                "seeded cloud tenant binding from CLI/env config"
+            ),
+            Err(e) => warn!(
+                error = %e,
+                "failed to seed cloud tenant binding; using CLI/env config for this run"
+            ),
+        }
+    }
+    let (schema, collection) = effective_tenant(bound_tenant, &args.schema, &args.collection);
+    info!(schema = %schema, collection = %collection, "effective cloud tenant");
+
     // --- Pro services -----------------------------------------------
     let pro_config = ProConfig {
         base_url: args.supabase_url.clone(),
         anon_key: args.anon_key.clone(),
-        schema: args.schema.clone(),
-        collection: args.collection.clone(),
+        schema,
+        collection,
         user_id: args.user_id.clone(),
         email: args.email.clone(),
         password: args.password.clone(),
@@ -437,6 +494,7 @@ async fn main() -> Result<()> {
                 pty_manager: pty_manager.clone(),
                 model: db_model_rx,
                 has_model: false,
+                scheduler: scheduler.clone(),
             },
         )
         .await?,
@@ -551,6 +609,7 @@ async fn load_embedding_model_bg(
     // #207: also publish the bare embedding-service handle for LocalAgentService +
     // the agent-session GraphContextAssembler, mirroring the community daemon.
     svc_state: Arc<RwLock<Option<Arc<NodeEmbeddingService>>>>,
+    scheduler: Arc<EmbeddingScheduler>,
     cancel: CancellationToken,
 ) {
     use nodespace_nlp_engine::{EmbeddingConfig, EmbeddingService};
@@ -590,7 +649,10 @@ async fn load_embedding_model_bg(
         behaviors,
     ));
 
-    let processor = match EmbeddingProcessor::new(embedding_service.clone()) {
+    // The Pro daemon serves a single database, so its registry id is empty (matching
+    // NodeServiceImpl's default) and the sole database never defers behind another.
+    let processor = match EmbeddingProcessor::new(embedding_service.clone(), scheduler, String::new())
+    {
         Ok(p) => Arc::new(p),
         Err(e) => {
             tracing::warn!(error = %e, "Failed to init EmbeddingProcessor — embedding generation disabled");
@@ -646,4 +708,28 @@ async fn shutdown_signal() {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     info!("Ctrl-C received");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_tenant_prefers_the_persisted_binding() {
+        let bound = Some(("tenant_demo".to_string(), "coll-a".to_string()));
+        assert_eq!(
+            effective_tenant(bound, "tenant_cli", "coll-cli"),
+            ("tenant_demo".to_string(), "coll-a".to_string()),
+            "a persisted binding must win over the CLI/env tenant"
+        );
+    }
+
+    #[test]
+    fn effective_tenant_falls_back_to_cli_when_unbound() {
+        assert_eq!(
+            effective_tenant(None, "tenant_cli", "coll-cli"),
+            ("tenant_cli".to_string(), "coll-cli".to_string()),
+            "an unbound database falls back to the CLI/env tenant"
+        );
+    }
 }
