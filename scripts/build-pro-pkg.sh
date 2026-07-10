@@ -8,13 +8,15 @@
 #   /Applications/NodeSpace.app                    (Pro GUI)
 #   /Library/LaunchAgents/com.nodespace.daemon.plist
 #
-# The .pkg is PER-TENANT: the tenant's cloud config is substituted into the
-# LaunchAgent plist (the daemon reads NODESPACED_PRO_* from its environment; the
-# per-user JWT comes from the keychain session, not the plist). Run this AFTER
-# build-pro-dmg.sh has produced the Pro .app + the lipo'd sidecar binaries.
+# The .pkg is a single Pro edition: only the deployment-wide Supabase endpoint (URL +
+# publishable anon key) is substituted into the LaunchAgent plist. The tenant a
+# database syncs to is bound per database at runtime, not baked here; the per-user JWT
+# comes from the keychain session, not the plist. Run this AFTER build-pro-dmg.sh has
+# produced the Pro .app + the lipo'd sidecar binaries.
 #
 # Usage (from repo root, after build-pro-dmg.sh with UNIVERSAL=1):
-#   PRO_SCHEMA=tenant_demo BUILD_LABEL=demo bash scripts/build-pro-pkg.sh
+#   bash scripts/build-pro-pkg.sh              # label defaults to 'pro'
+#   BUILD_LABEL=demo bash scripts/build-pro-pkg.sh
 #
 # Signing (all optional — omit for a local UNSIGNED .pkg):
 #   APPLE_SIGNING_IDENTITY    — "Developer ID Application: … (TEAMID)" (binaries + app)
@@ -47,12 +49,12 @@ TAURI_APP_PATH="${PRO_APP:-$BUNDLE_BASE/macos/NodeSpace.app}"
 NODESPACED_PRO_BIN="${PRO_DAEMON_BIN:-$SIDE_DIR/nodespaced-pro-$BIN_TRIPLE}"
 NODESPACE_CLI_BIN="${PRO_CLI_BIN:-$SIDE_DIR/nodespace-$BIN_TRIPLE}"
 
-# Tenant cloud config (same source as build-pro-dmg.sh). Baked into the plist.
+# Deployment-wide Supabase endpoint (same source as build-pro-dmg.sh). Only the
+# project URL + publishable anon key are baked into the plist — the tenant (schema +
+# collection) is bound per database at runtime, not at build time.
 REF="vorydxpabgkmikbhwdse"
 PRO_SUPABASE_URL="https://$REF.supabase.co"
-PRO_SCHEMA="${PRO_SCHEMA:-tenant_demo}"
-PRO_COLLECTION="${PRO_COLLECTION:-c0000000-0000-0000-0000-000000000001}"
-LABEL="${BUILD_LABEL:-$PRO_SCHEMA}"
+LABEL="${BUILD_LABEL:-pro}"
 
 # Version from nodespaced-pro's crate.
 PKG_VERSION="${PKG_VERSION:-$(grep '^version' "$SYNC/nodespaced-pro/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/')}"
@@ -66,7 +68,7 @@ FINAL_PKG="$OUTPUT_DIR/$PKG_NAME"
 
 echo "==> Building NodeSpace Pro .pkg installer"
 echo "    Version : $PKG_VERSION"
-echo "    Tenant  : $PRO_SCHEMA (label '$LABEL')"
+echo "    Edition : Pro (label '$LABEL')"
 echo "    Triple  : $APP_TRIPLE"
 echo "    Output  : $FINAL_PKG"
 
@@ -129,8 +131,6 @@ chmod 755 "$PAYLOAD_ROOT/usr/local/bin/nodespace" "$PAYLOAD_ROOT/usr/local/bin/n
 # Substitute the tenant config into the LaunchAgent plist.
 sed -e "s|__NODESPACED_PRO_SUPABASE_URL__|$PRO_SUPABASE_URL|g" \
     -e "s|__NODESPACED_PRO_ANON_KEY__|$PRO_ANON_KEY|g" \
-    -e "s|__NODESPACED_PRO_SCHEMA__|$PRO_SCHEMA|g" \
-    -e "s|__NODESPACED_PRO_COLLECTION__|$PRO_COLLECTION|g" \
     "$PKG_RESOURCES/com.nodespace.daemon.plist" \
     > "$PAYLOAD_ROOT/Library/LaunchAgents/com.nodespace.daemon.plist"
 
