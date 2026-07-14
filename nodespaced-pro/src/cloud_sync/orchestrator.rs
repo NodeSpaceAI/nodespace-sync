@@ -317,6 +317,16 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // by local identity), so backgrounding it while the bind runs inline is safe.
         ensure_identity_bound(&config, &sweep_jwt, &node_service, &handles.sync_state).await;
 
+        // Reflect connected on the active database's DatabaseSettingsNode. This is the
+        // axis-2 signal the Pro-sync UI variant machine reads (`auth_status:
+        // "connected"`) to unlock the Collaboration/admin surface. Written once the
+        // session is authenticated and the identity is bound, and here — not per
+        // sign-in path — because every path (PKCE, auto-signin, resume) spawns this
+        // orchestrator. Sign-out reverts it to "local" (see `do_sign_out`).
+        if let Err(e) = node_service.set_auth_status("connected").await {
+            warn!(error = %e, "orchestrator: reflecting auth_status=connected failed");
+        }
+
         // Background startup catch-up (#249): reconnect replay + relationship
         // reconciliation, pending-invite redemption, and membership reconcile. These
         // formerly ran inline BEFORE the live service was built, gating first paint on

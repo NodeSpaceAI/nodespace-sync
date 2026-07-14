@@ -33,14 +33,14 @@ use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
-    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, Invite,
-    JoinCollectionRequest, JoinRequest, JoinableCollection, LeaveCollectionRequest,
-    ListInvitesRequest, ListInvitesResponse, ListJoinableCollectionsRequest,
-    ListJoinableCollectionsResponse, ListMembersRequest, ListMembersResponse, ListRequestsRequest,
-    ListRequestsResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
-    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
-    SetMemberRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TriggerSyncRequest,
-    TriggerSyncResponse, WatchSyncStatusRequest,
+    EnableSyncRequest, EnableSyncResponse, GetIdentityRequest, GetIdentityResponse,
+    InitiateOAuthRequest, InitiateOAuthResponse, Invite, JoinCollectionRequest, JoinRequest,
+    JoinableCollection, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
+    ListJoinableCollectionsRequest, ListJoinableCollectionsResponse, ListMembersRequest,
+    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, Member, MembershipAck,
+    MigrationProgressEvent, MigrationRequest, RemoveMemberRequest, RequestJoinRequest,
+    RequestJoinResponse, RevokeInviteRequest, SetMemberRequest, SignOutRequest, SignOutResponse,
+    SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 
@@ -597,6 +597,22 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         .await;
         Ok(Response::new(SignOutResponse {}))
     }
+
+    async fn enable_sync(
+        &self,
+        _req: Request<EnableSyncRequest>,
+    ) -> Result<Response<EnableSyncResponse>, Status> {
+        // Opt-in to cloud sync for the active database: flip the DatabaseSettingsNode
+        // `sync_enabled` flag to true — the writer the Pro-sync UI's enable-prompt
+        // variant needs. The first-Pro consent modal calls this before starting the
+        // OAuth sign-in. Idempotent.
+        self.node_service
+            .set_sync_enabled(true)
+            .await
+            .map_err(|e| Status::internal(format!("set sync_enabled: {e}")))?;
+        info!("EnableSync: sync_enabled=true for the active database");
+        Ok(Response::new(EnableSyncResponse {}))
+    }
 }
 
 impl CloudSyncSvc {
@@ -633,6 +649,12 @@ impl CloudSyncSvc {
             detail: "signed out".into(),
             ..Default::default()
         });
+        // Reflect signed-out on the active database's DatabaseSettingsNode so the
+        // Pro-sync UI variant leaves `connected`. `sync_enabled` stays true (the user
+        // opted in; they're just signed out), so the variant becomes `sign-in`.
+        if let Err(e) = self.node_service.set_auth_status("local").await {
+            warn!(error = %e, "SignOut: reflecting auth_status=local failed");
+        }
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
     }
 
@@ -866,6 +888,14 @@ mod tests {
             "precondition: session persisted"
         );
 
+        // A connected session has advanced the DatabaseSettingsNode auth_status; sign-out
+        // must revert it so the Pro-sync UI drops back to the sign-in variant.
+        svc.node_service.set_auth_status("connected").await.unwrap();
+        assert_eq!(
+            svc.node_service.get_auth_status().await.unwrap(),
+            "connected"
+        );
+
         // A teardown subscriber mirrors the orchestrator loop's select.
         let mut signout_rx = svc.signout_tx.subscribe();
         signout_rx.borrow_and_update();
@@ -894,5 +924,57 @@ mod tests {
         );
         assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
         assert_eq!(svc.status_rx.borrow().detail, "signed out");
+        assert_eq!(
+            svc.node_service.get_auth_status().await.unwrap(),
+            "local",
+            "auth_status reverted → Pro UI returns to the sign-in variant"
+        );
+    }
+
+    /// The first-Pro consent modal calls EnableSync before it starts OAuth; the daemon
+    /// flips the active database's `sync_enabled` flag so the Pro-sync UI's enable-prompt
+    /// variant can advance. Verifies the RPC writes that flag and is idempotent.
+    #[tokio::test]
+    async fn enable_sync_opts_the_active_database_into_cloud_sync() {
+        use nodespace_core::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+
+        // Fresh install: sync is off until the user opts in.
+        assert!(!ns.get_sync_enabled().await.unwrap());
+
+        let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let svc = CloudSyncSvc::new(
+            make_test_config(),
+            ns.clone(),
+            Arc::new(Mutex::new(sync_state)),
+            CancellationToken::new(),
+        );
+
+        svc.enable_sync(Request::new(EnableSyncRequest {}))
+            .await
+            .unwrap();
+        assert!(
+            ns.get_sync_enabled().await.unwrap(),
+            "EnableSync persists the opt-in the Pro-sync UI gates on"
+        );
+
+        // Idempotent: a second call is a no-op that leaves sync enabled.
+        svc.enable_sync(Request::new(EnableSyncRequest {}))
+            .await
+            .unwrap();
+        assert!(ns.get_sync_enabled().await.unwrap());
     }
 }
