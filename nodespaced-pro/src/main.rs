@@ -474,7 +474,17 @@ async fn main() -> Result<()> {
     let import_svc = ImportServiceImpl::new(node_service.clone());
     let settings_svc = SettingsServiceImpl::with_default_path()
         .map_err(|e| anyhow::anyhow!("init SettingsService: {e}"))?;
-    let local_agent = LocalAgentServiceImpl::new(node_service.clone(), embedding_svc_state.clone());
+    // Same daemon config path the community assembly uses (`~/.nodespace/daemon.toml`),
+    // so the Pro daemon's LocalAgentService reads/writes the same model config.
+    let daemon_config_path = {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".nodespace").join("daemon.toml")
+    };
+    let local_agent = LocalAgentServiceImpl::new(
+        node_service.clone(),
+        embedding_svc_state.clone(),
+        daemon_config_path,
+    );
     local_agent.start_event_watcher();
 
     let pty_manager = Arc::new(PtySessionManager::new());
