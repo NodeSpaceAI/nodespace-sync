@@ -18,11 +18,14 @@
 //! `Accept-Profile` / `Content-Profile: {schema}`.
 //!
 //! ## No read-after-INSERT
-//! A freshly-inserted node is an orphan (no `member_of` edge yet) and therefore
-//! invisible to the RLS `SELECT` policy — a `return=representation` INSERT would
-//! 42501 on the implicit read-back. So INSERTs use `Prefer: return=minimal` and
-//! we trust the version we wrote. New node + `member_of` are written atomically
-//! through the `insert_node_with_member_of` RPC.
+//! INSERTs use `Prefer: return=minimal` and trust the version we wrote, rather
+//! than `return=representation` — this avoids the implicit read-back round-trip.
+//! It is NOT an RLS workaround: under ADR-037 open-by-default a freshly-inserted
+//! orphan (no restricted ancestor) is SELECT-able by every tenant user, so a
+//! read-back would in fact succeed. The older rationale that an orphan is
+//! "invisible to the SELECT policy" no longer holds and must not drive sync
+//! decisions. New node + `member_of` are written atomically through the
+//! `insert_node_with_member_of` RPC.
 
 use std::sync::Arc;
 

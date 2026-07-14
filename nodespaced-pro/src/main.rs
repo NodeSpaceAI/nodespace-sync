@@ -131,16 +131,11 @@ struct Args {
     #[arg(long, env = "NODESPACED_PRO_EMAIL", default_value = "")]
     email: String,
 
-    /// Supabase Auth password for `--auto-signin` (dev/test password grant).
-    #[arg(long, env = "NODESPACED_PRO_PASSWORD", default_value = "")]
-    password: String,
-
-    /// Pre-acquired access-token JWT (dev/test). When set with `--auto-signin`,
-    /// the daemon uses it directly instead of the password grant — for headless
-    /// harnesses that mint JWTs (two-daemon smoke, UI demo) without passwords.
-    #[arg(long, env = "NODESPACED_PRO_ACCESS_TOKEN", default_value = "")]
-    access_token: String,
-
+    // The `--auto-signin` password and pre-acquired access-token JWT are read
+    // from the environment only (NODESPACED_PRO_PASSWORD / NODESPACED_PRO_ACCESS_TOKEN),
+    // never as CLI flags: process argv is visible to other local users via `ps`,
+    // so a secret passed as `--password`/`--access-token` would leak. See where
+    // `ProConfig` is built below.
     /// Skip the PKCE flow and bring up the sync orchestrator at boot via the
     /// Supabase password grant. Dev/test only.
     #[arg(long, env = "NODESPACED_PRO_AUTO_SIGNIN", default_value_t = false)]
@@ -389,8 +384,9 @@ async fn main() -> Result<()> {
         collection,
         user_id: args.user_id.clone(),
         email: args.email.clone(),
-        password: args.password.clone(),
-        access_token: args.access_token.clone(),
+        // Secrets are env-only (no CLI argv — `ps`-visible to other local users).
+        password: std::env::var("NODESPACED_PRO_PASSWORD").unwrap_or_default(),
+        access_token: std::env::var("NODESPACED_PRO_ACCESS_TOKEN").unwrap_or_default(),
     };
     // File-backed per-user sync state — the reconnect-replay cursor (T9/T10).
     let sync_state_path = cloud_sync::sync_state_path(&pro_config.user_id)?;
@@ -655,8 +651,11 @@ async fn load_embedding_model_bg(
 
     // The Pro daemon serves a single database, so its registry id is empty (matching
     // NodeServiceImpl's default) and the sole database never defers behind another.
-    let processor = match EmbeddingProcessor::new(embedding_service.clone(), scheduler, String::new())
-    {
+    let processor = match EmbeddingProcessor::new(
+        embedding_service.clone(),
+        scheduler,
+        String::new(),
+    ) {
         Ok(p) => Arc::new(p),
         Err(e) => {
             tracing::warn!(error = %e, "Failed to init EmbeddingProcessor — embedding generation disabled");

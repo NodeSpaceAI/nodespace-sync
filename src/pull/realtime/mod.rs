@@ -329,7 +329,18 @@ impl RealtimeClient {
                                     Step::Stop => return (SessionEnd::Stop, state.established),
                                     Step::Reconnect(e) => return (SessionEnd::Disconnected(e), state.established),
                                 },
-                                Err(e) => warn!(error = %e, raw = %text, "realtime: undecodable message"),
+                                Err(e) => {
+                                    // Redact the frame: an undecodable postgres_changes payload can
+                                    // still carry full node rows (content/PII). Log only its length
+                                    // and a short prefix, never the whole frame.
+                                    let preview: String = text.chars().take(100).collect();
+                                    warn!(
+                                        error = %e,
+                                        frame_len = text.len(),
+                                        frame_preview = %preview,
+                                        "realtime: undecodable message"
+                                    );
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(p))) => { let _ = write.send(Message::Pong(p)).await; }
