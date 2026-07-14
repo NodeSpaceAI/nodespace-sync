@@ -566,6 +566,20 @@ impl PushSweepContext {
         jwt: &str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
+        // Defense in depth: never upload this database's graph unless the user opted in.
+        // The GUI flips `sync_enabled` via the first-Pro consent modal's EnableSync
+        // before OAuth; `--auto-signin` sets it at boot. If neither ran, the session
+        // exists but consent does not — refuse the full-graph sweep rather than route a
+        // fresh install's entire graph into the shared public tenant (ADR-037 open RLS).
+        if !self
+            .node_service
+            .get_sync_enabled()
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(());
+        }
+
         // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
         // hold is skipped (same gate the migration push uses).
         let all = self
@@ -978,6 +992,80 @@ mod tests {
             },
             Some("desktop-ui"),
         )));
+    }
+
+    /// Consent gate: the push sweep must upload nothing until the user opts into cloud
+    /// sync, or a fresh install's whole graph would route into the shared public tenant.
+    /// A local TCP listener stands in for the cloud — the sweep connects to it only once
+    /// `sync_enabled` is set, so the flag distinguishes "gated" from "uploading".
+    #[tokio::test]
+    async fn push_sweep_uploads_nothing_until_sync_is_enabled() {
+        use nodespace_core::SqliteStore;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Stand-in cloud endpoint: accept every connection, flag it, and drop the socket
+        // so the client's push errors out fast (best-effort → swallowed) rather than
+        // hanging on a response that never comes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connected = Arc::new(AtomicBool::new(false));
+        let flag = connected.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                flag.store(true, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let ctx = PushSweepContext {
+            writer,
+            node_service: ns.clone(),
+            sync_state: Arc::new(Mutex::new(
+                SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+            )),
+            collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+        };
+        let cancel = CancellationToken::new();
+
+        // Fresh install (`sync_enabled` defaults false): the gate short-circuits before
+        // any network I/O, so the stand-in cloud is never contacted.
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "no bytes leave the device while sync is disabled"
+        );
+
+        // Opt in → the sweep now reaches the cloud (the stand-in accepts the connection).
+        ns.set_sync_enabled(true).await.unwrap();
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        for _ in 0..100 {
+            if connected.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            connected.load(Ordering::SeqCst),
+            "once opted in, the sweep uploads the unsynced graph"
+        );
     }
 
     /// A minimal `OrchestratorHandles` for the in-session-refresh tests (#186).
