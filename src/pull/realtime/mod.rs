@@ -22,9 +22,11 @@
 //! string ([`RealtimeConfig::jwt`], used by tests / single-shot probes) or — when
 //! [`RealtimeClient::with_token_source`] is set — a [`watch`] receiver fed by the
 //! auth refresh loop ([`crate::auth::refresh`]). On a token change the client
-//! `phx_leave`s every channel and re-`phx_join`s with the new token, so WALRUS
-//! re-binds Postgres RLS to the fresh identity rather than letting the old token
-//! expire mid-session.
+//! `phx_leave`s every channel and, once each leave is acknowledged, re-`phx_join`s
+//! that channel with the new token, so WALRUS re-binds Postgres RLS to the fresh
+//! identity rather than letting the old token expire mid-session. Re-joining only
+//! after the leave is acked keeps the old subscription's teardown observable and
+//! avoids discarding a channel's join ref while its `phx_leave` is still in flight.
 
 pub mod protocol;
 
@@ -95,9 +97,10 @@ impl RealtimeConfig {
 /// A reconnect-capable Supabase Realtime subscriber.
 pub struct RealtimeClient {
     config: RealtimeConfig,
-    /// Optional: set to `true` the first time a channel join is confirmed, so the
-    /// orchestrator can gate `Connected` on a *real* connection rather than on
-    /// task spawn (see [`crate::supabase_sync::SupabaseSyncService`]).
+    /// Optional: set to `true` the first time *every* channel join is confirmed,
+    /// so the orchestrator can gate `Connected` on a fully-subscribed connection
+    /// rather than on task spawn or a single channel (see
+    /// [`crate::supabase_sync::SupabaseSyncService`]).
     established_tx: Option<tokio::sync::watch::Sender<bool>>,
     /// Optional live token source (auth refresh loop). When present, its current
     /// value is used for `phx_join` and a change triggers a leave+re-join so RLS
@@ -113,17 +116,64 @@ enum SessionEnd {
     Disconnected(anyhow::Error),
 }
 
-/// Per-connection state: ref allocation, join-confirmation tracking, and
-/// heartbeat liveness. Factored out so the liveness/backoff decisions are unit
-/// testable without a live socket.
+/// Per-channel join lifecycle. A channel starts [`Left`](JoinState::Left), moves
+/// to [`Joining`](JoinState::Joining) when we send its `phx_join`, and to
+/// [`Joined`](JoinState::Joined) when the server confirms. On an identity reset it
+/// is `phx_leave`d and — only once that leave is acknowledged — returns to `Left`
+/// so it can be re-joined with the fresh token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinState {
+    Left,
+    Joining,
+    Joined,
+}
+
+/// One replicated table's Phoenix channel and its join lifecycle.
+struct Channel {
+    /// `realtime:{schema}:{table}` — the Phoenix topic.
+    topic: String,
+    /// Table name, needed to build the `phx_join` subscription config.
+    table: String,
+    state: JoinState,
+    /// Ref of the outstanding (`Joining`) or confirmed (`Joined`) `phx_join`.
+    /// Retained until the channel's `phx_leave` is acknowledged so a late reply
+    /// can still be correlated and the old subscription's teardown is observed —
+    /// it is **not** cleared the instant a leave is sent.
+    join_ref: Option<String>,
+    /// Ref of an outstanding `phx_leave` awaiting its reply. While set, the
+    /// channel is being torn down and must not be re-joined yet.
+    leave_ref: Option<String>,
+    /// Desired end state: the channel should be joined. Cleared only on graceful
+    /// shutdown. Drives the (re-)join once the channel is idle (`Left`, no
+    /// pending leave).
+    wants_join: bool,
+}
+
+impl Channel {
+    fn new(topic: String, table: String) -> Self {
+        Self {
+            topic,
+            table,
+            state: JoinState::Left,
+            join_ref: None,
+            leave_ref: None,
+            wants_join: true,
+        }
+    }
+}
+
+/// Per-connection state: ref allocation, per-channel join tracking, and heartbeat
+/// liveness. Factored out so the liveness/backoff decisions are unit testable
+/// without a live socket.
 #[derive(Default)]
 struct SessionState {
     next_ref: u32,
-    /// At least one channel join was confirmed (`phx_reply ok`). Gates the
-    /// backoff reset — only a connection that actually worked decays the delay.
+    /// One entry per replicated table.
+    channels: Vec<Channel>,
+    /// Latches `true` the first time **every** channel is confirmed `Joined`.
+    /// Gates the `established` signal (fire once) and the backoff reset — only a
+    /// connection whose channels all joined decays the retry delay.
     established: bool,
-    /// Refs we sent `phx_join` with, so a reply can be matched to a join.
-    join_refs: std::collections::HashSet<String>,
     /// Ref of the most recent heartbeat, awaiting its `phx_reply`.
     last_heartbeat_ref: Option<String>,
     awaiting_heartbeat: bool,
@@ -131,9 +181,27 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// Fresh session state with one `Left` channel per table.
+    fn new(schema: &str, tables: &[String]) -> Self {
+        let channels = tables
+            .iter()
+            .map(|t| Channel::new(protocol::channel_topic(schema, t), t.clone()))
+            .collect();
+        Self {
+            channels,
+            ..Default::default()
+        }
+    }
+
     fn alloc_ref(&mut self) -> String {
         self.next_ref += 1;
         self.next_ref.to_string()
+    }
+
+    /// Every channel is confirmed `Joined`. False when there are no channels, so
+    /// an empty session never counts as established.
+    fn all_joined(&self) -> bool {
+        !self.channels.is_empty() && self.channels.iter().all(|c| c.state == JoinState::Joined)
     }
 
     /// Call when a heartbeat is due. Returns `false` if the previous heartbeats
@@ -247,7 +315,7 @@ impl RealtimeClient {
         };
         info!(schema = %self.config.schema, tables = ?self.config.tables, "realtime: connected, joining channels");
         let (mut write, mut read) = ws.split();
-        let mut state = SessionState::default();
+        let mut state = SessionState::new(&self.config.schema, &self.config.tables);
 
         // Per-session view of the token bus so we can react to refreshes; cloned
         // because `changed()` needs `&mut`. Mark it caught-up to the current value
@@ -260,14 +328,8 @@ impl RealtimeClient {
         let mut current_token = self.current_token(&token_rx);
 
         // Join every table channel (explicit — no auto-rejoin on reconnect).
-        if let Err(e) = join_all(
-            &mut write,
-            &self.config.schema,
-            &self.config.tables,
-            &current_token,
-            &mut state,
-        )
-        .await
+        if let Err(e) =
+            drive_joins(&mut write, &self.config.schema, &current_token, &mut state).await
         {
             return (SessionEnd::Disconnected(e), state.established);
         }
@@ -279,25 +341,22 @@ impl RealtimeClient {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     // Best-effort leave on graceful shutdown.
-                    leave_all(&mut write, &self.config.schema, &self.config.tables, &mut state).await;
+                    graceful_leave_all(&mut write, &mut state).await;
                     return (SessionEnd::Stop, state.established);
                 }
                 changed = wait_token_change(&mut token_rx) => {
                     match changed {
                         Ok(()) => {
                             // Identity reset: the access token rotated (auth
-                            // refresh). Leave every channel and re-join with the
-                            // new token so WALRUS re-binds RLS to the fresh
-                            // identity before the old token expires.
+                            // refresh). Leave every live channel with the new
+                            // token pending; each channel re-joins only once its
+                            // `phx_leave` is acknowledged (handled below the
+                            // `select!`, driven by the inbound leave replies), so
+                            // WALRUS re-binds RLS to the fresh identity without
+                            // discarding a join ref whose leave is still in flight.
                             current_token = self.current_token(&token_rx);
-                            leave_all(&mut write, &self.config.schema, &self.config.tables, &mut state).await;
-                            state.join_refs.clear();
-                            if let Err(e) = join_all(
-                                &mut write, &self.config.schema, &self.config.tables, &current_token, &mut state,
-                            ).await {
-                                return (SessionEnd::Disconnected(e.context("re-join after token refresh")), state.established);
-                            }
-                            info!("realtime: access token refreshed — re-joined channels with new identity");
+                            leave_for_rotation(&mut write, &mut state).await;
+                            info!("realtime: access token refreshed — leaving channels, re-joining with new identity on leave ack");
                         }
                         // Token bus closed (refresh loop ended) — stop reacting;
                         // the current token rides out the rest of the session.
@@ -353,16 +412,37 @@ impl RealtimeClient {
                     }
                 }
             }
+
+            // Converge channels toward Joined: (re-)join any channel that is idle
+            // (`Left`, no pending leave) and still wants to be joined. This is how
+            // a channel left during a token rotation re-joins — once its leave ack
+            // flipped it back to `Left` in `on_message`. It is a cheap no-op when
+            // every channel is already Joining/Joined, and never blocks the loop.
+            if let Err(e) =
+                drive_joins(&mut write, &self.config.schema, &current_token, &mut state).await
+            {
+                return (
+                    SessionEnd::Disconnected(e.context("re-join drive")),
+                    state.established,
+                );
+            }
         }
     }
 
     /// React to one classified inbound message, updating session state.
     ///
-    /// A `phx_reply` is correlated to its ref: a heartbeat reply clears the
-    /// liveness counter; a join reply either confirms the channel
-    /// (`established`) or, on error, forces a reconnect+re-join — otherwise a
-    /// rejected join would silently leave that table unsubscribed for the life
-    /// of the connection (no rows, no signal).
+    /// A `phx_reply` is correlated to its ref:
+    /// - a heartbeat reply clears the liveness counter;
+    /// - a **leave** reply (`ok` or `error` — both mean the old subscription is
+    ///   gone) flips the channel back to `Left` and clears its join ref, so the
+    ///   post-`select!` join drive can re-join it with the fresh token;
+    /// - a **join** reply either confirms the channel (`Joined`) — signalling
+    ///   `established` once *all* channels are joined — or, on error, forces a
+    ///   reconnect+re-join, since a rejected join would otherwise leave that table
+    ///   silently unsubscribed for the life of the connection (no rows, no signal).
+    ///
+    /// Note: a `Change` is forwarded to `tx` unconditionally, independent of any
+    /// channel's join state, so broadcasts keep flowing throughout a rotation.
     async fn on_message(
         &self,
         state: &mut SessionState,
@@ -381,31 +461,54 @@ impl RealtimeClient {
                 status,
                 response,
             } => {
-                let r = msg_ref.as_deref();
-                if r.is_some() && r == state.last_heartbeat_ref.as_deref() {
+                let Some(rr) = msg_ref.as_deref() else {
+                    return Step::Continue;
+                };
+                // Heartbeat reply → clear the liveness counter.
+                if Some(rr) == state.last_heartbeat_ref.as_deref() {
                     state.awaiting_heartbeat = false;
                     state.missed_heartbeats = 0;
+                    return Step::Continue;
                 }
-                if let Some(rr) = r {
-                    if state.join_refs.contains(rr) {
-                        match status {
-                            ReplyStatus::Ok => {
-                                if !state.established {
-                                    // First confirmed join → signal a real
-                                    // connection so the orchestrator can flip to
-                                    // Connected (not on bare task spawn).
-                                    if let Some(tx) = &self.established_tx {
-                                        let _ = tx.send(true);
-                                    }
-                                }
+                // Leave reply → the old subscription is torn down. Only now is it
+                // safe to clear the join ref and mark the channel `Left`; the join
+                // drive re-joins it if it still wants to be joined.
+                if let Some(ch) = state
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.leave_ref.as_deref() == Some(rr))
+                {
+                    ch.leave_ref = None;
+                    ch.join_ref = None;
+                    ch.state = JoinState::Left;
+                    debug!(topic = %ch.topic, "realtime: channel leave acknowledged");
+                    return Step::Continue;
+                }
+                // Join reply → confirm the channel, or reconnect on rejection.
+                if let Some(idx) = state
+                    .channels
+                    .iter()
+                    .position(|c| c.join_ref.as_deref() == Some(rr))
+                {
+                    match status {
+                        ReplyStatus::Ok => {
+                            state.channels[idx].state = JoinState::Joined;
+                            debug!(msg_ref = rr, topic = %state.channels[idx].topic, "realtime: channel join confirmed");
+                            // Signal a real connection only once every channel is
+                            // joined, so the orchestrator flips to Connected on a
+                            // fully-subscribed session (not the first channel).
+                            if state.all_joined() && !state.established {
                                 state.established = true;
-                                debug!(msg_ref = rr, "realtime: channel join confirmed");
+                                if let Some(tx) = &self.established_tx {
+                                    let _ = tx.send(true);
+                                }
+                                debug!("realtime: all channels joined — session established");
                             }
-                            ReplyStatus::Error => {
-                                return Step::Reconnect(anyhow::anyhow!(
-                                    "phx_join rejected (ref {rr}): {response}"
-                                ));
-                            }
+                        }
+                        ReplyStatus::Error => {
+                            return Step::Reconnect(anyhow::anyhow!(
+                                "phx_join rejected (ref {rr}): {response}"
+                            ));
                         }
                     }
                 }
@@ -422,13 +525,14 @@ fn next_backoff(current: Duration) -> Duration {
     (current * 2).min(RECONNECT_MAX)
 }
 
-/// `phx_join` every table channel with `token`, recording each join ref so a
-/// reply can be matched back. Used for both the initial join and the post-refresh
-/// re-join (identity reset).
-async fn join_all<S>(
+/// Converge channels toward `Joined`: `phx_join` every channel that still
+/// [`wants_join`](Channel::wants_join), is idle (`Left`), and has no `phx_leave`
+/// in flight, recording each join ref so its reply can be matched back. Drives
+/// both the initial join and each post-rotation re-join. Idempotent — a no-op for
+/// channels already `Joining`/`Joined` or still awaiting a leave ack.
+async fn drive_joins<S>(
     write: &mut S,
     schema: &str,
-    tables: &[String],
     token: &str,
     state: &mut SessionState,
 ) -> Result<()>
@@ -436,26 +540,72 @@ where
     S: SinkExt<Message> + Unpin,
     <S as futures::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
 {
-    for table in tables {
+    let pending: Vec<usize> = state
+        .channels
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.wants_join && c.state == JoinState::Left && c.leave_ref.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    for i in pending {
         let r = state.alloc_ref();
-        state.join_refs.insert(r.clone());
-        send(write, &join_message(schema, table, token, &r))
+        let table = state.channels[i].table.clone();
+        send(write, &join_message(schema, &table, token, &r))
             .await
             .with_context(|| format!("phx_join {table}"))?;
+        let ch = &mut state.channels[i];
+        ch.join_ref = Some(r);
+        ch.state = JoinState::Joining;
     }
     Ok(())
 }
 
-/// Best-effort `phx_leave` every table channel (graceful shutdown or identity
-/// reset). Errors are ignored — we are tearing the channels down regardless.
-async fn leave_all<S>(write: &mut S, schema: &str, tables: &[String], state: &mut SessionState)
+/// Identity reset: `phx_leave` every live channel (`Joining`/`Joined`) that is not
+/// already leaving, recording each leave ref. The channel keeps its `join_ref` and
+/// state until the leave is acknowledged (see [`RealtimeClient::on_message`]) — the
+/// re-join is deferred to [`drive_joins`] once the channel flips back to `Left`.
+/// Best-effort: a failed send leaves the channel untouched (no `leave_ref`), so a
+/// broken socket surfaces via the read/heartbeat path rather than stalling here.
+async fn leave_for_rotation<S>(write: &mut S, state: &mut SessionState)
 where
     S: SinkExt<Message> + Unpin,
     <S as futures::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
 {
-    for table in tables {
-        let topic = protocol::channel_topic(schema, table);
+    let live: Vec<usize> = state
+        .channels
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.state != JoinState::Left && c.leave_ref.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    for i in live {
         let r = state.alloc_ref();
+        let topic = state.channels[i].topic.clone();
+        if send(write, &leave_message(&topic, &r)).await.is_ok() {
+            state.channels[i].leave_ref = Some(r);
+        }
+    }
+}
+
+/// Best-effort `phx_leave` every live channel on graceful shutdown. Clears
+/// `wants_join` so nothing re-joins, and ignores send errors — we are tearing the
+/// socket down regardless.
+async fn graceful_leave_all<S>(write: &mut S, state: &mut SessionState)
+where
+    S: SinkExt<Message> + Unpin,
+    <S as futures::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
+{
+    let live: Vec<usize> = state
+        .channels
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.state != JoinState::Left)
+        .map(|(i, _)| i)
+        .collect();
+    for i in live {
+        let r = state.alloc_ref();
+        let topic = state.channels[i].topic.clone();
+        state.channels[i].wants_join = false;
         let _ = send(write, &leave_message(&topic, &r)).await;
     }
 }
@@ -599,55 +749,326 @@ mod tests {
             .collect()
     }
 
-    /// The identity-reset sequence: an initial join carries the old token; after a
-    /// refresh we leave every channel and re-join carrying the NEW token, with a
-    /// fresh set of join refs (so the new joins' replies are matched).
-    #[tokio::test]
-    async fn token_change_leaves_then_rejoins_with_new_token() {
-        let tables = vec!["nodes".to_string(), "relationships".to_string()];
-        let mut sink = RecordingSink::default();
-        let mut state = SessionState::default();
+    use serde_json::json;
+    use tokio::sync::watch;
 
-        join_all(&mut sink, "tenant_demo", &tables, "OLD_TOKEN", &mut state)
+    fn tables() -> Vec<String> {
+        vec!["nodes".to_string(), "relationships".to_string()]
+    }
+
+    /// A `RealtimeClient` whose `on_message` can be driven directly, optionally
+    /// wired to an `established` signal. `config` is unused by `on_message` — only
+    /// `established_tx` matters — so a minimal one suffices.
+    fn client(established_tx: Option<watch::Sender<bool>>) -> RealtimeClient {
+        let cfg = RealtimeConfig::new(
+            "https://x.supabase.co",
+            "anon",
+            "seed",
+            "tenant_demo",
+            tables(),
+        );
+        let mut c = RealtimeClient::new(cfg);
+        c.established_tx = established_tx;
+        c
+    }
+
+    fn reply(r: &str, ok: bool) -> PhxMessage {
+        PhxMessage {
+            topic: "realtime:tenant_demo:nodes".into(),
+            event: "phx_reply".into(),
+            payload: json!({ "status": if ok { "ok" } else { "error" }, "response": {} }),
+            msg_ref: Some(r.into()),
+        }
+    }
+
+    fn change_frame(table: &str) -> PhxMessage {
+        PhxMessage {
+            topic: format!("realtime:tenant_demo:{table}"),
+            event: "postgres_changes".into(),
+            payload: json!({ "data": {
+                "schema": "tenant_demo", "table": table, "type": "INSERT",
+                "record": { "id": "x" }, "old_record": null,
+            }}),
+            msg_ref: None,
+        }
+    }
+
+    fn state_of(state: &SessionState, i: usize) -> JoinState {
+        state.channels[i].state
+    }
+
+    fn join_ref_of(state: &SessionState, i: usize) -> Option<String> {
+        state.channels[i].join_ref.clone()
+    }
+
+    fn leave_ref_of(state: &SessionState, i: usize) -> Option<String> {
+        state.channels[i].leave_ref.clone()
+    }
+
+    /// AC 1: each channel walks Left → Joining → Joined, and a rotation returns it
+    /// to Left (only after its leave is acked) → Joining → Joined again.
+    #[tokio::test]
+    async fn channel_walks_left_joining_joined_across_a_rotation() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+
+        assert_eq!(state_of(&state, 0), JoinState::Left, "starts Left");
+        assert!(join_ref_of(&state, 0).is_none());
+
+        drive_joins(&mut sink, "tenant_demo", "OLD", &mut state)
             .await
             .expect("initial join");
-        assert_eq!(state.join_refs.len(), 2, "one join ref per table");
-        let after_join = sent_text(&sink).len();
-        assert_eq!(after_join, 2, "two phx_join frames");
-        assert!(
-            sent_text(&sink).iter().all(|t| t.contains("OLD_TOKEN")),
-            "initial joins carry the old token"
+        assert_eq!(
+            state_of(&state, 0),
+            JoinState::Joining,
+            "join sent → Joining"
+        );
+        assert!(join_ref_of(&state, 0).is_some());
+
+        let (r0, r1) = (
+            join_ref_of(&state, 0).unwrap(),
+            join_ref_of(&state, 1).unwrap(),
+        );
+        cli.on_message(&mut state, reply(&r0, true), &tx).await;
+        assert_eq!(state_of(&state, 0), JoinState::Joined, "ok reply → Joined");
+        assert_eq!(
+            state_of(&state, 1),
+            JoinState::Joining,
+            "other still Joining"
+        );
+        cli.on_message(&mut state, reply(&r1, true), &tx).await;
+        assert_eq!(state_of(&state, 1), JoinState::Joined);
+
+        // Rotation: leave both. Each returns to Joining only after its leave acks.
+        leave_for_rotation(&mut sink, &mut state).await;
+        assert_eq!(
+            state_of(&state, 0),
+            JoinState::Joined,
+            "still Joined pre-ack"
+        );
+        let (l0, l1) = (
+            leave_ref_of(&state, 0).unwrap(),
+            leave_ref_of(&state, 1).unwrap(),
         );
 
-        // Refresh: leave all, reset refs, re-join with the new token.
-        leave_all(&mut sink, "tenant_demo", &tables, &mut state).await;
-        state.join_refs.clear();
-        join_all(&mut sink, "tenant_demo", &tables, "NEW_TOKEN", &mut state)
+        cli.on_message(&mut state, reply(&l0, true), &tx).await;
+        assert_eq!(state_of(&state, 0), JoinState::Left, "leave ack → Left");
+        drive_joins(&mut sink, "tenant_demo", "NEW", &mut state)
+            .await
+            .expect("re-join ch0");
+        assert_eq!(
+            state_of(&state, 0),
+            JoinState::Joining,
+            "re-joins after leave ack"
+        );
+        assert_eq!(
+            state_of(&state, 1),
+            JoinState::Joined,
+            "ch1 not re-joined while its leave is still pending"
+        );
+
+        cli.on_message(&mut state, reply(&l1, true), &tx).await;
+        drive_joins(&mut sink, "tenant_demo", "NEW", &mut state)
+            .await
+            .expect("re-join ch1");
+        assert_eq!(state_of(&state, 1), JoinState::Joining);
+    }
+
+    /// AC 2: the `established` signal (and the backoff-reset latch) fire only once
+    /// EVERY channel is confirmed Joined — not on the first channel.
+    #[tokio::test]
+    async fn established_signalled_only_after_all_channels_joined() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let (sig_tx, sig_rx) = watch::channel(false);
+        let cli = client(Some(sig_tx));
+        let (tx, _rx) = mpsc::channel(16);
+
+        drive_joins(&mut sink, "tenant_demo", "OLD", &mut state)
+            .await
+            .expect("join");
+        let (r0, r1) = (
+            join_ref_of(&state, 0).unwrap(),
+            join_ref_of(&state, 1).unwrap(),
+        );
+
+        cli.on_message(&mut state, reply(&r0, true), &tx).await;
+        assert!(
+            !state.established,
+            "one of two joined → not yet established"
+        );
+        assert!(!*sig_rx.borrow(), "signal not fired on the first channel");
+
+        cli.on_message(&mut state, reply(&r1, true), &tx).await;
+        assert!(state.established, "all joined → established latched");
+        assert!(
+            *sig_rx.borrow(),
+            "signal fires once all channels are joined"
+        );
+    }
+
+    /// AC 3: a channel's join ref is retained through the leave — it is cleared
+    /// only when the `phx_leave` is acknowledged, never the instant it is sent.
+    #[tokio::test]
+    async fn join_ref_retained_until_leave_acked() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+
+        drive_joins(&mut sink, "tenant_demo", "OLD", &mut state)
+            .await
+            .expect("join");
+        let (r0, r1) = (
+            join_ref_of(&state, 0).unwrap(),
+            join_ref_of(&state, 1).unwrap(),
+        );
+        cli.on_message(&mut state, reply(&r0, true), &tx).await;
+        cli.on_message(&mut state, reply(&r1, true), &tx).await;
+
+        leave_for_rotation(&mut sink, &mut state).await;
+        for i in 0..2 {
+            assert!(
+                join_ref_of(&state, i).is_some(),
+                "join ref kept while leave in flight (ch{i})"
+            );
+            assert!(
+                leave_ref_of(&state, i).is_some(),
+                "leave ref recorded (ch{i})"
+            );
+        }
+
+        let l0 = leave_ref_of(&state, 0).unwrap();
+        cli.on_message(&mut state, reply(&l0, true), &tx).await;
+        assert!(
+            join_ref_of(&state, 0).is_none(),
+            "join ref cleared only after leave ack"
+        );
+        assert!(
+            leave_ref_of(&state, 0).is_none(),
+            "leave ref cleared on ack"
+        );
+        assert!(
+            join_ref_of(&state, 1).is_some(),
+            "ch1 join ref still held — its leave is unacked"
+        );
+    }
+
+    /// A leave that the server rejects (error reply) is treated as "left" too, so a
+    /// channel can never stall waiting for a leave ack that will never be an `ok`.
+    #[tokio::test]
+    async fn leave_error_reply_still_clears_the_channel() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+
+        drive_joins(&mut sink, "tenant_demo", "OLD", &mut state)
+            .await
+            .expect("join");
+        let (r0, r1) = (
+            join_ref_of(&state, 0).unwrap(),
+            join_ref_of(&state, 1).unwrap(),
+        );
+        cli.on_message(&mut state, reply(&r0, true), &tx).await;
+        cli.on_message(&mut state, reply(&r1, true), &tx).await;
+        leave_for_rotation(&mut sink, &mut state).await;
+
+        let l0 = leave_ref_of(&state, 0).unwrap();
+        cli.on_message(&mut state, reply(&l0, false), &tx).await; // error, not ok
+        assert_eq!(
+            state_of(&state, 0),
+            JoinState::Left,
+            "leave error still frees the channel to re-join"
+        );
+    }
+
+    /// AC 5: across a full token rotation, broadcasts keep flowing to `tx` — a
+    /// change arriving while leaves are pending, and one arriving mid re-join, are
+    /// both delivered. The re-join carries the NEW token and no OLD-token join.
+    ///
+    /// NOTE: this exercises the real `on_message`/`drive_joins`/`leave_for_rotation`
+    /// path with a recording sink and hand-fed replies (no live socket). "No
+    /// broadcast dropped" here means the transport forwards every `Change` it
+    /// receives during the rotation — the client never gates delivery on join
+    /// state. The server-side leave/re-join gap on a single socket (a change
+    /// committed while a topic is momentarily unsubscribed) is out of this layer's
+    /// reach and is covered by the reconnect replay→reconcile path.
+    #[tokio::test]
+    async fn token_rotation_delivers_every_broadcast_and_carries_new_token() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        // Join + confirm both channels with the OLD token.
+        drive_joins(&mut sink, "tenant_demo", "OLD", &mut state)
+            .await
+            .expect("join");
+        let (r0, r1) = (
+            join_ref_of(&state, 0).unwrap(),
+            join_ref_of(&state, 1).unwrap(),
+        );
+        cli.on_message(&mut state, reply(&r0, true), &tx).await;
+        cli.on_message(&mut state, reply(&r1, true), &tx).await;
+        let joins_before = sent_text(&sink)
+            .iter()
+            .filter(|t| t.contains("phx_join"))
+            .count();
+        assert_eq!(joins_before, 2);
+
+        // Rotation begins: leave both channels (leaves pending, not yet acked).
+        leave_for_rotation(&mut sink, &mut state).await;
+
+        // A broadcast races the leave — it must still reach the apply channel.
+        cli.on_message(&mut state, change_frame("nodes"), &tx).await;
+        assert!(rx.try_recv().is_ok(), "broadcast during leave not dropped");
+
+        // Leaves ack → channels return to Left → re-join with the NEW token.
+        let (l0, l1) = (
+            leave_ref_of(&state, 0).unwrap(),
+            leave_ref_of(&state, 1).unwrap(),
+        );
+        cli.on_message(&mut state, reply(&l0, true), &tx).await;
+        cli.on_message(&mut state, reply(&l1, true), &tx).await;
+        drive_joins(&mut sink, "tenant_demo", "NEW", &mut state)
             .await
             .expect("re-join");
 
-        let all = sent_text(&sink);
-        let leaves = all.iter().filter(|t| t.contains("phx_leave")).count();
-        let new_joins: Vec<_> = all
-            .iter()
-            .filter(|t| t.contains("phx_join") && t.contains("NEW_TOKEN"))
-            .collect();
-        assert_eq!(leaves, 2, "left both channels before re-joining");
-        assert_eq!(
-            new_joins.len(),
-            2,
-            "re-joined both channels with the new token"
-        );
+        // Another broadcast arrives mid re-join (new joins not yet confirmed).
+        cli.on_message(&mut state, change_frame("relationships"), &tx)
+            .await;
         assert!(
-            !all.iter().any(|t| t.contains("phx_join")
-                && t.contains("OLD_TOKEN")
-                && t.contains("NEW_TOKEN")),
-            "no frame mixes tokens"
+            rx.try_recv().is_ok(),
+            "broadcast during re-join not dropped"
         );
-        assert_eq!(
-            state.join_refs.len(),
-            2,
-            "fresh join refs for the new identity"
+
+        // Confirm the new joins.
+        let (nr0, nr1) = (
+            join_ref_of(&state, 0).unwrap(),
+            join_ref_of(&state, 1).unwrap(),
+        );
+        cli.on_message(&mut state, reply(&nr0, true), &tx).await;
+        cli.on_message(&mut state, reply(&nr1, true), &tx).await;
+        for i in 0..2 {
+            assert_eq!(state_of(&state, i), JoinState::Joined, "ch{i} re-joined");
+        }
+
+        // The re-join carried the new token; the leaves preceded it.
+        let all = sent_text(&sink);
+        let new_joins = all
+            .iter()
+            .filter(|t| t.contains("phx_join") && t.contains("NEW"))
+            .count();
+        let leaves = all.iter().filter(|t| t.contains("phx_leave")).count();
+        assert_eq!(new_joins, 2, "both channels re-joined with the new token");
+        assert_eq!(leaves, 2, "both channels were left before re-joining");
+        assert!(
+            !all.iter()
+                .any(|t| t.contains("phx_join") && t.contains("NEW") && t.contains("OLD")),
+            "no frame mixes tokens"
         );
     }
 
