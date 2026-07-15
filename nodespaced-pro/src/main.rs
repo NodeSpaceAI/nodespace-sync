@@ -141,9 +141,13 @@ struct Args {
     #[arg(long, env = "NODESPACED_PRO_AUTO_SIGNIN", default_value_t = false)]
     auto_signin: bool,
 
-    /// DEV/TEST: serve gRPC on this TCP address (e.g. `[::1]:50071`) instead of
-    /// the UDS. Production uses the UDS (ADR-033); this is for the headless
-    /// two-daemon smoke / CI where dialing a TCP port is simpler.
+    /// DEV/TEST ONLY: serve gRPC on this TCP address (e.g. `[::1]:50071`) instead
+    /// of the UDS, for the headless two-daemon smoke / CI. A TCP listener has no
+    /// socket-permission boundary — the OS socket mode is the entire local
+    /// authorization boundary (ADR-052) — so this flag and its listener are
+    /// compiled out of release builds entirely; a release binary rejects the flag
+    /// and can only ever serve the UDS.
+    #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_ADDR")]
     grpc_addr: Option<String>,
 }
@@ -575,7 +579,15 @@ async fn main() -> Result<()> {
     };
     let router = build_base_router(Server::builder(), base_services)
         .add_service(CloudSyncServiceServer::new(cloud_sync));
-    if let Some(addr) = args.grpc_addr.clone() {
+    // The TCP dev/test surface (`--grpc-addr`) has no socket-permission boundary
+    // (ADR-052 T7), so it exists only in debug builds: in release the `grpc_addr`
+    // field is absent from `Args`, this resolves to `None`, and the daemon can
+    // only serve the UDS below.
+    #[cfg(debug_assertions)]
+    let dev_tcp_addr = args.grpc_addr.clone();
+    #[cfg(not(debug_assertions))]
+    let dev_tcp_addr: Option<String> = None;
+    if let Some(addr) = dev_tcp_addr {
         let sock: std::net::SocketAddr = addr
             .parse()
             .with_context(|| format!("invalid --grpc-addr {addr:?}"))?;
@@ -817,6 +829,31 @@ mod tests {
             mode_of(&sub),
             0o700,
             "dir must be owner-only after restrict"
+        );
+    }
+
+    // The TCP dev surface must exist only in debug builds. These two tests are
+    // cfg-split so the invariant is asserted in BOTH profiles: `cargo test`
+    // proves the flag is available for the smoke harness; `cargo test --release`
+    // proves a release binary rejects it (no un-permissioned TCP gRPC ships).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn grpc_addr_flag_is_accepted_in_debug_builds() {
+        let parsed = Args::try_parse_from(["nodespaced-pro", "--grpc-addr", "[::1]:50071"]);
+        assert!(
+            parsed.is_ok(),
+            "debug builds expose --grpc-addr for the two-daemon smoke harness"
+        );
+        assert_eq!(parsed.unwrap().grpc_addr.as_deref(), Some("[::1]:50071"));
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn grpc_addr_flag_is_rejected_in_release_builds() {
+        let parsed = Args::try_parse_from(["nodespaced-pro", "--grpc-addr", "[::1]:50071"]);
+        assert!(
+            parsed.is_err(),
+            "release builds must reject --grpc-addr: TCP gRPC has no socket-permission boundary (ADR-052)"
         );
     }
 }
