@@ -202,6 +202,20 @@ fn is_unix_socket(path: &std::path::Path) -> bool {
     }
 }
 
+/// Restrict a path to owner-only access, independent of the ambient umask. The
+/// daemon's UDS carries the full community gRPC surface plus `CloudSyncService`
+/// (node CRUD, membership, sync control), so a group/other-accessible socket
+/// would let any local user drive this user's graph and act under their cloud
+/// identity (ADR-052: the socket mode is the local authorization boundary).
+/// Applied to the socket (`0o600`) before serving and to the containing
+/// `~/.nodespace` directory (`0o700`).
+async fn restrict_to_owner(path: &std::path::Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .await
+        .with_context(|| format!("chmod {mode:o} {}", path.display()))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // surrealdb (ring) + reqwest (aws-lc-rs) + tokio-tungstenite (ring) all link
@@ -244,6 +258,9 @@ async fn main() -> Result<()> {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("create socket parent dir {}", parent.display()))?;
+        // Tighten ~/.nodespace to owner-only, independent of umask (ADR-052) —
+        // it also holds the local DB, daemon config, and session artifacts.
+        restrict_to_owner(parent, 0o700).await?;
     }
     // Remove a stale socket from a previous run. UnixListener::bind
     // refuses to bind if the file already exists. Guarded by a
@@ -570,6 +587,10 @@ async fn main() -> Result<()> {
     } else {
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
+        // Force 0o600 regardless of the ambient umask, before the server accepts
+        // any connection. A world-readable socket is a full local-privilege
+        // escalation into this user's graph and cloud identity (ADR-052).
+        restrict_to_owner(&socket_path, 0o600).await?;
         info!(
             socket = %socket_path.display(),
             "gRPC: serving base community services + CloudSyncService on UDS"
@@ -752,6 +773,50 @@ mod tests {
             effective_tenant(None, "tenant_cli", "coll-cli"),
             ("tenant_cli".to_string(), "coll-cli".to_string()),
             "an unbound database falls back to the CLI/env tenant"
+        );
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    // The UDS is the local authorization boundary (ADR-052): after bind it must
+    // be 0o600 no matter what mode the ambient umask left it — assert we override
+    // a deliberately-widened socket down to owner-only.
+    #[tokio::test]
+    async fn restrict_to_owner_forces_socket_to_0o600() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // Simulate a permissive-umask bind by widening the socket first.
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(mode_of(&sock), 0o777, "precondition: socket widened");
+
+        restrict_to_owner(&sock, 0o600).await.unwrap();
+
+        assert_eq!(
+            mode_of(&sock),
+            0o600,
+            "socket must be owner-only after restrict"
+        );
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn restrict_to_owner_forces_dir_to_0o700() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("dot-nodespace");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        restrict_to_owner(&sub, 0o700).await.unwrap();
+
+        assert_eq!(
+            mode_of(&sub),
+            0o700,
+            "dir must be owner-only after restrict"
         );
     }
 }
