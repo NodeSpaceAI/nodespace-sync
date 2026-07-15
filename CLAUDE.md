@@ -73,7 +73,22 @@ nodespace-core (FSL)                      nodespace-sync (this repo)
 nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "<commit-sha>" }
 ```
 
-The HTTPS form works anonymously (no SSH auth needed in CI); pin a `rev` so builds are reproducible.
+The HTTPS form works anonymously (no SSH auth needed in CI); pin an exact `rev` (not a
+moving tag) so builds are reproducible. The core crates are pinned in five places across two
+manifests — `Cargo.toml` and `nodespaced-pro/Cargo.toml` (`nodespace-core`,
+`nodespace-daemon`, `nodespace-agent`, `nodespace-nlp-engine`) — so never hand-edit the hash.
+
+**Bumping the core pin is a single command:**
+
+```bash
+scripts/bump-core-rev.sh              # advance all five pins to the tip of core's main
+scripts/bump-core-rev.sh <rev|ref>    # or to an explicit 40-hex revision / branch / tag
+```
+
+It rewrites every pin atomically and refreshes the tracked `Cargo.lock` (which captures the
+transitive graph). Review the diff, run `cargo test`, then commit the manifests and lockfile
+together. Because the pin is an exact revision, a force-push on core that orphans it will fail
+the next `cargo fetch` loudly rather than silently drifting.
 
 ### Integration Surface with nodespace-core
 
