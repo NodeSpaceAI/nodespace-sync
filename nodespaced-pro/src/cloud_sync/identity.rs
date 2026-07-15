@@ -23,6 +23,13 @@ use super::ProConfig;
 fn jwt_claim(jwt: &str, key: &str) -> Option<String> {
     use base64::Engine as _;
     let payload_b64 = jwt.split('.').nth(1)?;
+    // Trust boundary: the payload is decoded WITHOUT verifying the JWT signature.
+    // This is safe ONLY because the token is the daemon's own GoTrue-minted access
+    // token — Supabase re-verifies its signature server-side on every request, so a
+    // forged/tampered claim cannot grant cloud access; the worst it could do is
+    // mislabel the LOCAL person↔uid map (identity display / bind), never widen
+    // authorization. If a CLIENT-supplied JWT ever flows through this path, verify it
+    // against the GoTrue JWKS before trusting any claim here.
     // JWT payloads are base64url; GoTrue emits them unpadded, but tolerate both.
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64)

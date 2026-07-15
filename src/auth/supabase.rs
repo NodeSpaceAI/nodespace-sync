@@ -11,6 +11,8 @@
 //! the cloud-side T13 work; this is a forward seed of that surface, not its
 //! replacement.
 
+use std::time::Duration;
+
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
@@ -42,7 +44,14 @@ pub async fn sign_in_password(
         "{}/auth/v1/token?grant_type=password",
         base_url.trim_end_matches('/')
     );
-    let resp = reqwest::Client::new()
+    // Bound the request the same way the refresh path does: a hung auth endpoint
+    // must not block sign-in forever. Uses the refresh timeout so both legs of the
+    // token lifecycle fail fast identically.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("supabase auth: build HTTP client")?;
+    let resp = http
         .post(&url)
         .header("apikey", anon_key)
         .header("Content-Type", "application/json")

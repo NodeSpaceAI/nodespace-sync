@@ -185,6 +185,13 @@ fn strip_thing(thing: &str) -> &str {
 /// (that would defeat the optimization); the existing save points (cursor advance,
 /// etc.) persist it opportunistically. A negative `cloud_version` (never expected
 /// on `Applied`) and a `None` state handle are both no-ops.
+///
+/// Accepted crash-path trade-off: because the mark lives in memory until the next
+/// save point, a crash in that window loses it and the following reconnect re-probes
+/// those nodes. Each re-probe is idempotent (an already-present node's INSERT hits a
+/// benign unique-violation and its UPDATE OCC-matches), so this is a bounded
+/// performance regression on the crash path, NOT a correctness bug — the absence of a
+/// per-push fsync is deliberate.
 async fn record_pushed(
     state: &Option<Arc<Mutex<SyncStateManager>>>,
     node_id: &str,
