@@ -844,13 +844,9 @@ mod tests {
         assert!(c.base_url.starts_with("https://"));
     }
 
-    /// #199 S6: SignOut drops the in-memory token, wipes the persisted refresh
-    /// token from the keychain (so a restart won't auto-resume), clears the
-    /// surfaced identity, signals the live connection to tear down, and reflects
-    /// AUTH_REQUIRED immediately.
-    #[tokio::test]
-    async fn sign_out_clears_session_and_signals_teardown() {
-        use crate::auth::keychain::{InMemoryStore, SecretStore};
+    /// Build a `CloudSyncSvc` over a fresh temp SQLite DB. Returns the temp
+    /// dir too so the DB outlives the service.
+    async fn make_test_svc() -> (CloudSyncSvc, tempfile::TempDir) {
         use nodespace_core::SqliteStore;
 
         let dir = tempfile::tempdir().unwrap();
@@ -873,6 +869,43 @@ mod tests {
             Arc::new(Mutex::new(sync_state)),
             CancellationToken::new(),
         );
+        (svc, dir)
+    }
+
+    /// Sign-out wipes the keychain item. A live session persists the
+    /// rotating refresh token in the tenant-scoped OS keychain; sign-out
+    /// must delete that item (via the injected store) so no credential
+    /// lingers for a restart to silently resume.
+    #[tokio::test]
+    async fn sign_out_wipes_persisted_keychain_item() {
+        use crate::auth::keychain::{InMemoryStore, SecretStore};
+
+        let (svc, _dir) = make_test_svc().await;
+
+        let secret = InMemoryStore::default();
+        crate::auth::session::save(&secret, &svc.config.user_id, "rt", "http://w").unwrap();
+        assert!(
+            secret.get(&svc.config.user_id).unwrap().is_some(),
+            "precondition: refresh token persisted"
+        );
+
+        svc.do_sign_out(&secret).await;
+
+        assert!(
+            secret.get(&svc.config.user_id).unwrap().is_none(),
+            "sign-out deletes the keychain item → nothing to auto-resume"
+        );
+    }
+
+    /// #199 S6: SignOut drops the in-memory token, wipes the persisted refresh
+    /// token from the keychain (so a restart won't auto-resume), clears the
+    /// surfaced identity, signals the live connection to tear down, and reflects
+    /// AUTH_REQUIRED immediately.
+    #[tokio::test]
+    async fn sign_out_clears_session_and_signals_teardown() {
+        use crate::auth::keychain::{InMemoryStore, SecretStore};
+
+        let (svc, _dir) = make_test_svc().await;
 
         // Simulate a live session: in-memory token + surfaced identity + a persisted
         // refresh token in the (in-memory) keychain.

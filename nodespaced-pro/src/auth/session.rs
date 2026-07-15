@@ -85,4 +85,29 @@ mod tests {
         clear(&store, "u1");
         assert!(load(&store, "u1").is_none(), "cleared");
     }
+
+    /// Restart after a revoke/sign-out cannot auto-resume. Boot's silent
+    /// resume is gated on `load(...)` returning `Some` — only then does it
+    /// seed the token bus and spawn the orchestrator. Once the keychain
+    /// item is wiped (sign-out or a server-side revoke), `load` returns
+    /// `None`, so the resume branch is never entered and the daemon falls
+    /// through to the sign-in wait instead of a silent session.
+    #[test]
+    fn restart_after_revoke_has_no_session_to_resume() {
+        let store = InMemoryStore::default();
+
+        // A live session was persisted, then revoked / signed-out (keychain wiped).
+        save(&store, "u1", "rt-abc", "https://pro.nodespace.ai").unwrap();
+        assert!(
+            load(&store, "u1").is_some(),
+            "precondition: session present"
+        );
+        clear(&store, "u1");
+
+        // Boot's `if let Some(sess) = load(...)` guard: no item → no resume.
+        match load(&store, "u1") {
+            Some(_) => panic!("must not auto-resume a wiped session"),
+            None => { /* falls through to the sign-in wait — no silent session */ }
+        }
+    }
 }

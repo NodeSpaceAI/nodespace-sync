@@ -321,6 +321,8 @@ fn token_entry_from_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::keychain::InMemoryStore;
+    use crate::auth::session;
     use crate::auth::token::TokenEntry;
 
     fn channels() -> (
@@ -470,9 +472,12 @@ mod tests {
         assert_eq!(entry.access_token, "new-jwt");
     }
 
-    /// Fake `/token` server: binds on 127.0.0.1:0, returns a fresh
-    /// access/refresh pair on every POST, and counts *completed*
-    /// incoming requests via a shared atomic counter.
+    /// Fake `/token` server: binds on 127.0.0.1:0, replies to every
+    /// fully-drained POST with `status_line` + `body`, and counts
+    /// *completed* incoming requests via a shared atomic counter.
+    /// `status_line` is the reason phrase after the version, e.g.
+    /// `"200 OK"` for the happy path or `"401 Unauthorized"` to model a
+    /// server-side revoke (the refresh path maps any 4xx to reauth).
     ///
     /// Returns `(url, counter, JoinHandle)` so the test can abort the
     /// listener task at end-of-test rather than relying on tokio's
@@ -483,7 +488,10 @@ mod tests {
     /// test-only HTTP-server crate (wiremock / mockito). If a future
     /// test needs to inspect auth headers or simulate failure
     /// modes, swap in `mockito` then.
-    async fn spawn_fake_token_server() -> (
+    async fn spawn_token_server(
+        status_line: &'static str,
+        body: &'static [u8],
+    ) -> (
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
@@ -551,10 +559,8 @@ mod tests {
                     // can't inflate the count.
                     counter.fetch_add(1, Ordering::SeqCst);
 
-                    let body = b"{\"access_token\":\"refreshed-jwt\",\
-                        \"refresh_token\":\"refreshed-rt\",\"expires_in\":3600}";
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
@@ -566,6 +572,32 @@ mod tests {
         });
 
         (format!("http://127.0.0.1:{port}"), counter, handle)
+    }
+
+    /// Happy-path `/token` server: returns a fresh access/refresh pair
+    /// (`refreshed-jwt` / `refreshed-rt`) on every POST.
+    async fn spawn_fake_token_server() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_token_server(
+            "200 OK",
+            b"{\"access_token\":\"refreshed-jwt\",\
+              \"refresh_token\":\"refreshed-rt\",\"expires_in\":3600}",
+        )
+        .await
+    }
+
+    /// Revoking `/token` server: returns `401 Unauthorized` on every
+    /// POST, modelling a server-side refresh-token revoke. The refresh
+    /// path maps any 4xx to `ReauthRequired`.
+    async fn spawn_revoking_token_server() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_token_server("401 Unauthorized", b"{\"error\":\"invalid_grant\"}").await
     }
 
     /// Concurrent-refresh test (#68). N concurrent `refresh_if_due`
@@ -663,6 +695,170 @@ mod tests {
 
         // Clean up the listener task explicitly rather than leaning
         // on tokio's runtime-drop behavior.
+        server_handle.abort();
+    }
+
+    /// Rotation persists the newest token. A successful refresh rotates
+    /// the refresh token inside `TokenStore`; the daemon then persists
+    /// `TokenStore::current().refresh_token` to the keychain. This pins
+    /// that the value reaching the keychain is the freshly-rotated token
+    /// — never the pre-rotation one the Worker just superseded (a stale
+    /// token re-save would resurrect a dead credential on the next boot).
+    #[tokio::test]
+    async fn rotation_persists_newest_refresh_token_never_the_old_one() {
+        let (worker_url, _counter, server_handle) = spawn_fake_token_server().await;
+
+        // A prior boot persisted `rt-old`; the live store carries it too,
+        // inside the proactive window so the refresh round-trip fires.
+        let keychain = InMemoryStore::default();
+        session::save(&keychain, "u1", "rt-old", &worker_url).expect("seed prior session");
+
+        let tokens = TokenStore::new();
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt-old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+        let (lock, tx, _rx) = channels();
+        let config = RefreshConfig::new(worker_url.clone());
+
+        let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect("refresh round-trip");
+        assert_eq!(outcome, RefreshOutcome::Refreshed);
+
+        // The store now holds the rotated pair; the pre-rotation token is gone.
+        let current = tokens.current().await.expect("store populated");
+        assert_eq!(current.refresh_token.as_deref(), Some("refreshed-rt"));
+
+        // Persist step (mirrors the daemon's post-refresh persist): save
+        // whatever the single-source-of-truth store now holds.
+        let latest = current.refresh_token.expect("rotated refresh token");
+        session::save(&keychain, "u1", &latest, &worker_url).expect("persist rotated session");
+
+        let persisted = session::load(&keychain, "u1").expect("session round-trips");
+        assert_eq!(
+            persisted.refresh_token, "refreshed-rt",
+            "the newest token is persisted"
+        );
+        assert_ne!(
+            persisted.refresh_token, "rt-old",
+            "the dead pre-rotation token is overwritten in place, never re-saved"
+        );
+
+        server_handle.abort();
+    }
+
+    /// Server-side revoke wipes the persisted keychain item. When the
+    /// Worker rejects the refresh token (4xx), the proactive-refresh step
+    /// resolves to `ReauthRequired`; the daemon then clears the persisted
+    /// session so a restart can't resume the revoked session. This pins
+    /// the revoke→wipe pairing using the real refresh decision (against a
+    /// 401 `/token` server) plus the real `session::clear`, against the
+    /// injected in-memory keychain.
+    #[tokio::test]
+    async fn server_revoke_forces_reauth_then_wipes_persisted_token() {
+        let (worker_url, _counter, server_handle) = spawn_revoking_token_server().await;
+
+        // A resumed session: a persisted (now-dead) token + the live store
+        // seeded from it, due for refresh.
+        let keychain = InMemoryStore::default();
+        session::save(&keychain, "u1", "rt-dead", &worker_url).expect("seed persisted session");
+        assert!(
+            session::load(&keychain, "u1").is_some(),
+            "precondition: session persisted"
+        );
+
+        let tokens = TokenStore::new();
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt-dead".into()),
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+        let (lock, tx, _rx) = channels();
+        let config = RefreshConfig::new(worker_url);
+
+        let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect("revoke path is graceful");
+        assert_eq!(outcome, RefreshOutcome::ReauthRequired);
+        assert!(
+            tokens.current().await.is_none(),
+            "in-memory token cleared on revoke"
+        );
+
+        // On ReauthRequired the daemon wipes the persisted item so a restart
+        // cannot resume the revoked session.
+        session::clear(&keychain, "u1");
+        assert!(
+            session::load(&keychain, "u1").is_none(),
+            "persisted token wiped → a restart cannot resume the revoked session"
+        );
+
+        server_handle.abort();
+    }
+
+    /// A dead refresh token forces re-auth and is never silently retried.
+    /// The first tick sends the token once, is rejected, and clears the
+    /// store; every subsequent tick sees no token and short-circuits to
+    /// `ReauthRequired` WITHOUT a network round-trip — so the dead token
+    /// is never replayed against the Worker.
+    #[tokio::test]
+    async fn dead_refresh_token_forces_reauth_and_is_never_silently_retried() {
+        use std::sync::atomic::Ordering;
+
+        let (worker_url, counter, server_handle) = spawn_revoking_token_server().await;
+
+        let tokens = TokenStore::new();
+        tokens
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt-dead".into()),
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+        let (lock, tx, _rx) = channels();
+        let config = RefreshConfig::new(worker_url);
+
+        // First tick: the dead token is sent once and rejected.
+        let first = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect("first attempt graceful");
+        assert_eq!(first, RefreshOutcome::ReauthRequired);
+        assert!(
+            tokens.current().await.is_none(),
+            "store cleared → no token left to retry"
+        );
+        assert!(matches!(
+            *tx.borrow(),
+            AuthState::ReauthRequired {
+                reason: ReauthReason::TokenExpired
+            }
+        ));
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "dead token sent exactly once"
+        );
+
+        // Subsequent ticks: no token in the store, so refresh short-circuits
+        // to ReauthRequired without any /token round-trip.
+        for _ in 0..3 {
+            let again = refresh_if_due(&tokens, &lock, &tx, &config)
+                .await
+                .expect("no-token path is infallible");
+            assert_eq!(again, RefreshOutcome::ReauthRequired);
+        }
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "the dead token is never replayed against the Worker"
+        );
+
         server_handle.abort();
     }
 }
