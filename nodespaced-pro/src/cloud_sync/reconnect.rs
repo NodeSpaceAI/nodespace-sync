@@ -5,9 +5,11 @@
 //! resume real-time) — everything the orchestrator runs in the background
 //! right after a connection is (re-)established.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{bail, Result};
 use nodespace_core::NodeService;
 use nodespace_sync::pull::membership::{
     diff_membership, diff_membership_with_access, fetch_accessible_collections,
@@ -19,27 +21,87 @@ use nodespace_sync::pull::replay::{
 };
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
+
+/// Identifies one reconnect catch-up cycle.
+///
+/// The orchestrator mints exactly one per cycle and threads it through both the
+/// cursor replay and the membership reconcile. `persist_reconnect_cursor` then
+/// checks that the withheld cursor advance and the reconcile's witness carry the
+/// SAME token — proof the two ran in the same cycle rather than a stale advance
+/// being released against a witness from an unrelated cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CycleToken(u64);
+
+impl CycleToken {
+    /// Mint a fresh, process-unique cycle marker.
+    pub fn mint() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A completed reconnect replay whose cursor advance is WITHHELD until the
+/// membership reconcile has run this cycle.
+///
+/// [`run_reconnect_replay`] returns this instead of persisting the cursor itself;
+/// [`persist_reconnect_cursor`] consumes it together with the reconcile's
+/// [`ReconcileWitness`]. Its fields are private, so no module outside this one can
+/// forge a cursor advance — the only source is `run_reconnect_replay`.
+#[must_use = "the reconnect cursor is only persisted via persist_reconnect_cursor"]
+pub struct PendingCursorAdvance {
+    /// The node `sync_seq` the replay caught up to (monotonic; may equal the prior
+    /// cursor when the batch was empty but the live path advanced it in-memory).
+    applied_up_to: Option<u64>,
+    /// The cycle this advance belongs to — must match the reconcile witness.
+    cycle: CycleToken,
+}
+
+/// Proof that the access-aware membership reconcile ran in a given cycle.
+///
+/// Constructed ONLY by [`reconcile_membership`] (private fields; a sibling module
+/// cannot build one) and REQUIRED by [`persist_reconnect_cursor`]. Because the
+/// reconnect cursor persist is unreachable without a witness, no future refactor
+/// can advance that cursor in a cycle that skipped the reconcile — and the reconcile
+/// is the only step that removes rows the upsert-only replay cannot: a node
+/// hard-deleted or access-revoked while offline never matches a `sync_seq > cursor`
+/// SELECT, so replay alone leaves the stale local copy behind.
+#[must_use = "pass this to persist_reconnect_cursor to release the withheld cursor advance"]
+pub struct ReconcileWitness {
+    /// The cycle the reconcile ran in — must match the pending advance.
+    cycle: CycleToken,
+}
 
 use super::apply::{apply_change, is_node_delete, EdgeCache, OrderCache};
 use super::ProConfig;
 
 /// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
-/// `sync_seq > cursor`, apply it locally, then advance + persist the cursor. Runs
-/// at the top of each orchestrator iteration so a freshly-(re)connected session
-/// closes the gap the down socket left. Idempotent — re-applying our own writes
-/// is a no-op via `apply_node_upsert`'s stale-version gate.
+/// `sync_seq > cursor` and apply it locally. Runs at the top of each orchestrator
+/// iteration so a freshly-(re)connected session closes the gap the down socket
+/// left. Idempotent — re-applying our own writes is a no-op via
+/// `apply_node_upsert`'s stale-version gate.
 ///
-/// **Catch-up is upsert-only** (see [`replay_nodes_since`]): a node deleted or
-/// access-revoked while offline never appears in a `sync_seq > cursor` SELECT, so
-/// the stale local copy is NOT removed here. Owning removals is the reconciliation
-/// sweep's job (T9 remainder, #95) — this is not complete catch-up.
+/// **The cursor advance is WITHHELD, not persisted here.** Advancing the cursor
+/// commits "caught up through this seq", but catch-up is upsert-only (see
+/// [`replay_nodes_since`]): a node deleted or access-revoked while offline never
+/// appears in a `sync_seq > cursor` SELECT, so the stale local copy is NOT removed
+/// by this replay. Removing it is the membership reconcile's job. To make that
+/// dependency unbreakable, this returns the advance as a [`PendingCursorAdvance`]
+/// rather than persisting it; [`persist_reconnect_cursor`] releases it ONLY once
+/// [`reconcile_membership`] has run in the SAME cycle (its [`ReconcileWitness`] is
+/// required). Returns `None` when the replay GET itself failed — nothing to persist,
+/// same as before (the cursor is retried whole next reconnect).
+///
+/// The relationship-sweep cursor set within this call is flushed by the eventual
+/// `persist_reconnect_cursor` (or the reconcile's own save) — both share the one
+/// `sync_state`.
 pub async fn run_reconnect_replay(
     config: &ProConfig,
     jwt: &str,
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
-) {
+    cycle: CycleToken,
+) -> Option<PendingCursorAdvance> {
     let cursor = sync_state.lock().await.last_sync_cursor();
     // Bound the replay client with the same 30s timeout as the other startup-sweep
     // steps. Replay pages the full history and gates `sweep_done`, so an untimed
@@ -171,25 +233,64 @@ pub async fn run_reconnect_replay(
                     warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
                 }
             }
-            // Persist unconditionally: `set_sync_cursor` is monotonic, so this also
-            // flushes any higher value the live apply advanced in-memory while the
-            // replay batch was empty (the case a "save only on non-empty batch"
-            // guard would have dropped).
-            {
-                let mut st = sync_state.lock().await;
-                if let Some(s) = applied_up_to {
-                    st.set_sync_cursor(s);
-                }
-                if let Err(e) = st.save() {
-                    warn!(error = %e, "reconnect replay: cursor save failed");
-                }
-            }
             if n > 0 {
                 info!(replayed = n, halted_on_failure = halted, cursor = ?applied_up_to, "reconnect replay: applied missed changes");
             }
+            // Withhold the advance for persist_reconnect_cursor to release once the
+            // membership reconcile has run this cycle. `set_sync_cursor` there stays
+            // monotonic, so it still flushes any higher value the live apply advanced
+            // in-memory while this batch was empty (the case a "save only on non-empty
+            // batch" guard would have dropped).
+            Some(PendingCursorAdvance {
+                applied_up_to,
+                cycle,
+            })
         }
-        Err(e) => warn!(error = %e, "reconnect replay failed — continuing with live sync"),
+        Err(e) => {
+            warn!(error = %e, "reconnect replay failed — continuing with live sync");
+            None
+        }
     }
+}
+
+/// Persist the reconnect replay's withheld cursor advance — the ONLY place the
+/// reconnect node cursor is written to disk.
+///
+/// Gated two ways so the "reconcile before cursor persist" ordering is enforced
+/// rather than left to call order:
+///
+/// - **Structural (compile-time):** it cannot be called without a
+///   [`ReconcileWitness`], which only [`reconcile_membership`] produces. So the
+///   reconnect cursor can never advance in a cycle that skipped the reconcile — the
+///   one step that removes rows the upsert-only replay cannot.
+/// - **Same-cycle (runtime):** the pending advance and the witness must carry the
+///   SAME [`CycleToken`]. A mismatch means a stale advance was paired with an
+///   unrelated cycle's witness — a programming error, refused with a hard error +
+///   log rather than silently persisting a cursor whose cycle was never reconciled.
+///
+/// `set_sync_cursor` is monotonic, so this also flushes any higher value the live
+/// apply advanced in-memory and the relationship-sweep cursor set during the replay.
+pub async fn persist_reconnect_cursor(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    pending: PendingCursorAdvance,
+    witness: ReconcileWitness,
+) -> Result<()> {
+    if pending.cycle != witness.cycle {
+        error!(
+            pending_cycle = ?pending.cycle,
+            witness_cycle = ?witness.cycle,
+            "reconnect cursor persist refused: replay and membership reconcile are from different cycles — cursor NOT advanced"
+        );
+        bail!("reconnect cursor persist: replay/reconcile cycle mismatch");
+    }
+    let mut st = sync_state.lock().await;
+    if let Some(s) = pending.applied_up_to {
+        st.set_sync_cursor(s);
+    }
+    if let Err(e) = st.save() {
+        warn!(error = %e, "reconnect replay: cursor save failed");
+    }
+    Ok(())
 }
 
 /// Auto-redeem the user's pending email-bound invites at sign-in (M4, #146).
@@ -244,12 +345,19 @@ pub async fn redeem_pending_invites(config: &ProConfig, jwt: &str) {
 /// once its catch-up replay / subtree drop actually succeeded — a failure is
 /// retried next reconnect, never swallowed (the same silent-gap guard the cursor
 /// replay uses).
+///
+/// Returns a [`ReconcileWitness`] on EVERY path (including the fail-safe early
+/// returns — the reconcile still executed and made its decision this cycle). The
+/// witness is the token [`persist_reconnect_cursor`] requires to release the
+/// replay's withheld cursor advance, so the cursor cannot advance in a cycle where
+/// this function was never called.
 pub async fn reconcile_membership(
     config: &ProConfig,
     jwt: &str,
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
-) {
+    cycle: CycleToken,
+) -> ReconcileWitness {
     // Timeout-bounded so a hung RPC can't stall the reconnect indefinitely.
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -267,7 +375,7 @@ pub async fn reconcile_membership(
         Ok(c) => c,
         Err(e) => {
             warn!(error = %e, "membership reconcile: fetch failed — keeping known set");
-            return;
+            return ReconcileWitness { cycle };
         }
     };
 
@@ -283,7 +391,7 @@ pub async fn reconcile_membership(
             known = known.len(),
             "membership reconcile: my_collection_ids returned empty but memberships were known — treating as suspect, skipping"
         );
-        return;
+        return ReconcileWitness { cycle };
     }
 
     // #47: key the delta on ACCESSIBILITY (RLS truth), not raw membership. A
@@ -331,7 +439,7 @@ pub async fn reconcile_membership(
     };
     if delta.is_empty() {
         // Steady state: `known` already equals the accessible set.
-        return;
+        return ReconcileWitness { cycle };
     }
     info!(gained = ?delta.gained, lost = ?delta.lost, "membership reconcile: applying delta");
 
@@ -544,6 +652,8 @@ pub async fn reconcile_membership(
             warn!(error = %e, "membership reconcile: known-collections save failed");
         }
     }
+
+    ReconcileWitness { cycle }
 }
 
 /// Delete a collection's local content: its `has_child` descendants (leaves first)
@@ -657,5 +767,160 @@ mod tests {
 
         // Dropping a collection with nothing local is a vacuous success.
         assert!(drop_collection_subtree(&ns, "not-present").await);
+    }
+
+    async fn state_with_cursor(start: u64) -> Arc<Mutex<SyncStateManager>> {
+        let dir = tempfile::tempdir().unwrap();
+        // Keep the tempdir alive for the manager's lifetime by leaking it — a test-only
+        // convenience so the returned handle owns nothing borrowed.
+        let path = dir.keep().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path).unwrap();
+        mgr.set_sync_cursor(start);
+        Arc::new(Mutex::new(mgr))
+    }
+
+    /// The ordering guard: releasing a replay's withheld cursor advance requires a
+    /// membership-reconcile witness FROM THE SAME CYCLE. A witness minted in another
+    /// cycle (standing in for a refactor that advanced the cursor without a same-cycle
+    /// reconcile) is refused — the call errors and the cursor does NOT move.
+    #[tokio::test]
+    async fn persist_reconnect_cursor_refuses_cross_cycle_and_holds_cursor() {
+        let sync_state = state_with_cursor(10).await;
+
+        // A replay caught up to seq 42 in one cycle, but the only witness we hold is
+        // from a DIFFERENT cycle.
+        let cycle_a = CycleToken::mint();
+        let cycle_b = CycleToken::mint();
+        assert_ne!(cycle_a, cycle_b, "mint yields distinct cycle tokens");
+        let pending = PendingCursorAdvance {
+            applied_up_to: Some(42),
+            cycle: cycle_a,
+        };
+        let stale_witness = ReconcileWitness { cycle: cycle_b };
+
+        let res = persist_reconnect_cursor(&sync_state, pending, stale_witness).await;
+        assert!(res.is_err(), "cross-cycle cursor persist must be refused");
+        assert_eq!(
+            sync_state.lock().await.last_sync_cursor(),
+            Some(10),
+            "cursor must NOT advance when the reconcile witness is from another cycle"
+        );
+    }
+
+    /// The normal path is behavior-unchanged: a same-cycle witness releases the
+    /// withheld advance and the cursor moves to the caught-up seq.
+    #[tokio::test]
+    async fn persist_reconnect_cursor_advances_with_same_cycle_witness() {
+        let sync_state = state_with_cursor(10).await;
+
+        let cycle = CycleToken::mint();
+        let pending = PendingCursorAdvance {
+            applied_up_to: Some(42),
+            cycle,
+        };
+        let witness = ReconcileWitness { cycle };
+
+        persist_reconnect_cursor(&sync_state, pending, witness)
+            .await
+            .expect("same-cycle persist succeeds");
+        assert_eq!(
+            sync_state.lock().await.last_sync_cursor(),
+            Some(42),
+            "same-cycle witness releases the withheld cursor advance"
+        );
+    }
+
+    /// A withheld advance with no new seq (empty replay batch) still persists cleanly
+    /// under a same-cycle witness — monotonic, so the cursor is held, and the save
+    /// flushes any value the live apply advanced in-memory (behavior preserved).
+    #[tokio::test]
+    async fn persist_reconnect_cursor_holds_cursor_when_no_new_seq() {
+        let sync_state = state_with_cursor(77).await;
+
+        let cycle = CycleToken::mint();
+        let pending = PendingCursorAdvance {
+            applied_up_to: None,
+            cycle,
+        };
+        persist_reconnect_cursor(&sync_state, pending, ReconcileWitness { cycle })
+            .await
+            .expect("empty-batch persist succeeds");
+        assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(77));
+    }
+
+    /// Offline access-revocation, exercised below the HTTP fetch layer: the
+    /// upsert-only cursor replay can NEVER remove a row hidden by an access revocation
+    /// (it selects `sync_seq > cursor` and only upserts), so the membership reconcile
+    /// must drop it. This pins that removal end-to-end — from the access-aware diff
+    /// (the reconcile's classification) through the subtree drop against a real local
+    /// `NodeService` — which is exactly the work a future refactor that advanced the
+    /// cursor without reconciling would silently skip.
+    ///
+    /// Coverage note: the `my_collection_ids` / accessible-collections HTTP fetches and
+    /// the full orchestrator wiring are NOT exercised here (they need a live Supabase
+    /// tenant); those are covered by the `--ignored` live tests. This test pins the
+    /// local removal logic the guard protects.
+    #[tokio::test]
+    async fn offline_access_revocation_drops_stale_rows_on_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        // Local state left by a prior online session: a collection subtree we still
+        // hold locally and still show as a member of.
+        let mk = |id: &str, content: &str| {
+            Node::new_with_id(
+                id.to_string(),
+                "text".to_string(),
+                content.to_string(),
+                serde_json::json!({}),
+            )
+        };
+        ns.create_node(mk("col", "collection")).await.unwrap();
+        ns.create_node(mk("child", "child")).await.unwrap();
+        ns.create_parent_edge("child", "col", InsertPosition::End)
+            .await
+            .unwrap();
+
+        // While offline, access was revoked: membership is unchanged (`my_collection_ids`
+        // still lists it) but RLS now hides it, so the accessibility probe returns empty.
+        let known = vec!["col".to_string()];
+        let current = vec!["col".to_string()];
+        let accessible: Vec<String> = vec![];
+
+        // The access-aware diff classifies it as lost even though raw membership is
+        // unchanged — the case the upsert-only replay is blind to.
+        let delta = diff_membership_with_access(&known, &current, &accessible);
+        assert_eq!(
+            delta.lost,
+            vec!["col".to_string()],
+            "revoked-access collection is classified lost"
+        );
+        assert!(delta.gained.is_empty());
+
+        // The reconcile's lost path drops the stale subtree the replay left behind.
+        for collection in &delta.lost {
+            assert!(
+                drop_collection_subtree(&ns, collection).await,
+                "lost-collection drop succeeds"
+            );
+        }
+        for id in ["col", "child"] {
+            assert!(
+                ns.get_node(id).await.ok().flatten().is_none(),
+                "{id} must be removed on access revocation"
+            );
+        }
     }
 }
