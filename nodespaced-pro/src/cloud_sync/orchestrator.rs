@@ -394,7 +394,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
             let sweep_token_rx = token_rx.clone();
-            tokio::spawn(async move { sweep_ctx.run(sweep_token_rx, events, sweep_cancel).await })
+            let enable_sync_rx = handles.enable_sync_rx.clone();
+            tokio::spawn(async move {
+                sweep_ctx
+                    .run(sweep_token_rx, events, enable_sync_rx, sweep_cancel)
+                    .await
+            })
         };
 
         // In-session token refresh (#186): keep THIS connection's JWT fresh for its
@@ -511,21 +516,38 @@ impl PushSweepContext {
         &self,
         token_rx: watch::Receiver<String>,
         mut events: broadcast::Receiver<EventEnvelope>,
+        mut enable_sync_rx: watch::Receiver<u64>,
         cancel: CancellationToken,
     ) {
-        // Connect-time heal: push anything imported while the socket was down.
+        // Connect-time heal: push anything imported while the socket was down. Runs
+        // even when sync is disabled (`push_unsynced_once` gates on `sync_enabled`
+        // internally and no-ops); the enable-sync arm below re-runs it once the user
+        // opts in on this already-live connection.
         {
             let jwt = token_rx.borrow().clone();
             if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
                 warn!(error = %e, "unsynced push sweep (connect heal) errored — node/edge sync unaffected");
             }
         }
+        // Mark the current enable-sync generation seen so the first `changed()` waits
+        // for a genuine EnableSync bump, not the initial value.
+        enable_sync_rx.borrow_and_update();
 
         loop {
-            // Wait for a local node-create that may have left unsynced descendants.
+            // Wait for a trigger: a local node-create that may have left unsynced
+            // descendants, or the user opting into sync on this live connection. The
+            // enable-sync kick sweeps immediately; a node-create debounces first.
+            let mut immediate = false;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
+                res = enable_sync_rx.changed() => {
+                    // Sender dropped ⇒ the service is shutting down; end the sweep.
+                    if res.is_err() {
+                        return;
+                    }
+                    immediate = true;
+                }
                 ev = events.recv() => match ev {
                     Ok(env) if is_local_node_create(&env) => {}
                     Ok(_) => continue, // sync-applied / update / edge / delete — not our trigger
@@ -534,17 +556,20 @@ impl PushSweepContext {
                 },
             }
             // Debounce: drain the rest of the burst until the stream is quiet for the
-            // window, so a 1000-node import sweeps once, not 1000 times.
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    drained = events.recv() => match drained {
-                        Ok(_) => continue,
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                    _ = tokio::time::sleep(UNSYNCED_SWEEP_DEBOUNCE) => break,
+            // window, so a 1000-node import sweeps once, not 1000 times. Skipped for the
+            // enable-sync kick — a single deliberate opt-in, not a burst.
+            if !immediate {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        drained = events.recv() => match drained {
+                            Ok(_) => continue,
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        },
+                        _ = tokio::time::sleep(UNSYNCED_SWEEP_DEBOUNCE) => break,
+                    }
                 }
             }
             let jwt = token_rx.borrow().clone();
@@ -567,10 +592,11 @@ impl PushSweepContext {
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         // Defense in depth: never upload this database's graph unless the user opted in.
-        // The GUI flips `sync_enabled` via the first-Pro consent modal's EnableSync
-        // before OAuth; `--auto-signin` sets it at boot. If neither ran, the session
-        // exists but consent does not — refuse the full-graph sweep rather than route a
-        // fresh install's entire graph into the shared public tenant (ADR-037 open RLS).
+        // The GUI flips `sync_enabled` via the first-Pro consent modal's EnableSync at
+        // consent time (after sign-in); `--auto-signin` sets it at boot. If neither ran,
+        // the session exists but consent does not — refuse the full-graph sweep rather
+        // than route a fresh install's entire graph into the shared public tenant
+        // (ADR-037 open RLS).
         if !self
             .node_service
             .get_sync_enabled()
@@ -1068,6 +1094,89 @@ mod tests {
         );
     }
 
+    /// Enable-sync kick: opting into sync on an already-live connection (the
+    /// sign-in-first consent flow) must trigger a push sweep immediately, not wait
+    /// for the next local node-create or reconnect. Drives the sweep loop and asserts
+    /// the stand-in cloud is contacted only after the EnableSync bump.
+    #[tokio::test]
+    async fn enable_sync_bump_kicks_the_push_sweep() {
+        use nodespace_core::SqliteStore;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connected = Arc::new(AtomicBool::new(false));
+        let flag = connected.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                flag.store(true, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let ctx = PushSweepContext {
+            writer,
+            node_service: ns.clone(),
+            sync_state: Arc::new(Mutex::new(
+                SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+            )),
+            collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+        };
+
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let events = ns.subscribe_to_events();
+        let (enable_sync_tx, enable_sync_rx) = watch::channel(0u64);
+        let cancel = CancellationToken::new();
+        let sweep = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { ctx.run(token_rx, events, enable_sync_rx, cancel).await })
+        };
+
+        // Let the loop run its connect-time heal (gated → no-op) and park in the
+        // select before we bump, so the EnableSync generation isn't marked seen first.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "the connect-time heal stays gated while sync is disabled"
+        );
+
+        // Opt in, then kick: the sweep should now reach the stand-in cloud without
+        // waiting for a new local create or the debounce window.
+        ns.set_sync_enabled(true).await.unwrap();
+        enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
+        for _ in 0..200 {
+            if connected.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            connected.load(Ordering::SeqCst),
+            "EnableSync kicks an immediate push sweep on the live connection"
+        );
+
+        cancel.cancel();
+        let _ = sweep.await;
+    }
+
     /// A minimal `OrchestratorHandles` for the in-session-refresh tests (#186).
     /// The returned `TempDir` must outlive it (backs the sync-state file).
     fn test_handles() -> (OrchestratorHandles, tempfile::TempDir) {
@@ -1084,6 +1193,7 @@ mod tests {
             sync_state: Arc::new(Mutex::new(sync_state)),
             schema: "tenant_test".to_string(),
             signout_rx: watch::channel(0u64).1,
+            enable_sync_rx: watch::channel(0u64).1,
             user_email_tx: watch::channel(String::new()).0,
         };
         (handles, dir)

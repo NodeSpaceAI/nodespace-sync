@@ -90,6 +90,13 @@ pub struct CloudSyncSvc {
     /// lands between iterations can't leave a stray permit that would drop a
     /// later fresh session.
     signout_tx: watch::Sender<u64>,
+    /// Bumped by `EnableSync` after it flips `sync_enabled` → true, to kick the
+    /// push sweep now that the connection is already live. Without it, enabling
+    /// sync after sign-in (the consent-after-auth flow) flips the flag but leaves
+    /// the pre-existing local graph unpushed until the next local create or
+    /// reconnect. Same generation-counter shape as `signout_tx` so a bump that
+    /// lands between loop iterations isn't lost.
+    enable_sync_tx: watch::Sender<u64>,
     /// Current signed-in user's email (decoded from the JWT), stamped onto every
     /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (#199
     /// S6). Empty when signed out.
@@ -113,6 +120,7 @@ impl CloudSyncSvc {
             reason: crate::auth::ReauthReason::NeverAuthenticated,
         });
         let (signout_tx, _) = watch::channel(0u64);
+        let (enable_sync_tx, _) = watch::channel(0u64);
         let (user_email_tx, _) = watch::channel(String::new());
         Self {
             config,
@@ -126,6 +134,7 @@ impl CloudSyncSvc {
             status_tx,
             status_rx,
             signout_tx,
+            enable_sync_tx,
             user_email_tx,
         }
     }
@@ -146,6 +155,7 @@ impl CloudSyncSvc {
             sync_state: self.sync_state.clone(),
             schema: self.config.schema.clone(),
             signout_rx: self.signout_tx.subscribe(),
+            enable_sync_rx: self.enable_sync_tx.subscribe(),
             user_email_tx: self.user_email_tx.clone(),
         }
     }
@@ -170,6 +180,10 @@ pub struct OrchestratorHandles {
     /// the current connection when the user signs out. A fresh subscriber per
     /// `handles()` call.
     pub signout_rx: watch::Receiver<u64>,
+    /// Enable-sync signal: the push sweep selects on `changed()` to run an
+    /// immediate heal pass when the user opts into sync on an already-live
+    /// connection (consent-after-sign-in). A fresh subscriber per `handles()` call.
+    pub enable_sync_rx: watch::Receiver<u64>,
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
     /// onto outgoing events (#199 S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,

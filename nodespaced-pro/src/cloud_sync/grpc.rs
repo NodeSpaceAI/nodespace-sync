@@ -603,13 +603,20 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         _req: Request<EnableSyncRequest>,
     ) -> Result<Response<EnableSyncResponse>, Status> {
         // Opt-in to cloud sync for the active database: flip the DatabaseSettingsNode
-        // `sync_enabled` flag to true — the writer the Pro-sync UI's enable-prompt
-        // variant needs. The first-Pro consent modal calls this before starting the
-        // OAuth sign-in. Idempotent.
+        // `sync_enabled` flag to true — the writer the Pro-sync UI's consent variant
+        // needs. The first-Pro consent modal calls this once the user opts in, after
+        // they have already signed in. Idempotent.
         self.node_service
             .set_sync_enabled(true)
             .await
             .map_err(|e| Status::internal(format!("set sync_enabled: {e}")))?;
+        // Kick the push sweep: because sign-in now precedes consent, the connection
+        // is already live and its connect-time heal ran while sync was still
+        // disabled (a no-op). Signal the orchestrator to sweep now so the existing
+        // local graph uploads immediately instead of waiting for the next local
+        // node-create or reconnect. Dropped harmlessly if no orchestrator is live
+        // (signed out) — the next sign-in's connect-time heal covers it.
+        self.enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
         info!("EnableSync: sync_enabled=true for the active database");
         Ok(Response::new(EnableSyncResponse {}))
     }
