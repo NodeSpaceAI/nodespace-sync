@@ -5,7 +5,7 @@
 //! - `SqliteStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
 //! - `nodespace_core::NodeService` over the store
 //! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`,
-//!   with background embedding generation when the NLP model is present (#180)
+//!   with background embedding generation when the NLP model is present
 //! - gRPC `nodespace.pro.v1.CloudSyncService` via this crate's
 //!   [`cloud_sync::CloudSyncSvc`]
 //!
@@ -50,11 +50,11 @@ use nodespace_core::services::{
 };
 use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
 use nodespace_daemon::services::embeddings_service::EmbeddingReady;
-// #209 (ADR-043): build the base gRPC router from the shared `build_base_router`
+// (ADR-043): build the base gRPC router from the shared `build_base_router`
 // factory — the single source of truth for which community services a NodeSpace
 // daemon registers — then chain the Pro-only CloudSyncService. This replaces the
 // hand-maintained `.add_service()` list that silently drifted from the community
-// daemon (#207's missing Import/Settings/AgentSession/LocalAgent services were
+// daemon (the missing Import/Settings/AgentSession/LocalAgent services were
 // exactly that drift; EmbeddingsService was missing too). Adding a field to
 // `BaseServices` now fails this crate's build until it provides the impl.
 use nodespace_daemon::{
@@ -239,7 +239,7 @@ async fn main() -> Result<()> {
     // without spinning up the daemon. nodespaced-pro is always the Pro edition;
     // the community `nodespaced` returns "community" from the same flag, which is
     // how a Community .pkg's postinstall detects (and warns before overwriting) a
-    // Pro install — and vice-versa (#210).
+    // Pro install — and vice-versa.
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.iter().any(|a| a == "--edition") {
         println!("pro");
@@ -307,13 +307,13 @@ async fn main() -> Result<()> {
 
     let cancel = CancellationToken::new();
 
-    // Embedding generation (#180): mirror the community daemon. A background task
+    // Embedding generation: mirror the community daemon. A background task
     // loads the NLP model (if present) and wires the EmbeddingProcessor so node
     // edits generate root embeddings LOCALLY. Embeddings are never replicated to
     // the cloud (ADR-045); each device regenerates them from synced node content.
     // Absent model → stays disabled (warned, non-fatal).
     let embedding_state: Arc<RwLock<Option<EmbeddingReady>>> = Arc::new(RwLock::new(None));
-    // #207: a separate handle holding just `Arc<NodeEmbeddingService>` once the
+    // A separate handle holding just `Arc<NodeEmbeddingService>` once the
     // model loads — what LocalAgentService and the agent-session GraphContextAssembler
     // consume (None until loaded; both degrade gracefully). Populated by the
     // background load task alongside `embedding_state`, mirroring the community daemon.
@@ -331,7 +331,7 @@ async fn main() -> Result<()> {
         scheduler.clone(),
     );
 
-    // #209: register EmbeddingsService too (the community daemon does; the old
+    // Register EmbeddingsService too (the community daemon does; the old
     // manual Pro wiring omitted it). The service reads from `embedding_state`, so
     // it's registered up front whenever a model file exists and answers once the
     // background load below populates the state. No model file → `None`, and
@@ -420,7 +420,7 @@ async fn main() -> Result<()> {
         nodespace_sync::state::SyncStateManager::load(sync_state_path)
             .context("load sync state")?,
     ));
-    // #96/#123: if the DB was reset/replaced without also clearing this state file,
+    // If the DB was reset/replaced without also clearing this state file,
     // a stale advanced cursor would skip rows the fresh DB never received. Stamp the
     // DB identity (its file creation time) and drop both cursors when it changes —
     // makes "wipe DB + state together" load-bearing instead of conventional.
@@ -448,8 +448,8 @@ async fn main() -> Result<()> {
     );
     let status_tx_for_auto = cloud_sync.status_tx_handle();
 
-    // One-time cleanup of any legacy #154 plaintext session file (superseded by
-    // keychain storage, #199 S2) — runs whichever launch path follows.
+    // One-time cleanup of any legacy plaintext session file (superseded by
+    // keychain storage, S2) — runs whichever launch path follows.
     auth::session::purge_legacy_file(&pro_config.user_id);
 
     // --- Optional auto-signin (dev/test), else resume a persisted session ----
@@ -479,7 +479,7 @@ async fn main() -> Result<()> {
         &auth::keychain::KeychainStore::new(&pro_config.schema),
         &pro_config.user_id,
     ) {
-        // #154 + #199 S3: resume without the pill. Seed the saved refresh token
+        // + S3: resume without the pill. Seed the saved refresh token
         // into the bus (already-expired so the proactive-refresh step mints a fresh
         // JWT on the first tick) and start sync — no sign-in UI. A revoked/expired
         // token simply fails the refresh → falls back to the normal sign-in wait.
@@ -495,12 +495,12 @@ async fn main() -> Result<()> {
         );
     }
 
-    // --- Base community service impls (#209) ------------------------
+    // --- Base community service impls ------------------------
     // Construct the community service impls the shared `build_base_router` factory
     // expects in `BaseServices` (NodeService + Embeddings built above; the rest
     // here). The impls live in the pinned `nodespace-core` rev; the factory owns
     // the actual `.add_service` registration so Pro stays in lock-step with
-    // community (the #207 Unimplemented bug came from hand-maintaining this list).
+    // community (the Unimplemented bug came from hand-maintaining this list).
     let import_svc = ImportServiceImpl::new(node_service.clone());
     let settings_svc = SettingsServiceImpl::with_default_path()
         .map_err(|e| anyhow::anyhow!("init SettingsService: {e}"))?;
@@ -564,10 +564,10 @@ async fn main() -> Result<()> {
         shutdown_signal().await;
         shutdown_cancel.cancel();
     };
-    // #209: all base (community) services come from `build_base_router`; the Pro
+    // All base (community) services come from `build_base_router`; the Pro
     // daemon only chains its own CloudSyncService on top. `BaseServices` is the
     // contract — a new community service added to it breaks this build until wired,
-    // so Pro can no longer silently fall behind community (the #207 bug class).
+    // so Pro can no longer silently fall behind community (the bug class).
     let base_services = BaseServices {
         node_service: node_service_grpc,
         agent_session,
@@ -613,7 +613,7 @@ async fn main() -> Result<()> {
             .context("tonic server")?;
     }
 
-    // Release the GPU/NLP context before exit (#180), mirroring the community
+    // Release the GPU/NLP context before exit, mirroring the community
     // daemon's drain protocol: drop the processor task first, then the engine.
     drain_gpu(embedding_state).await;
 
@@ -629,7 +629,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Resolve the NLP model path without loading it (#180). `NODESPACED_MODEL_PATH`
+/// Resolve the NLP model path without loading it. `NODESPACED_MODEL_PATH`
 /// overrides the default `~/.nodespace/models/nomic-embed-text-v1.5.Q8_0.gguf`.
 /// Returns `None` (semantic search disabled) when the file is absent.
 fn resolve_model_path() -> Option<PathBuf> {
@@ -649,7 +649,7 @@ fn resolve_model_path() -> Option<PathBuf> {
     Some(p)
 }
 
-/// Background task (#180): load the NLP model and wire the `EmbeddingProcessor`
+/// Background task: load the NLP model and wire the `EmbeddingProcessor`
 /// so node edits generate root embeddings locally. Non-fatal — logs and leaves
 /// `state` `None` if anything fails, so the daemon keeps working without
 /// generation.
@@ -658,7 +658,7 @@ async fn load_embedding_model_bg(
     store: Arc<SqliteStore>,
     node_service: Arc<CoreNodeService>,
     state: Arc<RwLock<Option<EmbeddingReady>>>,
-    // #207: also publish the bare embedding-service handle for LocalAgentService +
+    // Also publish the bare embedding-service handle for LocalAgentService +
     // the agent-session GraphContextAssembler, mirroring the community daemon.
     svc_state: Arc<RwLock<Option<Arc<NodeEmbeddingService>>>>,
     scheduler: Arc<EmbeddingScheduler>,
@@ -727,7 +727,7 @@ async fn load_embedding_model_bg(
     node_service.set_embedding_waker(processor.waker());
     processor.wake();
 
-    // #207: publish the bare service handle for LocalAgent / agent-session context
+    // Publish the bare service handle for LocalAgent / agent-session context
     // assembly (clone before `embedding_service` moves into EmbeddingReady).
     *svc_state.write().await = Some(embedding_service.clone());
     *state.write().await = Some(EmbeddingReady {
@@ -737,7 +737,7 @@ async fn load_embedding_model_bg(
     info!("Embedding model loaded — local generation active");
 }
 
-/// GPU drain (#180): drop the processor (shuts down its background task), then
+/// GPU drain: drop the processor (shuts down its background task), then
 /// release the NLP engine's GPU context. No-op if generation never came up.
 async fn drain_gpu(state: Arc<RwLock<Option<EmbeddingReady>>>) {
     if let Some(ready) = state.write().await.take() {

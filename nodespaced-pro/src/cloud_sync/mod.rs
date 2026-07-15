@@ -86,7 +86,7 @@ pub struct CloudSyncSvc {
     status_rx: watch::Receiver<SyncStatusEvent>,
     /// Bumped by `SignOut` to tear down the live connection: the orchestrator
     /// loop selects on a subscriber of this and returns to its no-token path
-    /// (#199 S6). A generation counter (not a `Notify`) so a sign-out that
+    /// (S6). A generation counter (not a `Notify`) so a sign-out that
     /// lands between iterations can't leave a stray permit that would drop a
     /// later fresh session.
     signout_tx: watch::Sender<u64>,
@@ -98,8 +98,8 @@ pub struct CloudSyncSvc {
     /// lands between loop iterations isn't lost.
     enable_sync_tx: watch::Sender<u64>,
     /// Current signed-in user's email (decoded from the JWT), stamped onto every
-    /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (#199
-    /// S6). Empty when signed out.
+    /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (S6).
+    /// Empty when signed out.
     user_email_tx: watch::Sender<String>,
 }
 
@@ -172,11 +172,11 @@ pub struct OrchestratorHandles {
     /// reads and advances.
     pub sync_state: Arc<Mutex<SyncStateManager>>,
     /// Tenant schema — scopes the keychain session item so two tenants on one
-    /// machine don't collide (#199 S2). Lets `persist_session` build the
+    /// machine don't collide (S2). Lets `persist_session` build the
     /// tenant-scoped `KeychainStore` without threading config through the refresh
     /// loop.
     pub schema: String,
-    /// Sign-out signal (#199 S6): the loop selects on `changed()` to tear down
+    /// Sign-out signal (S6): the loop selects on `changed` to tear down
     /// the current connection when the user signs out. A fresh subscriber per
     /// `handles()` call.
     pub signout_rx: watch::Receiver<u64>,
@@ -185,7 +185,7 @@ pub struct OrchestratorHandles {
     /// connection (consent-after-sign-in). A fresh subscriber per `handles()` call.
     pub enable_sync_rx: watch::Receiver<u64>,
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
-    /// onto outgoing events (#199 S6). The loop sets it on each connect.
+    /// onto outgoing events (S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,
 }
 
@@ -215,7 +215,7 @@ impl OrchestratorHandles {
     }
 
     /// Persist the current session — the rotating refresh token + worker URL —
-    /// so the daemon resumes without a new sign-in after a restart (#154).
+    /// so the daemon resumes without a new sign-in after a restart.
     /// Best-effort: called after sign-in and after each successful refresh (the
     /// refresh token rotates, so the latest must be saved). Does nothing without
     /// a refresh token.

@@ -1,5 +1,5 @@
 //! Bulk-push primitives for the Core→Pro migration (T16, epic
-//! NodeSpaceAI/nodespace-sync#88).
+//! NodeSpaceAI).
 //!
 //! Replaces the old SurrealDB `access_tags` stamping: under ADR-036, Postgres RLS
 //! and `member_of` edges replace Stamped ACL, so migrating a community user to Pro
@@ -18,10 +18,10 @@ use crate::push::supabase::edge_id;
 
 /// Whether a local node id can be migrated to the cloud `nodes` table.
 ///
-/// Now that `nodes.id` is `TEXT` (ADR-037 / #119), every node with a non-empty id
+/// Now that `nodes.id` is `TEXT` (ADR-037), every node with a non-empty id
 /// is migratable: date pages (`YYYY-MM-DD`), core-schema slugs (`ai-chat`), and
 /// UUIDs all round-trip natively. The old UUID-only gate stranded every date
-/// page's daily notes on Core→Pro upgrade — exactly the content #119 makes
+/// page's daily notes on Core→Pro upgrade — exactly the content makes
 /// representable in cloud — so it's removed. An empty id is the only non-pushable
 /// case (the cloud PK is `NOT NULL` and the daemon always supplies the real id).
 pub fn is_migratable_id(id: &str) -> bool {
@@ -147,7 +147,7 @@ mod tests {
     fn any_non_empty_id_is_migratable() {
         assert!(is_migratable_id("c0000000-0000-0000-0000-000000000001"));
         assert!(is_migratable_id(&uuid::Uuid::new_v4().to_string()));
-        // TEXT cloud ids (#119): date pages + core-schema slugs now migrate too —
+        // TEXT cloud ids: date pages + core-schema slugs now migrate too —
         // the daily-notes backfill gap is closed.
         assert!(is_migratable_id("ai-chat"));
         assert!(is_migratable_id("2026-06-05"));

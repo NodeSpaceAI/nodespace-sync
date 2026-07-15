@@ -36,7 +36,7 @@ pub struct SyncStateData {
     /// only advances — `set_sync_cursor` enforces this invariant.
     pub last_sync_cursor: Option<u64>,
 
-    /// Cursor for the `relationships` reconciliation sweep (T10, #96).
+    /// Cursor for the `relationships` reconciliation sweep (T10).
     ///
     /// Separate from `last_sync_cursor` because the node and relationship streams
     /// have independent `sync_seq` sequences — the node cursor advancing past a
@@ -47,7 +47,7 @@ pub struct SyncStateData {
     /// than skipped. `None` ⇒ from the beginning (a fresh/wiped daemon re-pulls all
     /// edges). Paired with `db_epoch` below, which resets both cursors if the DB is
     /// reset without the state. Replaces the interim "sweep all edges from 0 every
-    /// reconnect" from #123.
+    /// reconnect" approach.
     #[serde(default)]
     pub last_rel_cursor: Option<u64>,
 
@@ -72,17 +72,17 @@ pub struct SyncStateData {
     /// Identity of the local DB this state tracks (the DB file's creation stamp).
     /// If the DB is reset/replaced without also clearing this state file, the
     /// cursors above would skip re-pulling rows the fresh DB never received (the
-    /// #123 orphaned-edge shape). `reset_cursors_if_db_changed` clears both cursors
+    /// orphaned-edge shape). `reset_cursors_if_db_changed` clears both cursors
     /// when this changes, making the "wipe DB + state together" invariant
     /// load-bearing rather than a convention the harness happens to follow.
     #[serde(default)]
     pub db_epoch: Option<String>,
 
-    /// This device's bound PersonNode id (#125). Recorded **locally** when the
+    /// This device's bound PersonNode id. Recorded **locally** when the
     /// daemon binds the local PersonNode to its Supabase identity, so the actor
     /// is identifiable across restarts without writing the (private) `supabase_uid`
     /// into the PersonNode's replicated `properties` — a person node in an open
-    /// collection is readable by any tenant user (cloud#23), so the uid must not
+    /// collection is readable by any tenant user, so the uid must not
     /// ride along there. The authoritative person↔uid mapping lives server-side in
     /// `auth_identities`; this is just the local "which person is me" pointer.
     #[serde(default)]
@@ -159,7 +159,7 @@ impl SyncStateManager {
         }
     }
 
-    /// Return the last recorded `relationships` sweep cursor, if any (T10, #96).
+    /// Return the last recorded `relationships` sweep cursor, if any (T10).
     pub fn last_rel_cursor(&self) -> Option<u64> {
         self.state.last_rel_cursor
     }
@@ -174,7 +174,7 @@ impl SyncStateManager {
 
     /// Clear both sync cursors when the underlying DB has changed identity (was
     /// reset or replaced), so a stale advanced cursor can't skip rows the fresh DB
-    /// never received (#96/#123). `db_epoch` is a stable per-DB stamp (the DB
+    /// never received. `db_epoch` is a stable per-DB stamp (the DB
     /// file's creation time). Returns `true` only when it actually dropped advanced
     /// cursors (worth logging); the first run (no prior epoch) records the epoch
     /// without a meaningful reset. Caller persists via `save`.
@@ -189,7 +189,7 @@ impl SyncStateManager {
         dropped
     }
 
-    /// This device's bound PersonNode id, if the identity bind has completed (#125).
+    /// This device's bound PersonNode id, if the identity bind has completed.
     pub fn bound_person_id(&self) -> Option<&str> {
         self.state.bound_person_id.as_deref()
     }
@@ -209,8 +209,8 @@ impl SyncStateManager {
     }
 
     /// Clear the bound PersonNode id (and its uid), returning the device to the
-    /// un-provisioned identity state (#199 S1 invariant 3 — complete sign-out, and
-    /// the #248 stale-session re-evaluation). Without this a later sign-in by a
+    /// un-provisioned identity state (S1 invariant 3 — complete sign-out, and
+    /// the stale-session re-evaluation). Without this a later sign-in by a
     /// *different* user would be short-circuited by `ensure_identity_bound`'s
     /// `bound_person_id().is_some()` guard and the device would stay identified as
     /// the previous user's PersonNode. Caller persists via `save`.

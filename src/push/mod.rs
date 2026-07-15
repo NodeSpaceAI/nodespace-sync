@@ -1,5 +1,5 @@
-//! Push path — local → cloud (Supabase backend, epic
-//! NodeSpaceAI/nodespace-sync#88, ADR-036).
+//! Push path — local → cloud (Supabase backend,
+//! ADR-036).
 //!
 //! - [`postgrest`] — the PostgREST writer: OCC node writes, atomic
 //!   node+`member_of` insert, relationship edges, and the silent-RLS-rejection

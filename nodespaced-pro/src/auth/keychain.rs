@@ -1,6 +1,6 @@
-//! OS keychain-backed secret storage for the Pro session (epic #199 S2).
+//! OS keychain-backed secret storage for the Pro session (S2).
 //!
-//! Replaces the `0600`-file credential-at-rest (#154): the rotating refresh token
+//! Replaces the `0600`-file credential-at-rest: the rotating refresh token
 //! now lives in the macOS keychain, never on disk and never in the libsql DB —
 //! the S1 identity-model invariant (`docs/auto-signin-identity-model.md`).
 //!

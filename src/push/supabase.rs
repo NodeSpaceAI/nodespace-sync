@@ -1,7 +1,7 @@
 //! Supabase push-path consumer — local domain events → PostgREST writes.
 //!
-//! The push analogue of [`crate::pull::supabase`] (epic
-//! NodeSpaceAI/nodespace-sync#88, ADR-036). Replaces the SurrealDB
+//! The push analogue of [`crate::pull::supabase`] (ADR-036).
+//! Replaces the SurrealDB
 //! [`super::event_consumer::EventConsumer`] for the Supabase backend: it
 //! subscribes to `nodespace-core`'s [`EventEnvelope`] broadcast, filters echoes
 //! (L1 origin tag + L2 version cache), resolves each node event to a
@@ -48,10 +48,10 @@ use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
 ///
 /// `modified_at` is the true-LWW tie-break key and `parent_id` drives
-/// structural-conflict detection (#114) — both are real values threaded from the
+/// structural-conflict detection — both are real values threaded from the
 /// local node (push side) and the cloud probe (`probe_node`). For the cloud side,
 /// callers should prefer a [`CloudTimeCache`] hit (the Postgres commit timestamp,
-/// immune to the writer's own clock skew, #257) and only fall back to the
+/// immune to the writer's own clock skew) and only fall back to the
 /// replicated `modified_at` column when no Realtime event has been observed for
 /// the node yet. `content` is unused by `detect`/`resolve` so it stays empty;
 /// `is_deleted` is always `false` here — a cloud hard-delete surfaces as a
@@ -73,7 +73,7 @@ fn conflict_info(
     }
 }
 
-/// The authoritative cloud time for the LWW tie-break (#257): a [`CloudTimeCache`]
+/// The authoritative cloud time for the LWW tie-break: a [`CloudTimeCache`]
 /// hit (the Postgres commit timestamp, server-assigned and therefore immune to
 /// either writer's own clock skew) wins over `fallback_modified_at` — the
 /// replicated `modified_at` probed from the row, i.e. the writer's own local
@@ -107,7 +107,7 @@ pub struct PushNode {
     /// Version being written — the L2 echo key and the OCC `new_version`.
     pub version: i64,
     /// Local `modified_at` — the true-LWW tie-break key when a push hits an OCC
-    /// conflict (#114). Compared against the cloud row's `modified_at`.
+    /// conflict. Compared against the cloud row's `modified_at`.
     pub local_modified_at: DateTime<Utc>,
     /// Local parent node id (its `has_child` parent), for structural-conflict
     /// detection. `None` for a root / unparented node.
@@ -123,10 +123,10 @@ const EDGE_ID_NAMESPACE: uuid::Uuid =
 /// a schema UNIQUE constraint: the same logical edge always maps to the same PK,
 /// so a re-push / retry / lag-replay collides on the primary key (handled as a
 /// no-op by [`PostgrestWriter::insert_relationship`]) instead of inserting a
-/// duplicate row (#105).
+/// duplicate row.
 ///
 /// This id is the **canonical key for the edge in both directions**: when
-/// relationship deletes are wired (the #105 follow-up), the `DELETE ?id=eq.<id>`
+/// relationship deletes are wired (the follow-up), the `DELETE ?id=eq.<id>`
 /// MUST recompute `edge_id(in, out, type)` with the identical inputs, or it won't
 /// find the row to remove.
 pub(crate) fn edge_id(in_node: &str, out_node: &str, relationship_type: &str) -> String {
@@ -141,18 +141,18 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
     match rel.relationship_type.as_str() {
         // has_child: in_node = parent (from_id), out_node = child (to_id) — the
         // direction the recursive RLS access walk expects. The id is derived
-        // deterministically so re-pushes are idempotent (#105).
+        // deterministically so re-pushes are idempotent.
         "has_child" => {
             // TEXT id columns round-trip natively — symbolic endpoints (date-page
             // parent `2026-06-08`, core-schema slugs) sit in `in_node`/`out_node`
-            // verbatim, no mapping layer (ADR-037 / #119). The edge `id` is still a
+            // verbatim, no mapping layer (ADR-037). The edge `id` is still a
             // deterministic UUIDv5 of the endpoints (relationships.id stays UUID),
             // so both daemons derive the same edge id and converge.
             let in_node = strip_thing(&rel.from_id).to_string();
             let out_node = strip_thing(&rel.to_id).to_string();
             // Carry the sibling `order` (fractional index) so the receiver can place
-            // the child in the same position instead of appending at the end (epic
-            // #162 / S2). The core event's properties hold `{"order": <f64>}` for
+            // the child in the same position instead of appending at the end (S2).
+            // The core event's properties hold `{"order": <f64>}` for
             // has_child; project just that key so unrelated fields don't leak into
             // the cloud row. Absent order (legacy/edge cases) → empty object, and the
             // pull side falls back to append-at-end.
@@ -180,7 +180,7 @@ fn strip_thing(thing: &str) -> &str {
     thing.split_once(':').map(|(_, key)| key).unwrap_or(thing)
 }
 
-/// Record a successful live push in sync state (#214) so the connect-heal sweep's
+/// Record a successful live push in sync state so the connect-heal sweep's
 /// `find_unsynced_nodes` skips this node. In-memory only — no per-push file write
 /// (that would defeat the optimization); the existing save points (cursor advance,
 /// etc.) persist it opportunistically. A negative `cloud_version` (never expected
@@ -279,7 +279,7 @@ fn coalesce_push_batch(batch: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
 pub struct SupabasePushConsumer<F, Fut> {
     rx: broadcast::Receiver<EventEnvelope>,
     echo: Arc<EchoGuard>,
-    /// Server commit-timestamp cache (#257), authoritative over the replicated
+    /// Server commit-timestamp cache, authoritative over the replicated
     /// client `modified_at` for the LWW tie-break — see `resolve_update_conflict`.
     cloud_time: Arc<CloudTimeCache>,
     writer: PostgrestWriter,
@@ -290,7 +290,7 @@ pub struct SupabasePushConsumer<F, Fut> {
     token_rx: watch::Receiver<String>,
     fetch: F,
     cancel: CancellationToken,
-    /// Sync-state bookkeeping (#214). On a successful live push, record
+    /// Sync-state bookkeeping. On a successful live push, record
     /// `mark_synced(node_id, cloud_version)` so the connect-heal sweep's
     /// `find_unsynced_nodes` agrees with what the live path already pushed —
     /// otherwise every reconnect re-probes the whole migratable graph via INSERT
@@ -331,7 +331,7 @@ where
         }
     }
 
-    /// Record a successful live push in sync state (#214) so the connect-heal
+    /// Record a successful live push in sync state so the connect-heal
     /// sweep treats this node as already synced. Delegates to [`record_pushed`].
     async fn mark_pushed(&self, node_id: &str, cloud_version: i64) {
         record_pushed(&self.sync_state, node_id, cloud_version).await;
@@ -645,7 +645,7 @@ where
                 // update_node carries content/properties/version/modified_at only;
                 // for a `StructuralAndContent` win the local *move* (a changed
                 // has_child parent) must be re-propagated separately — see
-                // `repush_parent_move` below (#120).
+                // `repush_parent_move` below.
                 let target = target_version as i64;
                 match self
                     .writer
@@ -655,7 +655,7 @@ where
                     Ok(WriteOutcome::Applied { cloud_version }) => {
                         debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)");
                         self.mark_pushed(id, cloud_version).await;
-                        // #120: the content patch landed; now move the has_child
+                        // The content patch landed; now move the has_child
                         // edge if the local parent differs from cloud's.
                         self.repush_parent_move(
                             id,
@@ -677,7 +677,7 @@ where
         }
     }
 
-    /// #120: re-propagate a structural move after an LWW content win. The content
+    /// Re-propagate a structural move after an LWW content win. The content
     /// `update_node` carries no edge change, so when the local parent differs from
     /// cloud's we move the `has_child` edge too: insert the new parent edge first
     /// (the node is never parentless mid-move), then delete the stale one. Both
@@ -710,7 +710,7 @@ where
                     "supabase push: moved has_child edge to new parent (#120)"
                 ),
                 // NotApplied = the new-parent edge was RLS-rejected (42501) or an OCC
-                // miss — 0 rows written. Under open-default (cloud#23) moving a node
+                // miss — 0 rows written. Under open-default moving a node
                 // under a restricted collection the actor can't write lands here. Do
                 // NOT delete the old edge, or the node is stranded parentless.
                 Ok(WriteOutcome::NotApplied) => {
@@ -782,7 +782,7 @@ where
     }
 
     /// Delete a has_child edge in the cloud when a node is unparented to root or
-    /// reparented (epic #162 / S4). The edge `id` is a deterministic UUIDv5 of its
+    /// reparented (S4). The edge `id` is a deterministic UUIDv5 of its
     /// endpoints, so we can correlate it from the event's from_id/to_id without a
     /// server-assigned id — which is why this can now be wired (the old "can't
     /// correlate" blocker doesn't apply to has_child). Only has_child is pushed
@@ -891,7 +891,7 @@ mod tests {
             .collect()
     }
 
-    /// #256: a rapid-edit burst on one node collapses to a single latest-state push.
+    /// A rapid-edit burst on one node collapses to a single latest-state push.
     #[test]
     fn coalesce_collapses_same_node_upsert_burst_to_one() {
         let out = coalesce_push_batch(vec![
@@ -905,7 +905,7 @@ mod tests {
         assert_eq!(node_event_target(&out[0].event), Some("x"));
     }
 
-    /// #256: distinct nodes are not blocked by each other's coalescing; each keeps
+    /// Distinct nodes are not blocked by each other's coalescing; each keeps
     /// its own (last) push and relative order is preserved.
     #[test]
     fn coalesce_keeps_distinct_nodes_independent() {
@@ -917,7 +917,7 @@ mod tests {
         );
     }
 
-    /// #256: an update burst followed by a delete collapses to just the delete —
+    /// An update burst followed by a delete collapses to just the delete —
     /// the intermediate upserts are moot once the node is removed.
     #[test]
     fn coalesce_update_burst_then_delete_is_just_the_delete() {
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(shape(out), vec![("x".into(), false)]);
     }
 
-    /// #256: delete-then-recreate must keep BOTH, in order — coalescing to the last
+    /// Delete-then-recreate must keep BOTH, in order — coalescing to the last
     /// upsert must not reorder it ahead of the delete.
     #[test]
     fn coalesce_delete_then_recreate_preserves_order() {
@@ -937,14 +937,14 @@ mod tests {
         );
     }
 
-    /// #256: empty and singleton batches pass through unchanged (fast path).
+    /// Empty and singleton batches pass through unchanged (fast path).
     #[test]
     fn coalesce_noop_for_empty_and_singleton() {
         assert!(coalesce_push_batch(vec![]).is_empty());
         assert_eq!(coalesce_push_batch(vec![env_upsert("x")]).len(), 1);
     }
 
-    /// #214: a successful live push records `mark_synced`, so the connect-heal
+    /// A successful live push records `mark_synced`, so the connect-heal
     /// sweep's `find_unsynced_nodes` no longer treats the node as unsynced —
     /// which is what stops every reconnect from re-probing the whole graph.
     #[tokio::test]
@@ -982,7 +982,7 @@ mod tests {
         DateTime::from_timestamp(secs, 0).expect("valid ts")
     }
 
-    /// #252: the absent-cloud-row branch must tell a never-synced (create-race)
+    /// The absent-cloud-row branch must tell a never-synced (create-race)
     /// node apart from one that landed a confirmed push and was later
     /// hard-deleted in the cloud — only the latter should skip the re-insert.
     #[test]
@@ -1003,7 +1003,7 @@ mod tests {
         assert!(node_has_prior_sync(Some(&synced)));
     }
 
-    /// #252: `previously_synced` reads the same signal through the real
+    /// `previously_synced` reads the same signal through the real
     /// `SyncStateManager`/`mark_synced` path (not just the constructed struct
     /// above), and a `None` state handle (tests / no-state session) degrades to
     /// "not previously synced" — the pre-existing re-insert behavior.
@@ -1062,7 +1062,7 @@ mod tests {
             ResolutionOutcome::NoConflict
         );
 
-        // ADR-042 / #193: a soft-delete tombstone on cloud (is_deleted = true)
+        // ADR-042 /: a soft-delete tombstone on cloud (is_deleted = true)
         // beats a concurrent local edit — DeleteConflict → cloud-delete wins, so
         // the local edit is NOT re-pushed (no resurrect), only preserved.
         let local_edit = conflict_info("n1", 2, ts(2000), false, None);
@@ -1073,7 +1073,7 @@ mod tests {
         ));
     }
 
-    /// #257: a [`CloudTimeCache`] hit overrides the probed `modified_at` for the
+    /// A [`CloudTimeCache`] hit overrides the probed `modified_at` for the
     /// LWW comparison; a miss falls back to it unchanged.
     #[test]
     fn authoritative_cloud_time_prefers_cache_over_probed_value() {
@@ -1093,7 +1093,7 @@ mod tests {
         assert_eq!(authoritative_cloud_time(&cache, "n2", probed), probed);
     }
 
-    /// Acceptance criterion (#257): two writers with skewed wall clocks edit the
+    /// Acceptance criterion: two writers with skewed wall clocks edit the
     /// same node. Device A's clock runs fast (its `modified_at` claims it wrote
     /// *after* B), but B's edit actually reached the server later, so the
     /// Postgres commit timestamp observed via Realtime for B's write is the newer
@@ -1150,7 +1150,7 @@ mod tests {
         assert_eq!(edge["in_node"], p);
         assert_eq!(edge["out_node"], c);
         assert_eq!(edge["relationship_type"], "has_child");
-        // #105: the edge carries a deterministic id so re-pushes are idempotent.
+        // The edge carries a deterministic id so re-pushes are idempotent.
         assert_eq!(edge["id"], edge_id(p, c, "has_child"));
         assert!(edge["properties"].as_object().unwrap().is_empty());
     }
@@ -1159,7 +1159,7 @@ mod tests {
     fn has_child_with_symbolic_parent_passes_through_as_text() {
         // A child typed on a date page: parent id `2026-06-08` (symbolic) now sits
         // in the TEXT `in_node` column verbatim — no mapping, no `__sym_*` markers
-        // (ADR-037 / #119). The edge id is still a deterministic UUIDv5 of the
+        // (ADR-037). The edge id is still a deterministic UUIDv5 of the
         // endpoints, so both daemons agree.
         let child = "22222222-2222-4222-8222-222222222222";
         let edge = pushable_edge_row(&rel(

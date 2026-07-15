@@ -1,9 +1,9 @@
-//! Auth module — PKCE flow + token lifecycle (#11 + #57).
+//! Auth module — PKCE flow + token lifecycle.
 //!
 //! ## Layering
 //!
 //! - [`pkce`] — one-shot OAuth PKCE flow. Produces a [`token::TokenEntry`]
-//!   when the user signs in. Same primitives as the original #11 ship.
+//!   when the user signs in. Same primitives as the original ship.
 //! - [`token`] — in-memory holder for the current JWT, its expiry, and
 //!   (optionally) a refresh token. Single source of truth for the
 //!   reauth path; the Supabase push/pull paths read the acting JWT from
@@ -19,21 +19,21 @@
 //!   one network round-trip. (An on-demand `refresh_now` variant
 //!   that always attempts will be added when the orchestrator's
 //!   reconnect loop needs the "retry after seeing auth error"
-//!   shape — #57.)
+//!   shape.)
 //!
 //! - [`keychain`] — OS keychain-backed secret storage for the rotating
-//!   refresh token (#199 S2). [`session`] persists/loads the token here
+//!   refresh token (S2). [`session`] persists/loads the token here
 //!   instead of a `0600` file, so no credential ever touches disk or the
 //!   DB. Dependency-injected ([`keychain::SecretStore`]) so tests use an
 //!   in-memory store and never touch the real keychain.
 //!
 //! ## What's deferred
 //!
-//! - **Proactive scheduler task** (#11's "wake T-3min before expiry").
+//! - **Proactive scheduler task** ("wake T-3min before expiry").
 //!   The primitive is here; the loop that calls it isn't, because
-//!   that loop *is* the reconnect loop from #57. Same code path —
+//!   that loop *is* the reconnect loop. Same code path —
 //!   reconnect tick → `refresh_if_due` → continue / Hold. Wiring
-//!   lands in #57.
+//!   lands with the reconnect loop.
 //! - **Worker-side refresh-token issuance.** The current Worker
 //!   `/token` happy-path doesn't return a `refresh_token` (verified
 //!   in `pkce::TokenResponse` — only `access_token` is decoded). The

@@ -1,7 +1,7 @@
 //! PostgREST push-path writer for the Supabase backend.
 //!
 //! Replaces the SurrealDB-SDK [`super::cloud_writer`] for the Supabase migration
-//! (epic NodeSpaceAI/nodespace-sync#88, ADR-036). All cloud writes go through
+//! (ADR-036). All cloud writes go through
 //! Supabase's PostgREST endpoint (`/rest/v1`), authenticated as the end user
 //! (JWT) so Postgres RLS gates every write server-side.
 //!
@@ -118,7 +118,7 @@ pub fn rpc_url(base_url: &str, function: &str) -> String {
 /// write to land.
 ///
 /// The `is_deleted=false` term makes resurrection protection *enforced* rather
-/// than implicit: a soft delete (#193) does not bump `version`, so an OCC keyed
+/// than implicit: a soft delete does not bump `version`, so an OCC keyed
 /// on `id`+`version` alone would still match a tombstoned row and write live
 /// content + a bumped version into it. Excluding tombstones means an update onto
 /// a deleted row affects zero rows → `NotApplied` → the caller routes to the
@@ -183,7 +183,7 @@ pub fn is_unique_violation(status: u16, body: &str) -> bool {
 
 /// Classify a relationship-edge INSERT. Like [`classify_insert`], but a unique /
 /// PK violation (`23505`) is **idempotent success**: the edge has a deterministic
-/// id (#105), so a duplicate insert means the edge already exists — `Applied`,
+/// id, so a duplicate insert means the edge already exists — `Applied`,
 /// not an error.
 pub fn classify_edge_insert(status: u16, body: &str) -> Result<WriteOutcome> {
     if is_unique_violation(status, body) {
@@ -315,7 +315,7 @@ impl PostgrestWriter {
     /// no OCC/version guard — delete-wins is the ADR-026 LWW tie-break, so a
     /// delete deliberately beats a racing concurrent update.
     pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
-        // Delete-wins via SOFT delete (ADR-042 / #193): set the tombstone instead
+        // Delete-wins via SOFT delete (ADR-042): set the tombstone instead
         // of removing the row, so the delete replicates through Realtime AND the
         // upsert-only reconnect catch-up (a hard DELETE is invisible to a
         // `sync_seq > cursor` select, so an offline/concurrently-editing peer would
@@ -418,8 +418,8 @@ impl PostgrestWriter {
     /// The edge `id` is a deterministic UUIDv5 of its endpoints, so a re-pushed edge
     /// hits the same PK row. A plain INSERT then 23505-conflicts and the existing
     /// row is left untouched — which silently drops a **reorder** (a has_child whose
-    /// only change is `properties.order`), since the row already exists (epic #162 /
-    /// S2). `merge-duplicates` turns the conflict into an UPDATE so the new order
+    /// only change is `properties.order`), since the row already exists (S2).
+    /// `merge-duplicates` turns the conflict into an UPDATE so the new order
     /// lands. INSERT of a brand-new edge is unaffected.
     pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
         let resp = self
@@ -461,8 +461,8 @@ impl PostgrestWriter {
     }
 
     /// Probe the live cloud state of a node for OCC conflict resolution (RLS-gated,
-    /// as the acting user): its `version` + `modified_at` (the true-LWW tie-break,
-    /// #114) and its parent — the `in_node` of its incoming `has_child` edge — for
+    /// as the acting user): its `version` + `modified_at` (the true-LWW tie-break)
+    /// and its parent — the `in_node` of its incoming `has_child` edge — for
     /// structural-conflict detection. `Ok(None)` ⇒ the row is absent (hard-deleted
     /// on cloud, or RLS-hidden — the `nodes` table has no soft-delete column). Used
     /// to disambiguate a `NotApplied` UPDATE (T8).
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn edge_insert_treats_unique_violation_as_idempotent() {
-        // #105: a deterministic-id edge re-insert (23505) is idempotent success,
+        // A deterministic-id edge re-insert (23505) is idempotent success,
         // unlike the node path which faults.
         assert!(matches!(
             classify_edge_insert(409, r#"{"code":"23505","message":"dup key"}"#).unwrap(),

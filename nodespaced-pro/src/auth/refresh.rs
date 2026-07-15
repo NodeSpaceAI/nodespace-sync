@@ -1,4 +1,4 @@
-//! Refresh primitive — the surface #57 swaps into
+//! Refresh primitive — the surface swaps into
 //! `ReconnectFlow::reauth`.
 //!
 //! [`refresh_if_due`] is the only entry point today: proactive,
@@ -7,7 +7,7 @@
 //! actually refreshed. Safe to call on every reconnect tick — cheap
 //! when no-op. An on-demand `refresh_now` variant that always
 //! attempts will be added when the reconnect loop needs the "retry
-//! after seeing auth error" shape (#57).
+//! after seeing auth error" shape.
 //!
 //! Serialized through the shared `refresh_lock: Arc<Mutex<()>>` so
 //! two concurrent attempts collapse into one round-trip — the
@@ -35,7 +35,7 @@ use tracing::{debug, info, warn};
 use crate::auth::state::{AuthState, ReauthReason};
 use crate::auth::token::{TokenEntry, TokenStore};
 
-/// Defaults match #11's spec: proactive threshold at T-3min before
+/// Defaults match's spec: proactive threshold at T-3min before
 /// expiry, request timeout 15s (same as the initial `/token`
 /// exchange in `pkce.rs`).
 #[derive(Debug, Clone)]
@@ -406,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_defaults_match_spec() {
-        // #11 spec: T-3min proactive threshold; 15s request timeout
+        // Spec: T-3min proactive threshold; 15s request timeout
         // (matching the initial /token exchange).
         let config = RefreshConfig::new("http://example.invalid");
         assert_eq!(config.proactive_threshold, Duration::minutes(3));
@@ -600,7 +600,7 @@ mod tests {
         spawn_token_server("401 Unauthorized", b"{\"error\":\"invalid_grant\"}").await
     }
 
-    /// Concurrent-refresh test (#68). N concurrent `refresh_if_due`
+    /// Concurrent-refresh test. N concurrent `refresh_if_due`
     /// calls against the same `TokenStore` + `RefreshGate` must
     /// collapse to a **single** network round-trip via the
     /// lock-then-recheck shape in `do_refresh`.

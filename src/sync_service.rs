@@ -2,7 +2,7 @@
 //! consumers via a `tokio::sync::watch` channel.
 //!
 //! The orchestrator itself is [`crate::supabase_sync::SupabaseSyncService`]
-//! (epic NodeSpaceAI/nodespace-sync#88, ADR-036). This module is just the shared
+//! (ADR-036). This module is just the shared
 //! status enum — the SurrealDB `CloudSyncService` it used to host was removed
 //! with the rest of the SurrealDB sync transport in T6.
 

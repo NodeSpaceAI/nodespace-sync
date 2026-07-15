@@ -24,7 +24,7 @@ use tracing::{debug, error, info, warn};
 /// dropped with a warning rather than growing without limit.
 const MAX_PENDING_EDGES: usize = 50_000;
 
-/// Apply-side cache for has_child edges seen on pull (epic #162).
+/// Apply-side cache for has_child edges seen on pull.
 #[derive(Default)]
 pub struct EdgeCache {
     /// Cloud `order` (fractional sibling index) keyed by `(parent, child)` (S2).
@@ -34,7 +34,7 @@ pub struct EdgeCache {
     /// sibling whose cloud order is the greatest one below it, reproducing the
     /// sender's sibling order.
     order: HashMap<(String, String), f64>,
-    /// Deterministic cloud edge `id` → `(parent, child)` (S4 / #105). Supabase
+    /// Deterministic cloud edge `id` → `(parent, child)` (S4). Supabase
     /// Realtime delivers only the PK on DELETE (REPLICA IDENTITY FULL is not
     /// reflected in its payload), so a relationship DELETE can't carry endpoints —
     /// this resolves the id (recorded on every upsert) back to them.
@@ -45,7 +45,7 @@ pub struct EdgeCache {
 /// before it matters.
 pub type OrderCache = Arc<Mutex<EdgeCache>>;
 
-/// Per-user **local-only** recovered-items log (core#1303 population). When a
+/// Per-user **local-only** recovered-items log. When a
 /// conflict-loss is about to overwrite a genuine local edit on apply, the superseded
 /// content is snapshotted here — one JSON object per line. It stays on THIS device
 /// (never synced — collaborators must not see another user's superseded edit); a
@@ -117,7 +117,7 @@ pub struct DaemonApply {
     /// that never appears here). Buffered as `(child, parent)` and retried when
     /// the missing node lands. Replaces the never-implemented T10 sweep.
     pub pending_edges: Arc<Mutex<Vec<(String, String)>>>,
-    /// Authoritative cloud sibling order for has_child edges (epic #162 / S2).
+    /// Authoritative cloud sibling order for has_child edges (S2).
     pub order_cache: OrderCache,
 }
 
@@ -153,7 +153,7 @@ impl ApplySupabase for DaemonApply {
 }
 
 /// Does this change carry a node deletion (a soft-delete tombstone upsert or a
-/// hard `nodes` DELETE)? Used by the from-0 *gained* replay (#202) to skip
+/// hard `nodes` DELETE)? Used by the from-0 *gained* replay to skip
 /// deletes: that path is additive and RLS-wide, and `apply_change`'s delete
 /// branch is ungated (delete always wins), so applying a delete there can wipe a
 /// live local node still reachable via another collection. Deletes belong on the
@@ -179,7 +179,7 @@ pub async fn apply_change(
 ) -> Result<bool, ()> {
     match change {
         RemoteApply::NodeUpsert { node } => {
-            // Tombstone (ADR-042 / #193): a soft-deleted cloud row arrives here as
+            // Tombstone (ADR-042): a soft-deleted cloud row arrives here as
             // an upsert (Realtime UPDATE, or a `sync_seq > cursor` catch-up row).
             // A delete WINS over any concurrent local edit, so remove the local
             // node unconditionally — no version / modified_at gate. This is the
@@ -211,8 +211,8 @@ pub async fn apply_change(
                 error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                 return Err(());
             }
-            // Re-derive this node's outgoing mentions from its content (epic #162 /
-            // S5). Mentions are a pure function of content (`nodespace://<id>`) and
+            // Re-derive this node's outgoing mentions from its content (S5).
+            // Mentions are a pure function of content (`nodespace://<id>`) and
             // are never replicated as edges — the receiver reproduces them locally,
             // the same derivation the editor does, so backlinks stay consistent.
             reconcile_mentions(ns, &core.id, &core.content).await;
@@ -231,17 +231,17 @@ pub async fn apply_change(
         }
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
             // TEXT id columns: in_node/out_node ARE the local ids (date-page parent
-            // `2026-06-08` etc.) — no symbolic restore needed (ADR-037 / #119).
+            // `2026-06-08` etc.) — no symbolic restore needed (ADR-037).
             let parent = rel.in_node.clone();
             let child = rel.out_node.clone();
             // Remember the deterministic edge id → endpoints so a later PK-only
-            // realtime DELETE for this edge can be resolved (S4 / #105).
+            // realtime DELETE for this edge can be resolved (S4).
             order_cache
                 .lock()
                 .await
                 .endpoints
                 .insert(rel.id.clone(), (parent.clone(), child.clone()));
-            // The sender's authoritative sibling order (epic #162 / S2). Absent on
+            // The sender's authoritative sibling order (S2). Absent on
             // legacy edges → apply_has_child falls back to append-at-end.
             let order = rel.properties.get("order").and_then(|v| v.as_f64());
             if let Err(e) = apply_has_child(ns, order_cache, &parent, &child, order).await {
@@ -262,9 +262,9 @@ pub async fn apply_change(
             }
         }
         // A remote has_child edge DELETE (a node moved/unparented on another
-        // device) → remove the local edge so the child detaches here too (#105).
+        // device) → remove the local edge so the child detaches here too.
         // Best-effort: a missing local edge (already gone, or never landed) is a
-        // no-op. Endpoints are raw TEXT ids (#119), matching the local ids.
+        // no-op. Endpoints are raw TEXT ids, matching the local ids.
         RemoteApply::RelDelete { rel } if rel.relationship_type == "has_child" => {
             detach_has_child(ns, &rel.in_node, &rel.out_node).await;
         }
@@ -285,7 +285,7 @@ pub async fn apply_change(
         // collection's contents from its members' `member_of` edges, so a
         // recipient that only got node CONTENT (NodeUpsert never carries the edge)
         // renders every collection empty — clicking a synced collection shows
-        // nothing (#233). Reproduce the edge locally so membership is browsable.
+        // nothing. Reproduce the edge locally so membership is browsable.
         //
         // Direction: the cloud stores member_of as in_node=collection,
         // out_node=member; core stores it reversed (source=member,
@@ -333,7 +333,7 @@ pub async fn apply_change(
 }
 
 /// Re-derive `src`'s outgoing mentions from its (just-applied) content so backlinks
-/// propagate across devices WITHOUT replicating mention edges (epic #162 / S5).
+/// propagate across devices WITHOUT replicating mention edges (S5).
 /// Mentions are a pure function of content; this mirrors the editor's local
 /// `sync_mentions`. Best-effort: `create_mention` validates both endpoints exist,
 /// so a mention to a not-yet-synced target is skipped and reconciled on `src`'s
@@ -363,7 +363,7 @@ async fn reconcile_mentions(ns: &Arc<NodeService>, src: &str, content: &str) {
 
 /// Remove the local has_child edge `parent → child` (a remote unparent / move-to-
 /// root). Best-effort: an absent local edge (already gone, or never landed) is a
-/// no-op. Endpoints are raw TEXT ids (#119), matching the local ids.
+/// no-op. Endpoints are raw TEXT ids, matching the local ids.
 async fn detach_has_child(ns: &Arc<NodeService>, parent: &str, child: &str) {
     if let Err(e) = ns.delete_relationship(parent, "has_child", child).await {
         debug!(parent = %parent, child = %child, error = %e, "apply: has_child edge delete — local edge absent, skipping");
@@ -378,14 +378,14 @@ enum Placement {
     /// `child`'s, i.e. we are confident it is genuinely first.
     Beginning,
     /// Position can't be determined confidently (no order, or some siblings have an
-    /// unknown cloud order). For a NEW edge → append at the end (the #77-safe
+    /// unknown cloud order). For a NEW edge → append at the end (the safe
     /// fallback — never guess Beginning); for an EXISTING edge → leave it put.
     Uncertain,
 }
 
 /// Attach `child` under `parent` via a has_child edge, positioned by the sender's
-/// authoritative cloud `order` so the receiver reproduces the sibling order (epic
-/// #162 / S2) — create, insert-in-middle, and reorder all arrive as a has_child
+/// authoritative cloud `order` so the receiver reproduces the sibling order (S2)
+/// — create, insert-in-middle, and reorder all arrive as a has_child
 /// upsert carrying the new order.
 ///
 /// Crucially this only **repositions an existing edge when it is actually out of
@@ -467,7 +467,7 @@ async fn apply_has_child(
     }
 
     // Resolve to an InsertPosition. Uncertain → append after the last sibling (the
-    // #77-safe "never Beginning with no hint" fallback) for a new edge; an existing
+    // safe "never Beginning with no hint" fallback) for a new edge; an existing
     // edge already returned above.
     let last_sibling = children
         .iter()
@@ -523,7 +523,7 @@ async fn drain_pending_edges(
 }
 
 /// Decide whether an incoming cloud upsert should be SKIPPED rather than written
-/// locally. Pure so the LWW tie-break is unit-testable (#189):
+/// locally. Pure so the LWW tie-break is unit-testable:
 ///
 /// - local **strictly ahead** in version ⇒ skip (stale re-delivery).
 /// - version **tie** ⇒ Last-Writer-Wins by `modified_at`: skip when local is at
@@ -561,7 +561,7 @@ pub async fn apply_node_upsert(
     // Apply ALL cloud-replicated fields, not just content — a remote edit that
     // changed only `properties` (or `node_type`) would otherwise be dropped while
     // the version still bumped, silently losing the change. `lifecycle_status` is
-    // replicated so trash/archive crosses devices (epic #162 / S7). `title` stays
+    // replicated so trash/archive crosses devices (S7). `title` stays
     // local-only (derived) — the tenant schema doesn't carry it.
     let update = || NodeUpdate {
         content: Some(core.content.clone()),
@@ -578,7 +578,7 @@ pub async fn apply_node_upsert(
             // written and any has_child onto it would fail.
             let is_virtual_date = existing.node_type == "date" && existing.content == existing.id;
 
-            // Stale / echo / LWW gate (#189): skip a re-delivery (local strictly
+            // Stale / echo / LWW gate: skip a re-delivery (local strictly
             // ahead) or our own echo (version tie + same `modified_at`). On a
             // version TIE with a strictly-newer cloud `modified_at`, APPLY — this is
             // the offline-reconnect convergence fix: when B's unpushed edit and A's
@@ -598,7 +598,7 @@ pub async fn apply_node_upsert(
             }
             // We're applying. On a version TIE with differing content, a genuine
             // local edit is being superseded by the LWW winner — snapshot it to the
-            // local-only recovery log before it's overwritten (core#1303), so the
+            // local-only recovery log before it's overwritten, so the
             // loser's content is preserved rather than silently dropped.
             if existing.version == cloud_version && existing.content != core.content {
                 record_recovered_item(
@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn gained_replay_treats_only_deletes_as_deletes() {
         use nodespace_sync::pull::supabase::{SupabaseNode, SupabaseRelationship};
-        // #202: the from-0 gained replay must skip deletes (tombstone upserts +
+        // The from-0 gained replay must skip deletes (tombstone upserts +
         // hard node deletes) so it can't wipe a live local node reachable via
         // another collection. Live node upserts and edges must NOT be skipped.
         let node_json = |is_deleted: bool| -> Box<SupabaseNode> {
@@ -723,7 +723,7 @@ mod tests {
         assert!(!is_node_delete(&RemoteApply::RelUpsert { rel }));
     }
 
-    /// #233: a pulled `member_of` edge must be reproduced locally so the desktop
+    /// A pulled `member_of` edge must be reproduced locally so the desktop
     /// app's collection view (which lists `get_collection_members`) shows the
     /// member — and a `member_of` DELETE must remove it. Direction: the cloud
     /// stores in_node=collection / out_node=member; the local edge is the reverse,

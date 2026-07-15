@@ -1,4 +1,4 @@
-//! Identity bind (#125, ADR-037): bind the local PersonNode to the signed-in
+//! Identity bind (ADR-037): bind the local PersonNode to the signed-in
 //! Supabase identity, adopting a cross-device cloud-bound person when the
 //! account is already claimed. JWT-claim decoding lives here too — it exists
 //! only to serve identity display/binding, never authorization.
@@ -45,12 +45,12 @@ pub fn jwt_subject(jwt: &str) -> Option<String> {
 }
 
 /// The signed-in user's email (`email` claim), for the "signed in as <email>"
-/// affordance (#199 S6). `None` if absent or empty.
+/// affordance (S6). `None` if absent or empty.
 pub fn jwt_email(jwt: &str) -> Option<String> {
     jwt_claim(jwt, "email").filter(|s| !s.is_empty())
 }
 
-/// The signed-in user's display name for a profile-provisioned PersonNode (#248).
+/// The signed-in user's display name for a profile-provisioned PersonNode.
 /// GoTrue puts the OAuth-provider name under `user_metadata` (Google emits both
 /// `full_name` and `name`); a top-level `name` is tolerated as a fallback. `None`
 /// when no non-empty name claim is present (the person is then created email-only,
@@ -83,7 +83,7 @@ fn jwt_user_metadata_str(jwt: &str, key: &str) -> Option<String> {
 }
 
 /// Create a fresh PersonNode from the OAuth/JWT profile for a brand-new user who has
-/// **zero** local persons to bind (#248) — e.g. a device that never ran the core
+/// **zero** local persons to bind — e.g. a device that never ran the core
 /// install seed. Name/email come from the token claims; the node is seeded
 /// `auth_status: "local"` so the very next line of the bind flow treats it exactly
 /// like an install seed (push → `auth_identities` INSERT → flip to `"bound"`).
@@ -113,7 +113,7 @@ pub async fn create_person_from_profile(
 }
 
 /// Stamp the OAuth/JWT profile (name + email) and `auth_status: "local"` onto an
-/// EXISTING local person (#248) — the sole unbound person we adopt for a fresh OAuth
+/// EXISTING local person — the sole unbound person we adopt for a fresh OAuth
 /// user, most commonly the empty-`{}` PersonNode core plants on install (which carries
 /// no `auth_status`). Marking it `"local"` puts it in the exact shape the bind step
 /// expects, so the very next line pushes it and flips it to `"bound"`. Adopting the
@@ -180,7 +180,7 @@ pub async fn local_person_to_bind(ns: &Arc<NodeService>) -> Option<nodespace_cor
     })
 }
 
-/// Identity bind (#125, ADR-037). On the first authenticated sync, bind the local
+/// Identity bind (ADR-037). On the first authenticated sync, bind the local
 /// PersonNode to this Supabase identity: insert one `auth_identities` row
 /// `(person_node_id, supabase_uid)`, then flip the node to `auth_status: "bound"`
 /// and record the bound id in local sync state. The **local record** is the guard,
@@ -197,7 +197,7 @@ pub async fn ensure_identity_bound(
         return;
     };
 
-    // Re-evaluate identity when the signed-in uid changed (#248). A device that
+    // Re-evaluate identity when the signed-in uid changed. A device that
     // resumed a *prior* user's persisted session carries that user's cached
     // `bound_person_id`; without this, the `is_some()` guard below would
     // short-circuit and a brand-new OAuth user would never get a PersonNode →
@@ -244,9 +244,9 @@ pub async fn ensure_identity_bound(
     //     flip it to `"bound"`.
     //   * CREATE from the OAuth/JWT profile ONLY when there is genuinely no local
     //     person at all (e.g. a device that never ran the core install seed), so
-    //     `accept_invite` still has a bound identity (#248).
+    //     `accept_invite` still has a bound identity.
     // Adopting rather than creating when a seed exists is what guarantees exactly ONE
-    // person per user after bind — never a duplicate "who-am-I" split (#199 1a).
+    // person per user after bind — never a duplicate "who-am-I" split (1a).
     let person = match local_person_to_bind(ns).await {
         Some(seed) => stamp_profile_onto_person(ns, &seed, jwt).await,
         None => match create_person_from_profile(ns, jwt).await {
@@ -335,7 +335,7 @@ pub async fn ensure_identity_bound(
     } else if dup && body.contains("supabase_uid") {
         // This Supabase account is already bound to a DIFFERENT person_node_id — a
         // cross-device seed conflict (each install seeds its own random local
-        // PersonNode, and tenants pre-seed `person-<name>`). Reconcile (#199 1a):
+        // PersonNode, and tenants pre-seed `person-<name>`). Reconcile (1a):
         // adopt the cloud-bound person as THIS device's identity and retire the
         // local random seed, so exactly one person claims the uid and "who-am-I"
         // is correct — rather than leaving two persons and erroring out.
@@ -378,7 +378,7 @@ pub async fn ensure_identity_bound(
 /// Mark the seeded PersonNode bound: flip `auth_status` → `"bound"` (a non-sensitive
 /// marker) and record the bound id in **local** sync state. The private
 /// `supabase_uid` is deliberately NOT written to the node's replicated properties —
-/// a person node in an open collection is readable by any tenant user (cloud#23), so
+/// a person node in an open collection is readable by any tenant user, so
 /// the authoritative mapping stays server-side in `auth_identities`.
 async fn mark_person_bound(
     ns: &Arc<NodeService>,
@@ -484,7 +484,7 @@ async fn fetch_cloud_node(
     rows.into_iter().next().map(|n| n.to_core_node())
 }
 
-/// Adopt the cloud-bound PersonNode as this device's local identity (#199 1a).
+/// Adopt the cloud-bound PersonNode as this device's local identity (1a).
 /// Cross-device, each install seeds its OWN random PersonNode, so a user whose
 /// Supabase account is already bound to a cloud person would otherwise leave two
 /// persons claiming one uid. Resolve it by making the cloud-bound person THE local
@@ -532,7 +532,7 @@ mod tests {
     use super::*;
     use nodespace_core::{Node, SqliteStore};
 
-    /// #199 1a: when the Supabase account is already bound to a cloud PersonNode,
+    /// 1a: when the Supabase account is already bound to a cloud PersonNode,
     /// adoption makes THAT person the local identity and retires the random seed —
     /// exactly one person remains, marked bound, recorded in sync-state.
     #[tokio::test]
@@ -617,7 +617,7 @@ mod tests {
         );
     }
 
-    /// #248: the display name for a profile-provisioned PersonNode is read from the
+    /// The display name for a profile-provisioned PersonNode is read from the
     /// GoTrue `user_metadata` object (where OAuth-provider profile fields land),
     /// preferring `full_name`, and is `None` when no name claim is present.
     #[test]
@@ -675,14 +675,14 @@ mod tests {
         assert_eq!(jwt_email("not-a-jwt"), None);
     }
 
-    /// #248 (regression for the duplicate-PersonNode bug): a normal user's only local
+    /// (regression for the duplicate-PersonNode bug): a normal user's only local
     /// person is the empty-`{}` PersonNode core plants on install — it carries NO
     /// `auth_status` (core keeps `auth_status` off the seed by contract). The bind
     /// resolver must ADOPT that seed (stamp the OAuth profile onto it), NOT create a
     /// second person. This leaves EXACTLY ONE person after resolve — the same node id,
     /// now name/email-stamped and `auth_status: "local"` (which the next bind step
     /// flips to `"bound"`). Guards against re-introducing the two-person "who-am-I"
-    /// split (#199 1a) for the common existing-user case.
+    /// split (1a) for the common existing-user case.
     #[tokio::test]
     async fn empty_core_seed_is_adopted_not_duplicated() {
         use base64::Engine as _;
@@ -762,7 +762,7 @@ mod tests {
         );
     }
 
-    /// #248: for a genuinely brand-NEW OAuth user with ZERO local persons (a device
+    /// For a genuinely brand-NEW OAuth user with ZERO local persons (a device
     /// that never ran the core install seed), the bind flow creates a PersonNode from
     /// the JWT profile — name + email populated, seeded `auth_status: "local"` so the
     /// very next bind step treats it like an install seed. This is the create branch;
@@ -829,7 +829,7 @@ mod tests {
         );
     }
 
-    /// #248: identity re-evaluation key. A device that resumed a PRIOR user's session
+    /// Identity re-evaluation key. A device that resumed a PRIOR user's session
     /// carries that user's `bound_person_id` + `bound_uid`. The bind guard must
     /// short-circuit only when the signed-in uid MATCHES the cached uid; a different
     /// (or unknown) uid means the cached binding is stale and must be cleared so the
