@@ -435,9 +435,10 @@ async fn main() -> Result<()> {
     if args.auto_signin {
         // `--auto-signin` is dev/test only and stands in for explicit operator consent
         // to sync this database, so opt it in here. The GUI never takes this path — it
-        // flips `sync_enabled` via the first-Pro consent modal's EnableSync before it
-        // starts OAuth. Without one of those the push sweep refuses to upload the local
-        // graph (defense in depth), so seeding it here keeps the headless smokes working.
+        // flips `sync_enabled` via the first-Pro consent modal's EnableSync at consent
+        // time, after sign-in. Without one of those the push sweep refuses to upload the
+        // local graph (defense in depth), so seeding it here keeps the headless smokes
+        // working.
         if let Err(e) = node_service.set_sync_enabled(true).await {
             warn!(error = %e, "auto-signin: enabling sync failed");
         }
