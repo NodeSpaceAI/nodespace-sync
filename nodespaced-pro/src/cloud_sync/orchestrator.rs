@@ -33,7 +33,10 @@ use crate::pb::SyncStatusEvent;
 use super::apply::{init_recovery_log, DaemonApply, EdgeCache};
 use super::grpc::sync_status_to_pb;
 use super::identity::{ensure_identity_bound, jwt_email};
-use super::reconnect::{reconcile_membership, redeem_pending_invites, run_reconnect_replay};
+use super::reconnect::{
+    persist_reconnect_cursor, reconcile_membership, redeem_pending_invites, run_reconnect_replay,
+    CycleToken,
+};
 use super::{OrchestratorHandles, ProConfig, SYNC_TABLES};
 
 /// After the last local node-create event, wait this long with no further events
@@ -352,15 +355,49 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 tokio::select! {
                     _ = sweep_cancel.cancelled() => {}
                     _ = async {
-                        run_reconnect_replay(&config, &jwt, &sync_service_local, &sync_state).await;
+                        // One reconnect catch-up cycle. The cursor advance the replay
+                        // computes is WITHHELD (returned, not persisted) and released by
+                        // persist_reconnect_cursor only once the access-aware membership
+                        // reconcile has run in this SAME cycle — the reconcile is the only
+                        // step that removes rows the upsert-only replay cannot (offline
+                        // hard-delete / access revocation). The shared CycleToken makes
+                        // that ordering compile-time required and runtime-checked, not an
+                        // artifact of the call order here.
+                        let cycle = CycleToken::mint();
+                        let pending = run_reconnect_replay(
+                            &config,
+                            &jwt,
+                            &sync_service_local,
+                            &sync_state,
+                            cycle,
+                        )
+                        .await;
                         // Redeem any pending email-bound invites (M4, #146) now that the
                         // identity is bound (inline, above) — the reconcile below then
                         // pulls the collection.
                         redeem_pending_invites(&config, &jwt).await;
                         // Membership reconcile: catch collections gained/lost while offline
                         // (T9, #95). A kicked user's collection drops out of my_collection_ids
-                        // here → the lost path wipes its local subtree.
-                        reconcile_membership(&config, &jwt, &sync_service_local, &sync_state).await;
+                        // here → the lost path wipes its local subtree. Returns the witness
+                        // that releases the withheld cursor advance.
+                        let witness = reconcile_membership(
+                            &config,
+                            &jwt,
+                            &sync_service_local,
+                            &sync_state,
+                            cycle,
+                        )
+                        .await;
+                        // Release the withheld advance now that the reconcile has run this
+                        // cycle. Skipped only when the replay GET itself failed (no advance
+                        // to persist), exactly as before.
+                        if let Some(pending) = pending {
+                            if let Err(e) =
+                                persist_reconnect_cursor(&sync_state, pending, witness).await
+                            {
+                                error!(error = %e, "reconnect cycle: cursor persist guard tripped — cursor held for next reconnect");
+                            }
+                        }
                     } => {
                         let _ = sweep_done_tx.send(true);
                     }
