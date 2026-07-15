@@ -1,5 +1,5 @@
-//! [`SupabaseSyncService`] — the Supabase-backend orchestrator (epic
-//! NodeSpaceAI/nodespace-sync#88, ADR-036).
+//! [`SupabaseSyncService`] — the Supabase-backend orchestrator
+//! (ADR-036).
 //!
 //! The Supabase analogue of [`crate::sync_service::CloudSyncService`]. It wires
 //! the three validated halves of the bridge into one supervised task:
@@ -80,14 +80,14 @@ where
     /// re-join on each change) and push, and does **not** create its own bus or
     /// spawn the in-service refresh loop — the caller's auth owner publishes
     /// rotations. This is how the Pro daemon keeps a session alive until logout
-    /// without two owners racing the rotating refresh token (#186). `None` keeps
+    /// without two owners racing the rotating refresh token. `None` keeps
     /// the original behavior: an internal bus seeded from `realtime.jwt`, refreshed
     /// in-service from `session` if it carries a refresh token.
     pub external_token_rx: Option<watch::Receiver<String>>,
     /// Shared echo gate backing both directions.
     pub echo: Arc<EchoGuard>,
-    /// Shared cache of the last-observed Postgres commit timestamp per node
-    /// (#257), populated by the pull apply loop and consulted by the push-side
+    /// Shared cache of the last-observed Postgres commit timestamp per node,
+    /// populated by the pull apply loop and consulted by the push-side
     /// conflict resolver in place of the replicated client `modified_at`.
     pub cloud_time: Arc<CloudTimeCache>,
     /// Local domain-event subscription (push input).
@@ -99,7 +99,7 @@ where
     pub apply: A,
     /// Graceful-shutdown signal. Cancelling stops all loops; `run` joins them.
     pub cancel: CancellationToken,
-    /// Sync-state handle for live-push bookkeeping (#214). When `Some`, a
+    /// Sync-state handle for live-push bookkeeping. When `Some`, a
     /// successful live push records `mark_synced(node_id, cloud_version)` so the
     /// connect-heal sweep doesn't re-probe the already-synced graph each
     /// reconnect. `None` disables it (tests).
@@ -174,7 +174,7 @@ where
 
         // Shared token bus: pull and push both read the current access token from
         // it, so they are always one identity and a refresh rotates both at once.
-        // Either the CALLER drives the bus (the Pro daemon owns refresh, #186) or
+        // Either the CALLER drives the bus (the Pro daemon owns refresh) or
         // we own an internal one seeded from the seed JWT and refreshed in-service
         // from `session`. When the caller drives it, no in-service refresh runs.
         let (token_rx, internal_token_tx) = match external_token_rx {

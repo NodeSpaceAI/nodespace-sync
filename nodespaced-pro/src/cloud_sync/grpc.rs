@@ -90,7 +90,7 @@ pub fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {
 
 /// Pull a string field from a PostgREST JSON row, defaulting to "" when the key
 /// is absent or null (mirrors the inline pattern in `list_members`; shared by the
-/// `list_invites` / `list_requests` row mappers, S2 #239).
+/// `list_invites` / `list_requests` row mappers, S2).
 fn str_field(v: &serde_json::Value, key: &str) -> String {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -160,7 +160,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 })
                 .await;
             *handles.last_worker_url.lock().await = Some(worker_url.clone());
-            // #154: persist so a daemon restart resumes without re-signing-in.
+            // Persist so a daemon restart resumes without re-signing-in.
             handles.persist_session(&config.user_id).await;
             let _ = handles
                 .auth_state_tx
@@ -267,7 +267,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         _req: Request<WatchSyncStatusRequest>,
     ) -> Result<Response<Self::WatchSyncStatusStream>, Status> {
         // Stamp the current signed-in email onto every event so the UI can show
-        // "signed in as <email>" (#199 S6) — the internal emitters leave it empty
+        // "signed in as <email>" (S6) — the internal emitters leave it empty
         // (they don't know the identity); this read path injects the latest value,
         // which is set on connect and cleared on sign-out.
         let email_rx = self.user_email_tx.subscribe();
@@ -313,7 +313,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }
     }
 
-    // --- Team membership (M5, #147) — thin adapters over the cloud RPCs. The
+    // --- Team membership (M5) — thin adapters over the cloud RPCs. The
     // daemon forwards the signed-in JWT and adds no authorization of its own; the
     // server-side gate (admin / last-admin / open-vs-restricted) decides, surfacing
     // a 42501/403 as an RPC error mapped to a gRPC status. ---
@@ -566,7 +566,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<GetIdentityRequest>,
     ) -> Result<Response<GetIdentityResponse>, Status> {
-        // #238/#239 caller identity — both fields are best-effort and may be empty
+        // Caller identity — both fields are best-effort and may be empty
         // (bind not yet landed / signed out). The UI treats an empty
         // person_node_id as "role unknown" and hides admin controls, so this never
         // errors on an un-bound device. person id is the LOCAL bound pointer;
@@ -590,7 +590,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         _req: Request<SignOutRequest>,
     ) -> Result<Response<SignOutResponse>, Status> {
         // Wipe the persisted refresh token from the tenant-scoped OS keychain so a
-        // daemon restart cannot silently resume this session (#199 S6).
+        // daemon restart cannot silently resume this session (S6).
         self.do_sign_out(&crate::auth::keychain::KeychainStore::new(
             &self.config.schema,
         ))
@@ -623,7 +623,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
 }
 
 impl CloudSyncSvc {
-    /// Sign-out core (#199 S6), with the secret store injected so tests exercise it
+    /// Sign-out core (S6), with the secret store injected so tests exercise it
     /// against an in-memory store instead of the real OS keychain. Clears the
     /// persisted refresh token, drops the in-memory token (→ the loop's Step 1
     /// requires a fresh sign-in), clears the surfaced identity, signals the live
@@ -631,12 +631,12 @@ impl CloudSyncSvc {
     pub(super) async fn do_sign_out(&self, store: &dyn crate::auth::keychain::SecretStore) {
         crate::auth::session::clear(store, &self.config.user_id);
         self.token_store.clear().await;
-        // Clear the local identity binding too (#199 S1 invariant 3): a complete
+        // Clear the local identity binding too (S1 invariant 3): a complete
         // sign-out returns the device to the un-provisioned state, so a *different*
         // user's next sign-in re-runs the bind/adopt path instead of being
         // short-circuited by `ensure_identity_bound`'s `bound_person_id` guard (which
         // would otherwise leave the device identified as the previous user — the
-        // who-am-i split #199 1a fixed).
+        // who-am-i split 1a fixed).
         {
             let mut st = self.sync_state.lock().await;
             st.clear_bound_person_id();
@@ -666,7 +666,7 @@ impl CloudSyncSvc {
     }
 
     /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
-    /// user (M5, #147), mapping the outcome to a precise gRPC status:
+    /// user (M5), mapping the outcome to a precise gRPC status:
     /// UNAUTHENTICATED if not signed in; a transport failure → UNAVAILABLE
     /// (retryable); and a PostgREST error code →
     /// `42501`→PERMISSION_DENIED (gate rejection — NOT a retryable fault),
@@ -730,7 +730,7 @@ mod tests {
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
 
-    // S2 #239: the list_invites / list_requests handlers map PostgREST rows into
+    // S2: the list_invites / list_requests handlers map PostgREST rows into
     // proto messages via `str_field`. Assert that mapping tolerates absent/null
     // fields (a bearer invite has no email; an invite may never expire) so a
     // sparse row never panics or drops the whole listing.
@@ -897,7 +897,7 @@ mod tests {
         );
     }
 
-    /// #199 S6: SignOut drops the in-memory token, wipes the persisted refresh
+    /// S6: SignOut drops the in-memory token, wipes the persisted refresh
     /// token from the keychain (so a restart won't auto-resume), clears the
     /// surfaced identity, signals the live connection to tear down, and reflects
     /// AUTH_REQUIRED immediately.

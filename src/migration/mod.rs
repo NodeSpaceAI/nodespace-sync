@@ -1,4 +1,4 @@
-//! Core → Pro migration (T16, epic NodeSpaceAI/nodespace-sync#88).
+//! Core → Pro migration (T16).
 //!
 //! On upgrade from community (local-only SurrealDB) to Pro, the user's existing
 //! local nodes are **bulk-pushed** to Supabase so cloud sync starts from their

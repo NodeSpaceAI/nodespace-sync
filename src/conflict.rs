@@ -28,7 +28,7 @@ const CLOUD_TIME_MAX_CAPACITY: u64 = 10_000;
 /// Caches the Postgres-assigned commit timestamp for the most recent Realtime
 /// change observed per node, so the push-side conflict resolver can use it as
 /// the authoritative cloud time instead of the replicated client `modified_at`
-/// (ADR-026 amendment; NodeSpaceAI/nodespace-sync#257).
+/// (ADR-026 amendment; NodeSpaceAI).
 ///
 /// The pull apply loop ([`crate::pull::supabase::SupabaseApplyLoop`]) records
 /// an entry from `commit_timestamp` on every applied node change (INSERT,

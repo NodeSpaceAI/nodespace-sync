@@ -1,5 +1,5 @@
-//! Pull path — cloud → local (Supabase backend, epic
-//! NodeSpaceAI/nodespace-sync#88, ADR-036).
+//! Pull path — cloud → local (Supabase backend,
+//! ADR-036).
 //!
 //! - [`realtime`] — the Supabase Realtime (Phoenix channels) transport: holds the
 //!   per-table subscriptions, keeps the socket alive, reconnects + re-joins, and

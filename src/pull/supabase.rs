@@ -1,5 +1,5 @@
 //! Supabase pull-apply types — parse Realtime `postgres_changes` rows into the
-//! Core-shaped values the local DB applies (epic #88, ADR-036). Depends on T3's
+//! Core-shaped values the local DB applies (ADR-036). Depends on T3's
 //! [`crate::pull::realtime::PostgresChange`].
 //!
 //! This is the Supabase analogue of the SurrealDB `remote_node` /
@@ -62,7 +62,7 @@ pub struct SupabaseNode {
     /// reconnect/reconciliation sweep; the apply path doesn't interpret it.
     #[serde(default)]
     pub sync_seq: i64,
-    /// Soft-delete tombstone (ADR-042 / #193). When `true` this row is a delete
+    /// Soft-delete tombstone (ADR-042). When `true` this row is a delete
     /// the apply path must honor by REMOVING the local node (delete-wins) rather
     /// than upserting it — see `apply_change`. Replicates through Realtime (as an
     /// UPDATE) and reconnect catch-up (as a normal `sync_seq > cursor` row).
@@ -76,7 +76,7 @@ impl SupabaseNode {
     /// so they're left empty (same as the SurrealDB path).
     pub fn to_core_node(&self) -> Node {
         // TEXT id columns: `nodes.id` IS the local id (date page `2026-06-08`,
-        // core-schema slug, or UUID) — no `__sym_id` restore (ADR-037 / #119).
+        // core-schema slug, or UUID) — no `__sym_id` restore (ADR-037).
         let properties = self.properties.clone();
         let id = self.id.clone();
         Node {
@@ -127,7 +127,7 @@ pub enum RemoteApply {
     /// DELETE on `relationships` where Realtime delivered only the PK (the table's
     /// REPLICA IDENTITY FULL is not reflected in the realtime DELETE payload, so
     /// `old_record` carries just `id`). The deterministic cloud edge id is resolved
-    /// to its endpoints from the apply-side cache populated on upsert (#105).
+    /// to its endpoints from the apply-side cache populated on upsert.
     RelDeleteById { id: String },
 }
 
@@ -194,13 +194,13 @@ pub fn map_change(change: &PostgresChange) -> Result<Option<RemoteApply>> {
                 // endpoints to remove the local has_child relationship. A partial
                 // old_record (e.g. a Realtime hiccup during a mass cascade) is
                 // skipped gracefully rather than erroring — a stale local edge is
-                // reconciled by the relationship sweep (#96).
+                // reconciled by the relationship sweep.
                 match serde_json::from_value::<SupabaseRelationship>(change.old_record.clone()) {
                     Ok(rel) => Ok(Some(RemoteApply::RelDelete { rel: Box::new(rel) })),
                     // Realtime usually delivers only the PK on DELETE (REPLICA IDENTITY
                     // FULL is not reflected in its payload), so the full decode fails on
                     // `in_node`. Fall back to a by-id delete resolved against the
-                    // apply-side edge-id→endpoints cache (#105).
+                    // apply-side edge-id→endpoints cache.
                     Err(_) => match change.old_record.get("id").and_then(|v| v.as_str()) {
                         Some(id) => Ok(Some(RemoteApply::RelDeleteById { id: id.to_string() })),
                         None => {
@@ -299,7 +299,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
             }
         };
 
-        // Record the server commit timestamp for this node (#257) — even a change
+        // Record the server commit timestamp for this node — even a change
         // this loop otherwise skips as an echo is a genuine Postgres-assigned time
         // for that id, and the push-side conflict resolver keys the cache by id
         // alone. A node whose Realtime event never carries a commit_timestamp (or
@@ -448,7 +448,7 @@ mod tests {
     fn relationship_delete_with_pk_only_old_record_yields_by_id_delete() {
         // Realtime delivers only the PK on DELETE (REPLICA IDENTITY FULL is not
         // reflected in its payload), so the full decode fails on `in_node`. We fall
-        // back to a by-id delete (#105) resolved against the apply-side endpoints
+        // back to a by-id delete resolved against the apply-side endpoints
         // cache — NOT a skip, or move-to-root / unparent would never propagate.
         let mut del = node_change("DELETE", Value::Null, json!({"id": "r1"}));
         del.table = "relationships".into();
@@ -560,7 +560,7 @@ mod tests {
         assert!(echo.should_skip_domain_event("n1", 3, None));
     }
 
-    /// #257: the apply loop records a node change's server `commit_timestamp`
+    /// The apply loop records a node change's server `commit_timestamp`
     /// into the shared [`CloudTimeCache`] — the push-side conflict resolver's
     /// authoritative cloud time — even when the pull path has nothing else to
     /// do with the timestamp itself.

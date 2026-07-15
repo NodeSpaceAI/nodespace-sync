@@ -133,7 +133,7 @@ pub async fn run_reconnect_replay(
             let pending_edges = Arc::new(Mutex::new(Vec::new()));
             let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let n = applies.len();
-            // #188: coalesce the per-node domain events from this replay batch into a
+            // Coalesce the per-node domain events from this replay batch into a
             // single flush. `begin_batch_emit` buffers events per node (last-write-wins)
             // and broadcasts them all when the guard drops, so the desktop app renders
             // the caught-up set in one burst instead of re-rendering once per node as
@@ -155,9 +155,9 @@ pub async fn run_reconnect_replay(
             }
             // Flush the node-replay burst before the (networked) relationship sweep so
             // the caught-up nodes render promptly as one batch rather than waiting on
-            // the edge fetch (#188).
+            // the edge fetch.
             drop(node_batch);
-            // Relationship reconciliation sweep (T10, #96). The node replay above
+            // Relationship reconciliation sweep (T10). The node replay above
             // only restores node CONTENT via NodeUpsert — it never recreates the
             // `has_child` EDGE. An edge dropped on the live Realtime channel is
             // otherwise never re-pulled, leaving the child orphaned under its parent.
@@ -169,7 +169,7 @@ pub async fn run_reconnect_replay(
             // buffer; `create_parent_edge` is idempotent. A fresh/wiped daemon has
             // `rel_cursor = None` and re-pulls every edge (consistent because both
             // cursors live in the one state file and are wiped together). This
-            // replaces the interim "sweep all edges from 0 every reconnect" (#123).
+            // replaces the interim "sweep all edges from 0 every reconnect".
             let rel_cursor = sync_state.lock().await.last_rel_cursor();
             match replay_relationships_since(
                 &http,
@@ -191,7 +191,7 @@ pub async fn run_reconnect_replay(
                     // lost). A re-pull of an already-applied edge is idempotent.
                     let mut applied_through: Option<u64> = None;
                     let mut gap = false;
-                    // #188: same render-coalescing for the edge sweep — one burst, not
+                    // Same render-coalescing for the edge sweep — one burst, not
                     // one re-render per edge.
                     let rel_batch = ns.begin_batch_emit();
                     for change in rel_applies {
@@ -213,7 +213,7 @@ pub async fn run_reconnect_replay(
                             _ => gap = true, // buffered (Ok(false)) or failed (Err)
                         }
                     }
-                    drop(rel_batch); // flush the coalesced edge-apply burst (#188)
+                    drop(rel_batch); // flush the coalesced edge-apply burst
                                      // No gap → safe to jump to the batch max (covers no-op RelUpserts
                                      // that carry a seq but apply trivially); otherwise the low-water mark.
                     let advance = if gap { applied_through } else { rel_max };
@@ -293,7 +293,7 @@ pub async fn persist_reconnect_cursor(
     Ok(())
 }
 
-/// Auto-redeem the user's pending email-bound invites at sign-in (M4, #146).
+/// Auto-redeem the user's pending email-bound invites at sign-in (M4).
 ///
 /// Best-effort: a failure just means an emailed invite isn't live yet — the next
 /// reconnect retries. Runs after `ensure_identity_bound` (so `auth.email()` and the
@@ -322,7 +322,7 @@ pub async fn redeem_pending_invites(config: &ProConfig, jwt: &str) {
     }
 }
 
-/// Reconcile collection membership on reconnect (T9, #95).
+/// Reconcile collection membership on reconnect (T9).
 ///
 /// Realtime only streams post-join changes and cursor replay only ever *adds*
 /// rows (`sync_seq > cursor`), so a membership change during an outage is invisible
@@ -335,10 +335,10 @@ pub async fn redeem_pending_invites(config: &ProConfig, jwt: &str) {
 ///   current locally). Bounded by RLS to what the user may see.
 /// - **lost** → drop that collection's local content via its `has_child` subtree
 ///   ([`drop_collection_subtree`]). NOTE: `member_of` edges are now replicated
-///   locally (#233, so collections are browsable), but the lost-path drop still
+///   locally (so collections are browsable), but the lost-path drop still
 ///   walks only `has_child` — dropping `member_of`-grouped members on collection
 ///   loss is many-to-many (a node may belong to a still-accessible collection too)
-///   and is deferred to the membership-epic lost path (#143).
+///   and is deferred to the membership-epic lost path.
 ///
 /// Best-effort: a failed fetch leaves the known set untouched and is retried next
 /// reconnect. A collection is folded into / removed from the persisted set ONLY
@@ -394,7 +394,7 @@ pub async fn reconcile_membership(
         return ReconcileWitness { cycle };
     }
 
-    // #47: key the delta on ACCESSIBILITY (RLS truth), not raw membership. A
+    // Key the delta on ACCESSIBILITY (RLS truth), not raw membership. A
     // sub-collection re-parented under a now-restricted ancestor the user isn't a
     // member of loses access to its whole subtree, yet stays in `my_collection_ids`
     // — so the membership-only diff never drops it and the cursor catch-up
@@ -449,7 +449,7 @@ pub async fn reconcile_membership(
     let mut new_known: std::collections::BTreeSet<String> = known.iter().cloned().collect();
 
     // Gained: catch up the newly-visible content for all gained collections. SCOPED
-    // (cloud#67) — the `nodes` table has no collection column and access is
+    // — the `nodes` table has no collection column and access is
     // reachability-based, so the daemon can't scope by a flat membership list; the
     // cloud `collection_reachable_node_ids` RPC walks the gained collections'
     // has_child/member_of subtree and returns a SUPERSET of the newly-visible ids, and
@@ -540,10 +540,10 @@ pub async fn reconcile_membership(
                 let mut skipped_deletes = 0usize;
                 let pending_edges = Arc::new(Mutex::new(Vec::new()));
                 let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-                // #188: coalesce the gained-collection catch-up into one render burst.
+                // Coalesce the gained-collection catch-up into one render burst.
                 let gained_batch = ns.begin_batch_emit();
                 for change in applies {
-                    // #202: the from-0 gained replay must NOT apply deletes. The
+                    // The from-0 gained replay must NOT apply deletes. The
                     // tombstone branch of `apply_change` deletes the local node with
                     // no version / membership gate (a delete always wins), so a
                     // tombstone row surfaced by this RLS-wide re-pull can wipe a live
@@ -563,7 +563,7 @@ pub async fn reconcile_membership(
                         all_applied = false;
                     }
                 }
-                drop(gained_batch); // flush the coalesced burst (#188)
+                drop(gained_batch); // flush the coalesced burst
 
                 // The NODE pull above restores node CONTENT but never the has_child /
                 // member_of EDGES. On an already-running daemon whose rel_cursor has
@@ -577,7 +577,7 @@ pub async fn reconcile_membership(
                 // apply rather than buffer (reusing pending_edges / order_cache).
                 //
                 // Edges stay UNSCOPED (from 0) even though nodes are now scoped
-                // (cloud#67): edge rows carry no content (id + endpoints + type), so they
+                //: edge rows carry no content (id + endpoints + type), so they
                 // are cheap to re-pull, and a from-0 sweep is the simplest way to
                 // guarantee every gained-subtree edge lands (an id-scoped edge filter
                 // would have to union in_node/out_node membership and risk missing a
@@ -661,10 +661,10 @@ pub async fn reconcile_membership(
 /// collection that was never synced is harmless to "drop".
 ///
 /// Uses the local `has_child` tree as the collection's footprint. `member_of`
-/// members (now replicated locally for browsing, #233) are intentionally NOT
+/// members (now replicated locally for browsing) are intentionally NOT
 /// dropped here: membership is many-to-many, so a member may also belong to a
 /// still-accessible collection — that drop is deferred to the membership-epic lost
-/// path (#143). Caveat (has_child): a node reachable from two collections' trees
+/// path. Caveat (has_child): a node reachable from two collections' trees
 /// would be removed with the first lost one; `has_child` is effectively a
 /// single-parent hierarchy, so that overlap is not expected in practice.
 ///

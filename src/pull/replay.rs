@@ -1,5 +1,5 @@
 //! Cursor-based pull replay for offline catch-up (T10, epic
-//! NodeSpaceAI/nodespace-sync#88).
+//! NodeSpaceAI).
 //!
 //! Realtime only delivers changes while the socket is connected. After the
 //! daemon was offline, the steady-state subscription has a gap. This module
@@ -11,7 +11,7 @@
 //!
 //! A relationship edit bumps its endpoint node's `sync_seq` via a T1 trigger, so
 //! a node cursor alone catches access/visibility changes — there is no separate
-//! relationship cursor (per the #96 spec).
+//! relationship cursor (per the spec).
 
 use anyhow::{bail, Context, Result};
 
@@ -70,7 +70,7 @@ const PAGE_SIZE: usize = 1000;
 /// by RLS, so neither can ever appear in a `sync_seq > cursor` SELECT. Cursor
 /// replay therefore only ever *adds/updates* local rows; removing stale local
 /// rows after an offline delete/revocation needs a separate full-set reconcile or
-/// tombstones (the reconciliation sweep — T9 remainder, #95), NOT this cursor.
+/// tombstones (the reconciliation sweep — T9 remainder), NOT this cursor.
 pub async fn replay_nodes_since(
     http: &reqwest::Client,
     base_url: &str,
@@ -135,7 +135,7 @@ fn ids_in_query(chunk: &[String]) -> Vec<(String, String)> {
 }
 
 /// Fetch + map a node replay SCOPED to an explicit id set, as
-/// [`RemoteApply::NodeUpsert`]s (cloud#67 / sync residual-egress follow-up).
+/// [`RemoteApply::NodeUpsert`]s (sync residual-egress follow-up).
 ///
 /// Unlike [`replay_nodes_since`] this takes no cursor and applies no `sync_seq`
 /// filter — it pulls every row for the given ids (`GET /nodes?id=in.(...)`), so the
@@ -331,7 +331,7 @@ mod tests {
         // The relationship replay (replay_relationships_since) pages by `sync_seq`,
         // and with TEXT id columns the apply path uses in_node/out_node directly —
         // a has_child edge whose date-page parent is `2026-06-08` comes back
-        // attachable to the local page with no symbolic restore (ADR-037 / #119).
+        // attachable to the local page with no symbolic restore (ADR-037).
         let rel: crate::pull::supabase::SupabaseRelationship = serde_json::from_value(json!({
             "id": "e1",
             "in_node": "2026-06-08",

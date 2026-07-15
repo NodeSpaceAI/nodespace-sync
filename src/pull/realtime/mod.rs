@@ -1,7 +1,7 @@
 //! Supabase Realtime (Phoenix channels) pull-path transport.
 //!
 //! Replaces the SurrealDB `LIVE SELECT` bridge ([`super::live_select`]) for the
-//! Supabase backend (epic NodeSpaceAI/nodespace-sync#88, ADR-036). A
+//! Supabase backend (ADR-036). A
 //! [`RealtimeClient`] connects to `wss://{project}/realtime/v1/websocket`, joins
 //! one Phoenix channel per replicated table, keeps the socket alive with a 25s
 //! heartbeat, and forwards decoded `postgres_changes` rows to an `mpsc` channel.

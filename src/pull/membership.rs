@@ -1,4 +1,4 @@
-//! Membership reconciliation primitives (T9, epic NodeSpaceAI/nodespace-sync#88).
+//! Membership reconciliation primitives (T9).
 //!
 //! Realtime only delivers post-join changes and cursor replay only ever *adds*
 //! rows (see [`super::replay`]). Neither catches a membership change that happened
@@ -10,7 +10,7 @@
 //!
 //! The current set comes from the `my_collection_ids()` RPC — a SECURITY DEFINER
 //! function that returns only the caller's own memberships (the tenant's
-//! `collection_members` view is private; see nodespace-cloud#19). This module is
+//! `collection_members` view is private). This module is
 //! just the fetch + the pure set-diff; the daemon owns applying the delta (replay
 //! gained collections, drop lost ones).
 
@@ -55,8 +55,7 @@ pub async fn fetch_my_collections(
 }
 
 /// The RLS-visible subset of `ids` among the tenant's collection nodes, via
-/// `GET /rest/v1/nodes?id=in.(...)&node_type=eq.collection&is_deleted=eq.false`
-/// (cloud#47).
+/// `GET /rest/v1/nodes?id=in.(...)&node_type=eq.collection&is_deleted=eq.false`.
 ///
 /// `my_collection_ids()` returns raw MEMBERSHIPS, which a transitive access change
 /// doesn't touch: a `has_child` re-parent that puts a sub-collection under a
@@ -161,7 +160,7 @@ pub async fn fetch_reachable_node_ids(
 }
 
 /// Auto-redeem the caller's pending **email-bound** invites, via
-/// `POST /rest/v1/rpc/redeem_my_invites` (M4, NodeSpaceAI/nodespace-sync#146).
+/// `POST /rest/v1/rpc/redeem_my_invites` (M4).
 ///
 /// The SECURITY DEFINER function matches `auth.email()` against pending invites,
 /// creates the `member_of` edge for each, marks them accepted, and returns the
@@ -198,7 +197,7 @@ pub async fn redeem_my_invites(
     serde_json::from_str(&body).context("decode redeem_my_invites response")
 }
 
-/// Generic PostgREST call for a membership-operation RPC (M5, #147): `POST
+/// Generic PostgREST call for a membership-operation RPC (M5): `POST
 /// /rest/v1/rpc/<rpc>` with `args` as the JSON body, forwarding the caller's JWT
 /// so the cloud RPC's own admin / last-admin / open-vs-restricted gates apply
 /// (the daemon adds no authorization of its own).
@@ -261,7 +260,7 @@ const WHOLESALE_LOSS_MIN_SET: usize = 4;
 /// change — so the caller skips destructive lost-handling (which would otherwise
 /// `drop_collection_subtree` every dropped collection) until corroborated.
 ///
-/// Two cases (#204):
+/// Two cases:
 /// 1. The fetch is **empty** but memberships were previously known.
 /// 2. The fetch drops **more than half** of a reasonably-sized known set
 ///    (`>= WHOLESALE_LOSS_MIN_SET`). The old guard only covered the empty case, so
@@ -293,7 +292,7 @@ pub fn diff_membership(known: &[String], current: &[String]) -> MembershipDelta 
     }
 }
 
-/// Access-aware diff (cloud#47): keyed on ACCESSIBILITY, not raw membership.
+/// Access-aware diff: keyed on ACCESSIBILITY, not raw membership.
 /// `accessible` is the RLS-visible subset of `known ∪ current` (from
 /// [`fetch_accessible_collections`]). Versus [`diff_membership`]:
 ///
@@ -301,7 +300,7 @@ pub fn diff_membership(known: &[String], current: &[String]) -> MembershipDelta 
 ///   membership to a collection that's shadowed/invisible isn't replayed.
 /// - **lost** = any known collection no longer accessible (`known − accessible`) —
 ///   covering BOTH a removed membership AND a collection still in `my_collection_ids`
-///   that a newly-restricted ancestor has transitively hidden (the #47 gap).
+///   that a newly-restricted ancestor has transitively hidden (the gap).
 ///
 /// `new_known` therefore converges to `accessible ∩ (known ∪ current)` = `accessible`,
 /// so a shadowed collection neither replays nor lingers (no flip-flop). Sorted for
@@ -382,7 +381,7 @@ mod tests {
 
     #[test]
     fn access_diff_drops_shadowed_membership() {
-        // #47: `b` is still a member (in current) but no longer accessible
+        // `b` is still a member (in current) but no longer accessible
         // (transitively shadowed by a restricted ancestor) ⇒ lost, even though the
         // plain membership diff would keep it.
         let known = v(&["a", "b"]);
@@ -454,7 +453,7 @@ mod tests {
 
     #[test]
     fn wholesale_loss_guard_is_proportional() {
-        // #204: a flaky-but-200 RPC returning ONE stale collection out of many must
+        // A flaky-but-200 RPC returning ONE stale collection out of many must
         // be suspect (the old empty-only guard let this wipe all the others).
         assert!(is_suspicious_wholesale_loss(
             &v(&["a", "b", "c", "d", "e"]),

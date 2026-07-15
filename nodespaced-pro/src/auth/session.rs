@@ -1,4 +1,4 @@
-//! Persisted Pro session (#154; keychain-backed since #199 S2) — survives daemon
+//! Persisted Pro session (keychain-backed since S2) — survives daemon
 //! restarts so a returning user resumes without re-signing-in.
 //!
 //! Stores ONLY the rotating **refresh token** (+ the non-secret worker URL) in the
@@ -49,8 +49,8 @@ pub fn clear(store: &dyn SecretStore, user_id: &str) {
     let _ = store.delete(user_id);
 }
 
-/// One-time cleanup of the legacy #154 plaintext session file, superseded by
-/// keychain storage (#199 S2). A pre-existing install left a long-lived refresh
+/// One-time cleanup of the legacy plaintext session file, superseded by
+/// keychain storage (S2). A pre-existing install left a long-lived refresh
 /// token in `~/.nodespace/session-<user_id>.json`; delete it so no credential
 /// lingers on disk. Best-effort, no-op if absent. Called once at daemon startup.
 pub fn purge_legacy_file(user_id: &str) {
