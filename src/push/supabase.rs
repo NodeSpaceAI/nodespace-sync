@@ -43,7 +43,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
-use crate::push::postgrest::{PostgrestWriter, WriteOutcome};
+use crate::push::postgrest::{FkViolation, PostgrestWriter, WriteOutcome};
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
 ///
@@ -178,6 +178,20 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
 /// `relationships` columns are bare `UUID`. Strip the table prefix.
 fn strip_thing(thing: &str) -> &str {
     thing.split_once(':').map(|(_, key)| key).unwrap_or(thing)
+}
+
+/// Which endpoint of a relationship insert a `23503` FK body implicates.
+/// Postgres names the violated column in both the constraint name
+/// (`relationships_in_node_fkey`) and the detail (`Key (in_node)=(…)`). `None`
+/// when the body names neither column — the caller gives up rather than guess.
+fn missing_edge_endpoint<'a>(body: &str, in_node: &'a str, out_node: &'a str) -> Option<&'a str> {
+    if body.contains("in_node") {
+        Some(in_node)
+    } else if body.contains("out_node") {
+        Some(out_node)
+    } else {
+        None
+    }
 }
 
 /// Record a successful live push in sync state so the connect-heal sweep's
@@ -787,16 +801,83 @@ where
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
         // L2 echo key for edges (no version column); the pull side re-applies via
         // a sync-tagged NodeService so the L1 origin gate breaks the loop.
-        match self
-            .writer
-            .insert_relationship(&self.token(), &edge)
-            .await?
-        {
-            WriteOutcome::Applied { .. } => {
+        match self.writer.insert_relationship(&self.token(), &edge).await {
+            Ok(WriteOutcome::Applied { .. }) => {
                 debug!(rel_id = %rel.id, "supabase push: has_child edge applied")
             }
-            WriteOutcome::NotApplied => {
+            Ok(WriteOutcome::NotApplied) => {
                 warn!(rel_id = %rel.id, "supabase push: has_child edge RLS-rejected")
+            }
+            Err(e) => match e.downcast_ref::<FkViolation>() {
+                // The edge outran one of its endpoint `nodes` rows: heal inline.
+                Some(fk) => {
+                    self.heal_edge_endpoint_and_retry(&rel, &edge, &fk.body)
+                        .await?
+                }
+                None => return Err(e),
+            },
+        }
+        Ok(())
+    }
+
+    /// Heal a has_child edge whose INSERT hit a foreign-key violation (`23503`):
+    /// one of its endpoint `nodes` rows is missing in cloud — the live
+    /// edge-before-node race (the edge event outran its endpoint's insert, or
+    /// the endpoint was marked synced against a since-reprovisioned tenant).
+    /// Neither the live path nor the reconciliation sweep would ever retry an
+    /// edge whose endpoints are both already marked synced, so resolve the
+    /// missing endpoint locally via `fetch`, push it through the same atomic
+    /// node+`member_of` path a first push uses, and retry the edge exactly once.
+    /// Unresolvable states log and give up — the reconciliation sweep stays the
+    /// backstop for the nodes themselves.
+    async fn heal_edge_endpoint_and_retry(
+        &self,
+        rel: &RelationshipEvent,
+        edge: &Value,
+        fk_body: &str,
+    ) -> Result<()> {
+        let parent = strip_thing(&rel.from_id);
+        let child = strip_thing(&rel.to_id);
+        let Some(missing) = missing_edge_endpoint(fk_body, parent, child) else {
+            warn!(rel_id = %rel.id, "supabase push: edge FK violation names neither endpoint — giving up (sweep backstop)");
+            return Ok(());
+        };
+        let Some(push) = (self.fetch)(missing.to_string()).await? else {
+            warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint not found locally — giving up (sweep backstop)");
+            return Ok(());
+        };
+        let Some(collection) = push.collection_id.as_deref() else {
+            warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint has no collection for atomic insert — giving up");
+            return Ok(());
+        };
+        // Always the atomic INSERT path (never the OCC UPDATE): the cloud row is
+        // what's missing, regardless of what the local sync state believes.
+        match self
+            .writer
+            .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
+            .await?
+        {
+            WriteOutcome::Applied { cloud_version } => {
+                debug!(
+                    node_id = missing,
+                    cloud_version, "supabase push: inserted missing edge endpoint"
+                );
+                self.mark_pushed(missing, cloud_version).await;
+            }
+            WriteOutcome::NotApplied => {
+                warn!(
+                    node_id = missing,
+                    "supabase push: missing edge endpoint insert RLS-rejected — giving up"
+                );
+                return Ok(());
+            }
+        }
+        match self.writer.insert_relationship(&self.token(), edge).await? {
+            WriteOutcome::Applied { .. } => {
+                debug!(rel_id = %rel.id, "supabase push: has_child edge applied after endpoint heal")
+            }
+            WriteOutcome::NotApplied => {
+                warn!(rel_id = %rel.id, "supabase push: has_child edge RLS-rejected after endpoint heal")
             }
         }
         Ok(())
@@ -1050,6 +1131,153 @@ mod tests {
 
         cancel.cancel();
         let _ = handle.await;
+    }
+
+    /// A consumer wired to a scripted PostgREST stand-in, for driving handlers
+    /// directly (no run loop / event bus involved).
+    fn test_consumer<F, Fut>(base_url: &str, fetch: F) -> SupabasePushConsumer<F, Fut>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<PushNode>>> + Send,
+    {
+        let (_event_tx, event_rx) = broadcast::channel::<EventEnvelope>(4);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        SupabasePushConsumer::new(
+            event_rx,
+            Arc::new(EchoGuard::new()),
+            Arc::new(CloudTimeCache::new()),
+            writer,
+            token_rx,
+            gate_rx,
+            fetch,
+            CancellationToken::new(),
+            None,
+        )
+    }
+
+    /// The FK body names the violated column; the heal path must resolve it to
+    /// the right endpoint id — and refuse to guess when neither is named.
+    #[test]
+    fn missing_edge_endpoint_parses_violated_column() {
+        let in_body = r#"{"code":"23503","details":"Key (in_node)=(p1) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        assert_eq!(missing_edge_endpoint(in_body, "p1", "c1"), Some("p1"));
+        let out_body = r#"{"code":"23503","details":"Key (out_node)=(c1) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        assert_eq!(missing_edge_endpoint(out_body, "p1", "c1"), Some("c1"));
+        assert_eq!(
+            missing_edge_endpoint(r#"{"code":"23503"}"#, "p1", "c1"),
+            None
+        );
+    }
+
+    /// Live edge-before-node race: a has_child edge whose endpoint `nodes` row
+    /// is missing FK-fails (23503). The consumer must heal inline — fetch the
+    /// named endpoint, push it through the atomic node+member_of RPC, then
+    /// retry the edge exactly once. Without this, an edge whose endpoints are
+    /// both already marked-synced is never retried by any sweep.
+    #[tokio::test]
+    async fn edge_fk_violation_heals_endpoint_and_retries_once() {
+        use crate::push::test_server;
+        use std::sync::Mutex as StdMutex;
+
+        let fk_body = r#"{"code":"23503","details":"Key (in_node)=(parent-1) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
+            ("/rest/v1/relationships", 1) => (409, fk_body.to_string()),
+            ("/rest/v1/relationships", _) => (201, String::new()),
+            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let fetched: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let fetched_in_closure = fetched.clone();
+        let fetch = move |id: String| -> GateFut {
+            let fetched = fetched_in_closure.clone();
+            Box::pin(async move {
+                fetched.lock().expect("fetched lock").push(id.clone());
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "p", "version": 3 }),
+                    // Marked synced locally (an OCC UPDATE candidate) — the heal
+                    // must still take the atomic INSERT path, because the cloud
+                    // row is what's missing.
+                    expected_cloud_version: Some(2),
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 3,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: None,
+                }))
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        consumer
+            .handle_rel_upsert(
+                rel("r1", "node:parent-1", "node:child-1", "has_child"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *fetched.lock().unwrap(),
+            vec!["parent-1".to_string()],
+            "the FK-named endpoint (in_node = parent) is resolved locally"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/relationships".to_string(),
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+            ],
+            "edge → endpoint push → edge retry, in order, exactly once each"
+        );
+    }
+
+    /// When the FK-named endpoint can't be resolved locally (fetch → None), the
+    /// consumer logs and gives up after the single failed insert — no retry, no
+    /// surfaced error — leaving the reconciliation sweep as the backstop.
+    #[tokio::test]
+    async fn edge_fk_violation_with_unfetchable_endpoint_gives_up() {
+        use crate::push::test_server;
+        use std::sync::Mutex as StdMutex;
+
+        let fk_body = r#"{"code":"23503","details":"Key (out_node)=(child-1) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/relationships" => (409, fk_body.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let fetched: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let fetched_in_closure = fetched.clone();
+        let fetch = move |id: String| -> GateFut {
+            let fetched = fetched_in_closure.clone();
+            Box::pin(async move {
+                fetched.lock().expect("fetched lock").push(id);
+                Ok(None)
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        consumer
+            .handle_rel_upsert(
+                rel("r1", "node:parent-1", "node:child-1", "has_child"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(*fetched.lock().unwrap(), vec!["child-1".to_string()]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/relationships".to_string()],
+            "no endpoint push and no edge retry when the endpoint is unresolvable"
+        );
     }
 
     /// A successful live push records `mark_synced`, so the connect-heal
