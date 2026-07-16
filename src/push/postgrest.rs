@@ -32,6 +32,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use tracing::warn;
 
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 
@@ -147,7 +148,9 @@ pub fn is_rls_rejection(status: u16, body: &str) -> bool {
 }
 
 /// Classify an INSERT response. Success (2xx) → `Applied` at the version we
-/// wrote (no read-back); `42501` → `NotApplied`; anything else is an error.
+/// wrote (no read-back); `42501` → `NotApplied`; a foreign-key violation
+/// (`23503`) is a typed [`FkViolation`] error so callers can materialize the
+/// missing referenced row and retry; anything else is an opaque error.
 pub fn classify_insert(status: u16, body: &str, written_version: i64) -> Result<WriteOutcome> {
     if (200..300).contains(&status) {
         return Ok(WriteOutcome::Applied {
@@ -156,6 +159,13 @@ pub fn classify_insert(status: u16, body: &str, written_version: i64) -> Result<
     }
     if is_rls_rejection(status, body) {
         return Ok(WriteOutcome::NotApplied);
+    }
+    if is_fk_violation(status, body) {
+        return Err(FkViolation {
+            status,
+            body: body.to_string(),
+        }
+        .into());
     }
     bail!("PostgREST INSERT failed: HTTP {status}: {body}")
 }
@@ -179,6 +189,42 @@ pub fn is_unique_violation(status: u16, body: &str) -> bool {
         .ok()
         .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
         .is_some_and(|c| c == SQLSTATE_UNIQUE_VIOLATION)
+}
+
+/// SQLSTATE PostgreSQL raises when a write violates a foreign-key constraint.
+pub const SQLSTATE_FK_VIOLATION: &str = "23503";
+
+/// Does the response indicate a foreign-key violation (`23503`)? PostgREST
+/// surfaces it as HTTP 409 with the SQLSTATE in the JSON `code` — the same
+/// status a unique violation uses; only the SQLSTATE tells them apart.
+pub fn is_fk_violation(status: u16, body: &str) -> bool {
+    if status != 409 {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|c| c == SQLSTATE_FK_VIOLATION)
+}
+
+/// A foreign-key violation (`23503`) on a cloud write, carried as a typed error
+/// so callers can recognize it (via `anyhow` downcast), materialize the missing
+/// referenced row, and retry — e.g. a relationship edge racing ahead of its
+/// endpoint node's insert.
+#[derive(Debug, thiserror::Error)]
+#[error("PostgREST write violated a foreign key: HTTP {status}: {body}")]
+pub struct FkViolation {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Does a `23503` body implicate the atomic insert's collection endpoint —
+/// either by naming the collection id in the detail (`Key (in_node)=(<id>) is
+/// not present…`) or the `relationships.in_node` FK constraint? Only then can
+/// seeding the collection's `nodes` row make a retry succeed; other FK failures
+/// stay faults.
+fn fk_violation_names_collection(body: &str, collection_id: &str) -> bool {
+    body.contains(collection_id) || body.contains("relationships_in_node_fkey")
 }
 
 /// Classify a relationship-edge INSERT. Like [`classify_insert`], but a unique /
@@ -343,6 +389,12 @@ impl PostgrestWriter {
     /// Atomically INSERT a new node together with its `member_of` edge, via the
     /// `insert_node_with_member_of` RPC (a single transaction — avoids the
     /// orphan window). The RPC lives in the tenant schema (T1).
+    ///
+    /// Defense-in-depth for a fresh tenant: if the RPC FK-fails (`23503`)
+    /// because the collection's own `nodes` row does not exist yet (provisioning
+    /// owns that seed, but a not-yet-seeded tenant must not wedge every first
+    /// push), the collection row is materialized idempotently and the RPC is
+    /// retried exactly once.
     pub async fn insert_node_with_member_of(
         &self,
         jwt: &str,
@@ -352,20 +404,15 @@ impl PostgrestWriter {
     ) -> Result<WriteOutcome> {
         let id = require_id(node)?;
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
-        let resp = self
-            .auth(
-                self.http
-                    .post(rpc_url(&self.config.base_url, "insert_node_with_member_of")),
-                jwt,
-            )
-            .header("Content-Profile", &self.config.schema)
-            .header("Prefer", "return=minimal")
-            .json(&args)
-            .send()
-            .await
-            .context("rpc insert_node_with_member_of")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let (mut status, mut body) = self.call_insert_node_with_member_of(jwt, &args).await?;
+        if is_fk_violation(status, &body) && fk_violation_names_collection(&body, collection_id) {
+            warn!(
+                collection = collection_id,
+                "atomic node insert: collection row missing in cloud — seeding it and retrying once"
+            );
+            self.ensure_collection_node(jwt, collection_id).await?;
+            (status, body) = self.call_insert_node_with_member_of(jwt, &args).await?;
+        }
         // The node already exists in cloud (a re-push, or a leftover row from an
         // earlier run — e.g. today's date page). The atomic RPC is all-or-nothing,
         // so its member_of edge may be MISSING for such a row, which makes every
@@ -385,6 +432,69 @@ impl PostgrestWriter {
                 .record_cloud_write(id, cloud_version_for_echo(version, id));
         }
         Ok(outcome)
+    }
+
+    /// One `insert_node_with_member_of` RPC round-trip → `(status, body)`.
+    /// Classification stays with the caller so it can thread a seed-and-retry
+    /// between attempts.
+    async fn call_insert_node_with_member_of(
+        &self,
+        jwt: &str,
+        args: &Value,
+    ) -> Result<(u16, String)> {
+        let resp = self
+            .auth(
+                self.http
+                    .post(rpc_url(&self.config.base_url, "insert_node_with_member_of")),
+                jwt,
+            )
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal")
+            .json(args)
+            .send()
+            .await
+            .context("rpc insert_node_with_member_of")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        Ok((status, body))
+    }
+
+    /// Idempotently ensure a collection's `nodes` row exists — the FK target of
+    /// the atomic insert's `member_of` edge. A duplicate-key rejection (`23505`,
+    /// e.g. another device seeded it first) is success: the row being present is
+    /// the goal. Any other non-2xx is a fault for the caller's retry machinery.
+    async fn ensure_collection_node(&self, jwt: &str, collection_id: &str) -> Result<()> {
+        let row = serde_json::json!({
+            "id": collection_id,
+            "node_type": "collection",
+            "content": "Default Collection",
+            "properties": {},
+            "version": 1,
+        });
+        let resp = self
+            .auth(
+                self.http.post(table_url(&self.config.base_url, "nodes")),
+                jwt,
+            )
+            .header("Content-Profile", &self.config.schema)
+            .header("Prefer", "return=minimal")
+            .json(&row)
+            .send()
+            .await
+            .context("INSERT collection node request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if (200..300).contains(&status) {
+            // Our own write: record the echo entry so the pull stream doesn't
+            // re-apply it as a foreign change (same contract as `insert_node`).
+            self.echo
+                .record_cloud_write(collection_id, cloud_version_for_echo(1, collection_id));
+            return Ok(());
+        }
+        if is_unique_violation(status, &body) {
+            return Ok(());
+        }
+        bail!("collection node seed failed: HTTP {status}: {body}")
     }
 
     /// Idempotently ensure a `member_of(collection → node)` edge exists. Uses a
@@ -703,6 +813,169 @@ mod tests {
         assert!(!is_unique_violation(409, r#"{"code":"42501"}"#)); // RLS, not unique
         assert!(!is_unique_violation(403, r#"{"code":"23505"}"#)); // wrong status
         assert!(!is_unique_violation(201, ""));
+    }
+
+    /// A real PostgREST 23503 body — the fresh-tenant first-push failure shape:
+    /// the `member_of` edge references a collection whose `nodes` row was never
+    /// seeded.
+    const FK_BODY: &str = r#"{"code":"23503","details":"Key (in_node)=(c0000000-0000-0000-0000-000000000001) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+
+    #[test]
+    fn detects_fk_violation_only_on_409_23503() {
+        assert!(is_fk_violation(409, FK_BODY));
+        // Unique violation, RLS rejection, success, wrong status: all not-FK.
+        assert!(!is_fk_violation(
+            409,
+            r#"{"code":"23505","message":"dup key"}"#
+        ));
+        assert!(!is_fk_violation(
+            403,
+            r#"{"code":"42501","message":"new row violates row-level security policy"}"#
+        ));
+        assert!(!is_fk_violation(200, "{}"));
+        assert!(!is_fk_violation(403, FK_BODY)); // right SQLSTATE, wrong status
+        assert!(!is_fk_violation(409, "not json"));
+    }
+
+    /// An FK violation classifies as a typed [`FkViolation`] (downcastable) so
+    /// callers can materialize the missing referenced row and retry — on both
+    /// the node-insert and edge-insert classification paths.
+    #[test]
+    fn fk_violation_surfaces_as_typed_error() {
+        let err = classify_insert(409, FK_BODY, 1).unwrap_err();
+        let fk = err
+            .downcast_ref::<FkViolation>()
+            .expect("insert path carries the typed FkViolation");
+        assert_eq!(fk.status, 409);
+        assert!(fk.body.contains(SQLSTATE_FK_VIOLATION));
+
+        let err = classify_edge_insert(409, FK_BODY).unwrap_err();
+        assert!(
+            err.downcast_ref::<FkViolation>().is_some(),
+            "edge path propagates the typed FkViolation"
+        );
+        // Non-FK faults stay opaque.
+        let err = classify_insert(500, "boom", 1).unwrap_err();
+        assert!(err.downcast_ref::<FkViolation>().is_none());
+    }
+
+    /// The seed-and-retry gate: only an FK body implicating the collection
+    /// (its id in the detail, or the `in_node` constraint name) qualifies —
+    /// an unrelated FK must surface as a fault, not trigger a futile seed.
+    #[test]
+    fn fk_collection_gate_requires_collection_or_in_node_constraint() {
+        let collection = "c0000000-0000-0000-0000-000000000001";
+        assert!(fk_violation_names_collection(FK_BODY, collection));
+        // Constraint name alone qualifies even without the id in the detail.
+        assert!(fk_violation_names_collection(
+            r#"{"code":"23503","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#,
+            collection
+        ));
+        // A different row's FK (neither the collection id nor in_node): no retry.
+        assert!(!fk_violation_names_collection(
+            r#"{"code":"23503","details":"Key (out_node)=(abc) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#,
+            collection
+        ));
+    }
+
+    /// Fresh-tenant defense-in-depth: when the atomic RPC FK-fails because the
+    /// default collection `nodes` row was never seeded, the writer seeds the
+    /// collection row (bare INSERT) and retries the RPC exactly once.
+    #[tokio::test]
+    async fn atomic_insert_seeds_missing_collection_and_retries_once() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|nth, path| match (path, nth) {
+            ("/rest/v1/rpc/insert_node_with_member_of", 1) => (409, FK_BODY.to_string()),
+            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
+            ("/rest/v1/nodes", _) => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let out = writer
+            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .await
+            .unwrap();
+
+        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/nodes".to_string(),
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+            ],
+            "RPC → seed collection → RPC retry, in order, exactly once each"
+        );
+    }
+
+    /// The collection seed racing another device's seed (23505 duplicate) is
+    /// benign — the row exists, which is the goal — so the RPC retry proceeds.
+    #[tokio::test]
+    async fn collection_seed_duplicate_is_benign() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|nth, path| match (path, nth) {
+            ("/rest/v1/rpc/insert_node_with_member_of", 1) => (409, FK_BODY.to_string()),
+            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
+            ("/rest/v1/nodes", _) => (409, r#"{"code":"23505","message":"dup key"}"#.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let out = writer
+            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .await
+            .unwrap();
+
+        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "seed 23505 still retries the RPC"
+        );
+    }
+
+    /// An FK violation that does NOT implicate the collection is not retried —
+    /// it surfaces as the typed fault after a single RPC attempt.
+    #[tokio::test]
+    async fn atomic_insert_unrelated_fk_is_a_typed_fault_without_retry() {
+        use crate::push::test_server;
+
+        let foreign_fk = r#"{"code":"23503","details":"Key (out_node)=(abc) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (409, foreign_fk.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let err = writer
+            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .await
+            .unwrap_err();
+
+        assert!(err.downcast_ref::<FkViolation>().is_some());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_member_of".to_string()],
+            "no seed, no retry for an FK that seeding can't fix"
+        );
     }
 
     #[test]

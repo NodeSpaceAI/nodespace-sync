@@ -120,35 +120,65 @@ pub async fn create_person_from_profile(
 /// existing seed instead of minting a new node is what keeps "exactly one identity"
 /// true. Returns the re-read node (fresh version), or the input unchanged if the
 /// update failed (caller retries next reconnect).
+///
+/// Concurrency: two bind attempts can race this write (a boot-resume loop and an
+/// OAuth-kicked loop both read the person at the same version). The stamp is an
+/// idempotent field-merge, so the loser's version conflict is resolved by
+/// re-reading the fresh version and re-applying the merge exactly once —
+/// bounded, never a loop.
 pub async fn stamp_profile_onto_person(
     ns: &Arc<NodeService>,
     person: &nodespace_core::Node,
     jwt: &str,
 ) -> nodespace_core::Node {
-    let mut props = person.properties.clone();
-    let Some(person_ns) = props
-        .as_object_mut()
-        .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
-        .and_then(|v| v.as_object_mut())
-    else {
+    let Some(update) = stamped_profile_update(person, jwt) else {
         warn!(person = %person.id, "identity bind: person properties not an object — cannot stamp profile, adopting as-is");
         return person.clone();
     };
-    person_ns.insert("auth_status".into(), serde_json::json!("local"));
-    apply_profile_fields(person_ns, jwt);
-    let update = NodeUpdate {
-        properties: Some(props),
-        ..Default::default()
-    };
-    if let Err(e) = ns.update_node(&person.id, person.version, update).await {
-        warn!(person = %person.id, error = %e, "identity bind: stamping profile onto local person failed — adopting as-is, will retry");
-        return person.clone();
+    match ns.update_node(&person.id, person.version, update).await {
+        Ok(_) => {}
+        Err(NodeServiceError::VersionConflict { .. }) => {
+            let Some(fresh) = ns.get_node(&person.id).await.ok().flatten() else {
+                warn!(person = %person.id, "identity bind: person unreadable after a concurrent stamp — adopting as-is, will retry");
+                return person.clone();
+            };
+            let Some(update) = stamped_profile_update(&fresh, jwt) else {
+                warn!(person = %person.id, "identity bind: person properties not an object — cannot stamp profile, adopting as-is");
+                return fresh;
+            };
+            if let Err(e) = ns.update_node(&fresh.id, fresh.version, update).await {
+                warn!(person = %person.id, error = %e, "identity bind: stamping profile retry after version conflict failed — adopting as-is, will retry");
+                return fresh;
+            }
+        }
+        Err(e) => {
+            warn!(person = %person.id, error = %e, "identity bind: stamping profile onto local person failed — adopting as-is, will retry");
+            return person.clone();
+        }
     }
     ns.get_node(&person.id)
         .await
         .ok()
         .flatten()
         .unwrap_or_else(|| person.clone())
+}
+
+/// The stamp write, built from a node's CURRENT properties: merge
+/// `auth_status: "local"` + the JWT profile name/email into its `person`
+/// namespace, leaving every other field as-is. `None` when the properties are
+/// not a JSON object (nothing sane to merge onto).
+fn stamped_profile_update(person: &nodespace_core::Node, jwt: &str) -> Option<NodeUpdate> {
+    let mut props = person.properties.clone();
+    let person_ns = props
+        .as_object_mut()
+        .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
+        .and_then(|v| v.as_object_mut())?;
+    person_ns.insert("auth_status".into(), serde_json::json!("local"));
+    apply_profile_fields(person_ns, jwt);
+    Some(NodeUpdate {
+        properties: Some(props),
+        ..Default::default()
+    })
 }
 
 /// Insert `name`/`email` from the JWT profile claims into a person property map,
@@ -380,12 +410,53 @@ pub async fn ensure_identity_bound(
 /// `supabase_uid` is deliberately NOT written to the node's replicated properties —
 /// a person node in an open collection is readable by any tenant user, so
 /// the authoritative mapping stays server-side in `auth_identities`.
+///
+/// Concurrency: a concurrent bind attempt may have bumped the person between
+/// this caller's read and its write. The bound marker is an idempotent
+/// field-merge, so a version conflict is resolved by re-reading the fresh
+/// version and re-applying the merge exactly once — merging onto the FRESH
+/// properties, so whatever the concurrent writer stamped survives.
 async fn mark_person_bound(
     ns: &Arc<NodeService>,
     person: &nodespace_core::Node,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     uid: &str,
 ) {
+    match ns
+        .update_node(&person.id, person.version, bound_marker_update(person))
+        .await
+    {
+        Ok(_) => {}
+        Err(NodeServiceError::VersionConflict { .. }) => {
+            let Some(fresh) = ns.get_node(&person.id).await.ok().flatten() else {
+                warn!(person = %person.id, "identity bind: person unreadable after a concurrent write — will retry");
+                return;
+            };
+            if let Err(e) = ns
+                .update_node(&fresh.id, fresh.version, bound_marker_update(&fresh))
+                .await
+            {
+                warn!(error = %e, "identity bind: marking person bound failed after a version-conflict retry — will retry");
+                return;
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "identity bind: marking person bound failed — will retry");
+            return;
+        }
+    }
+    let mut st = sync_state.lock().await;
+    st.set_bound_person_id(&person.id, uid);
+    if let Err(e) = st.save() {
+        warn!(error = %e, "identity bind: persisting bound_person_id failed");
+    }
+}
+
+/// The bound-marker write, built from a node's CURRENT properties: flip
+/// `auth_status` → `"bound"` inside its `person` namespace, leaving every other
+/// field as-is. Non-object properties are written back unchanged (the
+/// pre-existing tolerance).
+fn bound_marker_update(person: &nodespace_core::Node) -> NodeUpdate {
     let mut props = person.properties.clone();
     if let Some(person_ns) = props
         .as_object_mut()
@@ -394,18 +465,9 @@ async fn mark_person_bound(
     {
         person_ns.insert("auth_status".into(), serde_json::json!("bound"));
     }
-    let update = NodeUpdate {
+    NodeUpdate {
         properties: Some(props),
         ..Default::default()
-    };
-    if let Err(e) = ns.update_node(&person.id, person.version, update).await {
-        warn!(error = %e, "identity bind: marking person bound failed — will retry");
-        return;
-    }
-    let mut st = sync_state.lock().await;
-    st.set_bound_person_id(&person.id, uid);
-    if let Err(e) = st.save() {
-        warn!(error = %e, "identity bind: persisting bound_person_id failed");
     }
 }
 
@@ -850,5 +912,144 @@ mod tests {
         st.clear_bound_person_id();
         assert!(st.bound_person_id().is_none());
         assert!(st.bound_uid().is_none());
+    }
+
+    /// Two orchestrator loops (a boot-resume racing an OAuth kick) can run the
+    /// bind concurrently: both read the person at the same version, so the
+    /// loser's stamp hits a version conflict. The retry must re-read the fresh
+    /// version and re-apply the idempotent merge — both callers converge on ONE
+    /// stamped person, and neither falls back to the unstamped seed.
+    #[tokio::test]
+    async fn concurrent_profile_stamps_converge_via_version_conflict_retry() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let seed = local_person_to_bind(&ns)
+            .await
+            .expect("core seeds one unbound person");
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"sub":"u1","email":"racer@user.dev","user_metadata":{"full_name":"Racer"}}"#,
+        );
+        let jwt = format!("hdr.{payload}.sig");
+
+        // Both attempts hold the SAME snapshot (same version) — exactly one
+        // write wins; the other must resolve its version conflict by retrying.
+        let (a, b) = tokio::join!(
+            stamp_profile_onto_person(&ns, &seed, &jwt),
+            stamp_profile_onto_person(&ns, &seed, &jwt),
+        );
+
+        // Exactly one person node remains — the seed, stamped.
+        let people = ns.query_nodes_by_type("person", None).await.unwrap();
+        assert_eq!(
+            people.len(),
+            1,
+            "concurrent stamps must not mint a second person"
+        );
+        let persisted = ns.get_node(&seed.id).await.unwrap().unwrap();
+        for (label, node) in [("first", &a), ("second", &b), ("persisted", &persisted)] {
+            assert_eq!(node.id, seed.id, "{label}: same identity node");
+            let person = node
+                .properties
+                .get("person")
+                .unwrap_or_else(|| panic!("{label}: missing person namespace"));
+            assert_eq!(
+                person.get("auth_status").and_then(|v| v.as_str()),
+                Some("local"),
+                "{label}: stamped"
+            );
+            assert_eq!(
+                person.get("email").and_then(|v| v.as_str()),
+                Some("racer@user.dev"),
+                "{label}: profile email present"
+            );
+        }
+        // Both writes landed (the winner's + the loser's retry at the fresh
+        // version): version advanced twice. Without the retry the loser bails
+        // and the node only advances once.
+        assert_eq!(
+            persisted.version,
+            seed.version + 2,
+            "the losing stamp retried at the fresh version instead of giving up"
+        );
+    }
+
+    /// The bound-marker write races the same way: a concurrent stamp bumped the
+    /// person after this caller read it. The version-conflict retry re-reads and
+    /// merges onto the FRESH properties — the concurrent write's fields survive
+    /// and the bind still lands + records local sync state.
+    #[tokio::test]
+    async fn mark_person_bound_retries_on_version_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let state_dir = tempfile::tempdir().unwrap();
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(state_dir.path().join("state.json")).unwrap(),
+        ));
+        let seed = local_person_to_bind(&ns)
+            .await
+            .expect("core seeds one unbound person");
+
+        // Concurrent stamp: another bind loop wrote name + auth_status after
+        // this caller read the person — the held snapshot is now stale.
+        ns.update_node(
+            &seed.id,
+            seed.version,
+            NodeUpdate {
+                properties: Some(
+                    serde_json::json!({ "person": { "auth_status": "local", "name": "Racer" } }),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Without the retry this warned and returned: person left unbound,
+        // sync state left empty.
+        mark_person_bound(&ns, &seed, &sync_state, "uid-1").await;
+
+        assert_eq!(
+            sync_state.lock().await.bound_person_id(),
+            Some(seed.id.as_str())
+        );
+        assert_eq!(sync_state.lock().await.bound_uid(), Some("uid-1"));
+        let fresh = ns.get_node(&seed.id).await.unwrap().unwrap();
+        let person = fresh.properties.get("person").unwrap();
+        assert_eq!(
+            person.get("auth_status").and_then(|v| v.as_str()),
+            Some("bound")
+        );
+        assert_eq!(
+            person.get("name").and_then(|v| v.as_str()),
+            Some("Racer"),
+            "the retry merges onto the fresh properties — the concurrent stamp survives"
+        );
     }
 }
