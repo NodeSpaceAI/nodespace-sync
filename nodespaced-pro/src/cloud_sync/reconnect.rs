@@ -20,8 +20,29 @@ use nodespace_sync::pull::replay::{
     replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
 };
 use nodespace_sync::state::SyncStateManager;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tracing::{debug, error, info, warn};
+
+/// Emit a catch-up progress count to the sync pill at most once per this many
+/// rows applied, so a large replay (tens of thousands of rows) advances the
+/// counter without formatting and sending a string per row.
+const PROGRESS_EMIT_EVERY: usize = 500;
+
+/// Format a count with thousands separators for the sync-progress pill
+/// (`24191` → `24,191`), so a large catch-up count stays readable without
+/// pulling in a formatting crate.
+fn with_commas(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// Identifies one reconnect catch-up cycle.
 ///
@@ -101,6 +122,7 @@ pub async fn run_reconnect_replay(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     cycle: CycleToken,
+    progress_tx: &watch::Sender<String>,
 ) -> Option<PendingCursorAdvance> {
     let cursor = sync_state.lock().await.last_sync_cursor();
     // Bound the replay client with the same 30s timeout as the other startup-sweep
@@ -139,6 +161,7 @@ pub async fn run_reconnect_replay(
             // the caught-up set in one burst instead of re-rendering once per node as
             // they trickle in across the per-node `apply_change` awaits.
             let node_batch = ns.begin_batch_emit();
+            let mut applied_count = 0usize;
             for change in applies {
                 let seq = change.sync_seq();
                 if apply_change(ns, &pending_edges, &order_cache, change)
@@ -147,6 +170,14 @@ pub async fn run_reconnect_replay(
                 {
                     if let Some(s) = seq {
                         applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
+                    }
+                    applied_count += 1;
+                    if applied_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
+                        let _ = progress_tx.send(format!(
+                            "{}/{} nodes",
+                            with_commas(applied_count),
+                            with_commas(n)
+                        ));
                     }
                 } else {
                     halted = true;
@@ -194,6 +225,7 @@ pub async fn run_reconnect_replay(
                     // Same render-coalescing for the edge sweep — one burst, not
                     // one re-render per edge.
                     let rel_batch = ns.begin_batch_emit();
+                    let mut rel_count = 0usize;
                     for change in rel_applies {
                         let seq = match &change {
                             nodespace_sync::pull::supabase::RemoteApply::RelUpsert { rel }
@@ -211,6 +243,14 @@ pub async fn run_reconnect_replay(
                             }
                             Ok(true) => {} // applied, but after a gap — hold the cursor
                             _ => gap = true, // buffered (Ok(false)) or failed (Err)
+                        }
+                        rel_count += 1;
+                        if rel_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
+                            let _ = progress_tx.send(format!(
+                                "{}/{} links",
+                                with_commas(rel_count),
+                                with_commas(rn)
+                            ));
                         }
                     }
                     drop(rel_batch); // flush the coalesced edge-apply burst
@@ -712,6 +752,18 @@ async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> 
 mod tests {
     use super::*;
     use nodespace_core::{InsertPosition, Node, SqliteStore};
+
+    /// The progress counter groups digits so a large catch-up count stays
+    /// readable on the sync pill.
+    #[test]
+    fn with_commas_groups_thousands() {
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(42), "42");
+        assert_eq!(with_commas(999), "999");
+        assert_eq!(with_commas(1_000), "1,000");
+        assert_eq!(with_commas(24_191), "24,191");
+        assert_eq!(with_commas(1_234_567), "1,234,567");
+    }
 
     /// The lost-collection drop removes the collection's whole `has_child` subtree
     /// (collection + descendants) and reports success; a collection with nothing

@@ -26,6 +26,7 @@ mod reconnect;
 
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator, AutoSignin};
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -101,6 +102,16 @@ pub struct CloudSyncSvc {
     /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (S6).
     /// Empty when signed out.
     user_email_tx: watch::Sender<String>,
+    /// Set once the first orchestrator loop is spawned; suppresses duplicate
+    /// spawns. `spawn_orchestrator` is reachable from three paths — boot session
+    /// resume, every interactive `InitiateOAuth`, and `--auto-signin` — and the
+    /// loop never exits (on sign-out it parks on the shared token store's
+    /// `wait_for_change`), so a second spawn would build a second live
+    /// `SupabaseSyncService`: a doubled startup catch-up sweep, doubled cloud
+    /// reads/egress, and two connections joining the same channels. A later
+    /// sign-in still works with the duplicate suppressed because it deposits its
+    /// token into the shared store, which the parked loop wakes on.
+    orchestrator_spawned: Arc<AtomicBool>,
 }
 
 impl CloudSyncSvc {
@@ -136,6 +147,7 @@ impl CloudSyncSvc {
             signout_tx,
             enable_sync_tx,
             user_email_tx,
+            orchestrator_spawned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -157,6 +169,7 @@ impl CloudSyncSvc {
             signout_rx: self.signout_tx.subscribe(),
             enable_sync_rx: self.enable_sync_tx.subscribe(),
             user_email_tx: self.user_email_tx.clone(),
+            orchestrator_spawned: self.orchestrator_spawned.clone(),
         }
     }
 }
@@ -187,6 +200,10 @@ pub struct OrchestratorHandles {
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
     /// onto outgoing events (S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,
+    /// Shared spawn-once latch (see `CloudSyncSvc::orchestrator_spawned`).
+    /// `spawn_orchestrator` compare-and-sets this false→true and returns early
+    /// if it was already set, so no more than one orchestrator loop ever runs.
+    pub orchestrator_spawned: Arc<AtomicBool>,
 }
 
 impl OrchestratorHandles {
