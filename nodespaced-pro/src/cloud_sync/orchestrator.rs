@@ -230,6 +230,20 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // in-session opt-in propagates without restarting the connection. A read
         // error gates as `false`: the safe direction is to withhold, and the
         // opt-in sweep uploads anything withheld.
+        //
+        // ASSUMPTION: consent only ever flips false→true mid-session (every
+        // `set_sync_enabled` call site writes `true`; there is no revocation
+        // path). If a "disable sync" surface is ever added, it MUST also bump
+        // this gate (or an equivalent signal) — otherwise the sweep would stop
+        // (it re-reads per pass) while the live consumer kept publishing until
+        // the next reconnect.
+        //
+        // Scope note: this gates the GRAPH-content push paths. The identity
+        // bind (one PersonNode row + auth_identities, `ensure_identity_bound`
+        // below) and pending-invite redemption intentionally run pre-consent —
+        // they are the minimum identity surface membership RPCs need
+        // (accept_invite 403s without a bound identity), not user graph
+        // content. Recorded on the consent-bypass issue.
         let sync_enabled_seed = match node_service.get_sync_enabled().await {
             Ok(v) => v,
             Err(e) => {

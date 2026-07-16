@@ -28,9 +28,13 @@ pub fn is_migratable_id(id: &str) -> bool {
     !id.is_empty()
 }
 
-/// The cloud `nodes` row for a local node — only the columns the tenant schema
-/// replicates (`title`/`lifecycle_status` are local-only Core fields). Identical
-/// shape to the live push path's `build_fetch`.
+/// The cloud `nodes` row for a local node — identical shape to the live push
+/// path's `build_fetch` (`title` stays local: it's derived). The sweep is the
+/// primary upload path for everything created before consent (EnableSync), so
+/// its row must carry the same shared state the live path replicates:
+/// `lifecycle_status` (a node trashed pre-consent must not upload as active)
+/// and `modified_at` (the LWW tie-break key — without it the cloud timestamp is
+/// server-defaulted and true LWW degrades to local-wins).
 pub fn node_row(node: &Node) -> Value {
     json!({
         "id": node.id,
@@ -38,6 +42,8 @@ pub fn node_row(node: &Node) -> Value {
         "content": node.content,
         "properties": node.properties,
         "version": node.version,
+        "lifecycle_status": node.lifecycle_status,
+        "modified_at": node.modified_at.to_rfc3339(),
     })
 }
 
@@ -98,17 +104,26 @@ pub async fn push_children_edges(
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
     let mut pushed = 0;
-    for child in &children {
+    for (position, child) in children.iter().enumerate() {
         // Skip edges to non-migratable children (symbolic/date ids) — their node
         // wasn't pushed, and the cloud `relationships` endpoints are UUID.
         if !is_migratable_id(&child.id) {
             continue;
         }
+        // Carry a sibling `order` so the receiver places the children in the
+        // sender's order instead of appending at the end (mirroring the live
+        // path's edge row). `get_children` returns children sorted by their
+        // local fractional order; the exact float values live on the local edge
+        // rows (not reachable through `NodeService`), so project the sorted
+        // POSITION as a 1-based sequence — the receiver only sorts by the
+        // value, so the ordering round-trips exactly, and later live reorders
+        // carry their real fractional values which interleave correctly.
         let edge = json!({
             "id": edge_id(parent_id, &child.id, "has_child"),
             "in_node": parent_id,
             "out_node": child.id,
             "relationship_type": "has_child",
+            "properties": { "order": (position + 1) as f64 },
         });
         match writer.insert_relationship(jwt, &edge).await? {
             WriteOutcome::Applied { .. } => pushed += 1,
@@ -125,7 +140,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn node_row_carries_only_replicated_columns() {
+    fn node_row_matches_the_live_push_shape() {
         let node = Node::new_with_id(
             "n1".into(),
             "text".into(),
@@ -138,9 +153,15 @@ mod tests {
         assert_eq!(row["content"], "hello");
         assert_eq!(row["properties"]["k"], "v");
         assert_eq!(row["version"], 1);
-        // Local-only fields must NOT be sent (PGRST204 on the unknown column).
+        // Shared state the live path replicates must be carried by the sweep
+        // too — it is the primary upload path for pre-consent content.
+        assert_eq!(row["lifecycle_status"], node.lifecycle_status);
+        assert_eq!(
+            row["modified_at"],
+            Value::String(node.modified_at.to_rfc3339())
+        );
+        // Derived-local fields must NOT be sent (PGRST204 on the unknown column).
         assert!(row.get("title").is_none());
-        assert!(row.get("lifecycle_status").is_none());
     }
 
     #[test]
