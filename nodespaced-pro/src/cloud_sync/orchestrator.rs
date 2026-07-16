@@ -222,12 +222,60 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             order_cache: Arc::new(Mutex::new(EdgeCache::default())),
         };
 
+        // Consent gate for the LIVE push consumer. The sweep half of the push
+        // path re-checks `get_sync_enabled` on every pass, but the live
+        // domain-event consumer runs for the life of the connection — so it reads
+        // the flag through this watch channel instead. Seeded with the current
+        // value; the task below re-reads the flag on every EnableSync bump so an
+        // in-session opt-in propagates without restarting the connection. A read
+        // error gates as `false`: the safe direction is to withhold, and the
+        // opt-in sweep uploads anything withheld.
+        let sync_enabled_seed = match node_service.get_sync_enabled().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "orchestrator: reading sync_enabled failed — gating live push until EnableSync");
+                false
+            }
+        };
+        let (push_gate_tx, push_gate_rx) = watch::channel(sync_enabled_seed);
+        let push_gate = {
+            let node_service = node_service.clone();
+            let mut enable_rx = handles.enable_sync_rx.clone();
+            let gate_cancel = cancel.clone();
+            tokio::spawn(async move {
+                // React only to bumps after this connection started; the seed
+                // above already reflects the current state.
+                enable_rx.borrow_and_update();
+                // Close the seed→spawn race: an EnableSync that landed between
+                // the seed read and the mark-seen above would otherwise be
+                // swallowed with the gate still closed. One authoritative
+                // re-read makes the gate current with everything before this
+                // point; from here on, bumps drive it.
+                let enabled = node_service.get_sync_enabled().await.unwrap_or(false);
+                let _ = push_gate_tx.send(enabled);
+                loop {
+                    tokio::select! {
+                        _ = gate_cancel.cancelled() => return,
+                        changed = enable_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let enabled =
+                                node_service.get_sync_enabled().await.unwrap_or(false);
+                            let _ = push_gate_tx.send(enabled);
+                        }
+                    }
+                }
+            })
+        };
+
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
             realtime,
             postgrest,
             echo: echo.clone(),
             cloud_time: cloud_time.clone(),
             domain_events,
+            sync_enabled_rx: push_gate_rx,
             fetch,
             apply,
             // The daemon owns refresh (Worker-brokered token_store + refresh_lock),
@@ -480,6 +528,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         unsynced_sweep.abort();
         token_refresh.abort();
         startup_sweep.abort();
+        push_gate.abort();
         // Await the aborted sweep before the next iteration spawns a replacement
         // (C1). `abort` only flags cancellation at the next poll, so a sweep
         // parked mid-HTTP could otherwise complete one more cloud write
@@ -492,6 +541,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let _ = unsynced_sweep.await;
         let _ = token_refresh.await;
         let _ = startup_sweep.await;
+        let _ = push_gate.await;
         let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
