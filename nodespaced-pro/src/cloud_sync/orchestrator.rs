@@ -384,6 +384,14 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 }
                 let _ = bridge_status_tx.send(ev);
             };
+            // The `startup_sweep` task solely owns the `sweep_done` sender and drops
+            // it the instant the catch-up finishes (minutes into a session that can
+            // run for hours). A closed `watch` receiver is permanently ready with an
+            // error, so an unbiased `select!` arm that just `continue`s on that error
+            // would busy-spin a worker thread for the rest of the session. Once the
+            // channel closes we disable the arm instead — the promotion to `Synced`
+            // has already been emitted and no further `sweep_done` change can arrive.
+            let mut sweep_done_open = true;
             loop {
                 tokio::select! {
                     _ = bridge_cancel.cancelled() => return,
@@ -400,15 +408,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         let s = svc_status_rx.borrow().clone();
                         emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow(), &bridge_progress.borrow());
                     }
-                    changed = bridge_sweep_done.changed() => {
+                    changed = bridge_sweep_done.changed(), if sweep_done_open => {
+                        // Catch-up finished (Ok) → re-emit so a held-back `Connected`
+                        // is promoted `Syncing`→`Synced`. Sender dropped (Err) → emit
+                        // the final state once (covers a completion signal that
+                        // coalesced with the drop) and disable this arm so the closed
+                        // receiver can't spin the select for the rest of the session.
                         if changed.is_err() {
-                            // Sweep task dropped its sender without signalling done
-                            // (e.g. cancelled). Leave the last status as-is; the next
-                            // socket event or orchestrator iteration corrects it.
-                            continue;
+                            sweep_done_open = false;
                         }
-                        // Catch-up finished — re-emit the current socket status so a
-                        // held-back `Connected` is promoted from `Syncing` to `Synced`.
                         let s = svc_status_rx.borrow().clone();
                         emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow(), &bridge_progress.borrow());
                     }
