@@ -288,6 +288,13 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// rotates the `Authorization` header transparently. Each write is evaluated
     /// by Postgres RLS as this user.
     token_rx: watch::Receiver<String>,
+    /// Consent gate: current value of the active database's `sync_enabled` flag.
+    /// While `false` (signed in, not yet opted into cloud sync) every received
+    /// local event is dropped instead of published — mirroring the sweep's
+    /// `get_sync_enabled` guard, so consent gates BOTH push paths. Nothing is
+    /// lost: the dropped nodes stay locally unsynced, and the EnableSync-kicked
+    /// sweep uploads the withheld graph the moment the user opts in.
+    sync_enabled_rx: watch::Receiver<bool>,
     fetch: F,
     cancel: CancellationToken,
     /// Sync-state bookkeeping. On a successful live push, record
@@ -314,6 +321,7 @@ where
         cloud_time: Arc<CloudTimeCache>,
         writer: PostgrestWriter,
         token_rx: watch::Receiver<String>,
+        sync_enabled_rx: watch::Receiver<bool>,
         fetch: F,
         cancel: CancellationToken,
         sync_state: Option<Arc<Mutex<SyncStateManager>>>,
@@ -324,6 +332,7 @@ where
             cloud_time,
             writer,
             token_rx,
+            sync_enabled_rx,
             fetch,
             cancel,
             sync_state,
@@ -396,6 +405,18 @@ where
                     }
                     Err(broadcast::error::TryRecvError::Closed) => break,
                 }
+            }
+
+            // Consent gate: with sync disabled (signed in, not yet opted in)
+            // nothing may leave the device. Drop the burst — the nodes stay
+            // locally unsynced, and the EnableSync bump kicks an immediate full
+            // sweep that uploads them if/when the user consents.
+            if !*self.sync_enabled_rx.borrow() {
+                debug!(
+                    dropped = batch.len(),
+                    "supabase push: sync disabled — withholding local events until consent"
+                );
+                continue;
             }
 
             for env in coalesce_push_batch(batch) {
@@ -942,6 +963,93 @@ mod tests {
     fn coalesce_noop_for_empty_and_singleton() {
         assert!(coalesce_push_batch(vec![]).is_empty());
         assert_eq!(coalesce_push_batch(vec![env_upsert("x")]).len(), 1);
+    }
+
+    type GateFut = std::pin::Pin<Box<dyn Future<Output = Result<Option<PushNode>>> + Send>>;
+
+    fn gate_fetch(id: String) -> GateFut {
+        Box::pin(async move {
+            Ok(Some(PushNode {
+                row: json!({ "id": id, "node_type": "text", "content": "x", "version": 1 }),
+                expected_cloud_version: None,
+                collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                version: 1,
+                local_modified_at: Utc::now(),
+                local_parent_id: None,
+            }))
+        })
+    }
+
+    /// The consent gate: with `sync_enabled=false` (signed in, not yet opted
+    /// into cloud sync) the live consumer must publish NOTHING — no bytes leave
+    /// the device — and flipping the gate lets the very next event through.
+    /// Mirrors the sweep-gate test's stand-in cloud: a TCP listener that flags
+    /// any connection. Pins the round-1 consent-bypass finding (sync#321).
+    #[tokio::test]
+    async fn consent_gate_withholds_live_pushes_until_enabled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connected = Arc::new(AtomicBool::new(false));
+        let flag = connected.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                flag.store(true, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let (event_tx, event_rx) = broadcast::channel::<EventEnvelope>(16);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let cancel = CancellationToken::new();
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(
+                format!("http://{addr}"),
+                "anon",
+                "tenant_test",
+            ),
+            Arc::new(EchoGuard::new()),
+        );
+        let consumer = SupabasePushConsumer::new(
+            event_rx,
+            Arc::new(EchoGuard::new()),
+            Arc::new(CloudTimeCache::new()),
+            writer,
+            token_rx,
+            gate_rx,
+            gate_fetch as fn(String) -> GateFut,
+            cancel.clone(),
+            None,
+        );
+        let handle = tokio::spawn(consumer.run());
+
+        // Signed in, consent OFF: a local create must not reach the cloud.
+        event_tx.send(env_upsert("n-gated")).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "no bytes leave the device while sync_enabled=false"
+        );
+
+        // Consent ON (EnableSync): the next event publishes.
+        gate_tx.send(true).unwrap();
+        event_tx.send(env_upsert("n-open")).unwrap();
+        for _ in 0..200 {
+            if connected.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            connected.load(Ordering::SeqCst),
+            "after EnableSync the live consumer pushes again"
+        );
+
+        cancel.cancel();
+        let _ = handle.await;
     }
 
     /// A successful live push records `mark_synced`, so the connect-heal

@@ -209,6 +209,8 @@ async fn spawn_device(
         echo,
         cloud_time: Arc::new(CloudTimeCache::new()),
         domain_events,
+        // Validation slice has no consent surface — sync is always on.
+        sync_enabled_rx: tokio::sync::watch::channel(true).1,
         fetch,
         apply: LocalApply { ns: sync_ns },
         session: None,

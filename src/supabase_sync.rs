@@ -92,6 +92,13 @@ where
     pub cloud_time: Arc<CloudTimeCache>,
     /// Local domain-event subscription (push input).
     pub domain_events: broadcast::Receiver<EventEnvelope>,
+    /// Consent gate for the live push consumer: current value of the active
+    /// database's `sync_enabled` flag. While `false`, locally-generated domain
+    /// events are dropped instead of published (the pull direction is
+    /// unaffected); the caller flips it to `true` when the user opts in
+    /// (EnableSync), whose sweep then uploads the withheld graph. Callers
+    /// without a consent concept (tests) pass a channel holding `true`.
+    pub sync_enabled_rx: watch::Receiver<bool>,
     /// Push-side resolver: `node_id` → cloud-row payload (`None` ⇒ gone locally).
     pub fetch: F,
     /// Pull-side apply: write a decoded [`crate::pull::supabase::RemoteApply`] to
@@ -158,6 +165,7 @@ where
             echo,
             cloud_time,
             domain_events,
+            sync_enabled_rx,
             fetch,
             apply,
             session,
@@ -205,6 +213,7 @@ where
             cloud_time,
             writer,
             token_rx.clone(),
+            sync_enabled_rx,
             fetch,
             cancel.clone(),
             sync_state,
@@ -341,6 +350,7 @@ mod tests {
             echo: Arc::new(EchoGuard::new()),
             cloud_time: Arc::new(CloudTimeCache::new()),
             domain_events: rx,
+            sync_enabled_rx: watch::channel(true).1,
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,
             session: None,
@@ -376,6 +386,7 @@ mod tests {
             echo: Arc::new(EchoGuard::new()),
             cloud_time: Arc::new(CloudTimeCache::new()),
             domain_events: rx,
+            sync_enabled_rx: watch::channel(true).1,
             fetch: stub_fetch as fn(String) -> FetchFut,
             apply: StubApply,
             session: None,

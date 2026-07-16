@@ -203,6 +203,22 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 "not signed in — cannot migrate",
             ));
         };
+        // Consent gate: the migration is a whole-graph upload, so the same
+        // `sync_enabled` consent that gates the live push consumer and the sweep
+        // gates it too. Without this, any gRPC client could route a signed-in
+        // but not-yet-consented database's entire graph into the shared tenant —
+        // and strand it there, since the gated live path then withholds every
+        // subsequent edit/delete of the uploaded rows.
+        if !self
+            .node_service
+            .get_sync_enabled()
+            .await
+            .map_err(|e| Status::internal(format!("read sync_enabled: {e}")))?
+        {
+            return Err(Status::failed_precondition(
+                "sync is disabled for this database — consent (EnableSync) is required before migrating",
+            ));
+        }
         let jwt = token.access_token;
         let writer = PostgrestWriter::new(
             PostgrestConfig::new(
