@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +46,19 @@ use super::{OrchestratorHandles, ProConfig, SYNC_TABLES};
 /// of one sweep per event.
 const UNSYNCED_SWEEP_DEBOUNCE: Duration = Duration::from_secs(3);
 
+/// Claim the single orchestrator-spawn slot. Returns `true` for the first caller
+/// (which should spawn the loop) and `false` for every caller after it (a
+/// duplicate spawn to suppress). The latch is shared across every
+/// `OrchestratorHandles` clone via its `Arc<AtomicBool>`, so all three spawn
+/// paths (boot resume, `InitiateOAuth`, `--auto-signin`) compete for the one
+/// slot. Never reset: the loop outlives sign-out, so there is never a second
+/// live loop to make room for.
+fn claim_orchestrator_spawn(latch: &std::sync::atomic::AtomicBool) -> bool {
+    latch
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -52,6 +66,18 @@ pub fn spawn_orchestrator(
     status_tx: watch::Sender<SyncStatusEvent>,
     cancel: CancellationToken,
 ) {
+    // Spawn-once guard. This function is reachable from boot session-resume,
+    // every interactive `InitiateOAuth`, and `--auto-signin`; the loop below
+    // never exits (on sign-out it parks on `token_store.wait_for_change`), so a
+    // second spawn would build a second live `SupabaseSyncService` — a doubled
+    // startup catch-up sweep and doubled cloud egress. A later sign-in still
+    // works with the duplicate suppressed: it deposits its token into the shared
+    // `token_store`, which the already-parked loop wakes on.
+    if !claim_orchestrator_spawn(&handles.orchestrator_spawned) {
+        debug!("orchestrator already running; suppressing duplicate spawn");
+        return;
+    }
+
     // Apply-side NodeService is tagged `sync-service` so the L1 echo gate
     // suppresses the resulting domain event from being re-pushed.
     let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
@@ -314,6 +340,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // completion.
         let (sweep_done_tx, sweep_done_rx) = watch::channel(false);
 
+        // Free-form catch-up progress (e.g. "12,000/24,191 nodes"), published by
+        // the replay as it applies rows. The bridge below uses it as the `Syncing`
+        // detail so the pill shows a moving counter instead of a static "catching
+        // up with cloud" that reads as a hang. Empty until the first batch lands.
+        let (progress_tx, progress_rx) = watch::channel(String::new());
+
         // Bridge svc status → gRPC status, scoped to this iteration. While the
         // background catch-up runs, a live-socket `Connected` is downgraded to
         // `Syncing` so the pill doesn't flip to "Synced" before history has caught
@@ -326,42 +358,67 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let bridge_status_tx = status_tx.clone();
         let bridge_cancel = cancel.clone();
         let mut bridge_sweep_done = sweep_done_rx.clone();
+        let mut bridge_progress = progress_rx.clone();
         let bridge_email = user_email.clone();
         let bridge = tokio::spawn(async move {
             // Emit the current svc status, downgrading a premature `Connected` to
-            // `Syncing` until the background catch-up is done.
+            // `Syncing` until the background catch-up is done. The `progress`
+            // string (row counts) replaces the static detail while it downgrades,
+            // so the pill shows liveness; falls back to the static text before the
+            // first batch lands.
             let emit = |bridge_status_tx: &watch::Sender<SyncStatusEvent>,
                         s: &SyncStatus,
-                        sweep_done: bool| {
+                        sweep_done: bool,
+                        progress: &str| {
                 let mut ev = sync_status_to_pb(s);
                 if ev.state == PbState::Connected as i32 && !sweep_done {
                     ev.state = PbState::Syncing as i32;
-                    ev.detail = "catching up with cloud".into();
+                    ev.detail = if progress.is_empty() {
+                        "catching up with cloud".into()
+                    } else {
+                        progress.to_string()
+                    };
                 }
                 if ev.user_email.is_empty() {
                     ev.user_email = bridge_email.clone();
                 }
                 let _ = bridge_status_tx.send(ev);
             };
+            // The `startup_sweep` task solely owns the `sweep_done` sender and drops
+            // it the instant the catch-up finishes (minutes into a session that can
+            // run for hours). A closed `watch` receiver is permanently ready with an
+            // error, so an unbiased `select!` arm that just `continue`s on that error
+            // would busy-spin a worker thread for the rest of the session. Once the
+            // channel closes we disable the arm instead — the promotion to `Synced`
+            // has already been emitted and no further `sweep_done` change can arrive.
+            let mut sweep_done_open = true;
             loop {
                 tokio::select! {
                     _ = bridge_cancel.cancelled() => return,
                     changed = svc_status_rx.changed() => {
                         if changed.is_err() { return; }
                         let s = svc_status_rx.borrow().clone();
-                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow());
+                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow(), &bridge_progress.borrow());
                     }
-                    changed = bridge_sweep_done.changed() => {
-                        if changed.is_err() {
-                            // Sweep task dropped its sender without signalling done
-                            // (e.g. cancelled). Leave the last status as-is; the next
-                            // socket event or orchestrator iteration corrects it.
-                            continue;
-                        }
-                        // Catch-up finished — re-emit the current socket status so a
-                        // held-back `Connected` is promoted from `Syncing` to `Synced`.
+                    changed = bridge_progress.changed() => {
+                        if changed.is_err() { continue; }
+                        // A new count landed — re-emit the current socket status so
+                        // the downgraded `Syncing` detail advances. No-op once the
+                        // socket is past `Connected` or the sweep is done.
                         let s = svc_status_rx.borrow().clone();
-                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow());
+                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow(), &bridge_progress.borrow());
+                    }
+                    changed = bridge_sweep_done.changed(), if sweep_done_open => {
+                        // Catch-up finished (Ok) → re-emit so a held-back `Connected`
+                        // is promoted `Syncing`→`Synced`. Sender dropped (Err) → emit
+                        // the final state once (covers a completion signal that
+                        // coalesced with the drop) and disable this arm so the closed
+                        // receiver can't spin the select for the rest of the session.
+                        if changed.is_err() {
+                            sweep_done_open = false;
+                        }
+                        let s = svc_status_rx.borrow().clone();
+                        emit(&bridge_status_tx, &s, *bridge_sweep_done.borrow(), &bridge_progress.borrow());
                     }
                 }
             }
@@ -413,6 +470,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let sync_service_local = sync_service_local.clone();
             let sync_state = handles.sync_state.clone();
             let sweep_cancel = cancel.clone();
+            let progress_tx = progress_tx.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = sweep_cancel.cancelled() => {}
@@ -432,6 +490,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             &sync_service_local,
                             &sync_state,
                             cycle,
+                            &progress_tx,
                         )
                         .await;
                         // Redeem any pending email-bound invites (M4) now that the
@@ -1121,6 +1180,73 @@ mod tests {
         )));
     }
 
+    fn test_config() -> ProConfig {
+        ProConfig {
+            base_url: String::new(),
+            anon_key: String::new(),
+            schema: "tenant_test".into(),
+            collection: "c0000000-0000-0000-0000-000000000001".into(),
+            user_id: "u1".into(),
+            email: String::new(),
+            password: String::new(),
+            access_token: String::new(),
+        }
+    }
+
+    /// The spawn latch is one-shot: the first path to claim it spawns the
+    /// orchestrator; every path after it is suppressed. Guards against a second
+    /// live `SupabaseSyncService` (doubled catch-up sweep + doubled egress).
+    #[test]
+    fn claim_orchestrator_spawn_is_one_shot() {
+        use std::sync::atomic::AtomicBool;
+        let latch = AtomicBool::new(false);
+        assert!(claim_orchestrator_spawn(&latch), "first claim wins");
+        assert!(
+            !claim_orchestrator_spawn(&latch),
+            "second claim is suppressed"
+        );
+        assert!(!claim_orchestrator_spawn(&latch), "and stays suppressed");
+    }
+
+    /// Every `handles()` call must expose the SAME spawn latch — otherwise the
+    /// guard breaks silently (a fresh atomic per call would let boot-resume AND
+    /// a later `InitiateOAuth` each spawn their own orchestrator). Claiming
+    /// through one handle must be visible through another.
+    #[tokio::test]
+    async fn handles_share_one_orchestrator_spawn_slot() {
+        use super::super::CloudSyncSvc;
+        use nodespace_core::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let svc = CloudSyncSvc::new(test_config(), ns, sync_state, CancellationToken::new());
+
+        let h1 = svc.handles();
+        let h2 = svc.handles();
+        assert!(
+            claim_orchestrator_spawn(&h1.orchestrator_spawned),
+            "first spawn path claims the slot"
+        );
+        assert!(
+            !claim_orchestrator_spawn(&h2.orchestrator_spawned),
+            "second path sees the shared latch already claimed"
+        );
+    }
+
     /// Consent gate: the push sweep must upload nothing until the user opts into cloud
     /// sync, or a fresh install's whole graph would route into the shared public tenant.
     /// A local TCP listener stands in for the cloud — the sweep connects to it only once
@@ -1296,6 +1422,7 @@ mod tests {
             signout_rx: watch::channel(0u64).1,
             enable_sync_rx: watch::channel(0u64).1,
             user_email_tx: watch::channel(String::new()).0,
+            orchestrator_spawned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (handles, dir)
     }
