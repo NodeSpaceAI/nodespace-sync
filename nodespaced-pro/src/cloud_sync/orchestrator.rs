@@ -2,7 +2,7 @@
 //! it until it exits `Degraded`, and drives the background reconnect catch-up,
 //! post-import push-unsynced sweep, and in-session token refresh alongside it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -133,6 +133,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
     const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
     let mut backoff = BACKOFF_BASE;
+
+    // Permanently-rejected push ids, shared across every reconnect's sweep so a
+    // node the cloud will always reject isn't re-pushed each iteration (see
+    // PushSweepContext::poisoned). Created once for the whole session.
+    let poisoned_pushes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
     loop {
         if cancel.is_cancelled() {
@@ -548,6 +553,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 node_service: node_service.clone(),
                 sync_state: handles.sync_state.clone(),
                 collection: config.collection.clone(),
+                poisoned: poisoned_pushes.clone(),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -666,6 +672,26 @@ struct PushSweepContext {
     node_service: Arc<NodeService>,
     sync_state: Arc<Mutex<SyncStateManager>>,
     collection: String,
+    /// Session-scoped set of node ids whose push is permanently rejected by the
+    /// cloud (RLS drop or a class-23 CHECK constraint the daemon can never
+    /// satisfy — e.g. pushing another user's `person` node). Without this the
+    /// sweep re-selects and re-pushes the same ~10k rejected nodes on every
+    /// reconnect and never converges, keeping the daemon (and the single shared
+    /// DB connection) perpetually busy and starving foreground writes. Shared
+    /// across every per-iteration `PushSweepContext` so it survives reconnects;
+    /// resets on daemon restart, so a genuine later access-grant still gets one
+    /// retry.
+    poisoned: Arc<Mutex<HashSet<String>>>,
+}
+
+/// A push that fails with a class-23 CHECK-constraint violation (e.g. 23514
+/// "only the creator may grant admin on open collection") will fail identically
+/// on every retry — the daemon can never satisfy it. Distinguish it from a
+/// transient error (network / 5xx) and from a recoverable FK-missing (23503,
+/// which lands once the parent is pushed) so only the genuinely permanent case
+/// is poisoned. 23505 (duplicate) never reaches here — it's `AlreadyPresent`.
+fn is_permanent_push_rejection(err: &anyhow::Error) -> bool {
+    err.to_string().contains("23514")
 }
 
 impl PushSweepContext {
@@ -783,17 +809,32 @@ impl PushSweepContext {
             by_id.insert(n.id.clone(), n);
         }
 
-        let unsynced = self
+        let mut unsynced = self
             .sync_state
             .lock()
             .await
             .find_unsynced_nodes(&local_versions);
+        // Drop ids already known to be permanently rejected this session so the
+        // sweep converges instead of re-pushing the same ~10k rejected nodes on
+        // every reconnect (which starves foreground writes on the shared DB
+        // connection). Filtering here (not inside the loop) makes the count below
+        // reflect real work and turns a fully-poisoned set into an empty no-op.
+        let poisoned_snapshot: HashSet<String> = self.poisoned.lock().await.clone();
+        let before = unsynced.len();
+        unsynced.retain(|id| !poisoned_snapshot.contains(id));
+        let skipped_poisoned = before - unsynced.len();
         if unsynced.is_empty() {
+            if skipped_poisoned > 0 {
+                debug!(
+                    skipped_poisoned,
+                    "unsynced push sweep: all unsynced nodes permanently rejected — converged, nothing to push"
+                );
+            }
             return Ok(());
         }
         info!(
             count = unsynced.len(),
-            "unsynced push sweep: pushing cloud-missing nodes (#212)"
+            skipped_poisoned, "unsynced push sweep: pushing cloud-missing nodes (#212)"
         );
 
         // Push nodes first so the edges below find their endpoints present.
@@ -801,6 +842,7 @@ impl PushSweepContext {
         let mut already_present = 0;
         let mut rls_rejected = 0;
         let mut landed: Vec<String> = Vec::new();
+        let mut newly_poisoned: Vec<String> = Vec::new();
         for id in &unsynced {
             if cancel.is_cancelled() {
                 return Ok(());
@@ -816,13 +858,25 @@ impl PushSweepContext {
                     already_present += 1;
                     landed.push(id.clone());
                 }
-                // RLS rejected the insert — the node did NOT land. Leave it unsynced so a
-                // later sweep (once access is granted) retries rather than marking a drop
-                // as done.
+                // RLS rejected the insert — the node did NOT land. Leave it
+                // unsynced (NOT poisoned) so a later sweep retries if access is
+                // granted mid-session (the shared-workspace flow: an admin adds
+                // this user to a collection). Only the genuinely-permanent CHECK
+                // constraint below is poisoned.
                 Ok(NodePushOutcome::RlsRejected) => rls_rejected += 1,
+                Err(e) if is_permanent_push_rejection(&e) => {
+                    warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
+                    newly_poisoned.push(id.clone());
+                }
                 Err(e) => {
                     warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep")
                 }
+            }
+        }
+        if !newly_poisoned.is_empty() {
+            let mut p = self.poisoned.lock().await;
+            for id in newly_poisoned {
+                p.insert(id);
             }
         }
 
@@ -1139,6 +1193,24 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
+    #[test]
+    fn permanent_push_rejection_only_poisons_check_constraints() {
+        // The observed runaway: pushing another user's node fails a 23514 CHECK
+        // constraint identically forever → permanent, poison it.
+        let check = anyhow::anyhow!(
+            "PostgREST INSERT failed: HTTP 400: {{\"code\":\"23514\",\"message\":\"only the creator may grant admin on open collection\"}}"
+        );
+        assert!(is_permanent_push_rejection(&check));
+        // Transient network errors must stay retryable.
+        assert!(!is_permanent_push_rejection(&anyhow::anyhow!(
+            "connection reset by peer"
+        )));
+        // A missing-FK (23503) can land once the parent is pushed — not permanent.
+        assert!(!is_permanent_push_rejection(&anyhow::anyhow!(
+            "HTTP 409: {{\"code\":\"23503\",\"message\":\"foreign key\"}}"
+        )));
+    }
+
     fn envelope(event: DomainEvent, source: Option<&str>) -> EventEnvelope {
         EventEnvelope {
             event,
@@ -1295,6 +1367,7 @@ mod tests {
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             )),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            poisoned: Arc::new(Mutex::new(HashSet::new())),
         };
         let cancel = CancellationToken::new();
 
@@ -1366,6 +1439,7 @@ mod tests {
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             )),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            poisoned: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
