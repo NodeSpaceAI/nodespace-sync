@@ -86,6 +86,10 @@ async fn main() -> Result<()> {
             auto_collection_routing: true,
             exclude_patterns: vec![],
             base_directory: docs_dir.clone(),
+            // Skip already-imported documents rather than replacing their
+            // subtrees: this check only probes that the import RPC responds, so
+            // it has no reason to rewrite a graph it may be sharing.
+            replace: false,
         }),
     };
 
