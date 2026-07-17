@@ -66,6 +66,34 @@ impl TokenStore {
         self.notify.notify_waiters();
     }
 
+    /// Clear the store **only if** it still holds the entry identified by
+    /// `access_token`. Returns `true` if it cleared, `false` if the current
+    /// entry differs (a concurrent [`set`](Self::set) landed a newer token) or
+    /// the store was already empty.
+    ///
+    /// The refresh path escalates a dead token to `ReauthRequired` by clearing
+    /// the store, but the round-trip that decides that is `await`ed without the
+    /// store lock held — so an interactive OAuth sign-in can `set` a fresh token
+    /// in the meantime. An unconditional `clear` would silently drop that
+    /// sign-in; comparing against the token the refresh started with clears only
+    /// the entry we meant to escalate and leaves a newer one untouched.
+    pub async fn clear_if_unchanged(&self, access_token: &str) -> bool {
+        let cleared = {
+            let mut guard = self.inner.lock().await;
+            match guard.as_ref() {
+                Some(entry) if entry.access_token == access_token => {
+                    *guard = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if cleared {
+            self.notify.notify_waiters();
+        }
+        cleared
+    }
+
     /// Read a snapshot. Returns `None` if no sign-in has happened yet
     /// (initial daemon boot) or if `clear` was called after a failed
     /// refresh.
@@ -124,5 +152,54 @@ mod tests {
 
         store.clear().await;
         assert!(store.current().await.is_none());
+    }
+
+    fn entry_with_token(access: &str, expires_at: DateTime<Utc>) -> TokenEntry {
+        TokenEntry {
+            access_token: access.into(),
+            refresh_token: Some("rt".into()),
+            expires_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_if_unchanged_clears_the_matching_token() {
+        let store = TokenStore::new();
+        let now = Utc::now();
+        store.set(entry_with_token("dead", now)).await;
+
+        assert!(
+            store.clear_if_unchanged("dead").await,
+            "matching token clears"
+        );
+        assert!(store.current().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_if_unchanged_preserves_a_token_set_during_the_refresh() {
+        // The sync#329 race: a dead-token refresh escalates to ReauthRequired
+        // while an interactive OAuth sign-in `set`s a fresh token mid-flight.
+        // Clearing must key on the dead token so the fresh sign-in survives.
+        let store = TokenStore::new();
+        let now = Utc::now();
+        store.set(entry_with_token("dead", now)).await;
+
+        // Interactive sign-in lands a fresh token during the round-trip.
+        store
+            .set(entry_with_token("fresh", now + Duration::seconds(3600)))
+            .await;
+
+        assert!(
+            !store.clear_if_unchanged("dead").await,
+            "a newer token must not be cleared"
+        );
+        let survived = store.current().await.expect("fresh token survives");
+        assert_eq!(survived.access_token, "fresh");
+    }
+
+    #[tokio::test]
+    async fn clear_if_unchanged_is_a_noop_on_empty_store() {
+        let store = TokenStore::new();
+        assert!(!store.clear_if_unchanged("anything").await);
     }
 }

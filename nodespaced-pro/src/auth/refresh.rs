@@ -170,7 +170,8 @@ async fn do_refresh(
 
     let Some(refresh_token) = initial.refresh_token.as_ref() else {
         warn!("refresh: no refresh_token available — escalating to ReauthRequired");
-        tokens.clear().await;
+        // Compare-and-clear so a fresh sign-in that raced this escalation stands.
+        tokens.clear_if_unchanged(&initial.access_token).await;
         let _ = state_tx.send(AuthState::ReauthRequired {
             reason: ReauthReason::TokenExpired,
         });
@@ -201,10 +202,19 @@ async fn do_refresh(
         }
         Err(RefreshError::Reauth(reason)) => {
             warn!(reason = %reason, "refresh: Worker rejected — ReauthRequired");
-            tokens.clear().await;
-            let _ = state_tx.send(AuthState::ReauthRequired {
-                reason: ReauthReason::TokenExpired,
-            });
+            // The round-trip above ran without the token lock held, so an
+            // interactive OAuth sign-in may have `set` a fresh token in the
+            // meantime. Clear only the dead token we were refreshing — never a
+            // newer one — so that concurrent sign-in isn't silently dropped.
+            if tokens.clear_if_unchanged(&initial.access_token).await {
+                let _ = state_tx.send(AuthState::ReauthRequired {
+                    reason: ReauthReason::TokenExpired,
+                });
+            } else {
+                // A newer token landed during the round-trip; it stands, and
+                // its own sign-in owns the auth state — don't escalate to reauth.
+                debug!("refresh: a newer token was set during the round-trip — keeping it");
+            }
             guard.next_retry_at = None;
             Ok(RefreshOutcome::ReauthRequired)
         }
