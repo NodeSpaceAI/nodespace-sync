@@ -397,6 +397,20 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             // channel closes we disable the arm instead — the promotion to `Synced`
             // has already been emitted and no further `sweep_done` change can arrive.
             let mut sweep_done_open = true;
+            // Emit the CURRENT svc status once before waiting on changes.
+            // `watch::changed()` only fires on the next change after this receiver
+            // was created, so a bridge that (re)starts against a service already at
+            // its terminal state — e.g. an already-`Connected` session after a
+            // re-auth that reset the grpc status to `Connecting` — would otherwise
+            // never forward that state and the pill would stay "Connecting…" forever.
+            // `borrow_and_update` marks the value seen so the loop's first
+            // `changed()` waits for a genuinely new transition.
+            emit(
+                &bridge_status_tx,
+                &svc_status_rx.borrow_and_update().clone(),
+                *bridge_sweep_done.borrow(),
+                &bridge_progress.borrow(),
+            );
             loop {
                 tokio::select! {
                     _ = bridge_cancel.cancelled() => return,
