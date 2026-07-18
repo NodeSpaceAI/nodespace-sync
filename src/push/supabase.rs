@@ -707,7 +707,30 @@ where
                 }
             }
             ResolutionOutcome::MoveToRecoveredItems { reason } => {
-                warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — local edit to Recovered Items (T18)")
+                // Single-writer self-echo guard. LWW chose the cloud because its
+                // `modified_at` is newer — but if the cloud row at this version is
+                // our OWN earlier push (a later keystroke reached the cloud first,
+                // so this push carries a stale older snapshot), there is no foreign
+                // edit to preserve. The cloud already holds our newer content, so
+                // drop the stale snapshot rather than surface a spurious conflict
+                // and churn Recovered Items on every rapid keystroke.
+                //
+                // A genuine remote edit bumps the cloud version past anything we
+                // pushed, so `is_own_cloud_write` is false and the real conflict
+                // still recovers — no risk of dropping a foreign edit.
+                if !cloud.is_deleted
+                    && self
+                        .echo
+                        .is_own_cloud_write(id, cloud_version_for_echo(cloud.version, id))
+                {
+                    debug!(
+                        node_id = id,
+                        cloud_version = cloud.version,
+                        "supabase push: dropped stale self-echo snapshot (our own newer edit already in cloud) — not a conflict"
+                    );
+                } else {
+                    warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — local edit to Recovered Items (T18)")
+                }
             }
         }
     }

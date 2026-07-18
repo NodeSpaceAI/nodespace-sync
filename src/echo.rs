@@ -156,6 +156,26 @@ impl EchoGuard {
         hit
     }
 
+    /// Return `true` if a cloud row at `version` is this device's own write —
+    /// i.e. `version` is at or below the latest cloud version we recorded
+    /// pushing for `node_id`. Cloud `version` is monotonic per node, so a value
+    /// no greater than our latest push cannot contain a foreign edit (a foreign
+    /// write would bump the version past ours).
+    ///
+    /// The push conflict path uses this to tell a **single-writer self-echo**
+    /// (a stale push snapshot that raced our own later keystroke to the cloud)
+    /// apart from a genuine remote conflict. Unlike [`is_cloud_echo`], which
+    /// matches only the exact latest version, this tolerates probing an older
+    /// cloud version than the one we most recently recorded.
+    ///
+    /// Conservative on absence: an unknown or expired entry returns `false`, so
+    /// a genuine conflict is never mistaken for an echo.
+    pub fn is_own_cloud_write(&self, node_id: &str, version: u64) -> bool {
+        self.cloud_written
+            .get(node_id)
+            .is_some_and(|latest| version <= latest)
+    }
+
     // ── Layer 2: Version tracking (pull path) ────────────────────────────────
 
     /// Record that we wrote `version` of `node_id` to the local DB.
@@ -292,6 +312,37 @@ mod tests {
         // Only the latest version is an echo
         assert!(!guard.is_cloud_echo("node-1", 1));
         assert!(guard.is_cloud_echo("node-1", 2));
+    }
+
+    // ── Layer 2: is_own_cloud_write (single-writer self-echo detection) ──────
+
+    #[test]
+    fn own_cloud_write_true_for_recorded_and_older_versions() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 10);
+        // The exact latest version and any older one we pushed are "ours":
+        // cloud versions are monotonic, so nothing at or below our latest push
+        // can carry a foreign edit.
+        assert!(guard.is_own_cloud_write("node-1", 10));
+        assert!(guard.is_own_cloud_write("node-1", 7));
+        assert!(guard.is_own_cloud_write("node-1", 1));
+    }
+
+    #[test]
+    fn own_cloud_write_false_for_newer_version() {
+        // A version beyond our latest push is a foreign edit — it must NOT be
+        // mistaken for our own echo, or a real conflict would be dropped.
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 10);
+        assert!(!guard.is_own_cloud_write("node-1", 11));
+    }
+
+    #[test]
+    fn own_cloud_write_false_when_unrecorded() {
+        let guard = EchoGuard::new();
+        assert!(!guard.is_own_cloud_write("node-1", 1));
+        guard.record_cloud_write("node-2", 5);
+        assert!(!guard.is_own_cloud_write("node-1", 5));
     }
 
     // ── Layer 2: local_written (pull path) ───────────────────────────────────
