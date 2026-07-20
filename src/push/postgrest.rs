@@ -265,6 +265,11 @@ pub fn classify_mutation(status: u16, body: &str, written_version: i64) -> Resul
 
 /// PostgREST writer. Holds a shared HTTP client + the echo guard; each call
 /// takes the acting user's JWT so RLS is evaluated as that user.
+///
+/// `Clone` is cheap — `reqwest::Client` and `Arc<EchoGuard>` are both Arc-backed, so
+/// a clone shares the same connection pool and echo cache. This lets each task in a
+/// concurrent push sweep own a handle (avoiding a borrow across `buffer_unordered`).
+#[derive(Clone)]
 pub struct PostgrestWriter {
     http: reqwest::Client,
     config: PostgrestConfig,

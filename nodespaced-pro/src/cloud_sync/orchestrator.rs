@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures::StreamExt;
 use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::conflict::CloudTimeCache;
@@ -39,6 +40,17 @@ use super::reconnect::{
     CycleToken,
 };
 use super::{OrchestratorHandles, ProConfig, SYNC_TABLES};
+
+/// Max in-flight push RPCs during the unsynced sweep. Each node/edge push is an
+/// independent, network-bound PostgREST round-trip (~one each), so overlapping them
+/// turns a sequential few-per-second crawl (which made a large initial sync take
+/// hours) into ~this many× the throughput. Kept moderate so a burst can't exhaust
+/// the shared connection / hit rate limits.
+const PUSH_CONCURRENCY: usize = 24;
+
+/// Nodes/parents processed per concurrent page. Bounds the in-flight future set and
+/// gives a cancellation checkpoint between pages on a large sweep.
+const PUSH_PAGE_SIZE: usize = 500;
 
 /// After the last local node-create event, wait this long with no further events
 /// before sweeping. A bulk import emits a burst of root NodeCreated events;
@@ -852,38 +864,79 @@ impl PushSweepContext {
         );
 
         // Push nodes first so the edges below find their endpoints present.
+        //
+        // The pushes are independent, network-bound RPC round-trips, so running them
+        // SEQUENTIALLY crawled at a few nodes/sec and a large initial sync took hours.
+        // Push each page with bounded CONCURRENCY: the round-trips overlap for
+        // ~PUSH_CONCURRENCY× the throughput while EVERY per-node semantic (RLS
+        // classification, echo, idempotency, member_of) stays unchanged — this only
+        // overlaps the waits, it does not merge the writes. Aggregation stays
+        // sequential (order-independent counters), and cancellation is checked between
+        // pages. (A true multi-row insert is a further optimization — see #343.)
         let mut pushed = 0;
         let mut already_present = 0;
         let mut rls_rejected = 0;
         let mut landed: Vec<String> = Vec::new();
         let mut newly_poisoned: Vec<String> = Vec::new();
-        for id in &unsynced {
+        let present: Vec<(&String, &nodespace_core::Node)> = unsynced
+            .iter()
+            .filter_map(|id| by_id.get(id).map(|n| (id, n)))
+            .collect();
+        for page in present.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let Some(node) = by_id.get(id) else { continue };
-            match push_node(&self.writer, jwt, node, &self.collection).await {
-                Ok(NodePushOutcome::Pushed) => {
-                    pushed += 1;
-                    landed.push(id.clone());
-                }
-                // Already in cloud (idempotent 23505) — record it so we stop re-trying.
-                Ok(NodePushOutcome::AlreadyPresent) => {
-                    already_present += 1;
-                    landed.push(id.clone());
-                }
-                // RLS rejected the insert — the node did NOT land. Leave it
-                // unsynced (NOT poisoned) so a later sweep retries if access is
-                // granted mid-session (the shared-workspace flow: an admin adds
-                // this user to a collection). Only the genuinely-permanent CHECK
-                // constraint below is poisoned.
-                Ok(NodePushOutcome::RlsRejected) => rls_rejected += 1,
-                Err(e) if is_permanent_push_rejection(&e) => {
-                    warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
-                    newly_poisoned.push(id.clone());
-                }
-                Err(e) => {
-                    warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep")
+            // Own the shared handles (cheap Arc-backed writer clone, owned jwt /
+            // collection) and `move` them into the mapping closure so it captures
+            // nothing borrowed from `self` — each task then clones its own copies, so
+            // nothing is borrowed across `buffer_unordered`.
+            let writer = self.writer.clone();
+            let collection = self.collection.clone();
+            let jwt_owned = jwt.to_string();
+            // Materialise owned (id, node) pairs before streaming so the stream carries
+            // no borrowed lifetimes (avoids a higher-ranked-lifetime inference failure).
+            let owned: Vec<(String, nodespace_core::Node)> = page
+                .iter()
+                .map(|(id, n)| ((*id).clone(), (*n).clone()))
+                .collect();
+            let outcomes: Vec<(String, anyhow::Result<NodePushOutcome>)> =
+                futures::stream::iter(owned)
+                    .map(move |(id, node)| {
+                        let writer = writer.clone();
+                        let collection = collection.clone();
+                        let jwt = jwt_owned.clone();
+                        async move {
+                            let outcome = push_node(&writer, &jwt, &node, &collection).await;
+                            (id, outcome)
+                        }
+                    })
+                    .buffer_unordered(PUSH_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (id, res) in outcomes {
+                match res {
+                    Ok(NodePushOutcome::Pushed) => {
+                        pushed += 1;
+                        landed.push(id.clone());
+                    }
+                    // Already in cloud (idempotent 23505) — record it so we stop re-trying.
+                    Ok(NodePushOutcome::AlreadyPresent) => {
+                        already_present += 1;
+                        landed.push(id.clone());
+                    }
+                    // RLS rejected the insert — the node did NOT land. Leave it
+                    // unsynced (NOT poisoned) so a later sweep retries if access is
+                    // granted mid-session (the shared-workspace flow: an admin adds
+                    // this user to a collection). Only the genuinely-permanent CHECK
+                    // constraint below is poisoned.
+                    Ok(NodePushOutcome::RlsRejected) => rls_rejected += 1,
+                    Err(e) if is_permanent_push_rejection(&e) => {
+                        warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
+                        newly_poisoned.push(id.clone());
+                    }
+                    Err(e) => {
+                        warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep")
+                    }
                 }
             }
         }
@@ -918,15 +971,37 @@ impl PushSweepContext {
                 edge_parents.insert(parent.id);
             }
         }
+        let edge_parents: Vec<String> = edge_parents.into_iter().collect();
         let mut edges = 0;
-        for parent in edge_parents {
+        // Same bounded-concurrency treatment as the node push above — one parent's
+        // `has_child` edges per RPC, parents pushed concurrently.
+        for page in edge_parents.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            match push_children_edges(&self.node_service, &self.writer, jwt, &parent).await {
-                Ok(n) => edges += n,
-                Err(e) => {
-                    warn!(parent = %parent, error = %e, "unsynced push sweep: edge push errored")
+            let ns = self.node_service.clone();
+            let writer = self.writer.clone();
+            let jwt_owned = jwt.to_string();
+            let results: Vec<(String, anyhow::Result<usize>)> =
+                futures::stream::iter(page.iter().cloned())
+                    .map(move |parent| {
+                        let ns = ns.clone();
+                        let writer = writer.clone();
+                        let jwt = jwt_owned.clone();
+                        async move {
+                            let r = push_children_edges(&ns, &writer, &jwt, &parent).await;
+                            (parent, r)
+                        }
+                    })
+                    .buffer_unordered(PUSH_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (parent, r) in results {
+                match r {
+                    Ok(n) => edges += n,
+                    Err(e) => {
+                        warn!(parent = %parent, error = %e, "unsynced push sweep: edge push errored")
+                    }
                 }
             }
         }
