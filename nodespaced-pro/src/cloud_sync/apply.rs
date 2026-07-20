@@ -655,6 +655,240 @@ fn is_node_not_found_error(e: &NodeServiceError) -> bool {
     msg.starts_with("Node not found:")
 }
 
+/// Outcome of applying one page of node upserts — see [`apply_node_upserts_batched`].
+pub struct PageApplyOutcome {
+    /// Highest `sync_seq` in this page treated as caught-up (durably applied,
+    /// skipped as stale/echo, or a no-op tombstone). `None` if the page carried no
+    /// positive seq, or `halted` before any row.
+    pub applied_up_to: Option<u64>,
+    /// Rows counted as caught-up, for progress reporting.
+    pub applied_count: usize,
+    /// A row failed to apply — the caller must STOP and NOT advance the cursor past
+    /// this page (the failed row + everything after it is re-pulled next reconnect),
+    /// exactly as the old per-row loop broke on the first `apply_change` error.
+    pub halted: bool,
+}
+
+/// Highest positive `sync_seq` across a page (its caught-up watermark).
+fn page_max_seq(page: &[RemoteApply]) -> Option<u64> {
+    page.iter().filter_map(|c| c.sync_seq()).max()
+}
+
+/// A superseded-local-edit snapshot to append to the recovery log once the
+/// corresponding write commits: `(node_id, superseded_content,
+/// superseded_modified_at, winning_content, winning_modified_at)`.
+type RecoveredSnapshot = (String, String, DateTime<Utc>, String, DateTime<Utc>);
+
+/// A tombstone delete staged during partition: `(id, existing_version, snapshot)`
+/// where `snapshot` is the non-empty superseded edit to record before the delete,
+/// as `(superseded_content, superseded_modified_at, tombstone_modified_at)`.
+type PendingDelete = (String, i64, Option<(String, DateTime<Utc>, DateTime<Utc>)>);
+
+/// Per-row apply of a page (the correctness-preserving fallback for
+/// [`apply_node_upserts_batched`], and the shape the reconnect node loop used
+/// before batching). Applies each change via [`apply_change`] in `sync_seq` order,
+/// advancing the caught-up watermark and stopping on the first failure.
+async fn apply_page_per_row(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    order_cache: &OrderCache,
+    page: &[RemoteApply],
+) -> PageApplyOutcome {
+    let mut applied_up_to: Option<u64> = None;
+    let mut applied_count = 0usize;
+    let mut halted = false;
+    for change in page {
+        let seq = change.sync_seq();
+        // `apply_change` takes an owned change; clone the boxed row (cheap relative to
+        // the DB round-trip this fallback exists to avoid). `.is_ok()` matches the old
+        // loop: Ok(true)/Ok(false) both count as caught-up (node upserts never buffer).
+        if apply_change(ns, pending_edges, order_cache, change.clone())
+            .await
+            .is_ok()
+        {
+            if let Some(s) = seq {
+                applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
+            }
+            applied_count += 1;
+        } else {
+            halted = true;
+            break;
+        }
+    }
+    PageApplyOutcome {
+        applied_up_to,
+        applied_count,
+        halted,
+    }
+}
+
+/// Apply a page of node upserts transactionally instead of one autocommit write
+/// per row.
+///
+/// The reconnect replay fetches `nodes` in `sync_seq` order and used to
+/// `apply_change` them one at a time — a `get_node` read AND a
+/// `create_node`/`update_node` write (each its own autocommit, so one fsync) PER
+/// row. At ~10k that's fine (~95/s); at 100k+ the per-row fsync dominates. This
+/// collapses a page into: one `get_nodes_by_ids` read, one `bulk_create`
+/// transaction, and one `bulk_update` transaction — preserving the EXACT LWW/echo
+/// gate ([`skip_cloud_upsert`]), recovered-items snapshotting, tombstone
+/// delete-wins, and mention reconciliation of the per-row path.
+///
+/// Contract:
+/// - MUST be called inside the caller's `begin_batch_emit` guard (the reconnect
+///   replay already holds one). `bulk_create`/`bulk_update` emit through the shared
+///   batch state, so their events coalesce into the caller's single flush; this
+///   function deliberately does NOT open its own guard (nesting is unsupported and
+///   would drop the outer buffer). It therefore only calls batch primitives that do
+///   NOT themselves open a guard (`bulk_create`, `bulk_update`, per-row
+///   `delete_node`) — never `bulk_delete`/`bulk_create_hierarchy_trusted`.
+/// - Any batch-write error (e.g. a live realtime insert raced the batched read and
+///   the `bulk_create` INSERT hit a duplicate id) falls back to [`apply_page_per_row`]
+///   for the WHOLE page. That path is idempotent (create→exists→update, stale-echo
+///   skip), so re-applying rows a rolled-back/committed transaction already touched
+///   is a no-op — no correctness is lost, only the fast path is skipped.
+/// - `pending_edges`/`order_cache` are threaded only for the fallback; the batched
+///   node path never buffers edges (the node replay runs before the edge sweep, so
+///   the buffer is empty and draining is a no-op).
+pub async fn apply_node_upserts_batched(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    order_cache: &OrderCache,
+    page: &[RemoteApply],
+) -> PageApplyOutcome {
+    // The reconnect node replay only ever produces NodeUpserts; anything else takes
+    // the safe per-row path for the whole page.
+    if page
+        .iter()
+        .any(|c| !matches!(c, RemoteApply::NodeUpsert { .. }))
+    {
+        return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
+
+    // 1) One batched read of every id in the page (replaces N `get_node` calls).
+    let ids: Vec<String> = page.iter().map(|c| c.id().to_string()).collect();
+    let existing = match ns.store().get_nodes_by_ids(&ids).await {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(error = %e, "batched apply: get_nodes_by_ids failed — falling back to per-row");
+            return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+        }
+    };
+
+    // 2) Partition in-memory using the SAME gate as the per-row path.
+    let mut creates: Vec<nodespace_core::Node> = Vec::new();
+    let mut updates: Vec<(String, NodeUpdate)> = Vec::new();
+    // Recovered snapshots from a version-tie overwrite, recorded to the local log
+    // only AFTER `bulk_update` succeeds (a fallback records its own — no double-write).
+    let mut recovered_upserts: Vec<RecoveredSnapshot> = Vec::new();
+    let mut deletes: Vec<PendingDelete> = Vec::new();
+    // (id, content) for nodes we actually wrote and that need mention reconciliation.
+    let mut mention_targets: Vec<(String, String)> = Vec::new();
+
+    for change in page {
+        let RemoteApply::NodeUpsert { node } = change else {
+            unreachable!("non-NodeUpsert filtered above");
+        };
+        let id = node.id.clone();
+        if node.is_deleted {
+            // Tombstone delete-wins: remove the local node if present (snapshot a
+            // non-empty superseded edit first). Mirrors the per-row tombstone branch.
+            if let Some(ex) = existing.get(&id) {
+                let snap = (!ex.content.is_empty())
+                    .then(|| (ex.content.clone(), ex.modified_at, node.modified_at));
+                deletes.push((id, ex.version, snap));
+            }
+            continue;
+        }
+        let core = node.to_core_node();
+        match existing.get(&id) {
+            Some(ex) => {
+                // A virtual date row (content == id) is "row absent" for the gate, so
+                // the date page and any has_child onto it actually get written.
+                let is_virtual_date = ex.node_type == "date" && ex.content == ex.id;
+                if !is_virtual_date
+                    && skip_cloud_upsert(ex.version, ex.modified_at, core.version, core.modified_at)
+                {
+                    // Stale / echo / local-newer-on-tie — nothing to write, but the
+                    // row still counts as caught-up (its seq is covered by page_max).
+                    continue;
+                }
+                if ex.version == core.version && ex.content != core.content {
+                    recovered_upserts.push((
+                        id.clone(),
+                        ex.content.clone(),
+                        ex.modified_at,
+                        core.content.clone(),
+                        core.modified_at,
+                    ));
+                }
+                mention_targets.push((id.clone(), core.content.clone()));
+                updates.push((
+                    id,
+                    NodeUpdate {
+                        content: Some(core.content),
+                        properties: Some(core.properties),
+                        node_type: Some(core.node_type),
+                        lifecycle_status: Some(core.lifecycle_status),
+                        ..Default::default()
+                    },
+                ));
+            }
+            None => {
+                // Absent locally (a plain id, or a not-yet-persisted virtual date) →
+                // create. A brand-new node has no prior mentions, so only content that
+                // actually carries a marker needs mention creation (skips an N-read
+                // `get_mentions` for the overwhelmingly common no-mention cold-pull row).
+                if core.content.contains("nodespace://") {
+                    mention_targets.push((id, core.content.clone()));
+                }
+                creates.push(core);
+            }
+        }
+    }
+
+    // 3) Execute the batched writes. On ANY error, discard the (unwritten) recovered
+    //    snapshots and re-apply the whole page per-row (idempotent).
+    if let Err(e) = ns.bulk_create(creates).await {
+        warn!(error = %e, "batched apply: bulk_create failed — falling back to per-row");
+        return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
+    if let Err(e) = ns.bulk_update(updates).await {
+        warn!(error = %e, "batched apply: bulk_update failed — falling back to per-row");
+        return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
+
+    // Node creates/updates persisted → record their recovered snapshots and reconcile
+    // mentions (both correspond to writes that already committed).
+    for (id, sc, sm, wc, wm) in &recovered_upserts {
+        record_recovered_item(id, sc, *sm, wc, *wm);
+    }
+    for (id, content) in &mention_targets {
+        reconcile_mentions(ns, id, content).await;
+    }
+
+    // 4) Tombstone deletes are rare (a fresh cold pull carries none). Apply per-row —
+    //    `bulk_delete` opens its OWN `begin_batch_emit` and would nest inside the
+    //    caller's guard; `delete_node` emits a single event through the shared guard.
+    let mut halted = false;
+    for (id, version, snap) in deletes {
+        if let Some((sc, sm, wm)) = &snap {
+            record_recovered_item(&id, sc, *sm, "(node deleted)", *wm);
+        }
+        if let Err(e) = ns.delete_node(&id, version).await {
+            error!(node_id = %id, error = %e, "batched apply: tombstone delete failed");
+            halted = true;
+            break;
+        }
+    }
+
+    PageApplyOutcome {
+        applied_up_to: if halted { None } else { page_max_seq(page) },
+        applied_count: page.len(),
+        halted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +1113,194 @@ mod tests {
             !applied,
             "a member_of edge whose member is absent defers (holds the cursor)"
         );
+    }
+
+    // ---- batched node-apply (apply_node_upserts_batched) --------------------
+
+    async fn test_ns() -> (Arc<NodeService>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        (ns, dir)
+    }
+
+    fn upsert(
+        id: &str,
+        version: i64,
+        content: &str,
+        modified_at: &str,
+        sync_seq: i64,
+    ) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "node_type": "text",
+                    "content": content,
+                    "version": version,
+                    "modified_at": modified_at,
+                    "sync_seq": sync_seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    fn tombstone(id: &str, version: i64, sync_seq: i64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "node_type": "text",
+                    "version": version,
+                    "sync_seq": sync_seq,
+                    "is_deleted": true,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// A cold page (nothing local) creates every node in one `bulk_create` and
+    /// reports the page's max `sync_seq` as the caught-up watermark.
+    #[tokio::test]
+    async fn batched_apply_cold_creates_all_and_reports_watermark() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let page = vec![
+            upsert("a", 1, "alpha", "2026-07-20T10:00:00+00:00", 10),
+            upsert("b", 1, "bravo", "2026-07-20T10:00:00+00:00", 11),
+            upsert("c", 1, "charlie", "2026-07-20T10:00:00+00:00", 12),
+        ];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        assert_eq!(out.applied_count, 3);
+        assert_eq!(out.applied_up_to, Some(12), "watermark = page max sync_seq");
+        assert_eq!(ns.get_node("a").await.unwrap().unwrap().content, "alpha");
+        assert_eq!(ns.get_node("b").await.unwrap().unwrap().content, "bravo");
+        assert_eq!(ns.get_node("c").await.unwrap().unwrap().content, "charlie");
+    }
+
+    /// The in-memory LWW gate mirrors the per-row path: a version-behind cloud row
+    /// updates; a version-tie with an older cloud `modified_at` is skipped (local
+    /// wins) — and a skip still counts toward the caught-up watermark.
+    #[tokio::test]
+    async fn batched_apply_updates_behind_and_skips_local_newer() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        // Both seeded at version 1 with a "now" modified_at.
+        ns.create_node(Node::new_with_id(
+            "up".into(),
+            "text".into(),
+            "old".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "keep".into(),
+            "text".into(),
+            "local".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let page = vec![
+            // version 2 > local 1 → applies.
+            upsert("up", 2, "new", "2026-07-20T10:00:00+00:00", 30),
+            // version tie (1 == 1) with an ancient cloud modified_at → local newer → skip.
+            upsert("keep", 1, "clobber", "2000-01-01T00:00:00+00:00", 31),
+        ];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        assert_eq!(
+            out.applied_count, 2,
+            "applied + skipped both count as caught-up"
+        );
+        assert_eq!(out.applied_up_to, Some(31));
+        assert_eq!(ns.get_node("up").await.unwrap().unwrap().content, "new");
+        assert_eq!(
+            ns.get_node("keep").await.unwrap().unwrap().content,
+            "local",
+            "a local-newer node is not clobbered"
+        );
+    }
+
+    /// A mixed page — create, update, stale-skip, and a tombstone delete — applies
+    /// each correctly in one call, and the tombstone removes the local node.
+    #[tokio::test]
+    async fn batched_apply_mixed_page_create_update_skip_tombstone() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            "up".into(),
+            "text".into(),
+            "old".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "doomed".into(),
+            "text".into(),
+            "bye".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let page = vec![
+            upsert("fresh", 1, "brand new", "2026-07-20T10:00:00+00:00", 40),
+            upsert("up", 2, "updated", "2026-07-20T10:00:00+00:00", 41),
+            tombstone("doomed", 2, 42),
+        ];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        assert_eq!(out.applied_count, 3);
+        assert_eq!(out.applied_up_to, Some(42));
+        assert_eq!(
+            ns.get_node("fresh").await.unwrap().unwrap().content,
+            "brand new"
+        );
+        assert_eq!(ns.get_node("up").await.unwrap().unwrap().content, "updated");
+        assert!(
+            ns.get_node("doomed").await.unwrap().is_none(),
+            "tombstone delete-wins removes the local node"
+        );
+    }
+
+    /// A non-NodeUpsert change (never produced by the node replay, but defended
+    /// against) routes the whole page through the per-row fallback rather than the
+    /// batched writes — and still applies the node upserts in it.
+    #[tokio::test]
+    async fn batched_apply_falls_back_on_non_upsert_change() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let page = vec![
+            upsert("a", 1, "alpha", "2026-07-20T10:00:00+00:00", 50),
+            RemoteApply::NodeDelete {
+                id: "nonexistent".into(),
+            },
+        ];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        assert_eq!(out.applied_count, 2);
+        assert_eq!(ns.get_node("a").await.unwrap().unwrap().content, "alpha");
     }
 }
