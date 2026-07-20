@@ -106,6 +106,31 @@ use super::apply::{
 };
 use super::ProConfig;
 
+/// Persist the node `sync_seq` cursor mid-replay, after a page has DURABLY applied,
+/// so an interrupted large initial sync resumes from here instead of re-replaying the
+/// whole gap on the next reconnect.
+///
+/// This is a RESUME checkpoint, not the authoritative cycle release:
+/// [`persist_reconnect_cursor`] still gates the end-of-cycle advance on the
+/// membership [`ReconcileWitness`]. Checkpointing here does NOT weaken that invariant:
+/// the reconcile removes rows the upsert-only replay cannot (offline hard-delete /
+/// access revocation) and is FULL-SET (compares the local reachable set against
+/// `my_collection_ids`), NOT cursor-bounded — so a higher persisted cursor never
+/// changes what it removes. A crash between a checkpoint and the reconcile defers the
+/// reconcile to the next reconnect in EITHER design (withheld-only re-replays then
+/// reconciles; this resumes then reconciles) — the reconcile runs at the top of every
+/// cycle regardless, so stale-row cleanup is never skipped, only the re-replay work is
+/// saved. `set_sync_cursor` is monotonic, so a duplicate/out-of-order checkpoint can't
+/// rewind the cursor. A failed save is logged and ignored — the withheld end-of-cycle
+/// persist is the durable backstop.
+async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: u64) {
+    let mut st = sync_state.lock().await;
+    st.set_sync_cursor(seq);
+    if let Err(e) = st.save() {
+        warn!(error = %e, "reconnect replay: incremental cursor checkpoint save failed (continuing)");
+    }
+}
+
 /// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
 /// `sync_seq > cursor` and apply it locally. Runs at the top of each orchestrator
 /// iteration so a freshly-(re)connected session closes the gap the down socket
@@ -180,6 +205,7 @@ pub async fn run_reconnect_replay(
             // stays monotonic; a page that halts mid-fallback advances only to its
             // applied prefix and stops (the rest re-pulls next reconnect).
             for page in applies.chunks(APPLY_PAGE_SIZE) {
+                let before = applied_up_to;
                 let outcome =
                     apply_node_upserts_batched(ns, &pending_edges, &order_cache, page).await;
                 if let Some(s) = outcome.applied_up_to {
@@ -194,6 +220,17 @@ pub async fn run_reconnect_replay(
                 if outcome.halted {
                     halted = true;
                     break;
+                }
+                // Incremental resume checkpoint (issue #339): persist the node cursor
+                // after each fully-applied page so an interrupted large initial sync
+                // resumes from here instead of restarting the whole replay. Only when
+                // the page advanced the watermark, to skip redundant saves. The
+                // end-of-cycle `persist_reconnect_cursor` remains the reconcile-gated
+                // authoritative release (monotonic, so it never rewinds this).
+                if applied_up_to != before {
+                    if let Some(s) = applied_up_to {
+                        checkpoint_node_cursor(sync_state, s).await;
+                    }
                 }
             }
             // Flush the node-replay burst before the (networked) relationship sweep so
@@ -910,6 +947,38 @@ mod tests {
             .await
             .expect("empty-batch persist succeeds");
         assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(77));
+    }
+
+    /// The incremental resume checkpoint (issue #339) durably persists the node cursor
+    /// mid-replay (survives a reload = a crash-resume point) and is monotonic — a
+    /// duplicate/out-of-order lower checkpoint can't rewind it.
+    #[tokio::test]
+    async fn checkpoint_node_cursor_persists_and_is_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let sync_state = Arc::new(Mutex::new(SyncStateManager::load(path.clone()).unwrap()));
+
+        // Mid-replay checkpoint → persisted to disk, so a crash resumes from here.
+        checkpoint_node_cursor(&sync_state, 100).await;
+        assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(100));
+        let reloaded = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(
+            reloaded.last_sync_cursor(),
+            Some(100),
+            "checkpoint survives reload — the resume point after a crash"
+        );
+
+        // A later, higher page advances it.
+        checkpoint_node_cursor(&sync_state, 250).await;
+        assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(250));
+
+        // A stale/lower checkpoint must NOT rewind (set_sync_cursor is monotonic).
+        checkpoint_node_cursor(&sync_state, 50).await;
+        assert_eq!(
+            sync_state.lock().await.last_sync_cursor(),
+            Some(250),
+            "a lower checkpoint can't rewind the cursor"
+        );
     }
 
     /// Offline access-revocation, exercised below the HTTP fetch layer: the
