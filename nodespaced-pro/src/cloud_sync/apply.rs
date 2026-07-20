@@ -333,21 +333,30 @@ pub async fn apply_change(
 }
 
 /// Cold-sweep batched relationship apply (#345). On a from-scratch reconnect sweep
-/// (`rel_cursor == None`) every parent is fresh, so the `has_child` bulk — the
-/// dominant cost of a large cold pull once the node apply is batched (#338) — is
-/// inserted in ONE transaction via `bulk_create_has_child_edges` instead of one
-/// `create_parent_edge` per edge.
+/// (`rel_cursor == None`) every parent is fresh, so the edge bulk — the dominant cost
+/// of a large cold pull once the node apply is batched (#338) — is applied in a couple
+/// of transactions instead of one write per edge:
+/// - `has_child` (with an explicit sibling `order`) → `bulk_create_has_child_edges`;
+/// - `member_of` → the store's `bulk_add_to_collections`.
 ///
 /// Returns `true` iff the ENTIRE set applied via the fast path. On `false` the caller
 /// falls back to the per-row loop, which is idempotent (`create_parent_edge` no-ops an
-/// existing edge; `create_relationship` no-ops a duplicate `member_of`), so any edges
-/// the batch already committed are simply re-visited harmlessly.
+/// existing edge; the member_of add is existence-checked), so any edges the batch
+/// already committed are simply re-visited harmlessly.
 ///
-/// Only `has_child` upserts carrying an explicit sibling `order` take the batch path
-/// (cloud stores `has_child` as `in_node = parent, out_node = child`, unflipped);
-/// `member_of` and any order-less/legacy edge go per-row via `apply_change`, and any
-/// deferral (endpoint not landed) or failure there bails to the full per-row fallback.
-/// MUST run inside the caller's `begin_batch_emit` guard (the rel sweep holds one).
+/// Direction: cloud `has_child` is `in_node = parent, out_node = child` (unflipped);
+/// cloud `member_of` is `in_node = collection, out_node = member`, which the local
+/// store keeps as `in_node = member, out_node = collection` (matching the per-row
+/// apply's mapping), so a `member_of` maps to `(member = out_node, collection =
+/// in_node)`. An order-less/legacy `has_child` or any other variant (e.g. a
+/// `RelDelete`, which the upsert-only from-0 sweep never produces) → per-row via
+/// `apply_change`, and any deferral/failure there bails to the full per-row fallback.
+///
+/// Unlike the per-row member_of apply, `bulk_add_to_collections` does NOT re-validate
+/// the target is a collection and emits no membership event — acceptable for a
+/// from-scratch sweep (cloud data is trusted; the app renders membership on query).
+/// A missing endpoint (FK) rolls the relevant batch back and bails. MUST run inside
+/// the caller's `begin_batch_emit` guard (the rel sweep holds one).
 pub async fn apply_cold_rel_sweep_batched(
     ns: &Arc<NodeService>,
     pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
@@ -355,6 +364,7 @@ pub async fn apply_cold_rel_sweep_batched(
     rel_applies: &[RemoteApply],
 ) -> bool {
     let mut has_child: Vec<(String, String, f64)> = Vec::new();
+    let mut member_of: Vec<(String, String)> = Vec::new(); // (member, collection)
     let mut rest: Vec<&RemoteApply> = Vec::new();
     for change in rel_applies {
         match change {
@@ -365,17 +375,25 @@ pub async fn apply_cold_rel_sweep_batched(
                     None => return false,
                 }
             }
+            RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of" => {
+                member_of.push((rel.out_node.clone(), rel.in_node.clone()));
+            }
             _ => rest.push(change),
         }
     }
-    // Batch the has_child bulk (one transaction). A missing endpoint (FK) or any error
-    // rolls the batch back and returns Err → fall back to per-row.
+    // Batch has_child (one transaction). A missing endpoint (FK) or any error rolls it
+    // back → fall back to per-row.
     if let Err(e) = ns.bulk_create_has_child_edges(&has_child).await {
         warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
         return false;
     }
-    // Apply the remainder (member_of etc.) per-row; a deferral (`Ok(false)`) or failure
-    // bails to the full per-row fallback so nothing is silently dropped.
+    // Batch member_of the same way (existence-checked, auto-order, one transaction).
+    if let Err(e) = ns.store().bulk_add_to_collections(&member_of).await {
+        warn!(error = %e, "cold rel sweep: bulk member_of failed — falling back to per-row");
+        return false;
+    }
+    // Apply any remainder per-row; a deferral (`Ok(false)`) or failure bails to the
+    // full per-row fallback so nothing is silently dropped.
     for change in rest {
         if !matches!(
             apply_change(ns, pending_edges, order_cache, change.clone()).await,
@@ -1547,5 +1565,54 @@ mod tests {
         let applies = vec![has_child_upsert("p", "a", None, 10)];
         let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
         assert!(!ok, "an order-less has_child bails to per-row");
+    }
+
+    /// The cold-sweep batch also applies `member_of` (via `bulk_add_to_collections`),
+    /// mapping cloud `in_node=collection, out_node=member` to the local membership so
+    /// the collection lists its member.
+    #[tokio::test]
+    async fn cold_rel_sweep_batches_member_of() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "doc".into(),
+            "text".into(),
+            "d".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        // Cloud member_of: in_node = collection, out_node = member.
+        let mo = RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "m1",
+                    "in_node": "coll",
+                    "out_node": "doc",
+                    "relationship_type": "member_of",
+                    "properties": {},
+                    "sync_seq": 5,
+                }))
+                .unwrap(),
+            ),
+        };
+        let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &[mo]).await;
+        assert!(ok, "member_of batch applied");
+        // Same query the desktop collection view runs (member = out_node = collection).
+        let members = ns
+            .get_related_nodes("coll", "member_of", "in")
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1, "the collection lists its member");
+        assert_eq!(members[0].id, "doc");
     }
 }
