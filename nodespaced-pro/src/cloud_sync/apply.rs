@@ -332,6 +332,61 @@ pub async fn apply_change(
     Ok(true)
 }
 
+/// Cold-sweep batched relationship apply (#345). On a from-scratch reconnect sweep
+/// (`rel_cursor == None`) every parent is fresh, so the `has_child` bulk — the
+/// dominant cost of a large cold pull once the node apply is batched (#338) — is
+/// inserted in ONE transaction via `bulk_create_has_child_edges` instead of one
+/// `create_parent_edge` per edge.
+///
+/// Returns `true` iff the ENTIRE set applied via the fast path. On `false` the caller
+/// falls back to the per-row loop, which is idempotent (`create_parent_edge` no-ops an
+/// existing edge; `create_relationship` no-ops a duplicate `member_of`), so any edges
+/// the batch already committed are simply re-visited harmlessly.
+///
+/// Only `has_child` upserts carrying an explicit sibling `order` take the batch path
+/// (cloud stores `has_child` as `in_node = parent, out_node = child`, unflipped);
+/// `member_of` and any order-less/legacy edge go per-row via `apply_change`, and any
+/// deferral (endpoint not landed) or failure there bails to the full per-row fallback.
+/// MUST run inside the caller's `begin_batch_emit` guard (the rel sweep holds one).
+pub async fn apply_cold_rel_sweep_batched(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    order_cache: &OrderCache,
+    rel_applies: &[RemoteApply],
+) -> bool {
+    let mut has_child: Vec<(String, String, f64)> = Vec::new();
+    let mut rest: Vec<&RemoteApply> = Vec::new();
+    for change in rel_applies {
+        match change {
+            RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
+                match rel.properties.get("order").and_then(|v| v.as_f64()) {
+                    Some(o) => has_child.push((rel.in_node.clone(), rel.out_node.clone(), o)),
+                    // No explicit order → let the per-row path place it (append).
+                    None => return false,
+                }
+            }
+            _ => rest.push(change),
+        }
+    }
+    // Batch the has_child bulk (one transaction). A missing endpoint (FK) or any error
+    // rolls the batch back and returns Err → fall back to per-row.
+    if let Err(e) = ns.bulk_create_has_child_edges(&has_child).await {
+        warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
+        return false;
+    }
+    // Apply the remainder (member_of etc.) per-row; a deferral (`Ok(false)`) or failure
+    // bails to the full per-row fallback so nothing is silently dropped.
+    for change in rest {
+        if !matches!(
+            apply_change(ns, pending_edges, order_cache, change.clone()).await,
+            Ok(true)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Re-derive `src`'s outgoing mentions from its (just-applied) content so backlinks
 /// propagate across devices WITHOUT replicating mention edges (S5).
 /// Mentions are a pure function of content; this mirrors the editor's local
@@ -1412,5 +1467,85 @@ mod tests {
         assert!(!out.halted);
         assert_eq!(out.applied_count, 2);
         assert_eq!(ns.get_node("a").await.unwrap().unwrap().content, "alpha");
+    }
+
+    fn has_child_upsert(parent: &str, child: &str, order: Option<f64>, seq: i64) -> RemoteApply {
+        let props = match order {
+            Some(o) => serde_json::json!({ "order": o }),
+            None => serde_json::json!({}),
+        };
+        RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("e-{parent}-{child}"),
+                    "in_node": parent,
+                    "out_node": child,
+                    "relationship_type": "has_child",
+                    "properties": props,
+                    "sync_seq": seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// The cold-sweep batch applies has_child edges in one shot and reproduces the
+    /// cloud sibling order (parent's children come back sorted by the cloud `order`).
+    #[tokio::test]
+    async fn cold_rel_sweep_batches_has_child_in_cloud_order() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        for id in ["p", "a", "b", "c"] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                id.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let applies = vec![
+            has_child_upsert("p", "a", Some(2.0), 10),
+            has_child_upsert("p", "b", Some(1.0), 11),
+            has_child_upsert("p", "c", Some(3.0), 12),
+        ];
+        let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
+        assert!(ok, "cold sweep batch applied the whole set");
+        let kids: Vec<String> = ns
+            .get_children("p")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| k.id)
+            .collect();
+        assert_eq!(
+            kids,
+            vec!["b", "a", "c"],
+            "children sorted by the cloud order"
+        );
+    }
+
+    /// A has_child edge with no explicit `order` can't be safely batch-placed, so the
+    /// whole cold sweep bails to the per-row path (which appends via Uncertain).
+    #[tokio::test]
+    async fn cold_rel_sweep_bails_when_has_child_lacks_order() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        for id in ["p", "a"] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                id.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let applies = vec![has_child_upsert("p", "a", None, 10)];
+        let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
+        assert!(!ok, "an order-less has_child bails to per-row");
     }
 }

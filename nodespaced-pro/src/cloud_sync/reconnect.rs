@@ -102,7 +102,8 @@ pub struct ReconcileWitness {
 }
 
 use super::apply::{
-    apply_change, apply_node_upserts_batched, is_node_delete, EdgeCache, OrderCache,
+    apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched, is_node_delete,
+    EdgeCache, OrderCache,
 };
 use super::ProConfig;
 
@@ -263,59 +264,88 @@ pub async fn run_reconnect_replay(
             {
                 Ok((rel_applies, rel_max)) => {
                     let rn = rel_applies.len();
-                    // Advance the cursor only to the max sync_seq of the contiguous
-                    // edges that DURABLY applied. Edges arrive in sync_seq order; the
-                    // first that buffers (endpoint not landed) or fails opens a gap —
-                    // past it the cursor must not move, or those edges are never
-                    // re-pulled (a buffered edge that doesn't survive restart would be
-                    // lost). A re-pull of an already-applied edge is idempotent.
-                    let mut applied_through: Option<u64> = None;
-                    let mut gap = false;
-                    // Same render-coalescing for the edge sweep — one burst, not
-                    // one re-render per edge.
-                    let rel_batch = ns.begin_batch_emit();
-                    let mut rel_count = 0usize;
-                    for change in rel_applies {
-                        let seq = match &change {
-                            nodespace_sync::pull::supabase::RemoteApply::RelUpsert { rel }
-                                if rel.sync_seq >= 0 =>
-                            {
-                                Some(rel.sync_seq as u64)
-                            }
-                            _ => None,
-                        };
-                        match apply_change(ns, &pending_edges, &order_cache, change).await {
-                            Ok(true) if !gap => {
-                                if let Some(s) = seq {
-                                    applied_through = Some(applied_through.map_or(s, |m| m.max(s)));
+                    // Cold-sweep fast path (#345): on a from-scratch sweep
+                    // (`rel_cursor == None`) every parent is fresh, so the has_child
+                    // bulk applies in ONE transaction instead of one create_parent_edge
+                    // per edge (the dominant cost once the node apply is batched). Only
+                    // advance the cursor on FULL success; on any issue fall through to
+                    // the per-row loop, which is idempotent and keeps buffering /
+                    // repositioning / member_of exactly as before. The guard drops at
+                    // the end of this block, before the per-row branch opens its own.
+                    let batched = if rel_cursor.is_none() {
+                        let _rel_batch = ns.begin_batch_emit();
+                        apply_cold_rel_sweep_batched(ns, &pending_edges, &order_cache, &rel_applies)
+                            .await
+                    } else {
+                        false
+                    };
+                    if batched {
+                        if let Some(rc) = rel_max {
+                            sync_state.lock().await.set_rel_cursor(rc);
+                        }
+                        if rn > 0 {
+                            info!(
+                                edges = rn,
+                                rel_cursor = ?rel_max,
+                                batched = true,
+                                "reconnect replay: relationship reconciliation sweep"
+                            );
+                        }
+                    } else {
+                        // Advance the cursor only to the max sync_seq of the contiguous
+                        // edges that DURABLY applied. Edges arrive in sync_seq order; the
+                        // first that buffers (endpoint not landed) or fails opens a gap —
+                        // past it the cursor must not move, or those edges are never
+                        // re-pulled (a buffered edge that doesn't survive restart would be
+                        // lost). A re-pull of an already-applied edge is idempotent.
+                        let mut applied_through: Option<u64> = None;
+                        let mut gap = false;
+                        // Same render-coalescing for the edge sweep — one burst, not
+                        // one re-render per edge.
+                        let rel_batch = ns.begin_batch_emit();
+                        let mut rel_count = 0usize;
+                        for change in rel_applies {
+                            let seq =
+                                match &change {
+                                    nodespace_sync::pull::supabase::RemoteApply::RelUpsert {
+                                        rel,
+                                    } if rel.sync_seq >= 0 => Some(rel.sync_seq as u64),
+                                    _ => None,
+                                };
+                            match apply_change(ns, &pending_edges, &order_cache, change).await {
+                                Ok(true) if !gap => {
+                                    if let Some(s) = seq {
+                                        applied_through =
+                                            Some(applied_through.map_or(s, |m| m.max(s)));
+                                    }
                                 }
+                                Ok(true) => {} // applied, but after a gap — hold the cursor
+                                _ => gap = true, // buffered (Ok(false)) or failed (Err)
                             }
-                            Ok(true) => {} // applied, but after a gap — hold the cursor
-                            _ => gap = true, // buffered (Ok(false)) or failed (Err)
+                            rel_count += 1;
+                            if rel_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
+                                let _ = progress_tx.send(format!(
+                                    "{}/{} links",
+                                    with_commas(rel_count),
+                                    with_commas(rn)
+                                ));
+                            }
                         }
-                        rel_count += 1;
-                        if rel_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
-                            let _ = progress_tx.send(format!(
-                                "{}/{} links",
-                                with_commas(rel_count),
-                                with_commas(rn)
-                            ));
+                        drop(rel_batch); // flush the coalesced edge-apply burst
+                                         // No gap → safe to jump to the batch max (covers no-op RelUpserts
+                                         // that carry a seq but apply trivially); otherwise the low-water mark.
+                        let advance = if gap { applied_through } else { rel_max };
+                        if let Some(rc) = advance {
+                            sync_state.lock().await.set_rel_cursor(rc);
                         }
-                    }
-                    drop(rel_batch); // flush the coalesced edge-apply burst
-                                     // No gap → safe to jump to the batch max (covers no-op RelUpserts
-                                     // that carry a seq but apply trivially); otherwise the low-water mark.
-                    let advance = if gap { applied_through } else { rel_max };
-                    if let Some(rc) = advance {
-                        sync_state.lock().await.set_rel_cursor(rc);
-                    }
-                    if rn > 0 {
-                        info!(
-                            edges = rn,
-                            rel_cursor = ?advance,
-                            had_gap = gap,
-                            "reconnect replay: relationship reconciliation sweep"
-                        );
+                        if rn > 0 {
+                            info!(
+                                edges = rn,
+                                rel_cursor = ?advance,
+                                had_gap = gap,
+                                "reconnect replay: relationship reconciliation sweep"
+                            );
+                        }
                     }
                 }
                 Err(e) => {
