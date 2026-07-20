@@ -28,6 +28,14 @@ use tracing::{debug, error, info, warn};
 /// counter without formatting and sending a string per row.
 const PROGRESS_EMIT_EVERY: usize = 500;
 
+/// Node-apply page size: one `bulk_create`/`bulk_update` transaction per this many
+/// replay rows, instead of one autocommit write per row. Matches the fetch
+/// `PAGE_SIZE` so a fetched page maps to one apply transaction (and, later, one
+/// incremental cursor checkpoint). Large enough to amortise the per-transaction
+/// fsync across a 100k+ initial sync; small enough to bound the write-lock hold and
+/// peak memory of a single `INSERT … ` statement.
+const APPLY_PAGE_SIZE: usize = 1000;
+
 /// Format a count with thousands separators for the sync-progress pill
 /// (`24191` → `24,191`), so a large catch-up count stays readable without
 /// pulling in a formatting crate.
@@ -93,7 +101,9 @@ pub struct ReconcileWitness {
     cycle: CycleToken,
 }
 
-use super::apply::{apply_change, is_node_delete, EdgeCache, OrderCache};
+use super::apply::{
+    apply_change, apply_node_upserts_batched, is_node_delete, EdgeCache, OrderCache,
+};
 use super::ProConfig;
 
 /// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
@@ -155,31 +165,33 @@ pub async fn run_reconnect_replay(
             let pending_edges = Arc::new(Mutex::new(Vec::new()));
             let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let n = applies.len();
-            // Coalesce the per-node domain events from this replay batch into a
-            // single flush. `begin_batch_emit` buffers events per node (last-write-wins)
-            // and broadcasts them all when the guard drops, so the desktop app renders
-            // the caught-up set in one burst instead of re-rendering once per node as
-            // they trickle in across the per-node `apply_change` awaits.
+            // Coalesce the per-node domain events from this replay into a single
+            // flush. `begin_batch_emit` buffers events per node (last-write-wins) and
+            // broadcasts them when the guard drops, so the desktop app renders the
+            // caught-up set in one burst. The batched apply below writes through this
+            // SAME guard — it must not open its own (nesting is unsupported).
             let node_batch = ns.begin_batch_emit();
             let mut applied_count = 0usize;
-            for change in applies {
-                let seq = change.sync_seq();
-                if apply_change(ns, &pending_edges, &order_cache, change)
-                    .await
-                    .is_ok()
-                {
-                    if let Some(s) = seq {
-                        applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
-                    }
-                    applied_count += 1;
-                    if applied_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
-                        let _ = progress_tx.send(format!(
-                            "{}/{} nodes",
-                            with_commas(applied_count),
-                            with_commas(n)
-                        ));
-                    }
-                } else {
+            // Apply in pages — one `bulk_create`/`bulk_update` transaction per page,
+            // instead of one autocommit write (one fsync) per row. The per-row fsync
+            // is what dragged large (100k+) initial syncs; batching collapses a page's
+            // writes and reads into a couple of round-trips. Pages are ascending in
+            // `sync_seq`, so advancing the cursor to each fully-applied page's max
+            // stays monotonic; a page that halts mid-fallback advances only to its
+            // applied prefix and stops (the rest re-pulls next reconnect).
+            for page in applies.chunks(APPLY_PAGE_SIZE) {
+                let outcome =
+                    apply_node_upserts_batched(ns, &pending_edges, &order_cache, page).await;
+                if let Some(s) = outcome.applied_up_to {
+                    applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
+                }
+                applied_count += outcome.applied_count;
+                let _ = progress_tx.send(format!(
+                    "{}/{} nodes",
+                    with_commas(applied_count),
+                    with_commas(n)
+                ));
+                if outcome.halted {
                     halted = true;
                     break;
                 }
