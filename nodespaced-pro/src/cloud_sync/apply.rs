@@ -684,6 +684,40 @@ type RecoveredSnapshot = (String, String, DateTime<Utc>, String, DateTime<Utc>);
 /// as `(superseded_content, superseded_modified_at, tombstone_modified_at)`.
 type PendingDelete = (String, i64, Option<(String, DateTime<Utc>, DateTime<Utc>)>);
 
+/// Locally-derived `title` for a synced node upsert, replicating the content-based
+/// branch of core's `NodeService::compute_title` — exactly what the per-row
+/// `create_node`/`update_node` produced. `title` is local-only (the tenant schema
+/// carries no `title` column, so `SupabaseNode.title` is always `None`); the batched
+/// path routes through `bulk_create`/`bulk_update`, which — unlike the single-row
+/// methods — write `title` verbatim rather than deriving it, so we derive it here to
+/// preserve title-based lookup.
+///
+/// Every BUILT-IN node schema defines `title_template: None`, so all synced core-type
+/// nodes resolve their title from content; core's schema-`title_template` branch is
+/// intentionally NOT replicated (a custom user schema defining one would get a
+/// content-based title here — bounded, and not exercised by any built-in type or the
+/// current corpus).
+///
+/// `is_create`: a create is always root — its `has_child` parent edge lands later in
+/// the relationship sweep — so it needs no parent lookup; an update mirrors
+/// `compute_title(node, None)` by checking the current local parent.
+async fn derive_content_title(
+    ns: &Arc<NodeService>,
+    node_type: &str,
+    id: &str,
+    content: &str,
+    is_create: bool,
+) -> Option<String> {
+    match node_type {
+        "date" | "schema" => None,
+        "task" | "collection" => Some(nodespace_core::utils::strip_markdown(content)),
+        _ => {
+            let is_root = is_create || ns.store().get_parent_id(id).await.ok().flatten().is_none();
+            is_root.then(|| nodespace_core::utils::strip_markdown(content))
+        }
+    }
+}
+
 /// Per-row apply of a page (the correctness-preserving fallback for
 /// [`apply_node_upserts_batched`], and the shape the reconnect node loop used
 /// before batching). Applies each change via [`apply_change`] in `sync_seq` order,
@@ -822,6 +856,11 @@ pub async fn apply_node_upserts_batched(
                         core.modified_at,
                     ));
                 }
+                // Re-derive the local-only title (content-based) as the single-row
+                // update path does; `Some(..)` on the `Option<Option<String>>` field
+                // sets it (a child re-derives to `None`, clearing a stale title).
+                let title =
+                    derive_content_title(ns, &core.node_type, &id, &core.content, false).await;
                 mention_targets.push((id.clone(), core.content.clone()));
                 updates.push((
                     id,
@@ -829,8 +868,8 @@ pub async fn apply_node_upserts_batched(
                         content: Some(core.content),
                         properties: Some(core.properties),
                         node_type: Some(core.node_type),
+                        title: Some(title),
                         lifecycle_status: Some(core.lifecycle_status),
-                        ..Default::default()
                     },
                 ));
             }
@@ -840,8 +879,13 @@ pub async fn apply_node_upserts_batched(
                 // actually carries a marker needs mention creation (skips an N-read
                 // `get_mentions` for the overwhelmingly common no-mention cold-pull row).
                 if core.content.contains("nodespace://") {
-                    mention_targets.push((id, core.content.clone()));
+                    mention_targets.push((id.clone(), core.content.clone()));
                 }
+                // `bulk_create` inserts `title` verbatim; derive it (a create is root)
+                // so cold-pulled nodes stay title-searchable, matching `create_node`.
+                let mut core = core;
+                core.title =
+                    derive_content_title(ns, &core.node_type, &id, &core.content, true).await;
                 creates.push(core);
             }
         }
@@ -1191,6 +1235,12 @@ mod tests {
         assert_eq!(ns.get_node("a").await.unwrap().unwrap().content, "alpha");
         assert_eq!(ns.get_node("b").await.unwrap().unwrap().content, "bravo");
         assert_eq!(ns.get_node("c").await.unwrap().unwrap().content, "charlie");
+        // Local-only title is derived (root node → strip_markdown(content)), matching
+        // the per-row `create_node` path, so cold-pulled nodes stay title-searchable.
+        assert_eq!(
+            ns.get_node("a").await.unwrap().unwrap().title.as_deref(),
+            Some("alpha")
+        );
     }
 
     /// The in-memory LWW gate mirrors the per-row path: a version-behind cloud row
@@ -1233,10 +1283,70 @@ mod tests {
         );
         assert_eq!(out.applied_up_to, Some(31));
         assert_eq!(ns.get_node("up").await.unwrap().unwrap().content, "new");
+        // Root update re-derives the title from the new content (parity with update_node).
+        assert_eq!(
+            ns.get_node("up").await.unwrap().unwrap().title.as_deref(),
+            Some("new")
+        );
         assert_eq!(
             ns.get_node("keep").await.unwrap().unwrap().content,
             "local",
             "a local-newer node is not clobbered"
+        );
+    }
+
+    /// A non-root node re-derives `title` to `None` on update (its `has_child` parent
+    /// makes it a child), exactly as the per-row `update_node` path does — the batched
+    /// path must clear a stale title, not leave it.
+    #[tokio::test]
+    async fn batched_apply_update_clears_child_title() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            "parent".into(),
+            "text".into(),
+            "Parent".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "child".into(),
+            "text".into(),
+            "orig".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        // Created before the edge → title is currently derived as a root ("orig").
+        assert_eq!(
+            ns.get_node("child")
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("orig")
+        );
+        ns.create_parent_edge("child", "parent", InsertPosition::End)
+            .await
+            .unwrap();
+
+        let page = vec![upsert(
+            "child",
+            2,
+            "changed",
+            "2026-07-20T10:00:00+00:00",
+            60,
+        )];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        let child = ns.get_node("child").await.unwrap().unwrap();
+        assert_eq!(child.content, "changed");
+        assert_eq!(
+            child.title, None,
+            "a child node re-derives title to None on update (stale title cleared)"
         );
     }
 
