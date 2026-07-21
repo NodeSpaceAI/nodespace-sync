@@ -43,27 +43,18 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use nodespace_agent::acp::context_assembly::GraphContextAssembler;
-use nodespace_agent::pty::PtySessionManager;
-use nodespace_core::services::{
-    EmbeddingProcessor, EmbeddingScheduler, NodeAccessor, NodeEmbeddingService,
-};
-use nodespace_core::{NodeService as CoreNodeService, SqliteStore};
-use nodespace_daemon::services::embeddings_service::EmbeddingReady;
-// (ADR-043): build the base gRPC router from the shared `build_base_router`
-// factory — the single source of truth for which community services a NodeSpace
-// daemon registers — then chain the Pro-only CloudSyncService. This replaces the
-// hand-maintained `.add_service()` list that silently drifted from the community
-// daemon (the missing Import/Settings/AgentSession/LocalAgent services were
-// exactly that drift; EmbeddingsService was missing too). Adding a field to
-// `BaseServices` now fails this crate's build until it provides the impl.
+// (ADR-043 / ADR-053): build the base gRPC router from the shared
+// `build_base_router` factory — the single source of truth for which community
+// services a NodeSpace daemon registers — then chain the Pro-only
+// CloudSyncService. The base service impls come from the `DatabaseManager`'s
+// default-database bundle (opened via `build_shared_services` + `get_or_open`),
+// so Pro stays in lock-step with the community daemon and `DbManagerLayer` can
+// route requests that name a specific database.
 use nodespace_daemon::{
-    build_base_router, AgentSessionHandler, BaseServices, DatabaseManager, DatabaseServiceImpl,
-    EmbeddingsServiceImpl, ImportServiceImpl, LocalAgentServiceImpl, NodeServiceImpl,
-    SettingsServiceImpl, SharedContext,
+    build_base_router, build_shared_services, BaseServices, DatabaseManager, DatabaseServiceImpl,
+    DbManagerLayer,
 };
 use tokio::net::UnixListener;
-use tokio::sync::RwLock;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
@@ -194,6 +185,29 @@ fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
         .join(format!("daemon-{}.sock", args.user_id)))
 }
 
+/// The database-registry path this daemon uses (ADR-053). Per-user — mirroring
+/// the socket and sync-state — so two daemons on one machine (the two-daemon dev
+/// harness) each own their registry and its default, rather than racing on a
+/// single shared `databases.toml` whose one default they'd both resolve to (and
+/// then collide on the same file's single-writer lock). The production default
+/// (`--user-id default`) uses the standard `~/.nodespace/databases.toml` so the
+/// desktop app and community CLI share one registry.
+fn resolve_registry_path(args: &Args) -> Result<PathBuf> {
+    if args.user_id == "default" {
+        return DatabaseManager::default_registry_path();
+    }
+    if args.user_id.contains('/') || args.user_id.contains("..") || args.user_id.is_empty() {
+        anyhow::bail!(
+            "invalid --user-id {:?}: must not contain '/', '..', or be empty",
+            args.user_id
+        );
+    }
+    let home = std::env::var("HOME").context("HOME unset and --user-id is not the default")?;
+    Ok(PathBuf::from(home)
+        .join(".nodespace")
+        .join(format!("databases-{}.toml", args.user_id)))
+}
+
 /// Returns `true` if `path` exists and is a Unix domain socket.
 /// Used before unlinking so we never delete a regular file at the
 /// configured socket path (typo, env-var leak, etc.).
@@ -293,77 +307,47 @@ async fn main() -> Result<()> {
         "nodespaced-pro: starting"
     );
 
-    // --- Local services ---------------------------------------------
-    let mut store = Arc::new(
-        SqliteStore::new(db_path.clone())
+    // --- Shared + per-database services (ADR-053) -------------------
+    // Build the process-global services (PTY manager, daemon settings, one shared
+    // embedding model published over a watch channel), then open the default
+    // database THROUGH the `DatabaseManager` — mirroring the community daemon's
+    // `open_default_database` wiring. Opening via the manager (rather than
+    // constructing a store directly) is what makes `database list` report the
+    // default as open and lets requests carrying an `x-ns-database-id` header
+    // route to it once `DbManagerLayer` is installed below; the same cached
+    // service set backs both header-less and default-id-named requests.
+    let (shared, _model_task) = build_shared_services()
+        .await
+        .context("build shared services")?;
+    let manager = Arc::new(
+        DatabaseManager::load(resolve_registry_path(&args)?, shared.context.clone())
             .await
-            .context("init SqliteStore")?,
+            .context("load database manager")?,
     );
-    let node_service = Arc::new(
-        CoreNodeService::new(&mut store)
-            .await
-            .context("init NodeService")?,
-    );
+    // Re-point a default that a test/dev run left at a throwaway temp path back to
+    // the standard path before opening it (the OS purges temp dirs).
+    manager.repair_doomed_default(&db_path).await?;
+    let default_id = manager
+        .ensure_default_registered("Default".to_string(), db_path.clone())
+        .await?;
+    let bundle = manager.get_or_open(&default_id).await?;
+    // Reap idle non-default databases so a switched-away database stops consuming
+    // compute (ADR-053: per-database compute scoping).
+    manager.spawn_idle_reaper();
+    if let Some(served) = manager.default_database_path().await {
+        info!(served_db_path = %served.display(), "serving default database");
+    }
+
+    // Bind cloud-sync, tenant-binding reads, and auto-signin to the *same*
+    // `NodeService` the gRPC handlers serve for the default database — never a
+    // second store on the same file (single-writer contention). The shared
+    // embedding model is wired to this database's `EmbeddingProcessor` by
+    // `build_database_services` (inside `get_or_open`), so local embedding
+    // generation is unchanged; embeddings are never replicated to the cloud
+    // (ADR-045).
+    let node_service = bundle.node_service_grpc.node_service();
 
     let cancel = CancellationToken::new();
-
-    // Embedding generation: mirror the community daemon. A background task
-    // loads the NLP model (if present) and wires the EmbeddingProcessor so node
-    // edits generate root embeddings LOCALLY. Embeddings are never replicated to
-    // the cloud (ADR-045); each device regenerates them from synced node content.
-    // Absent model → stays disabled (warned, non-fatal).
-    let embedding_state: Arc<RwLock<Option<EmbeddingReady>>> = Arc::new(RwLock::new(None));
-    // A separate handle holding just `Arc<NodeEmbeddingService>` once the
-    // model loads — what LocalAgentService and the agent-session GraphContextAssembler
-    // consume (None until loaded; both degrade gracefully). Populated by the
-    // background load task alongside `embedding_state`, mirroring the community daemon.
-    let embedding_svc_state: Arc<RwLock<Option<Arc<NodeEmbeddingService>>>> =
-        Arc::new(RwLock::new(None));
-    // Process-global embedding scheduler (ADR-053: per-database compute scoping).
-    // The Pro daemon serves a single database, so it never contends — but core's
-    // NodeServiceImpl / EmbeddingProcessor require the shared handle. The sole
-    // database never defers, so no active-database signal is needed here.
-    let scheduler = Arc::new(EmbeddingScheduler::new());
-
-    let node_service_grpc = NodeServiceImpl::new(
-        node_service.clone(),
-        embedding_state.clone(),
-        scheduler.clone(),
-    );
-
-    // Register EmbeddingsService too (the community daemon does; the old
-    // manual Pro wiring omitted it). The service reads from `embedding_state`, so
-    // it's registered up front whenever a model file exists and answers once the
-    // background load below populates the state. No model file → `None`, and
-    // `build_base_router` skips the service (semantic search disabled), exactly as
-    // in the community daemon.
-    let embeddings = match resolve_model_path() {
-        Some(model_path) => {
-            let state = embedding_state.clone();
-            let svc_state = embedding_svc_state.clone();
-            let store_for_emb = store.clone();
-            let ns_for_emb = node_service.clone();
-            let scheduler_for_emb = scheduler.clone();
-            let load_cancel = cancel.clone();
-            tokio::spawn(async move {
-                load_embedding_model_bg(
-                    model_path,
-                    store_for_emb,
-                    ns_for_emb,
-                    state,
-                    svc_state,
-                    scheduler_for_emb,
-                    load_cancel,
-                )
-                .await;
-            });
-            Some(EmbeddingsServiceImpl::new(
-                node_service.clone(),
-                embedding_state.clone(),
-            ))
-        }
-        None => None,
-    };
 
     // Resolve the cloud tenant this database is bound to (ADR-053 per-database cloud
     // sync). A persisted binding on the DatabaseSettingsNode wins; when the database
@@ -495,69 +479,6 @@ async fn main() -> Result<()> {
         );
     }
 
-    // --- Base community service impls ------------------------
-    // Construct the community service impls the shared `build_base_router` factory
-    // expects in `BaseServices` (NodeService + Embeddings built above; the rest
-    // here). The impls live in the pinned `nodespace-core` rev; the factory owns
-    // the actual `.add_service` registration so Pro stays in lock-step with
-    // community (the Unimplemented bug came from hand-maintaining this list).
-    let import_svc = ImportServiceImpl::new(node_service.clone());
-    let settings_svc = SettingsServiceImpl::with_default_path()
-        .map_err(|e| anyhow::anyhow!("init SettingsService: {e}"))?;
-    // Same daemon config path the community assembly uses (`~/.nodespace/daemon.toml`),
-    // so the Pro daemon's LocalAgentService reads/writes the same model config.
-    let daemon_config_path = {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".nodespace").join("daemon.toml")
-    };
-    let local_agent = LocalAgentServiceImpl::new(
-        node_service.clone(),
-        embedding_svc_state.clone(),
-        daemon_config_path,
-    );
-    local_agent.start_event_watcher();
-
-    let pty_manager = Arc::new(PtySessionManager::new());
-
-    // ADR-053: the community `DatabaseService` is part of `BaseServices`, so the
-    // Pro daemon must provide it. The Pro daemon serves a single database wired to
-    // cloud sync and installs no per-request routing layer, so this registry
-    // manager is a truthful view of that one active database — `List` reports it
-    // as the default. Serving multiple local databases under one cloud-sync
-    // session is deferred (undefined tenant mapping), so the manager is never
-    // routed through; its build context is inert (no model, never opened).
-    let (_db_model_tx, db_model_rx) = tokio::sync::watch::channel(None);
-    let database_manager = Arc::new(
-        DatabaseManager::load(
-            DatabaseManager::default_registry_path()?,
-            SharedContext {
-                pty_manager: pty_manager.clone(),
-                model: db_model_rx,
-                has_model: false,
-                scheduler: scheduler.clone(),
-            },
-        )
-        .await?,
-    );
-    database_manager
-        .ensure_default_registered("Default".to_string(), db_path.clone())
-        .await?;
-
-    let assembler = Arc::new(GraphContextAssembler::new(
-        node_service.clone(),
-        embedding_svc_state.clone(),
-    ));
-    let capture_config_path = {
-        let home = std::env::var("HOME").unwrap_or_default();
-        PathBuf::from(home).join(".nodespace").join("daemon.toml")
-    };
-    let agent_session = AgentSessionHandler::new(
-        pty_manager,
-        assembler,
-        node_service.clone(),
-        capture_config_path,
-    );
-
     // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------
     let shutdown_cancel = cancel.clone();
     let shutdown = async move {
@@ -569,16 +490,23 @@ async fn main() -> Result<()> {
     // contract — a new community service added to it breaks this build until wired,
     // so Pro can no longer silently fall behind community (the bug class).
     let base_services = BaseServices {
-        node_service: node_service_grpc,
-        agent_session,
-        import: import_svc,
-        settings: settings_svc,
-        local_agent,
-        embeddings,
-        database: DatabaseServiceImpl::new(database_manager),
+        node_service: bundle.node_service_grpc.clone(),
+        agent_session: bundle.agent_session.clone(),
+        import: bundle.import.clone(),
+        settings: shared.settings,
+        local_agent: bundle.local_agent.clone(),
+        embeddings: bundle.embeddings_service_grpc.clone(),
+        database: DatabaseServiceImpl::new(manager.clone()),
     };
-    let router = build_base_router(Server::builder(), base_services)
-        .add_service(CloudSyncServiceServer::new(cloud_sync));
+    // Install `DbManagerLayer` (ADR-053) so a request carrying an
+    // `x-ns-database-id` header resolves + opens that database through the
+    // manager; header-less requests keep hitting the default. Chain the Pro-only
+    // CloudSyncService on top.
+    let router = build_base_router(
+        Server::builder().layer(DbManagerLayer::new(manager.clone())),
+        base_services,
+    )
+    .add_service(CloudSyncServiceServer::new(cloud_sync));
     // The TCP dev/test surface (`--grpc-addr`) has no socket-permission boundary
     // (ADR-052 T7), so it exists only in debug builds: in release the `grpc_addr`
     // field is absent from `Args`, this resolves to `None`, and the daemon can
@@ -613,9 +541,11 @@ async fn main() -> Result<()> {
             .context("tonic server")?;
     }
 
-    // Release the GPU/NLP context before exit, mirroring the community
-    // daemon's drain protocol: drop the processor task first, then the engine.
-    drain_gpu(embedding_state).await;
+    // Drain every open database's compute (drops each EmbeddingProcessor task),
+    // then release the single shared NLP/GPU context once — mirroring the
+    // community daemon's shutdown protocol.
+    manager.shutdown_all().await;
+    release_shared_gpu(&shared.context.model).await;
 
     // Don't unlink the socket on shutdown. The inode lingers but the
     // next startup's bind-time check (`is_unix_socket` → remove)
@@ -629,123 +559,21 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Resolve the NLP model path without loading it. `NODESPACED_MODEL_PATH`
-/// overrides the default `~/.nodespace/models/nomic-embed-text-v1.5.Q8_0.gguf`.
-/// Returns `None` (semantic search disabled) when the file is absent.
-fn resolve_model_path() -> Option<PathBuf> {
-    let p = if let Ok(custom) = std::env::var("NODESPACED_MODEL_PATH") {
-        PathBuf::from(custom)
-    } else {
-        let home = std::env::var("HOME").ok()?;
-        PathBuf::from(home)
-            .join(".nodespace")
-            .join("models")
-            .join("nomic-embed-text-v1.5.Q8_0.gguf")
-    };
-    if !p.exists() {
-        info!(path = %p.display(), "NLP model not found — embedding generation disabled");
-        return None;
-    }
-    Some(p)
-}
-
-/// Background task: load the NLP model and wire the `EmbeddingProcessor`
-/// so node edits generate root embeddings locally. Non-fatal — logs and leaves
-/// `state` `None` if anything fails, so the daemon keeps working without
-/// generation.
-async fn load_embedding_model_bg(
-    model_path: PathBuf,
-    store: Arc<SqliteStore>,
-    node_service: Arc<CoreNodeService>,
-    state: Arc<RwLock<Option<EmbeddingReady>>>,
-    // Also publish the bare embedding-service handle for LocalAgentService +
-    // the agent-session GraphContextAssembler, mirroring the community daemon.
-    svc_state: Arc<RwLock<Option<Arc<NodeEmbeddingService>>>>,
-    scheduler: Arc<EmbeddingScheduler>,
-    cancel: CancellationToken,
+/// Release the single shared NLP/GPU context on daemon shutdown (ADR-053). A
+/// short settle lets any in-flight batch unwind before the model is torn down.
+/// No-op when no model was ever loaded. The per-database `EmbeddingProcessor`
+/// tasks are already drained by `DatabaseManager::shutdown_all`; this releases
+/// the one shared engine they borrowed.
+async fn release_shared_gpu(
+    model: &tokio::sync::watch::Receiver<Option<Arc<nodespace_nlp_engine::EmbeddingService>>>,
 ) {
-    use nodespace_nlp_engine::{EmbeddingConfig, EmbeddingService};
-
-    info!(path = %model_path.display(), "Loading embedding model in background");
-    let config = EmbeddingConfig {
-        model_path: Some(model_path),
-        ..Default::default()
+    let Some(nlp) = model.borrow().clone() else {
+        return; // no model was ever loaded
     };
-
-    // `new` + `initialize` are synchronous CPU/IO-bound (~6-8s) — keep them off a
-    // tokio worker thread.
-    let nlp = match tokio::task::spawn_blocking(move || {
-        let mut svc = EmbeddingService::new(config)?;
-        svc.initialize()?;
-        Ok::<_, nodespace_nlp_engine::EmbeddingError>(svc)
-    })
-    .await
-    {
-        Ok(Ok(svc)) => Arc::new(svc),
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "Failed to load NLP model — embedding generation disabled");
-            return;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "NLP model load task panicked — embedding generation disabled");
-            return;
-        }
-    };
-
-    let node_accessor: Arc<dyn NodeAccessor> = Arc::new((*node_service).clone());
-    let behaviors = node_service.behaviors().clone();
-    let embedding_service = Arc::new(NodeEmbeddingService::new(
-        nlp,
-        store,
-        node_accessor,
-        behaviors,
-    ));
-
-    // The Pro daemon serves a single database, so its registry id is empty (matching
-    // NodeServiceImpl's default) and the sole database never defers behind another.
-    let processor = match EmbeddingProcessor::new(
-        embedding_service.clone(),
-        scheduler,
-        String::new(),
-    ) {
-        Ok(p) => Arc::new(p),
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to init EmbeddingProcessor — embedding generation disabled");
-            return;
-        }
-    };
-
-    // If shutdown landed during the ~6-8s load, don't activate — otherwise we'd
-    // store an `EmbeddingReady` after `drain_gpu` already ran (saw `None`), and
-    // its GPU context would never be released.
-    if cancel.is_cancelled() {
-        info!("shutdown during model load — skipping embedding activation");
-        return;
-    }
-
-    // Wire wake-on-change, then process anything that went stale during the load.
-    node_service.set_embedding_waker(processor.waker());
-    processor.wake();
-
-    // Publish the bare service handle for LocalAgent / agent-session context
-    // assembly (clone before `embedding_service` moves into EmbeddingReady).
-    *svc_state.write().await = Some(embedding_service.clone());
-    *state.write().await = Some(EmbeddingReady {
-        embedding_service,
-        processor,
-    });
-    info!("Embedding model loaded — local generation active");
-}
-
-/// GPU drain: drop the processor (shuts down its background task), then
-/// release the NLP engine's GPU context. No-op if generation never came up.
-async fn drain_gpu(state: Arc<RwLock<Option<EmbeddingReady>>>) {
-    if let Some(ready) = state.write().await.take() {
-        drop(ready.processor);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        ready.embedding_service.nlp_engine().release_gpu_context();
-        info!("NLP/GPU context released");
-    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    info!("Releasing GPU context...");
+    nlp.release_gpu_context();
+    info!("GPU context released");
 }
 
 #[cfg(unix)]
@@ -855,5 +683,21 @@ mod tests {
             parsed.is_err(),
             "release builds must reject --grpc-addr: TCP gRPC has no socket-permission boundary (ADR-052)"
         );
+    }
+
+    #[test]
+    fn registry_path_is_shared_for_default_user_per_user_otherwise() {
+        // The default user shares the standard registry so the desktop app and
+        // community CLI see the same databases.
+        let default = Args::parse_from(["nodespaced-pro", "--user-id", "default"]);
+        assert!(resolve_registry_path(&default)
+            .unwrap()
+            .ends_with("databases.toml"));
+        // A non-default user (two-daemon dev harness) gets its own registry so the
+        // two daemons don't race on one shared default.
+        let smoke = Args::parse_from(["nodespaced-pro", "--user-id", "smoke-a"]);
+        assert!(resolve_registry_path(&smoke)
+            .unwrap()
+            .ends_with("databases-smoke-a.toml"));
     }
 }
