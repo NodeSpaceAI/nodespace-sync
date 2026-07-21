@@ -12,15 +12,15 @@ path = "src/main.rs"
 [dependencies]
 # Pull in core types directly, and the daemon crate for its gRPC
 # `NodeServiceImpl` so we don't duplicate the tonic ↔ core adapter.
-nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "775e08a4ead03721b25d2c4adba1c0680981e3a9" }
-nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "775e08a4ead03721b25d2c4adba1c0680981e3a9" }
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e11af3ced7ac05daeee369edf01ad739b2225a79" }
+nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e11af3ced7ac05daeee369edf01ad739b2225a79" }
 # Agent crate (#207): PtySessionManager + GraphContextAssembler for the
 # AgentSessionService the Pro daemon must register, mirroring the community daemon.
-nodespace-agent = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "775e08a4ead03721b25d2c4adba1c0680981e3a9" }
+nodespace-agent = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e11af3ced7ac05daeee369edf01ad739b2225a79" }
 # NLP engine for embedding generation (#180): the Pro daemon loads the model and
 # runs the EmbeddingProcessor, same as the community daemon. Pinned to the same
 # core rev so the embedding-service types line up.
-nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "775e08a4ead03721b25d2c4adba1c0680981e3a9" }
+nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "e11af3ced7ac05daeee369edf01ad739b2225a79" }
 
 # In-process sync orchestrator + auth primitives.
 nodespace-sync = { path = ".." }
