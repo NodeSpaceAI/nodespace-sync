@@ -632,6 +632,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // one. Idempotent.
         self.active_node_service()
             .await
+            .map_err(|e| Status::internal(format!("resolve active database: {e}")))?
             .set_sync_enabled(true)
             .await
             .map_err(|e| Status::internal(format!("set sync_enabled: {e}")))?;
@@ -1392,6 +1393,7 @@ mod tests {
         assert_eq!(
             svc.active_node_service()
                 .await
+                .unwrap()
                 .get_bound_tenant()
                 .await
                 .unwrap(),

@@ -548,17 +548,29 @@ impl CloudSyncSvc {
 
     /// The node service of the active database, or the boot/default one when no
     /// session is active — so a tenant-scoped write (enable-sync) hits the
-    /// switched database rather than the one the daemon booted on.
-    pub(crate) async fn active_node_service(&self) -> Arc<NodeService> {
+    /// switched database rather than the one the daemon booted on. Errors when a
+    /// session IS active but its database can't be resolved/opened, rather than
+    /// silently falling back to the boot database (which would mutate the wrong
+    /// tenant and mask the failure).
+    pub(crate) async fn active_node_service(&self) -> anyhow::Result<Arc<NodeService>> {
         let db_id = self.active.lock().await.as_ref().map(|s| s.db_id.clone());
-        if let Some(db_id) = db_id {
-            if let Ok(id) = self.manager.resolve_database_id(Some(db_id.as_str())).await {
-                if let Ok(services) = self.manager.get_or_open(&id).await {
-                    return services.node_service_grpc.node_service();
-                }
+        match db_id {
+            Some(db_id) => {
+                let id = self
+                    .manager
+                    .resolve_database_id(Some(db_id.as_str()))
+                    .await
+                    .with_context(|| format!("active database {db_id}"))?;
+                Ok(self
+                    .manager
+                    .get_or_open(&id)
+                    .await
+                    .with_context(|| format!("open active database {db_id}"))?
+                    .node_service_grpc
+                    .node_service())
             }
+            None => Ok(self.node_service.clone()),
         }
-        self.node_service.clone()
     }
 
     /// Bind a local database to a cloud tenant and start syncing it (ADR-053
