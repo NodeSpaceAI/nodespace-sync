@@ -381,6 +381,20 @@ async fn main() -> Result<()> {
     let (schema, collection) = effective_tenant(bound_tenant, &args.schema, &args.collection);
     info!(schema = %schema, collection = %collection, "effective cloud tenant");
 
+    // Keep the registry mirror in step with the default's (possibly boot-seeded)
+    // node binding. The seed above only writes the authoritative DatabaseSettingsNode;
+    // without this, the registry's `bound_tenant_schema` stays empty for the default,
+    // so `database list` wouldn't show its tenant and the one-tenant-per-database
+    // invariant (ADR-053 §4) couldn't see the default's binding at bind time.
+    if !schema.is_empty() {
+        if let Err(e) = manager
+            .set_bound_tenant(&default_id, Some(schema.clone()), Some(collection.clone()))
+            .await
+        {
+            warn!(error = %e, "failed to mirror default tenant binding to registry");
+        }
+    }
+
     // --- Pro services -----------------------------------------------
     let pro_config = ProConfig {
         base_url: args.supabase_url.clone(),
