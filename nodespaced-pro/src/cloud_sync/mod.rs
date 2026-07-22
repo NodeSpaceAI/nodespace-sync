@@ -26,14 +26,16 @@ mod reconnect;
 
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator, AutoSignin};
 
-use std::sync::atomic::AtomicBool;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 use nodespace_core::NodeService;
+use nodespace_daemon::DatabaseManager;
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
 use crate::auth::{
     refresh_if_due, AuthState, RefreshConfig, RefreshGate, RefreshOutcome, TokenEntry, TokenStore,
@@ -102,22 +104,82 @@ pub struct CloudSyncSvc {
     /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (S6).
     /// Empty when signed out.
     user_email_tx: watch::Sender<String>,
-    /// Set once the first orchestrator loop is spawned; suppresses duplicate
-    /// spawns. `spawn_orchestrator` is reachable from three paths — boot session
-    /// resume, every interactive `InitiateOAuth`, and `--auto-signin` — and the
-    /// loop never exits (on sign-out it parks on the shared token store's
-    /// `wait_for_change`), so a second spawn would build a second live
-    /// `SupabaseSyncService`: a doubled startup catch-up sweep, doubled cloud
-    /// reads/egress, and two connections joining the same channels. A later
-    /// sign-in still works with the duplicate suppressed because it deposits its
-    /// token into the shared store, which the parked loop wakes on.
-    orchestrator_spawned: Arc<AtomicBool>,
+    /// Multi-database manager (ADR-053). A database switch re-targets the
+    /// cloud-sync session through it: [`CloudSyncSvc::activate`] opens the target
+    /// database and reads its bound tenant via `resolve_database_id` +
+    /// `get_or_open`.
+    manager: Arc<DatabaseManager>,
+    /// Registry id of the default database — the initial sync target and the
+    /// fallback for an interactive sign-in that predates any switch.
+    default_db_id: String,
+    /// The live cloud-sync session (ADR-053 single-active sync): which database
+    /// is currently syncing, its tenant schema, and the child cancel token that
+    /// stops just that session. Replaces the old "spawn-once, never-reset" latch:
+    /// a switch cancels this session's child token and records a fresh one, so at
+    /// most one orchestrator loop runs and it always tracks the active database.
+    /// `None` when no session is live (signed out, or a local-only database).
+    active: Arc<Mutex<Option<ActiveSession>>>,
+}
+
+/// The database whose cloud-sync session is live (ADR-053 single-active sync).
+pub(crate) struct ActiveSession {
+    /// Registry id of the syncing database.
+    pub db_id: String,
+    /// Tenant schema it syncs to; empty when the database is local-only.
+    pub schema: String,
+    /// Child of the daemon-shutdown token that stops only this session. `None`
+    /// for a local-only (unbound) database — recorded active but with no
+    /// orchestrator loop to cancel.
+    pub cancel: Option<CancellationToken>,
+}
+
+/// Records a fresh cloud-sync session and cancels the one it replaces, so the
+/// spawn paths that acquire a token asynchronously (boot resume, `InitiateOAuth`,
+/// `--auto-signin`) all register through one place. Minting the child from
+/// `cancel` (the daemon-shutdown token) is what makes a switch tear down only the
+/// outgoing session while a daemon shutdown still cancels every child at once.
+#[derive(Clone)]
+pub struct SessionRegistrar {
+    cancel: CancellationToken,
+    active: Arc<Mutex<Option<ActiveSession>>>,
+}
+
+impl SessionRegistrar {
+    /// Cancel any live session, then record a new one for `(db_id, schema)` and
+    /// return the child token to hand to [`spawn_orchestrator`].
+    pub async fn begin(&self, db_id: String, schema: String) -> CancellationToken {
+        let mut slot = self.active.lock().await;
+        if let Some(prev) = slot.take() {
+            if let Some(c) = prev.cancel {
+                c.cancel();
+            }
+        }
+        let child = self.cancel.child_token();
+        *slot = Some(ActiveSession {
+            db_id,
+            schema,
+            cancel: Some(child.clone()),
+        });
+        child
+    }
+
+    /// Construct a registrar over a bare shutdown token, for tests that exercise
+    /// the single-active cancel semantics without a full `CloudSyncSvc`.
+    #[cfg(test)]
+    pub fn for_test(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            active: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl CloudSyncSvc {
     pub fn new(
         config: ProConfig,
         node_service: Arc<NodeService>,
+        manager: Arc<DatabaseManager>,
+        default_db_id: String,
         sync_state: Arc<Mutex<SyncStateManager>>,
         cancel: CancellationToken,
     ) -> Self {
@@ -147,7 +209,18 @@ impl CloudSyncSvc {
             signout_tx,
             enable_sync_tx,
             user_email_tx,
-            orchestrator_spawned: Arc::new(AtomicBool::new(false)),
+            manager,
+            default_db_id,
+            active: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// A [`SessionRegistrar`] over this service's shutdown token and active-session
+    /// slot, so the async spawn paths can record their session before spawning.
+    pub fn session_registrar(&self) -> SessionRegistrar {
+        SessionRegistrar {
+            cancel: self.cancel.clone(),
+            active: self.active.clone(),
         }
     }
 
@@ -157,19 +230,31 @@ impl CloudSyncSvc {
         self.status_tx.clone()
     }
 
-    /// Group the orchestrator-loop plumbing for [`spawn_orchestrator`].
+    /// Group the orchestrator-loop plumbing for [`spawn_orchestrator`], using this
+    /// service's boot sync-state + tenant schema (the default database's session).
     pub fn handles(&self) -> OrchestratorHandles {
+        self.handles_for(self.sync_state.clone(), self.config.schema.clone())
+    }
+
+    /// Same as [`handles`], but for a session on a *switched* database: its own
+    /// per-database `sync_state` and tenant `schema` replace the boot ones so the
+    /// orchestrator advances the right cursor and persists the session under the
+    /// right tenant-scoped keychain (ADR-053 single-active sync).
+    pub fn handles_for(
+        &self,
+        sync_state: Arc<Mutex<SyncStateManager>>,
+        schema: String,
+    ) -> OrchestratorHandles {
         OrchestratorHandles {
             token_store: self.token_store.clone(),
             auth_state_tx: self.auth_state_tx.clone(),
             last_worker_url: self.last_worker_url.clone(),
             refresh_lock: self.refresh_lock.clone(),
-            sync_state: self.sync_state.clone(),
-            schema: self.config.schema.clone(),
+            sync_state,
+            schema,
             signout_rx: self.signout_tx.subscribe(),
             enable_sync_rx: self.enable_sync_tx.subscribe(),
             user_email_tx: self.user_email_tx.clone(),
-            orchestrator_spawned: self.orchestrator_spawned.clone(),
         }
     }
 }
@@ -200,10 +285,6 @@ pub struct OrchestratorHandles {
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
     /// onto outgoing events (S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,
-    /// Shared spawn-once latch (see `CloudSyncSvc::orchestrator_spawned`).
-    /// `spawn_orchestrator` compare-and-sets this false→true and returns early
-    /// if it was already set, so no more than one orchestrator loop ever runs.
-    pub orchestrator_spawned: Arc<AtomicBool>,
 }
 
 impl OrchestratorHandles {
@@ -252,11 +333,186 @@ impl OrchestratorHandles {
     }
 }
 
-/// Per-user sync-state file path. Mirrors the per-user socket convention so two
-/// daemons on the same machine don't share state.
-pub fn sync_state_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
+/// Per-database sync-state file path. Scoped by both user and database id so a
+/// daemon that switches between several local databases (ADR-053) keeps a
+/// distinct reconnect cursor + `known_collections` set per database — sharing one
+/// file would clobber cursors across tenants and trip the `db_epoch` reset on
+/// every switch.
+pub fn sync_state_path(user_id: &str, db_id: &str) -> anyhow::Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME unset; cannot resolve sync-state path")?;
-    Ok(std::path::PathBuf::from(home)
+    Ok(PathBuf::from(home)
         .join(".nodespace")
-        .join(format!("sync-state-{user_id}.json")))
+        .join(format!("sync-state-{user_id}-{db_id}.json")))
+}
+
+/// Load the per-database sync state, running the DB-identity (`db_epoch`) guard:
+/// if the database file was reset/replaced without also clearing this state, a
+/// stale advanced cursor would skip rows the fresh DB never received. Stamp the
+/// DB identity (its file creation time) and drop both cursors when it changes, so
+/// "wipe DB + state together" stays load-bearing. Shared by the boot path and by
+/// [`CloudSyncSvc::activate`] so a switched-into database gets the same guarantee.
+pub async fn load_sync_state_for_db(
+    user_id: &str,
+    db_id: &str,
+    db_file: &Path,
+) -> anyhow::Result<Arc<Mutex<SyncStateManager>>> {
+    let path = sync_state_path(user_id, db_id)?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create sync-state parent dir {}", parent.display()))?;
+    }
+    let sync_state = Arc::new(Mutex::new(
+        SyncStateManager::load(path).context("load sync state")?,
+    ));
+    let db_epoch = std::fs::metadata(db_file)
+        .and_then(|m| m.created().or_else(|_| m.modified()))
+        .map(|t| format!("{t:?}"))
+        .unwrap_or_else(|_| "unknown".to_string());
+    {
+        let mut st = sync_state.lock().await;
+        if st.reset_cursors_if_db_changed(&db_epoch) {
+            warn!(
+                "sync state: local DB changed identity (reset without clearing state) — \
+                 cursors reset so the reconnect sweep re-pulls from the start"
+            );
+        }
+        st.save()
+            .context("persist sync state after DB-epoch check")?;
+    }
+    Ok(sync_state)
+}
+
+impl CloudSyncSvc {
+    /// Switch the live cloud-sync session to follow `db_id` (ADR-053 single-active
+    /// sync). Deactivates the outgoing session, opens the target through the
+    /// manager, reads its bound tenant, and — when bound — starts a fresh
+    /// orchestrator against that tenant, reusing the signed-in session. An empty
+    /// `db_id` or an unbound target deactivates sync (the database is local-only).
+    /// Returns `(session_started, schema)`. Idempotent for the active database.
+    pub async fn activate(&self, db_id: String) -> anyhow::Result<(bool, String)> {
+        if db_id.is_empty() {
+            self.deactivate().await;
+            return Ok((false, String::new()));
+        }
+        // Idempotent no-op if this database is already the sync target.
+        if let Some(active) = self.active.lock().await.as_ref() {
+            if active.db_id == db_id {
+                return Ok((active.cancel.is_some(), active.schema.clone()));
+            }
+        }
+        // Resolve + open the target (validates it is registered) and read the
+        // tenant it is bound to — all before tearing the current session down, so
+        // a bad id leaves the live session untouched.
+        let id = self
+            .manager
+            .resolve_database_id(Some(db_id.as_str()))
+            .await
+            .with_context(|| format!("activate: unknown database {db_id}"))?;
+        let services = self
+            .manager
+            .get_or_open(&id)
+            .await
+            .with_context(|| format!("activate: open database {db_id}"))?;
+        let ns = services.node_service_grpc.node_service();
+        let bound = ns
+            .get_bound_tenant()
+            .await
+            .context("activate: read bound tenant")?;
+
+        // Stop the outgoing session before starting the new one (single-active).
+        self.deactivate().await;
+
+        match bound {
+            None => {
+                // Local-only database: recorded active, but no cloud session.
+                *self.active.lock().await = Some(ActiveSession {
+                    db_id: db_id.clone(),
+                    schema: String::new(),
+                    cancel: None,
+                });
+                info!(database = %db_id, "activate: database is local-only (unbound) — no cloud session");
+                Ok((false, String::new()))
+            }
+            Some((schema, collection)) => {
+                let db_file = self.database_path(&db_id).await?;
+                let sync_state =
+                    load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await?;
+                // Reuse the shared signed-in token across tenants (the Supabase JWT
+                // is tenant-agnostic); if the store is empty, resume from this
+                // tenant's own keychain session so a switch after sign-out can still
+                // pick sync back up.
+                if self.token_store.current().await.is_none() {
+                    if let Some(sess) = crate::auth::session::load(
+                        &crate::auth::keychain::KeychainStore::new(&schema),
+                        &self.config.user_id,
+                    ) {
+                        let h = self.handles_for(sync_state.clone(), schema.clone());
+                        seed_resumed_session(&h, sess).await;
+                    }
+                }
+                let config = ProConfig {
+                    schema: schema.clone(),
+                    collection,
+                    ..self.config.clone()
+                };
+                let child = self
+                    .session_registrar()
+                    .begin(db_id.clone(), schema.clone())
+                    .await;
+                let handles = self.handles_for(sync_state, schema.clone());
+                spawn_orchestrator(handles, ns, config, self.status_tx.clone(), child);
+                info!(database = %db_id, schema = %schema, "activate: cloud-sync session started for switched database");
+                Ok((true, schema))
+            }
+        }
+    }
+
+    /// Tear down the live cloud-sync session (if any): cancel its orchestrator
+    /// loop, reflect local-only on the outgoing database's settings, and report
+    /// Disconnected. Leaves no active session — the daemon is local-only until the
+    /// next [`activate`].
+    pub async fn deactivate(&self) {
+        let prev = self.active.lock().await.take();
+        if let Some(session) = prev {
+            if let Some(c) = session.cancel {
+                c.cancel();
+            }
+            // Best-effort: mark the switched-away database local so its Pro-sync UI
+            // leaves the connected state.
+            if let Ok(id) = self
+                .manager
+                .resolve_database_id(Some(session.db_id.as_str()))
+                .await
+            {
+                if let Ok(services) = self.manager.get_or_open(&id).await {
+                    if let Err(e) = services
+                        .node_service_grpc
+                        .node_service()
+                        .set_auth_status("local")
+                        .await
+                    {
+                        warn!(error = %e, database = %session.db_id, "deactivate: reflecting auth_status=local failed");
+                    }
+                }
+            }
+        }
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::Disconnected as i32,
+            detail: "sync deactivated (database switched)".into(),
+            ..Default::default()
+        });
+    }
+
+    /// The on-disk file path of a registered database, from the registry snapshot.
+    async fn database_path(&self, db_id: &str) -> anyhow::Result<PathBuf> {
+        self.manager
+            .list()
+            .await
+            .databases
+            .iter()
+            .find(|listing| listing.entry.id.as_str() == db_id)
+            .map(|listing| listing.entry.path.clone())
+            .ok_or_else(|| anyhow!("no registry entry for database {db_id}"))
+    }
 }

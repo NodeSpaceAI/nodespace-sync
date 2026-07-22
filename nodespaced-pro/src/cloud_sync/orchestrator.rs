@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,19 +57,6 @@ const PUSH_PAGE_SIZE: usize = 500;
 /// of one sweep per event.
 const UNSYNCED_SWEEP_DEBOUNCE: Duration = Duration::from_secs(3);
 
-/// Claim the single orchestrator-spawn slot. Returns `true` for the first caller
-/// (which should spawn the loop) and `false` for every caller after it (a
-/// duplicate spawn to suppress). The latch is shared across every
-/// `OrchestratorHandles` clone via its `Arc<AtomicBool>`, so all three spawn
-/// paths (boot resume, `InitiateOAuth`, `--auto-signin`) compete for the one
-/// slot. Never reset: the loop outlives sign-out, so there is never a second
-/// live loop to make room for.
-fn claim_orchestrator_spawn(latch: &std::sync::atomic::AtomicBool) -> bool {
-    latch
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-}
-
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -78,17 +64,13 @@ pub fn spawn_orchestrator(
     status_tx: watch::Sender<SyncStatusEvent>,
     cancel: CancellationToken,
 ) {
-    // Spawn-once guard. This function is reachable from boot session-resume,
-    // every interactive `InitiateOAuth`, and `--auto-signin`; the loop below
-    // never exits (on sign-out it parks on `token_store.wait_for_change`), so a
-    // second spawn would build a second live `SupabaseSyncService` — a doubled
-    // startup catch-up sweep and doubled cloud egress. A later sign-in still
-    // works with the duplicate suppressed: it deposits its token into the shared
-    // `token_store`, which the already-parked loop wakes on.
-    if !claim_orchestrator_spawn(&handles.orchestrator_spawned) {
-        debug!("orchestrator already running; suppressing duplicate spawn");
-        return;
-    }
+    // Single-active sync (ADR-053): callers spawn through
+    // `CloudSyncSvc::session_registrar().begin(...)`, which cancels the previous
+    // session's child token before minting this one — so at most one orchestrator
+    // loop runs and it always tracks the active database. The loop below still
+    // never exits on its own (on sign-out it parks on `token_store.wait_for_change`);
+    // it stops when its child `cancel` fires (a switch, sign-out, or daemon
+    // shutdown).
 
     // Apply-side NodeService is tagged `sync-service` so the L1 echo gate
     // suppresses the resulting domain event from being re-pushed.
@@ -1217,7 +1199,11 @@ pub struct AutoSignin {
     pub config: ProConfig,
     pub node_service: Arc<NodeService>,
     pub status_tx: watch::Sender<SyncStatusEvent>,
-    pub cancel: CancellationToken,
+    /// Records the boot session against the default database so a later switch can
+    /// stop it (single-active sync); mints the session's child cancel token.
+    pub registrar: super::SessionRegistrar,
+    /// Registry id of the default database this boot session syncs.
+    pub db_id: String,
     pub handles: OrchestratorHandles,
 }
 
@@ -1260,12 +1246,16 @@ impl AutoSignin {
             .await;
         let _ = self.handles.auth_state_tx.send(AuthState::Authenticated);
 
+        let child = self
+            .registrar
+            .begin(self.db_id, self.config.schema.clone())
+            .await;
         spawn_orchestrator(
             self.handles,
             self.node_service,
             self.config,
             self.status_tx,
-            self.cancel,
+            child,
         );
         Ok(())
     }
@@ -1341,71 +1331,20 @@ mod tests {
         )));
     }
 
-    fn test_config() -> ProConfig {
-        ProConfig {
-            base_url: String::new(),
-            anon_key: String::new(),
-            schema: "tenant_test".into(),
-            collection: "c0000000-0000-0000-0000-000000000001".into(),
-            user_id: "u1".into(),
-            email: String::new(),
-            password: String::new(),
-            access_token: String::new(),
-        }
-    }
-
-    /// The spawn latch is one-shot: the first path to claim it spawns the
-    /// orchestrator; every path after it is suppressed. Guards against a second
-    /// live `SupabaseSyncService` (doubled catch-up sweep + doubled egress).
-    #[test]
-    fn claim_orchestrator_spawn_is_one_shot() {
-        use std::sync::atomic::AtomicBool;
-        let latch = AtomicBool::new(false);
-        assert!(claim_orchestrator_spawn(&latch), "first claim wins");
-        assert!(
-            !claim_orchestrator_spawn(&latch),
-            "second claim is suppressed"
-        );
-        assert!(!claim_orchestrator_spawn(&latch), "and stays suppressed");
-    }
-
-    /// Every `handles()` call must expose the SAME spawn latch — otherwise the
-    /// guard breaks silently (a fresh atomic per call would let boot-resume AND
-    /// a later `InitiateOAuth` each spawn their own orchestrator). Claiming
-    /// through one handle must be visible through another.
+    /// Single-active sync (ADR-053): `begin` cancels the session it replaces so at
+    /// most one orchestrator loop runs. The token from the first `begin` is
+    /// cancelled by the second; the second's token stays live.
     #[tokio::test]
-    async fn handles_share_one_orchestrator_spawn_slot() {
-        use super::super::CloudSyncSvc;
-        use nodespace_core::SqliteStore;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-        let sync_state = Arc::new(Mutex::new(
-            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
-        ));
-        let svc = CloudSyncSvc::new(test_config(), ns, sync_state, CancellationToken::new());
-
-        let h1 = svc.handles();
-        let h2 = svc.handles();
+    async fn session_registrar_begin_cancels_the_previous_session() {
+        let registrar = super::super::SessionRegistrar::for_test(CancellationToken::new());
+        let first = registrar.begin("db-a".into(), "tenant_a".into()).await;
+        assert!(!first.is_cancelled(), "first session starts live");
+        let second = registrar.begin("db-b".into(), "tenant_b".into()).await;
         assert!(
-            claim_orchestrator_spawn(&h1.orchestrator_spawned),
-            "first spawn path claims the slot"
+            first.is_cancelled(),
+            "starting a new session cancels the previous one (single-active)"
         );
-        assert!(
-            !claim_orchestrator_spawn(&h2.orchestrator_spawned),
-            "second path sees the shared latch already claimed"
-        );
+        assert!(!second.is_cancelled(), "the new session is live");
     }
 
     /// Consent gate: the push sweep must upload nothing until the user opts into cloud
@@ -1585,7 +1524,6 @@ mod tests {
             signout_rx: watch::channel(0u64).1,
             enable_sync_rx: watch::channel(0u64).1,
             user_email_tx: watch::channel(String::new()).0,
-            orchestrator_spawned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (handles, dir)
     }

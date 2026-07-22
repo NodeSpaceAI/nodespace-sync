@@ -393,40 +393,28 @@ async fn main() -> Result<()> {
         password: std::env::var("NODESPACED_PRO_PASSWORD").unwrap_or_default(),
         access_token: std::env::var("NODESPACED_PRO_ACCESS_TOKEN").unwrap_or_default(),
     };
-    // File-backed per-user sync state — the reconnect-replay cursor (T9/T10).
-    let sync_state_path = cloud_sync::sync_state_path(&pro_config.user_id)?;
-    if let Some(parent) = sync_state_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("create sync-state parent dir {}", parent.display()))?;
-    }
-    let sync_state = Arc::new(tokio::sync::Mutex::new(
-        nodespace_sync::state::SyncStateManager::load(sync_state_path)
-            .context("load sync state")?,
-    ));
-    // If the DB was reset/replaced without also clearing this state file,
-    // a stale advanced cursor would skip rows the fresh DB never received. Stamp the
-    // DB identity (its file creation time) and drop both cursors when it changes —
-    // makes "wipe DB + state together" load-bearing instead of conventional.
-    let db_epoch = std::fs::metadata(&db_path)
-        .and_then(|m| m.created().or_else(|_| m.modified()))
-        .map(|t| format!("{t:?}"))
-        .unwrap_or_else(|_| "unknown".to_string());
-    {
-        let mut st = sync_state.lock().await;
-        if st.reset_cursors_if_db_changed(&db_epoch) {
-            tracing::warn!(
-                "sync state: local DB changed identity (reset without clearing state) — \
-                 cursors reset so the reconnect sweep re-pulls from the start"
-            );
-        }
-        st.save()
-            .context("persist sync state after DB-epoch check")?;
-    }
+    // File-backed per-database sync state — the reconnect-replay cursor, scoped by
+    // database id (ADR-053) so a daemon that switches between databases keeps a
+    // distinct cursor per tenant. `load_sync_state_for_db` (shared with the switch
+    // path) also runs the reset-without-clear DB-identity guard. Stamp against the
+    // path the manager actually serves as the default so the identity matches even
+    // when the registry default differs from `--db-path`.
+    let served_db_path = manager
+        .default_database_path()
+        .await
+        .unwrap_or_else(|| db_path.clone());
+    let sync_state = cloud_sync::load_sync_state_for_db(
+        &pro_config.user_id,
+        default_id.as_str(),
+        &served_db_path,
+    )
+    .await?;
 
     let cloud_sync = CloudSyncSvc::new(
         pro_config.clone(),
         node_service.clone(),
+        manager.clone(),
+        default_id.to_string(),
         sync_state,
         cancel.clone(),
     );
@@ -451,7 +439,8 @@ async fn main() -> Result<()> {
             config: pro_config,
             node_service: node_service.clone(),
             status_tx: status_tx_for_auto,
-            cancel: cancel.clone(),
+            registrar: cloud_sync.session_registrar(),
+            db_id: default_id.to_string(),
             handles: cloud_sync.handles(),
         };
         tokio::spawn(async move {
@@ -470,12 +459,19 @@ async fn main() -> Result<()> {
         info!("resuming persisted Pro session — refreshing without sign-in");
         let handles = cloud_sync.handles();
         cloud_sync::seed_resumed_session(&handles, sess).await;
+        // Register the boot session against the default database so a later
+        // ActivateDatabase can stop it (single-active sync); the child of the
+        // shutdown token also stops on daemon exit.
+        let child = cloud_sync
+            .session_registrar()
+            .begin(default_id.to_string(), pro_config.schema.clone())
+            .await;
         cloud_sync::spawn_orchestrator(
             handles,
             node_service.clone(),
             pro_config.clone(),
             status_tx_for_auto,
-            cancel.clone(),
+            child,
         );
     }
 
