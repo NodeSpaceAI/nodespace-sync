@@ -532,6 +532,35 @@ impl CloudSyncSvc {
             .unwrap_or_else(|| self.default_db_id.clone())
     }
 
+    /// The tenant schema the control plane should target: the active session's,
+    /// or the boot config's when no session is active. Tenant-scoped RPCs
+    /// (membership, enable-sync) follow the switched database (ADR-053), so a
+    /// membership operation after a switch hits the active tenant, not the boot one.
+    pub(crate) async fn active_schema(&self) -> String {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.schema.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.config.schema.clone())
+    }
+
+    /// The node service of the active database, or the boot/default one when no
+    /// session is active — so a tenant-scoped write (enable-sync) hits the
+    /// switched database rather than the one the daemon booted on.
+    pub(crate) async fn active_node_service(&self) -> Arc<NodeService> {
+        let db_id = self.active.lock().await.as_ref().map(|s| s.db_id.clone());
+        if let Some(db_id) = db_id {
+            if let Ok(id) = self.manager.resolve_database_id(Some(db_id.as_str())).await {
+                if let Ok(services) = self.manager.get_or_open(&id).await {
+                    return services.node_service_grpc.node_service();
+                }
+            }
+        }
+        self.node_service.clone()
+    }
+
     /// Bind a local database to a cloud tenant and start syncing it (ADR-053
     /// per-database cloud sync). Writes the binding to the database's
     /// DatabaseSettingsNode (authoritative) and the registry display mirror (what
