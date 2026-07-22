@@ -162,6 +162,16 @@ fn effective_tenant(
     bound.unwrap_or_else(|| (cli_schema.to_string(), cli_collection.to_string()))
 }
 
+/// Whether `schema` is already bound to a registered database other than
+/// `exclude_id` (ADR-053 §4 one-tenant-per-database, checked against the registry
+/// mirror). Takes the id as a string so this stays free of the core `DatabaseId`
+/// type, which the daemon crate does not re-export.
+async fn schema_bound_elsewhere(manager: &DatabaseManager, exclude_id: &str, schema: &str) -> bool {
+    manager.list().await.databases.iter().any(|l| {
+        l.entry.id.as_str() != exclude_id && l.entry.bound_tenant_schema.as_deref() == Some(schema)
+    })
+}
+
 fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
     if let Some(p) = args.socket.clone() {
         return Ok(p);
@@ -362,7 +372,19 @@ async fn main() -> Result<()> {
             None
         }
     };
-    if bound_tenant.is_none() && !args.schema.is_empty() && !args.collection.is_empty() {
+    // Seed the default's tenant from CLI/env only when its node is unbound — and
+    // only when no OTHER database already binds that schema (ADR-053 §4:
+    // one-tenant-per-database). Binding the default onto a tenant another database
+    // already owns would double-push and defeat echo prevention, so leave it
+    // local-only instead. `args.collection` must be present too: core treats an
+    // empty-collection binding as unbound, so seeding one would diverge node vs mirror.
+    let tenant_taken_by_other = !args.schema.is_empty()
+        && schema_bound_elsewhere(&manager, default_id.as_str(), &args.schema).await;
+    let seed_applies = bound_tenant.is_none()
+        && !args.schema.is_empty()
+        && !args.collection.is_empty()
+        && !tenant_taken_by_other;
+    if seed_applies {
         match node_service
             .set_bound_tenant(&args.schema, &args.collection)
             .await
@@ -377,9 +399,34 @@ async fn main() -> Result<()> {
                 "failed to seed cloud tenant binding; using CLI/env config for this run"
             ),
         }
+    } else if bound_tenant.is_none() && tenant_taken_by_other {
+        warn!(
+            schema = %args.schema,
+            "CLI/env tenant already bound to another database; leaving the default local-only (ADR-053)"
+        );
     }
-    let (schema, collection) = effective_tenant(bound_tenant, &args.schema, &args.collection);
+    // Effective tenant: a persisted node binding wins; else the seed we just applied.
+    // When the CLI tenant is taken by another database and our node is unbound, stay
+    // local-only rather than double-bind.
+    let (schema, collection) = if bound_tenant.is_none() && tenant_taken_by_other {
+        (String::new(), String::new())
+    } else {
+        effective_tenant(bound_tenant, &args.schema, &args.collection)
+    };
     info!(schema = %schema, collection = %collection, "effective cloud tenant");
+
+    // Keep the registry mirror in step with the default's node binding, so
+    // `database list` shows its tenant and the one-tenant-per-database invariant
+    // (ADR-053 §4) can see it at bind time. Mirror only a real binding — both
+    // fields present, matching what the node considers bound — never a partial one.
+    if !schema.is_empty() && !collection.is_empty() {
+        if let Err(e) = manager
+            .set_bound_tenant(&default_id, Some(schema.clone()), Some(collection.clone()))
+            .await
+        {
+            warn!(error = %e, "failed to mirror default tenant binding to registry");
+        }
+    }
 
     // --- Pro services -----------------------------------------------
     let pro_config = ProConfig {
@@ -610,6 +657,36 @@ mod tests {
             ("tenant_cli".to_string(), "coll-cli".to_string()),
             "an unbound database falls back to the CLI/env tenant"
         );
+    }
+
+    /// The boot invariant helper (ADR-053 §4): a schema bound to database A is
+    /// "elsewhere" for every database except A, and a free schema is bound nowhere.
+    #[tokio::test]
+    async fn schema_bound_elsewhere_excludes_self_and_detects_conflicts() {
+        use nodespace_daemon::build_shared_services;
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
+            .await
+            .unwrap();
+        let a = manager
+            .create("A".into(), Some(dir.path().join("a.db")))
+            .await
+            .unwrap();
+        let b = manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        manager
+            .set_bound_tenant(&a.id, Some("tenant_demo".into()), Some("c".into()))
+            .await
+            .unwrap();
+
+        // tenant_demo is bound to A → elsewhere for B, not for A itself.
+        assert!(schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_demo").await);
+        assert!(!schema_bound_elsewhere(&manager, a.id.as_str(), "tenant_demo").await);
+        // A free tenant is bound nowhere.
+        assert!(!schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_free").await);
     }
 
     use std::os::unix::fs::PermissionsExt;

@@ -681,10 +681,15 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             Ok((synced, schema)) => Ok(Response::new(BindTenantResponse { synced, schema })),
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("unknown database") {
-                    Err(Status::not_found(msg))
+                // Check the invariant message first: it embeds the conflicting
+                // database's user-chosen name, which could itself contain another
+                // marker phrase (e.g. a database named "unknown database …").
+                if msg.contains("already bound to database") {
+                    Err(Status::failed_precondition(msg))
                 } else if msg.contains("requires a non-empty collection") {
                     Err(Status::invalid_argument(msg))
+                } else if msg.contains("unknown database") {
+                    Err(Status::not_found(msg))
                 } else {
                     Err(Status::internal(format!("bind tenant: {msg}")))
                 }
@@ -1282,6 +1287,68 @@ mod tests {
             .find(|l| l.entry.id == entry_id)
             .unwrap();
         assert!(listing.entry.bound_tenant_schema.is_none());
+    }
+
+    /// ADR-053 §4: a tenant schema binds to at most one local database. Binding a
+    /// second database to a tenant already bound elsewhere is rejected
+    /// (FAILED_PRECONDITION); rebinding the same database and binding a different
+    /// tenant are allowed.
+    #[tokio::test]
+    async fn bind_tenant_enforces_one_tenant_per_database() {
+        let (svc, dir) = make_test_svc().await;
+        let a = svc
+            .manager
+            .create("A".into(), Some(dir.path().join("a.db")))
+            .await
+            .unwrap();
+        let b = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+
+        // Bind A to tenant_demo (writes the registry mirror the invariant reads).
+        svc.bind_tenant(a.id.to_string(), "tenant_demo".into(), "c-demo".into())
+            .await
+            .unwrap();
+
+        // Binding B to the SAME tenant is rejected.
+        let status = CloudSyncServiceGrpc::bind_tenant(
+            &svc,
+            Request::new(BindTenantRequest {
+                database_id: b.id.to_string(),
+                schema: "tenant_demo".into(),
+                collection: "c-demo".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let b_ns = svc
+            .manager
+            .get_or_open(&b.id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        assert!(
+            b_ns.get_bound_tenant().await.unwrap().is_none(),
+            "a rejected bind leaves B unbound"
+        );
+
+        // Rebinding A to the same tenant is allowed (same database).
+        svc.bind_tenant(a.id.to_string(), "tenant_demo".into(), "c-demo".into())
+            .await
+            .unwrap();
+        // Binding B to a DIFFERENT tenant is allowed.
+        let (synced, schema) = svc
+            .bind_tenant(b.id.to_string(), "tenant_other".into(), "c-other".into())
+            .await
+            .unwrap();
+        assert!(synced);
+        assert_eq!(schema, "tenant_other");
+
+        svc.deactivate().await;
     }
 
     /// Regression: `activate` keys its idempotent no-op on the target's ACTUAL

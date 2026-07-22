@@ -565,6 +565,26 @@ impl CloudSyncSvc {
             .resolve_database_id(Some(db_id.as_str()))
             .await
             .with_context(|| format!("bind_tenant: unknown database {db_id}"))?;
+
+        // ADR-053 §4 invariant: a tenant schema binds to at most one local database
+        // per machine — a second database on the same tenant would double-push and
+        // defeat echo prevention. Reject a bind whose schema is already bound to a
+        // DIFFERENT local database (checked against the registry mirror, the ADR's
+        // pre-open display source). Unbind (empty schema) and rebinding the same
+        // database are always allowed.
+        if !schema.is_empty() {
+            if let Some(other) = self.manager.list().await.databases.into_iter().find(|l| {
+                l.entry.id != id && l.entry.bound_tenant_schema.as_deref() == Some(schema.as_str())
+            }) {
+                return Err(anyhow!(
+                    "bind_tenant: tenant {schema:?} is already bound to database {} ({}); \
+                     a tenant binds to at most one local database (ADR-053)",
+                    other.entry.id,
+                    other.entry.name
+                ));
+            }
+        }
+
         let ns = self
             .manager
             .get_or_open(&id)
