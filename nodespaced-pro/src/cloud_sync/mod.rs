@@ -395,14 +395,11 @@ impl CloudSyncSvc {
             self.deactivate().await;
             return Ok((false, String::new()));
         }
-        // Idempotent no-op if this database is already the sync target.
-        if let Some(active) = self.active.lock().await.as_ref() {
-            if active.db_id == db_id {
-                return Ok((active.cancel.is_some(), active.schema.clone()));
-            }
-        }
         // Resolve + open the target (validates it is registered) and read the
-        // tenant it is bound to — all before tearing the current session down, so
+        // tenant it is bound to FIRST — before the idempotent short-circuit and
+        // before tearing the current session down. Reading bound state first means
+        // a runtime rebind (the DB's bound tenant changed since it was last
+        // activated, e.g. via BindTenant) is not swallowed by the no-op check, and
         // a bad id leaves the live session untouched.
         let id = self
             .manager
@@ -419,6 +416,15 @@ impl CloudSyncSvc {
             .get_bound_tenant()
             .await
             .context("activate: read bound tenant")?;
+        let target_schema = bound.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+
+        // Idempotent no-op only if the SAME database is already active on the SAME
+        // tenant — a rebind changes `target_schema` and must re-activate.
+        if let Some(active) = self.active.lock().await.as_ref() {
+            if active.db_id == db_id && active.schema == target_schema {
+                return Ok((active.cancel.is_some(), active.schema.clone()));
+            }
+        }
 
         // Stop the outgoing session before starting the new one (single-active).
         self.deactivate().await;
@@ -514,5 +520,77 @@ impl CloudSyncSvc {
             .find(|listing| listing.entry.id.as_str() == db_id)
             .map(|listing| listing.entry.path.clone())
             .ok_or_else(|| anyhow!("no registry entry for database {db_id}"))
+    }
+
+    /// The currently-active database id, or the default when none is active.
+    async fn active_or_default_db_id(&self) -> String {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.db_id.clone())
+            .unwrap_or_else(|| self.default_db_id.clone())
+    }
+
+    /// Bind a local database to a cloud tenant and start syncing it (ADR-053
+    /// per-database cloud sync). Writes the binding to the database's
+    /// DatabaseSettingsNode (authoritative) and the registry display mirror (what
+    /// `database list` shows), then activates the database (activate-on-bind) so a
+    /// local-only one becomes synced in a single call. An empty `db_id` targets
+    /// the active/default database; an empty `schema` unbinds (→ local-only).
+    /// Returns `(session_started, schema)`.
+    pub async fn bind_tenant(
+        &self,
+        db_id: String,
+        schema: String,
+        collection: String,
+    ) -> anyhow::Result<(bool, String)> {
+        // A tenant binding needs BOTH a schema and a collection: core treats an
+        // empty-collection binding as unbound (`get_bound_tenant` requires both),
+        // so accepting schema-without-collection would write the registry mirror as
+        // bound while the authoritative node stays unbound — a silent divergence.
+        // Reject it up front (an empty schema, meaning unbind, is still fine).
+        if !schema.is_empty() && collection.is_empty() {
+            return Err(anyhow!(
+                "bind_tenant: binding tenant {schema:?} requires a non-empty collection"
+            ));
+        }
+        let db_id = if db_id.is_empty() {
+            self.active_or_default_db_id().await
+        } else {
+            db_id
+        };
+        let id = self
+            .manager
+            .resolve_database_id(Some(db_id.as_str()))
+            .await
+            .with_context(|| format!("bind_tenant: unknown database {db_id}"))?;
+        let ns = self
+            .manager
+            .get_or_open(&id)
+            .await
+            .with_context(|| format!("bind_tenant: open database {db_id}"))?
+            .node_service_grpc
+            .node_service();
+
+        // Authoritative binding on the settings node, then the registry mirror. An
+        // empty schema clears both (unbind).
+        ns.set_bound_tenant(&schema, &collection)
+            .await
+            .with_context(|| format!("bind_tenant: write binding for {db_id}"))?;
+        let (mirror_schema, mirror_collection) = if schema.is_empty() {
+            (None, None)
+        } else {
+            (Some(schema.clone()), Some(collection.clone()))
+        };
+        self.manager
+            .set_bound_tenant(&id, mirror_schema, mirror_collection)
+            .await
+            .with_context(|| format!("bind_tenant: mirror binding for {db_id}"))?;
+        info!(database = %db_id, schema = %schema, "bind_tenant: bound database to tenant");
+
+        // Activate-on-bind: `activate` re-reads the binding just written, so a
+        // local-only → bound transition starts a session rather than no-op'ing.
+        self.activate(db_id).await
     }
 }

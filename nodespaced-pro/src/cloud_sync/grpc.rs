@@ -33,15 +33,15 @@ use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     AcceptInviteRequest, ActivateDatabaseRequest, ActivateDatabaseResponse, ApproveRequestRequest,
-    CreateInviteRequest, CreateInviteResponse, EnableSyncRequest, EnableSyncResponse,
-    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, Invite,
-    JoinCollectionRequest, JoinRequest, JoinableCollection, LeaveCollectionRequest,
-    ListInvitesRequest, ListInvitesResponse, ListJoinableCollectionsRequest,
-    ListJoinableCollectionsResponse, ListMembersRequest, ListMembersResponse, ListRequestsRequest,
-    ListRequestsResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
-    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
-    SetMemberRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TriggerSyncRequest,
-    TriggerSyncResponse, WatchSyncStatusRequest,
+    BindTenantRequest, BindTenantResponse, CreateInviteRequest, CreateInviteResponse,
+    EnableSyncRequest, EnableSyncResponse, GetIdentityRequest, GetIdentityResponse,
+    InitiateOAuthRequest, InitiateOAuthResponse, Invite, JoinCollectionRequest, JoinRequest,
+    JoinableCollection, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
+    ListJoinableCollectionsRequest, ListJoinableCollectionsResponse, ListMembersRequest,
+    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, Member, MembershipAck,
+    MigrationProgressEvent, MigrationRequest, RemoveMemberRequest, RequestJoinRequest,
+    RequestJoinResponse, RevokeInviteRequest, SetMemberRequest, SignOutRequest, SignOutResponse,
+    SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 
@@ -665,6 +665,32 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             }
         }
     }
+
+    async fn bind_tenant(
+        &self,
+        req: Request<BindTenantRequest>,
+    ) -> Result<Response<BindTenantResponse>, Status> {
+        // Bind a local database to a cloud tenant and sync it (ADR-053). Unknown id
+        // is the caller's error (NOT_FOUND); a write/open failure is INTERNAL.
+        let BindTenantRequest {
+            database_id,
+            schema,
+            collection,
+        } = req.into_inner();
+        match self.bind_tenant(database_id, schema, collection).await {
+            Ok((synced, schema)) => Ok(Response::new(BindTenantResponse { synced, schema })),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("unknown database") {
+                    Err(Status::not_found(msg))
+                } else if msg.contains("requires a non-empty collection") {
+                    Err(Status::invalid_argument(msg))
+                } else {
+                    Err(Status::internal(format!("bind tenant: {msg}")))
+                }
+            }
+        }
+    }
 }
 
 impl CloudSyncSvc {
@@ -1150,5 +1176,146 @@ mod tests {
             active.cancel.is_none(),
             "local-only: recorded active with no orchestrator to cancel"
         );
+    }
+
+    /// BindTenant writes the binding to the settings node AND the registry mirror,
+    /// then activate-on-bind starts a session (the database is now bound).
+    #[tokio::test]
+    async fn bind_tenant_writes_binding_and_activates() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("ToBind".into(), Some(dir.path().join("bind.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+        let ns = svc
+            .manager
+            .get_or_open(&entry.id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        assert!(
+            ns.get_bound_tenant().await.unwrap().is_none(),
+            "precondition: freshly-created database is unbound"
+        );
+
+        let (synced, schema) = svc
+            .bind_tenant(db_id.clone(), "tenant_demo".into(), "c-demo".into())
+            .await
+            .unwrap();
+        assert!(synced, "binding a tenant starts a sync session");
+        assert_eq!(schema, "tenant_demo");
+
+        // Authoritative binding on the settings node.
+        assert_eq!(
+            ns.get_bound_tenant().await.unwrap(),
+            Some(("tenant_demo".to_string(), "c-demo".to_string()))
+        );
+        // Registry display mirror (what `database list` shows).
+        let snap = svc.manager.list().await;
+        let listing = snap
+            .databases
+            .iter()
+            .find(|l| l.entry.id == entry.id)
+            .unwrap();
+        assert_eq!(
+            listing.entry.bound_tenant_schema.as_deref(),
+            Some("tenant_demo")
+        );
+        // Recorded as the active syncing database.
+        {
+            let active = svc.active.lock().await;
+            let active = active.as_ref().expect("bound database recorded active");
+            assert_eq!(active.db_id, db_id);
+            assert_eq!(active.schema, "tenant_demo");
+            assert!(
+                active.cancel.is_some(),
+                "a bound database has a live session"
+            );
+        }
+        svc.deactivate().await; // stop the parked orchestrator task
+    }
+
+    /// Binding a tenant with an empty collection is rejected (INVALID_ARGUMENT):
+    /// core treats an empty-collection binding as unbound, so accepting it would
+    /// diverge the registry mirror (bound) from the authoritative node (unbound).
+    #[tokio::test]
+    async fn bind_tenant_rejects_schema_without_collection() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("NoColl".into(), Some(dir.path().join("nocoll.db")))
+            .await
+            .unwrap();
+        let entry_id = entry.id.clone();
+        let db_id = entry.id.to_string();
+
+        // Disambiguate the gRPC handler from the inherent `bind_tenant` method
+        // (same name) via UFCS so we exercise the status mapping.
+        let status = CloudSyncServiceGrpc::bind_tenant(
+            &svc,
+            Request::new(BindTenantRequest {
+                database_id: db_id,
+                schema: "tenant_demo".into(),
+                collection: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+        // Neither the node nor the registry mirror was touched.
+        let ns = svc
+            .manager
+            .get_or_open(&entry_id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        assert!(ns.get_bound_tenant().await.unwrap().is_none());
+        let snap = svc.manager.list().await;
+        let listing = snap
+            .databases
+            .iter()
+            .find(|l| l.entry.id == entry_id)
+            .unwrap();
+        assert!(listing.entry.bound_tenant_schema.is_none());
+    }
+
+    /// Regression: `activate` keys its idempotent no-op on the target's ACTUAL
+    /// bound tenant, so a runtime rebind (local-only → bound) starts a session
+    /// instead of being swallowed by "already active on this db".
+    #[tokio::test]
+    async fn activate_re_reads_binding_after_a_rebind() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Rebind".into(), Some(dir.path().join("rebind.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+
+        // Active while unbound → local-only, recorded active with no session.
+        let (synced, _) = svc.activate(db_id.clone()).await.unwrap();
+        assert!(!synced);
+
+        // Bind it, then activate the SAME id again → must start a session.
+        let ns = svc
+            .manager
+            .get_or_open(&entry.id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        ns.set_bound_tenant("tenant_demo", "c-demo").await.unwrap();
+        let (synced, schema) = svc.activate(db_id.clone()).await.unwrap();
+        assert!(
+            synced,
+            "a rebind must re-activate, not be swallowed by the no-op check"
+        );
+        assert_eq!(schema, "tenant_demo");
+        svc.deactivate().await;
     }
 }
