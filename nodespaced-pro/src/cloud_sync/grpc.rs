@@ -1218,6 +1218,12 @@ mod tests {
             ns.get_bound_tenant().await.unwrap(),
             Some(("tenant_demo".to_string(), "c-demo".to_string()))
         );
+        // An explicit bind opts the database into push (consent), so its local graph
+        // uploads instead of being held by the per-database sync gate.
+        assert!(
+            ns.get_sync_enabled().await.unwrap(),
+            "binding a tenant enables sync for the database"
+        );
         // Registry display mirror (what `database list` shows).
         let snap = svc.manager.list().await;
         let listing = snap

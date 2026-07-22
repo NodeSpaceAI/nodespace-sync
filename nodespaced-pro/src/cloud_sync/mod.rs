@@ -607,6 +607,17 @@ impl CloudSyncSvc {
             .set_bound_tenant(&id, mirror_schema, mirror_collection)
             .await
             .with_context(|| format!("bind_tenant: mirror binding for {db_id}"))?;
+        // A non-empty bind is an explicit user action to sync this database to this
+        // tenant — i.e. explicit consent — so opt it into push. Without this the push
+        // sweep (gated per database on `sync_enabled`) would upload nothing and the
+        // database's existing local graph would never reach the tenant, even though
+        // pull re-targets. The boot auto-seed deliberately does NOT enable sync, so
+        // the fresh-install consent gate for the world-open public tenant is intact.
+        if !schema.is_empty() {
+            ns.set_sync_enabled(true)
+                .await
+                .with_context(|| format!("bind_tenant: enable sync for {db_id}"))?;
+        }
         info!(database = %db_id, schema = %schema, "bind_tenant: bound database to tenant");
 
         // Activate-on-bind: `activate` re-reads the binding just written, so a
