@@ -32,15 +32,16 @@ use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGr
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
-    AcceptInviteRequest, ApproveRequestRequest, CreateInviteRequest, CreateInviteResponse,
-    EnableSyncRequest, EnableSyncResponse, GetIdentityRequest, GetIdentityResponse,
-    InitiateOAuthRequest, InitiateOAuthResponse, Invite, JoinCollectionRequest, JoinRequest,
-    JoinableCollection, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
-    ListJoinableCollectionsRequest, ListJoinableCollectionsResponse, ListMembersRequest,
-    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, Member, MembershipAck,
-    MigrationProgressEvent, MigrationRequest, RemoveMemberRequest, RequestJoinRequest,
-    RequestJoinResponse, RevokeInviteRequest, SetMemberRequest, SignOutRequest, SignOutResponse,
-    SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
+    AcceptInviteRequest, ActivateDatabaseRequest, ActivateDatabaseResponse, ApproveRequestRequest,
+    CreateInviteRequest, CreateInviteResponse, EnableSyncRequest, EnableSyncResponse,
+    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, Invite,
+    JoinCollectionRequest, JoinRequest, JoinableCollection, LeaveCollectionRequest,
+    ListInvitesRequest, ListInvitesResponse, ListJoinableCollectionsRequest,
+    ListJoinableCollectionsResponse, ListMembersRequest, ListMembersResponse, ListRequestsRequest,
+    ListRequestsResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
+    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
+    SetMemberRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TriggerSyncRequest,
+    TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 
@@ -114,7 +115,11 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let status_tx = self.status_tx.clone();
         let node_service = self.node_service.clone();
         let config = self.config.clone();
-        let cancel = self.cancel.clone();
+        // Interactive sign-in targets the default database (the initial session);
+        // a later switch re-targets sync via ActivateDatabase. Register through the
+        // registrar so that switch can stop this session (single-active sync).
+        let registrar = self.session_registrar();
+        let default_db = self.default_db_id.clone();
         let handles = self.handles();
 
         tokio::spawn(async move {
@@ -171,7 +176,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 detail: "orchestrator: connecting to Supabase".into(),
                 ..Default::default()
             });
-            spawn_orchestrator(handles, node_service, config, status_tx, cancel);
+            let child = registrar.begin(default_db, config.schema.clone()).await;
+            spawn_orchestrator(handles, node_service, config, status_tx, child);
         });
 
         Ok(Response::new(InitiateOAuthResponse { attempt_id }))
@@ -636,6 +642,29 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         info!("EnableSync: sync_enabled=true for the active database");
         Ok(Response::new(EnableSyncResponse {}))
     }
+
+    async fn activate_database(
+        &self,
+        req: Request<ActivateDatabaseRequest>,
+    ) -> Result<Response<ActivateDatabaseResponse>, Status> {
+        // Switch the cloud-sync session to follow the named database (ADR-053
+        // single-active sync): deactivate the outgoing tenant's session and, if the
+        // target is bound to a tenant, start a fresh one against it. An unknown id
+        // is the caller's error (NOT_FOUND); a transient open/read failure is
+        // INTERNAL.
+        let db_id = req.into_inner().database_id;
+        match self.activate(db_id).await {
+            Ok((synced, schema)) => Ok(Response::new(ActivateDatabaseResponse { synced, schema })),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("unknown database") {
+                    Err(Status::not_found(msg))
+                } else {
+                    Err(Status::internal(format!("activate database: {msg}")))
+                }
+            }
+        }
+    }
 }
 
 impl CloudSyncSvc {
@@ -860,6 +889,26 @@ mod tests {
         assert!(c.base_url.starts_with("https://"));
     }
 
+    /// A `DatabaseManager` over an isolated temp registry with a throwaway
+    /// default database registered. The model-less shared services skip all
+    /// embedding wiring, so this is cheap. Returns the default id.
+    async fn test_manager(
+        dir: &std::path::Path,
+    ) -> (Arc<nodespace_daemon::DatabaseManager>, String) {
+        use nodespace_daemon::{build_shared_services, DatabaseManager};
+        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let manager = Arc::new(
+            DatabaseManager::load(dir.join("databases.toml"), shared.context)
+                .await
+                .unwrap(),
+        );
+        let default_id = manager
+            .ensure_default_registered("Default".into(), dir.join("manager-default.db"))
+            .await
+            .unwrap();
+        (manager, default_id.to_string())
+    }
+
     /// Build a `CloudSyncSvc` over a fresh temp SQLite DB. Returns the temp
     /// dir too so the DB outlives the service.
     async fn make_test_svc() -> (CloudSyncSvc, tempfile::TempDir) {
@@ -878,10 +927,13 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
+        let (manager, default_id) = test_manager(dir.path()).await;
         let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
         let svc = CloudSyncSvc::new(
             make_test_config(),
             ns,
+            manager,
+            default_id,
             Arc::new(Mutex::new(sync_state)),
             CancellationToken::new(),
         );
@@ -1011,10 +1063,13 @@ mod tests {
         // Fresh install: sync is off until the user opts in.
         assert!(!ns.get_sync_enabled().await.unwrap());
 
+        let (manager, default_id) = test_manager(dir.path()).await;
         let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
         let svc = CloudSyncSvc::new(
             make_test_config(),
             ns.clone(),
+            manager,
+            default_id,
             Arc::new(Mutex::new(sync_state)),
             CancellationToken::new(),
         );
@@ -1032,5 +1087,68 @@ mod tests {
             .await
             .unwrap();
         assert!(ns.get_sync_enabled().await.unwrap());
+    }
+
+    /// ActivateDatabase with an empty id deactivates: no session started, no
+    /// active database recorded (the daemon goes local-only).
+    #[tokio::test]
+    async fn activate_empty_id_deactivates() {
+        let (svc, _dir) = make_test_svc().await;
+        let (synced, schema) = svc.activate(String::new()).await.unwrap();
+        assert!(!synced);
+        assert!(schema.is_empty());
+        assert!(
+            svc.active.lock().await.is_none(),
+            "empty id leaves no active session"
+        );
+    }
+
+    /// An unknown database id is the caller's error: `activate` fails and the
+    /// handler maps it to NOT_FOUND (not a retryable INTERNAL), while the live
+    /// session — there is none here — is left untouched.
+    #[tokio::test]
+    async fn activate_unknown_database_maps_to_not_found() {
+        let (svc, _dir) = make_test_svc().await;
+        let err = svc.activate("no-such-db".into()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("unknown database"),
+            "unexpected error: {err}"
+        );
+        let status = svc
+            .activate_database(Request::new(ActivateDatabaseRequest {
+                database_id: "no-such-db".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::NotFound);
+    }
+
+    /// Activating a registered-but-unbound database makes it the active target
+    /// but starts NO cloud session (it is local-only until bound) — the ADR-053
+    /// "local-only stays private until bound" guarantee.
+    #[tokio::test]
+    async fn activate_unbound_database_is_local_only_without_a_session() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Local".into(), Some(dir.path().join("local.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+
+        let (synced, schema) = svc.activate(db_id.clone()).await.unwrap();
+        assert!(
+            !synced,
+            "an unbound database is local-only — no cloud session"
+        );
+        assert!(schema.is_empty());
+
+        let active = svc.active.lock().await;
+        let active = active.as_ref().expect("database recorded active");
+        assert_eq!(active.db_id, db_id);
+        assert!(
+            active.cancel.is_none(),
+            "local-only: recorded active with no orchestrator to cancel"
+        );
     }
 }
