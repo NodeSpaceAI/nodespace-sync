@@ -545,6 +545,16 @@ impl CloudSyncSvc {
         schema: String,
         collection: String,
     ) -> anyhow::Result<(bool, String)> {
+        // A tenant binding needs BOTH a schema and a collection: core treats an
+        // empty-collection binding as unbound (`get_bound_tenant` requires both),
+        // so accepting schema-without-collection would write the registry mirror as
+        // bound while the authoritative node stays unbound — a silent divergence.
+        // Reject it up front (an empty schema, meaning unbind, is still fine).
+        if !schema.is_empty() && collection.is_empty() {
+            return Err(anyhow!(
+                "bind_tenant: binding tenant {schema:?} requires a non-empty collection"
+            ));
+        }
         let db_id = if db_id.is_empty() {
             self.active_or_default_db_id().await
         } else {

@@ -683,6 +683,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 let msg = e.to_string();
                 if msg.contains("unknown database") {
                     Err(Status::not_found(msg))
+                } else if msg.contains("requires a non-empty collection") {
+                    Err(Status::invalid_argument(msg))
                 } else {
                     Err(Status::internal(format!("bind tenant: {msg}")))
                 }
@@ -1234,6 +1236,52 @@ mod tests {
             );
         }
         svc.deactivate().await; // stop the parked orchestrator task
+    }
+
+    /// Binding a tenant with an empty collection is rejected (INVALID_ARGUMENT):
+    /// core treats an empty-collection binding as unbound, so accepting it would
+    /// diverge the registry mirror (bound) from the authoritative node (unbound).
+    #[tokio::test]
+    async fn bind_tenant_rejects_schema_without_collection() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("NoColl".into(), Some(dir.path().join("nocoll.db")))
+            .await
+            .unwrap();
+        let entry_id = entry.id.clone();
+        let db_id = entry.id.to_string();
+
+        // Disambiguate the gRPC handler from the inherent `bind_tenant` method
+        // (same name) via UFCS so we exercise the status mapping.
+        let status = CloudSyncServiceGrpc::bind_tenant(
+            &svc,
+            Request::new(BindTenantRequest {
+                database_id: db_id,
+                schema: "tenant_demo".into(),
+                collection: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+        // Neither the node nor the registry mirror was touched.
+        let ns = svc
+            .manager
+            .get_or_open(&entry_id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        assert!(ns.get_bound_tenant().await.unwrap().is_none());
+        let snap = svc.manager.list().await;
+        let listing = snap
+            .databases
+            .iter()
+            .find(|l| l.entry.id == entry_id)
+            .unwrap();
+        assert!(listing.entry.bound_tenant_schema.is_none());
     }
 
     /// Regression: `activate` keys its idempotent no-op on the target's ACTUAL
