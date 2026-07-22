@@ -681,12 +681,15 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             Ok((synced, schema)) => Ok(Response::new(BindTenantResponse { synced, schema })),
             Err(e) => {
                 let msg = e.to_string();
-                if msg.contains("unknown database") {
-                    Err(Status::not_found(msg))
+                // Check the invariant message first: it embeds the conflicting
+                // database's user-chosen name, which could itself contain another
+                // marker phrase (e.g. a database named "unknown database …").
+                if msg.contains("already bound to database") {
+                    Err(Status::failed_precondition(msg))
                 } else if msg.contains("requires a non-empty collection") {
                     Err(Status::invalid_argument(msg))
-                } else if msg.contains("already bound to database") {
-                    Err(Status::failed_precondition(msg))
+                } else if msg.contains("unknown database") {
+                    Err(Status::not_found(msg))
                 } else {
                     Err(Status::internal(format!("bind tenant: {msg}")))
                 }
