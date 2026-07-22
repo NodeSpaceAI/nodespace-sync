@@ -627,8 +627,12 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // Opt-in to cloud sync for the active database: flip the DatabaseSettingsNode
         // `sync_enabled` flag to true — the writer the Pro-sync UI's consent variant
         // needs. The first-Pro consent modal calls this once the user opts in, after
-        // they have already signed in. Idempotent.
-        self.node_service
+        // they have already signed in. Targets the ACTIVE database (ADR-053), so
+        // enabling sync after a switch opts the switched database in, not the boot
+        // one. Idempotent.
+        self.active_node_service()
+            .await
+            .map_err(|e| Status::internal(format!("resolve active database: {e}")))?
             .set_sync_enabled(true)
             .await
             .map_err(|e| Status::internal(format!("set sync_enabled: {e}")))?;
@@ -764,11 +768,14 @@ impl CloudSyncSvc {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Status::internal(format!("http client: {e}")))?;
+        // Target the active tenant's schema (ADR-053): a membership operation after
+        // a database switch must hit the switched tenant, not the boot one.
+        let schema = self.active_schema().await;
         let (status, body) = nodespace_sync::pull::membership::call_membership_rpc(
             &http,
             &self.config.base_url,
             &self.config.anon_key,
-            &self.config.schema,
+            &schema,
             &jwt,
             rpc,
             &args,
@@ -1355,6 +1362,47 @@ mod tests {
         assert_eq!(schema, "tenant_other");
 
         svc.deactivate().await;
+    }
+
+    /// Tenant-scoped control-plane RPCs (membership, enable-sync) follow the
+    /// active database (ADR-053): `active_schema`/`active_node_service` resolve the
+    /// switched tenant, and fall back to the boot config when no session is active.
+    #[tokio::test]
+    async fn control_plane_helpers_follow_the_active_database() {
+        let (svc, dir) = make_test_svc().await;
+        // No active session → boot fallback (make_test_config schema = tenant_demo).
+        assert_eq!(svc.active_schema().await, "tenant_demo");
+
+        // Bind + activate a database to a DIFFERENT tenant.
+        let entry = svc
+            .manager
+            .create("Ws".into(), Some(dir.path().join("ws.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_other".into(), "c-o".into())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            svc.active_schema().await,
+            "tenant_other",
+            "control plane follows the switched tenant"
+        );
+        // The active node service is the switched database's (its bound tenant is
+        // tenant_other), not the boot one (which is unbound).
+        assert_eq!(
+            svc.active_node_service()
+                .await
+                .unwrap()
+                .get_bound_tenant()
+                .await
+                .unwrap(),
+            Some(("tenant_other".to_string(), "c-o".to_string()))
+        );
+
+        // Deactivate → back to the boot schema.
+        svc.deactivate().await;
+        assert_eq!(svc.active_schema().await, "tenant_demo");
     }
 
     /// Regression: `activate` keys its idempotent no-op on the target's ACTUAL
