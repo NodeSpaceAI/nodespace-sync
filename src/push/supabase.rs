@@ -886,13 +886,15 @@ where
     }
 
     /// Heal a has_child edge whose INSERT hit a foreign-key violation (`23503`):
-    /// one of its endpoint `nodes` rows is missing in cloud — the live
-    /// edge-before-node race (the edge event outran its endpoint's insert, or
-    /// the endpoint was marked synced against a since-reprovisioned tenant).
-    /// Neither the live path nor the reconciliation sweep would ever retry an
-    /// edge whose endpoints are both already marked synced, so resolve the
-    /// missing endpoint locally via `fetch`, push it through the same atomic
-    /// node+`member_of` path a first push uses, and retry the edge exactly once.
+    /// one — or BOTH — of its endpoint `nodes` rows is missing in cloud — the
+    /// live edge-before-node race (the edge event outran its endpoint's insert,
+    /// or the endpoint was marked synced against a since-reprovisioned tenant).
+    /// Under a bulk flood the broadcast can drop both node-create events, leaving
+    /// neither endpoint present. Neither the live path nor the reconciliation
+    /// sweep would ever retry an edge whose endpoints are both already marked
+    /// synced, so resolve each missing endpoint locally via `fetch`, push it
+    /// through the same atomic node+`member_of` path a first push uses, and retry
+    /// the edge — healing the second endpoint too if the retry trips its FK.
     /// Unresolvable states log and give up — the reconciliation sweep stays the
     /// backstop for the nodes themselves.
     async fn heal_edge_endpoint_and_retry(
@@ -903,48 +905,75 @@ where
     ) -> Result<()> {
         let parent = strip_thing(&rel.from_id);
         let child = strip_thing(&rel.to_id);
-        let Some(missing) = missing_edge_endpoint(fk_body, parent, child) else {
-            warn!(rel_id = %rel.id, "supabase push: edge FK violation names neither endpoint — giving up (sweep backstop)");
-            return Ok(());
-        };
-        let Some(push) = (self.fetch)(missing.to_string()).await? else {
-            warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint not found locally — giving up (sweep backstop)");
-            return Ok(());
-        };
-        let Some(collection) = push.collection_id.as_deref() else {
-            warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint has no collection for atomic insert — giving up");
-            return Ok(());
-        };
-        // Always the atomic INSERT path (never the OCC UPDATE): the cloud row is
-        // what's missing, regardless of what the local sync state believes.
-        match self
-            .writer
-            .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
-            .await?
-        {
-            WriteOutcome::Applied { cloud_version } => {
-                debug!(
-                    node_id = missing,
-                    cloud_version, "supabase push: inserted missing edge endpoint"
-                );
-                self.mark_pushed(missing, cloud_version).await;
-            }
-            WriteOutcome::NotApplied => {
-                warn!(
-                    node_id = missing,
-                    "supabase push: missing edge endpoint insert RLS-rejected — giving up"
-                );
+        // A has_child edge can outrun BOTH endpoint nodes at once: under a cold-pull
+        // broadcast flood the lag drops both node-create events, so healing only the
+        // endpoint the first `23503` names and retrying just trips the SECOND
+        // endpoint's FK — which is exactly how a bulk re-seed leaked ERROR-level FK
+        // violations. Heal iteratively: fix the named endpoint, retry, and if the
+        // other endpoint is also absent the retry's FK names it — heal that too.
+        // Bounded to the two endpoints, so an unresolvable state (endpoint gone
+        // locally, RLS-rejected) degrades to the reconciliation-sweep backstop
+        // instead of looping or surfacing an error.
+        let mut fk_body = fk_body.to_string();
+        for _ in 0..2 {
+            let Some(missing) = missing_edge_endpoint(&fk_body, parent, child) else {
+                warn!(rel_id = %rel.id, "supabase push: edge FK violation names neither endpoint — giving up (sweep backstop)");
                 return Ok(());
+            };
+            let Some(push) = (self.fetch)(missing.to_string()).await? else {
+                warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint not found locally — giving up (sweep backstop)");
+                return Ok(());
+            };
+            let Some(collection) = push.collection_id.as_deref() else {
+                warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint has no collection for atomic insert — giving up");
+                return Ok(());
+            };
+            // Always the atomic INSERT path (never the OCC UPDATE): the cloud row is
+            // what's missing, regardless of what the local sync state believes.
+            match self
+                .writer
+                .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
+                .await?
+            {
+                WriteOutcome::Applied { cloud_version } => {
+                    debug!(
+                        node_id = missing,
+                        cloud_version, "supabase push: inserted missing edge endpoint"
+                    );
+                    self.mark_pushed(missing, cloud_version).await;
+                }
+                WriteOutcome::NotApplied => {
+                    warn!(
+                        node_id = missing,
+                        "supabase push: missing edge endpoint insert RLS-rejected — giving up"
+                    );
+                    return Ok(());
+                }
+            }
+            // Retry the edge. If the OTHER endpoint is also missing, this FK-fails
+            // again naming it — loop once more to heal it. Any non-FK error propagates.
+            match self.writer.insert_relationship(&self.token(), edge).await {
+                Ok(WriteOutcome::Applied { .. }) => {
+                    debug!(rel_id = %rel.id, "supabase push: has_child edge applied after endpoint heal");
+                    return Ok(());
+                }
+                Ok(WriteOutcome::NotApplied) => {
+                    warn!(rel_id = %rel.id, "supabase push: has_child edge RLS-rejected after endpoint heal");
+                    return Ok(());
+                }
+                Err(e) => match e.downcast_ref::<FkViolation>() {
+                    Some(fk) => {
+                        fk_body = fk.body.clone();
+                        continue;
+                    }
+                    None => return Err(e),
+                },
             }
         }
-        match self.writer.insert_relationship(&self.token(), edge).await? {
-            WriteOutcome::Applied { .. } => {
-                debug!(rel_id = %rel.id, "supabase push: has_child edge applied after endpoint heal")
-            }
-            WriteOutcome::NotApplied => {
-                warn!(rel_id = %rel.id, "supabase push: has_child edge RLS-rejected after endpoint heal")
-            }
-        }
+        // Both endpoints healed but the edge still FK-fails — a concurrent delete or
+        // an unexpected third referent. Defer to the reconciliation sweep rather than
+        // surface an error.
+        warn!(rel_id = %rel.id, "supabase push: has_child edge still FK-failing after healing both endpoints — deferring to sweep");
         Ok(())
     }
 
@@ -1300,6 +1329,70 @@ mod tests {
                 "/rest/v1/relationships".to_string(),
             ],
             "edge → endpoint push → edge retry, in order, exactly once each"
+        );
+    }
+
+    /// Bulk-flood edge-before-node where BOTH endpoint nodes were dropped: the
+    /// first edge insert FK-fails naming the in_node, and after healing it the
+    /// retry FK-fails naming the out_node. The consumer must heal the second
+    /// endpoint too and land the edge — never surfacing an FK error. Before the
+    /// fix the retry's FK propagated as an ERROR and the edge dropped to the sweep
+    /// (the 108 ERROR-level `23503`s seen during a large tenant re-seed).
+    #[tokio::test]
+    async fn edge_fk_violation_heals_both_endpoints() {
+        use crate::push::test_server;
+        use std::sync::Mutex as StdMutex;
+
+        let in_fk = r#"{"code":"23503","details":"Key (in_node)=(parent-1) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        let out_fk = r#"{"code":"23503","details":"Key (out_node)=(child-1) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
+            // Edge attempt 1 → in_node missing; retry → out_node missing; retry → ok.
+            ("/rest/v1/relationships", 1) => (409, in_fk.to_string()),
+            ("/rest/v1/relationships", 2) => (409, out_fk.to_string()),
+            ("/rest/v1/relationships", _) => (201, String::new()),
+            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let fetched: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let fetched_in_closure = fetched.clone();
+        let fetch = move |id: String| -> GateFut {
+            let fetched = fetched_in_closure.clone();
+            Box::pin(async move {
+                fetched.lock().expect("fetched lock").push(id.clone());
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "n", "version": 1 }),
+                    expected_cloud_version: None,
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 1,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: None,
+                }))
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        consumer
+            .handle_rel_upsert(rel("r1", "node:parent-1", "node:child-1", "has_child"), None)
+            .await
+            .expect("both-endpoints heal must not surface an FK error");
+
+        assert_eq!(
+            *fetched.lock().unwrap(),
+            vec!["parent-1".to_string(), "child-1".to_string()],
+            "both endpoints resolved locally, in FK order (in_node then out_node)"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/relationships".to_string(),
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+            ],
+            "edge → heal parent → edge → heal child → edge, in order"
         );
     }
 
