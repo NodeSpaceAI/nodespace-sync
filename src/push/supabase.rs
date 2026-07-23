@@ -1396,6 +1396,63 @@ mod tests {
         );
     }
 
+    /// The safety guarantee: if BOTH endpoints heal but the edge STILL FK-fails
+    /// (a concurrent delete, or an unexpected third referent), the consumer stops
+    /// after the two bounded heals and DEFERS to the reconciliation sweep — it
+    /// returns Ok, never surfacing an ERROR-level 23503 and never looping further.
+    #[tokio::test]
+    async fn edge_fk_violation_defers_to_sweep_after_two_heals() {
+        use crate::push::test_server;
+        use std::sync::Mutex as StdMutex;
+
+        let in_fk = r#"{"code":"23503","details":"Key (in_node)=(parent-1) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        let out_fk = r#"{"code":"23503","details":"Key (out_node)=(child-1) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#;
+        // Every edge attempt FK-fails (1, 2, and the 3rd after both heals); node
+        // inserts succeed. The loop is bounded to two heals, then defers.
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
+            ("/rest/v1/relationships", 1) => (409, in_fk.to_string()),
+            ("/rest/v1/relationships", _) => (409, out_fk.to_string()),
+            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let fetched: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let fetched_in_closure = fetched.clone();
+        let fetch = move |id: String| -> GateFut {
+            let fetched = fetched_in_closure.clone();
+            Box::pin(async move {
+                fetched.lock().expect("fetched lock").push(id.clone());
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "n", "version": 1 }),
+                    expected_cloud_version: None,
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 1,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: None,
+                }))
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        consumer
+            .handle_rel_upsert(rel("r1", "node:parent-1", "node:child-1", "has_child"), None)
+            .await
+            .expect("must defer to sweep (Ok), never surface an FK error");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/relationships".to_string(),
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+            ],
+            "bounded to two heals: edge → heal → edge → heal → edge, then stop (no 3rd heal)"
+        );
+    }
+
     /// A SECONDARY collection membership (a node already member_of Default that is
     /// also added to a topic collection) must replicate as its own edge. Before
     /// the fix `member_of` events were dropped, so a topic collection looked empty
