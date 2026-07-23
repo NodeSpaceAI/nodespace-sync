@@ -168,8 +168,10 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
                 "properties": props,
             }))
         }
-        // member_of is written by the atomic node insert; mentions/custom violate
-        // the schema CHECK. Both are intentionally not pushed here.
+        // member_of never reaches here — it is intercepted in `handle_rel_upsert`
+        // and routed through `ensure_member_of` (secondary memberships need their
+        // own edge; the primary rides the atomic node insert). mentions/custom
+        // violate the schema CHECK, so neither becomes a generic edge row.
         _ => None,
     }
 }
@@ -817,8 +819,48 @@ where
             debug!(rel_id = %rel.id, "supabase push skip rel: L1 origin tag = sync-service");
             return Ok(());
         }
+
+        // A node's FIRST membership rides along atomically with its node insert
+        // (insert_node_with_member_of), so that primary edge needs no separate
+        // push. But a node can belong to MORE than one collection — e.g. a doc that
+        // is member_of both the Default collection and a topic collection. Those
+        // extra memberships have no atomic carrier: if we don't replicate them here
+        // they stay local-only, and the topic collection looks empty on every other
+        // device and on a first-time pull. `ensure_member_of` writes the edge with
+        // the SAME deterministic id the atomic path uses, so re-pushing the primary
+        // membership is a benign idempotent no-op while each secondary membership
+        // lands as its own row. Core emits `from_id` = member, `to_id` = collection.
+        if rel.relationship_type == "member_of" {
+            let member = strip_thing(&rel.from_id);
+            let collection = strip_thing(&rel.to_id);
+            return match self
+                .writer
+                .ensure_member_of(&self.token(), member, collection)
+                .await
+            {
+                Ok(WriteOutcome::Applied { .. }) => {
+                    debug!(rel_id = %rel.id, "supabase push: member_of edge applied");
+                    Ok(())
+                }
+                Ok(WriteOutcome::NotApplied) => {
+                    warn!(rel_id = %rel.id, "supabase push: member_of edge RLS-rejected");
+                    Ok(())
+                }
+                // Unlike has_child, a member_of FK violation (an endpoint node not
+                // yet in cloud) is NOT healed inline. It is rare in practice: the
+                // member node is replicated through its own node insert first, and a
+                // secondary collection already exists as a synced node, so both
+                // endpoints are normally present before this edge is pushed. Surface
+                // the error rather than silently dropping it — the reconnect
+                // reconciliation only re-pushes primary (atomic) memberships and
+                // has_child, so a dropped secondary membership's durable backstop is
+                // the dedicated unsynced-membership sweep, not this path.
+                Err(e) => Err(e),
+            };
+        }
+
         let Some(edge) = pushable_edge_row(&rel) else {
-            debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of is atomic; mentions/custom unsupported)");
+            debug!(rel_id = %rel.id, relationship_type = %rel.relationship_type, "supabase push: edge type not pushed (member_of handled above; mentions/custom unsupported)");
             return Ok(());
         };
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
@@ -1261,6 +1303,42 @@ mod tests {
         );
     }
 
+    /// A SECONDARY collection membership (a node already member_of Default that is
+    /// also added to a topic collection) must replicate as its own edge. Before
+    /// the fix `member_of` events were dropped, so a topic collection looked empty
+    /// on every device but the one that imported it. The consumer now routes the
+    /// event through `ensure_member_of`, which POSTs the edge to `relationships`.
+    #[tokio::test]
+    async fn member_of_event_pushes_the_edge() {
+        use crate::push::test_server;
+
+        // ensure_member_of → insert_relationship POSTs to /rest/v1/relationships.
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        // Happy path: endpoints already in cloud, so `fetch` is never called.
+        let fetch = move |_id: String| -> GateFut { Box::pin(async move { Ok(None) }) };
+        let consumer = test_consumer(&base, fetch);
+
+        // Core emits from_id = member (the doc root), to_id = collection.
+        consumer
+            .handle_rel_upsert(
+                rel("m1", "node:doc-root-1", "node:coll-architecture", "member_of"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/relationships".to_string()],
+            "a member_of event now pushes its edge (previously it was dropped)",
+        );
+    }
+
     /// When the FK-named endpoint can't be resolved locally (fetch → None), the
     /// consumer logs and gives up after the single failed insert — no retry, no
     /// surfaced error — leaving the reconciliation sweep as the backstop.
@@ -1555,9 +1633,12 @@ mod tests {
     }
 
     #[test]
-    fn member_of_and_mentions_are_not_pushed() {
-        // member_of is written atomically with the node; mentions/custom violate
-        // the tenant schema CHECK. Both yield None.
+    fn pushable_edge_row_emits_only_has_child() {
+        // `pushable_edge_row` builds only generic has_child rows. member_of is NOT
+        // built here — it is routed through `ensure_member_of` in
+        // `handle_rel_upsert` (see `member_of_event_pushes_the_edge`) so its
+        // deterministic id converges with the atomic insert. mentions/custom
+        // violate the tenant schema CHECK. So all three yield None here.
         assert!(pushable_edge_row(&rel("r", "node:a", "node:b", "member_of")).is_none());
         assert!(pushable_edge_row(&rel("r", "node:a", "node:b", "mentions")).is_none());
         assert!(pushable_edge_row(&rel("r", "node:a", "node:b", "custom_type")).is_none());
