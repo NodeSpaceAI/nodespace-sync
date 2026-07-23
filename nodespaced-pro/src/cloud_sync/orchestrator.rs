@@ -19,7 +19,7 @@ use nodespace_sync::migration::push::{
     is_migratable_id, push_children_edges, push_node, NodePushOutcome,
 };
 use nodespace_sync::pull::realtime::RealtimeConfig;
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
+use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
 use nodespace_sync::push::supabase::PushNode;
 use nodespace_sync::state::SyncStateManager;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
@@ -562,6 +562,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 sync_state: handles.sync_state.clone(),
                 collection: config.collection.clone(),
                 poisoned: poisoned_pushes.clone(),
+                swept_memberships: Default::default(),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -690,6 +691,13 @@ struct PushSweepContext {
     /// resets on daemon restart, so a genuine later access-grant still gets one
     /// retry.
     poisoned: Arc<Mutex<HashSet<String>>>,
+    /// Session-scoped set of `"{collection}:{member}"` keys already replicated by
+    /// the membership sweep, so steady-state passes skip them instead of re-issuing
+    /// an (idempotent but network-bound) `ensure_member_of` for every secondary
+    /// membership on every trigger. Resets on daemon restart — a reconnect re-sweeps
+    /// (bounded to multi-membership nodes, all idempotent), which is what makes a
+    /// dropped edge eventually converge.
+    swept_memberships: Arc<Mutex<HashSet<String>>>,
 }
 
 /// A push that fails with a class-23 CHECK-constraint violation (e.g. 23514
@@ -721,6 +729,10 @@ impl PushSweepContext {
             let jwt = token_rx.borrow().clone();
             if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
                 warn!(error = %e, "unsynced push sweep (connect heal) errored — node/edge sync unaffected");
+            }
+            // Then converge any secondary memberships the live/event path missed.
+            if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
+                warn!(error = %e, "unsynced membership sweep (connect heal) errored — sync unaffected");
             }
         }
         // Mark the current enable-sync generation seen so the first `changed()` waits
@@ -769,6 +781,9 @@ impl PushSweepContext {
             let jwt = token_rx.borrow().clone();
             if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
                 warn!(error = %e, "unsynced push sweep errored — node/edge sync unaffected");
+            }
+            if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
+                warn!(error = %e, "unsynced membership sweep errored — sync unaffected");
             }
         }
     }
@@ -994,6 +1009,121 @@ impl PushSweepContext {
         );
         Ok(())
     }
+
+    /// One membership sweep pass: replicate every SECONDARY collection membership
+    /// the cloud might be missing. A node's FIRST membership rides its atomic node
+    /// insert (`insert_node_with_member_of`), but a node in more than one
+    /// collection (a doc `member_of` both the Default collection and a topic
+    /// collection) has extra memberships with no atomic carrier. The live event
+    /// path can drop those under a cold-pull broadcast flood, and the
+    /// reconciliation replay can time out on a large tenant — so without this sweep
+    /// the topic collection stays empty on every other device and on a first pull.
+    ///
+    /// Idempotent: `ensure_member_of` uses the deterministic `member_of_edge_id`, so
+    /// re-pushing a membership already in cloud (or a multi-membership node's
+    /// atomic-covered primary edge) is a benign no-op. Bounded to multi-membership
+    /// nodes and skipped-once-swept, so steady-state passes are cheap. Best-effort:
+    /// errors are logged and never stall node/edge sync.
+    async fn push_unsynced_memberships_once(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        // Same consent gate as the node sweep — never upload this graph unopted-in.
+        if !self
+            .node_service
+            .get_sync_enabled()
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(());
+        }
+
+        let edges = self
+            .node_service
+            .store()
+            .get_multi_membership_edges()
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?;
+
+        // Keep only edges not yet swept this session, with cloud-holdable endpoints.
+        let to_push: Vec<(String, String)> = {
+            let swept = self.swept_memberships.lock().await;
+            edges
+                .into_iter()
+                .filter(|(member, collection)| {
+                    is_migratable_id(member)
+                        && is_migratable_id(collection)
+                        && !swept.contains(&membership_key(collection, member))
+                })
+                .collect()
+        };
+        if to_push.is_empty() {
+            return Ok(());
+        }
+        info!(
+            count = to_push.len(),
+            "unsynced membership sweep: pushing secondary memberships"
+        );
+
+        let mut pushed = 0usize;
+        let mut rls_rejected = 0usize;
+        let mut newly_swept: Vec<String> = Vec::new();
+        for page in to_push.chunks(PUSH_PAGE_SIZE) {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let writer = self.writer.clone();
+            let jwt_owned = jwt.to_string();
+            let owned: Vec<(String, String)> = page.to_vec();
+            let outcomes: Vec<(String, String, anyhow::Result<WriteOutcome>)> =
+                futures::stream::iter(owned)
+                    .map(move |(member, collection)| {
+                        let writer = writer.clone();
+                        let jwt = jwt_owned.clone();
+                        async move {
+                            let r = writer.ensure_member_of(&jwt, &member, &collection).await;
+                            (member, collection, r)
+                        }
+                    })
+                    .buffer_unordered(PUSH_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (member, collection, res) in outcomes {
+                match res {
+                    // Applied (or a benign 23505 the classifier maps to Applied).
+                    Ok(WriteOutcome::Applied { .. }) => {
+                        pushed += 1;
+                        newly_swept.push(membership_key(&collection, &member));
+                    }
+                    // RLS rejected (not a member/admin of a restricted collection).
+                    // Leave unswept so a later pass retries if access is granted.
+                    Ok(WriteOutcome::NotApplied) => rls_rejected += 1,
+                    Err(e) => {
+                        warn!(member = %member, collection = %collection, error = %e, "unsynced membership sweep: push errored — retry next sweep")
+                    }
+                }
+            }
+        }
+        if !newly_swept.is_empty() {
+            let mut swept = self.swept_memberships.lock().await;
+            for k in newly_swept {
+                swept.insert(k);
+            }
+        }
+        info!(
+            pushed,
+            rls_rejected, "unsynced membership sweep: complete"
+        );
+        Ok(())
+    }
+}
+
+/// Stable key for the session-scoped swept-memberships set. Matches the
+/// `member_of_edge_id` argument order (collection first) for readability; it is
+/// only ever compared against itself.
+fn membership_key(collection: &str, member: &str) -> String {
+    format!("{collection}:{member}")
 }
 
 /// Keep one live sync connection's access token fresh for its WHOLE lifetime —
@@ -1396,6 +1526,7 @@ mod tests {
             )),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
+            swept_memberships: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -1419,6 +1550,99 @@ mod tests {
         assert!(
             connected.load(Ordering::SeqCst),
             "once opted in, the sweep uploads the unsynced graph"
+        );
+    }
+
+    /// The membership sweep honors the same consent gate, and once enabled it
+    /// enumerates a node's SECONDARY collection memberships and pushes them — a
+    /// membership that has no atomic carrier would otherwise never reach cloud.
+    #[tokio::test]
+    async fn membership_sweep_gated_then_pushes_secondary_memberships() {
+        use nodespace_core::{Node, SqliteStore};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connected = Arc::new(AtomicBool::new(false));
+        let flag = connected.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                flag.store(true, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+
+        // A content node member_of TWO collections → a genuine secondary membership
+        // for the sweep to enumerate. (The store insert does not type-check the
+        // target, so plain nodes stand in for the collections.)
+        let coll_a = ns
+            .create_node(Node::new("text".into(), "A".into(), serde_json::json!({})))
+            .await
+            .unwrap();
+        let coll_b = ns
+            .create_node(Node::new("text".into(), "B".into(), serde_json::json!({})))
+            .await
+            .unwrap();
+        let doc = ns
+            .create_node(Node::new("text".into(), "doc".into(), serde_json::json!({})))
+            .await
+            .unwrap();
+        ns.store().add_to_collection(&doc, &coll_a).await.unwrap();
+        ns.store().add_to_collection(&doc, &coll_b).await.unwrap();
+
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let ctx = PushSweepContext {
+            writer,
+            node_service: ns.clone(),
+            sync_state: Arc::new(Mutex::new(
+                SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+            )),
+            collection: "c0000000-0000-0000-0000-000000000001".to_string(),
+            poisoned: Arc::new(Mutex::new(HashSet::new())),
+            swept_memberships: Default::default(),
+        };
+        let cancel = CancellationToken::new();
+
+        // Gated: sync disabled → no membership upload.
+        ctx.push_unsynced_memberships_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "gated: the membership sweep uploads nothing until opt-in"
+        );
+
+        // Enabled: the sweep enumerates the multi-membership edges and pushes them.
+        ns.set_sync_enabled(true).await.unwrap();
+        ctx.push_unsynced_memberships_once("jwt", &cancel)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if connected.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            connected.load(Ordering::SeqCst),
+            "once opted in, the membership sweep pushes the secondary membership"
         );
     }
 
@@ -1468,6 +1692,7 @@ mod tests {
             )),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
+            swept_memberships: Default::default(),
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
