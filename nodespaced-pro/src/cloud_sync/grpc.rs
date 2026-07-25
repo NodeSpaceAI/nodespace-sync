@@ -709,6 +709,18 @@ impl CloudSyncSvc {
     /// requires a fresh sign-in), clears the surfaced identity, signals the live
     /// connection to tear down, and reflects AUTH_REQUIRED immediately.
     pub(super) async fn do_sign_out(&self, store: &dyn crate::auth::keychain::SecretStore) {
+        // User-initiated revoke (S-06): BEFORE wiping local state, best-effort tell
+        // the IdP to invalidate this session's refresh token so a token captured
+        // before sign-out (keychain read, memory dump) can't keep minting access
+        // JWTs afterward. This is distinct from the existing *server-driven* revoke
+        // (a dead refresh token triggers the local wipe); this is the *user-initiated*
+        // path the user's "I signed out, my token is dead" mental model expects.
+        // Non-fatal by design — an offline sign-out (or an IdP outage) must still
+        // clear local state below.
+        if let Some(access_token) = self.token_store.current().await.map(|t| t.access_token) {
+            self.revoke_session_at_idp(&access_token).await;
+        }
+
         crate::auth::session::clear(store, &self.config.user_id);
         self.token_store.clear().await;
         // Clear the local identity binding too (S1 invariant 3): a complete
@@ -743,6 +755,46 @@ impl CloudSyncSvc {
             warn!(error = %e, "SignOut: reflecting auth_status=local failed");
         }
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
+    }
+
+    /// Best-effort POST to the IdP's `/auth/v1/logout?scope=global` to revoke the
+    /// current session's refresh token (and its siblings) at the server. Never
+    /// returns an error: sign-out must proceed whether the network is down, the
+    /// IdP is unreachable, or the token is already expired — this only tightens
+    /// the window, so any outcome other than success is logged and swallowed.
+    async fn revoke_session_at_idp(&self, access_token: &str) {
+        let base = self.config.base_url.trim_end_matches('/');
+        let url = format!("{base}/auth/v1/logout?scope=global");
+        let http = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "SignOut: building http client for IdP logout failed; continuing local wipe");
+                return;
+            }
+        };
+        match http
+            .post(&url)
+            .header("apikey", &self.config.anon_key)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {access_token}"),
+            )
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                info!("SignOut: revoked session at IdP (/auth/v1/logout, scope=global)");
+            }
+            Ok(resp) => {
+                warn!(status = %resp.status(), "SignOut: IdP /logout returned non-success; continuing local wipe");
+            }
+            Err(e) => {
+                warn!(error = %e, "SignOut: IdP /logout request failed (offline?); continuing local wipe");
+            }
+        }
     }
 
     /// Forward a membership operation to its cloud `/rpc/<rpc>` as the signed-in
@@ -1000,6 +1052,64 @@ mod tests {
         assert!(
             secret.get(&svc.config.user_id).unwrap().is_none(),
             "sign-out deletes the keychain item → nothing to auto-resume"
+        );
+    }
+
+    /// S-06 (user-initiated revoke): sign-out must POST the IdP's
+    /// `/auth/v1/logout` with the current access token BEFORE wiping local state,
+    /// so a captured refresh token is killed server-side. (The server-driven
+    /// revoke path — dead refresh token triggers a wipe — is separate and makes
+    /// no such call.)
+    #[tokio::test]
+    async fn sign_out_revokes_session_at_idp() {
+        use crate::auth::keychain::InMemoryStore;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Minimal mock IdP: accept one connection, capture the request, 204.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+        });
+
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = format!("http://{addr}");
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        svc.do_sign_out(&InMemoryStore::default()).await;
+
+        let req = tokio::time::timeout(Duration::from_secs(5), req_rx)
+            .await
+            .expect("IdP /logout was never called")
+            .expect("mock server dropped the request");
+        let line = req.lines().next().unwrap_or("");
+        assert!(
+            line.starts_with("POST /auth/v1/logout"),
+            "expected POST to /auth/v1/logout, got request line: {line:?}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer jwt-abc"),
+            "logout must carry the access token as a Bearer credential; got:\n{req}"
+        );
+        // Non-fatal contract: local state is still wiped regardless.
+        assert!(
+            svc.token_store.current().await.is_none(),
+            "local token still cleared after the revoke attempt"
         );
     }
 
