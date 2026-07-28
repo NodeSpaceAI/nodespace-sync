@@ -193,6 +193,7 @@ jobs:
             ns/sync/target/pkg-output/*.pkg
             ns/NodeSpace-${{ steps.cfg.outputs.label }}.zip
           if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload installer to release
         if: github.event_name == 'release'
@@ -343,6 +344,7 @@ jobs:
           name: NodeSpace-Pro-${{ steps.cfg.outputs.label }}-windows
           path: ns/out/*
           if-no-files-found: error
+          retention-days: 7
 
       - name: Upload installers to release
         if: github.event_name == 'release'

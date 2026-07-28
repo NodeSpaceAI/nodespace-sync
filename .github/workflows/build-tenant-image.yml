@@ -122,6 +122,7 @@ jobs:
           name: NodeSpace-${{ steps.cfg.outputs.label }}
           path: ns/NodeSpace-${{ steps.cfg.outputs.label }}.zip
           if-no-files-found: error
+          retention-days: 7
 
       - name: Push image to GHCR
         env:
