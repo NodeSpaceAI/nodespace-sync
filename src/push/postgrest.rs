@@ -582,10 +582,16 @@ impl PostgrestWriter {
     /// on cloud, or RLS-hidden — the `nodes` table has no soft-delete column). Used
     /// to disambiguate a `NotApplied` UPDATE (T8).
     ///
-    /// NOTE: this is two sequential RLS GETs (`nodes` then `relationships`) read at
-    /// different instants — not a consistent snapshot. Fine for a best-effort
-    /// conflict path; if it ever matters, a single embedded-resource select would
-    /// fold both into one round-trip.
+    /// A single embedded-resource select folds the node row and its parent edge
+    /// into ONE PostgREST round-trip, read at one instant. Two separate reads
+    /// (`nodes`, then `relationships`) could otherwise straddle a concurrent
+    /// re-parent and misclassify a structural conflict. The nested embed pins
+    /// `relationship_type=has_child` and follows the `out_node` foreign key — this
+    /// node is the child (`out_node`) of its parent edge, whose `in_node` is the
+    /// parent (`relationships` has two FKs to `nodes`, so the `!out_node` hint is
+    /// required to disambiguate). It is a left-join (no `!inner`), so a root node
+    /// with no parent edge still returns its row with an empty embed. Best-effort
+    /// per ADR-052: a malformed/empty body degrades to `Ok(None)`.
     pub async fn probe_node(&self, jwt: &str, id: &str) -> Result<Option<CloudNodeProbe>> {
         let resp = self
             .auth(
@@ -596,8 +602,13 @@ impl PostgrestWriter {
                 ("id".to_string(), format!("eq.{id}")),
                 (
                     "select".to_string(),
-                    "version,modified_at,is_deleted".to_string(),
+                    "version,modified_at,is_deleted,relationships!out_node(in_node)".to_string(),
                 ),
+                (
+                    "relationships.relationship_type".to_string(),
+                    "eq.has_child".to_string(),
+                ),
+                ("relationships.limit".to_string(), "1".to_string()),
             ])
             .header("Accept-Profile", &self.config.schema)
             .send()
@@ -608,69 +619,7 @@ impl PostgrestWriter {
         if !(200..300).contains(&status) {
             bail!("PostgREST probe failed: HTTP {status}: {body}");
         }
-        let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        let version = row
-            .get("version")
-            .and_then(Value::as_i64)
-            .context("probe row missing version")?;
-        // Fall back to the epoch (oldest) on a missing/unparseable timestamp, so
-        // an unreadable cloud time degrades to local-wins rather than surprising
-        // the user by routing their edit to Recovered Items.
-        let modified_at = row
-            .get("modified_at")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
-        // Soft-delete tombstone (ADR-042). A `true` here routes the push conflict
-        // to `DeleteConflict` (cloud-delete wins) so a concurrent local edit does
-        // NOT resurrect the node by re-pushing onto the tombstone row.
-        let is_deleted = row
-            .get("is_deleted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let parent_id = self.probe_parent(jwt, id).await?;
-        Ok(Some(CloudNodeProbe {
-            version,
-            modified_at,
-            is_deleted,
-            parent_id,
-        }))
-    }
-
-    /// The node's parent id: the `in_node` of its incoming `has_child` edge, if
-    /// any. RLS-gated as the acting user.
-    async fn probe_parent(&self, jwt: &str, id: &str) -> Result<Option<String>> {
-        let resp = self
-            .auth(
-                self.http
-                    .get(table_url(&self.config.base_url, "relationships")),
-                jwt,
-            )
-            .query(&[
-                ("out_node".to_string(), format!("eq.{id}")),
-                ("relationship_type".to_string(), "eq.has_child".to_string()),
-                ("select".to_string(), "in_node".to_string()),
-                ("limit".to_string(), "1".to_string()),
-            ])
-            .header("Accept-Profile", &self.config.schema)
-            .send()
-            .await
-            .context("probe parent request")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        if !(200..300).contains(&status) {
-            bail!("PostgREST parent probe failed: HTTP {status}: {body}");
-        }
-        let rows: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
-        Ok(rows
-            .first()
-            .and_then(|r| r.get("in_node"))
-            .and_then(Value::as_str)
-            .map(str::to_owned))
+        parse_probe_response(&body)
     }
 
     /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
@@ -725,6 +674,57 @@ pub struct CloudNodeProbe {
     pub parent_id: Option<String>,
 }
 
+/// Parse a `probe_node` embedded-select response body into a [`CloudNodeProbe`].
+///
+/// The request embeds the parent `has_child` edge, so each node row carries a
+/// `relationships` array holding at most one `{ "in_node": <parent> }` object. An
+/// empty body (`[]`) ⇒ the row is absent (hard-deleted on cloud or RLS-hidden) ⇒
+/// `Ok(None)`. Extracted as a free function so the deserialization boundary can be
+/// unit-tested without a live tenant. Produces the same [`CloudNodeProbe`] the two
+/// separate reads produced for a given DB state.
+fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
+    let rows: Vec<Value> = serde_json::from_str(body).unwrap_or_default();
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let version = row
+        .get("version")
+        .and_then(Value::as_i64)
+        .context("probe row missing version")?;
+    // Fall back to the epoch (oldest) on a missing/unparseable timestamp, so
+    // an unreadable cloud time degrades to local-wins rather than surprising
+    // the user by routing their edit to Recovered Items.
+    let modified_at = row
+        .get("modified_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    // Soft-delete tombstone (ADR-042). A `true` here routes the push conflict
+    // to `DeleteConflict` (cloud-delete wins) so a concurrent local edit does
+    // NOT resurrect the node by re-pushing onto the tombstone row.
+    let is_deleted = row
+        .get("is_deleted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // Parent = the `in_node` of the incoming `has_child` edge (this node is the
+    // edge's `out_node`/child). The embed is already filtered to `has_child` and
+    // capped at one row, so the first element is the sole parent (None ⇒ root).
+    let parent_id = row
+        .get("relationships")
+        .and_then(Value::as_array)
+        .and_then(|edges| edges.first())
+        .and_then(|edge| edge.get("in_node"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(Some(CloudNodeProbe {
+        version,
+        modified_at,
+        is_deleted,
+        parent_id,
+    }))
+}
+
 /// A node write must carry a non-empty client-supplied `id` so echo prevention
 /// can key on it (ADR-027). See `insert_node`.
 fn require_id(node: &Value) -> Result<&str> {
@@ -776,6 +776,105 @@ mod tests {
                 ("is_deleted".into(), "eq.false".into()),
             ]
         );
+    }
+
+    #[test]
+    fn probe_response_extracts_fields_and_parent() {
+        // A node with a parent: the embedded `relationships` array carries the
+        // parent edge's `in_node`.
+        let body = json!([{
+            "version": 3,
+            "modified_at": "2026-07-28T12:34:56+00:00",
+            "is_deleted": false,
+            "relationships": [{ "in_node": "parent-abc" }],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert_eq!(probe.version, 3);
+        assert!(!probe.is_deleted);
+        assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
+        assert_eq!(
+            probe.modified_at,
+            DateTime::parse_from_rfc3339("2026-07-28T12:34:56+00:00")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+    }
+
+    #[test]
+    fn probe_response_root_node_has_no_parent() {
+        // A root node: the has_child embed is empty, so there is no parent.
+        let body = json!([{
+            "version": 1,
+            "modified_at": "2026-07-28T00:00:00+00:00",
+            "is_deleted": false,
+            "relationships": [],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert_eq!(probe.version, 1);
+        assert_eq!(probe.parent_id, None);
+    }
+
+    #[test]
+    fn probe_response_deleted_tombstone_sets_is_deleted() {
+        let body = json!([{
+            "version": 5,
+            "modified_at": "2026-07-28T00:00:00+00:00",
+            "is_deleted": true,
+            "relationships": [],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert!(probe.is_deleted);
+        assert_eq!(probe.parent_id, None);
+    }
+
+    #[test]
+    fn probe_response_absent_row_is_none() {
+        // Empty PostgREST result set ⇒ the row is absent (hard-deleted or RLS-hidden).
+        assert!(parse_probe_response("[]").unwrap().is_none());
+    }
+
+    #[test]
+    fn probe_response_missing_version_errors() {
+        let body = json!([{
+            "modified_at": "2026-07-28T00:00:00+00:00",
+            "is_deleted": false,
+            "relationships": [],
+        }])
+        .to_string();
+        assert!(parse_probe_response(&body).is_err());
+    }
+
+    #[test]
+    fn probe_response_unparseable_timestamp_falls_back_to_epoch() {
+        // A missing/garbled `modified_at` degrades to the epoch (local-wins) rather
+        // than routing the edit to Recovered Items.
+        let body = json!([{
+            "version": 2,
+            "modified_at": "not-a-timestamp",
+            "is_deleted": false,
+            "relationships": [{ "in_node": "p1" }],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert_eq!(probe.modified_at, DateTime::<Utc>::UNIX_EPOCH);
+        assert_eq!(probe.parent_id.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn probe_response_absent_relationships_key_yields_no_parent() {
+        // Defensive: if the embed key is missing entirely (not just empty), parent
+        // extraction degrades to None instead of erroring.
+        let body = json!([{
+            "version": 4,
+            "modified_at": "2026-07-28T00:00:00+00:00",
+            "is_deleted": false,
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert_eq!(probe.parent_id, None);
     }
 
     #[test]
