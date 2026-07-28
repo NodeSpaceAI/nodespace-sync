@@ -142,7 +142,13 @@ pub async fn stamp_profile_onto_person(
                 warn!(person = %person.id, "identity bind: person unreadable after a concurrent stamp — adopting as-is, will retry");
                 return person.clone();
             };
-            let Some(update) = stamped_profile_update(&fresh, jwt) else {
+            // On the retry the node was just re-read, so it already carries an
+            // `auth_status` a concurrent bind attempt wrote. Merge ONLY the profile
+            // fields here — re-asserting `auth_status: "local"` would either be a
+            // pure no-op (a concurrent identical stamp already set "local") or, worse,
+            // regress a concurrently-set "bound" back to "local". The initial stamp
+            // above still sets "local" to put an unstamped seed into bind shape.
+            let Some(update) = profile_fields_update(&fresh, jwt) else {
                 warn!(person = %person.id, "identity bind: person properties not an object — cannot stamp profile, adopting as-is");
                 return fresh;
             };
@@ -174,6 +180,27 @@ fn stamped_profile_update(person: &nodespace_core::Node, jwt: &str) -> Option<No
         .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
         .and_then(|v| v.as_object_mut())?;
     person_ns.insert("auth_status".into(), serde_json::json!("local"));
+    apply_profile_fields(person_ns, jwt);
+    Some(NodeUpdate {
+        properties: Some(props),
+        ..Default::default()
+    })
+}
+
+/// The version-conflict retry's stamp: merge ONLY the JWT profile fields
+/// (name/email) into a node's CURRENT `person` namespace, leaving `auth_status`
+/// exactly as the concurrent writer left it. Unlike [`stamped_profile_update`],
+/// this does NOT re-assert `auth_status: "local"` — on the retry the node was just
+/// re-read, so a concurrent bind attempt already set it: re-asserting "local"
+/// would be a pure no-op against another identical stamp, or would regress a
+/// concurrently-set "bound" back to "local". `None` when the properties are not a
+/// JSON object (nothing sane to merge onto).
+fn profile_fields_update(person: &nodespace_core::Node, jwt: &str) -> Option<NodeUpdate> {
+    let mut props = person.properties.clone();
+    let person_ns = props
+        .as_object_mut()
+        .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
+        .and_then(|v| v.as_object_mut())?;
     apply_profile_fields(person_ns, jwt);
     Some(NodeUpdate {
         properties: Some(props),
@@ -986,6 +1013,69 @@ mod tests {
             seed.version + 2,
             "the losing stamp retried at the fresh version instead of giving up"
         );
+    }
+
+    /// The stamp retry must NOT re-assert `auth_status: "local"` (F3). If a
+    /// concurrent bind attempt advanced the person to `"bound"` between this
+    /// caller's read and its write, forcing "local" back on the retry would regress
+    /// the binding and churn it back through a re-bind. The retry merges only the
+    /// profile fields, so the concurrently-set "bound" survives while name/email are
+    /// still merged idempotently onto the fresh row.
+    #[tokio::test]
+    async fn stamp_retry_preserves_concurrently_advanced_auth_status() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let seed = local_person_to_bind(&ns)
+            .await
+            .expect("core seeds one unbound person");
+
+        // A concurrent bind attempt advanced the person to `auth_status: "bound"`
+        // after this caller captured `seed` — the held snapshot's version is now
+        // stale, so the stamp below hits a VersionConflict and takes the retry path.
+        ns.update_node(
+            &seed.id,
+            seed.version,
+            NodeUpdate {
+                properties: Some(serde_json::json!({ "person": { "auth_status": "bound" } })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"sub":"u1","email":"racer@user.dev","user_metadata":{"full_name":"Racer"}}"#,
+        );
+        let jwt = format!("hdr.{payload}.sig");
+
+        let stamped = stamp_profile_onto_person(&ns, &seed, &jwt).await;
+
+        let person = stamped.properties.get("person").unwrap();
+        assert_eq!(
+            person.get("auth_status").and_then(|v| v.as_str()),
+            Some("bound"),
+            "the retry must not regress a concurrently-set `bound` back to `local`"
+        );
+        assert_eq!(
+            person.get("email").and_then(|v| v.as_str()),
+            Some("racer@user.dev"),
+            "profile fields are still merged on the retry"
+        );
+        assert_eq!(person.get("name").and_then(|v| v.as_str()), Some("Racer"));
     }
 
     /// The bound-marker write races the same way: a concurrent stamp bumped the
