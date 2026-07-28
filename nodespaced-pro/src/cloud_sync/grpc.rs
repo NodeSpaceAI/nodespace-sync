@@ -20,10 +20,13 @@ use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::{MigrationConfig, MigrationEvent, MigrationPhase, MigrationPlan};
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
 use nodespace_sync::SyncStatus;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::WatchStream;
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
+use tokio_util::sync::DropGuard;
 use tonic::{Request, Response, Status};
 use tracing::{error, info, warn};
 
@@ -68,6 +71,35 @@ pub fn migration_event_to_pb(ev: &MigrationEvent) -> MigrationProgressEvent {
         nodes_processed: ev.processed,
         nodes_total: ev.total,
         detail: ev.detail.clone(),
+    }
+}
+
+/// A server-streaming response wrapper that cancels a [`CancellationToken`] when
+/// the stream is dropped.
+///
+/// With tonic server streaming, a client disconnecting mid-stream drops the
+/// response stream (and, with it, the channel `Receiver` it owns). Wrapping the
+/// stream so it also owns a [`DropGuard`] over a per-RPC child token turns that
+/// drop into a cancellation: the moment the client goes away, the child token
+/// fires and the in-flight work observing it stops — without any task having to
+/// notice the disconnect first. Used by `InitiateMigration` so a disconnect
+/// halts the bulk cloud-write loop promptly instead of letting it run to
+/// completion against a gone client.
+struct CancelOnDrop<S> {
+    inner: S,
+    /// Cancels the RPC's child token in its own `Drop`; held only for that side
+    /// effect, so its lifetime is tied to the streamed response.
+    _guard: DropGuard,
+}
+
+impl<S> Stream for CancelOnDrop<S>
+where
+    S: Stream + Unpin,
+{
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
     }
 }
 
@@ -235,13 +267,21 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             Arc::new(EchoGuard::new()),
         );
         let node_service = self.node_service.clone();
-        let cancel = self.cancel.clone();
+        // Per-RPC child of the daemon-shutdown token, NOT the daemon token itself.
+        // A daemon shutdown still cancels it (parent → child), but it can also be
+        // cancelled on its own — which is what lets a client disconnect stop this
+        // one migration's cloud writes without touching any other work. The write
+        // loop in `MigrationPlan::run` checks this token between node/edge batches
+        // and bails when it fires. The clone below is observed by the plan task;
+        // the original is consumed by the drop-guard wired to the response stream.
+        let cancel = self.cancel.child_token();
+        let plan_cancel = cancel.clone();
 
         let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
         let plan = MigrationPlan::new(MigrationConfig { collection }, tx);
 
         let plan_handle = tokio::spawn(async move {
-            match plan.run(&node_service, &writer, &jwt, &cancel).await {
+            match plan.run(&node_service, &writer, &jwt, &plan_cancel).await {
                 Ok(r) if r.ok() => Ok(()),
                 Ok(r) => Err(anyhow!(
                     "migration incomplete: {} of {} migrated nodes present in cloud \
@@ -276,7 +316,15 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             }
         });
 
-        let stream = tokio_stream::wrappers::ReceiverStream::new(out_rx);
+        // Tie the child token's cancellation to the response stream's lifetime:
+        // when tonic drops this stream (client disconnect, or daemon shutdown
+        // tearing the RPC down), the guard's `Drop` cancels `cancel`, and the
+        // plan task stops at its next token check. Prompt and independent of the
+        // task reaching its next `send`.
+        let stream = CancelOnDrop {
+            inner: tokio_stream::wrappers::ReceiverStream::new(out_rx),
+            _guard: cancel.drop_guard(),
+        };
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -1548,5 +1596,61 @@ mod tests {
         );
         assert_eq!(schema, "tenant_demo");
         svc.deactivate().await;
+    }
+
+    /// Structural proof of the disconnect→cancel wiring: dropping the
+    /// `CancelOnDrop` response wrapper — which is exactly what tonic does when a
+    /// client disconnects mid-stream — cancels the token its `DropGuard` owns.
+    /// `InitiateMigration` hands this wrapper the per-RPC child token, so this
+    /// drop is what stops the in-flight cloud writes without waiting for the task
+    /// to reach its next send.
+    #[tokio::test]
+    async fn cancel_on_drop_cancels_token_when_stream_dropped() {
+        let token = CancellationToken::new();
+        let (_tx, rx) = mpsc::channel::<Result<MigrationProgressEvent, Status>>(1);
+        let stream = CancelOnDrop {
+            inner: tokio_stream::wrappers::ReceiverStream::new(rx),
+            _guard: token.clone().drop_guard(),
+        };
+        assert!(
+            !token.is_cancelled(),
+            "token stays live while the response stream is held"
+        );
+        drop(stream);
+        assert!(
+            token.is_cancelled(),
+            "dropping the response stream (client disconnect) must cancel the child token"
+        );
+    }
+
+    /// The migration derives its cancel token via `self.cancel.child_token()`, so
+    /// a daemon shutdown (cancelling the daemon token) still cancels an in-flight
+    /// migration — the child inherits the parent's cancellation.
+    #[test]
+    fn migration_child_token_is_cancelled_by_daemon_shutdown() {
+        let daemon = CancellationToken::new();
+        let child = daemon.child_token();
+        assert!(!child.is_cancelled());
+        daemon.cancel();
+        assert!(
+            child.is_cancelled(),
+            "cancelling the daemon token must cancel the per-RPC child"
+        );
+    }
+
+    /// Per-RPC scoping: cancelling the child (a client disconnect) must NOT
+    /// cancel the daemon token — only this one migration stops; the daemon and
+    /// every other session keep running. This is the whole point of scoping to a
+    /// child instead of reusing the global token.
+    #[test]
+    fn migration_child_cancel_does_not_cancel_daemon() {
+        let daemon = CancellationToken::new();
+        let child = daemon.child_token();
+        child.cancel();
+        assert!(child.is_cancelled());
+        assert!(
+            !daemon.is_cancelled(),
+            "a per-RPC cancel must not tear down the daemon token"
+        );
     }
 }

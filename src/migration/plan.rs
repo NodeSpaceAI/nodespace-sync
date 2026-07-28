@@ -338,6 +338,70 @@ mod tests {
         );
     }
 
+    /// A cancelled token must short-circuit the write loop **before** any cloud
+    /// write. The push loop checks the token at the top of every iteration, so a
+    /// migration whose gRPC client has disconnected (its per-RPC child token
+    /// fired) stops promptly instead of pushing the whole graph to cloud. The
+    /// writer here points at an unroutable address: had the loop reached a
+    /// `push_node`, the error would be a connection failure — asserting the
+    /// `cancelled mid-push` bail proves it never got that far.
+    #[tokio::test]
+    async fn run_short_circuits_on_cancelled_token_without_writing() {
+        use crate::echo::EchoGuard;
+        use crate::push::postgrest::PostgrestConfig;
+        use nodespace_core::{Node, SqliteStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        // At least one migratable node so the push loop actually runs (and thus
+        // reaches the cancellation check).
+        ns.create_node(Node::new_with_id(
+            "11111111-1111-1111-1111-111111111111".into(),
+            "text".into(),
+            "hello".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new("http://127.0.0.1:1", "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+
+        // Keep the receiver alive so the best-effort progress sends buffer rather
+        // than erroring — the run must still abort on the token, not on a send.
+        let (tx, _rx) = mpsc::channel(32);
+        let plan = MigrationPlan::new(
+            MigrationConfig {
+                collection: "c-test".into(),
+            },
+            tx,
+        );
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = plan
+            .run(&ns, &writer, "jwt", &cancel)
+            .await
+            .expect_err("a pre-cancelled token must abort the migration");
+        assert!(
+            err.to_string().contains("cancelled mid-push"),
+            "expected a prompt cancellation bail before any cloud write, got: {err}"
+        );
+    }
+
     #[test]
     fn report_ok_requires_all_present_and_no_rls_drop() {
         // All present, nothing dropped → ok, Done.
