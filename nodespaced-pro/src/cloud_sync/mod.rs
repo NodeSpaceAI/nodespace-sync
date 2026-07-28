@@ -249,6 +249,8 @@ impl CloudSyncSvc {
             token_store: self.token_store.clone(),
             auth_state_tx: self.auth_state_tx.clone(),
             last_worker_url: self.last_worker_url.clone(),
+            supabase_base_url: self.config.base_url.clone(),
+            supabase_anon_key: self.config.anon_key.clone(),
             refresh_lock: self.refresh_lock.clone(),
             sync_state,
             schema,
@@ -265,6 +267,13 @@ pub struct OrchestratorHandles {
     pub token_store: TokenStore,
     pub auth_state_tx: watch::Sender<AuthState>,
     pub last_worker_url: Arc<Mutex<Option<String>>>,
+    /// Supabase project URL — the GoTrue refresh endpoint for the dev/test
+    /// `--auto-signin` password-grant session, which has no Worker to refresh
+    /// against. Used only when `last_worker_url` is absent.
+    pub supabase_base_url: String,
+    /// Supabase anon/publishable key — the `apikey` header the GoTrue refresh
+    /// grant requires. Paired with [`Self::supabase_base_url`].
+    pub supabase_anon_key: String,
     pub refresh_lock: Arc<Mutex<RefreshGate>>,
     /// Per-user sync state — the `sync_seq` cursor the reconnect replay (T9/T10)
     /// reads and advances.
@@ -295,12 +304,22 @@ impl OrchestratorHandles {
 
     /// Proactive refresh through this handle's `token_store` + `refresh_lock` +
     /// `auth_state_tx` — the trio that always travels together at every refresh
-    /// call site (boundary refresh, in-session refresh). Returns `None` on the
-    /// password-grant / auto-signin path (no Worker URL recorded, so there is
-    /// nothing to refresh against).
+    /// call site (boundary refresh, in-session refresh). Picks the refresh backend
+    /// by auth mode: the Worker when a Worker URL was recorded (production OAuth),
+    /// otherwise Supabase Auth / GoTrue for the dev/test `--auto-signin`
+    /// password-grant session — so that session refreshes past its ~60-min
+    /// access-token lifetime instead of wedging on 401s. Returns `None` only when
+    /// neither backend is configured (no Worker URL and no Supabase project URL),
+    /// which a real Pro config never hits.
     pub async fn refresh_if_due(&self) -> Option<Result<RefreshOutcome, anyhow::Error>> {
-        let worker_url = self.last_worker_url.lock().await.clone()?;
-        let config = RefreshConfig::new(worker_url);
+        let config = match self.last_worker_url.lock().await.clone() {
+            Some(worker_url) => RefreshConfig::worker(worker_url),
+            None if !self.supabase_base_url.is_empty() => RefreshConfig::supabase(
+                self.supabase_base_url.clone(),
+                self.supabase_anon_key.clone(),
+            ),
+            None => return None,
+        };
         Some(
             refresh_if_due(
                 &self.token_store,

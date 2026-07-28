@@ -312,7 +312,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             // Password-grant / no-Worker path: nothing to refresh.
             return Ok(Response::new(TriggerSyncResponse {}));
         };
-        let config = RefreshConfig::new(worker_url);
+        let config = RefreshConfig::worker(worker_url);
         match refresh_if_due(
             &self.token_store,
             &self.refresh_lock,

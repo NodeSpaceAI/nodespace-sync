@@ -1137,9 +1137,13 @@ fn membership_key(collection: &str, member: &str) -> String {
 ///
 /// The session therefore lasts **until logout** (or until the refresh token dies),
 /// never the access-token lifetime. Single auth owner: it refreshes through the
-/// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5), so the
-/// two never race the rotating refresh token. Stops on cancel, a closed bus
-/// (sync service gone), a cleared store (logout), or a dead refresh token.
+/// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5) via
+/// `refresh_if_due`, which picks the backend by auth mode — the Worker for
+/// production OAuth, Supabase Auth (GoTrue) for the dev/test `--auto-signin`
+/// password-grant session — so the two never race the rotating refresh token and
+/// both auth modes survive past the access-token lifetime. Stops on cancel, a
+/// closed bus (sync service gone), a cleared store (logout), or a dead refresh
+/// token.
 /// Wake inside `refresh_if_due`'s 3-min proactive window so the refresh actually
 /// fires and the rotated token reaches the socket before expiry.
 const WAKE_BEFORE_EXPIRY: ChronoDuration = ChronoDuration::minutes(2);
@@ -1178,7 +1182,14 @@ async fn run_in_session_token_refresh(
         }
 
         let Some(result) = handles.refresh_if_due().await else {
-            // Password-grant / auto-signin path has no Worker URL to refresh against.
+            // No refresh backend configured at all (neither a Worker URL nor a
+            // Supabase project URL) — a real Pro config never hits this. Nothing to
+            // refresh against, so the access token will expire; log clearly rather
+            // than spin the outer loop on silent 401s.
+            warn!(
+                "in-session refresh: no refresh backend configured — session cannot be \
+                 refreshed; sync will stop when the access token expires. Restart to re-authenticate"
+            );
             return;
         };
         match result {
@@ -1200,8 +1211,20 @@ async fn run_in_session_token_refresh(
             }
             // Not due yet (clock skew); the next loop recomputes the sleep.
             Ok(RefreshOutcome::Skipped) => {}
-            // Dead refresh token — the outer loop escalates to re-auth.
-            Ok(RefreshOutcome::ReauthRequired) => return,
+            // Refresh token is dead / absent (a rotated-out token, a server-side
+            // revoke, or an injected access-token session with no refresh token).
+            // The store has been cleared and AuthState is ReauthRequired, so the
+            // outer loop re-auths — for the interactive path via a fresh sign-in,
+            // for `--auto-signin` by parking on AuthRequired (no browser to prompt).
+            // Log the terminal state clearly so a wedged dev/test daemon is
+            // diagnosable rather than silently 401-looping.
+            Ok(RefreshOutcome::ReauthRequired) => {
+                warn!(
+                    "in-session refresh: session can no longer be refreshed (refresh token \
+                     dead or absent) — sync stopped. Restart to re-authenticate"
+                );
+                return;
+            }
             Err(_) => {
                 // Transient / debounced — back off briefly and retry.
                 tokio::select! {
@@ -1362,9 +1385,13 @@ impl AutoSignin {
             (session.access_token, session.refresh_token, exp)
         };
 
-        // No Worker refresh path here; pin a generous expiry so proactive refresh
-        // no-ops. If the session actually expires, the next svc.run() fails and the
-        // loop falls into its backoff path.
+        // No Worker here, but the session is still kept alive: the in-session
+        // refresh loop refreshes this password-grant session directly against
+        // Supabase Auth (GoTrue) using its rotating refresh token, so it survives
+        // past the ~60-min access-token lifetime instead of wedging on 401s. A
+        // pre-injected access token (headless harness) carries no refresh token, so
+        // it rides out its lifetime and then escalates to ReauthRequired — a restart
+        // re-runs this boot path.
         let expires_in = expires_in.max(60);
         self.handles
             .token_store
@@ -1743,6 +1770,8 @@ mod tests {
             token_store: TokenStore::new(),
             auth_state_tx,
             last_worker_url: Arc::new(Mutex::new(None)),
+            supabase_base_url: String::new(),
+            supabase_anon_key: String::new(),
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             sync_state: Arc::new(Mutex::new(sync_state)),
             schema: "tenant_test".to_string(),
@@ -1787,6 +1816,52 @@ mod tests {
         )
         .await;
         assert!(res.is_ok(), "should return promptly when logged out");
+    }
+
+    /// The `--auto-signin` fix: with no Worker URL but a Supabase project URL
+    /// present, the handle selects the GoTrue refresh backend and returns `Some`
+    /// (so the in-session loop refreshes the password-grant session) rather than
+    /// `None` (which made it give up and let the token expire). A token comfortably
+    /// before expiry exercises backend SELECTION with no network round-trip.
+    #[tokio::test]
+    async fn refresh_if_due_selects_supabase_backend_for_auto_signin() {
+        let (mut handles, _dir) = test_handles();
+        handles.supabase_base_url = "https://project.supabase.co".into();
+        handles.supabase_anon_key = "anon-key".into();
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        let outcome = handles.refresh_if_due().await;
+        assert!(
+            matches!(outcome, Some(Ok(RefreshOutcome::Skipped))),
+            "auto-signin selects the Supabase backend and skips a still-fresh token, got {outcome:?}"
+        );
+    }
+
+    /// With neither a Worker URL nor a Supabase project URL there is genuinely
+    /// nothing to refresh against, so the handle returns `None` and the in-session
+    /// loop logs + stops rather than spinning.
+    #[tokio::test]
+    async fn refresh_if_due_none_when_no_backend_configured() {
+        let (handles, _dir) = test_handles(); // both worker + supabase creds empty
+        handles
+            .token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        assert!(
+            handles.refresh_if_due().await.is_none(),
+            "no Worker and no Supabase endpoint ⇒ no refresh backend"
+        );
     }
 
     #[tokio::test]
