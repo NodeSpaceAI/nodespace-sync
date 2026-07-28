@@ -32,7 +32,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 
@@ -218,13 +218,29 @@ pub struct FkViolation {
     pub body: String,
 }
 
+/// The `relationships.in_node` foreign-key constraint name Postgres reports in a
+/// `23503` body — the edge's `in_node` (a `has_child` parent or a `member_of`
+/// collection endpoint). The FK-heal string-matches on it, so it lives as a
+/// named const (mirroring the `SQLSTATE_*` pattern): a schema rename then surfaces
+/// as a change here rather than silently disabling the heal.
+pub(crate) const RELATIONSHIPS_IN_NODE_FKEY: &str = "relationships_in_node_fkey";
+
+/// The relationship endpoint column names Postgres reports in a `23503` detail
+/// (`Key (in_node)=(…)` / `Key (out_node)=(…)`) — and, as substrings, inside the
+/// `relationships_{in,out}_node_fkey` constraint names too. The heal matches on
+/// these to decide which endpoint a FK body implicates, so they are single-sourced
+/// here rather than typed as literals at every match site (the endpoint detection
+/// in the edge-heal path and the collection gate above).
+pub(crate) const COL_IN_NODE: &str = "in_node";
+pub(crate) const COL_OUT_NODE: &str = "out_node";
+
 /// Does a `23503` body implicate the atomic insert's collection endpoint —
 /// either by naming the collection id in the detail (`Key (in_node)=(<id>) is
-/// not present…`) or the `relationships.in_node` FK constraint? Only then can
+/// not present…`) or the [`RELATIONSHIPS_IN_NODE_FKEY`] constraint? Only then can
 /// seeding the collection's `nodes` row make a retry succeed; other FK failures
 /// stay faults.
 fn fk_violation_names_collection(body: &str, collection_id: &str) -> bool {
-    body.contains(collection_id) || body.contains("relationships_in_node_fkey")
+    body.contains(collection_id) || body.contains(RELATIONSHIPS_IN_NODE_FKEY)
 }
 
 /// Classify a relationship-edge INSERT. Like [`classify_insert`], but a unique /
@@ -424,9 +440,23 @@ impl PostgrestWriter {
         // has_child edge onto it RLS-reject and its children never nest. Ensure the
         // membership edge idempotently and report success — the node IS present.
         if is_unique_violation(status, &body) {
-            self.ensure_member_of(jwt, id, collection_id).await?;
+            // Heal a missing collection the same way the first-push (FK-retry) path
+            // does: if the membership edge itself FK-fails because the collection's
+            // own `nodes` row is not yet in cloud, seed it and retry once — so the
+            // 23505 re-push branch reaches the same steady state as the first-push
+            // path instead of dropping the membership.
+            self.ensure_member_of_healing_collection(jwt, id, collection_id)
+                .await?;
             self.echo
                 .record_cloud_write(id, cloud_version_for_echo(version, id));
+            // A collection re-pushed onto a placeholder that a child's first push
+            // seeded still carries the placeholder title — reconcile the real local
+            // title over it. Done AFTER the base echo record so the reconcile's own
+            // (higher) echo entry is the one that suppresses its Realtime round-trip.
+            if node.get("node_type").and_then(Value::as_str) == Some("collection") {
+                self.reconcile_placeholder_collection(jwt, id, node, version)
+                    .await;
+            }
             return Ok(WriteOutcome::Applied {
                 cloud_version: version,
             });
@@ -500,6 +530,77 @@ impl PostgrestWriter {
             return Ok(());
         }
         bail!("collection node seed failed: HTTP {status}: {body}")
+    }
+
+    /// Ensure a `member_of(collection → node)` edge exists, healing a missing
+    /// collection the same way the first-push RPC path does. [`ensure_member_of`]
+    /// inserts the edge; if the collection's own `nodes` row is not yet in cloud
+    /// that insert FK-fails (`23503`). Seed the collection and retry the edge
+    /// exactly once — so the `23505` re-push branch of
+    /// [`insert_node_with_member_of`] reaches the same steady state as the
+    /// first-push path instead of dropping the membership behind an FK fault.
+    /// A FK that does NOT implicate the collection (`out_node` — the node itself,
+    /// which the `23505` guarantees is present) is not healable here and stays a
+    /// fault for the caller.
+    async fn ensure_member_of_healing_collection(
+        &self,
+        jwt: &str,
+        node_id: &str,
+        collection_id: &str,
+    ) -> Result<WriteOutcome> {
+        match self.ensure_member_of(jwt, node_id, collection_id).await {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => match e.downcast_ref::<FkViolation>() {
+                Some(fk) if fk_violation_names_collection(&fk.body, collection_id) => {
+                    warn!(
+                        collection = collection_id,
+                        "membership edge FK-failed on a missing collection row — seeding it and retrying once"
+                    );
+                    self.ensure_collection_node(jwt, collection_id).await?;
+                    self.ensure_member_of(jwt, node_id, collection_id).await
+                }
+                _ => Err(e),
+            },
+        }
+    }
+
+    /// Reconcile a collection's real title over the placeholder
+    /// [`ensure_collection_node`] seeds. That seed writes
+    /// `content: "Default Collection", version: 1` — the writer holds only the
+    /// collection id in the FK-heal path, never its real row. When the collection
+    /// is later pushed itself it finds its row already present (`23505`) and would
+    /// otherwise keep the placeholder title forever. Overwrite it with the local
+    /// row via a best-effort OCC update keyed on the local version: it lands when
+    /// cloud still holds the row at that version (the fresh-tenant case — a
+    /// placeholder at v1 and a freshly-created collection at v1) and propagates to
+    /// peers through the version bump. If cloud is not at the local version (a
+    /// newer foreign edit, or a collection edited before its first sync) or the row
+    /// is a tombstone, the OCC harmlessly misses and reconciliation defers to the
+    /// normal conflict / reconciliation path — never clobbering a newer edit or
+    /// resurrecting a delete. Best-effort: a transport error is logged, not
+    /// propagated (the node itself IS present, which is what the caller reports).
+    async fn reconcile_placeholder_collection(
+        &self,
+        jwt: &str,
+        id: &str,
+        node: &Value,
+        version: i64,
+    ) {
+        match self.update_node(jwt, id, node, version, version + 1).await {
+            Ok(WriteOutcome::Applied { cloud_version }) => debug!(
+                collection = id,
+                cloud_version, "reconciled collection title over the seeded placeholder"
+            ),
+            Ok(WriteOutcome::NotApplied) => debug!(
+                collection = id,
+                "collection title reconciliation OCC-missed (cloud ahead / edited pre-sync / tombstoned) — deferring to the conflict path"
+            ),
+            Err(e) => warn!(
+                collection = id,
+                error = %e,
+                "collection title reconciliation update errored — best-effort, deferring to the conflict path"
+            ),
+        }
     }
 
     /// Idempotently ensure a `member_of(collection → node)` edge exists. Uses a
@@ -982,6 +1083,22 @@ mod tests {
         ));
     }
 
+    /// The FK-heal string-matchers are single-sourced consts (F4): a schema rename
+    /// changes them in one place instead of silently drifting from scattered
+    /// literals. Pin their values and confirm the collection gate is driven by the
+    /// const, so a typo can't quietly disable the heal while the other detection
+    /// tests still pass on their own literal bodies.
+    #[test]
+    fn fk_match_consts_track_the_schema_names() {
+        assert_eq!(RELATIONSHIPS_IN_NODE_FKEY, "relationships_in_node_fkey");
+        assert_eq!(COL_IN_NODE, "in_node");
+        assert_eq!(COL_OUT_NODE, "out_node");
+        // The collection gate qualifies FK_BODY purely on the in_node constraint
+        // const (its id argument here matches nothing in the body).
+        assert!(FK_BODY.contains(RELATIONSHIPS_IN_NODE_FKEY));
+        assert!(fk_violation_names_collection(FK_BODY, "no-such-id"));
+    }
+
     /// Fresh-tenant defense-in-depth: when the atomic RPC FK-fails because the
     /// default collection `nodes` row was never seeded, the writer seeds the
     /// collection row (bare INSERT) and retries the RPC exactly once.
@@ -1079,6 +1196,148 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["/rest/v1/rpc/insert_node_with_member_of".to_string()],
             "no seed, no retry for an FK that seeding can't fix"
+        );
+    }
+
+    /// A 409 unique violation (`23505`) — the shape the RPC returns when the node
+    /// row already exists in cloud.
+    const UNIQUE_BODY: &str = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
+
+    /// The `23505` re-push branch must seed a missing collection the SAME way the
+    /// first-push FK-retry path does. The node already exists (RPC → 23505), but
+    /// the membership edge FK-fails because the collection's own `nodes` row is not
+    /// in cloud yet. The writer seeds the collection and retries the edge once —
+    /// so the membership lands instead of being dropped behind an FK fault.
+    #[tokio::test]
+    async fn existing_node_23505_heals_missing_collection_for_membership() {
+        use crate::push::test_server;
+
+        // member_of edge: in_node = collection (missing) → the FK names in_node.
+        let member_fk = r#"{"code":"23503","details":"Key (in_node)=(c0000000-0000-0000-0000-000000000001) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
+            ("/rest/v1/rpc/insert_node_with_member_of", _) => (409, UNIQUE_BODY.to_string()),
+            // First membership-edge attempt FK-fails (collection absent); after the
+            // seed the retry lands.
+            ("/rest/v1/relationships", 1) => (409, member_fk.to_string()),
+            ("/rest/v1/relationships", _) => (201, String::new()),
+            ("/rest/v1/nodes", _) => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        // A plain (non-collection) node, so the title-reconciliation gate stays shut.
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let out = writer
+            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .await
+            .unwrap();
+
+        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+                "/rest/v1/nodes".to_string(),
+                "/rest/v1/relationships".to_string(),
+            ],
+            "RPC(23505) → member_of edge(23503) → seed collection → member_of retry"
+        );
+    }
+
+    /// A collection re-pushed onto a placeholder its child's first push seeded
+    /// (`23505`) must overwrite the placeholder title with the real local row. After
+    /// ensuring membership, the writer issues an OCC content update (PATCH /nodes)
+    /// carrying the collection's real content. Without this the custom name would
+    /// stay "Default Collection" in cloud forever.
+    #[tokio::test]
+    async fn collection_repush_reconciles_placeholder_title() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if path == "/rest/v1/rpc/insert_node_with_member_of" {
+                (409, UNIQUE_BODY.to_string())
+            } else if path == "/rest/v1/relationships" {
+                // Membership edge lands (collection parent present).
+                (201, String::new())
+            } else if path.starts_with("/rest/v1/nodes") {
+                // The reconciliation OCC PATCH (query string carries the OCC filter)
+                // returns the representation of the row it wrote — version 2 → Applied.
+                (200, r#"[{"id":"coll-1","version":2}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node = json!({
+            "id": "coll-1",
+            "node_type": "collection",
+            "content": "My Topic",
+            "version": 1,
+        });
+
+        let out = writer
+            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .await
+            .unwrap();
+
+        // The node IS present, so the caller still reports Applied at the local
+        // version (the reconciliation's own version bump self-heals on the next edit).
+        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+                // The reconcile is an OCC PATCH keyed on the local version (v1) — a
+                // newer cloud row or a tombstone would harmlessly miss this filter.
+                "/rest/v1/nodes?id=eq.coll-1&version=eq.1&is_deleted=eq.false".to_string(),
+            ],
+            "RPC(23505) → ensure membership → reconcile title via OCC PATCH (expected v1)"
+        );
+    }
+
+    /// The reconciliation gate is scoped to collections: a plain node re-pushed onto
+    /// an existing row (`23505`) ensures membership and stops — it must NOT issue a
+    /// content update, so the common date-page / re-push path takes no extra write.
+    #[tokio::test]
+    async fn existing_text_node_23505_skips_title_reconciliation() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (409, UNIQUE_BODY.to_string()),
+            "/rest/v1/relationships" => (201, String::new()),
+            // Any PATCH /nodes here would be an unwanted reconciliation → 500 fails it.
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let out = writer
+            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .await
+            .unwrap();
+
+        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
+                "/rest/v1/relationships".to_string(),
+            ],
+            "a non-collection node takes no title-reconciliation PATCH"
         );
     }
 

@@ -43,7 +43,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
-use crate::push::postgrest::{FkViolation, PostgrestWriter, WriteOutcome};
+use crate::push::postgrest::{
+    FkViolation, PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
+};
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
 ///
@@ -186,10 +188,12 @@ fn strip_thing(thing: &str) -> &str {
 /// Postgres names the violated column in both the constraint name
 /// (`relationships_in_node_fkey`) and the detail (`Key (in_node)=(…)`). `None`
 /// when the body names neither column — the caller gives up rather than guess.
+/// Matches on the shared [`COL_IN_NODE`]/[`COL_OUT_NODE`] consts so a schema
+/// column rename can't silently disable the endpoint detection.
 fn missing_edge_endpoint<'a>(body: &str, in_node: &'a str, out_node: &'a str) -> Option<&'a str> {
-    if body.contains("in_node") {
+    if body.contains(COL_IN_NODE) {
         Some(in_node)
-    } else if body.contains("out_node") {
+    } else if body.contains(COL_OUT_NODE) {
         Some(out_node)
     } else {
         None
