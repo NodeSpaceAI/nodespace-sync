@@ -1,0 +1,20 @@
+{
+  "name": "nodespace-sync",
+  "version": "0.1.0",
+  "description": "Tooling entrypoints for the NodeSpace Sync Rust crate. This is a Rust-first repo; Bun exists only to run TypeScript tooling scripts, not to ship JavaScript.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bump:core-rev": "bun run scripts/bump-core-rev.ts"
+  },
+  "devDependencies": {
+    "bun-types": "latest"
+  },
+  "engines": {
+    "bun": ">=1.0.0",
+    "npm": "Please use Bun instead",
+    "yarn": "Please use Bun instead",
+    "pnpm": "Please use Bun instead"
+  },
+  "packageManager": "bun@1.0.0"
+}

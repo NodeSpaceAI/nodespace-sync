@@ -81,8 +81,8 @@ manifests — `Cargo.toml` and `nodespaced-pro/Cargo.toml` (`nodespace-core`,
 **Bumping the core pin is a single command:**
 
 ```bash
-scripts/bump-core-rev.sh              # advance all five pins to the tip of core's main
-scripts/bump-core-rev.sh <rev|ref>    # or to an explicit 40-hex revision / branch / tag
+bun run bump:core-rev              # advance all five pins to the tip of core's main
+bun run bump:core-rev <rev|ref>    # or to an explicit 40-hex revision / branch / tag
 ```
 
 It rewrites every pin atomically and refreshes the tracked `Cargo.lock` (which captures the
@@ -165,6 +165,21 @@ This repo carries **only** a root `CLAUDE.md` and a root `README.md` for documen
 - `.claude/` tooling (skills, commands, settings) is not documentation and stays in this repo.
 
 ## Development Standards
+
+### Tooling Scripts
+
+This is a Rust-first repo, but its tooling scripts are TypeScript run through Bun. **Bun is a
+required prerequisite** for working in this repo (install: `curl -fsSL https://bun.sh/install | bash`).
+
+- Tooling lives in `scripts/` as TypeScript (`scripts/*.ts`) and is invoked by name through
+  `bun run <name>` — the `scripts` block in root `package.json` maps each name to its file.
+- Use `Bun.$` / `Bun.spawn` for any shell-out from a tooling script.
+- A `.sh` file is acceptable **only** where shell is genuinely required — e.g. a
+  signing/packaging pipeline that drives platform tools, or a check that must run without Bun
+  present. The release/packaging scripts (`build-pro-dmg.sh`, `build-pro-pkg.sh`) and the
+  device/demo/conflict check scripts stay as shell for that reason.
+- `package.json` carries no runtime JS dependencies — only dev-only tooling typings. Do not
+  turn this into a JavaScript project.
 
 ### Code Quality
 
