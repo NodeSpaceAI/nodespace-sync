@@ -1,5 +1,8 @@
 //! Live two-daemon concurrent-edit LWW round-trip (#189).
 //!
+//! Driven by `scripts/conflict-lww-check.sh`, which mints an owner JWT headlessly,
+//! launches the two daemons, and then runs this example against their sockets.
+//!
 //! The resolver's *decision* is unit-tested (src/conflict.rs); this proves the
 //! end-to-end behavior against two real daemons sharing one Supabase node: when
 //! both edit the same node, OCC detects the divergence and **true Last-Writer-Wins

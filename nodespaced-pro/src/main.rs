@@ -408,6 +408,9 @@ async fn main() -> Result<()> {
     // Effective tenant: a persisted node binding wins; else the seed we just applied.
     // When the CLI tenant is taken by another database and our node is unbound, stay
     // local-only rather than double-bind.
+    //
+    // The headless seed-once / bound-tenant-wins invariant here is exercised by
+    // `scripts/tenant-binding-check.sh` (boots this daemon twice, no live Supabase).
     let (schema, collection) = if bound_tenant.is_none() && tenant_taken_by_other {
         (String::new(), String::new())
     } else {
@@ -478,7 +481,8 @@ async fn main() -> Result<()> {
         // flips `sync_enabled` via the first-Pro consent modal's EnableSync at consent
         // time, after sign-in. Without one of those the push sweep refuses to upload the
         // local graph (defense in depth), so seeding it here keeps the headless smokes
-        // working.
+        // working. `scripts/admin-flow-state-check.sh` asserts this opt-in flips
+        // sync_enabled (the Pro-sync UI's enable-prompt → sign-in variant advance).
         if let Err(e) = node_service.set_sync_enabled(true).await {
             warn!(error = %e, "auto-signin: enabling sync failed");
         }
