@@ -4,29 +4,48 @@
 //! position, and any nodes pending write confirmation after a partial failure.
 //! State survives app restarts and drives the reconciliation sweep on reconnect.
 //!
-//! ## Durability guarantee
+//! ## Storage split
 //!
-//! Writes use `tempfile::NamedTempFile::persist` (write → `sync_all` → atomic
-//! rename) which is safe against both process crashes and hard power failures on
-//! any POSIX filesystem. The parent directory is also fsynced after the rename
-//! to ensure the directory entry is durable. A crash at any point leaves either
-//! the old file intact or the fully-written new file in place — never a partial
-//! or zero-length state file.
+//! State is persisted across two on-disk stores with different cost/durability
+//! profiles:
+//!
+//! * **Metadata** (cursors, epoch, membership set, bound identity) lives in a
+//!   small JSON file written with `tempfile::NamedTempFile::persist` (write →
+//!   `sync_all` → atomic rename → parent-dir fsync). It is tiny and genuinely
+//!   needs the atomic-rename + fsync guarantee, so a crash at any point leaves
+//!   either the old file intact or the fully-written new file — never a partial
+//!   or zero-length cursor.
+//!
+//! * **Per-node sync state** (`node_id → NodeSyncState`) lives in an embedded
+//!   SQLite table alongside the metadata file. A single node's update is an
+//!   `O(1)` upsert of one row instead of a full rewrite of the whole node map,
+//!   so per-node cost is independent of graph size. The table runs in WAL mode
+//!   with `synchronous = NORMAL`: per-node writes append to the WAL without an
+//!   fsync, which is crash-safe against process crashes; on a hard power loss a
+//!   just-written mark may be lost, but the reconnect sweep re-derives it from
+//!   the local/cloud version comparison and re-pushes it idempotently, so this
+//!   is a bounded performance cost, not a correctness risk. Cursor/epoch
+//!   durability is unaffected — those never live in the table.
 //!
 //! See `cloud-sync.md § Sync State Persistence` and `§ Reconciliation Sweep`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::error::{NodeSyncState, SyncError};
 
-/// The full sync state written to and read from disk.
+/// The durability-critical sync metadata written to and read from the JSON file.
+///
+/// Per-node sync state does **not** live here — it is kept in the embedded
+/// SQLite table (see [`SyncStateManager`]). Only the small, atomic-write-durable
+/// metadata below is serialised to disk.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncStateData {
     /// Cursor position in the cloud change stream.
@@ -50,12 +69,6 @@ pub struct SyncStateData {
     /// reconnect" approach.
     #[serde(default)]
     pub last_rel_cursor: Option<u64>,
-
-    /// Per-node sync tracking: `node_id → NodeSyncState`.
-    ///
-    /// Drives the reconciliation sweep: nodes whose local version exceeds
-    /// `last_synced_cloud_version` need to be pushed.
-    pub nodes: HashMap<String, NodeSyncState>,
 
     /// Timestamp of the last successful full sync cycle.
     pub last_full_sync: Option<DateTime<Utc>>,
@@ -99,24 +112,43 @@ pub struct SyncStateData {
     pub bound_uid: Option<String>,
 }
 
-/// Manages sync state persistence to and from a JSON file on disk.
+/// Manages sync state persistence: cursor/epoch metadata to an atomic-write JSON
+/// file, and per-node sync state to an embedded SQLite table beside it.
 ///
-/// Loaded once at startup; all mutations happen in-memory and are flushed to
-/// disk via `save()` after each operation that changes durable state.
+/// Loaded once at startup. Metadata mutations are held in memory and flushed to
+/// the JSON file via `save()`. Per-node mutations update an in-memory map and are
+/// flushed to the SQLite table (dirty rows only) by the same `save()` call, so a
+/// single-node change never rewrites the whole map.
 ///
 /// **Not thread-safe.** Intended to be owned by a single Tokio task. If
 /// multi-task access is needed, wrap in a `Mutex<SyncStateManager>`.
 pub struct SyncStateManager {
+    /// Path of the atomic-write JSON metadata file.
     file_path: PathBuf,
+    /// Open handle to the embedded per-node sync-state table.
+    conn: Connection,
+    /// Cursor/epoch/identity metadata (persisted to `file_path`).
     state: SyncStateData,
+    /// In-memory per-node state, loaded from the table at startup and mirrored
+    /// back to it on `save()`. Reads serve from here; writes mark rows dirty.
+    nodes: HashMap<String, NodeSyncState>,
+    /// Node ids mutated since the last flush — upserted into the table on `save`.
+    dirty: HashSet<String>,
+    /// Node ids removed since the last flush — deleted from the table on `save`.
+    removed: HashSet<String>,
 }
 
 impl SyncStateManager {
-    /// Load sync state from `file_path`.
+    /// Load sync state from `file_path` (and its sibling per-node table).
     ///
-    /// If the file does not exist, returns a manager with empty state (first
-    /// run). Returns an error only if the file exists but cannot be parsed.
+    /// If the metadata file does not exist, returns a manager with empty state
+    /// (first run). Returns an error only if a store exists but cannot be opened
+    /// or parsed.
     pub fn load(file_path: PathBuf) -> Result<Self, anyhow::Error> {
+        let db_path = node_table_path(&file_path);
+        let conn = open_node_table(&db_path)?;
+        let nodes = read_node_table(&conn)?;
+
         let state = if file_path.exists() {
             let raw = std::fs::read_to_string(&file_path)
                 .with_context(|| format!("failed to read sync state from {file_path:?}"))?;
@@ -126,18 +158,94 @@ impl SyncStateManager {
             SyncStateData::default()
         };
 
-        Ok(Self { file_path, state })
+        Ok(Self {
+            file_path,
+            conn,
+            state,
+            nodes,
+            dirty: HashSet::new(),
+            removed: HashSet::new(),
+        })
     }
 
-    /// Persist the current in-memory state to disk atomically.
+    /// Persist the current in-memory state to disk.
     ///
-    /// Uses `NamedTempFile::persist` (write → fsync → rename → fsync parent)
-    /// for durability against both process and hard-crash scenarios.
-    pub fn save(&self) -> Result<(), anyhow::Error> {
+    /// Writes the metadata to the JSON file atomically (write → fsync → rename →
+    /// fsync parent) for durability against both process and hard-crash
+    /// scenarios, then flushes any dirty/removed per-node rows to the embedded
+    /// table. Only rows changed since the last flush are touched — the whole node
+    /// map is never re-serialised.
+    pub fn save(&mut self) -> Result<(), anyhow::Error> {
         let json =
             serde_json::to_string_pretty(&self.state).context("failed to serialise sync state")?;
         atomic_write(&self.file_path, json.as_bytes())
-            .with_context(|| format!("failed to write sync state to {:?}", self.file_path))
+            .with_context(|| format!("failed to write sync state to {:?}", self.file_path))?;
+        self.flush_node_table()
+            .with_context(|| format!("failed to flush node sync state for {:?}", self.file_path))
+    }
+
+    /// Flush dirty upserts and pending deletes to the per-node table in one
+    /// transaction. No-op when nothing changed since the last flush.
+    fn flush_node_table(&mut self) -> Result<(), anyhow::Error> {
+        if self.dirty.is_empty() && self.removed.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .context("failed to begin node-state transaction")?;
+
+        for id in &self.removed {
+            tx.execute(
+                "DELETE FROM node_sync_state WHERE node_id = ?1",
+                params![id],
+            )
+            .context("failed to delete node sync state row")?;
+        }
+
+        for id in &self.dirty {
+            if let Some(node) = self.nodes.get(id) {
+                let last_error = node
+                    .last_error
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .context("failed to serialise node last_error")?;
+                tx.execute(
+                    "INSERT INTO node_sync_state \
+                        (node_id, last_synced_cloud_version, pending_confirmation, \
+                         idempotency_key, last_error) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(node_id) DO UPDATE SET \
+                        last_synced_cloud_version = excluded.last_synced_cloud_version, \
+                        pending_confirmation      = excluded.pending_confirmation, \
+                        idempotency_key           = excluded.idempotency_key, \
+                        last_error                = excluded.last_error",
+                    params![
+                        node.node_id,
+                        node.last_synced_cloud_version as i64,
+                        node.pending_confirmation.map(|v| v as i64),
+                        node.idempotency_key,
+                        last_error,
+                    ],
+                )
+                .context("failed to upsert node sync state row")?;
+            }
+        }
+
+        tx.commit()
+            .context("failed to commit node-state transaction")?;
+        self.dirty.clear();
+        self.removed.clear();
+        Ok(())
+    }
+
+    /// Queue `node_id`'s row for upsert on the next flush (and cancel any pending
+    /// delete of it).
+    fn mark_dirty(&mut self, node_id: &str) {
+        self.removed.remove(node_id);
+        self.dirty.insert(node_id.to_owned());
     }
 
     // ── Cursor ────────────────────────────────────────────────────────────────
@@ -237,7 +345,7 @@ impl SyncStateManager {
 
     /// Return the sync state for `node_id`, if tracked.
     pub fn get_node_state(&self, node_id: &str) -> Option<&NodeSyncState> {
-        self.state.nodes.get(node_id)
+        self.nodes.get(node_id)
     }
 
     /// Record a successful push: advance the synced version and clear transient
@@ -247,7 +355,6 @@ impl SyncStateManager {
     /// stored synced version, guarding against late-arriving or reordered acks.
     pub fn mark_synced(&mut self, node_id: &str, cloud_version: u64) {
         let entry = self
-            .state
             .nodes
             .entry(node_id.to_owned())
             .or_insert_with(|| NodeSyncState::new(node_id));
@@ -256,6 +363,7 @@ impl SyncStateManager {
             entry.pending_confirmation = None;
             entry.last_error = None;
         }
+        self.mark_dirty(node_id);
     }
 
     /// Mark a node as pending write confirmation.
@@ -264,17 +372,18 @@ impl SyncStateManager {
     /// The reconciliation sweep uses this to retry partial writes on reconnect.
     pub fn mark_pending_confirmation(&mut self, node_id: &str, expected_version: u64) {
         let entry = self
-            .state
             .nodes
             .entry(node_id.to_owned())
             .or_insert_with(|| NodeSyncState::new(node_id));
         entry.pending_confirmation = Some(expected_version);
+        self.mark_dirty(node_id);
     }
 
     /// Clear the pending-confirmation flag (write confirmed or abandoned).
     pub fn clear_pending_confirmation(&mut self, node_id: &str) {
-        if let Some(entry) = self.state.nodes.get_mut(node_id) {
+        if let Some(entry) = self.nodes.get_mut(node_id) {
             entry.pending_confirmation = None;
+            self.mark_dirty(node_id);
         }
     }
 
@@ -284,33 +393,36 @@ impl SyncStateManager {
     /// the caller constructed the error.
     pub fn record_node_error(&mut self, node_id: &str, error: SyncError) {
         let entry = self
-            .state
             .nodes
             .entry(node_id.to_owned())
             .or_insert_with(|| NodeSyncState::new(node_id));
         entry.last_error = Some(error.with_node_id(node_id));
+        self.mark_dirty(node_id);
     }
 
     /// Clear the stored error after a successful retry.
     pub fn clear_node_error(&mut self, node_id: &str) {
-        if let Some(entry) = self.state.nodes.get_mut(node_id) {
+        if let Some(entry) = self.nodes.get_mut(node_id) {
             entry.last_error = None;
+            self.mark_dirty(node_id);
         }
     }
 
     /// Set an idempotency key for a non-idempotent operation on a node.
     pub fn set_idempotency_key(&mut self, node_id: &str, key: String) {
         let entry = self
-            .state
             .nodes
             .entry(node_id.to_owned())
             .or_insert_with(|| NodeSyncState::new(node_id));
         entry.idempotency_key = Some(key);
+        self.mark_dirty(node_id);
     }
 
     /// Remove a node's sync state entirely (node was deleted).
     pub fn remove_node(&mut self, node_id: &str) {
-        self.state.nodes.remove(node_id);
+        self.nodes.remove(node_id);
+        self.dirty.remove(node_id);
+        self.removed.insert(node_id.to_owned());
     }
 
     /// Record that a full sync cycle completed successfully.
@@ -324,8 +436,7 @@ impl SyncStateManager {
     ///
     /// Used by reconnect Phase 3 to retry partial writes.
     pub fn pending_confirmations(&self) -> Vec<(&str, u64)> {
-        self.state
-            .nodes
+        self.nodes
             .values()
             .filter_map(|n| n.pending_confirmation.map(|v| (n.node_id.as_str(), v)))
             .collect()
@@ -342,7 +453,6 @@ impl SyncStateManager {
             .iter()
             .filter(|(id, &local_v)| {
                 let synced_v = self
-                    .state
                     .nodes
                     .get(*id)
                     .map(|n| n.last_synced_cloud_version)
@@ -353,10 +463,95 @@ impl SyncStateManager {
             .collect()
     }
 
-    /// Return a read-only reference to the full state data.
+    /// Return a read-only reference to the sync metadata (cursors, epoch,
+    /// membership set, bound identity). Per-node state is not part of this view —
+    /// use [`get_node_state`](Self::get_node_state) for that.
     pub fn data(&self) -> &SyncStateData {
         &self.state
     }
+}
+
+/// Path of the embedded per-node table for a given metadata file path.
+///
+/// `.../sync_state.json` → `.../sync_state.db`. A path without an extension gets
+/// `.db` appended. The table lives beside the metadata file so the two stores
+/// share a directory and lifecycle.
+fn node_table_path(file_path: &Path) -> PathBuf {
+    file_path.with_extension("db")
+}
+
+/// Open (creating if absent) the per-node sync-state table.
+fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("failed to open node-state DB at {db_path:?}"))?;
+    // WAL keeps per-node writes cheap (append, no full-file rewrite) and crash-safe
+    // against process crashes; NORMAL avoids an fsync on every commit. A just-written
+    // mark lost on hard power loss is re-derived by the reconnect sweep and re-pushed
+    // idempotently, so it is a bounded perf cost, not a correctness risk.
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .context("failed to enable WAL journal mode")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .context("failed to set synchronous=NORMAL")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS node_sync_state (
+            node_id                   TEXT PRIMARY KEY,
+            last_synced_cloud_version INTEGER NOT NULL,
+            pending_confirmation      INTEGER,
+            idempotency_key           TEXT,
+            last_error                TEXT
+        )",
+    )
+    .context("failed to create node_sync_state table")?;
+    Ok(conn)
+}
+
+/// Read the whole per-node table into memory (called once at startup).
+fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, anyhow::Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT node_id, last_synced_cloud_version, pending_confirmation, \
+                    idempotency_key, last_error \
+             FROM node_sync_state",
+        )
+        .context("failed to prepare node_sync_state read")?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let node_id: String = row.get(0)?;
+            let last_synced_cloud_version: i64 = row.get(1)?;
+            let pending_confirmation: Option<i64> = row.get(2)?;
+            let idempotency_key: Option<String> = row.get(3)?;
+            let last_error_json: Option<String> = row.get(4)?;
+            Ok((
+                node_id,
+                last_synced_cloud_version,
+                pending_confirmation,
+                idempotency_key,
+                last_error_json,
+            ))
+        })
+        .context("failed to query node_sync_state")?;
+
+    let mut nodes = HashMap::new();
+    for row in rows {
+        let (node_id, version, pending, idempotency_key, last_error_json) =
+            row.context("failed to read node_sync_state row")?;
+        let last_error = last_error_json
+            .map(|json| serde_json::from_str::<SyncError>(&json))
+            .transpose()
+            .context("failed to deserialise node last_error")?;
+        nodes.insert(
+            node_id.clone(),
+            NodeSyncState {
+                node_id,
+                last_synced_cloud_version: version as u64,
+                pending_confirmation: pending.map(|v| v as u64),
+                idempotency_key,
+                last_error,
+            },
+        );
+    }
+    Ok(nodes)
 }
 
 /// Write `data` to `path` atomically with full fsync durability.
@@ -415,7 +610,7 @@ mod tests {
 
         let mgr = SyncStateManager::load(path).unwrap();
         assert!(mgr.last_sync_cursor().is_none());
-        assert!(mgr.data().nodes.is_empty());
+        assert!(mgr.get_node_state("anything").is_none());
         assert!(mgr.data().last_full_sync.is_none());
     }
 
@@ -549,6 +744,102 @@ mod tests {
             Some(5)
         );
         assert!(mgr2.data().last_full_sync.is_some());
+    }
+
+    #[test]
+    fn node_state_error_round_trips_through_table() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.record_node_error("node-e", make_error());
+        mgr.set_idempotency_key("node-e", "op-key-1".to_owned());
+        mgr.save().unwrap();
+
+        let mgr2 = SyncStateManager::load(path).unwrap();
+        let node = mgr2.get_node_state("node-e").unwrap();
+        assert!(node.last_error.is_some());
+        assert_eq!(node.idempotency_key.as_deref(), Some("op-key-1"));
+        assert_eq!(
+            node.last_error
+                .as_ref()
+                .and_then(|e| e.context.as_ref())
+                .and_then(|c| c.node_id.as_deref()),
+            Some("node-e")
+        );
+    }
+
+    #[test]
+    fn removed_node_is_deleted_from_table_across_reload() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("node-keep", 1);
+        mgr.mark_synced("node-drop", 1);
+        mgr.save().unwrap();
+
+        mgr.remove_node("node-drop");
+        mgr.save().unwrap();
+
+        let mgr2 = SyncStateManager::load(path).unwrap();
+        assert!(mgr2.get_node_state("node-keep").is_some());
+        assert!(
+            mgr2.get_node_state("node-drop").is_none(),
+            "removed node must not survive reload"
+        );
+    }
+
+    // ── per-node update cost is independent of graph size ──────────────────────
+
+    #[test]
+    fn per_node_update_cost_is_independent_of_graph_size() {
+        // Build a large graph and a small graph in separate stores.
+        let big_dir = tempdir().unwrap();
+        let big_path = big_dir.path().join("sync_state.json");
+        let mut big = SyncStateManager::load(big_path.clone()).unwrap();
+        for i in 0..5_000 {
+            big.mark_synced(&format!("node-{i}"), 1);
+        }
+        big.save().unwrap();
+
+        let small_dir = tempdir().unwrap();
+        let small_path = small_dir.path().join("sync_state.json");
+        let mut small = SyncStateManager::load(small_path.clone()).unwrap();
+        for i in 0..5 {
+            small.mark_synced(&format!("node-{i}"), 1);
+        }
+        small.save().unwrap();
+
+        // The atomic-write metadata blob no longer carries the node map, so its
+        // on-disk size is identical regardless of node count — a single-node
+        // update can never rewrite an O(N) blob.
+        let big_meta_len = std::fs::metadata(&big_path).unwrap().len();
+        let small_meta_len = std::fs::metadata(&small_path).unwrap().len();
+        assert_eq!(
+            big_meta_len, small_meta_len,
+            "metadata blob size must not grow with the node count"
+        );
+        assert!(
+            !std::fs::read_to_string(&big_path)
+                .unwrap()
+                .contains("node-"),
+            "node ids must not appear in the metadata blob"
+        );
+
+        // A single-node update over the 5_000-node graph queues exactly one row
+        // to flush — O(1), independent of the graph already present.
+        let mut mgr = SyncStateManager::load(big_path).unwrap();
+        assert_eq!(mgr.dirty.len(), 0, "clean after load");
+        mgr.mark_synced("node-0", 2);
+        assert_eq!(
+            mgr.dirty.len(),
+            1,
+            "one node update must touch exactly one row"
+        );
+        assert_eq!(mgr.removed.len(), 0);
+        mgr.save().unwrap();
+        assert_eq!(mgr.dirty.len(), 0, "flush clears the dirty set");
     }
 
     // ── cursor ────────────────────────────────────────────────────────────────
