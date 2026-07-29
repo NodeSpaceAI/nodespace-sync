@@ -2,6 +2,9 @@
 //! daemon while the orchestration script handles daemon lifecycle (kill/restart)
 //! and the offline edit (direct sqlite write while the daemon is down).
 //!
+//! Also driven by `scripts/conflict-delete-check.sh`, the delete-vs-concurrent-edit
+//! variant, which reuses these same ops (create/read/delete) to assert delete-wins.
+//!
 //! Ops (via NS_OP):
 //!   create  — create a date page + a text child under it on NS_SOCK; prints
 //!             `ID=<child>` and `DATE=<date>`.
