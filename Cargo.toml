@@ -44,6 +44,12 @@ moka = { version = "0.12", features = ["sync"] }
 # Time
 chrono = { version = "0.4", features = ["serde"] }
 
+# Embedded per-node sync-state table. Uses the libsql SQLite fork (exposed as the
+# `rusqlite` crate) so it links the same bundled C library already pulled in
+# transitively via `nodespace-core`, rather than a second SQLite build whose
+# `sqlite3_*` symbols would clash at link time.
+rusqlite = { package = "libsql-rusqlite", version = "0.33" }
+
 # UUID generation
 uuid = { version = "1", features = ["v4", "v5"] }
 

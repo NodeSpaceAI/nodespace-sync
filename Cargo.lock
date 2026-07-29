@@ -3110,6 +3110,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "futures",
+ "libsql-rusqlite",
  "moka",
  "nodespace-core",
  "rand 0.8.6",
