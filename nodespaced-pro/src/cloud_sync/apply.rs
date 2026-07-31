@@ -875,12 +875,27 @@ pub async fn apply_node_upsert(
     // the version still bumped, silently losing the change. `lifecycle_status` is
     // replicated so trash/archive crosses devices (S7). `title` stays
     // local-only (derived) — the tenant schema doesn't carry it.
-    let update = || NodeUpdate {
+    // Reconcile localOnly properties on the way IN (ADR-061 §6/§7): drop any
+    // localOnly value that arrived from the cloud (never apply a foreign
+    // machine-bound value), and carry the LOCAL node's own localOnly values
+    // forward so a pulled edit to a synced field can't clobber them.
+    // `existing_props` = the local node's current properties, if it exists.
+    let reconciled_props = |existing_props: Option<&serde_json::Value>| {
+        let mut p = core.properties.clone();
+        nodespace_sync::local_only::reconcile_for_pull(&core.node_type, &mut p, existing_props);
+        p
+    };
+    let update = |existing_props: Option<&serde_json::Value>| NodeUpdate {
         content: Some(core.content.clone()),
-        properties: Some(core.properties.clone()),
+        properties: Some(reconciled_props(existing_props)),
         node_type: Some(core.node_type.clone()),
         lifecycle_status: Some(core.lifecycle_status.clone()),
         ..Default::default()
+    };
+    let reconciled_node = |existing_props: Option<&serde_json::Value>| {
+        let mut n = core.clone();
+        n.properties = reconciled_props(existing_props);
+        n
     };
     match ns.get_node(id).await.ok().flatten() {
         Some(existing) => {
@@ -921,21 +936,26 @@ pub async fn apply_node_upsert(
                     core.modified_at,
                 );
             }
-            match ns.update_node(id, existing.version, update()).await {
+            match ns
+                .update_node(id, existing.version, update(Some(&existing.properties)))
+                .await
+            {
                 Ok(_) => {}
                 Err(e) if is_node_not_found_error(&e) => {
-                    ns.create_node(core.clone()).await?;
+                    ns.create_node(reconciled_node(Some(&existing.properties)))
+                        .await?;
                 }
                 Err(e) => return Err(e),
             }
         }
-        None => match ns.create_node(core.clone()).await {
+        None => match ns.create_node(reconciled_node(None)).await {
             Ok(_) => {}
             Err(e) if is_already_exists_error(&e) => {
                 let Some(existing) = ns.get_node(id).await.ok().flatten() else {
                     return Err(e);
                 };
-                ns.update_node(id, existing.version, update()).await?;
+                ns.update_node(id, existing.version, update(Some(&existing.properties)))
+                    .await?;
             }
             Err(e) => return Err(e),
         },
@@ -1315,7 +1335,7 @@ pub async fn apply_node_upserts_batched(
             }
             continue;
         }
-        let core = node.to_core_node();
+        let mut core = node.to_core_node();
         match existing.get(&id) {
             Some(ex) => {
                 // A virtual date row (content == id) is "row absent" for the gate, so
@@ -1340,6 +1360,16 @@ pub async fn apply_node_upserts_batched(
                 // Re-derive the local-only title (content-based) as the single-row
                 // update path does; `Some(..)` on the `Option<Option<String>>` field
                 // sets it (a child re-derives to `None`, clearing a stale title).
+                // Reconcile localOnly on the way in (ADR-061 §6/§7): drop foreign
+                // localOnly, preserve this device's own values (see reconcile_for_pull).
+                {
+                    let nt = core.node_type.clone();
+                    nodespace_sync::local_only::reconcile_for_pull(
+                        &nt,
+                        &mut core.properties,
+                        Some(&ex.properties),
+                    );
+                }
                 let title =
                     derive_content_title(ns, &core.node_type, &id, &core.content, false).await;
                 mention_targets.push((id.clone(), core.content.clone()));
@@ -1368,6 +1398,11 @@ pub async fn apply_node_upserts_batched(
                 // `bulk_create` inserts `title` verbatim; derive it (a create is root)
                 // so cold-pulled nodes stay title-searchable, matching `create_node`.
                 let mut core = core;
+                // No local node to preserve from; drop any foreign localOnly value.
+                {
+                    let nt = core.node_type.clone();
+                    nodespace_sync::local_only::reconcile_for_pull(&nt, &mut core.properties, None);
+                }
                 core.title =
                     derive_content_title(ns, &core.node_type, &id, &core.content, true).await;
                 if dup_types.contains(&core.node_type) {

@@ -36,11 +36,17 @@ pub fn is_migratable_id(id: &str) -> bool {
 /// and `modified_at` (the LWW tie-break key — without it the cloud timestamp is
 /// server-defaulted and true LWW degrades to local-wins).
 pub fn node_row(node: &Node) -> Value {
+    // Strip localOnly (machine-bound / content-risk) properties before the row
+    // leaves this device (ADR-061 §6/§7). This is the single shared row builder
+    // for EVERY push path — live push, connect-heal sweep, and Core→Pro migration
+    // — so no path can leak them (e.g. a PTY capture's raw transcript / session id).
+    let mut properties = node.properties.clone();
+    crate::local_only::strip_for_push(&node.node_type, &mut properties);
     json!({
         "id": node.id,
         "node_type": node.node_type,
         "content": node.content,
-        "properties": node.properties,
+        "properties": properties,
         "version": node.version,
         "lifecycle_status": node.lifecycle_status,
         "modified_at": node.modified_at.to_rfc3339(),

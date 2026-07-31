@@ -1280,21 +1280,14 @@ fn build_fetch(
             // slug, or UUID) is pushed verbatim — no mapping, no `__sym_id` marker
             // (ADR-037). Both daemons push the same date page under the same
             // TEXT id, so their writes converge and child edges' FK resolves.
-            let row = serde_json::json!({
-                "id": node.id,
-                "node_type": node.node_type,
-                "content": node.content,
-                "properties": node.properties,
-                "version": node.version,
-                // Replicate trash/archive across devices (S7). `title`
-                // stays local (derived); `lifecycle_status` is real shared state.
-                "lifecycle_status": node.lifecycle_status,
-                // Replicate the writer's edit time so a content UPDATE advances the
-                // cloud row's modified_at (no BEFORE UPDATE trigger does). Without
-                // this the cloud timestamp is frozen at insert and true LWW
-                // degrades to local-wins — the OCC conflict path compares this.
-                "modified_at": node.modified_at.to_rfc3339(),
-            });
+            // The single shared cloud-row builder — id / node_type / content /
+            // properties / version / lifecycle_status (trash-archive, S7) /
+            // modified_at (the LWW tie-break; without it cloud degrades to
+            // local-wins). It strips localOnly properties inside (ADR-061 §6/§7),
+            // so the live push, the connect-heal sweep, and the Core→Pro migration
+            // all route through one point — none can leak them (e.g. a PTY
+            // capture's raw transcript / agent session id). `title` stays local.
+            let row = nodespace_sync::migration::push::node_row(&node);
             // OCC base = local.version - 1, valid only for the single-writer-per-
             // node pattern (cloud's version tracks local's previous push). This is
             // the load-bearing OCC `expected` value now, not a slice shortcut — a

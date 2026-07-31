@@ -17,6 +17,7 @@ pub mod auth;
 pub mod conflict;
 pub mod echo;
 pub mod error;
+pub mod local_only;
 pub mod migration;
 pub mod pull;
 pub mod push;
