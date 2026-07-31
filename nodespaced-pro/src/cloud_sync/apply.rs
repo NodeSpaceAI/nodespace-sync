@@ -434,6 +434,52 @@ async fn reconcile_mentions(ns: &Arc<NodeService>, src: &str, content: &str) {
     }
 }
 
+/// Re-derive content mentions for a just-replayed batch of nodes, now that every
+/// endpoint in the batch has landed locally.
+///
+/// Mentions are a pure function of a node's content (`nodespace://<id>` markers)
+/// and are reproduced locally rather than replicated as edges — the tenant
+/// schema's `relationship_type` CHECK admits only `has_child` and `member_of`, so
+/// a mention never travels as a cloud `relationships` row. `apply_node_upsert`
+/// already reconciles each node's mentions as it lands, but a mention whose TARGET
+/// carries a higher `sync_seq` than its source is applied on a later page: at
+/// source-apply time the target is not yet in the local DB, `create_mention` fails
+/// its endpoint-exists check, and the mention (and the target's backlink) is
+/// silently dropped until the source is edited again. That is why a device that
+/// cold-pulls a graph shows documents with empty cross-references / backlinks.
+///
+/// Running here — after the whole node replay has landed every endpoint — creates
+/// each previously-skipped mention, so cross-references appear on a catching-up
+/// device. It is the content-derived analogue of the has_child / member_of
+/// relationship reconciliation sweep, and idempotent: an already-complete mention
+/// set hits `reconcile_mentions`' no-change fast path. The apply NodeService is
+/// `sync-service`-tagged, so the mention edges created here emit L1-dropped events
+/// and are never pushed back to the cloud.
+///
+/// Reconciliation derives from the node's ACTUAL LOCAL content, re-fetched here —
+/// NOT the batch/cloud content carried on the `RemoteApply`. This matters because
+/// `reconcile_mentions` DELETES any local mention absent from the content it is
+/// handed: under LWW a newer local edit may have WON the apply (the batched apply
+/// skips the write and keeps the local row), and its mentions must derive from
+/// what actually landed. Deriving from the older cloud content would delete a
+/// mention the winning local content still references — re-emptying a backlink in
+/// exactly the conflict case LWW protects. A node that never landed (e.g. a halted
+/// replay) is simply skipped.
+pub async fn reconcile_mentions_sweep(ns: &Arc<NodeService>, applies: &[RemoteApply]) {
+    for change in applies {
+        if let RemoteApply::NodeUpsert { node } = change {
+            if node.is_deleted {
+                continue;
+            }
+            if let Some(local) = ns.get_node(&node.id).await.ok().flatten() {
+                if local.content.contains("nodespace://") {
+                    reconcile_mentions(ns, &node.id, &local.content).await;
+                }
+            }
+        }
+    }
+}
+
 /// Remove the local has_child edge `parent → child` (a remote unparent / move-to-
 /// root). Best-effort: an absent local edge (already gone, or never landed) is a
 /// no-op. Endpoints are raw TEXT ids, matching the local ids.
@@ -1614,5 +1660,252 @@ mod tests {
             .unwrap();
         assert_eq!(members.len(), 1, "the collection lists its member");
         assert_eq!(members[0].id, "doc");
+    }
+
+    // Two valid node ids (UUIDs — `is_valid_node_id` accepts UUIDs and dates), so
+    // the `nodespace://` markers in test content are extracted as real mentions.
+    const SRC_ID: &str = "11111111-1111-4111-8111-111111111111";
+    const TGT_ID: &str = "22222222-2222-4222-8222-222222222222";
+
+    async fn sync_ns(dir: &std::path::Path) -> Arc<NodeService> {
+        let mut store = Arc::new(
+            SqliteStore::new(dir.join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        )
+    }
+
+    fn node_upsert_with_content(id: &str, content: &str) -> RemoteApply {
+        use nodespace_sync::pull::supabase::SupabaseNode;
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value::<SupabaseNode>(serde_json::json!({
+                    "id": id,
+                    "node_type": "text",
+                    "content": content,
+                    "version": 1,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// A mention whose target lands AFTER its source (a higher `sync_seq`, applied
+    /// on a later page) is skipped at source-apply time — `create_mention` fails
+    /// its endpoint-exists check — so a cold-pulled device shows the source with an
+    /// empty cross-reference and the target with an empty backlink. The mentions
+    /// reconcile sweep, run once every replayed endpoint is present, must create
+    /// the previously-skipped mention so BOTH the outgoing link and the target's
+    /// backlink appear.
+    #[tokio::test]
+    async fn mentions_sweep_creates_backlink_when_target_lands_after_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let content = format!("See [Target](nodespace://{TGT_ID}) for details");
+
+        // Source lands first; its mention target is not present yet.
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            content.clone(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        // The per-node reconcile at apply time cannot create the mention — target
+        // absent — exactly the durability gap that empties cross-references.
+        reconcile_mentions(&ns, SRC_ID, &content).await;
+        assert!(
+            ns.get_mentions(SRC_ID).await.unwrap().is_empty(),
+            "mention is skipped while the target is absent"
+        );
+
+        // The target lands on a later replay page.
+        ns.create_node(Node::new_with_id(
+            TGT_ID.into(),
+            "text".into(),
+            "Target doc".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        // The sweep re-derives mentions for the batch now that both endpoints exist.
+        reconcile_mentions_sweep(
+            &ns,
+            &[
+                node_upsert_with_content(SRC_ID, &content),
+                node_upsert_with_content(TGT_ID, "Target doc"),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()],
+            "the sweep creates the outgoing mention edge"
+        );
+        assert_eq!(
+            ns.get_mentioned_by(TGT_ID).await.unwrap(),
+            vec![SRC_ID.to_string()],
+            "the target's backlink now appears on the cold-pulled device"
+        );
+    }
+
+    /// The sweep is idempotent: a re-run over an already-complete mention set is a
+    /// no-op (no duplicate edge, no error), and it ignores nodes that carry no
+    /// `nodespace://` marker and tombstoned upserts.
+    #[tokio::test]
+    async fn mentions_sweep_is_idempotent_and_skips_markerless_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let content = format!("Ref [T](nodespace://{TGT_ID})");
+
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            content.clone(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            TGT_ID.into(),
+            "text".into(),
+            "plain content, no markers".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let batch = [
+            node_upsert_with_content(SRC_ID, &content),
+            node_upsert_with_content(TGT_ID, "plain content, no markers"),
+        ];
+        reconcile_mentions_sweep(&ns, &batch).await;
+        reconcile_mentions_sweep(&ns, &batch).await; // second pass must not duplicate
+
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()],
+            "still exactly one mention after a repeated sweep"
+        );
+        // The markerless target node was never scanned for outgoing mentions.
+        assert!(ns.get_mentions(TGT_ID).await.unwrap().is_empty());
+    }
+
+    /// LWW-local-wins: when a newer LOCAL edit won the apply (the batched apply
+    /// skipped the write and kept local content), the sweep must derive mentions
+    /// from the ACTUAL LOCAL content — not the older cloud content on the
+    /// `RemoteApply` — or it would delete a mention the winning local content still
+    /// references. Concrete: B offline-added `nodespace://Y` (newer, unpushed); the
+    /// cloud row still references only `nodespace://X`. The sweep must keep the
+    /// local mention to Y. (Fails against a batch-content sweep, passes with the
+    /// local-content fix.)
+    #[tokio::test]
+    async fn mentions_sweep_keeps_local_mention_when_local_edit_won_lww() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let other = "33333333-3333-4333-8333-333333333333"; // the cloud's "X"
+        let local_content = format!("Newer local edit ref [Y](nodespace://{TGT_ID})");
+
+        // The winning local content references Y; both endpoints present locally.
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            local_content.clone(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            TGT_ID.into(),
+            "text".into(),
+            "Y".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            other.into(),
+            "text".into(),
+            "X".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_mention(SRC_ID, TGT_ID).await.unwrap();
+
+        // The sweep batch carries the OLDER cloud content for src (references X, not
+        // Y) — the row the apply skipped because local was newer.
+        let cloud_content = format!("Older cloud content ref [X](nodespace://{other})");
+        reconcile_mentions_sweep(&ns, &[node_upsert_with_content(SRC_ID, &cloud_content)]).await;
+
+        // B's valid local mention to Y must SURVIVE (deriving from local content),
+        // and the sweep must NOT fabricate a mention to X that local content dropped.
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()],
+            "local-won mention to Y survives; stale cloud mention to X is not created"
+        );
+        assert_eq!(
+            ns.get_mentioned_by(TGT_ID).await.unwrap(),
+            vec![SRC_ID.to_string()],
+            "Y's backlink is preserved under LWW-local-wins"
+        );
+    }
+
+    /// Mention REMOVAL is content-derived: when a source's content drops its
+    /// `nodespace://` marker, `reconcile_mentions` (run on every node upsert)
+    /// deletes the local mention edge so the stale cross-reference / backlink is
+    /// removed on the receiving device. This is the delete half of mention
+    /// replication — no cloud edge is involved.
+    #[tokio::test]
+    async fn reconcile_mentions_removes_edge_when_content_drops_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        let content = format!("Ref [T](nodespace://{TGT_ID})");
+
+        ns.create_node(Node::new_with_id(
+            SRC_ID.into(),
+            "text".into(),
+            content.clone(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            TGT_ID.into(),
+            "text".into(),
+            "Target".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_mention(SRC_ID, TGT_ID).await.unwrap();
+        assert_eq!(
+            ns.get_mentions(SRC_ID).await.unwrap(),
+            vec![TGT_ID.to_string()]
+        );
+
+        // The source's content no longer references the target → the mention (and
+        // the target's backlink) must be removed.
+        reconcile_mentions(&ns, SRC_ID, "the reference was deleted").await;
+        assert!(
+            ns.get_mentions(SRC_ID).await.unwrap().is_empty(),
+            "outgoing mention removed when the marker leaves the content"
+        );
+        assert!(
+            ns.get_mentioned_by(TGT_ID).await.unwrap().is_empty(),
+            "the target's backlink is cleared too"
+        );
     }
 }

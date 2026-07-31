@@ -103,7 +103,7 @@ pub struct ReconcileWitness {
 
 use super::apply::{
     apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched, is_node_delete,
-    EdgeCache, OrderCache,
+    reconcile_mentions_sweep, EdgeCache, OrderCache,
 };
 use super::ProConfig;
 
@@ -351,6 +351,18 @@ pub async fn run_reconnect_replay(
                 Err(e) => {
                     warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
                 }
+            }
+            // Mentions reconciliation sweep. The node replay reconciles each node's
+            // content-derived mentions as it lands, but a mention whose target has a
+            // higher sync_seq than its source is applied on a later page — so at
+            // source-apply time the target is absent and the mention is skipped,
+            // leaving a cold-pulled device with empty cross-references / backlinks.
+            // Now that every replayed endpoint is present, re-derive mentions for the
+            // batch so those skipped edges land. Coalesced into one render burst;
+            // idempotent, so an already-complete set is a cheap no-op.
+            {
+                let _mentions_batch = ns.begin_batch_emit();
+                reconcile_mentions_sweep(ns, &applies).await;
             }
             if n > 0 {
                 info!(replayed = n, halted_on_failure = halted, cursor = ?applied_up_to, "reconnect replay: applied missed changes");
@@ -661,7 +673,7 @@ pub async fn reconcile_membership(
                 let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
                 // Coalesce the gained-collection catch-up into one render burst.
                 let gained_batch = ns.begin_batch_emit();
-                for change in applies {
+                for change in &applies {
                     // The from-0 gained replay must NOT apply deletes. The
                     // tombstone branch of `apply_change` deletes the local node with
                     // no version / membership gate (a delete always wins), so a
@@ -671,11 +683,11 @@ pub async fn reconcile_membership(
                     // carries the proper gating and per-collection scoping; the
                     // gained replay is purely additive (we just gained access — pull
                     // what's present), so drop tombstone upserts and hard deletes.
-                    if is_node_delete(&change) {
+                    if is_node_delete(change) {
                         skipped_deletes += 1;
                         continue;
                     }
-                    if apply_change(ns, &pending_edges, &order_cache, change)
+                    if apply_change(ns, &pending_edges, &order_cache, change.clone())
                         .await
                         .is_err()
                     {
@@ -731,6 +743,16 @@ pub async fn reconcile_membership(
                         all_applied = false;
                         warn!(error = %e, "membership reconcile: gained-collection edge replay failed — retrying next reconnect");
                     }
+                }
+
+                // Re-derive content mentions for the gained batch now that its nodes
+                // (and edges) are present, so cross-references / backlinks among the
+                // newly-accessible documents appear rather than staying empty until a
+                // later edit. Content-derived analogue of the edge sweep above; one
+                // render burst, idempotent.
+                {
+                    let _mentions_batch = ns.begin_batch_emit();
+                    reconcile_mentions_sweep(ns, &applies).await;
                 }
 
                 if all_applied {
