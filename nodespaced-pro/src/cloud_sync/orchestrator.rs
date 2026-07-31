@@ -75,6 +75,20 @@ pub fn spawn_orchestrator(
     // Apply-side NodeService is tagged `sync-service` so the L1 echo gate
     // suppresses the resulting domain event from being re-pushed.
     let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
+
+    // Exclude the sync service's own writes from the push channel the push
+    // consumer subscribes to. A cold pull re-applies the whole graph through
+    // `sync_service_local`, tagging every event with this origin; without the
+    // exclusion that burst fills the push consumer's bounded buffer and evicts
+    // concurrent local writes (`Lagged`). The excluded-origin config is a shared
+    // `Arc<RwLock<_>>` behind every clone of the service, so setting it through
+    // this clone takes effect for the channel `node_service.subscribe_for_push()`
+    // reads from below.
+    {
+        let mut origin_config = (*node_service).clone();
+        origin_config.set_push_excluded_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
+    }
+
     let echo = Arc::new(EchoGuard::new());
     // Lives for the whole orchestrator lifetime (not per-reconnect-iteration), so a
     // reconnect doesn't drop previously-observed commit timestamps right when the
@@ -238,7 +252,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             config.anon_key.clone(),
             config.schema.clone(),
         );
-        let domain_events = node_service.subscribe_to_events();
+        // The live push consumer reads the origin-filtered push channel so a
+        // cold-pull re-apply flood (all tagged `sync-service`) never occupies its
+        // buffer and evicts concurrent local writes. The excluded origin is
+        // configured on this service in `spawn_orchestrator`.
+        let domain_events = node_service.subscribe_for_push();
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
