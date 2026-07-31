@@ -305,11 +305,25 @@ pub async fn apply_change(
                 .create_relationship(&member, "member_of", &collection, serde_json::json!({}))
                 .await
             {
-                // The node replay runs to completion before this sweep, so on a
-                // full catch-up both endpoints are already present. A failure here
-                // means a live member_of edge beat its node (or its collection):
-                // hold the cursor (Ok(false)) so the next reconnect re-pulls it
-                // once the node has landed, exactly as has_child buffering does.
+                if is_permanent_relationship_rejection(&e.to_string()) {
+                    // A deterministic validation rejection: the local store
+                    // permanently refuses a member_of edge whose member is a
+                    // non-root content node (root-only membership, ADR-059 §2).
+                    // This refusal is identical on every retry, so holding the
+                    // cursor for it would wedge incremental sync forever — an older
+                    // client can keep pushing the offending edge and each apply
+                    // refuses it, so the cursor never advances past it. Skip the
+                    // edge, record enough to trace its origin, and let the cursor
+                    // advance so convergence continues.
+                    warn!(member = %member, collection = %collection, reason = %e, "apply: member_of edge permanently rejected (member is not a root node) — skipping edge and advancing cursor");
+                    return Ok(true);
+                }
+                // Transient failure. The node replay runs to completion before this
+                // sweep, so on a full catch-up both endpoints are already present; a
+                // failure here means a live member_of edge beat its member (or its
+                // collection). Hold the cursor (Ok(false)) so the next reconnect
+                // re-pulls it once the endpoint has landed, exactly as has_child
+                // buffering does.
                 debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — deferring");
                 return Ok(false);
             }
@@ -355,8 +369,11 @@ pub async fn apply_change(
 /// Unlike the per-row member_of apply, `bulk_add_to_collections` does NOT re-validate
 /// the target is a collection and emits no membership event — acceptable for a
 /// from-scratch sweep (cloud data is trusted; the app renders membership on query).
-/// A missing endpoint (FK) rolls the relevant batch back and bails. MUST run inside
-/// the caller's `begin_batch_emit` guard (the rel sweep holds one).
+/// A missing endpoint (FK) rolls the relevant batch back and bails. So does a
+/// permanent root-only membership rejection (ADR-059 §2): the per-row fallback then
+/// applies the SAME classification `apply_change` uses — skipping the offending edge
+/// so the cursor advances rather than wedging, while every valid edge still lands.
+/// MUST run inside the caller's `begin_batch_emit` guard (the rel sweep holds one).
 pub async fn apply_cold_rel_sweep_batched(
     ns: &Arc<NodeService>,
     pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
@@ -388,8 +405,19 @@ pub async fn apply_cold_rel_sweep_batched(
         return false;
     }
     // Batch member_of the same way (existence-checked, auto-order, one transaction).
+    // The store validates root-only membership up front for the whole batch, so a
+    // single non-root member (an older client's edge that the store now permanently
+    // refuses, ADR-059 §2) rolls the batch back with the `member_of_not_root` marker.
+    // Fall back to per-row so `apply_change` classifies each edge with the SAME rule:
+    // the offending edge is skipped (cursor advances, no wedge) and every valid edge
+    // still applies. A transient bulk failure (a missing endpoint) likewise falls
+    // through and is re-held per-row.
     if let Err(e) = ns.store().bulk_add_to_collections(&member_of).await {
-        warn!(error = %e, "cold rel sweep: bulk member_of failed — falling back to per-row");
+        if is_permanent_relationship_rejection(&e.to_string()) {
+            warn!(error = %e, "cold rel sweep: bulk member_of hit a permanent root-only rejection — falling back to per-row to skip the offending edge");
+        } else {
+            warn!(error = %e, "cold rel sweep: bulk member_of failed — falling back to per-row");
+        }
         return false;
     }
     // Apply any remainder per-row; a deferral (`Ok(false)`) or failure bails to the
@@ -759,6 +787,40 @@ fn is_already_exists_error(e: &NodeServiceError) -> bool {
         return false;
     };
     msg.contains("Database record") && msg.contains("already exists")
+}
+
+/// Substring the local store embeds in the error it raises when it PERMANENTLY
+/// refuses a `member_of` edge whose member is a non-root content node (root-only
+/// membership, ADR-059 §2). The store keeps this as a stable sentinel in the error
+/// text — its own tests assert on it — so matching it is the supported way to tell a
+/// deterministic validation rejection from a transient failure. It surfaces through
+/// `NodeService::create_relationship` wrapped as
+/// `QueryFailed("Failed to add to collection: member_of_not_root: …")`, and through
+/// the cold-sweep's `bulk_add_to_collections` as an error carrying the same
+/// substring. This couples the sync layer to that text; if the store ever promotes
+/// the rejection to a typed error variant, key on that variant instead.
+const MEMBER_OF_NOT_ROOT_MARKER: &str = "member_of_not_root";
+
+/// Whether a `create_relationship` apply failure is a PERMANENT, deterministic
+/// validation rejection rather than a transient failure that may succeed later.
+///
+/// A permanent rejection recurs identically on every retry, so holding the sync
+/// cursor for it wedges incremental sync forever: an older client can keep pushing
+/// the offending edge and each apply refuses it, so the cursor never advances past
+/// it. Such an edge must instead be SKIPPED and the cursor advanced.
+///
+/// A transient failure — the member or collection endpoint hasn't landed yet
+/// (foreign key / node absent), lock contention, a network blip — may apply on the
+/// next reconnect once the missing row arrives, so it must HOLD the cursor.
+///
+/// Unknown errors default to TRANSIENT (returns `false`): never silently drop an
+/// edge that might still land. Only errors positively identified as deterministic
+/// validation rejections are classified permanent. The root-only membership rule is
+/// the one such rejection today; a "target must be a collection" mismatch is
+/// deliberately NOT treated as permanent, because a not-yet-synced target node can
+/// still arrive (or change type) on a later page.
+fn is_permanent_relationship_rejection(error_message: &str) -> bool {
+    error_message.contains(MEMBER_OF_NOT_ROOT_MARKER)
 }
 
 /// True when the error means "the row this update targeted does not exist" —
@@ -1275,6 +1337,126 @@ mod tests {
         assert!(
             !applied,
             "a member_of edge whose member is absent defers (holds the cursor)"
+        );
+    }
+
+    /// Classification is the crux of cursor-advance correctness: a deterministic
+    /// validation rejection must read as PERMANENT (skip + advance), while every
+    /// other failure must read as TRANSIENT (hold + retry) so no recoverable edge is
+    /// ever dropped. Keyed on the local store's stable `member_of_not_root` marker,
+    /// wrapped exactly as `NodeService::create_relationship` surfaces it.
+    #[test]
+    fn classifies_permanent_vs_transient_relationship_errors() {
+        // Root-only membership rejection — the one deterministic rejection we skip.
+        let permanent = "Query failed: Failed to add to collection: member_of_not_root: \
+             content node 'n1' (type 'text') has a parent, so it cannot be a member of \
+             a collection directly — file its root node instead";
+        assert!(
+            is_permanent_relationship_rejection(permanent),
+            "the root-only membership rejection must classify as permanent"
+        );
+
+        // Everything else must default to transient — it may still apply on a later
+        // pass, so the cursor must be held rather than skipping the edge.
+        assert!(!is_permanent_relationship_rejection(
+            "Node not found: missing-doc"
+        ));
+        assert!(!is_permanent_relationship_rejection(
+            "Query failed: FOREIGN KEY constraint failed"
+        ));
+        assert!(!is_permanent_relationship_rejection("database is locked"));
+        // A target-type mismatch is deliberately NOT permanent: a not-yet-synced
+        // target can still arrive (or change type) on a later page.
+        assert!(!is_permanent_relationship_rejection(
+            "Invalid update: member_of target must be a collection node, got 'text'"
+        ));
+    }
+
+    /// A member_of edge whose member is a NON-ROOT content node (it has a `has_child`
+    /// parent) is permanently refused by the local store (ADR-059 §2). The apply must
+    /// SKIP it — return `Ok(true)` so the reconnect loop advances its cursor past the
+    /// edge — rather than defer forever and wedge incremental sync. The edge must not
+    /// land in the collection.
+    #[tokio::test]
+    async fn apply_member_of_skips_non_root_member_and_advances() {
+        use nodespace_sync::pull::supabase::SupabaseRelationship;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+
+        // A collection, a root parent, and a child filed UNDER the parent — the child
+        // is therefore a non-root content node and cannot hold a direct member_of edge.
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "parent".into(),
+            "text".into(),
+            "a parent".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "child".into(),
+            "text".into(),
+            "a child".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge("child", "parent", InsertPosition::End)
+            .await
+            .unwrap();
+
+        // cloud: in_node = collection, out_node = member.
+        let rel: Box<SupabaseRelationship> = Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "e1",
+                "in_node": "coll",
+                "out_node": "child",
+                "relationship_type": "member_of",
+            }))
+            .unwrap(),
+        );
+        let applied = apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelUpsert { rel },
+        )
+        .await
+        .unwrap();
+        assert!(
+            applied,
+            "a permanently-rejected non-root member_of edge is skipped and the cursor advances (Ok(true)), not deferred"
+        );
+        // The offending edge was NOT written — the collection stays empty.
+        assert!(
+            ns.get_related_nodes("coll", "member_of", "in")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the skipped edge must not appear in the collection membership"
         );
     }
 
