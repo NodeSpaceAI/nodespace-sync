@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -296,6 +297,71 @@ fn coalesce_push_batch(batch: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
 }
 
 /// Domain-event → PostgREST push consumer. One per running sync session.
+/// How long a node's push stays suppressed after it lost LWW and its local edit
+/// was moved to Recovered Items. Long enough to swallow the immediate re-push that
+/// the resolution itself provokes, short enough to bound the delay of a genuine
+/// later user edit to the same node (such an edit within the window has its event
+/// dropped and is re-pushed via the unsynced-node backstop, not lost). The
+/// connect-heal reconciliation sweep re-pushes any node the window happened to
+/// gate, so nothing is permanently withheld.
+const RECOVERED_REPUSH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// Breaks the self-feeding conflict loop (ADR-026 LWW).
+///
+/// When a push loses LWW, the losing local edit is moved to Recovered Items — which
+/// is itself a local edit, so it produces a fresh domain event that the consumer
+/// would push right back. Under a re-pull storm the cloud row is still newer, so
+/// that re-push loses again and moves to Recovered Items again: a bounded set of
+/// nodes churns `conflict → move-to-Recovered-Items → push → cloud-wins → …`,
+/// amplifying itself off a transient burst.
+///
+/// Recording the loss here makes the very next push of that same node a no-op for a
+/// short window, so a resolution can't immediately re-conflict. The entry expires
+/// after `window` (a real later edit still pushes) and a successful push clears it
+/// at once, so a legitimate Recovered-Items edit is never permanently blocked.
+struct RecoveredItemsDebounce {
+    /// Node id → the instant its local edit last lost LWW to a newer cloud row.
+    seen: Mutex<HashMap<String, Instant>>,
+    window: Duration,
+}
+
+impl RecoveredItemsDebounce {
+    fn new(window: Duration) -> Self {
+        Self {
+            seen: Mutex::new(HashMap::new()),
+            window,
+        }
+    }
+
+    /// Remember that `id` just lost LWW and was moved to Recovered Items.
+    async fn note_loss(&self, id: &str) {
+        self.seen
+            .lock()
+            .await
+            .insert(id.to_string(), Instant::now());
+    }
+
+    /// A node that converged (a successful push) is no longer in a losing state —
+    /// drop its debounce so a subsequent edit pushes without waiting out the window.
+    async fn clear(&self, id: &str) {
+        self.seen.lock().await.remove(id);
+    }
+
+    /// Should `id`'s push be suppressed because it lost LWW within the window?
+    /// Prunes the entry once it has expired, so this never permanently blocks a node.
+    async fn suppress_repush(&self, id: &str) -> bool {
+        let mut seen = self.seen.lock().await;
+        match seen.get(id) {
+            Some(at) if at.elapsed() < self.window => true,
+            Some(_) => {
+                seen.remove(id);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
 pub struct SupabasePushConsumer<F, Fut> {
     rx: broadcast::Receiver<EventEnvelope>,
     echo: Arc<EchoGuard>,
@@ -324,6 +390,10 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// (each already-present node → `23505`) until it's been swept once. `None`
     /// disables the bookkeeping (tests / a session without a state handle).
     sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    /// Suppresses the immediate re-push of a node that just lost LWW and was moved
+    /// to Recovered Items, so a conflict resolution can't feed itself into a churn
+    /// loop under a re-pull storm.
+    recovered_debounce: RecoveredItemsDebounce,
     // `fn() -> Fut` so the consumer is Send + Sync regardless of `Fut` — `Fut` is
     // only ever a return-type witness, never stored (mirrors `EventConsumer`).
     _phantom: PhantomData<fn() -> Fut>,
@@ -356,6 +426,7 @@ where
             fetch,
             cancel,
             sync_state,
+            recovered_debounce: RecoveredItemsDebounce::new(RECOVERED_REPUSH_DEBOUNCE),
             _phantom: PhantomData,
         }
     }
@@ -363,6 +434,9 @@ where
     /// Record a successful live push in sync state so the connect-heal
     /// sweep treats this node as already synced. Delegates to [`record_pushed`].
     async fn mark_pushed(&self, node_id: &str, cloud_version: i64) {
+        // A confirmed push means this node converged with the cloud — drop any
+        // Recovered-Items debounce so a following edit isn't needlessly held.
+        self.recovered_debounce.clear(node_id).await;
         record_pushed(&self.sync_state, node_id, cloud_version).await;
     }
 
@@ -483,6 +557,18 @@ where
             return Ok(());
         }
 
+        // Break the self-feeding conflict loop: a node whose push just lost LWW had
+        // its local edit moved to Recovered Items. Re-pushing it right away — the
+        // move-to-Recovered-Items is itself a local edit that fires a fresh event —
+        // would only re-conflict and move it again, a churn that amplifies off a
+        // re-pull storm. Suppress that immediate re-push; the window expires (a real
+        // later edit still pushes) and the reconciliation sweep re-pushes anything
+        // this happened to gate.
+        if self.recovered_debounce.suppress_repush(&node_id).await {
+            debug!(node_id, "supabase push skip: recently moved to Recovered Items — debouncing re-push to break the conflict loop");
+            return Ok(());
+        }
+
         let Some(push) = (self.fetch)(node_id.clone()).await? else {
             debug!(node_id, "supabase push skip: node gone locally");
             return Ok(());
@@ -578,6 +664,10 @@ where
                 //   branch below.
                 if self.previously_synced(id).await {
                     warn!(node_id = id, "supabase push conflict: cloud row hard-deleted after a prior sync — local edit to Recovered Items (T18)");
+                    // This T18 move is a local edit like the LWW branch below, so
+                    // record the loss to debounce its immediate re-push and break the
+                    // same self-feeding churn.
+                    self.recovered_debounce.note_loss(id).await;
                     return;
                 }
                 if let Some(collection) = push.collection_id.as_deref() {
@@ -735,7 +825,10 @@ where
                         "supabase push: dropped stale self-echo snapshot (our own newer edit already in cloud) — not a conflict"
                     );
                 } else {
-                    warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — local edit to Recovered Items (T18)")
+                    warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — local edit to Recovered Items (T18)");
+                    // Remember the loss so the move-to-Recovered-Items edit this
+                    // provokes isn't pushed straight back into the same conflict.
+                    self.recovered_debounce.note_loss(id).await;
                 }
             }
         }
@@ -1813,5 +1906,128 @@ mod tests {
         guard.record_local_write("n1", 4);
         assert!(guard.is_local_echo("n1", 4));
         assert!(!guard.is_local_echo("n1", 5));
+    }
+
+    /// The debounce that breaks the Recovered-Items churn loop: a just-lost node is
+    /// suppressed, an unrelated node is not, a converged push clears it, and an
+    /// elapsed window never permanently blocks a legitimate later edit.
+    #[tokio::test]
+    async fn recovered_debounce_suppresses_then_releases() {
+        let d = RecoveredItemsDebounce::new(Duration::from_secs(60));
+        d.note_loss("loser").await;
+        assert!(
+            d.suppress_repush("loser").await,
+            "a node that just lost LWW is not re-pushed in the same pass"
+        );
+        assert!(
+            !d.suppress_repush("other").await,
+            "an unrelated node pushes normally — the guard is node-scoped"
+        );
+        d.clear("loser").await;
+        assert!(
+            !d.suppress_repush("loser").await,
+            "a converged (successful) push clears the debounce immediately"
+        );
+
+        // A zero window models an entry whose debounce has elapsed: the node is
+        // released, so a genuine later Recovered-Items edit is never permanently held.
+        let expired = RecoveredItemsDebounce::new(Duration::ZERO);
+        expired.note_loss("loser").await;
+        assert!(
+            !expired.suppress_repush("loser").await,
+            "an elapsed window releases the node — no permanent block"
+        );
+    }
+
+    /// End-to-end on the push path: a node whose OCC-missed UPDATE loses LWW
+    /// (cloud row strictly newer) is moved to Recovered Items, and its immediate
+    /// re-push is then suppressed — so the resolution can't re-conflict and feed the
+    /// churn loop. An unrelated node still pushes in the same pass.
+    #[tokio::test]
+    async fn lost_lww_move_to_recovered_items_suppresses_immediate_repush() {
+        use crate::push::test_server;
+
+        // Cloud holds a strictly-newer edit, so the OCC-missed UPDATE resolves to a
+        // lost LWW → move-to-Recovered-Items.
+        let probe =
+            r#"[{"version":5,"modified_at":"2026-07-17T13:20:12+00:00","is_deleted":false}]"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") {
+                if path.contains("select=") {
+                    (200, probe.to_string()) // probe GET → newer cloud row
+                } else {
+                    (200, "[]".to_string()) // OCC UPDATE → 0 rows (NotApplied)
+                }
+            } else if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") {
+                (201, String::new()) // an unrelated fresh node's atomic insert
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        // Local edit is older than the cloud row, so it loses the LWW tie-break.
+        let older = DateTime::parse_from_rfc3339("2026-07-17T13:20:06+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch = move |id: String| -> GateFut {
+            Box::pin(async move {
+                if id == "loser" {
+                    Ok(Some(PushNode {
+                        row: json!({ "id": id, "node_type": "text", "content": "local", "version": 5 }),
+                        expected_cloud_version: Some(1), // OCC base below both sides → real conflict
+                        collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                        version: 5,
+                        local_modified_at: older,
+                        local_parent_id: None,
+                    }))
+                } else {
+                    Ok(Some(PushNode {
+                        row: json!({ "id": id, "node_type": "text", "content": "fresh", "version": 1 }),
+                        expected_cloud_version: None, // first push → atomic insert
+                        collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                        version: 1,
+                        local_modified_at: Utc::now(),
+                        local_parent_id: None,
+                    }))
+                }
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        // First push loses LWW: UPDATE (0 rows) then the probe — two round-trips.
+        consumer
+            .handle_node_upsert("loser".into(), None)
+            .await
+            .unwrap();
+        let after_loss = seen.lock().unwrap().len();
+        assert!(
+            after_loss >= 1,
+            "the losing push reached the cloud (OCC update + probe)"
+        );
+
+        // Immediate re-push of the SAME node is suppressed — no new request leaves.
+        consumer
+            .handle_node_upsert("loser".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            after_loss,
+            "a just-recovered node is not re-pushed in the same pass — the conflict loop can't feed itself"
+        );
+
+        // An independent node still pushes normally (node-scoped suppression).
+        consumer
+            .handle_node_upsert("fresh".into(), None)
+            .await
+            .unwrap();
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/rpc/insert_node_with_member_of")),
+            "an unrelated node pushes normally in the same pass"
+        );
     }
 }
