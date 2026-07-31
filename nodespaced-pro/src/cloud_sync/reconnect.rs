@@ -102,8 +102,9 @@ pub struct ReconcileWitness {
 }
 
 use super::apply::{
-    apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched, is_node_delete,
-    reconcile_mentions_sweep, EdgeCache, OrderCache,
+    apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched,
+    cold_rel_cursor_advance, is_node_delete, reconcile_mentions_sweep, ColdRelSweep, EdgeCache,
+    OrderCache,
 };
 use super::ProConfig;
 
@@ -272,21 +273,28 @@ pub async fn run_reconnect_replay(
                     // the per-row loop, which is idempotent and keeps buffering /
                     // repositioning / member_of exactly as before. The guard drops at
                     // the end of this block, before the per-row branch opens its own.
-                    let batched = if rel_cursor.is_none() {
+                    let sweep = if rel_cursor.is_none() {
                         let _rel_batch = ns.begin_batch_emit();
                         apply_cold_rel_sweep_batched(ns, &pending_edges, &order_cache, &rel_applies)
                             .await
                     } else {
-                        false
+                        ColdRelSweep::FellBack
                     };
+                    let batched = !matches!(sweep, ColdRelSweep::FellBack);
                     if batched {
-                        if let Some(rc) = rel_max {
+                        // Applied → advance to the page max. Deferred → hold the cursor
+                        // just below the earliest member_of edge buffered to the in-memory
+                        // pending_edges, so a restart before it drains re-pulls it rather
+                        // than skipping it forever; the bulk-applied edges past that seq
+                        // re-apply idempotently on the re-pull.
+                        let advance = cold_rel_cursor_advance(&sweep, rel_max);
+                        if let Some(rc) = advance {
                             sync_state.lock().await.set_rel_cursor(rc);
                         }
                         if rn > 0 {
                             info!(
                                 edges = rn,
-                                rel_cursor = ?rel_max,
+                                rel_cursor = ?advance,
                                 batched = true,
                                 "reconnect replay: relationship reconciliation sweep"
                             );
