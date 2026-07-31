@@ -45,6 +45,35 @@ pub struct EdgeCache {
 /// before it matters.
 pub type OrderCache = Arc<Mutex<EdgeCache>>;
 
+/// An edge buffered because one of its endpoint nodes hadn't landed locally yet.
+/// The `nodes` and `relationships` streams are independent (and a cold sweep can
+/// see an edge whose endpoint is still trickling in), so an edge can beat its
+/// node. Buffered here and re-applied by [`drain_pending_edges`] when a referenced
+/// node arrives, rather than dropped — a dropped edge leaves a child orphaned under
+/// its parent, or a member invisible in its collection, until the source is edited
+/// again.
+#[derive(Clone)]
+pub enum PendingEdge {
+    /// `child` attaches under `parent`. The sibling `order` is recovered from the
+    /// order cache on retry (the edge cached it on its first, failed attempt).
+    HasChild { child: String, parent: String },
+    /// `member` joins `collection` (collection membership).
+    MemberOf { member: String, collection: String },
+}
+
+impl PendingEdge {
+    /// Whether either endpoint of this edge is `node_id` — i.e. a just-landed node
+    /// makes the edge worth retrying.
+    fn references(&self, node_id: &str) -> bool {
+        match self {
+            PendingEdge::HasChild { child, parent } => child == node_id || parent == node_id,
+            PendingEdge::MemberOf { member, collection } => {
+                member == node_id || collection == node_id
+            }
+        }
+    }
+}
+
 /// Per-user **local-only** recovered-items log. When a
 /// conflict-loss is about to overwrite a genuine local edit on apply, the superseded
 /// content is snapshotted here — one JSON object per line. It stays on THIS device
@@ -116,7 +145,7 @@ pub struct DaemonApply {
     /// invisible under its parent (e.g. a date-page line typed in the other window
     /// that never appears here). Buffered as `(child, parent)` and retried when
     /// the missing node lands. Replaces the never-implemented T10 sweep.
-    pub pending_edges: Arc<Mutex<Vec<(String, String)>>>,
+    pub pending_edges: Arc<Mutex<Vec<PendingEdge>>>,
     /// Authoritative cloud sibling order for has_child edges (S2).
     pub order_cache: OrderCache,
 }
@@ -173,7 +202,7 @@ pub fn is_node_delete(change: &RemoteApply) -> bool {
 /// legitimately race ahead of its node rows).
 pub async fn apply_change(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
     order_cache: &OrderCache,
     change: RemoteApply,
 ) -> Result<bool, ()> {
@@ -254,10 +283,13 @@ pub async fn apply_change(
                 if buf.len() >= MAX_PENDING_EDGES {
                     // Drop the oldest rather than grow without bound — its node has
                     // almost certainly never coming (inaccessible/deleted).
-                    let dropped = buf.remove(0);
-                    warn!(cap = MAX_PENDING_EDGES, dropped_child = %dropped.0, "apply: pending-edge buffer full — dropped oldest orphan");
+                    buf.remove(0);
+                    warn!(
+                        cap = MAX_PENDING_EDGES,
+                        "apply: pending-edge buffer full — dropped oldest orphan"
+                    );
                 }
-                buf.push((child, parent));
+                buf.push(PendingEdge::HasChild { child, parent });
                 return Ok(false); // deferred — buffered, not durably applied
             }
         }
@@ -346,6 +378,46 @@ pub async fn apply_change(
     Ok(true)
 }
 
+/// Outcome of [`apply_cold_rel_sweep_batched`], driving how far the caller may advance
+/// the relationship cursor.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ColdRelSweep {
+    /// The ENTIRE set applied via the fast path — advance the cursor to the page max.
+    Applied,
+    /// The present-endpoint edges applied fast, but some `member_of` edges were deferred
+    /// to the in-memory `pending_edges` (their member or collection hadn't landed yet).
+    /// The cursor MUST NOT advance past the earliest deferred edge: it lives only in
+    /// memory until [`drain_pending_edges`] re-applies it, so a restart before then would
+    /// lose it AND never re-pull it. The caller caps its advance at `first_deferred_seq`
+    /// minus one; the bulk-applied edges beyond that simply re-apply idempotently on the
+    /// re-pull. `first_deferred_seq` is the minimum `sync_seq` among the deferred edges.
+    Deferred { first_deferred_seq: u64 },
+    /// The fast path bailed — the caller runs the full per-row fallback, which is
+    /// idempotent (`create_parent_edge` no-ops an existing edge; the member_of add is
+    /// existence-checked), so any edges the batch already committed are re-visited
+    /// harmlessly.
+    FellBack,
+}
+
+/// How far the reconnect rel cursor may advance after a batched cold sweep, given the
+/// page's max `sync_seq` (`rel_max`). `Applied` advances to the page max; `Deferred`
+/// holds the cursor one below the earliest edge buffered to the in-memory
+/// `pending_edges`, so a restart before it drains re-pulls it rather than skipping it
+/// (the bulk-applied edges past that seq re-apply idempotently on the re-pull).
+///
+/// Not meaningful for `FellBack` — that path runs the per-row loop, which computes its
+/// own contiguous-applied watermark — so it maps to `rel_max` here and the caller never
+/// consults it on that branch.
+pub fn cold_rel_cursor_advance(outcome: &ColdRelSweep, rel_max: Option<u64>) -> Option<u64> {
+    match outcome {
+        ColdRelSweep::Deferred { first_deferred_seq } => {
+            let floor = first_deferred_seq.saturating_sub(1);
+            Some(rel_max.map_or(floor, |rc| rc.min(floor)))
+        }
+        _ => rel_max,
+    }
+}
+
 /// Cold-sweep batched relationship apply (#345). On a from-scratch reconnect sweep
 /// (`rel_cursor == None`) every parent is fresh, so the edge bulk — the dominant cost
 /// of a large cold pull once the node apply is batched (#338) — is applied in a couple
@@ -353,10 +425,10 @@ pub async fn apply_change(
 /// - `has_child` (with an explicit sibling `order`) → `bulk_create_has_child_edges`;
 /// - `member_of` → the store's `bulk_add_to_collections`.
 ///
-/// Returns `true` iff the ENTIRE set applied via the fast path. On `false` the caller
-/// falls back to the per-row loop, which is idempotent (`create_parent_edge` no-ops an
-/// existing edge; the member_of add is existence-checked), so any edges the batch
-/// already committed are simply re-visited harmlessly.
+/// Returns [`ColdRelSweep`]: `Applied` when the whole set landed fast, `Deferred` when
+/// present-endpoint edges landed but some `member_of` edges were buffered (the caller
+/// must hold the cursor before the earliest of them), or `FellBack` when the caller must
+/// run the full per-row loop.
 ///
 /// Direction: cloud `has_child` is `in_node = parent, out_node = child` (unflipped);
 /// cloud `member_of` is `in_node = collection, out_node = member`, which the local
@@ -369,19 +441,33 @@ pub async fn apply_change(
 /// Unlike the per-row member_of apply, `bulk_add_to_collections` does NOT re-validate
 /// the target is a collection and emits no membership event — acceptable for a
 /// from-scratch sweep (cloud data is trusted; the app renders membership on query).
-/// A missing endpoint (FK) rolls the relevant batch back and bails. So does a
-/// permanent root-only membership rejection (ADR-059 §2): the per-row fallback then
-/// applies the SAME classification `apply_change` uses — skipping the offending edge
-/// so the cursor advances rather than wedging, while every valid edge still lands.
-/// MUST run inside the caller's `begin_batch_emit` guard (the rel sweep holds one).
+///
+/// The `member_of` bulk is FK-resilient rather than all-or-nothing. Nodes and edges
+/// interleave by `sync_seq` on a large cold pull, so a single edge whose member or
+/// collection hasn't landed yet would FK-fail and roll back the WHOLE batch, forcing
+/// slow per-row apply of every edge on the page. Instead the edges are pre-filtered:
+/// those whose BOTH endpoints already exist locally are bulk-inserted (the common,
+/// fast case), and the genuinely-early ones are buffered to `pending_edges` — the
+/// SAME deferral `apply_change`'s edge path uses — so [`drain_pending_edges`] re-applies
+/// them once their endpoints arrive. Endpoint existence is read in one batched
+/// `get_nodes_by_ids` query (the same store method the batched node apply uses).
+///
+/// A permanent root-only membership rejection (ADR-059 §2) is NOT bypassed by the
+/// pre-filter: a present-endpoint non-root member still lands in the bulk, still hits
+/// the `member_of_not_root` rejection, and rolls the bulk back → the whole page falls
+/// to the per-row fallback, which applies the SAME classification `apply_change` uses
+/// — skipping the offending edge so the cursor advances rather than wedging, while
+/// every valid edge still lands. MUST run inside the caller's `begin_batch_emit` guard
+/// (the rel sweep holds one).
 pub async fn apply_cold_rel_sweep_batched(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
     order_cache: &OrderCache,
     rel_applies: &[RemoteApply],
-) -> bool {
+) -> ColdRelSweep {
     let mut has_child: Vec<(String, String, f64)> = Vec::new();
-    let mut member_of: Vec<(String, String)> = Vec::new(); // (member, collection)
+    // (member, collection, sync_seq): the seq lets a deferred edge cap the cursor.
+    let mut member_of: Vec<(String, String, Option<u64>)> = Vec::new();
     let mut rest: Vec<&RemoteApply> = Vec::new();
     for change in rel_applies {
         match change {
@@ -389,11 +475,12 @@ pub async fn apply_cold_rel_sweep_batched(
                 match rel.properties.get("order").and_then(|v| v.as_f64()) {
                     Some(o) => has_child.push((rel.in_node.clone(), rel.out_node.clone(), o)),
                     // No explicit order → let the per-row path place it (append).
-                    None => return false,
+                    None => return ColdRelSweep::FellBack,
                 }
             }
             RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of" => {
-                member_of.push((rel.out_node.clone(), rel.in_node.clone()));
+                let seq = (rel.sync_seq >= 0).then_some(rel.sync_seq as u64);
+                member_of.push((rel.out_node.clone(), rel.in_node.clone(), seq));
             }
             _ => rest.push(change),
         }
@@ -402,23 +489,73 @@ pub async fn apply_cold_rel_sweep_batched(
     // back → fall back to per-row.
     if let Err(e) = ns.bulk_create_has_child_edges(&has_child).await {
         warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
-        return false;
+        return ColdRelSweep::FellBack;
     }
-    // Batch member_of the same way (existence-checked, auto-order, one transaction).
-    // The store validates root-only membership up front for the whole batch, so a
-    // single non-root member (an older client's edge that the store now permanently
-    // refuses, ADR-059 §2) rolls the batch back with the `member_of_not_root` marker.
-    // Fall back to per-row so `apply_change` classifies each edge with the SAME rule:
-    // the offending edge is skipped (cursor advances, no wedge) and every valid edge
-    // still applies. A transient bulk failure (a missing endpoint) likewise falls
-    // through and is re-held per-row.
-    if let Err(e) = ns.store().bulk_add_to_collections(&member_of).await {
+    // Pre-filter member_of by endpoint existence so one genuinely-early edge doesn't
+    // FK-roll back the whole page's membership. One batched read of every endpoint id
+    // (the same store method the node batch uses); on a read error there's no way to
+    // tell present from missing, so bail to per-row rather than mis-defer.
+    let endpoint_ids: Vec<String> = member_of
+        .iter()
+        .flat_map(|(member, collection, _)| [member.clone(), collection.clone()])
+        .collect();
+    let present = match ns.store().get_nodes_by_ids(&endpoint_ids).await {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            warn!(error = %e, "cold rel sweep: member_of endpoint pre-check failed — falling back to per-row");
+            return ColdRelSweep::FellBack;
+        }
+    };
+    let mut member_of_ready: Vec<(String, String)> = Vec::new();
+    let mut member_of_deferred: Vec<(String, String)> = Vec::new();
+    // The earliest `sync_seq` deferred — the cursor floor. A deferred edge with no
+    // usable seq can't cap the cursor safely, so the whole page falls to per-row
+    // (which holds the cursor via its gap machinery) rather than risking a skip.
+    let mut first_deferred_seq: Option<u64> = None;
+    for (member, collection, seq) in member_of {
+        if present.contains_key(&member) && present.contains_key(&collection) {
+            member_of_ready.push((member, collection));
+        } else {
+            let Some(s) = seq else {
+                warn!(member = %member, collection = %collection, "cold rel sweep: deferred member_of edge carries no sync_seq — falling back to per-row");
+                return ColdRelSweep::FellBack;
+            };
+            first_deferred_seq = Some(first_deferred_seq.map_or(s, |m| m.min(s)));
+            member_of_deferred.push((member, collection));
+        }
+    }
+    // Bulk the edges whose endpoints are both present (existence-checked, auto-order,
+    // one transaction). The store validates root-only membership up front for the
+    // whole batch, so a single present-endpoint non-root member (an older client's
+    // edge the store now permanently refuses, ADR-059 §2) rolls the batch back with
+    // the `member_of_not_root` marker. Fall back to per-row so `apply_change`
+    // classifies each edge with the SAME rule: the offending edge is skipped (cursor
+    // advances, no wedge) and every valid edge still applies.
+    if let Err(e) = ns.store().bulk_add_to_collections(&member_of_ready).await {
         if is_permanent_relationship_rejection(&e.to_string()) {
             warn!(error = %e, "cold rel sweep: bulk member_of hit a permanent root-only rejection — falling back to per-row to skip the offending edge");
         } else {
             warn!(error = %e, "cold rel sweep: bulk member_of failed — falling back to per-row");
         }
-        return false;
+        return ColdRelSweep::FellBack;
+    }
+    // The present-endpoint edges landed. Defer the genuinely-early ones (member or
+    // collection not local yet) to the pending-edge buffer, so `drain_pending_edges`
+    // re-applies each when its missing node arrives — instead of forcing the whole
+    // fast page down to per-row for one racing edge.
+    if !member_of_deferred.is_empty() {
+        let mut buf = pending_edges.lock().await;
+        for (member, collection) in member_of_deferred {
+            if buf.len() >= MAX_PENDING_EDGES {
+                buf.remove(0);
+                warn!(
+                    cap = MAX_PENDING_EDGES,
+                    "cold rel sweep: pending-edge buffer full — dropped oldest orphan"
+                );
+            }
+            debug!(member = %member, collection = %collection, "cold rel sweep: member_of endpoint not landed yet — buffering edge for retry");
+            buf.push(PendingEdge::MemberOf { member, collection });
+        }
     }
     // Apply any remainder per-row; a deferral (`Ok(false)`) or failure bails to the
     // full per-row fallback so nothing is silently dropped.
@@ -427,10 +564,13 @@ pub async fn apply_cold_rel_sweep_batched(
             apply_change(ns, pending_edges, order_cache, change.clone()).await,
             Ok(true)
         ) {
-            return false;
+            return ColdRelSweep::FellBack;
         }
     }
-    true
+    match first_deferred_seq {
+        Some(first_deferred_seq) => ColdRelSweep::Deferred { first_deferred_seq },
+        None => ColdRelSweep::Applied,
+    }
 }
 
 /// Re-derive `src`'s outgoing mentions from its (just-applied) content so backlinks
@@ -631,40 +771,65 @@ async fn apply_has_child(
     ns.create_parent_edge(child, parent, position).await
 }
 
-/// A node just landed — retry any buffered has_child edges that reference it (as
-/// child OR parent). An edge still not applicable (its *other* endpoint also
-/// hasn't landed) is re-buffered until that node arrives too.
+/// A node just landed — retry any buffered edges that reference it (as either
+/// endpoint). An edge still not applicable (its *other* endpoint also hasn't landed)
+/// is re-buffered until that node arrives too; a `member_of` edge the store now
+/// permanently refuses (a non-root member, ADR-059 §2) is dropped rather than
+/// re-buffered forever.
 async fn drain_pending_edges(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
     order_cache: &OrderCache,
     node_id: &str,
 ) {
-    let ready: Vec<(String, String)> = {
+    let ready: Vec<PendingEdge> = {
         let mut buf = pending_edges.lock().await;
         if buf.is_empty() {
             return;
         }
         let mut ready = Vec::new();
         let mut rest = Vec::new();
-        for (child, parent) in buf.drain(..) {
-            if child == node_id || parent == node_id {
-                ready.push((child, parent));
+        for edge in buf.drain(..) {
+            if edge.references(node_id) {
+                ready.push(edge);
             } else {
-                rest.push((child, parent));
+                rest.push(edge);
             }
         }
         *buf = rest;
         ready
     };
-    for (child, parent) in ready {
-        // order=None → apply_has_child reuses the order it cached when the edge was
-        // first attempted (before it buffered), so a re-applied edge keeps its slot.
-        if let Err(e) = apply_has_child(ns, order_cache, &parent, &child, None).await {
-            debug!(parent = %parent, child = %child, error = %e, "apply: buffered edge still not applicable — re-buffering");
-            pending_edges.lock().await.push((child, parent));
-        } else {
-            debug!(parent = %parent, child = %child, "apply: attached buffered has_child edge after node landed");
+    for edge in ready {
+        match &edge {
+            PendingEdge::HasChild { child, parent } => {
+                // order=None → apply_has_child reuses the order it cached when the edge
+                // was first attempted (before it buffered), so it keeps its slot.
+                if let Err(e) = apply_has_child(ns, order_cache, parent, child, None).await {
+                    debug!(parent = %parent, child = %child, error = %e, "apply: buffered has_child edge still not applicable — re-buffering");
+                    pending_edges.lock().await.push(edge);
+                } else {
+                    debug!(parent = %parent, child = %child, "apply: attached buffered has_child edge after node landed");
+                }
+            }
+            PendingEdge::MemberOf { member, collection } => {
+                match ns
+                    .create_relationship(member, "member_of", collection, serde_json::json!({}))
+                    .await
+                {
+                    Ok(_) => {
+                        debug!(member = %member, collection = %collection, "apply: attached buffered member_of edge after node landed")
+                    }
+                    Err(e) if is_permanent_relationship_rejection(&e.to_string()) => {
+                        // A non-root member (ADR-059 §2): identical on every retry, so
+                        // dropping it rather than re-buffering avoids a permanent leak.
+                        warn!(member = %member, collection = %collection, reason = %e, "apply: buffered member_of edge permanently rejected (member is not a root node) — dropping")
+                    }
+                    Err(e) => {
+                        debug!(member = %member, collection = %collection, error = %e, "apply: buffered member_of edge still not applicable — re-buffering");
+                        pending_edges.lock().await.push(edge);
+                    }
+                }
+            }
         }
     }
 }
@@ -905,7 +1070,7 @@ async fn derive_content_title(
 /// advancing the caught-up watermark and stopping on the first failure.
 async fn apply_page_per_row(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
     order_cache: &OrderCache,
     page: &[RemoteApply],
 ) -> PageApplyOutcome {
@@ -967,7 +1132,7 @@ async fn apply_page_per_row(
 ///   the buffer is empty and draining is a no-op).
 pub async fn apply_node_upserts_batched(
     ns: &Arc<NodeService>,
-    pending_edges: &Arc<Mutex<Vec<(String, String)>>>,
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
     order_cache: &OrderCache,
     page: &[RemoteApply],
 ) -> PageApplyOutcome {
@@ -1758,7 +1923,11 @@ mod tests {
             has_child_upsert("p", "c", Some(3.0), 12),
         ];
         let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
-        assert!(ok, "cold sweep batch applied the whole set");
+        assert_eq!(
+            ok,
+            ColdRelSweep::Applied,
+            "cold sweep batch applied the whole set"
+        );
         let kids: Vec<String> = ns
             .get_children("p")
             .await
@@ -1792,7 +1961,11 @@ mod tests {
         }
         let applies = vec![has_child_upsert("p", "a", None, 10)];
         let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
-        assert!(!ok, "an order-less has_child bails to per-row");
+        assert_eq!(
+            ok,
+            ColdRelSweep::FellBack,
+            "an order-less has_child bails to per-row"
+        );
     }
 
     /// The cold-sweep batch also applies `member_of` (via `bulk_add_to_collections`),
@@ -1834,7 +2007,7 @@ mod tests {
             ),
         };
         let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &[mo]).await;
-        assert!(ok, "member_of batch applied");
+        assert_eq!(ok, ColdRelSweep::Applied, "member_of batch applied");
         // Same query the desktop collection view runs (member = out_node = collection).
         let members = ns
             .get_related_nodes("coll", "member_of", "in")
@@ -1842,6 +2015,305 @@ mod tests {
             .unwrap();
         assert_eq!(members.len(), 1, "the collection lists its member");
         assert_eq!(members[0].id, "doc");
+    }
+
+    /// A mixed page: some `member_of` edges have both endpoints present, one is
+    /// missing its member. The present ones bulk-land, the missing one defers to
+    /// `pending_edges` (it does NOT roll the whole page back to per-row), and once
+    /// its member node arrives `drain_pending_edges` applies it. Guards the FK-
+    /// resilient bulk against the "one racing edge forces slow per-row" trickle.
+    #[tokio::test]
+    async fn cold_rel_sweep_defers_member_of_with_missing_endpoint() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        // Present member; the second member ("late") hasn't landed yet.
+        ns.create_node(Node::new_with_id(
+            "present".into(),
+            "text".into(),
+            "here".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let member_of = |member: &str, id: &str, seq: i64| RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "in_node": "coll",   // cloud: in = collection
+                    "out_node": member,  // cloud: out = member
+                    "relationship_type": "member_of",
+                    "properties": {},
+                    "sync_seq": seq,
+                }))
+                .unwrap(),
+            ),
+        };
+        let applies = vec![member_of("present", "m1", 5), member_of("late", "m2", 8)];
+
+        let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
+        assert_eq!(
+            ok,
+            ColdRelSweep::Deferred {
+                first_deferred_seq: 8
+            },
+            "a single missing-endpoint edge defers (reporting its seq) rather than dropping the page to full per-row"
+        );
+
+        // The present edge landed via the bulk; the missing one is buffered.
+        let members = ns
+            .get_related_nodes("coll", "member_of", "in")
+            .await
+            .unwrap();
+        assert_eq!(
+            members.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            vec!["present".to_string()],
+            "only the both-endpoints-present member bulk-landed"
+        );
+        assert_eq!(pe.lock().await.len(), 1, "the racing edge is deferred");
+
+        // The missing member node finally arrives → draining re-applies its edge.
+        ns.create_node(Node::new_with_id(
+            "late".into(),
+            "text".into(),
+            "arrived".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        drain_pending_edges(&ns, &pe, &oc, "late").await;
+
+        let members = ns
+            .get_related_nodes("coll", "member_of", "in")
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = members.into_iter().map(|m| m.id).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["late".to_string(), "present".to_string()],
+            "the deferred edge is applied once its member lands"
+        );
+        assert!(
+            pe.lock().await.is_empty(),
+            "the buffer is drained after the endpoint arrives"
+        );
+    }
+
+    /// Restart-durability guard: when a sweep defers a member_of edge (its endpoint is
+    /// still trickling in), the cursor advance the caller derives must stay STRICTLY
+    /// BELOW that edge's `sync_seq` — even when a present-endpoint edge on the same page
+    /// carries a HIGHER seq. Advancing to the page max would jump past the in-memory-only
+    /// deferred edge, and a restart before it drains would lose it forever (never
+    /// re-pulled). This exercises `cold_rel_cursor_advance`, the exact function
+    /// `reconnect.rs` uses to turn the sweep outcome into a cursor move.
+    #[tokio::test]
+    async fn cold_rel_sweep_deferred_cursor_holds_before_deferred_edge() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "present".into(),
+            "text".into(),
+            "here".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        // The present edge carries a HIGHER seq (10) than the deferred one (7): a naive
+        // advance to the page max (10) would skip past the buffered edge at 7.
+        let present_seq: u64 = 10;
+        let deferred_seq: u64 = 7;
+        let member_of = |member: &str, id: &str, seq: u64| RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "in_node": "coll",
+                    "out_node": member,
+                    "relationship_type": "member_of",
+                    "properties": {},
+                    "sync_seq": seq,
+                }))
+                .unwrap(),
+            ),
+        };
+        let applies = vec![
+            member_of("present", "m1", present_seq),
+            member_of("late", "m2", deferred_seq),
+        ];
+
+        let outcome = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
+        assert_eq!(
+            outcome,
+            ColdRelSweep::Deferred {
+                first_deferred_seq: deferred_seq
+            },
+            "the sweep reports the earliest deferred edge's seq"
+        );
+
+        // The caller advances to at most one below the deferred edge (page max is 10).
+        let advance = cold_rel_cursor_advance(&outcome, Some(present_seq));
+        assert_eq!(
+            advance,
+            Some(deferred_seq - 1),
+            "cursor holds one below the deferred edge, not at the page max"
+        );
+        assert!(
+            advance.unwrap() < deferred_seq,
+            "the advanced cursor must stay BEFORE the deferred edge so a restart re-pulls it"
+        );
+    }
+
+    /// A member_of edge buffered for a member that turns out to be a NON-ROOT content
+    /// node must be DROPPED when it drains, not re-buffered. The store permanently
+    /// refuses it (ADR-059 §2), so re-buffering would loop forever; dropping keeps the
+    /// drain path from wedging. Composes with the permanent/transient classification.
+    #[tokio::test]
+    async fn drain_drops_permanently_rejected_member_of() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "parent".into(),
+            "text".into(),
+            "a parent".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "child".into(),
+            "text".into(),
+            "a child".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        // The child is filed under a parent → non-root → cannot hold a direct member_of.
+        ns.create_parent_edge("child", "parent", InsertPosition::End)
+            .await
+            .unwrap();
+
+        // Simulate the buffered edge (as the cold sweep would have deferred it before
+        // the child's parent edge landed).
+        pe.lock().await.push(PendingEdge::MemberOf {
+            member: "child".into(),
+            collection: "coll".into(),
+        });
+
+        // Draining now re-attempts the edge; the store permanently rejects it.
+        drain_pending_edges(&ns, &pe, &oc, "child").await;
+
+        assert!(
+            pe.lock().await.is_empty(),
+            "a permanently-rejected member_of edge is dropped on drain, not re-buffered"
+        );
+        assert!(
+            ns.get_related_nodes("coll", "member_of", "in")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the non-root member is not added to the collection"
+        );
+    }
+
+    /// A present-endpoint NON-ROOT member (it has a `has_child` parent) must still be
+    /// permanently rejected — the endpoint pre-filter does not bypass ADR-059 §2. The
+    /// bulk rolls back and the sweep returns `false`, handing the page to the per-row
+    /// fallback whose `apply_change` classification skips the edge and advances the
+    /// cursor (composition with the permanent/transient split), leaving it unwritten.
+    #[tokio::test]
+    async fn cold_rel_sweep_member_of_non_root_bails_to_per_row() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            "coll".into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "parent".into(),
+            "text".into(),
+            "a parent".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "child".into(),
+            "text".into(),
+            "a child".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        // The child is filed under a parent → non-root → cannot be a direct member.
+        ns.create_parent_edge("child", "parent", InsertPosition::End)
+            .await
+            .unwrap();
+
+        let non_root = RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "m1",
+                    "in_node": "coll",
+                    "out_node": "child",
+                    "relationship_type": "member_of",
+                    "properties": {},
+                    "sync_seq": 5,
+                }))
+                .unwrap(),
+            ),
+        };
+        let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &[non_root]).await;
+        assert_eq!(
+            ok,
+            ColdRelSweep::FellBack,
+            "a present-endpoint non-root member still hits the permanent rejection and bails to per-row"
+        );
+        assert!(
+            pe.lock().await.is_empty(),
+            "a permanently-rejected edge is not buffered — the per-row path skips it"
+        );
+        // The bulk rolled back, so nothing was written; the per-row fallback (run by
+        // the caller) is what skips the edge and advances the cursor.
+        assert!(
+            ns.get_related_nodes("coll", "member_of", "in")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the offending edge is not written by the bulk"
+        );
     }
 
     // Two valid node ids (UUIDs — `is_valid_node_id` accepts UUIDs and dates), so
