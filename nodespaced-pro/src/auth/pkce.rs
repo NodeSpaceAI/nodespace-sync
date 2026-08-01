@@ -12,6 +12,43 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+/// An authorize URL's query string carries the `user_hint` (the user's email —
+/// PII), the `code_challenge`, and the `state` nonce. None are secrets on their
+/// own, but the email should not persist in the daemon log. Log only the
+/// scheme+host+path so there is still an operational breadcrumb without the
+/// query. The full URL is still surfaced to the user on stderr for manual
+/// sign-in — that is user-facing, not a persisted log.
+fn redacted_authorize_url(authorize: &str) -> String {
+    match url::Url::parse(authorize) {
+        Ok(u) => format!(
+            "{}://{}{}",
+            u.scheme(),
+            u.host_str().unwrap_or(""),
+            u.path()
+        ),
+        Err(_) => "<authorize-url>".to_string(),
+    }
+}
+
+/// Fallback when the browser can't be opened automatically. Logs a redacted
+/// breadcrumb, then echoes the full authorize URL **only when stderr is an
+/// interactive terminal** — a dev running the daemon in the foreground who needs
+/// to open it by hand. Under launchd the daemon's stderr is redirected to a
+/// persistent log file (not a TTY), and the PKCE flow runs inside the daemon, so
+/// the full URL — which carries the `user_hint` email — must never be written
+/// there. Without the TTY gate this `eprintln!` would undo `redacted_authorize_url`
+/// two lines up and re-leak the PII into the daemon log.
+fn announce_manual_signin_url(authorize: &str, open_err: &dyn std::fmt::Display) {
+    tracing::warn!(
+        error = %open_err,
+        url = %redacted_authorize_url(authorize),
+        "could not open browser automatically; user must visit the authorize URL manually"
+    );
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("Open this URL to sign in:\n  {authorize}");
+    }
+}
+
 pub struct Pkce {
     pub worker_url: String,
     pub user_hint: String,
@@ -80,10 +117,9 @@ impl Pkce {
             &redirect_uri,
             &self.user_hint,
         )?;
-        tracing::info!(url = %authorize, "PKCE: opening browser");
+        tracing::info!(url = %redacted_authorize_url(&authorize), "PKCE: opening browser");
         if let Err(e) = webbrowser_open(&authorize) {
-            tracing::warn!(error = %e, "could not open browser automatically; user must visit URL manually");
-            eprintln!("Open this URL to sign in:\n  {authorize}");
+            announce_manual_signin_url(&authorize, &e);
         }
 
         let (code, returned_state) = tokio::time::timeout(self.timeout, accept_callback(&listener))
@@ -123,10 +159,9 @@ impl Pkce {
             &challenge,
             &redirect_uri,
         )?;
-        tracing::info!(url = %authorize, provider = %self.provider, "PKCE(provider): opening browser");
+        tracing::info!(url = %redacted_authorize_url(&authorize), provider = %self.provider, "PKCE(provider): opening browser");
         if let Err(e) = webbrowser_open(&authorize) {
-            tracing::warn!(error = %e, "could not open browser automatically; user must visit URL manually");
-            eprintln!("Open this URL to sign in:\n  {authorize}");
+            announce_manual_signin_url(&authorize, &e);
         }
 
         // GoTrue's PKCE redirect carries only `?code=` (no round-tripped
@@ -424,6 +459,20 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
         assert_eq!(challenge_from_verifier(verifier), expected);
+    }
+
+    #[test]
+    fn redacted_authorize_url_drops_query_pii() {
+        let full = "https://abc.supabase.co/auth/v1/authorize?\
+             provider=email&user_hint=alice%40example.com&code_challenge=abc&state=nonce";
+        let redacted = redacted_authorize_url(full);
+        assert_eq!(redacted, "https://abc.supabase.co/auth/v1/authorize");
+        assert!(!redacted.contains("user_hint"));
+        assert!(!redacted.contains("example.com"));
+        assert!(!redacted.contains("code_challenge"));
+        assert!(!redacted.contains("state"));
+        // An unparseable URL degrades to a placeholder, never echoing raw input.
+        assert_eq!(redacted_authorize_url("not a url"), "<authorize-url>");
     }
 
     #[test]

@@ -244,6 +244,56 @@ async fn restrict_to_owner(path: &std::path::Path, mode: u32) -> Result<()> {
         .with_context(|| format!("chmod {mode:o} {}", path.display()))
 }
 
+/// Reject a non-`https` Supabase URL in release builds. TLS is the only thing
+/// protecting the anon key and the user JWT in transit to Supabase (Realtime +
+/// PostgREST), verified rustls-only with no escape hatch. `http://` is an
+/// affordance for the localhost dev harness only, so it is gated to debug builds
+/// exactly like the dev TCP listener — a release binary can only ever talk https.
+fn validate_supabase_url_scheme(url: &str) -> Result<()> {
+    // http is a localhost-dev-harness affordance only, so it is allowed in debug
+    // builds and rejected in release — exactly like the dev TCP listener.
+    check_supabase_url_scheme(url, cfg!(debug_assertions))
+}
+
+/// Pure scheme check split out so the release invariant ("http is rejected") is
+/// asserted under the default `cargo test` (a debug build), not only under
+/// `cargo test --release`. `https` is always accepted; `http` only when
+/// `allow_http`; everything else is rejected fail-closed.
+fn check_supabase_url_scheme(url: &str, allow_http: bool) -> Result<()> {
+    if url.starts_with("https://") || (allow_http && url.starts_with("http://")) {
+        return Ok(());
+    }
+    anyhow::bail!("supabase_url must use https:// (got {url:?})")
+}
+
+/// Bind the daemon's UDS with no window where it is exposed at the ambient umask.
+/// `UnixListener::bind` creates the socket file honoring the process umask, so a
+/// plain `bind`-then-`chmod` leaves the socket briefly group/other-reachable if
+/// the umask is permissive. Narrow the umask to `0o177` (owner rw only) for the
+/// duration of the bind so the socket is `0o600` from the instant it appears,
+/// then restore the prior umask. This mirrors the community daemon's
+/// `bind_uds_owner_only` (ADR-052: the socket mode is the local authorization
+/// boundary for the full gRPC surface plus `CloudSyncService`).
+///
+/// Precondition: not called concurrently with another bind on the same process —
+/// `umask` is process-global, not per-thread. Safe here: `main` binds exactly one
+/// UDS at startup before any other task binds a socket.
+fn bind_uds_owner_only(sock: &std::path::Path) -> Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: umask(2) is a plain libc call; no pointers involved.
+    let prev_umask = unsafe { libc::umask(0o177) };
+    let result = UnixListener::bind(sock);
+    unsafe { libc::umask(prev_umask) };
+
+    let listener = result.with_context(|| format!("bind unix socket {}", sock.display()))?;
+    // Defense-in-depth: the umask already guarantees 0o600 at creation, but set
+    // it explicitly in case the umask was somehow not honored.
+    std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0o600 {}", sock.display()))?;
+    Ok(listener)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // surrealdb (ring) + reqwest (aws-lc-rs) + tokio-tungstenite (ring) all link
@@ -275,6 +325,7 @@ async fn main() -> Result<()> {
     }
 
     let args = Args::parse();
+    validate_supabase_url_scheme(&args.supabase_url)?;
     let db_path = resolve_db_path(&args)?;
     let socket_path = resolve_socket_path(&args)?;
     if let Some(parent) = db_path.parent() {
@@ -572,12 +623,11 @@ async fn main() -> Result<()> {
             .await
             .context("tonic server (tcp)")?;
     } else {
-        let listener = UnixListener::bind(&socket_path)
-            .with_context(|| format!("bind unix socket {}", socket_path.display()))?;
-        // Force 0o600 regardless of the ambient umask, before the server accepts
-        // any connection. A world-readable socket is a full local-privilege
-        // escalation into this user's graph and cloud identity (ADR-052).
-        restrict_to_owner(&socket_path, 0o600).await?;
+        // Bind with the umask narrowed so the socket is born 0o600 — no window
+        // where it exists at the ambient umask. A world-readable socket is a full
+        // local-privilege escalation into this user's graph and cloud identity
+        // (ADR-052); mirrors the community daemon's umask-around-bind.
+        let listener = bind_uds_owner_only(&socket_path)?;
         info!(
             socket = %socket_path.display(),
             "gRPC: serving base community services + CloudSyncService on UDS"
@@ -760,6 +810,82 @@ mod tests {
             parsed.is_err(),
             "release builds must reject --grpc-addr: TCP gRPC has no socket-permission boundary (ADR-052)"
         );
+    }
+
+    // The bind must produce a 0o600 socket with no ambient-umask window. Force a
+    // permissive umask first, so a plain bind would have left it group/other-
+    // reachable — the helper's umask-around-bind must still yield 0o600.
+    #[tokio::test]
+    async fn bind_uds_owner_only_is_born_0o600_under_permissive_umask() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("pro.sock");
+        // SAFETY: umask(2) is a plain libc call; single-threaded test setup.
+        let prev = unsafe { libc::umask(0o000) };
+        let listener = bind_uds_owner_only(&sock).unwrap();
+        // The helper must restore the ambient umask it narrowed — otherwise a
+        // leaked 0o177 would silently harden every later file creation in the
+        // process. Observe it without changing it (read-then-restore).
+        let observed = unsafe { libc::umask(prev) };
+        assert_eq!(
+            observed, 0o000,
+            "bind_uds_owner_only must restore the ambient umask it narrowed"
+        );
+        assert_eq!(
+            mode_of(&sock),
+            0o600,
+            "UDS must be owner-only even when bound under a permissive umask"
+        );
+        drop(listener);
+    }
+
+    // https is always accepted. http is a localhost-dev-harness affordance only,
+    // gated to debug builds exactly like the dev TCP listener — cfg-split so the
+    // invariant is asserted in BOTH profiles.
+    #[test]
+    fn supabase_url_https_is_always_accepted() {
+        assert!(validate_supabase_url_scheme("https://x.supabase.co").is_ok());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn supabase_url_http_is_accepted_in_debug_builds() {
+        assert!(
+            validate_supabase_url_scheme("http://localhost:54321").is_ok(),
+            "debug builds allow http:// for the localhost dev harness"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn supabase_url_http_is_rejected_in_release_builds() {
+        assert!(
+            validate_supabase_url_scheme("http://localhost:54321").is_err(),
+            "release builds must reject non-https supabase_url: TLS is the only transit protection (T11)"
+        );
+    }
+
+    #[test]
+    fn supabase_url_unknown_scheme_is_always_rejected() {
+        assert!(validate_supabase_url_scheme("ftp://x").is_err());
+        assert!(validate_supabase_url_scheme("x.supabase.co").is_err());
+    }
+
+    // Profile-independent coverage of the pure scheme decision, so the
+    // release-critical invariant "http is rejected when allow_http=false" is
+    // asserted under the default (debug) `cargo test`, not only `--release`.
+    #[test]
+    fn check_supabase_url_scheme_release_semantics() {
+        // allow_http = false models a release build.
+        assert!(check_supabase_url_scheme("https://x.supabase.co", false).is_ok());
+        assert!(
+            check_supabase_url_scheme("http://localhost:54321", false).is_err(),
+            "release must reject http:// — TLS is the only transit protection"
+        );
+        // allow_http = true models a debug build.
+        assert!(check_supabase_url_scheme("http://localhost:54321", true).is_ok());
+        // Non-http(s) schemes are rejected in both modes.
+        assert!(check_supabase_url_scheme("ftp://x", true).is_err());
+        assert!(check_supabase_url_scheme("wss://x", false).is_err());
     }
 
     #[test]

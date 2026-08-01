@@ -55,6 +55,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
+# umask(2) around the UDS bind so the socket is born 0o600, with no window at the
+# ambient umask (ADR-052). Mirrors the community daemon's bind_uds_owner_only.
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
