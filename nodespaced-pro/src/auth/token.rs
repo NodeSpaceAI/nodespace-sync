@@ -177,7 +177,7 @@ mod tests {
 
     #[tokio::test]
     async fn clear_if_unchanged_preserves_a_token_set_during_the_refresh() {
-        // The sync#329 race: a dead-token refresh escalates to ReauthRequired
+        // The token-refresh-vs-sign-in race: a dead-token refresh escalates to ReauthRequired
         // while an interactive OAuth sign-in `set`s a fresh token mid-flight.
         // Clearing must key on the dead token so the fresh sign-in survives.
         let store = TokenStore::new();

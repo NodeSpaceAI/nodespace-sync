@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live concurrent-edit LWW round-trip (#189).
+# Live concurrent-edit LWW round-trip.
 #
 # Two headless `nodespaced-pro` daemons (two devices of one Supabase user, shared
 # collection). They create one shared node, then BOTH edit it; the `conflict_lww_check`

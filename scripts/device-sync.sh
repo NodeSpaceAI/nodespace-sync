@@ -9,7 +9,7 @@
 # same time or hours apart — the reconnect replay catches up.
 #
 # REAL auth path (no fake JWT injection): the app's sign-in pill → daemon
-# InitiateOAuth → the DEPLOYED auth Worker **https://pro.nodespace.ai** (#21, the
+# InitiateOAuth → the DEPLOYED auth Worker **https://pro.nodespace.ai** (the
 # release app's default DEFAULT_WORKER_URL) → Supabase Auth (PKCE password grant)
 # → JWT + refresh → daemon → sync. ✅ The pro.nodespace.ai PKCE round-trip
 # (authorize → token → refresh) is live-verified (2026-06-10).
@@ -129,7 +129,7 @@ rm -rf "/tmp/ns-$USER_ID" "$SOCK"
 # Fresh local app+daemon state so the device re-pulls cleanly from cloud (avoids
 # an empty DB booting with a stale sync cursor — the two-window-demo wipe fix).
 rm -rf "$APP_DB" "$HOME/.nodespace/sync-state-$USER_ID.json"
-# #154: by default also drop the persisted Pro session for a clean run. Set
+# By default also drop the persisted Pro session for a clean run. Set
 # KEEP_SESSION=1 to preserve it and exercise the resume-without-re-login path
 # across runs (the daemon refreshes the saved token at boot — no pill).
 if [ "${KEEP_SESSION:-0}" = "1" ]; then

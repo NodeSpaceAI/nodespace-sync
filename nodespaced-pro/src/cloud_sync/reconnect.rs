@@ -223,7 +223,7 @@ pub async fn run_reconnect_replay(
                     halted = true;
                     break;
                 }
-                // Incremental resume checkpoint (issue #339): persist the node cursor
+                // Incremental resume checkpoint: persist the node cursor
                 // after each fully-applied page so an interrupted large initial sync
                 // resumes from here instead of restarting the whole replay. Only when
                 // the page advanced the watermark, to skip redundant saves. The
@@ -265,7 +265,7 @@ pub async fn run_reconnect_replay(
             {
                 Ok((rel_applies, rel_max)) => {
                     let rn = rel_applies.len();
-                    // Cold-sweep fast path (#345): on a from-scratch sweep
+                    // Cold-sweep fast path: on a from-scratch sweep
                     // (`rel_cursor == None`) every parent is fresh, so the has_child
                     // bulk applies in ONE transaction instead of one create_parent_edge
                     // per edge (the dominant cost once the node apply is batched). Only
@@ -1009,7 +1009,7 @@ mod tests {
         assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(77));
     }
 
-    /// The incremental resume checkpoint (issue #339) durably persists the node cursor
+    /// The incremental resume checkpoint durably persists the node cursor
     /// mid-replay (survives a reload = a crash-resume point) and is monotonic — a
     /// duplicate/out-of-order lower checkpoint can't rewind it.
     #[tokio::test]

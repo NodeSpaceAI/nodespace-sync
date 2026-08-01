@@ -418,9 +418,9 @@ pub fn cold_rel_cursor_advance(outcome: &ColdRelSweep, rel_max: Option<u64>) -> 
     }
 }
 
-/// Cold-sweep batched relationship apply (#345). On a from-scratch reconnect sweep
+/// Cold-sweep batched relationship apply. On a from-scratch reconnect sweep
 /// (`rel_cursor == None`) every parent is fresh, so the edge bulk — the dominant cost
-/// of a large cold pull once the node apply is batched (#338) — is applied in a couple
+/// of a large cold pull once the node apply is batched — is applied in a couple
 /// of transactions instead of one write per edge:
 /// - `has_child` (with an explicit sibling `order`) → `bulk_create_has_child_edges`;
 /// - `member_of` → the store's `bulk_add_to_collections`.

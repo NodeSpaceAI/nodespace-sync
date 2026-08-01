@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Offline pull-before-push convergence (#189) — proves the #191 apply LWW gate.
+# Offline pull-before-push convergence — proves the apply LWW gate.
 #
 # Scenario: A + B share a node. B goes OFFLINE and edits it (simulated by a direct
 # sqlite write to B's local DB while its daemon is down — same version, OLDER
 # timestamp). A edits the same node online (cloud, NEWER timestamp). B reconnects.
 # Both land at the same version (a TIE), so the OLD gate (`local.version >= cloud`)
 # skipped the pull forever and B stayed stranded on its losing content. With the
-# #191 LWW-by-modified_at tie-break, B's reconnect pull applies A's newer edit and
+# LWW-by-modified_at tie-break, B's reconnect pull applies A's newer edit and
 # CONVERGES.
 #
 #   bash scripts/conflict-offline-check.sh
@@ -87,7 +87,7 @@ PB=$(start_b)
 echo "✓ B back online ($PB); waiting 45s for reconnect replay + apply…"
 sleep 45
 
-# 7. Assert B converged to A's edit (only happens with the #191 tie-break).
+# 7. Assert B converged to A's edit (only happens with the LWW tie-break).
 B_CONTENT=$(NS_SOCK="$SOCK_B" NS_OP=read NS_NODE_ID="$ID" NS_DATE="$DATE" probe | sed -n 's/^CONTENT=//p')
 echo "════════════ OFFLINE A-NEWER CONVERGENCE (node $ID) ════════════"
 echo "B local content after reconnect: ${B_CONTENT:-<empty>}"
@@ -96,12 +96,12 @@ if [ "$B_CONTENT" != "edited-by-A-online-newer" ]; then
   echo "❌ FAIL — B stranded on '${B_CONTENT}' (divergence: the version-tie gate skipped A's newer edit)"
   exit 1
 fi
-echo "✅ PASS — B converged to A's newer edit (offline pull-before-push, #191 gate)"
+echo "✅ PASS — B converged to A's newer edit (offline pull-before-push, LWW gate)"
 
-# Loser-preservation (core#1303): B's superseded offline edit must be captured in
+# Loser-preservation: B's superseded offline edit must be captured in
 # B's local-only recovery log, not silently dropped.
 REC="$HOME/.nodespace/recovered-items-co-b.jsonl"
-echo "──────────── RECOVERED ITEMS (core#1303 population) ────────────"
+echo "──────────── RECOVERED ITEMS (loser-preservation population) ────────────"
 if [ -s "$REC" ] && grep -q 'B-offline-edit' "$REC"; then
   echo "✅ PASS — B's superseded edit preserved in $REC:"
   grep 'B-offline-edit' "$REC" | tail -1

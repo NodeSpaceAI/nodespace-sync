@@ -1,4 +1,4 @@
--- M6 / nodespace-sync#148 — end-to-end two-user RBAC lifecycle.
+-- M6 — end-to-end two-user RBAC lifecycle.
 --
 -- Proves the whole team-membership epic in one non-destructive BEGIN..ROLLBACK:
 -- an admin restricts a collection, invites a second user by email, the user

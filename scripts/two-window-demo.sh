@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-window NodeSpace Pro demo on Supabase (M3 / #75).
+# Two-window NodeSpace Pro demo on Supabase (M3).
 #
 # Launches two `nodespaced-pro` daemons (two devices of the same Supabase user
 # sharing the collection) and two NodeSpace desktop windows, each pointed at its

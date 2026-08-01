@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────────────
-# Build a SHAREABLE NodeSpace **Pro** .dmg (#156) — an installable bundle a
+# Build a SHAREABLE NodeSpace **Pro** .dmg — an installable bundle a
 # teammate can run on another Mac without a toolchain, for thorough multi-device
 # testing of team sync.
 #
@@ -8,7 +8,7 @@
 # Mac → runs on Apple-Silicon test devices).
 #
 # Pass UNIVERSAL=1 to build a single UNIVERSAL artifact that runs NATIVELY on both
-# Apple Silicon and Intel (#159). That cross-compiles every bundled daemon — which
+# Apple Silicon and Intel. That cross-compiles every bundled daemon — which
 # link llama.cpp via the nlp-engine — for BOTH aarch64 and x86_64 from this host
 # (CMAKE_OSX_ARCHITECTURES drives the C/C++ leg), stages both arch sidecars, and
 # runs `tauri build --target universal-apple-darwin` so the app binary is lipo'd.
@@ -31,7 +31,7 @@
 #
 # Prereqs: repo at ~/nodespace/{sync,core} (or set NODESPACE_ROOT), ~/nodespace/.env
 # with SUPABASE_ACCESS_TOKEN (to read the publishable anon key), Rust + bun. Requires
-# the core change from #156 (tauri.pro.conf.json + daemon_setup Pro path).
+# the core Pro build path (tauri.pro.conf.json + daemon_setup Pro path).
 #
 # Usage:  bash scripts/build-pro-dmg.sh              # host-arch build (fast)
 #         UNIVERSAL=1 bash scripts/build-pro-dmg.sh  # universal (arm64 + x86_64)
@@ -128,7 +128,7 @@ else
   # where the committed x86_64 stubs are 0-byte — use UNIVERSAL=1 to build them).
   for s in nodespaced nodespace; do
     f="$SIDE_DIR/$s-$TRIPLE"
-    [ -s "$f" ] || { echo "missing/empty sidecar $f — build it for $TRIPLE first (UNIVERSAL=1 or see #159)"; exit 1; }
+    [ -s "$f" ] || { echo "missing/empty sidecar $f — build it for $TRIPLE first (UNIVERSAL=1 for a universal build)"; exit 1; }
   done
 fi
 

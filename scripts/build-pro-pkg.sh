@@ -1,7 +1,7 @@
 #!/bin/bash
 # build-pro-pkg.sh — build a (signed + notarized) macOS .pkg installer for
 # NodeSpace **Pro**, mirroring the community installer from nodespace-core's
-# scripts/build-pkg.sh (#210). Produces a flat package that installs:
+# scripts/build-pkg.sh. Produces a flat package that installs:
 #
 #   /usr/local/bin/nodespace                       (CLI)
 #   /usr/local/bin/nodespaced-pro                  (Pro daemon)

@@ -864,7 +864,7 @@ where
                 Ok(WriteOutcome::Applied { .. }) => debug!(
                     node_id = id,
                     new_parent = parent,
-                    "supabase push: moved has_child edge to new parent (#120)"
+                    "supabase push: moved has_child edge to new parent"
                 ),
                 // NotApplied = the new-parent edge was RLS-rejected (42501) or an OCC
                 // miss — 0 rows written. Under open-default moving a node
@@ -1256,7 +1256,7 @@ mod tests {
     /// into cloud sync) the live consumer must publish NOTHING — no bytes leave
     /// the device — and flipping the gate lets the very next event through.
     /// Mirrors the sweep-gate test's stand-in cloud: a TCP listener that flags
-    /// any connection. Pins the round-1 consent-bypass finding (sync#321).
+    /// any connection. Pins the round-1 consent-bypass finding.
     #[tokio::test]
     async fn consent_gate_withholds_live_pushes_until_enabled() {
         use std::sync::atomic::{AtomicBool, Ordering};

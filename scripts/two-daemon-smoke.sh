@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-daemon propagation smoke on Supabase (M3 / #75, headless precursor to the
+# Two-daemon propagation smoke on Supabase (M3, headless precursor to the
 # two-window UI demo). Launches two real `nodespaced-pro` daemons — two devices of
 # the same Supabase user sharing the collection — and asserts an edit on A
 # round-trips to B through Supabase (Realtime + PostgREST).

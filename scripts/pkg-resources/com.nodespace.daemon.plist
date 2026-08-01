@@ -3,7 +3,7 @@
     "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Same label as the community daemon (#210): a Pro .pkg replaces the
+    <!-- Same label as the community daemon: a Pro .pkg replaces the
          community service under this label rather than running a second daemon
          that would fight for the SQLite lock (ADR-031: one daemon owns the DB;
          the GUI + CLI connect to it over the socket). -->
