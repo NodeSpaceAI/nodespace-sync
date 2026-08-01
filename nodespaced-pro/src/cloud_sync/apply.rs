@@ -163,6 +163,10 @@ impl ApplySupabase for DaemonApply {
             // Steady-state apply: log-and-continue on failure rather than tearing
             // down the long-running subscription.
             let seq = change.sync_seq();
+            // Capture the pulled node's identity before `change` is moved — a
+            // successful upsert must be recorded synced so the push sweep doesn't
+            // re-upload it (#332 non-convergence). `None` for edges/deletes.
+            let synced_node = change.synced_node();
             let applied = apply_change(&ns, &pending_edges, &order_cache, change)
                 .await
                 .is_ok();
@@ -172,8 +176,16 @@ impl ApplySupabase for DaemonApply {
             // persisting per change would thrash the state file under bursts — the
             // reconnect path flushes it.
             if applied {
+                let mut st = sync_state.lock().await;
                 if let Some(s) = seq {
-                    sync_state.lock().await.set_sync_cursor(s);
+                    st.set_sync_cursor(s);
+                }
+                // Record the pulled node synced at its cloud version. `mark_synced`
+                // is monotonic, so a later local edit (local_v > cloud_v) still reads
+                // as unsynced and is pushed — this only suppresses re-pushing an
+                // unchanged pulled node, never a genuine local change.
+                if let Some((id, cloud_v)) = synced_node {
+                    st.mark_synced(&id, cloud_v);
                 }
             }
             Ok(())
