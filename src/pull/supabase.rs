@@ -158,6 +158,25 @@ impl RemoteApply {
             _ => None,
         }
     }
+
+    /// The `(id, cloud_version)` to record as synced once this change durably
+    /// applies — `Some` only for a live (non-tombstone) node upsert.
+    ///
+    /// Recording it (`SyncStateManager::mark_synced`) is what stops the push sweep
+    /// from re-uploading a just-pulled node: `find_unsynced_nodes` treats any node
+    /// absent from the sync state as `synced_v = 0`, so without this every pulled
+    /// node reads as unsynced and the sweep re-pushes the whole tenant on every
+    /// reconnect (a push that only ever lands "already present" — wasted egress that
+    /// competes with foreground writes on the shared DB connection). A tombstone
+    /// upsert / delete is excluded: the node is being removed, not synced.
+    pub fn synced_node(&self) -> Option<(String, u64)> {
+        match self {
+            RemoteApply::NodeUpsert { node } if !node.is_deleted => {
+                Some((node.id.clone(), node.version.max(0) as u64))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Map a raw `postgres_changes` row to a Core-shaped [`RemoteApply`].
@@ -426,6 +445,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(apply.sync_seq(), None);
+    }
+
+    #[test]
+    fn synced_node_reports_live_upserts_only() {
+        // A live node upsert carries (id, cloud_version) to record synced so the
+        // push sweep won't re-upload a just-pulled node (#332 convergence).
+        let live = map_change(&node_change(
+            "INSERT",
+            json!({ "id": "n1", "node_type": "text", "version": 7, "sync_seq": 3 }),
+            Value::Null,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(live.synced_node(), Some(("n1".to_string(), 7)));
+
+        // A tombstone upsert is a delete-in-flight, not a sync — excluded so the
+        // node isn't recorded synced while it's being removed.
+        let tombstone = map_change(&node_change(
+            "UPDATE",
+            json!({ "id": "n2", "node_type": "text", "version": 5, "is_deleted": true }),
+            Value::Null,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(tombstone.synced_node(), None);
+
+        // A hard delete carries nothing to sync — excluded.
+        let del = map_change(&node_change("DELETE", Value::Null, json!({ "id": "n3" })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(del.synced_node(), None);
     }
 
     #[test]

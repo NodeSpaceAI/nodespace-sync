@@ -214,6 +214,25 @@ pub async fn run_reconnect_replay(
                     applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
                 }
                 applied_count += outcome.applied_count;
+                // Record every pulled node in this page's APPLIED prefix as synced at
+                // its cloud version, so the steady-state push sweep converges instead
+                // of re-uploading the whole tenant on every reconnect (#332). Keyed on
+                // `sync_seq <= outcome.applied_up_to` so a halted page marks only the
+                // rows that actually landed. One lock per page (not per node).
+                // `mark_synced` is monotonic — a later local edit still reads unsynced
+                // and is pushed, so this never suppresses a genuine local change.
+                if let Some(page_max) = outcome.applied_up_to {
+                    let mut st = sync_state.lock().await;
+                    for change in page {
+                        if let (Some((id, cloud_v)), Some(seq)) =
+                            (change.synced_node(), change.sync_seq())
+                        {
+                            if seq <= page_max {
+                                st.mark_synced(&id, cloud_v);
+                            }
+                        }
+                    }
+                }
                 let _ = progress_tx.send(format!(
                     "{}/{} nodes",
                     with_commas(applied_count),
