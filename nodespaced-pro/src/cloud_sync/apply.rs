@@ -1094,6 +1094,30 @@ fn is_already_exists_error(e: &NodeServiceError) -> bool {
 /// the rejection to a typed error variant, key on that variant instead.
 const MEMBER_OF_NOT_ROOT_MARKER: &str = "member_of_not_root";
 
+/// Substring the local store embeds when it refuses a `member_of` edge because
+/// filing it would make a collection a descendant of itself (collection-hierarchy
+/// cycle guard). The store keeps `collection_cycle` as a stable sentinel in the
+/// error text — its own tests assert on it — and the rejection surfaces through
+/// `NodeService::create_relationship` wrapped in `NodeServiceError::CollectionCycle`,
+/// whose `Display` carries the substring. Like the root-only rejection it recurs
+/// identically on every retry (the offending edge, against fixed local hierarchy
+/// state, closes the same cycle every time), so holding the cursor for it would
+/// wedge — it must be classified permanent and skipped.
+///
+/// Skipping is a conflict-resolution decision, not a pure validation no-op: a true
+/// cycle only reaches the cloud when two devices concurrently wrote the opposing
+/// edges (`A member_of B` on one, `B member_of A` on the other — a single device
+/// can't emit a cyclic pair, since core forbids the intermediate). Dropping the
+/// losing edge to keep the local hierarchy acyclic is the correct resolution of
+/// that conflict, and mirrors the drop-over-wedge tradeoff the root-only marker
+/// already makes. If the store ever promotes this to a typed error, key on the
+/// `NodeServiceError::CollectionCycle` variant instead of this string.
+///
+/// Scope: this guards the per-row incremental apply path (`create_relationship`).
+/// The cold-sweep bulk path (`bulk_add_to_collections`) does not run the cycle
+/// guard at all — that pre-existing store-side gap is tracked separately.
+const COLLECTION_CYCLE_MARKER: &str = "collection_cycle";
+
 /// Whether a `create_relationship` apply failure is a PERMANENT, deterministic
 /// validation rejection rather than a transient failure that may succeed later.
 ///
@@ -1108,12 +1132,15 @@ const MEMBER_OF_NOT_ROOT_MARKER: &str = "member_of_not_root";
 ///
 /// Unknown errors default to TRANSIENT (returns `false`): never silently drop an
 /// edge that might still land. Only errors positively identified as deterministic
-/// validation rejections are classified permanent. The root-only membership rule is
-/// the one such rejection today; a "target must be a collection" mismatch is
+/// validation rejections are classified permanent. Two rejections qualify today:
+/// the root-only membership rule (`member_of_not_root`) and the collection-hierarchy
+/// cycle guard (`collection_cycle`) — both are fixed by the data's shape and so recur
+/// identically on every retry. A "target must be a collection" mismatch is
 /// deliberately NOT treated as permanent, because a not-yet-synced target node can
 /// still arrive (or change type) on a later page.
 fn is_permanent_relationship_rejection(error_message: &str) -> bool {
     error_message.contains(MEMBER_OF_NOT_ROOT_MARKER)
+        || error_message.contains(COLLECTION_CYCLE_MARKER)
 }
 
 /// True when the error means "the row this update targeted does not exist" —
@@ -1704,6 +1731,15 @@ mod tests {
             "the root-only membership rejection must classify as permanent"
         );
 
+        // Collection-hierarchy cycle rejection — the second deterministic rejection.
+        // The hierarchy shape is fixed, so the reverse edge is refused on every retry.
+        let cycle = "Collection hierarchy cycle detected: collection_cycle: 'B' is \
+             already a descendant of 'A', so making it the parent would create a cycle";
+        assert!(
+            is_permanent_relationship_rejection(cycle),
+            "the collection-hierarchy cycle rejection must classify as permanent"
+        );
+
         // Everything else must default to transient — it may still apply on a later
         // pass, so the cursor must be held rather than skipping the edge.
         assert!(!is_permanent_relationship_rejection(
@@ -1805,6 +1841,88 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the skipped edge must not appear in the collection membership"
+        );
+    }
+
+    /// A `member_of` edge whose two endpoints are collections already related the
+    /// other way round would make a collection a descendant of itself. The local
+    /// store's cycle guard refuses it deterministically — the hierarchy shape is
+    /// fixed, so it recurs on every retry. The apply must SKIP it (return `Ok(true)`
+    /// so the reconnect loop advances its cursor) rather than defer forever and wedge
+    /// incremental sync, and the offending reverse edge must not land.
+    #[tokio::test]
+    async fn apply_member_of_skips_cyclic_edge_and_advances() {
+        use nodespace_sync::pull::supabase::SupabaseRelationship;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+
+        // Two collections with A already a member of B. Filing B member_of A would
+        // make B a descendant of itself → the store's cycle guard refuses it.
+        ns.create_node(Node::new_with_id(
+            "coll_a".into(),
+            "collection".into(),
+            "A".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "coll_b".into(),
+            "collection".into(),
+            "B".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship("coll_a", "member_of", "coll_b", serde_json::json!({}))
+            .await
+            .expect("A member_of B is a valid first edge");
+
+        // cloud: the cycle-forming reverse edge B member_of A.
+        let rel: Box<SupabaseRelationship> = Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "e_cycle",
+                "in_node": "coll_a",
+                "out_node": "coll_b",
+                "relationship_type": "member_of",
+            }))
+            .unwrap(),
+        );
+        let applied = apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelUpsert { rel },
+        )
+        .await
+        .unwrap();
+        assert!(
+            applied,
+            "a permanently-rejected cyclic member_of edge is skipped and the cursor advances (Ok(true)), not deferred forever"
+        );
+        // The reverse edge was refused — coll_a holds only its original A→B membership,
+        // never a B→A member.
+        assert!(
+            ns.get_related_nodes("coll_a", "member_of", "in")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the cyclic reverse edge must not appear as a member of coll_a"
         );
     }
 
