@@ -272,7 +272,7 @@ pub async fn ensure_identity_bound(
             info!(
                 new_uid = %uid,
                 "identity bind: signed-in uid differs from the cached binding — \
-                 re-evaluating identity for the new user (#248)"
+                 re-evaluating identity for the new user"
             );
             st.clear_bound_person_id();
             if let Err(e) = st.save() {
@@ -308,7 +308,7 @@ pub async fn ensure_identity_bound(
         Some(seed) => stamp_profile_onto_person(ns, &seed, jwt).await,
         None => match create_person_from_profile(ns, jwt).await {
             Some(created) => {
-                info!(person_node_id = %created.id, "identity bind: created PersonNode from OAuth profile for a new user (#248)");
+                info!(person_node_id = %created.id, "identity bind: created PersonNode from OAuth profile for a new user");
                 created
             }
             None => {
@@ -388,7 +388,7 @@ pub async fn ensure_identity_bound(
         // Success, or a person_node_id unique-violation = this person already bound
         // (idempotent — e.g. a prior reconnect inserted it before persisting state).
         mark_person_bound(ns, &person, sync_state, &uid).await;
-        info!(person_node_id = %person.id, "identity bound to Supabase uid (#125)");
+        info!(person_node_id = %person.id, "identity bound to Supabase uid");
     } else if dup && body.contains("supabase_uid") {
         // This Supabase account is already bound to a DIFFERENT person_node_id — a
         // cross-device seed conflict (each install seeds its own random local
@@ -420,7 +420,7 @@ pub async fn ensure_identity_bound(
             Ok(()) => info!(
                 adopted = %bound_id,
                 retired_seed = %person.id,
-                "identity bind: adopted the cloud-bound PersonNode as this device's identity (#199 1a)"
+                "identity bind: adopted the cloud-bound PersonNode as this device's identity"
             ),
             Err(e) => warn!(error = %e, "identity bind: adopting cloud person failed — will retry"),
         }
@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(
             sync_state.lock().await.bound_uid(),
             Some("uid-michael"),
-            "adoption records the uid the person was bound for (#248 re-eval key)"
+            "adoption records the uid the person was bound for (the identity re-evaluation key)"
         );
         // Adopted node carries auth_status: "bound", and no "local" person lingers.
         assert_eq!(

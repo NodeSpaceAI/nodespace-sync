@@ -875,7 +875,7 @@ impl PushSweepContext {
         }
         info!(
             count = unsynced.len(),
-            skipped_poisoned, "unsynced push sweep: pushing cloud-missing nodes (#212)"
+            skipped_poisoned, "unsynced push sweep: pushing cloud-missing nodes"
         );
 
         // Push nodes first so the edges below find their endpoints present.
@@ -887,7 +887,7 @@ impl PushSweepContext {
         // classification, echo, idempotency, member_of) stays unchanged — this only
         // overlaps the waits, it does not merge the writes. Aggregation stays
         // sequential (order-independent counters), and cancellation is checked between
-        // pages. (A true multi-row insert is a further optimization — see #343.)
+        // pages. (A true multi-row insert is a further optimization.)
         let mut pushed = 0;
         let mut already_present = 0;
         let mut rls_rejected = 0;
@@ -1023,7 +1023,7 @@ impl PushSweepContext {
 
         info!(
             pushed,
-            already_present, rls_rejected, edges, "unsynced push sweep: complete (#212)"
+            already_present, rls_rejected, edges, "unsynced push sweep: complete"
         );
         Ok(())
     }

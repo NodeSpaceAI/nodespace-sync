@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Delete-vs-concurrent-edit conflict (#193) — deterministic repro.
+# Delete-vs-concurrent-edit conflict — deterministic repro.
 #
 # Bug: under rapid/concurrent two-window editing a node DELETE can be dropped and
 # the node survives on the peer. The push-side delete is already delete-wins
@@ -19,7 +19,7 @@
 # A delete is intentional and should win: after the fix (delete-vs-edit
 # resolution — tombstone / delete-wins on apply) N must be GONE on B. This script
 # asserts that CORRECT post-fix behavior, so it currently FAILS — it is the red
-# regression test for #193, pending the delete-semantics decision.
+# regression test, pending the delete-semantics decision.
 #
 #   bash scripts/conflict-delete-check.sh
 set -uo pipefail
@@ -104,7 +104,7 @@ echo "════════════ DELETE vs CONCURRENT EDIT (node $ID) 
 echo "B local content after reconnect: ${B_CONTENT:-<gone>}"
 echo "═════════════════════════════════════════════════════════════"
 if [ -n "$B_CONTENT" ]; then
-  echo "❌ BUG REPRODUCED (#193) — A's delete was dropped; node survives on B as '${B_CONTENT}'."
+  echo "❌ BUG REPRODUCED — A's delete was dropped; node survives on B as '${B_CONTENT}'."
   echo "   Expected (post delete-vs-edit fix): the node is removed on B (delete wins)."
   exit 1
 fi

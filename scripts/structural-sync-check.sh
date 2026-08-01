@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Structural-sync diagnostic (epic #162 / S1 #163). Two headless `nodespaced-pro`
+# Structural-sync diagnostic. Two headless `nodespaced-pro`
 # daemons (two devices of the same Supabase user, shared collection) + the
 # `structural_sync_check` example, which drives parent/child + ordering + reparent
 # + reorder + outdent on A and asserts the graph structure round-trips to B.
