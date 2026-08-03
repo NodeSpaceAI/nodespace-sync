@@ -9,8 +9,8 @@
 //! the test suite never touches the real keychain (no prompts, no leftover items)
 //! and stays parallel-safe (no process-global state).
 //!
-//! Dev-tooling secrets that are not tenant-scoped (e.g. the Supabase
-//! service-role key used by `experiments/21-supabase-realtime-rust`) follow the
+//! Dev-tooling secrets that are not tenant-scoped (e.g. a Supabase
+//! service-role key used by out-of-workspace dev tooling) follow the
 //! same item shape under a fixed service name (`nodespace.dev-tools`) instead of
 //! `nodespace.<tenant_schema>`, so they never collide with a real session's
 //! refresh token. Those consumers build outside this crate/workspace, so they

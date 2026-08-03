@@ -19,9 +19,3 @@
 # `surreal sql` REPL history (written to cwd by default; can balloon when piping
 # large payloads through the CLI). Safe to delete anytime.
 history.txt
-
-# Experiment harness dependencies and outputs
-experiments/*/harness/node_modules/
-experiments/*/transcripts/
-experiments/*/Cargo.lock
-experiments/*/target/
