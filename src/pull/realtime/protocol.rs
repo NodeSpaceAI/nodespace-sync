@@ -1,7 +1,6 @@
 //! Phoenix-channels wire protocol for Supabase Realtime.
 //!
-//! Pure (no I/O) message construction + decoding, ported from
-//! `experiments/21-supabase-realtime-rust`. The connection runner in
+//! Pure (no I/O) message construction + decoding. The connection runner in
 //! [`super`] drives these over a websocket. Keeping the protocol pure
 //! makes the encode/decode logic unit-testable without a live socket.
 
