@@ -192,12 +192,6 @@ pub async fn run_reconnect_replay(
             let pending_edges = Arc::new(Mutex::new(Vec::new()));
             let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
             let n = applies.len();
-            // Coalesce the per-node domain events from this replay into a single
-            // flush. `begin_batch_emit` buffers events per node (last-write-wins) and
-            // broadcasts them when the guard drops, so the desktop app renders the
-            // caught-up set in one burst. The batched apply below writes through this
-            // SAME guard — it must not open its own (nesting is unsupported).
-            let node_batch = ns.begin_batch_emit();
             let mut applied_count = 0usize;
             // Apply in pages — one `bulk_create`/`bulk_update` transaction per page,
             // instead of one autocommit write (one fsync) per row. The per-row fsync
@@ -208,8 +202,21 @@ pub async fn run_reconnect_replay(
             // applied prefix and stops (the rest re-pulls next reconnect).
             for page in applies.chunks(APPLY_PAGE_SIZE) {
                 let before = applied_up_to;
+                // Coalesce THIS page's domain events into a single flush, scoped to
+                // the page rather than the whole replay. `begin_batch_emit` buffers
+                // events (last-write-wins per node) until the guard drops, so the app
+                // renders the page as one burst; the batched apply writes through this
+                // guard and must not open its own (nesting is unsupported). The buffer
+                // is process-wide, so it also captures a concurrent FOREGROUND write's
+                // event — held across the whole tens-of-thousands-of-rows replay, a
+                // user's live edit would not render until sync finished. Scoping it to
+                // one page bounds that delay to a single page's apply, and it is
+                // dropped explicitly (before the inter-page yield) so those events —
+                // the page's and any captured foreground edit's — flush promptly.
+                let page_batch = ns.begin_batch_emit();
                 let outcome =
                     apply_node_upserts_batched(ns, &pending_edges, &order_cache, page).await;
+                drop(page_batch);
                 if let Some(s) = outcome.applied_up_to {
                     applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
                 }
@@ -253,11 +260,16 @@ pub async fn run_reconnect_replay(
                         checkpoint_node_cursor(sync_state, s).await;
                     }
                 }
+                // Yield between page transactions so a foreground gRPC write waiting on
+                // the single shared DB connection is scheduled in the gap, instead of
+                // the replay immediately taking the connection for the next page. With
+                // the per-page event scope above, this keeps local-first writes
+                // responsive during a large catch-up rather than starved behind it.
+                tokio::task::yield_now().await;
             }
-            // Flush the node-replay burst before the (networked) relationship sweep so
-            // the caught-up nodes render promptly as one batch rather than waiting on
-            // the edge fetch.
-            drop(node_batch);
+            // The node-replay events already flushed per page above, so the caught-up
+            // nodes render progressively — and promptly — rather than waiting on the
+            // (networked) relationship sweep below.
             // Relationship reconciliation sweep (T10). The node replay above
             // only restores node CONTENT via NodeUpsert — it never recreates the
             // `has_child` EDGE. An edge dropped on the live Realtime channel is
