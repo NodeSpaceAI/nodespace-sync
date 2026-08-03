@@ -56,6 +56,15 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 /// half-open-socket guard (sends succeed into the void, `read` blocks forever).
 const MAX_MISSED_HEARTBEATS: u32 = 2;
 
+/// How many times a single channel's `phx_join` may be rejected before we give up
+/// and tear the whole socket down. A rejection right after a token rotation is
+/// often transient (the server hasn't propagated the new identity yet), so we
+/// re-join the channel on the still-open socket — keeping every other channel's
+/// subscription alive — rather than reconnecting on the first refusal. Each retry
+/// is paced by the server's reply round-trip, so this is a bounded grace window,
+/// not a busy loop; after it, a full reconnect is the backstop.
+const MAX_JOIN_ATTEMPTS: u32 = 5;
+
 /// Configuration for a [`RealtimeClient`].
 #[derive(Debug, Clone)]
 pub struct RealtimeConfig {
@@ -147,6 +156,10 @@ struct Channel {
     /// shutdown. Drives the (re-)join once the channel is idle (`Left`, no
     /// pending leave).
     wants_join: bool,
+    /// Consecutive `phx_join` rejections for this channel since its last confirmed
+    /// join. Reset to 0 on a successful join; drives the bounded retry-with-grace
+    /// before a rejection escalates to a full reconnect (see [`MAX_JOIN_ATTEMPTS`]).
+    join_attempts: u32,
 }
 
 impl Channel {
@@ -158,6 +171,7 @@ impl Channel {
             join_ref: None,
             leave_ref: None,
             wants_join: true,
+            join_attempts: 0,
         }
     }
 }
@@ -437,9 +451,11 @@ impl RealtimeClient {
     ///   gone) flips the channel back to `Left` and clears its join ref, so the
     ///   post-`select!` join drive can re-join it with the fresh token;
     /// - a **join** reply either confirms the channel (`Joined`) — signalling
-    ///   `established` once *all* channels are joined — or, on error, forces a
-    ///   reconnect+re-join, since a rejected join would otherwise leave that table
-    ///   silently unsubscribed for the life of the connection (no rows, no signal).
+    ///   `established` once *all* channels are joined — or, on error, re-joins the
+    ///   channel on the live socket up to [`MAX_JOIN_ATTEMPTS`] times (a rejection
+    ///   just after a token rotation is usually transient) before escalating to a
+    ///   full reconnect, since a permanently rejected join would otherwise leave
+    ///   that table silently unsubscribed for the life of the connection.
     ///
     /// Note: a `Change` is forwarded to `tx` unconditionally, independent of any
     /// channel's join state, so broadcasts keep flowing throughout a rotation.
@@ -481,6 +497,10 @@ impl RealtimeClient {
                     ch.leave_ref = None;
                     ch.join_ref = None;
                     ch.state = JoinState::Left;
+                    // A completed leave begins a fresh join lifecycle (typically a
+                    // token rotation), so the re-join under the new identity gets a
+                    // full grace window rather than inheriting a stale rejection count.
+                    ch.join_attempts = 0;
                     debug!(topic = %ch.topic, "realtime: channel leave acknowledged");
                     return Step::Continue;
                 }
@@ -493,6 +513,7 @@ impl RealtimeClient {
                     match status {
                         ReplyStatus::Ok => {
                             state.channels[idx].state = JoinState::Joined;
+                            state.channels[idx].join_attempts = 0;
                             debug!(msg_ref = rr, topic = %state.channels[idx].topic, "realtime: channel join confirmed");
                             // Signal a real connection only once every channel is
                             // joined, so the orchestrator flips to Connected on a
@@ -506,9 +527,29 @@ impl RealtimeClient {
                             }
                         }
                         ReplyStatus::Error => {
-                            return Step::Reconnect(anyhow::anyhow!(
-                                "phx_join rejected (ref {rr}): {response}"
-                            ));
+                            let ch = &mut state.channels[idx];
+                            ch.join_attempts += 1;
+                            if ch.join_attempts >= MAX_JOIN_ATTEMPTS {
+                                return Step::Reconnect(anyhow::anyhow!(
+                                    "phx_join rejected {} times (ref {rr}): {response}",
+                                    ch.join_attempts
+                                ));
+                            }
+                            // Transient rejection (common right after a token
+                            // rotation): re-join this channel on the still-open
+                            // socket rather than tearing every channel down. Reset it
+                            // to `Left` so the post-`select!` join drive re-sends its
+                            // `phx_join`; the socket and every other channel's
+                            // subscription stay alive through the grace window.
+                            warn!(
+                                topic = %ch.topic,
+                                attempt = ch.join_attempts,
+                                max = MAX_JOIN_ATTEMPTS,
+                                "realtime: phx_join rejected — re-joining on the live socket before a full reconnect"
+                            );
+                            ch.state = JoinState::Left;
+                            ch.join_ref = None;
+                            return Step::Continue;
                         }
                     }
                 }
@@ -805,6 +846,10 @@ mod tests {
         state.channels[i].leave_ref.clone()
     }
 
+    fn attempts_of(state: &SessionState, i: usize) -> u32 {
+        state.channels[i].join_attempts
+    }
+
     /// AC 1: each channel walks Left → Joining → Joined, and a rotation returns it
     /// to Left (only after its leave is acked) → Joining → Joined again.
     #[tokio::test]
@@ -874,6 +919,116 @@ mod tests {
             .await
             .expect("re-join ch1");
         assert_eq!(state_of(&state, 1), JoinState::Joining);
+    }
+
+    /// A rejected `phx_join` re-joins the channel on the LIVE socket (Step::Continue)
+    /// for the first `MAX_JOIN_ATTEMPTS - 1` refusals — never tearing the connection —
+    /// and only escalates to a full reconnect once the grace is exhausted.
+    #[tokio::test]
+    async fn phx_join_rejection_retries_on_live_socket_then_reconnects() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+
+        // The first MAX_JOIN_ATTEMPTS-1 rejections re-join ch0 on the open socket.
+        for attempt in 1..MAX_JOIN_ATTEMPTS {
+            drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+                .await
+                .expect("(re-)join sent");
+            let r = join_ref_of(&state, 0).expect("ch0 join in flight");
+            let step = cli.on_message(&mut state, reply(&r, false), &tx).await;
+            assert!(
+                matches!(step, Step::Continue),
+                "attempt {attempt}: rejection re-joins on the live socket, not a reconnect"
+            );
+            assert_eq!(
+                state_of(&state, 0),
+                JoinState::Left,
+                "channel reset to Left so the join drive re-sends"
+            );
+            assert_eq!(attempts_of(&state, 0), attempt, "rejection counted");
+        }
+
+        // The MAX_JOIN_ATTEMPTS-th rejection exhausts the grace → full reconnect.
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .expect("final join sent");
+        let r = join_ref_of(&state, 0).unwrap();
+        let step = cli.on_message(&mut state, reply(&r, false), &tx).await;
+        assert!(
+            matches!(step, Step::Reconnect(_)),
+            "grace exhausted → full reconnect"
+        );
+    }
+
+    /// A confirmed join clears the rejection counter, so a later transient rejection
+    /// gets a fresh grace window rather than immediately reconnecting.
+    #[tokio::test]
+    async fn a_confirmed_join_resets_the_rejection_grace() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+
+        // One rejection bumps the counter.
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .expect("join sent");
+        let r = join_ref_of(&state, 0).unwrap();
+        assert!(matches!(
+            cli.on_message(&mut state, reply(&r, false), &tx).await,
+            Step::Continue
+        ));
+        assert_eq!(attempts_of(&state, 0), 1);
+
+        // A successful join resets it to 0.
+        drive_joins(&mut sink, "tenant_demo", "TOK", &mut state)
+            .await
+            .expect("re-join sent");
+        let r = join_ref_of(&state, 0).unwrap();
+        cli.on_message(&mut state, reply(&r, true), &tx).await;
+        assert_eq!(state_of(&state, 0), JoinState::Joined);
+        assert_eq!(
+            attempts_of(&state, 0),
+            0,
+            "confirmed join clears the counter"
+        );
+    }
+
+    /// A token rotation (leave → re-join under the new identity) also grants a fresh
+    /// grace window, so a stale rejection count from before the rotation doesn't
+    /// prematurely shorten the new identity's retries.
+    #[tokio::test]
+    async fn a_token_rotation_resets_the_rejection_grace() {
+        let mut sink = RecordingSink::default();
+        let mut state = SessionState::new("tenant_demo", &tables());
+        let cli = client(None);
+        let (tx, _rx) = mpsc::channel(16);
+
+        // Accrue a rejection on ch0; it re-joins (Joining) carrying attempts = 1.
+        drive_joins(&mut sink, "tenant_demo", "OLD", &mut state)
+            .await
+            .expect("join sent");
+        let r = join_ref_of(&state, 0).unwrap();
+        cli.on_message(&mut state, reply(&r, false), &tx).await;
+        drive_joins(&mut sink, "tenant_demo", "OLD", &mut state)
+            .await
+            .expect("re-join sent");
+        assert_eq!(attempts_of(&state, 0), 1);
+        assert_eq!(state_of(&state, 0), JoinState::Joining);
+
+        // A token rotation leaves the channel; on the leave ack it returns to Left
+        // with a fresh grace window (attempts reset), not the stale count.
+        leave_for_rotation(&mut sink, &mut state).await;
+        let l0 = leave_ref_of(&state, 0).expect("leave in flight");
+        cli.on_message(&mut state, reply(&l0, true), &tx).await;
+        assert_eq!(state_of(&state, 0), JoinState::Left);
+        assert_eq!(
+            attempts_of(&state, 0),
+            0,
+            "a rotation grants a fresh grace window"
+        );
     }
 
     /// AC 2: the `established` signal (and the backoff-reset latch) fire only once
