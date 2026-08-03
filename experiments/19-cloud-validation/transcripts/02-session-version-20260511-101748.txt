@@ -1,8 +1,0 @@
-error[E0425]: cannot find type `Jwt` in crate `surrealdb`
-  --> examples/19_worker_session_version_check.rs:68:24
-   |
-68 | ) -> Result<surrealdb::Jwt, String> {
-   |                        ^^^ not found in `surrealdb`
-
-For more information about this error, try `rustc --explain E0425`.
-error: could not compile `nodespace-sync` (example "19_worker_session_version_check") due to 1 previous error

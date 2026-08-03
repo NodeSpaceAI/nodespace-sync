@@ -1,2 +1,0 @@
-=== Test 1: pre-minted JWT with Eva's AUTHENTICATE fix ===
-[2m2026-05-08T08:59:57.193261Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m The access method 'eva_probe_access' does not exist in the database 'main'
