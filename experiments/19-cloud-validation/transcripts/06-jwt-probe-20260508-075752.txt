@@ -1,1 +1,0 @@
-[2m2026-05-08T05:57:52.860664Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m The access method cannot be used in the requested operation

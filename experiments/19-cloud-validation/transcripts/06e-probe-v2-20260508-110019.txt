@@ -1,2 +1,0 @@
-=== Test 1: Eva's AUTHENTICATE fix with pre-minted JWT ===
-[2m2026-05-08T09:00:21.875531Z[0m [31mERROR[0m [2msurrealdb_server::cli[0m[2m:[0m There was a problem with authentication

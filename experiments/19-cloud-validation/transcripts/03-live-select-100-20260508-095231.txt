@@ -1,7 +1,0 @@
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.24s
-     Running `target/debug/examples/19_live_select_probe 100`
-== Setup (subscriber connection) ==
-
-thread 'main' (2418020) panicked at examples/19_live_select_probe.rs:39:46:
-connect: Error { code: -32000, message: "WebSocket error: URL error: TLS support not compiled in", details: Internal, cause: None }
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
