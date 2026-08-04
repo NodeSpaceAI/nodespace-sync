@@ -31,22 +31,29 @@ pub const NODE_SELECT: &str =
 /// streamed the unused `version` and `created_at`.
 pub const REL_SELECT: &str = "id,in_node,out_node,relationship_type,properties,sync_seq";
 
-/// PostgREST query params selecting "rows changed since `cursor`", projected to
-/// `select` (the caller passes [`NODE_SELECT`] / [`REL_SELECT`]), ordered by
-/// `sync_seq` ascending so the caller can advance the cursor monotonically as it
-/// applies. `None` ⇒ from the beginning (`> 0`).
-pub fn since_query(cursor: Option<u64>, select: &str) -> Vec<(String, String)> {
-    let gt = cursor.unwrap_or(0);
+/// PostgREST query params selecting the half-open `sync_seq` window `(lo, hi]`,
+/// projected to `select` (the caller passes [`NODE_SELECT`] / [`REL_SELECT`]),
+/// ordered by `sync_seq` ascending so the caller advances the cursor monotonically.
+///
+/// The two `sync_seq` filters are AND-combined by PostgREST, so the **range**
+/// predicate on the indexed `sync_seq` column bounds the rows the server fetches
+/// from the index — and therefore the number of per-row RLS reachability checks it
+/// runs — to at most one window's worth, *before* RLS is evaluated. This is the
+/// difference from a plain `sync_seq > lo … LIMIT n` page: `LIMIT` counts rows that
+/// *pass* RLS, so on a big tenant with a heavy recursive RLS check a single page
+/// can walk (and RLS-check) far more than `n` rows to collect `n` visible ones and
+/// blow `statement_timeout`. A bounded range window cannot.
+pub fn window_query(lo: u64, hi: u64, select: &str) -> Vec<(String, String)> {
     vec![
-        ("sync_seq".to_string(), format!("gt.{gt}")),
+        ("sync_seq".to_string(), format!("gt.{lo}")),
+        ("sync_seq".to_string(), format!("lte.{hi}")),
         ("order".to_string(), "sync_seq.asc".to_string()),
         ("select".to_string(), select.to_string()),
     ]
 }
 
-/// Highest `sync_seq` across a batch (the new cursor). Negatives are ignored so a
-/// corrupt row can't rewind the cursor; an empty / all-negative batch yields
-/// `None` (cursor unchanged).
+/// Highest `sync_seq` across a batch. Negatives are ignored so a corrupt row can't
+/// rewind the cursor; an empty / all-negative batch yields `None`.
 pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
     nodes
         .iter()
@@ -55,15 +62,77 @@ pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
         .max()
 }
 
-/// One PostgREST page. The server also enforces its own `max-rows` cap; we send
-/// an explicit `limit` and page until a short page so a large offline gap is
-/// caught up in full rather than truncated to the first page.
-const PAGE_SIZE: usize = 1000;
+/// Width of each `sync_seq` keyset window. Caps the candidate rows — and thus the
+/// per-row RLS checks — a single replay statement scans, keeping each page's RLS
+/// scan under the server `statement_timeout` on a large tenant. A full offline gap
+/// is caught up as `ceil((max_seq - cursor) / WINDOW)` sequential windows. The exact
+/// value trades window round-trips against per-statement RLS cost and is tuned
+/// against the live large-tenant `sync_seq` distribution + `statement_timeout`.
+const WINDOW: u64 = 1000;
+
+/// Hard ceiling on windows per replay. `sync_seq` is sparse (a sequence value is
+/// consumed per write, and `node_sync_seq` is bumped on every relationship change
+/// via trigger), so the span can exceed the live-row count — but never by the
+/// factor a corrupt / absurd `sync_seq` implies. This bounds the loop to a sane
+/// `WINDOW * MAX_WINDOWS` span (a billion seqs) so a bad row can't turn the march
+/// into an unbounded round-trip storm; hitting it fails the replay (the caller
+/// falls back to live sync and retries) rather than hanging.
+const MAX_WINDOWS: u64 = 1_000_000;
+
+/// The highest `sync_seq` **visible to the caller** (RLS-gated) in `url`'s table,
+/// via a single-row index-ordered probe — the upper bound the windowed replay
+/// climbs to. `None` when the caller can see no rows. Negative seqs are treated as
+/// absent (a corrupt row can't set the bound). One cheap `ORDER BY sync_seq DESC
+/// LIMIT 1` index scan (it stops at the first *visible* row; for the broad-access
+/// callers that drive large cold pulls that is the very top row).
+async fn max_visible_sync_seq(
+    http: &reqwest::Client,
+    url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+) -> Result<Option<u64>> {
+    #[derive(serde::Deserialize)]
+    struct SeqRow {
+        sync_seq: i64,
+    }
+    let params = vec![
+        ("select".to_string(), "sync_seq".to_string()),
+        ("order".to_string(), "sync_seq.desc".to_string()),
+        ("limit".to_string(), "1".to_string()),
+    ];
+    let resp = http
+        .get(url)
+        .query(&params)
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", schema)
+        .send()
+        .await
+        .context("replay probe max sync_seq")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("PostgREST replay probe failed: HTTP {status}: {body}");
+    }
+    let rows: Vec<SeqRow> = serde_json::from_str(&body).context("decode replay probe")?;
+    Ok(rows
+        .first()
+        .map(|r| r.sync_seq)
+        .filter(|s| *s >= 0)
+        .map(|s| s as u64))
+}
 
 /// Fetch + map the replay: every `nodes` row with `sync_seq > cursor`, RLS-gated
-/// as the acting user (the JWT), in `sync_seq` order, **paged to completion**, as
-/// [`RemoteApply::NodeUpsert`]s plus the final max `sync_seq` (the cursor to
-/// persist once applied).
+/// as the acting user (the JWT), in `sync_seq` order, as [`RemoteApply::NodeUpsert`]s
+/// plus the max `sync_seq` actually fetched (the cursor to persist once applied), or
+/// the unchanged `cursor` when nothing was fetched.
+///
+/// Caught up in bounded [`WINDOW`]-wide `sync_seq` windows from `cursor` up to the
+/// caller's highest visible row, so each statement's RLS scan stays under the
+/// server `statement_timeout` on a large tenant (see [`window_query`]). Rows written
+/// after the initial max probe carry a higher `sync_seq` and are picked up on the
+/// next replay — the same snapshot boundary a single cursor pass always had.
 ///
 /// **Boundary — this primitive cannot carry removals.** A node deleted on cloud
 /// is gone from the `nodes` table, and a node whose access was revoked is hidden
@@ -80,14 +149,34 @@ pub async fn replay_nodes_since(
     cursor: Option<u64>,
 ) -> Result<(Vec<RemoteApply>, Option<u64>)> {
     let url = format!("{}/rest/v1/nodes", base_url.trim_end_matches('/'));
+    let start = cursor.unwrap_or(0);
+    // Upper bound: the caller's highest visible row. Nothing visible / already
+    // caught up ⇒ no work, cursor unchanged.
+    let Some(max_seq) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await? else {
+        return Ok((Vec::new(), cursor));
+    };
+    if max_seq <= start {
+        return Ok((Vec::new(), cursor));
+    }
     let mut applies = Vec::new();
-    let mut cur = cursor;
-    loop {
-        let mut params = since_query(cur, NODE_SELECT);
-        params.push(("limit".to_string(), PAGE_SIZE.to_string()));
+    // The cursor to return is the highest seq we ACTUALLY fetched — never the probe
+    // max. A row visible to the DESC probe can be concealed (RLS depends on other
+    // rows) before its window is scanned; advancing to the probe max would push the
+    // cursor past that unseen row and skip it forever. Advancing only to what we saw
+    // leaves it above the cursor to be re-pulled next reconnect (the pre-window
+    // contract).
+    let mut applied_max: Option<u64> = None;
+    let mut lo = start;
+    let mut windows = 0u64;
+    while lo < max_seq {
+        windows += 1;
+        if windows > MAX_WINDOWS {
+            bail!("replay nodes: window budget exhausted at sync_seq {lo} (max {max_seq})");
+        }
+        let hi = lo.saturating_add(WINDOW).min(max_seq);
         let resp = http
             .get(&url)
-            .query(&params)
+            .query(&window_query(lo, hi, NODE_SELECT))
             .header("apikey", anon_key)
             .header("Authorization", format!("Bearer {jwt}"))
             .header("Accept-Profile", schema)
@@ -101,22 +190,15 @@ pub async fn replay_nodes_since(
         }
         let nodes: Vec<SupabaseNode> =
             serde_json::from_str(&body).context("decode replay nodes batch")?;
-        let got = nodes.len();
-        let page_max = max_cursor(&nodes);
+        applied_max = max_cursor(&nodes).max(applied_max);
         applies.extend(nodes.into_iter().map(|node| RemoteApply::NodeUpsert {
             node: Box::new(node),
         }));
-        match page_max {
-            // Cursor moved forward → fetch the next page from the new max.
-            Some(mx) if Some(mx) != cur => cur = Some(mx),
-            // No progress (empty / all-negative / stuck) → stop, never spin.
-            _ => break,
-        }
-        if got < PAGE_SIZE {
-            break;
-        }
+        // The whole window `(lo, hi]` was scanned, so advance past it. `hi` strictly
+        // increases (WINDOW ≥ 1), so this always terminates at `max_seq`.
+        lo = hi;
     }
-    Ok((applies, cur))
+    Ok((applies, applied_max.or(cursor)))
 }
 
 /// Cap the `id=in.(...)` list per request so the URL stays well under server
@@ -207,14 +289,33 @@ pub async fn replay_relationships_since(
     cursor: Option<u64>,
 ) -> Result<(Vec<RemoteApply>, Option<u64>)> {
     let url = format!("{}/rest/v1/relationships", base_url.trim_end_matches('/'));
+    let start = cursor.unwrap_or(0);
+    let Some(max_seq) = max_visible_sync_seq(http, &url, anon_key, schema, jwt).await? else {
+        return Ok((Vec::new(), cursor));
+    };
+    if max_seq <= start {
+        return Ok((Vec::new(), cursor));
+    }
     let mut applies = Vec::new();
-    let mut cur = cursor;
-    loop {
-        let mut params = since_query(cur, REL_SELECT);
-        params.push(("limit".to_string(), PAGE_SIZE.to_string()));
+    // Return the highest seq actually fetched, not the probe max — a relationship's
+    // RLS visibility depends on OTHER rows (its endpoints' reachability / collection
+    // membership), so an edge the DESC probe saw can be concealed by a concurrent
+    // ancestor-edge deletion or membership revocation before its window is scanned.
+    // Advancing the cursor to the probe max would push it past that unseen edge and
+    // skip it forever (its own `sync_seq` never changes); advancing only to what we
+    // saw re-pulls it next reconnect. This is the pre-window contract.
+    let mut applied_max: Option<u64> = None;
+    let mut lo = start;
+    let mut windows = 0u64;
+    while lo < max_seq {
+        windows += 1;
+        if windows > MAX_WINDOWS {
+            bail!("replay relationships: window budget exhausted at sync_seq {lo} (max {max_seq})");
+        }
+        let hi = lo.saturating_add(WINDOW).min(max_seq);
         let resp = http
             .get(&url)
-            .query(&params)
+            .query(&window_query(lo, hi, REL_SELECT))
             .header("apikey", anon_key)
             .header("Authorization", format!("Bearer {jwt}"))
             .header("Accept-Profile", schema)
@@ -228,25 +329,19 @@ pub async fn replay_relationships_since(
         }
         let rels: Vec<crate::pull::supabase::SupabaseRelationship> =
             serde_json::from_str(&body).context("decode replay relationships batch")?;
-        let got = rels.len();
-        let page_max = rels
+        let batch_max = rels
             .iter()
             .filter(|r| r.sync_seq >= 0)
             .map(|r| r.sync_seq as u64)
             .max();
+        applied_max = batch_max.max(applied_max);
         applies.extend(
             rels.into_iter()
                 .map(|rel| RemoteApply::RelUpsert { rel: Box::new(rel) }),
         );
-        match page_max {
-            Some(mx) if Some(mx) != cur => cur = Some(mx),
-            _ => break,
-        }
-        if got < PAGE_SIZE {
-            break;
-        }
+        lo = hi;
     }
-    Ok((applies, cur))
+    Ok((applies, applied_max.or(cursor)))
 }
 
 #[cfg(test)]
@@ -263,19 +358,59 @@ mod tests {
     }
 
     #[test]
-    fn since_query_uses_gt_and_order() {
+    fn window_query_bounds_a_half_open_range() {
+        // Both a lower (`gt`) and an upper (`lte`) `sync_seq` bound must be present:
+        // the upper bound is what caps the candidate rows a single statement scans
+        // (and thus the per-row RLS checks) so a large-tenant page can't blow
+        // `statement_timeout`. PostgREST AND-combines the two `sync_seq` filters.
         assert_eq!(
-            since_query(None, NODE_SELECT),
+            window_query(0, 1000, NODE_SELECT),
             vec![
                 ("sync_seq".into(), "gt.0".into()),
+                ("sync_seq".into(), "lte.1000".into()),
                 ("order".into(), "sync_seq.asc".into()),
                 ("select".into(), NODE_SELECT.into()),
             ]
         );
+        // A later window keys off the previous window's upper bound.
         assert_eq!(
-            since_query(Some(42), NODE_SELECT)[0],
-            ("sync_seq".into(), "gt.42".into())
+            window_query(42, 1042, REL_SELECT)[..2],
+            [
+                ("sync_seq".into(), "gt.42".into()),
+                ("sync_seq".into(), "lte.1042".into()),
+            ]
         );
+    }
+
+    #[test]
+    fn windows_tile_the_full_range_without_gaps_or_overlap() {
+        // Reproduce the loop's window arithmetic and assert the (lo, hi] windows
+        // partition (start, max] exactly — no row can be skipped or double-applied.
+        fn windows(start: u64, max: u64) -> Vec<(u64, u64)> {
+            let mut out = Vec::new();
+            let mut lo = start;
+            while lo < max {
+                let hi = lo.saturating_add(WINDOW).min(max);
+                out.push((lo, hi));
+                lo = hi;
+            }
+            out
+        }
+        // Exact multiple of WINDOW.
+        assert_eq!(windows(0, 2000), vec![(0, 1000), (1000, 2000)]);
+        // Ragged tail is clamped to `max`.
+        assert_eq!(
+            windows(0, 2500),
+            vec![(0, 1000), (1000, 2000), (2000, 2500)]
+        );
+        // Already caught up ⇒ no windows (the callers short-circuit before looping).
+        assert!(windows(2500, 2500).is_empty());
+        // Windows are contiguous (each hi == next lo) and end exactly at max.
+        let ws = windows(5, 3333);
+        for pair in ws.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "windows must be contiguous");
+        }
+        assert_eq!(ws.last().unwrap().1, 3333);
     }
 
     #[test]
