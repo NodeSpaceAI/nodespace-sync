@@ -882,6 +882,45 @@ mod tests {
         assert!(!schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_free").await);
     }
 
+    /// sync#370 (rebind after local-DB deletion): removing a database must clear its
+    /// registry binding, so the one-tenant-per-database guard never trips on a ghost
+    /// — re-joining the same tenant from a fresh database is unblocked. This is the
+    /// local half; the cloud re-bind itself is the ordinary fresh-device flow.
+    #[tokio::test]
+    async fn removing_a_database_frees_its_tenant_for_rebind() {
+        use nodespace_daemon::build_shared_services;
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
+            .await
+            .unwrap();
+        let a = manager
+            .create("A".into(), Some(dir.path().join("a.db")))
+            .await
+            .unwrap();
+        manager
+            .set_bound_tenant(&a.id, Some("tenant_demo".into()), Some("c".into()))
+            .await
+            .unwrap();
+
+        // While A holds the tenant, a fresh database B is blocked from binding it.
+        let b = manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        assert!(
+            schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_demo").await,
+            "one-tenant-per-database: a second database can't bind a tenant A already holds"
+        );
+
+        // Deleting A must FREE the tenant — no ghost registry entry keeps it taken.
+        manager.remove(&a.id).await.unwrap();
+        assert!(
+            !schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_demo").await,
+            "after A is removed, its tenant is free — re-joining from a fresh database is unblocked"
+        );
+    }
+
     #[test]
     fn is_legacy_shared_collection_matches_only_the_legacy_id() {
         assert!(is_legacy_shared_collection(LEGACY_SHARED_COLLECTION));
