@@ -70,6 +70,15 @@ pub fn max_cursor(nodes: &[SupabaseNode]) -> Option<u64> {
 /// against the live large-tenant `sync_seq` distribution + `statement_timeout`.
 const WINDOW: u64 = 1000;
 
+/// Hard ceiling on windows per replay. `sync_seq` is sparse (a sequence value is
+/// consumed per write, and `node_sync_seq` is bumped on every relationship change
+/// via trigger), so the span can exceed the live-row count — but never by the
+/// factor a corrupt / absurd `sync_seq` implies. This bounds the loop to a sane
+/// `WINDOW * MAX_WINDOWS` span (a billion seqs) so a bad row can't turn the march
+/// into an unbounded round-trip storm; hitting it fails the replay (the caller
+/// falls back to live sync and retries) rather than hanging.
+const MAX_WINDOWS: u64 = 1_000_000;
+
 /// The highest `sync_seq` **visible to the caller** (RLS-gated) in `url`'s table,
 /// via a single-row index-ordered probe — the upper bound the windowed replay
 /// climbs to. `None` when the caller can see no rows. Negative seqs are treated as
@@ -116,7 +125,8 @@ async fn max_visible_sync_seq(
 
 /// Fetch + map the replay: every `nodes` row with `sync_seq > cursor`, RLS-gated
 /// as the acting user (the JWT), in `sync_seq` order, as [`RemoteApply::NodeUpsert`]s
-/// plus the caller's max visible `sync_seq` (the cursor to persist once applied).
+/// plus the max `sync_seq` actually fetched (the cursor to persist once applied), or
+/// the unchanged `cursor` when nothing was fetched.
 ///
 /// Caught up in bounded [`WINDOW`]-wide `sync_seq` windows from `cursor` up to the
 /// caller's highest visible row, so each statement's RLS scan stays under the
@@ -149,8 +159,20 @@ pub async fn replay_nodes_since(
         return Ok((Vec::new(), cursor));
     }
     let mut applies = Vec::new();
+    // The cursor to return is the highest seq we ACTUALLY fetched — never the probe
+    // max. A row visible to the DESC probe can be concealed (RLS depends on other
+    // rows) before its window is scanned; advancing to the probe max would push the
+    // cursor past that unseen row and skip it forever. Advancing only to what we saw
+    // leaves it above the cursor to be re-pulled next reconnect (the pre-window
+    // contract).
+    let mut applied_max: Option<u64> = None;
     let mut lo = start;
+    let mut windows = 0u64;
     while lo < max_seq {
+        windows += 1;
+        if windows > MAX_WINDOWS {
+            bail!("replay nodes: window budget exhausted at sync_seq {lo} (max {max_seq})");
+        }
         let hi = lo.saturating_add(WINDOW).min(max_seq);
         let resp = http
             .get(&url)
@@ -168,6 +190,7 @@ pub async fn replay_nodes_since(
         }
         let nodes: Vec<SupabaseNode> =
             serde_json::from_str(&body).context("decode replay nodes batch")?;
+        applied_max = max_cursor(&nodes).max(applied_max);
         applies.extend(nodes.into_iter().map(|node| RemoteApply::NodeUpsert {
             node: Box::new(node),
         }));
@@ -175,7 +198,7 @@ pub async fn replay_nodes_since(
         // increases (WINDOW ≥ 1), so this always terminates at `max_seq`.
         lo = hi;
     }
-    Ok((applies, Some(max_seq)))
+    Ok((applies, applied_max.or(cursor)))
 }
 
 /// Cap the `id=in.(...)` list per request so the URL stays well under server
@@ -274,8 +297,21 @@ pub async fn replay_relationships_since(
         return Ok((Vec::new(), cursor));
     }
     let mut applies = Vec::new();
+    // Return the highest seq actually fetched, not the probe max — a relationship's
+    // RLS visibility depends on OTHER rows (its endpoints' reachability / collection
+    // membership), so an edge the DESC probe saw can be concealed by a concurrent
+    // ancestor-edge deletion or membership revocation before its window is scanned.
+    // Advancing the cursor to the probe max would push it past that unseen edge and
+    // skip it forever (its own `sync_seq` never changes); advancing only to what we
+    // saw re-pulls it next reconnect. This is the pre-window contract.
+    let mut applied_max: Option<u64> = None;
     let mut lo = start;
+    let mut windows = 0u64;
     while lo < max_seq {
+        windows += 1;
+        if windows > MAX_WINDOWS {
+            bail!("replay relationships: window budget exhausted at sync_seq {lo} (max {max_seq})");
+        }
         let hi = lo.saturating_add(WINDOW).min(max_seq);
         let resp = http
             .get(&url)
@@ -293,13 +329,19 @@ pub async fn replay_relationships_since(
         }
         let rels: Vec<crate::pull::supabase::SupabaseRelationship> =
             serde_json::from_str(&body).context("decode replay relationships batch")?;
+        let batch_max = rels
+            .iter()
+            .filter(|r| r.sync_seq >= 0)
+            .map(|r| r.sync_seq as u64)
+            .max();
+        applied_max = batch_max.max(applied_max);
         applies.extend(
             rels.into_iter()
                 .map(|rel| RemoteApply::RelUpsert { rel: Box::new(rel) }),
         );
         lo = hi;
     }
-    Ok((applies, Some(max_seq)))
+    Ok((applies, applied_max.or(cursor)))
 }
 
 #[cfg(test)]
