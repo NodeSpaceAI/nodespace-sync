@@ -5,10 +5,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "bump:core-rev": "bun run scripts/bump-core-rev.ts"
+    "bump:core-rev": "bun run scripts/bump-core-rev.ts",
+    "prepare": "husky"
   },
   "devDependencies": {
-    "bun-types": "latest"
+    "bun-types": "latest",
+    "husky": "^9.1.7"
   },
   "engines": {
     "bun": ">=1.0.0",
