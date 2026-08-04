@@ -43,6 +43,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nodespace_core::services::{
+    CollectionService, CreateNodeParams, InsertPositionOwned, NodeService,
+};
 // (ADR-043 / ADR-053): build the base gRPC router from the shared
 // `build_base_router` factory — the single source of truth for which community
 // services a NodeSpace daemon registers — then chain the Pro-only
@@ -110,13 +113,15 @@ struct Args {
     user_id: String,
 
     /// Default collection the daemon's new nodes join (atomic node+`member_of`
-    /// target). Two daemons MUST share one to see each other's nodes.
-    #[arg(
-        long,
-        env = "NODESPACED_PRO_COLLECTION",
-        default_value = "c0000000-0000-0000-0000-000000000001"
-    )]
-    collection: String,
+    /// target). **Omitted is the production default** — the desktop launcher never
+    /// injects one — and then a fresh install MINTS a per-install RESTRICTED landing
+    /// collection so its graph is private by construction (sync#297), and an install
+    /// still bound to the legacy shared-OPEN collection is migrated to one. An
+    /// EXPLICIT value (dev smokes, a private tenant, or the intentional shared-
+    /// restricted workspace of sync#303) is bound verbatim — never minted or
+    /// migrated. Two daemons that must SHARE a collection pass the same explicit id.
+    #[arg(long, env = "NODESPACED_PRO_COLLECTION")]
+    collection: Option<String>,
 
     /// Supabase Auth email for `--auto-signin` (dev/test password grant).
     #[arg(long, env = "NODESPACED_PRO_EMAIL", default_value = "")]
@@ -160,6 +165,87 @@ fn effective_tenant(
     cli_collection: &str,
 ) -> (String, String) {
     bound.unwrap_or_else(|| (cli_schema.to_string(), cli_collection.to_string()))
+}
+
+/// The legacy shared, **OPEN** default landing collection every install used to
+/// bind to. Binding here means "world-visible under ADR-037 open RLS", so the whole
+/// graph of every default install lands in one collection readable/writable by every
+/// tenant user (sync#297). It is therefore the trigger to mint a per-install
+/// RESTRICTED collection instead — an explicitly-chosen non-legacy collection (a
+/// private tenant, or the intentional shared-*restricted* workspace of sync#303) is
+/// used verbatim.
+const LEGACY_SHARED_COLLECTION: &str = "c0000000-0000-0000-0000-000000000001";
+
+/// Whether `collection` is the retired shared-OPEN default ([`LEGACY_SHARED_COLLECTION`]).
+fn is_legacy_shared_collection(collection: &str) -> bool {
+    collection == LEGACY_SHARED_COLLECTION
+}
+
+/// Mint a fresh per-install **RESTRICTED** landing collection and return its id. The
+/// `collection` node carries `restrictedToMembers: true`; once it syncs, the cloud
+/// `auto_admin_on_restrict` trigger makes the signed-in user its sole admin
+/// (ADR-037), so every node pushed `member_of` it is private to that owner. Created
+/// locally first so the push sweep replicates the collection row itself.
+async fn mint_restricted_landing_collection(node_service: &NodeService) -> Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    node_service
+        .create_node_with_parent(CreateNodeParams {
+            id: Some(id.clone()),
+            node_type: "collection".to_string(),
+            content: "My Workspace".to_string(),
+            parent_id: None,
+            position: InsertPositionOwned::End,
+            properties: serde_json::json!({ "collection": { "restrictedToMembers": true } }),
+        })
+        .await
+        .context("mint restricted landing collection")?;
+    Ok(id)
+}
+
+/// Retire a database still bound to the legacy shared-OPEN collection: mint a
+/// per-install RESTRICTED collection, rebind the node to it, and re-file the local
+/// members of the legacy collection into it (so a multi-membership secondary push
+/// targets the new collection and the desktop tree reflects the new root). Returns
+/// the new collection id; the caller mirrors it to the registry via the usual path.
+///
+/// Rebinding to a non-legacy id is self-guarding — the next boot no longer sees a
+/// legacy binding, so this runs at most once. Already-pushed CLOUD rows keep their
+/// legacy `member_of`; clearing that is a cloud-side operation outside this daemon's
+/// reach and is handled separately.
+async fn migrate_legacy_binding(node_service: &NodeService, schema: &str) -> Result<String> {
+    let new_id = mint_restricted_landing_collection(node_service).await?;
+    node_service
+        .set_bound_tenant(schema, &new_id)
+        .await
+        .context("rebind legacy-open binding to restricted collection")?;
+    let collections = CollectionService::new(node_service.store(), node_service);
+    match collections
+        .get_collection_members(LEGACY_SHARED_COLLECTION)
+        .await
+    {
+        Ok(members) => {
+            let mut refiled = 0usize;
+            for m in &members {
+                if collections.add_to_collection(&m.id, &new_id).await.is_ok() {
+                    let _ = collections
+                        .remove_from_collection(&m.id, LEGACY_SHARED_COLLECTION)
+                        .await;
+                    refiled += 1;
+                }
+            }
+            info!(
+                new_collection = %new_id,
+                refiled,
+                "migrated legacy shared-open binding to a per-install restricted collection (sync#297)"
+            );
+        }
+        Err(e) => warn!(
+            error = %e,
+            new_collection = %new_id,
+            "rebound to a restricted collection but could not enumerate legacy members to re-file"
+        ),
+    }
+    Ok(new_id)
 }
 
 /// Whether `schema` is already bound to a registered database other than
@@ -363,7 +449,7 @@ async fn main() -> Result<()> {
         supabase = %args.supabase_url,
         schema = %args.schema,
         user = %args.user_id,
-        collection = %args.collection,
+        collection = ?args.collection,
         auto_signin = args.auto_signin,
         "nodespaced-pro: starting"
     );
@@ -423,49 +509,102 @@ async fn main() -> Result<()> {
             None
         }
     };
-    // Seed the default's tenant from CLI/env only when its node is unbound — and
-    // only when no OTHER database already binds that schema (ADR-053 §4:
-    // one-tenant-per-database). Binding the default onto a tenant another database
-    // already owns would double-push and defeat echo prevention, so leave it
-    // local-only instead. `args.collection` must be present too: core treats an
-    // empty-collection binding as unbound, so seeding one would diverge node vs mirror.
+    // An explicitly-requested collection (CLI flag or env). Its PRESENCE is the
+    // signal that an operator/harness chose a specific collection (dev smokes, a
+    // private tenant, or the shared-restricted workspace of sync#303): such a
+    // collection is bound verbatim and never minted or migrated. Its ABSENCE is the
+    // production default (the desktop launcher injects nothing), which drives the
+    // sync#297 isolation behavior below.
+    let explicit_collection = args
+        .collection
+        .as_deref()
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+
+    // Retire an existing PRODUCTION install still bound to the legacy shared-OPEN
+    // collection (sync#297): mint a per-install RESTRICTED collection, rebind to it,
+    // and re-file the local content. Gated on NO explicit collection this boot, so a
+    // harness/tenant that names one is respected verbatim. Self-guarding — after the
+    // rebind the binding is no longer legacy, so this runs at most once; a failure
+    // keeps the current binding for this run and retries next boot.
+    let bound_tenant = match (&explicit_collection, bound_tenant) {
+        (None, Some((schema, collection))) if is_legacy_shared_collection(&collection) => {
+            match migrate_legacy_binding(&node_service, &schema).await {
+                Ok(new_collection) => Some((schema, new_collection)),
+                Err(e) => {
+                    warn!(error = %e, "failed to migrate legacy shared-open binding; keeping it for this run");
+                    Some((schema, collection))
+                }
+            }
+        }
+        (_, other) => other,
+    };
+    // Seed the default's tenant when its node is unbound and no OTHER database already
+    // binds that schema (ADR-053 §4 one-tenant-per-database — binding a tenant another
+    // database owns would double-push and defeat echo prevention, so stay local-only).
     let tenant_taken_by_other = !args.schema.is_empty()
         && schema_bound_elsewhere(&manager, default_id.as_str(), &args.schema).await;
-    let seed_applies = bound_tenant.is_none()
-        && !args.schema.is_empty()
-        && !args.collection.is_empty()
-        && !tenant_taken_by_other;
-    if seed_applies {
-        match node_service
-            .set_bound_tenant(&args.schema, &args.collection)
-            .await
-        {
-            Ok(()) => info!(
-                schema = %args.schema,
-                collection = %args.collection,
-                "seeded cloud tenant binding from CLI/env config"
-            ),
-            Err(e) => warn!(
-                error = %e,
-                "failed to seed cloud tenant binding; using CLI/env config for this run"
-            ),
+    let seed_applies = bound_tenant.is_none() && !args.schema.is_empty() && !tenant_taken_by_other;
+    // Fresh install: bind the tenant. With NO explicit collection (production default)
+    // MINT a per-install RESTRICTED landing collection so the graph is private by
+    // construction (sync#297); an explicit collection is bound verbatim. On mint
+    // failure leave the database UNBOUND (local-only) and retry next boot rather than
+    // fall back to the shared-OPEN collection and re-open the leak.
+    let seeded_collection = if seed_applies {
+        let landing = match &explicit_collection {
+            Some(c) => Some(c.clone()),
+            None => match mint_restricted_landing_collection(&node_service).await {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    warn!(error = %e, "failed to mint restricted landing collection; leaving database unbound this run");
+                    None
+                }
+            },
+        };
+        match landing {
+            Some(landing) => match node_service.set_bound_tenant(&args.schema, &landing).await {
+                Ok(()) => {
+                    info!(
+                        schema = %args.schema,
+                        collection = %landing,
+                        "seeded cloud tenant binding from CLI/env config"
+                    );
+                    Some(landing)
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to seed cloud tenant binding; using CLI/env config for this run");
+                    None
+                }
+            },
+            None => None,
         }
-    } else if bound_tenant.is_none() && tenant_taken_by_other {
-        warn!(
-            schema = %args.schema,
-            "CLI/env tenant already bound to another database; leaving the default local-only (ADR-053)"
-        );
-    }
-    // Effective tenant: a persisted node binding wins; else the seed we just applied.
-    // When the CLI tenant is taken by another database and our node is unbound, stay
-    // local-only rather than double-bind.
+    } else {
+        if bound_tenant.is_none() && tenant_taken_by_other {
+            warn!(
+                schema = %args.schema,
+                "CLI/env tenant already bound to another database; leaving the default local-only (ADR-053)"
+            );
+        }
+        None
+    };
+    // Effective tenant: a persisted node binding (including one we just migrated) wins;
+    // else the seed we just applied; else local-only. When the CLI tenant is taken by
+    // another database, or a fresh seed could not establish a collection, stay
+    // local-only rather than double-bind or push into an empty/legacy collection.
     //
     // The headless seed-once / bound-tenant-wins invariant here is exercised by
     // `scripts/tenant-binding-check.sh` (boots this daemon twice, no live Supabase).
-    let (schema, collection) = if bound_tenant.is_none() && tenant_taken_by_other {
+    let (schema, collection) = if bound_tenant.is_none() && seeded_collection.is_none() {
+        // Unbound and nothing seeded — the tenant is taken by another database, or a
+        // fresh seed could not establish a collection. Stay local-only.
         (String::new(), String::new())
     } else {
-        effective_tenant(bound_tenant, &args.schema, &args.collection)
+        // A persisted/migrated binding wins; else the collection we just seeded.
+        effective_tenant(
+            bound_tenant,
+            &args.schema,
+            seeded_collection.as_deref().unwrap_or_default(),
+        )
     };
     info!(schema = %schema, collection = %collection, "effective cloud tenant");
 
@@ -741,6 +880,71 @@ mod tests {
         assert!(!schema_bound_elsewhere(&manager, a.id.as_str(), "tenant_demo").await);
         // A free tenant is bound nowhere.
         assert!(!schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_free").await);
+    }
+
+    #[test]
+    fn is_legacy_shared_collection_matches_only_the_legacy_id() {
+        assert!(is_legacy_shared_collection(LEGACY_SHARED_COLLECTION));
+        assert!(is_legacy_shared_collection(
+            "c0000000-0000-0000-0000-000000000001"
+        ));
+        // The intentional shared-RESTRICTED workspace (sync#303) and any minted
+        // per-install id must NOT be treated as legacy — they are bound verbatim.
+        assert!(!is_legacy_shared_collection(
+            "514c22df-0000-0000-0000-000000000000"
+        ));
+        assert!(!is_legacy_shared_collection(
+            &uuid::Uuid::new_v4().to_string()
+        ));
+        assert!(!is_legacy_shared_collection(""));
+    }
+
+    /// sync#297: two fresh installs must land in DISTINCT RESTRICTED collections so
+    /// they cannot see each other under ADR-037 open-by-default RLS. Mint on two
+    /// independent databases and assert the ids differ and each minted collection is
+    /// `restrictedToMembers: true`.
+    #[tokio::test]
+    async fn fresh_installs_mint_distinct_restricted_collections() {
+        use nodespace_daemon::build_shared_services;
+        let dir = tempfile::tempdir().unwrap();
+        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
+            .await
+            .unwrap();
+
+        let mut ids = Vec::new();
+        for (name, file) in [("A", "a.db"), ("B", "b.db")] {
+            let db = manager
+                .create(name.into(), Some(dir.path().join(file)))
+                .await
+                .unwrap();
+            let ns = manager
+                .get_or_open(&db.id)
+                .await
+                .unwrap()
+                .node_service_grpc
+                .node_service();
+            let id = mint_restricted_landing_collection(&ns).await.unwrap();
+            // The minted collection is RESTRICTED — the whole point of the fix.
+            let node = ns
+                .get_node(&id)
+                .await
+                .unwrap()
+                .expect("minted collection node exists");
+            assert_eq!(
+                node.properties["collection"]["restrictedToMembers"],
+                serde_json::json!(true),
+                "minted landing collection must be restricted"
+            );
+            // A real v4 uuid, never the shared legacy constant.
+            assert!(uuid::Uuid::parse_str(&id).is_ok());
+            assert!(!is_legacy_shared_collection(&id));
+            ids.push(id);
+        }
+        assert_ne!(
+            ids[0], ids[1],
+            "two fresh installs must mint distinct collections"
+        );
     }
 
     use std::os::unix::fs::PermissionsExt;
