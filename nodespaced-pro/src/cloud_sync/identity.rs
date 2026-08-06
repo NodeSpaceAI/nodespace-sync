@@ -237,12 +237,14 @@ pub async fn local_person_to_bind(ns: &Arc<NodeService>) -> Option<nodespace_cor
     })
 }
 
-/// Identity bind (ADR-037). On the first authenticated sync, bind the local
-/// PersonNode to this Supabase identity: insert one `auth_identities` row
-/// `(person_node_id, supabase_uid)`, then flip the node to `auth_status: "bound"`
-/// and record the bound id in local sync state. The **local record** is the guard,
-/// so once bound we never re-attempt. Best-effort: any failure leaves the node
-/// `"local"` so the next reconnect retries.
+/// Identity bind (ADR-037 / ADR-066). On the first authenticated sync, bind the local
+/// PersonNode to this Supabase identity via the `bind_identity` RPC — the server-side
+/// controlled path that keys the row to `auth.uid()`, requires a person-node target, and
+/// returns a distinguishable outcome (bound / already_bound / uid_conflict /
+/// person_conflict / refused). On success flip the node to `auth_status: "bound"` and
+/// record the bound id in local sync state. The **local record** is the guard, so once
+/// bound we never re-attempt. Best-effort: any failure leaves the node `"local"` so the
+/// next reconnect retries.
 pub async fn ensure_identity_bound(
     config: &ProConfig,
     jwt: &str,
@@ -362,73 +364,98 @@ pub async fn ensure_identity_bound(
         }
     }
 
-    let url = format!("{base}/rest/v1/auth_identities");
+    // Bind through the controlled `bind_identity` RPC rather than a raw auth_identities
+    // INSERT. The RPC returns a DISTINGUISHABLE outcome, so we branch authoritatively
+    // instead of sniffing a 23505 body string (which could not tell "this person already
+    // bound to US" apart from "claimed by SOMEONE ELSE"). It replicates the table guards
+    // server-side (target must be a person node; row keyed to auth.uid()) and surfaces the
+    // UNIQUE conflicts as outcomes.
+    let url = format!("{base}/rest/v1/rpc/bind_identity");
     let resp = http
         .post(&url)
         .header("apikey", &config.anon_key)
         .header("Authorization", format!("Bearer {jwt}"))
         .header("Content-Profile", &config.schema)
         .header("Content-Type", "application/json")
-        .header("Prefer", "return=minimal")
-        .json(&serde_json::json!({
-            "person_node_id": person.id,
-            "supabase_uid": uid,
-        }))
+        .json(&serde_json::json!({ "p_person": person.id }))
         .send()
         .await;
     let (status, body) = match resp {
         Ok(r) => (r.status().as_u16(), r.text().await.unwrap_or_default()),
         Err(e) => {
-            warn!(error = %e, "identity bind: auth_identities INSERT failed — will retry");
+            warn!(error = %e, "identity bind: bind_identity RPC call failed — will retry");
             return;
         }
     };
-    let dup = body.contains("23505");
-    if (200..300).contains(&status) || (dup && body.contains("person_node_id")) {
-        // Success, or a person_node_id unique-violation = this person already bound
-        // (idempotent — e.g. a prior reconnect inserted it before persisting state).
-        mark_person_bound(ns, &person, sync_state, &uid).await;
-        info!(person_node_id = %person.id, "identity bound to Supabase uid");
-    } else if dup && body.contains("supabase_uid") {
-        // This Supabase account is already bound to a DIFFERENT person_node_id — a
-        // cross-device seed conflict (each install seeds its own random local
-        // PersonNode, and tenants pre-seed `person-<name>`). Reconcile (1a):
-        // adopt the cloud-bound person as THIS device's identity and retire the
-        // local random seed, so exactly one person claims the uid and "who-am-I"
-        // is correct — rather than leaving two persons and erroring out.
-        // Best-effort: any failure leaves the seed `"local"` so the next reconnect
-        // retries.
-        let Some(bound_id) = fetch_bound_person_id(&http, config, jwt).await else {
-            warn!(
-                "identity bind: account bound to another PersonNode, but its id was \
-                 not readable — will retry"
-            );
-            return;
-        };
-        if bound_id == person.id {
-            // The bound person already IS our seed (a prior reconnect inserted the
-            // row, then we failed to read it back above) — mark bound idempotently.
-            mark_person_bound(ns, &person, sync_state, &uid).await;
-            info!(person_node_id = %person.id, "identity bind: already bound to this person (idempotent)");
-            return;
-        }
-        let Some(cloud_person) = fetch_cloud_node(&http, config, jwt, &bound_id).await else {
-            warn!(bound_id = %bound_id, "identity bind: cloud-bound PersonNode not yet readable — will retry");
-            return;
-        };
-        match adopt_cloud_person(ns, sync_state, &cloud_person, &person, &uid).await {
-            Ok(()) => info!(
-                adopted = %bound_id,
-                retired_seed = %person.id,
-                "identity bind: adopted the cloud-bound PersonNode as this device's identity"
-            ),
-            Err(e) => warn!(error = %e, "identity bind: adopting cloud person failed — will retry"),
-        }
-    } else {
+    if !(200..300).contains(&status) {
         warn!(
             status,
-            body, "identity bind: auth_identities INSERT rejected — will retry"
+            body, "identity bind: bind_identity RPC rejected — will retry"
         );
+        return;
+    }
+    // PostgREST returns the function's JSONB result as the body: { outcome, ... }.
+    let outcome = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("outcome").and_then(|o| o.as_str()).map(str::to_owned))
+        .unwrap_or_default();
+    match outcome.as_str() {
+        // New bind, or the same uid already bound to this same person — both success.
+        "bound" | "already_bound" => {
+            mark_person_bound(ns, &person, sync_state, &uid).await;
+            info!(person_node_id = %person.id, outcome = %outcome, "identity bound to Supabase uid");
+        }
+        // This Supabase account is already bound to a DIFFERENT person_node_id — a
+        // cross-device seed conflict (each install seeds its own random local PersonNode,
+        // and tenants pre-seed `person-<name>`). Reconcile (1a): adopt the cloud-bound
+        // person as THIS device's identity and retire the local random seed, so exactly
+        // one person claims the uid and "who-am-I" is correct. Best-effort: any failure
+        // leaves the seed `"local"` so the next reconnect retries.
+        "uid_conflict" => {
+            let Some(bound_id) = fetch_bound_person_id(&http, config, jwt).await else {
+                warn!(
+                    "identity bind: account bound to another PersonNode, but its id was \
+                     not readable — will retry"
+                );
+                return;
+            };
+            if bound_id == person.id {
+                mark_person_bound(ns, &person, sync_state, &uid).await;
+                info!(person_node_id = %person.id, "identity bind: already bound to this person (idempotent)");
+                return;
+            }
+            let Some(cloud_person) = fetch_cloud_node(&http, config, jwt, &bound_id).await else {
+                warn!(bound_id = %bound_id, "identity bind: cloud-bound PersonNode not yet readable — will retry");
+                return;
+            };
+            match adopt_cloud_person(ns, sync_state, &cloud_person, &person, &uid).await {
+                Ok(()) => info!(
+                    adopted = %bound_id,
+                    retired_seed = %person.id,
+                    "identity bind: adopted the cloud-bound PersonNode as this device's identity"
+                ),
+                Err(e) => {
+                    warn!(error = %e, "identity bind: adopting cloud person failed — will retry")
+                }
+            }
+        }
+        // Our local PersonNode is already claimed by a DIFFERENT Supabase account. Do NOT
+        // mark bound — that would assert a false identity. Rare (person nodes are per-
+        // install); surface and leave the seed `"local"` so a human/admin can reconcile.
+        "person_conflict" => {
+            warn!(
+                person_node_id = %person.id,
+                "identity bind: this PersonNode is already claimed by another account \
+                 (person_conflict) — not binding"
+            );
+        }
+        // Target isn't a person node — should not happen (we bind our own PersonNode).
+        "refused" => {
+            warn!(person_node_id = %person.id, body, "identity bind: bind_identity refused — will retry");
+        }
+        other => {
+            warn!(outcome = %other, body, "identity bind: unexpected bind_identity outcome — will retry");
+        }
     }
 }
 
