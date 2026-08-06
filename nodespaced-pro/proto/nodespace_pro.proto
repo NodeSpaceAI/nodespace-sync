@@ -108,6 +108,12 @@ service CloudSyncService {
   // client fetches once on connect and clears on sign-out — keeping the hot
   // status path untouched. person_node_id is empty when the bind hasn't landed.
   rpc GetIdentity (GetIdentityRequest) returns (GetIdentityResponse);
+
+  // Discovery-driven sign-in (#409): enumerate the caller's tenants via
+  // public.my_tenant_memberships() and return them with the authoritative status,
+  // plus a selection hint the UI uses to drive 0 -> no-workspace, 1 -> auto-select,
+  // N -> picker. The picker's chosen tenant is bound via BindTenant.
+  rpc ListTenantMemberships (ListTenantMembershipsRequest) returns (ListTenantMembershipsResponse);
 }
 
 // --- Messages -----------------------------------------------------
@@ -333,4 +339,27 @@ message GetIdentityRequest {}
 message GetIdentityResponse {
   string person_node_id = 1;  // empty until the identity bind lands
   string email = 2;           // signed-in email; empty when signed out
+}
+
+// --- Discovery-driven sign-in (#409) ------------------------------
+message ListTenantMembershipsRequest {}
+message TenantMembershipInfo {
+  string tenant_id = 1;  // tenant id (the billable unit)
+  string schema = 2;     // tenant schema (tenant_<id>); may be empty if not returned
+  string status = 3;     // pending | active | suspended | removed
+  string role = 4;       // owner | tenant-admin | member (open set); may be empty
+}
+message ListTenantMembershipsResponse {
+  // Every tenant the caller belongs to, with its authoritative registry status.
+  repeated TenantMembershipInfo memberships = 1;
+  // Selection hint derived from the ACTIVE memberships. The UI drives the flow from
+  // this rather than re-deriving it, so daemon and client agree on the count.
+  enum Selection {
+    NO_WORKSPACE = 0;  // zero active tenants
+    AUTO_SELECT  = 1;  // exactly one active tenant -> auto-select it
+    PICKER       = 2;  // more than one active tenant -> show a picker
+  }
+  Selection selection = 2;
+  // Populated only when selection == AUTO_SELECT: the single active tenant to bind.
+  TenantMembershipInfo auto_selected = 3;
 }
