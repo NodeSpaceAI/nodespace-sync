@@ -270,6 +270,19 @@ impl MembershipStatus {
         }
     }
 
+    /// The canonical status string (round-trips [`MembershipStatus::parse`] for the
+    /// known variants; an `Unknown` yields its wrapped value). Used to surface the
+    /// status over gRPC.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+            Self::Removed => "removed",
+            Self::Unknown(s) => s,
+        }
+    }
+
     /// The terminal sync state this status maps to, if any (sync#371):
     /// `removed → Evicted`, `suspended → SubscriptionExpired`. `active` / `pending`
     /// / an unknown value are **not** terminal (return `None`) — the session keeps
@@ -394,6 +407,37 @@ pub fn status_for_tenant<'a>(
         .iter()
         .find(|m| m.tenant == tenant_or_schema || m.schema.as_deref() == Some(tenant_or_schema))
         .map(|m| &m.status)
+}
+
+/// The sign-in tenant-selection outcome (sync#409), derived from the caller's
+/// **active** memberships. Drives discovery-driven sign-in: the UI renders no
+/// workspace, auto-selects the single tenant, or shows a picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TenantSelection {
+    /// Zero active tenants — the user belongs to no syncable workspace (a pending
+    /// invite is not yet selectable; a removed/suspended tenant is not offered).
+    NoWorkspace,
+    /// Exactly one active tenant — auto-select it (no picker).
+    AutoSelect(TenantMembership),
+    /// More than one active tenant — the UI must show a picker over these.
+    Picker(Vec<TenantMembership>),
+}
+
+/// Choose the sign-in tenant from the caller's memberships (sync#409). Only
+/// `active` tenants are selectable — `pending` (awaiting approval),
+/// `suspended`/`removed` (terminal) are excluded: `0 → NoWorkspace`, `1 →
+/// AutoSelect`, `N → Picker`.
+pub fn select_tenant(memberships: &[TenantMembership]) -> TenantSelection {
+    let mut active: Vec<TenantMembership> = memberships
+        .iter()
+        .filter(|m| m.status == MembershipStatus::Active)
+        .cloned()
+        .collect();
+    match active.len() {
+        0 => TenantSelection::NoWorkspace,
+        1 => TenantSelection::AutoSelect(active.pop().expect("len checked == 1")),
+        _ => TenantSelection::Picker(active),
+    }
 }
 
 /// The terminal sync state for the daemon's bound tenant, given the caller's
@@ -773,5 +817,59 @@ mod tests {
             None,
             "absence must be non-terminal — a shape mismatch must never false-evict"
         );
+    }
+
+    #[test]
+    fn membership_status_as_str_round_trips() {
+        for s in ["pending", "active", "suspended", "removed"] {
+            assert_eq!(MembershipStatus::parse(s).as_str(), s);
+        }
+        assert_eq!(
+            MembershipStatus::Unknown("frozen".into()).as_str(),
+            "frozen"
+        );
+    }
+
+    #[test]
+    fn select_tenant_zero_one_many() {
+        // 0 active → NoWorkspace (a lone pending/suspended/removed is not selectable).
+        let rows = parse_tenant_memberships(
+            r#"[{"tenant_id":"t1","status":"pending"},{"tenant_id":"t2","status":"suspended"}]"#,
+        )
+        .unwrap();
+        assert_eq!(select_tenant(&rows), TenantSelection::NoWorkspace);
+
+        // 1 active → AutoSelect that one (ignoring non-active siblings).
+        let rows = parse_tenant_memberships(
+            r#"[{"tenant_id":"t1","status":"pending"},{"tenant_id":"t2","tenant_schema":"tenant_t2","status":"active","role":"member"}]"#,
+        )
+        .unwrap();
+        match select_tenant(&rows) {
+            TenantSelection::AutoSelect(t) => {
+                assert_eq!(t.tenant, "t2");
+                assert_eq!(t.schema.as_deref(), Some("tenant_t2"));
+            }
+            other => panic!("expected AutoSelect, got {other:?}"),
+        }
+
+        // N active → Picker over exactly the active ones.
+        let rows = parse_tenant_memberships(
+            r#"[
+                {"tenant_id":"a","status":"active"},
+                {"tenant_id":"b","status":"active"},
+                {"tenant_id":"c","status":"removed"}
+            ]"#,
+        )
+        .unwrap();
+        match select_tenant(&rows) {
+            TenantSelection::Picker(ts) => {
+                assert_eq!(ts.len(), 2, "removed tenant excluded from the picker");
+                assert!(ts.iter().all(|t| t.status == MembershipStatus::Active));
+            }
+            other => panic!("expected Picker, got {other:?}"),
+        }
+
+        // Empty membership list → NoWorkspace.
+        assert_eq!(select_tenant(&[]), TenantSelection::NoWorkspace);
     }
 }

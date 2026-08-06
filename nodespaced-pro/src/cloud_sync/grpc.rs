@@ -41,12 +41,16 @@ use crate::pb::{
     InitiateOAuthRequest, InitiateOAuthResponse, Invite, JoinCollectionRequest, JoinRequest,
     JoinableCollection, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
     ListJoinableCollectionsRequest, ListJoinableCollectionsResponse, ListMembersRequest,
-    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, Member, MembershipAck,
-    MigrationProgressEvent, MigrationRequest, RemoveMemberRequest, RequestJoinRequest,
-    RequestJoinResponse, RevokeInviteRequest, SetMemberRequest, SignOutRequest, SignOutResponse,
-    SyncStatusEvent, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
+    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, ListTenantMembershipsRequest,
+    ListTenantMembershipsResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
+    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
+    SetMemberRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMembershipInfo,
+    TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
+use nodespace_sync::pull::membership::{
+    fetch_my_tenant_memberships, select_tenant, TenantMembership, TenantSelection,
+};
 
 use super::orchestrator::spawn_orchestrator;
 use super::CloudSyncSvc;
@@ -118,6 +122,18 @@ pub fn sync_status_to_pb(s: &SyncStatus) -> SyncStatusEvent {
         state: state as i32,
         detail,
         ..Default::default()
+    }
+}
+
+/// Shape a `TenantMembership` into its gRPC wire form (#409). Absent optional
+/// fields (schema/role) serialize as empty strings, matching the proto's
+/// no-null-scalars convention.
+fn membership_to_info(m: &TenantMembership) -> TenantMembershipInfo {
+    TenantMembershipInfo {
+        tenant_id: m.tenant.clone(),
+        schema: m.schema.clone().unwrap_or_default(),
+        status: m.status.as_str().to_string(),
+        role: m.role.clone().unwrap_or_default(),
     }
 }
 
@@ -655,6 +671,44 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
+    async fn list_tenant_memberships(
+        &self,
+        _req: Request<ListTenantMembershipsRequest>,
+    ) -> Result<Response<ListTenantMembershipsResponse>, Status> {
+        // Discovery-driven sign-in (#409): enumerate the caller's tenants and return
+        // the 0/1/N selection hint. Requires a live session token — the control-plane
+        // RPC keys on auth.uid(). A fetch failure is UNAVAILABLE (transient / the RPC
+        // isn't deployed on this deployment yet), never a crash.
+        use crate::pb::list_tenant_memberships_response::Selection;
+        let Some(token) = self.token_store.current().await else {
+            return Err(Status::unauthenticated("no session token — sign in first"));
+        };
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| Status::internal(format!("http client: {e}")))?;
+        let memberships = fetch_my_tenant_memberships(
+            &http,
+            &self.config.base_url,
+            &self.config.anon_key,
+            &token.access_token,
+        )
+        .await
+        .map_err(|e| Status::unavailable(format!("my_tenant_memberships: {e}")))?;
+
+        let infos: Vec<TenantMembershipInfo> = memberships.iter().map(membership_to_info).collect();
+        let (selection, auto_selected) = match select_tenant(&memberships) {
+            TenantSelection::NoWorkspace => (Selection::NoWorkspace, None),
+            TenantSelection::AutoSelect(t) => (Selection::AutoSelect, Some(membership_to_info(&t))),
+            TenantSelection::Picker(_) => (Selection::Picker, None),
+        };
+        Ok(Response::new(ListTenantMembershipsResponse {
+            memberships: infos,
+            selection: selection as i32,
+            auto_selected,
+        }))
+    }
+
     async fn sign_out(
         &self,
         _req: Request<SignOutRequest>,
@@ -1159,6 +1213,74 @@ mod tests {
             svc.token_store.current().await.is_none(),
             "local token still cleared after the revoke attempt"
         );
+    }
+
+    /// #409: enumeration is a control-plane RPC keyed on the caller — no session
+    /// token, no answer (UNAUTHENTICATED rather than a bogus empty list).
+    #[tokio::test]
+    async fn list_tenant_memberships_requires_a_session_token() {
+        let (svc, _dir) = make_test_svc().await;
+        let err = svc
+            .list_tenant_memberships(Request::new(ListTenantMembershipsRequest {}))
+            .await
+            .expect_err("no session token must be rejected");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// #409: the handler enumerates every tenant the caller belongs to and derives
+    /// the 0/1/N selection hint — one active tenant (a sibling `pending` is not
+    /// selectable) auto-selects, carrying the tenant's schema + role.
+    #[tokio::test]
+    async fn list_tenant_memberships_enumerates_and_auto_selects_single_active() {
+        use crate::pb::list_tenant_memberships_response::Selection;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"[{"tenant_id":"t1","tenant_schema":"tenant_t1","status":"active","role":"owner"},{"tenant_id":"t2","status":"pending"}]"#;
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = format!("http://{addr}");
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        let resp = svc
+            .list_tenant_memberships(Request::new(ListTenantMembershipsRequest {}))
+            .await
+            .expect("enumeration succeeds")
+            .into_inner();
+        assert_eq!(
+            resp.memberships.len(),
+            2,
+            "every tenant enumerated, including the pending one"
+        );
+        assert_eq!(
+            resp.selection,
+            Selection::AutoSelect as i32,
+            "exactly one ACTIVE tenant → auto-select (pending is not selectable)"
+        );
+        let auto = resp.auto_selected.expect("auto-selected tenant present");
+        assert_eq!(auto.tenant_id, "t1");
+        assert_eq!(auto.schema, "tenant_t1");
+        assert_eq!(auto.status, "active");
+        assert_eq!(auto.role, "owner");
     }
 
     /// S6: SignOut drops the in-memory token, wipes the persisted refresh
