@@ -41,11 +41,13 @@ use crate::pb::{
     InitiateOAuthRequest, InitiateOAuthResponse, Invite, JoinCollectionRequest, JoinRequest,
     JoinableCollection, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
     ListJoinableCollectionsRequest, ListJoinableCollectionsResponse, ListMembersRequest,
-    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, ListTenantMembershipsRequest,
-    ListTenantMembershipsResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
-    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
-    SetMemberRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMembershipInfo,
-    TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
+    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, ListTenantMembersRequest,
+    ListTenantMembersResponse, ListTenantMembershipsRequest, ListTenantMembershipsResponse, Member,
+    MembershipAck, MigrationProgressEvent, MigrationRequest, RemoveMemberRequest,
+    RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest, SetMemberRequest,
+    SetTenantRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember,
+    TenantMembershipInfo, TransferOwnershipRequest, TriggerSyncRequest, TriggerSyncResponse,
+    WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -134,6 +136,18 @@ fn membership_to_info(m: &TenantMembership) -> TenantMembershipInfo {
         schema: m.schema.clone().unwrap_or_default(),
         status: m.status.as_str().to_string(),
         role: m.role.clone().unwrap_or_default(),
+    }
+}
+
+/// Map a `list_tenant_members` PostgREST row into a `TenantMember` (#284). Field
+/// names mirror the per-collection roster (`person_node_id`) plus the tenant
+/// role/status; absent fields default to "" via `str_field`.
+fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
+    TenantMember {
+        person_id: str_field(m, "person_node_id"),
+        email: str_field(m, "email"),
+        role: str_field(m, "role"),
+        status: str_field(m, "status"),
     }
 }
 
@@ -478,6 +492,58 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             })
             .collect();
         Ok(Response::new(ListMembersResponse { members }))
+    }
+
+    async fn list_tenant_members(
+        &self,
+        _req: Request<ListTenantMembersRequest>,
+    ) -> Result<Response<ListTenantMembersResponse>, Status> {
+        // Tenant-wide roster (#284): all users of the active tenant with their
+        // tenant role + admission status. A thin pass-through over the cloud
+        // `list_tenant_members` RPC — the cloud gates who may read it.
+        let body = self
+            .membership_call("list_tenant_members", serde_json::json!({}))
+            .await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| Status::internal(format!("decode list_tenant_members: {e}")))?;
+        let members = rows.iter().map(tenant_member_from_row).collect();
+        Ok(Response::new(ListTenantMembersResponse { members }))
+    }
+
+    async fn set_tenant_role(
+        &self,
+        req: Request<SetTenantRoleRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        // Assign a tenant-wide role (owner / tenant-admin / member) via the cloud
+        // `set_tenant_role` RPC. The cloud enforces the owner/admin predicates and
+        // the exactly-one-owner invariant; the daemon only forwards the JWT + args.
+        let r = req.into_inner();
+        self.membership_call(
+            "set_tenant_role",
+            serde_json::json!({"p_person": r.person_id, "p_role": r.role}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    async fn transfer_ownership(
+        &self,
+        req: Request<TransferOwnershipRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        // Transfer sole ownership to another member via the cloud
+        // `transfer_ownership` RPC (preserves the exactly-one-owner invariant
+        // atomically). Cloud-gated; daemon forwards only.
+        let r = req.into_inner();
+        self.membership_call(
+            "transfer_ownership",
+            serde_json::json!({"p_person": r.person_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
     }
 
     async fn list_joinable_collections(
@@ -1281,6 +1347,91 @@ mod tests {
         assert_eq!(auto.schema, "tenant_t1");
         assert_eq!(auto.status, "active");
         assert_eq!(auto.role, "owner");
+    }
+
+    /// #284: the tenant roster maps each PostgREST row into a TenantMember,
+    /// tolerating an absent email (a member who never surfaced one).
+    #[test]
+    fn tenant_member_from_row_maps_roster() {
+        let owner = serde_json::json!({
+            "person_node_id": "person-1",
+            "email": "owner@ex.com",
+            "role": "owner",
+            "status": "active",
+        });
+        let m = tenant_member_from_row(&owner);
+        assert_eq!(m.person_id, "person-1");
+        assert_eq!(m.email, "owner@ex.com");
+        assert_eq!(m.role, "owner");
+        assert_eq!(m.status, "active");
+        // A pending member with no email → empty string, not a panic.
+        let pending = serde_json::json!({"person_node_id": "person-2", "role": "member", "status": "pending"});
+        let m = tenant_member_from_row(&pending);
+        assert_eq!(m.person_id, "person-2");
+        assert_eq!(m.email, "");
+        assert_eq!(m.status, "pending");
+    }
+
+    /// #284: SetTenantRole forwards to the cloud `set_tenant_role` RPC with the
+    /// person + role args. Captures the outbound request to lock the RPC path +
+    /// arg names (the cloud is the authority; this pins the daemon side).
+    #[tokio::test]
+    async fn set_tenant_role_forwards_person_and_role() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnull")
+                    .await;
+                let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+        });
+
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = format!("http://{addr}");
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        svc.set_tenant_role(Request::new(SetTenantRoleRequest {
+            person_id: "person-9".into(),
+            role: "tenant-admin".into(),
+        }))
+        .await
+        .expect("set_tenant_role succeeds against the mock");
+
+        let req = tokio::time::timeout(Duration::from_secs(5), req_rx)
+            .await
+            .expect("set_tenant_role never called out")
+            .expect("mock dropped the request");
+        let line = req.lines().next().unwrap_or("");
+        assert!(
+            line.starts_with("POST /rest/v1/rpc/set_tenant_role"),
+            "expected the set_tenant_role RPC, got: {line:?}"
+        );
+        assert!(
+            req.contains("\"p_person\":\"person-9\""),
+            "forwards p_person; got:\n{req}"
+        );
+        assert!(
+            req.contains("\"p_role\":\"tenant-admin\""),
+            "forwards p_role; got:\n{req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer jwt-abc"),
+            "forwards the caller JWT so the cloud can gate; got:\n{req}"
+        );
     }
 
     /// S6: SignOut drops the in-memory token, wipes the persisted refresh
