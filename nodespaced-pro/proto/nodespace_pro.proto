@@ -114,6 +114,14 @@ service CloudSyncService {
   // plus a selection hint the UI uses to drive 0 -> no-workspace, 1 -> auto-select,
   // N -> picker. The picker's chosen tenant is bound via BindTenant.
   rpc ListTenantMemberships (ListTenantMembershipsRequest) returns (ListTenantMembershipsResponse);
+
+  // Tenant-wide user management (#284, ADR-066 Decision 2: owner / tenant-admin /
+  // member). Thin JWT-forwarding callers over the live cloud RPCs; the cloud
+  // enforces every gate (owner/admin predicates, exactly-one-owner, person-node
+  // protection), the daemon adds no authorization of its own.
+  rpc ListTenantMembers (ListTenantMembersRequest) returns (ListTenantMembersResponse);
+  rpc SetTenantRole (SetTenantRoleRequest) returns (MembershipAck);
+  rpc TransferOwnership (TransferOwnershipRequest) returns (MembershipAck);
 }
 
 // --- Messages -----------------------------------------------------
@@ -362,4 +370,23 @@ message ListTenantMembershipsResponse {
   Selection selection = 2;
   // Populated only when selection == AUTO_SELECT: the single active tenant to bind.
   TenantMembershipInfo auto_selected = 3;
+}
+
+// --- Tenant-wide user management (#284) ---------------------------
+message ListTenantMembersRequest {}
+message TenantMember {
+  string person_id = 1;  // person node id (the has_role edge subject)
+  string email = 2;      // signed-in email, if known
+  string role = 3;       // owner | tenant-admin | member
+  string status = 4;     // pending | active
+}
+message ListTenantMembersResponse {
+  repeated TenantMember members = 1;
+}
+message SetTenantRoleRequest {
+  string person_id = 1;  // target person node
+  string role = 2;       // owner | tenant-admin | member
+}
+message TransferOwnershipRequest {
+  string person_id = 1;  // the person to make the new sole owner
 }
