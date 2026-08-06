@@ -233,6 +233,182 @@ pub async fn call_membership_rpc(
     Ok((status, body))
 }
 
+/// Registry membership status for a tenant (ADR-066). This is the control-plane
+/// status carried on `platform.auth_links` and surfaced to the client through the
+/// `my_tenant_memberships()` SECURITY DEFINER RPC. It is the **authoritative**
+/// disambiguator between a real access change and a transient outage — the daemon
+/// keys terminal sync states on this, never on guessing from RLS-empty reads or a
+/// 42501 alone (those also fire on a network blip / half-applied server state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MembershipStatus {
+    /// Invited but not yet admitted (awaiting an admin's approval).
+    Pending,
+    /// Admitted and syncing normally.
+    Active,
+    /// Access paused — a lapsed subscription (billing) parks the workspace
+    /// read-only/local-only until re-subscription within the retention window.
+    Suspended,
+    /// Removed from the tenant — the user's `auth_links` row is gone/removed.
+    /// Recovery only via a fresh invite (re-runs the bind flow).
+    Removed,
+    /// A status string the client doesn't recognize — treated as non-terminal
+    /// (never evict on an unknown value; a newer server enum must not strand a
+    /// client into a false terminal state).
+    Unknown(String),
+}
+
+impl MembershipStatus {
+    /// Parse the registry status string (`pending|active|suspended|removed`).
+    /// Case-insensitive; anything else is [`MembershipStatus::Unknown`].
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" => Self::Pending,
+            "active" => Self::Active,
+            "suspended" => Self::Suspended,
+            "removed" => Self::Removed,
+            other => Self::Unknown(other.to_string()),
+        }
+    }
+
+    /// The terminal sync state this status maps to, if any (sync#371):
+    /// `removed → Evicted`, `suspended → SubscriptionExpired`. `active` / `pending`
+    /// / an unknown value are **not** terminal (return `None`) — the session keeps
+    /// running / reconnecting.
+    pub fn terminal_state(&self) -> Option<TerminalState> {
+        match self {
+            Self::Removed => Some(TerminalState::Evicted),
+            Self::Suspended => Some(TerminalState::SubscriptionExpired),
+            Self::Pending | Self::Active | Self::Unknown(_) => None,
+        }
+    }
+}
+
+/// A terminal sync state: the session stops, ALL local data is retained, the
+/// outbox is parked (no retry loop, no discard), and the sync pill shows distinct
+/// copy. The two states share machinery and differ only in copy + recoverability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalState {
+    /// Removed from the workspace (`removed`). Recovery only via a fresh invite.
+    Evicted,
+    /// Subscription lapsed (`suspended`). Cached data stays (local-only mode);
+    /// re-subscription within the retention window drains the parked outbox and
+    /// sync resumes automatically.
+    SubscriptionExpired,
+}
+
+/// A tenant the signed-in user belongs to, as returned by `my_tenant_memberships()`.
+/// The `status` is the authoritative registry lifecycle value; `role` is the
+/// user's role in that tenant (`owner`/`tenant-admin`/`member`, open set).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantMembership {
+    /// Tenant id (the billable unit — one tenant = one Postgres schema).
+    pub tenant: String,
+    /// Tenant schema name (`tenant_<id>`) when the RPC returns it; the daemon
+    /// binds a database to this schema.
+    pub schema: Option<String>,
+    /// Registry lifecycle status.
+    pub status: MembershipStatus,
+    /// The user's role in this tenant, if returned.
+    pub role: Option<String>,
+}
+
+/// The caller's tenant memberships, via `POST /rest/v1/rpc/my_tenant_memberships`
+/// (ADR-066 discovery). This is a **control-plane** RPC (SECURITY DEFINER over
+/// `platform.auth_links`), so it resolves in the `public` schema — NOT a tenant
+/// schema — and returns exactly this JWT's own tenant rows.
+///
+/// The row decode is deliberately tolerant (optional fields + column-name aliases)
+/// so a benign server-side shape addition doesn't break the client; an unrecognized
+/// `status` string decodes to [`MembershipStatus::Unknown`] (non-terminal) rather
+/// than erroring. Used by discovery-driven sign-in (0/1/N selection) and by the
+/// reconcile-time terminal-state check.
+pub async fn fetch_my_tenant_memberships(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    jwt: &str,
+) -> Result<Vec<TenantMembership>> {
+    let url = format!(
+        "{}/rest/v1/rpc/my_tenant_memberships",
+        base_url.trim_end_matches('/')
+    );
+    let resp = http
+        .post(&url)
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        // Control-plane RPC lives in the public schema, not a tenant schema.
+        .header("Accept-Profile", "public")
+        .header("Content-Profile", "public")
+        .header("Content-Type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .context("rpc my_tenant_memberships")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("my_tenant_memberships failed: HTTP {status}: {body}");
+    }
+    parse_tenant_memberships(&body)
+}
+
+/// Decode the `my_tenant_memberships()` response body into [`TenantMembership`]s.
+/// Split out from the fetch so the pure decode is unit-testable without a network.
+pub fn parse_tenant_memberships(body: &str) -> Result<Vec<TenantMembership>> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(alias = "tenant_id")]
+        tenant: Option<String>,
+        #[serde(alias = "tenant_schema", alias = "schema_name")]
+        schema: Option<String>,
+        status: Option<String>,
+        role: Option<String>,
+    }
+    let rows: Vec<Row> =
+        serde_json::from_str(body).context("decode my_tenant_memberships response")?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TenantMembership {
+            tenant: r.tenant.unwrap_or_default(),
+            schema: r.schema,
+            status: r
+                .status
+                .as_deref()
+                .map(MembershipStatus::parse)
+                .unwrap_or(MembershipStatus::Unknown(String::new())),
+            role: r.role,
+        })
+        .collect())
+}
+
+/// The registry status for one specific tenant among the caller's memberships,
+/// matched by tenant id **or** schema name. `None` when the tenant isn't in the
+/// list at all — an absent `auth_links` row, which the caller treats exactly like
+/// `removed` (the row was deleted, e.g. after full tenant deletion), NOT like an
+/// outage (an outage is a fetch error, handled separately by the caller).
+pub fn status_for_tenant<'a>(
+    memberships: &'a [TenantMembership],
+    tenant_or_schema: &str,
+) -> Option<&'a MembershipStatus> {
+    memberships
+        .iter()
+        .find(|m| m.tenant == tenant_or_schema || m.schema.as_deref() == Some(tenant_or_schema))
+        .map(|m| &m.status)
+}
+
+/// The terminal sync state for the daemon's bound tenant, given the caller's
+/// memberships (sync#371). `None` when the tenant is active/pending, unknown, or
+/// **not present** in the list. Absence is deliberately NON-terminal: a benign RPC
+/// shape mismatch (e.g. the row is keyed by an id the daemon can't match against
+/// its schema name) must never false-evict a user; only an explicit
+/// `removed`/`suspended` status on the matched tenant is authoritative.
+pub fn terminal_state_for(
+    memberships: &[TenantMembership],
+    tenant_or_schema: &str,
+) -> Option<TerminalState> {
+    status_for_tenant(memberships, tenant_or_schema).and_then(|s| s.terminal_state())
+}
+
 /// The membership delta between the last-known set and the current set.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MembershipDelta {
@@ -480,5 +656,122 @@ mod tests {
             &v(&["a", "b", "c", "d"]),
             &v(&["z"])
         ));
+    }
+
+    #[test]
+    fn membership_status_parses_case_insensitively() {
+        assert_eq!(
+            MembershipStatus::parse("pending"),
+            MembershipStatus::Pending
+        );
+        assert_eq!(MembershipStatus::parse("ACTIVE"), MembershipStatus::Active);
+        assert_eq!(
+            MembershipStatus::parse(" Suspended "),
+            MembershipStatus::Suspended
+        );
+        assert_eq!(
+            MembershipStatus::parse("removed"),
+            MembershipStatus::Removed
+        );
+        assert_eq!(
+            MembershipStatus::parse("frozen"),
+            MembershipStatus::Unknown("frozen".into())
+        );
+    }
+
+    #[test]
+    fn only_removed_and_suspended_are_terminal() {
+        // removed → Evicted, suspended → SubscriptionExpired; everything else keeps
+        // the session running (never evict on active/pending/unknown).
+        assert_eq!(
+            MembershipStatus::Removed.terminal_state(),
+            Some(TerminalState::Evicted)
+        );
+        assert_eq!(
+            MembershipStatus::Suspended.terminal_state(),
+            Some(TerminalState::SubscriptionExpired)
+        );
+        assert_eq!(MembershipStatus::Active.terminal_state(), None);
+        assert_eq!(MembershipStatus::Pending.terminal_state(), None);
+        assert_eq!(
+            MembershipStatus::Unknown("frozen".into()).terminal_state(),
+            None,
+            "an unrecognized server status must NOT strand the client into a terminal state"
+        );
+    }
+
+    #[test]
+    fn parse_tenant_memberships_is_tolerant() {
+        // Canonical column names + aliases (tenant_id / tenant_schema) both decode;
+        // a missing status → Unknown(""); extra fields are ignored.
+        let body = r#"[
+            {"tenant_id":"t1","tenant_schema":"tenant_t1","status":"active","role":"owner","extra":1},
+            {"tenant":"t2","schema_name":"tenant_t2","status":"REMOVED"},
+            {"tenant_id":"t3"}
+        ]"#;
+        let rows = parse_tenant_memberships(body).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].tenant, "t1");
+        assert_eq!(rows[0].schema.as_deref(), Some("tenant_t1"));
+        assert_eq!(rows[0].status, MembershipStatus::Active);
+        assert_eq!(rows[0].role.as_deref(), Some("owner"));
+        assert_eq!(rows[1].tenant, "t2");
+        assert_eq!(rows[1].schema.as_deref(), Some("tenant_t2"));
+        assert_eq!(rows[1].status, MembershipStatus::Removed);
+        assert_eq!(
+            rows[2].status,
+            MembershipStatus::Unknown(String::new()),
+            "a row without a status decodes to a non-terminal Unknown, not an error"
+        );
+    }
+
+    #[test]
+    fn status_for_tenant_matches_id_or_schema_and_absent_is_none() {
+        let rows = parse_tenant_memberships(
+            r#"[{"tenant_id":"t1","tenant_schema":"tenant_t1","status":"suspended"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            status_for_tenant(&rows, "t1"),
+            Some(&MembershipStatus::Suspended),
+            "matched by tenant id"
+        );
+        assert_eq!(
+            status_for_tenant(&rows, "tenant_t1"),
+            Some(&MembershipStatus::Suspended),
+            "matched by schema name"
+        );
+        assert_eq!(
+            status_for_tenant(&rows, "t-absent"),
+            None,
+            "a tenant not in the membership list yields None (caller treats as removed, not outage)"
+        );
+    }
+
+    #[test]
+    fn terminal_state_for_maps_bound_tenant_and_absent_is_non_terminal() {
+        let rows = parse_tenant_memberships(
+            r#"[
+                {"tenant_id":"t-active","tenant_schema":"tenant_active","status":"active"},
+                {"tenant_id":"t-gone","tenant_schema":"tenant_gone","status":"removed"},
+                {"tenant_id":"t-lapsed","tenant_schema":"tenant_lapsed","status":"suspended"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(terminal_state_for(&rows, "tenant_active"), None);
+        assert_eq!(
+            terminal_state_for(&rows, "tenant_gone"),
+            Some(TerminalState::Evicted)
+        );
+        assert_eq!(
+            terminal_state_for(&rows, "t-lapsed"),
+            Some(TerminalState::SubscriptionExpired),
+            "matched by tenant id too"
+        );
+        assert_eq!(
+            terminal_state_for(&rows, "tenant_never_heard_of"),
+            None,
+            "absence must be non-terminal — a shape mismatch must never false-evict"
+        );
     }
 }

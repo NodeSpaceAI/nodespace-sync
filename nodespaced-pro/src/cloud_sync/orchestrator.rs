@@ -18,6 +18,9 @@ use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::migration::push::{
     is_migratable_id, push_children_edges, push_node, NodePushOutcome,
 };
+use nodespace_sync::pull::membership::{
+    fetch_my_tenant_memberships, terminal_state_for, TerminalState,
+};
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
 use nodespace_sync::push::supabase::PushNode;
@@ -140,6 +143,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     const BACKOFF_BASE: Duration = Duration::from_secs(2);
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
     const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+    // How often a parked terminal session re-checks the registry for recovery
+    // (a fresh invite / re-subscription flipping the status back to active). A
+    // token change wakes it sooner; this bounds the worst case.
+    const TERMINAL_RECHECK: Duration = Duration::from_secs(60);
     let mut backoff = BACKOFF_BASE;
 
     // Permanently-rejected push ids, shared across every reconnect's sweep so a
@@ -200,6 +207,39 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let Some(token) = handles.current_token().await else {
             continue;
         };
+
+        // --- Step 1.7 — terminal-state gate (sync#371) ---
+        // Before building the live sync service, consult the AUTHORITATIVE registry
+        // status for the bound tenant (`my_tenant_memberships`). `removed` → evicted,
+        // `suspended` → subscription-expired. On a terminal status we retain ALL local
+        // data, spawn NO sync/push task (so the outbox is parked — nothing uploads and
+        // nothing is discarded), surface distinct copy on the pill, and park until
+        // recovery (a fresh invite re-auths the token, or a re-subscription flips the
+        // status back to active) or cancellation — re-checking on each wake. A fetch
+        // ERROR is an OUTAGE, never an eviction (`detect_terminal_state` returns `None`
+        // on error), so we fall through and connect normally rather than guessing a
+        // terminal state from a transient failure.
+        if let Some(terminal) = detect_terminal_state(&config, &token.access_token).await {
+            let (state, detail) = terminal_pill(terminal, &config.schema);
+            let user_email = jwt_email(&token.access_token).unwrap_or_default();
+            let _ = handles.user_email_tx.send(user_email.clone());
+            let _ = status_tx.send(SyncStatusEvent {
+                state: state as i32,
+                detail,
+                user_email,
+            });
+            warn!(
+                ?terminal,
+                schema = %config.schema,
+                "terminal sync state — parking session; local data retained, outbox parked"
+            );
+            tokio::select! {
+                _ = cancel.cancelled() => continue,
+                _ = tokio::time::sleep(TERMINAL_RECHECK) => {}
+                _ = handles.token_store.wait_for_change() => {}
+            }
+            continue;
+        }
 
         // --- Step 2 — start the live service, then run the heavy startup catch-up
         //     (reconnect replay + relationship reconciliation + membership
@@ -674,6 +714,46 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     }
 }
 
+/// Consult the authoritative registry status for the bound tenant and return the
+/// terminal sync state, if any (sync#371). `removed` → Evicted, `suspended` →
+/// SubscriptionExpired. Returns `None` on active/pending/unknown/absent AND on any
+/// fetch ERROR — a transport failure is an OUTAGE, never an eviction, so the caller
+/// connects normally and retries. The registry (not an RLS-empty read or a 42501)
+/// is the only signal trusted to enter a terminal state, per the issue's
+/// "never guess from errors alone".
+async fn detect_terminal_state(config: &ProConfig, jwt: &str) -> Option<TerminalState> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match fetch_my_tenant_memberships(&http, &config.base_url, &config.anon_key, jwt).await {
+        Ok(memberships) => terminal_state_for(&memberships, &config.schema),
+        Err(e) => {
+            warn!(error = %e, "terminal-state gate: my_tenant_memberships fetch failed — treating as outage, connecting normally");
+            None
+        }
+    }
+}
+
+/// The pill state + user-facing copy for a terminal sync state (sync#371). The two
+/// states differ only in copy + recoverability: eviction recovers via a fresh
+/// invite; a lapsed subscription recovers via re-subscription (data stays,
+/// local-only mode, the parked outbox drains on resume).
+fn terminal_pill(state: TerminalState, schema: &str) -> (PbState, String) {
+    match state {
+        TerminalState::Evicted => (
+            PbState::Evicted,
+            format!("You were removed from workspace {schema}; your local copy is intact."),
+        ),
+        TerminalState::SubscriptionExpired => (
+            PbState::SubscriptionExpired,
+            "Subscription expired — your data stays available in local-only mode. \
+             Re-subscribe to resume sync automatically."
+                .to_string(),
+        ),
+    }
+}
+
 /// Whether a domain event is a *local* (not sync-applied) node CREATE — the only
 /// event class that can leave cloud-missing nodes behind under root-only-notify
 /// bulk import. Sync-applied events carry the sync-service origin tag (L1) and are
@@ -1129,10 +1209,7 @@ impl PushSweepContext {
                 swept.insert(k);
             }
         }
-        info!(
-            pushed,
-            rls_rejected, "unsynced membership sweep: complete"
-        );
+        info!(pushed, rls_rejected, "unsynced membership sweep: complete");
         Ok(())
     }
 }
@@ -1441,6 +1518,28 @@ mod tests {
     }
 
     #[test]
+    fn terminal_pill_maps_state_and_names_the_workspace() {
+        // Eviction → EVICTED, names the workspace, promises the local copy is intact.
+        let (state, detail) = terminal_pill(TerminalState::Evicted, "tenant_demo");
+        assert_eq!(state, PbState::Evicted);
+        assert!(
+            detail.contains("tenant_demo"),
+            "eviction copy names the workspace"
+        );
+        assert!(
+            detail.contains("intact"),
+            "eviction reassures data is retained"
+        );
+        // Subscription lapse → SUBSCRIPTION_EXPIRED, local-only + resume messaging.
+        let (state, detail) = terminal_pill(TerminalState::SubscriptionExpired, "tenant_demo");
+        assert_eq!(state, PbState::SubscriptionExpired);
+        assert!(detail.to_lowercase().contains("local-only"));
+        assert!(detail.to_lowercase().contains("re-subscribe"));
+        // The two states carry distinct pill states (not collapsed to ERROR).
+        assert_ne!(PbState::Evicted, PbState::SubscriptionExpired);
+    }
+
+    #[test]
     fn permanent_push_rejection_only_poisons_check_constraints() {
         // The observed runaway: pushing another user's node fails a 23514 CHECK
         // constraint identically forever → permanent, poison it.
@@ -1636,7 +1735,11 @@ mod tests {
             .await
             .unwrap();
         let doc = ns
-            .create_node(Node::new("text".into(), "doc".into(), serde_json::json!({})))
+            .create_node(Node::new(
+                "text".into(),
+                "doc".into(),
+                serde_json::json!({}),
+            ))
             .await
             .unwrap();
         ns.store().add_to_collection(&doc, &coll_a).await.unwrap();

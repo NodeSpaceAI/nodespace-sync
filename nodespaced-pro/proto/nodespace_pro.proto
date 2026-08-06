@@ -164,6 +164,14 @@ message SyncStatusEvent {
     SYNCING           = 5;
     CONNECTED         = 6;
     ERROR             = 7;
+    // Terminal states (sync#371): the session is stopped, ALL local data is
+    // retained, and the outbox is parked (no retry loop, no discard). They differ
+    // only in copy + recoverability.
+    // Removed from the workspace — recovery only via a fresh invite.
+    EVICTED               = 8;
+    // Subscription lapsed — cached data stays (local-only mode); re-subscription
+    // within the retention window drains the parked outbox and sync resumes.
+    SUBSCRIPTION_EXPIRED  = 9;
   }
   State state = 1;
   // Free-form context, e.g. error message or current LIVE SELECT cursor.
