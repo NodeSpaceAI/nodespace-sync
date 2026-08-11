@@ -660,6 +660,12 @@ async fn main() -> Result<()> {
     );
     let status_tx_for_auto = cloud_sync.status_tx_handle();
 
+    // ADR-041: teach core's cascade delete to refuse a subtree the actor cannot read
+    // in full. Community keeps core's always-allow default; a Pro daemon answers from
+    // the bound tenant instead. The gate resolves the session/tenant lazily, so it is
+    // safe to inject before any sign-in has happened.
+    node_service.set_subtree_access_gate(Arc::new(cloud_sync.subtree_access_gate()?));
+
     // One-time cleanup of any legacy plaintext session file (superseded by
     // keychain storage, S2) — runs whichever launch path follows.
     auth::session::purge_legacy_file(&pro_config.user_id);

@@ -90,6 +90,11 @@ async fn main() -> Result<()> {
             // subtrees: this check only probes that the import RPC responds, so
             // it has no reason to rewrite a graph it may be sharing.
             replace: false,
+            // Walk filters — inert here (this check hands the daemon an explicit,
+            // already-collected file list), so they carry their off values.
+            include_agent_files: false,
+            include_hidden: false,
+            no_recursion: false,
         }),
     };
 
