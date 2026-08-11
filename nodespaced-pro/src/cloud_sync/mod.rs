@@ -9,6 +9,8 @@
 //! - [`identity`] — PersonNode ↔ Supabase-identity bind and JWT claim decode.
 //! - [`apply`] — the pull-apply engine: has_child ordering, orphan-edge buffer,
 //!   and the recovered-items log.
+//! - [`subtree_gate`] — the Pro answer to core's pre-delete subtree access gate,
+//!   backed by the tenant's inaccessible-descendant count RPC.
 //!
 //! This module owns the shared state every submodule threads through: the
 //! `ProConfig`, the `CloudSyncSvc` gRPC-service struct, and `OrchestratorHandles`
@@ -23,8 +25,10 @@ mod grpc;
 mod identity;
 mod orchestrator;
 mod reconnect;
+mod subtree_gate;
 
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator, AutoSignin};
+pub use subtree_gate::ProSubtreeAccessGate;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -170,6 +174,81 @@ impl SessionRegistrar {
         Self {
             cancel,
             active: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+/// Resolves the tenant schema a tenant-scoped call must target: the live session's
+/// schema, or the boot config's when no session is active. Tenant-scoped calls
+/// follow the switched database (ADR-053), so a membership operation — or a
+/// pre-delete access check — after a switch hits the active tenant, not the boot one.
+///
+/// A handle rather than a method so a collaborator built outside `CloudSyncSvc`
+/// (the subtree access gate, which core owns the lifetime of) resolves the tenant
+/// through the same session slot instead of re-deriving it.
+#[derive(Clone)]
+pub struct ActiveSchema {
+    active: Arc<Mutex<Option<ActiveSession>>>,
+    fallback: String,
+}
+
+impl ActiveSchema {
+    /// The tenant schema to target right now.
+    pub async fn resolve(&self) -> String {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.schema.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.fallback.clone())
+    }
+
+    /// The tenant schema to target for a call scoped to *one specific database's*
+    /// data, or `None` when this resolver cannot name that database's tenant.
+    ///
+    /// [`resolve`](Self::resolve) answers "which tenant should the daemon talk to
+    /// right now", which is correct for calls the service issues on its own behalf
+    /// (membership, enable-sync). A check about *node ids belonging to a particular
+    /// database* needs a stronger guarantee: under ADR-053 single-active sync, a
+    /// live session on a different database names a tenant that has never seen
+    /// those ids, so asking it would produce a confident wrong answer rather than
+    /// an error. `None` means "cannot answer" — callers should skip the check.
+    pub async fn resolve_for_db(&self, db_id: &str) -> Option<String> {
+        match self.active.lock().await.as_ref() {
+            // A live session on another database: its schema does not describe db_id.
+            Some(session) if session.db_id != db_id => None,
+            // This database is syncing to a tenant.
+            Some(session) if !session.schema.is_empty() => Some(session.schema.clone()),
+            // Active but local-only (unbound): no tenant, so nothing to check.
+            Some(_) => None,
+            // No session at all: the configured schema is the boot database's tenant,
+            // matching what every other tenant-scoped call assumes.
+            None => Some(self.fallback.clone()),
+        }
+    }
+
+    /// A resolver with a live session on `db_id` syncing to `schema`, for tests
+    /// that need to distinguish "this database is active" from "another one is".
+    #[cfg(test)]
+    pub fn for_test_with_session(db_id: &str, schema: &str, fallback: String) -> Self {
+        Self {
+            active: Arc::new(Mutex::new(Some(ActiveSession {
+                db_id: db_id.to_string(),
+                schema: schema.to_string(),
+                cancel: None,
+            }))),
+            fallback,
+        }
+    }
+
+    /// A resolver with no live session, for tests that exercise a tenant-scoped
+    /// call without standing up a full `CloudSyncSvc`.
+    #[cfg(test)]
+    pub fn for_test(fallback: String) -> Self {
+        Self {
+            active: Arc::new(Mutex::new(None)),
+            fallback,
         }
     }
 }
@@ -551,18 +630,33 @@ impl CloudSyncSvc {
             .unwrap_or_else(|| self.default_db_id.clone())
     }
 
-    /// The tenant schema the control plane should target: the active session's,
-    /// or the boot config's when no session is active. Tenant-scoped RPCs
-    /// (membership, enable-sync) follow the switched database (ADR-053), so a
-    /// membership operation after a switch hits the active tenant, not the boot one.
+    /// Handle that resolves the tenant schema tenant-scoped calls must target
+    /// (see [`ActiveSchema`]).
+    pub fn active_schema_handle(&self) -> ActiveSchema {
+        ActiveSchema {
+            active: self.active.clone(),
+            fallback: self.config.schema.clone(),
+        }
+    }
+
+    /// The tenant schema the control plane should target, for the tenant-scoped
+    /// RPCs (membership, enable-sync) this service issues itself.
     pub(crate) async fn active_schema(&self) -> String {
-        self.active
-            .lock()
-            .await
-            .as_ref()
-            .map(|s| s.schema.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.config.schema.clone())
+        self.active_schema_handle().resolve().await
+    }
+
+    /// The Pro answer to core's pre-delete subtree access gate (ADR-041), wired to
+    /// this service's session state: it resolves the acting JWT the same way the
+    /// membership RPCs do, and the tenant schema for the boot/default database —
+    /// the one whose `NodeService` the gate is injected into. Injected via
+    /// `set_subtree_access_gate`; without it, core keeps its always-allow default.
+    pub fn subtree_access_gate(&self) -> anyhow::Result<ProSubtreeAccessGate> {
+        ProSubtreeAccessGate::new(
+            self.config.clone(),
+            self.token_store.clone(),
+            self.active_schema_handle(),
+            self.default_db_id.clone(),
+        )
     }
 
     /// The node service of the active database, or the boot/default one when no
