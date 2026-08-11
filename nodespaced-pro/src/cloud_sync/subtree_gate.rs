@@ -16,8 +16,9 @@
 //! **This gate is advisory.** The authority over what a peer may delete is the tenant's RLS
 //! policy set, applied when the delete is pushed. The gate exists only to surface the refusal
 //! *before* a local delete the cloud would reject — so every failure to reach an answer
-//! (transport error, non-2xx without a `42501`, unparseable body) allows the delete rather than
-//! blocking the user's local edit on cloud reachability.
+//! (transport error, an error that is not the RPC's own refusal, unparseable body, no usable
+//! session) allows the delete rather than blocking the user's local edit on cloud reachability.
+//! Only two outcomes deny: a positive count, and the RPC's own "cannot read the root" raise.
 
 use std::time::Duration;
 
@@ -35,8 +36,14 @@ use crate::auth::TokenStore;
 const INACCESSIBLE_COUNT_RPC: &str = "subtree_inaccessible_count";
 
 /// PostgREST surfaces this SQLSTATE (`insufficient_privilege`) when the caller cannot read the
-/// subtree root itself — the RPC raises rather than returning a count.
+/// subtree root itself — the RPC raises rather than returning a count. Postgres raises the same
+/// SQLSTATE for missing privileges generally, so the message below disambiguates.
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+
+/// The RPC's own refusal message. Pairing it with the SQLSTATE separates "you may not read this
+/// subtree" from every other insufficient_privilege (no EXECUTE grant, no identity row yet),
+/// which must fail open rather than block a delete.
+const ROOT_UNREADABLE_MSG: &str = "cannot delete a node you cannot access";
 
 /// Budget for the readability probe. A delete is interactive, so a stalled tenant must fail open
 /// promptly instead of freezing the UI behind the default (much longer) client timeout.
@@ -47,11 +54,20 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Resolves the acting JWT from the shared [`TokenStore`], exactly the way the service's
 /// membership RPCs do. The tenant schema, however, is resolved *for the database this gate
 /// guards* rather than for whichever session is live: under ADR-053 single-active sync, a
-/// session on another database names a tenant that has never seen these ids, and asking it
-/// would refuse a legitimate local delete. When no tenant can be named for the guarded
-/// database, the gate allows (see the advisory note above).
+/// session on another database names a tenant that has never seen these ids, so its answer
+/// would be meaningless rather than authoritative — an id it does not know takes the
+/// open-by-default branch and reports nothing hidden. A meaningless answer is not worth acting
+/// on in either direction, so the gate skips (allows) instead of asking.
+///
+/// **Coverage:** one gate guards one database — the boot/default one, where it is installed.
+/// Requests routed to another database reach a `NodeService` with core's always-allow default,
+/// i.e. the pre-existing behavior. Extending the check to every opened database is tracked
+/// separately.
 pub struct ProSubtreeAccessGate {
-    config: ProConfig,
+    /// PostgREST endpoint + publishable key. Deliberately not the whole `ProConfig`: the gate
+    /// has no use for the session credentials it also carries.
+    base_url: String,
+    anon_key: String,
     token_store: TokenStore,
     active_schema: ActiveSchema,
     /// The database whose `NodeService` this gate guards. The check is only
@@ -66,14 +82,15 @@ impl ProSubtreeAccessGate {
     /// resolver. Fails only if the HTTP client cannot be constructed, which would break every
     /// other cloud call too.
     pub fn new(
-        config: ProConfig,
+        config: &ProConfig,
         token_store: TokenStore,
         active_schema: ActiveSchema,
         guarded_db_id: String,
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder().timeout(CHECK_TIMEOUT).build()?;
         Ok(Self {
-            config,
+            base_url: config.base_url.clone(),
+            anon_key: config.anon_key.clone(),
             token_store,
             active_schema,
             guarded_db_id,
@@ -90,16 +107,28 @@ impl SubtreeAccessGate for ProSubtreeAccessGate {
         let Some(root) = node_ids.first() else {
             return SubtreeAccessDecision::Allowed;
         };
-        // No Pro session (community path, signed out, or not yet signed in): there is no actor
-        // to evaluate the tenant predicate against, so behave like core's default gate.
-        let Some(jwt) = self.token_store.current().await.map(|t| t.access_token) else {
+        // No usable Pro session (community path, signed out, or not yet signed in): there is no
+        // actor to evaluate the tenant predicate against, so behave like core's default gate.
+        //
+        // The empty-string check is load-bearing, not defensive: the boot-resume path seeds a
+        // token entry holding only a refresh token until the first refresh lands, so `current()`
+        // is `Some` with an empty access token. Sending that as `Bearer ` authenticates as anon,
+        // which has no USAGE on the tenant schema — a privilege error we would otherwise read as
+        // a refusal and use to block a legitimate delete.
+        let Some(jwt) = self
+            .token_store
+            .current()
+            .await
+            .map(|t| t.access_token)
+            .filter(|t| !t.is_empty())
+        else {
             return SubtreeAccessDecision::Allowed;
         };
-        // Only ask the tenant that actually owns this database's nodes. Under ADR-053
-        // single-active sync a session on a *different* database names a tenant that has
-        // never seen these ids — it would answer 42501 (root unreadable) and we'd refuse a
-        // legitimate local delete. Unanswerable means skip, not deny: this gate is advisory
-        // and the owning tenant's RLS still enforces on push.
+        // Only ask the tenant that actually owns this database's nodes. A session on a
+        // different database names a tenant that has never seen these ids, so its answer says
+        // nothing about them (an unknown id takes the open-by-default branch and reports
+        // nothing hidden). Unanswerable means skip, not deny: this gate is advisory and the
+        // owning tenant's RLS still enforces on push.
         let Some(schema) = self.active_schema.resolve_for_db(&self.guarded_db_id).await else {
             debug!(
                 "subtree access gate: no tenant resolvable for the guarded database — allowing the delete (tenant RLS still enforces on push)"
@@ -110,8 +139,8 @@ impl SubtreeAccessGate for ProSubtreeAccessGate {
         let args = serde_json::json!({ "p_root": root });
         let (status, body) = match call_membership_rpc(
             &self.http,
-            &self.config.base_url,
-            &self.config.anon_key,
+            &self.base_url,
+            &self.anon_key,
             &schema,
             &jwt,
             INACCESSIBLE_COUNT_RPC,
@@ -143,11 +172,20 @@ impl SubtreeAccessGate for ProSubtreeAccessGate {
         }
 
         // PostgREST error shape: `{"code":"<SQLSTATE>","message":"...", ...}`.
-        let code = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_string))
-            .unwrap_or_default();
-        if code == SQLSTATE_INSUFFICIENT_PRIVILEGE {
+        let err = serde_json::from_str::<serde_json::Value>(&body).ok();
+        let field = |name: &str| {
+            err.as_ref()
+                .and_then(|v| v.get(name).and_then(|c| c.as_str()).map(str::to_string))
+                .unwrap_or_default()
+        };
+        let code = field("code");
+        // `42501` alone is too coarse to refuse on. Postgres also raises insufficient_privilege
+        // when the role lacks EXECUTE/USAGE, and the RPC raises it for an actor with no identity
+        // row in this schema — an as-yet-unbound sign-in, not a statement about this subtree.
+        // Refuse only on the RPC's own raise, identified by its message; anything else is a
+        // failure to get an answer, which allows (the tenant's RLS still enforces on push).
+        if code == SQLSTATE_INSUFFICIENT_PRIVILEGE && field("message").contains(ROOT_UNREADABLE_MSG)
+        {
             // The root itself is unreadable, so nothing under it is either — the whole set the
             // caller asked to delete is inaccessible. `inaccessible_count` is the only detail
             // that leaves this boundary; no ids or names accompany it.
@@ -191,10 +229,34 @@ mod tests {
         let (req_tx, req_rx) = oneshot::channel::<String>();
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
+                // Read until the whole request is in hand: the kernel may deliver headers and
+                // body in separate reads, and the body is what the wire-contract test asserts.
+                let mut req = Vec::new();
                 let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    // Headers complete, and the declared body length has arrived.
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length: ")
+                                    .or_else(|| l.strip_prefix("Content-Length: "))
+                            })
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= want {
+                            break;
+                        }
+                    }
+                }
                 let _ = sock.write_all(response.as_bytes()).await;
-                let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = req_tx.send(String::from_utf8_lossy(&req).into_owned());
             }
         });
         (addr, req_rx)
@@ -232,7 +294,7 @@ mod tests {
             })
             .await;
         ProSubtreeAccessGate::new(
-            test_config(base_url),
+            &test_config(base_url),
             token_store,
             ActiveSchema::for_test("tenant_demo".into()),
             "db-default".into(),
@@ -255,7 +317,7 @@ mod tests {
             })
             .await;
         ProSubtreeAccessGate::new(
-            test_config(base_url),
+            &test_config(base_url),
             token_store,
             active_schema,
             "db-default".into(),
@@ -268,13 +330,12 @@ mod tests {
     }
 
     /// ADR-053 single-active sync: when a *different* database holds the live session, its
-    /// tenant has never seen these ids and would answer 42501 (root unreadable) — refusing a
-    /// legitimate local delete in the guarded database. The gate must skip the check entirely
-    /// rather than ask the wrong tenant. The mock is armed to deny, so a stray call would flip
-    /// the decision.
+    /// tenant has never seen these ids, so whatever it answers says nothing about them. The
+    /// gate must skip the check entirely rather than act on a meaningless answer. The mock is
+    /// armed with the RPC's own refusal, so a stray call would flip the decision to Denied.
     #[tokio::test]
     async fn another_database_active_allows_without_calling_out() {
-        let body = r#"{"code":"42501","message":"permission denied"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate_with_schema(
             format!("http://{addr}"),
@@ -290,10 +351,57 @@ mod tests {
         );
     }
 
+    /// The boot-resume path seeds a token entry carrying only a refresh token, so `current()`
+    /// is `Some` with an EMPTY access token until the first refresh lands. Sending that as
+    /// `Bearer ` authenticates as anon, which has no USAGE on the tenant schema — a privilege
+    /// error that would otherwise read as a refusal and block every delete during the window
+    /// (which a flaky refresh can hold open across backoff). No usable token means no actor,
+    /// so the gate must allow *without* calling out. Mock armed to deny.
+    #[tokio::test]
+    async fn empty_access_token_allows_without_calling_out() {
+        let body = r#"{"code":"42501","message":"permission denied for schema tenant_demo"}"#;
+        let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let token_store = TokenStore::new();
+        token_store
+            .set(TokenEntry {
+                access_token: String::new(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now(),
+            })
+            .await;
+        let gate = ProSubtreeAccessGate::new(
+            &test_config(format!("http://{addr}")),
+            token_store,
+            ActiveSchema::for_test("tenant_demo".into()),
+            "db-default".into(),
+        )
+        .unwrap();
+
+        let decision = gate.check_subtree_access(&ids(&["root", "kid-1"])).await;
+        assert_eq!(decision, SubtreeAccessDecision::Allowed);
+        assert!(
+            req_rx.try_recv().is_err(),
+            "a session with no usable access token must not call the tenant"
+        );
+    }
+
+    /// `42501` is raised for missing privileges generally, and by the RPC for an actor with no
+    /// identity row in this schema (an as-yet-unbound sign-in) — neither says anything about
+    /// this subtree. Only the RPC's own refusal message may deny; everything else fails open.
+    #[tokio::test]
+    async fn insufficient_privilege_that_is_not_the_rpc_refusal_allows() {
+        let body = r#"{"code":"42501","message":"permission denied for schema tenant_demo"}"#;
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+
+        let decision = gate.check_subtree_access(&ids(&["root", "kid-1"])).await;
+        assert_eq!(decision, SubtreeAccessDecision::Allowed);
+    }
+
     /// An active session on a local-only (unbound) database has no tenant to ask.
     #[tokio::test]
     async fn local_only_active_database_allows_without_calling_out() {
-        let body = r#"{"code":"42501","message":"permission denied"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate_with_schema(
             format!("http://{addr}"),
@@ -366,7 +474,7 @@ mod tests {
     /// root is reachable either, so the entire requested set counts as inaccessible.
     #[tokio::test]
     async fn root_permission_denied_denies_whole_set() {
-        let body = r#"{"code":"42501","message":"permission denied","details":null,"hint":null}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","details":null,"hint":null}"#;
         let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate(format!("http://{addr}")).await;
         let decision = gate
@@ -414,10 +522,10 @@ mod tests {
     /// to deny, so a stray call would flip the decision.
     #[tokio::test]
     async fn no_session_allows_without_calling_out() {
-        let body = r#"{"code":"42501","message":"permission denied"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = ProSubtreeAccessGate::new(
-            test_config(format!("http://{addr}")),
+            &test_config(format!("http://{addr}")),
             TokenStore::new(),
             ActiveSchema::for_test("tenant_demo".into()),
             "db-default".into(),

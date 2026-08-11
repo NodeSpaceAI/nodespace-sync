@@ -222,9 +222,10 @@ impl ActiveSchema {
             Some(session) if !session.schema.is_empty() => Some(session.schema.clone()),
             // Active but local-only (unbound): no tenant, so nothing to check.
             Some(_) => None,
-            // No session at all: the configured schema is the boot database's tenant,
-            // matching what every other tenant-scoped call assumes.
-            None => Some(self.fallback.clone()),
+            // No session at all: the configured schema is the boot database's tenant, matching
+            // what every other tenant-scoped call assumes. Empty means the boot database is
+            // local-only — no tenant to ask, same as the unbound case above.
+            None => Some(self.fallback.clone()).filter(|s| !s.is_empty()),
         }
     }
 
@@ -652,7 +653,7 @@ impl CloudSyncSvc {
     /// `set_subtree_access_gate`; without it, core keeps its always-allow default.
     pub fn subtree_access_gate(&self) -> anyhow::Result<ProSubtreeAccessGate> {
         ProSubtreeAccessGate::new(
-            self.config.clone(),
+            &self.config,
             self.token_store.clone(),
             self.active_schema_handle(),
             self.default_db_id.clone(),

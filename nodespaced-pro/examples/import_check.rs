@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
             // it has no reason to rewrite a graph it may be sharing.
             replace: false,
             // Walk filters — inert here (this check hands the daemon an explicit,
-            // already-collected file list), so they carry their default-on values.
+            // already-collected file list), so they carry their off values.
             include_agent_files: false,
             include_hidden: false,
             no_recursion: false,
