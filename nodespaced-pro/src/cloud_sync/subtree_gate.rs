@@ -41,8 +41,14 @@ const INACCESSIBLE_COUNT_RPC: &str = "subtree_inaccessible_count";
 const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 /// The RPC's own refusal message. Pairing it with the SQLSTATE separates "you may not read this
-/// subtree" from every other insufficient_privilege (no EXECUTE grant, no identity row yet),
-/// which must fail open rather than block a delete.
+/// subtree" from a generic insufficient_privilege — a missing EXECUTE grant or no USAGE on the
+/// schema, which reads `permission denied for schema …` and must fail open.
+///
+/// It does NOT separate an actor with no identity row in this tenant: the access predicate's
+/// open-by-default branch is `EXISTS(auth_identities WHERE supabase_uid = …)`, so an unbound uid
+/// fails it and the RPC raises this same message. That case is wire-indistinguishable from a
+/// genuine refusal and therefore still denies. Making it distinguishable needs a distinct raise
+/// on the cloud side; tracked separately.
 const ROOT_UNREADABLE_MSG: &str = "cannot delete a node you cannot access";
 
 /// Budget for the readability probe. A delete is interactive, so a stalled tenant must fail open
@@ -179,11 +185,14 @@ impl SubtreeAccessGate for ProSubtreeAccessGate {
                 .unwrap_or_default()
         };
         let code = field("code");
-        // `42501` alone is too coarse to refuse on. Postgres also raises insufficient_privilege
-        // when the role lacks EXECUTE/USAGE, and the RPC raises it for an actor with no identity
-        // row in this schema — an as-yet-unbound sign-in, not a statement about this subtree.
-        // Refuse only on the RPC's own raise, identified by its message; anything else is a
+        // `42501` alone is too coarse to refuse on: Postgres raises insufficient_privilege
+        // whenever the role lacks EXECUTE/USAGE, which says nothing about this subtree. Refuse
+        // only on the RPC's own raise, identified by its message; a generic privilege error is a
         // failure to get an answer, which allows (the tenant's RLS still enforces on push).
+        //
+        // Caveat, see ROOT_UNREADABLE_MSG: an actor with no identity row in this tenant fails the
+        // access predicate and gets this same message, so it still denies. That is a real refusal
+        // as far as the wire can tell.
         if code == SQLSTATE_INSUFFICIENT_PRIVILEGE && field("message").contains(ROOT_UNREADABLE_MSG)
         {
             // The root itself is unreadable, so nothing under it is either — the whole set the
@@ -356,7 +365,8 @@ mod tests {
     /// `Bearer ` authenticates as anon, which has no USAGE on the tenant schema — a privilege
     /// error that would otherwise read as a refusal and block every delete during the window
     /// (which a flaky refresh can hold open across backoff). No usable token means no actor,
-    /// so the gate must allow *without* calling out. Mock armed to deny.
+    /// so the gate must allow *without* calling out — the `try_recv` assertion is what proves
+    /// the skip.
     #[tokio::test]
     async fn empty_access_token_allows_without_calling_out() {
         let body = r#"{"code":"42501","message":"permission denied for schema tenant_demo"}"#;
@@ -385,9 +395,9 @@ mod tests {
         );
     }
 
-    /// `42501` is raised for missing privileges generally, and by the RPC for an actor with no
-    /// identity row in this schema (an as-yet-unbound sign-in) — neither says anything about
-    /// this subtree. Only the RPC's own refusal message may deny; everything else fails open.
+    /// `42501` is raised for missing privileges generally (no EXECUTE/USAGE), which says nothing
+    /// about this subtree. Only the RPC's own refusal message may deny; a generic privilege error
+    /// fails open.
     #[tokio::test]
     async fn insufficient_privilege_that_is_not_the_rpc_refusal_allows() {
         let body = r#"{"code":"42501","message":"permission denied for schema tenant_demo"}"#;
