@@ -34,8 +34,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
+use nodespace_core::services::node_service::access_gate::{AlwaysAllowGate, SubtreeAccessGate};
 use nodespace_core::NodeService;
-use nodespace_daemon::DatabaseManager;
+use nodespace_daemon::{DatabaseManager, SubtreeGateFactory};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -658,6 +659,44 @@ impl CloudSyncSvc {
             self.active_schema_handle(),
             self.default_db_id.clone(),
         )
+    }
+
+    /// Builds a gate per database, for core's open-time hook — so a delete routed to a
+    /// non-boot database by `x-ns-database-id` is checked against *that* database's tenant
+    /// instead of reaching a service still carrying core's always-allow default.
+    ///
+    /// Each call constructs a fresh gate. Handing out one shared instance would be actively
+    /// wrong: `set_subtree_access_gate` ignores a second call, so the first database's
+    /// `guarded_db_id` would stick and every other database would be answered against the
+    /// wrong tenant — a confident wrong answer rather than a missing one.
+    ///
+    /// Falls back to always-allow if a gate cannot be constructed. That matches the gate's
+    /// standing contract: it is advisory, and every failure to reach an answer allows the
+    /// delete rather than blocking a local edit on cloud reachability.
+    pub fn subtree_gate_factory(&self) -> SubtreeGateFactory {
+        let config = self.config.clone();
+        let token_store = self.token_store.clone();
+        let active_schema = self.active_schema_handle();
+
+        Arc::new(move |db_id: &str| {
+            match ProSubtreeAccessGate::new(
+                &config,
+                token_store.clone(),
+                active_schema.clone(),
+                db_id.to_string(),
+            ) {
+                Ok(gate) => Arc::new(gate) as Arc<dyn SubtreeAccessGate>,
+                Err(e) => {
+                    warn!(
+                        db_id = %db_id,
+                        error = %e,
+                        "could not build a subtree access gate for this database; \
+                         its cascade deletes stay ungated (fail-open)"
+                    );
+                    Arc::new(AlwaysAllowGate) as Arc<dyn SubtreeAccessGate>
+                }
+            }
+        })
     }
 
     /// The node service of the active database, or the boot/default one when no

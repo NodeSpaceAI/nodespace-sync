@@ -666,6 +666,24 @@ async fn main() -> Result<()> {
     // safe to inject before any sign-in has happened.
     node_service.set_subtree_access_gate(Arc::new(cloud_sync.subtree_access_gate()?));
 
+    // The line above covers the boot database only. Under ADR-053 a request carrying
+    // `x-ns-database-id` routes to another database's NodeService, which would keep
+    // core's always-allow default — so hand core a factory it calls as each further
+    // database is opened, giving every one a gate bound to its OWN id.
+    //
+    // This has to happen here rather than before `DatabaseManager::load`: the factory
+    // needs `cloud_sync`, which needs the manager. The field is an `Arc<OnceLock<_>>`
+    // shared with the copy the manager holds, so setting it now is seen by every
+    // subsequent open — and on-demand opens are always later than startup.
+    if shared
+        .context
+        .subtree_gate_factory
+        .set(cloud_sync.subtree_gate_factory())
+        .is_err()
+    {
+        warn!("subtree gate factory was already set; per-database gating may be incomplete");
+    }
+
     // One-time cleanup of any legacy plaintext session file (superseded by
     // keychain storage, S2) — runs whichever launch path follows.
     auth::session::purge_legacy_file(&pro_config.user_id);
