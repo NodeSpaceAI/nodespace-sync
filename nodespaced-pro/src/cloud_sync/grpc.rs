@@ -1926,4 +1926,29 @@ mod tests {
             "a per-RPC cancel must not tear down the daemon token"
         );
     }
+
+    /// The per-database gate factory must mint a SEPARATE gate for each database.
+    ///
+    /// This is the failure mode worth pinning: `set_subtree_access_gate` ignores a second
+    /// call, so if the factory ever returned one shared instance, the first database's
+    /// `guarded_db_id` would stick and every other database would be answered against the
+    /// wrong tenant — a confident wrong answer rather than a missing one. Pointer identity
+    /// is the check because the factory's return type is erased to `dyn SubtreeAccessGate`.
+    #[tokio::test]
+    async fn subtree_gate_factory_builds_a_distinct_gate_per_database() {
+        let (svc, _dir) = make_test_svc().await;
+        let factory = svc.subtree_gate_factory();
+
+        let a = factory("db-alpha");
+        let b = factory("db-beta");
+        assert!(
+            !Arc::ptr_eq(&a, &b),
+            "each database must get its own gate instance, not a shared one"
+        );
+
+        // Two calls for the SAME id are still separate instances — the factory holds no
+        // cache whose entry could be handed to a second database after an evict/reopen.
+        let a_again = factory("db-alpha");
+        assert!(!Arc::ptr_eq(&a, &a_again));
+    }
 }
