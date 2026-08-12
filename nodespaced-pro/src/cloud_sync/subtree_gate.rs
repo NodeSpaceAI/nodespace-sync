@@ -44,12 +44,22 @@ const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// subtree" from a generic insufficient_privilege — a missing EXECUTE grant or no USAGE on the
 /// schema, which reads `permission denied for schema …` and must fail open.
 ///
-/// It does NOT separate an actor with no identity row in this tenant: the access predicate's
-/// open-by-default branch is `EXISTS(auth_identities WHERE supabase_uid = …)`, so an unbound uid
-/// fails it and the RPC raises this same message. That case is wire-indistinguishable from a
-/// genuine refusal and therefore still denies. Making it distinguishable needs a distinct raise
-/// on the cloud side; tracked separately.
+/// An actor with no identity row in this tenant used to raise this same message — the access
+/// predicate's open-by-default branch is `EXISTS(auth_identities WHERE supabase_uid = …)`, which
+/// an unbound uid fails — so a delete during the identity-bind window was refused as though the
+/// subtree were genuinely hidden. The tenant schema now raises [`SQLSTATE_UNBOUND_IDENTITY`] for
+/// that case instead, and it is handled below as an unanswerable check rather than a refusal.
 const ROOT_UNREADABLE_MSG: &str = "cannot delete a node you cannot access";
+
+/// The tenant raises this (`invalid_authorization_specification`) when the caller has no bound
+/// identity in this tenant at all — distinct from being refused a subtree they may not read.
+///
+/// It allows, because it means the check could not be answered rather than that the answer was
+/// no. The window is not necessarily brief: the daemon holds a live JWT well before its identity
+/// bind runs, that bind has several early-return failure paths, and it short-circuits on cached
+/// local state without re-verifying the server row, so a tenant re-provision can leave a caller
+/// unbound indefinitely. Denying here would block legitimate local deletes for that whole time.
+const SQLSTATE_UNBOUND_IDENTITY: &str = "28000";
 
 /// Budget for the readability probe. A delete is interactive, so a stalled tenant must fail open
 /// promptly instead of freezing the UI behind the default (much longer) client timeout.
@@ -65,10 +75,11 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// open-by-default branch and reports nothing hidden. A meaningless answer is not worth acting
 /// on in either direction, so the gate skips (allows) instead of asking.
 ///
-/// **Coverage:** one gate guards one database — the boot/default one, where it is installed.
-/// Requests routed to another database reach a `NodeService` with core's always-allow default,
-/// i.e. the pre-existing behavior. Extending the check to every opened database is tracked
-/// separately.
+/// **Coverage:** one gate guards one database, and every database gets one. The boot database is
+/// gated at startup; each further database is gated as it is opened, via the factory core calls
+/// from its open path. Each instance carries its own `guarded_db_id` — a shared instance would be
+/// worse than none, since `set_subtree_access_gate` ignores a second call and the first
+/// database's identity would then answer for all of them.
 pub struct ProSubtreeAccessGate {
     /// PostgREST endpoint + publishable key. Deliberately not the whole `ProConfig`: the gate
     /// has no use for the session credentials it also carries.
@@ -190,9 +201,15 @@ impl SubtreeAccessGate for ProSubtreeAccessGate {
         // only on the RPC's own raise, identified by its message; a generic privilege error is a
         // failure to get an answer, which allows (the tenant's RLS still enforces on push).
         //
-        // Caveat, see ROOT_UNREADABLE_MSG: an actor with no identity row in this tenant fails the
-        // access predicate and gets this same message, so it still denies. That is a real refusal
-        // as far as the wire can tell.
+        // Checked before the refusal so the two cannot be confused: an unbound caller is not a
+        // refused one, and treating it as refused would block legitimate local deletes for the
+        // whole identity-bind window.
+        if code == SQLSTATE_UNBOUND_IDENTITY {
+            debug!(
+                "subtree access gate: no bound identity in this tenant — allowing the delete (tenant RLS still enforces on push)"
+            );
+            return SubtreeAccessDecision::Allowed;
+        }
         if code == SQLSTATE_INSUFFICIENT_PRIVILEGE && field("message").contains(ROOT_UNREADABLE_MSG)
         {
             // The root itself is unreadable, so nothing under it is either — the whole set the
@@ -406,6 +423,41 @@ mod tests {
 
         let decision = gate.check_subtree_access(&ids(&["root", "kid-1"])).await;
         assert_eq!(decision, SubtreeAccessDecision::Allowed);
+    }
+
+    /// A caller with no identity row in this tenant is not a refused caller.
+    ///
+    /// Before the tenant schema raised a distinct SQLSTATE for it, this case produced the
+    /// refusal message and denied — so a delete attempted during the identity-bind window
+    /// was rejected with a misleading "N items are not visible to you". It allows now: the
+    /// check could not be answered, and the tenant's RLS still enforces on push.
+    #[tokio::test]
+    async fn unbound_identity_allows_rather_than_denying() {
+        let body = r#"{"code":"28000","message":"no bound identity in this tenant"}"#;
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+
+        let decision = gate.check_subtree_access(&ids(&["root", "kid-1"])).await;
+        assert_eq!(decision, SubtreeAccessDecision::Allowed);
+    }
+
+    /// The genuine refusal must still deny — the point is to separate the two, not to stop
+    /// refusing. Guards against "fix the false positive by allowing everything".
+    #[tokio::test]
+    async fn genuine_root_refusal_still_denies_after_the_split() {
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+
+        let decision = gate
+            .check_subtree_access(&ids(&["root", "kid-1", "kid-2"]))
+            .await;
+        assert_eq!(
+            decision,
+            SubtreeAccessDecision::Denied {
+                inaccessible_count: 3
+            }
+        );
     }
 
     /// An active session on a local-only (unbound) database has no tenant to ask.
