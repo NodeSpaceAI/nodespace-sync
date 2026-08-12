@@ -120,7 +120,6 @@ struct Device {
     _dir: tempfile::TempDir,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn spawn_device(
     base_url: String,
     anon_key: String,
