@@ -39,7 +39,7 @@ use crate::echo::EchoGuard;
 use crate::pull::realtime::{RealtimeClient, RealtimeConfig};
 use crate::pull::supabase::{ApplySupabase, SupabaseApplyLoop};
 use crate::push::postgrest::{PostgrestConfig, PostgrestWriter};
-use crate::push::supabase::{PushNode, SupabasePushConsumer};
+use crate::push::supabase::{PushNode, SupabasePushConsumer, SupabasePushConsumerParams};
 use crate::sync_service::SyncStatus;
 
 /// Bound on the Realtime→apply hand-off channel. Generous: a burst of cloud
@@ -207,17 +207,17 @@ where
 
         // Push: domain events → PostgREST writer. Reads its JWT from the bus.
         let writer = PostgrestWriter::new(postgrest, echo.clone());
-        let push = SupabasePushConsumer::new(
-            domain_events,
+        let push = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: domain_events,
             echo,
             cloud_time,
             writer,
-            token_rx.clone(),
+            token_rx: token_rx.clone(),
             sync_enabled_rx,
             fetch,
-            cancel.clone(),
+            cancel: cancel.clone(),
             sync_state,
-        );
+        });
 
         // In-service JWT-refresh loop: only for the internal bus, and only when a
         // session carries a refresh token. Owns the bus sender; cancellation stops

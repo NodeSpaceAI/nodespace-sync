@@ -399,23 +399,40 @@ pub struct SupabasePushConsumer<F, Fut> {
     _phantom: PhantomData<fn() -> Fut>,
 }
 
+/// Everything [`SupabasePushConsumer::new`] needs to build a consumer. Named
+/// fields rather than a long positional list: `token_rx` and `sync_enabled_rx`
+/// are both `watch::Receiver`s and were adjacent as arguments, so transposing
+/// them was a plain typo away. See the [`SupabasePushConsumer`] fields of the
+/// same names for what each one carries.
+pub struct SupabasePushConsumerParams<F> {
+    pub rx: broadcast::Receiver<EventEnvelope>,
+    pub echo: Arc<EchoGuard>,
+    pub cloud_time: Arc<CloudTimeCache>,
+    pub writer: PostgrestWriter,
+    pub token_rx: watch::Receiver<String>,
+    pub sync_enabled_rx: watch::Receiver<bool>,
+    pub fetch: F,
+    pub cancel: CancellationToken,
+    pub sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+}
+
 impl<F, Fut> SupabasePushConsumer<F, Fut>
 where
     F: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Option<PushNode>>> + Send,
 {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        rx: broadcast::Receiver<EventEnvelope>,
-        echo: Arc<EchoGuard>,
-        cloud_time: Arc<CloudTimeCache>,
-        writer: PostgrestWriter,
-        token_rx: watch::Receiver<String>,
-        sync_enabled_rx: watch::Receiver<bool>,
-        fetch: F,
-        cancel: CancellationToken,
-        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
-    ) -> Self {
+    pub fn new(params: SupabasePushConsumerParams<F>) -> Self {
+        let SupabasePushConsumerParams {
+            rx,
+            echo,
+            cloud_time,
+            writer,
+            token_rx,
+            sync_enabled_rx,
+            fetch,
+            cancel,
+            sync_state,
+        } = params;
         Self {
             rx,
             echo,
@@ -1285,17 +1302,17 @@ mod tests {
             ),
             Arc::new(EchoGuard::new()),
         );
-        let consumer = SupabasePushConsumer::new(
-            event_rx,
-            Arc::new(EchoGuard::new()),
-            Arc::new(CloudTimeCache::new()),
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: event_rx,
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
             writer,
             token_rx,
-            gate_rx,
-            gate_fetch as fn(String) -> GateFut,
-            cancel.clone(),
-            None,
-        );
+            sync_enabled_rx: gate_rx,
+            fetch: gate_fetch as fn(String) -> GateFut,
+            cancel: cancel.clone(),
+            sync_state: None,
+        });
         let handle = tokio::spawn(consumer.run());
 
         // Signed in, consent OFF: a local create must not reach the cloud.
@@ -1338,17 +1355,17 @@ mod tests {
             crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test"),
             Arc::new(EchoGuard::new()),
         );
-        SupabasePushConsumer::new(
-            event_rx,
-            Arc::new(EchoGuard::new()),
-            Arc::new(CloudTimeCache::new()),
+        SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: event_rx,
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
             writer,
             token_rx,
-            gate_rx,
+            sync_enabled_rx: gate_rx,
             fetch,
-            CancellationToken::new(),
-            None,
-        )
+            cancel: CancellationToken::new(),
+            sync_state: None,
+        })
     }
 
     /// The FK body names the violated column; the heal path must resolve it to
@@ -1471,7 +1488,10 @@ mod tests {
         let consumer = test_consumer(&base, fetch);
 
         consumer
-            .handle_rel_upsert(rel("r1", "node:parent-1", "node:child-1", "has_child"), None)
+            .handle_rel_upsert(
+                rel("r1", "node:parent-1", "node:child-1", "has_child"),
+                None,
+            )
             .await
             .expect("both-endpoints heal must not surface an FK error");
 
@@ -1533,7 +1553,10 @@ mod tests {
         let consumer = test_consumer(&base, fetch);
 
         consumer
-            .handle_rel_upsert(rel("r1", "node:parent-1", "node:child-1", "has_child"), None)
+            .handle_rel_upsert(
+                rel("r1", "node:parent-1", "node:child-1", "has_child"),
+                None,
+            )
             .await
             .expect("must defer to sweep (Ok), never surface an FK error");
 
@@ -1573,7 +1596,12 @@ mod tests {
         // Core emits from_id = member (the doc root), to_id = collection.
         consumer
             .handle_rel_upsert(
-                rel("m1", "node:doc-root-1", "node:coll-architecture", "member_of"),
+                rel(
+                    "m1",
+                    "node:doc-root-1",
+                    "node:coll-architecture",
+                    "member_of",
+                ),
                 None,
             )
             .await
