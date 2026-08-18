@@ -1006,6 +1006,27 @@ const POSSIBLE_DUPLICATE_KEY: &str = "_possible_duplicate";
 /// state or pushes to the cloud — the flag stays on THIS device (the tenant schema
 /// carries no such field). Setting it again is a harmless no-op, so re-applying or
 /// re-scanning a converged pair neither loops nor churns the version.
+///
+/// **Deliberately NOT delegated to core's `NodeService::mark_possible_duplicates`**,
+/// a same-purpose scan-and-mark primitive core ships for exactly this convergence
+/// case. Evaluated for consolidation and rejected: the two policies differ in ways
+/// that would change observable apply behavior, not just its implementation —
+/// core's primitive marks **both** the incoming node and every node it collides
+/// with (this hook marks only the incoming node), checks **every**
+/// uniqueness-flagged field before writing anything (this hook stops at the first
+/// collision — immaterial today with a single unique field, `person.email`, but
+/// not equivalent in general), and **propagates** lookup errors to its caller,
+/// where this hook swallows every error by design (the paragraph above — a
+/// best-effort background hook must never let a scan failure surface as a sync
+/// problem). Both already resolve a collision through the identical
+/// `find_conflicting_unique` store call and the identical
+/// `_possible_duplicate`/`local_only` property path, so those are not the gap —
+/// the marking-scope, field-coverage, and error-handling policies are. Swapping
+/// this call site for core's primitive without first reconciling that policy (or
+/// adding a thin caller-side adapter that restricts it to incoming-node-only,
+/// first-field, swallow-errors semantics) would silently start flagging the
+/// existing local node too. Left as a deliberate duplicate rather than forced
+/// into a false DRY merge.
 async fn mark_possible_duplicate(ns: &Arc<NodeService>, id: &str, core: &nodespace_core::Node) {
     // Uniqueness is a per-type schema rule; resolve the type's flagged fields once,
     // keeping each field's case-fold flag for the conflict query. No schema, or no
