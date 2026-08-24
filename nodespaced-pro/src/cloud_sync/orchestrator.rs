@@ -913,6 +913,13 @@ impl PushSweepContext {
             return Ok(());
         }
 
+        // Re-issue deletes the live push could not send (offline, a 5xx). This has to
+        // run BEFORE the unsynced-node scan and outside its early return: a deleted
+        // node is gone from the local snapshot, so `find_unsynced_nodes` can never
+        // surface it and an empty unsynced set says nothing about outstanding deletes.
+        nodespace_sync::push::supabase::retry_pending_deletes(&self.writer, jwt, &self.sync_state)
+            .await;
+
         // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
         // hold is skipped (same gate the migration push uses).
         let all = self

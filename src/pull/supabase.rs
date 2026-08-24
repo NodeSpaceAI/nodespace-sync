@@ -256,7 +256,44 @@ fn delete_id(old_record: &Value, table: &str) -> Result<String> {
 /// (via `NodeService` with `source_client_id = "sync-service"` so the push-side
 /// echo gate skips the broadcast the local write triggers). Supplied by T6.
 pub trait ApplySupabase: Send + Sync + 'static {
-    fn apply(&self, change: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+    /// Apply `change` locally and report the **local** version the node row landed
+    /// at. `None` means no node row was written — an edge, a delete, or an upsert
+    /// the stale/LWW gate skipped — and so there is nothing to key an echo on.
+    ///
+    /// The reported version must be the LOCAL row's own version, never the cloud
+    /// `version` the change carried. The two are not interchangeable: the local
+    /// store bumps a node to `existing.version + 1` on every write, so a pull that
+    /// closes a multi-version cloud jump (the ordinary result of coalescing a burst
+    /// of keystrokes into one push) leaves the local row BELOW the cloud version.
+    /// A local-echo entry keyed on the cloud number is therefore armed with a
+    /// version the user's own later edits can still walk onto, at which point the
+    /// push path misreads a genuine edit as a pull echo and silently drops it. The
+    /// landed local version is unreachable by any future edit — local versions only
+    /// ever increase — which is precisely the invariant the echo cache needs.
+    fn apply(
+        &self,
+        change: RemoteApply,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + '_>>;
+}
+
+/// The version to record with `SyncStateManager::mark_synced` for a node the pull
+/// just applied: the lower of the local row's version and the cloud version it was
+/// applied from.
+///
+/// `find_unsynced_nodes` compares `last_synced_cloud_version` against **local**
+/// versions, so the mark has to be expressed in local version space, not cloud
+/// version space. Recording the raw cloud number after an apply that closed a
+/// multi-version jump puts the mark permanently above the local row, and the sweep
+/// then reads every later local edit as already-synced and never re-pushes it.
+///
+/// Taking the minimum is the conservative choice in both directions:
+/// - a write landed (`local <= cloud`, or `local == cloud + 1` on a version tie the
+///   cloud won on `modified_at`) → the mark tracks what actually converged;
+/// - the apply was skipped because the local row is strictly AHEAD of cloud (an
+///   unpushed local edit) → the mark stays at the cloud version, leaving the node
+///   visible to the sweep so its edit is still pushed.
+pub fn synced_mark_version(local_version: u64, cloud_version: u64) -> u64 {
+    local_version.min(cloud_version)
 }
 
 /// Drains T3's [`PostgresChange`] channel: maps each row, applies the L2 cloud-
@@ -350,17 +387,22 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         }
 
         let id = apply.id().to_string();
-        let version = apply.version();
-        if let Err(e) = self.apply.apply(apply).await {
-            error!(error = %e, node_id = %id, "supabase pull: apply failed");
-            return;
-        }
-        // L2 backup: record that this id@version is now local, so a later
-        // broadcast of the same write is recognised as an echo.
-        if let Some(v) = version {
-            if v >= 0 {
-                self.echo.record_local_write(&id, v as u64);
+        let landed = match self.apply.apply(apply).await {
+            Ok(landed) => landed,
+            Err(e) => {
+                error!(error = %e, node_id = %id, "supabase pull: apply failed");
+                return;
             }
+        };
+        // L2 backup: record the LOCAL version this apply wrote, so a later broadcast
+        // of the same write is recognised as an echo. Deliberately NOT the cloud
+        // version the change carried — see [`ApplySupabase::apply`] for why keying
+        // this cache in cloud version space silently drops the next genuine local
+        // edit. `None` (nothing written) records nothing: the local row's current
+        // version may belong to an unpushed user edit, and arming the cache with it
+        // would suppress that edit's push.
+        if let Some(v) = landed {
+            self.echo.record_local_write(&id, v);
         }
         debug!(node_id = %id, "supabase pull: applied remote change");
     }
@@ -551,16 +593,20 @@ mod tests {
     #[derive(Default)]
     struct RecordingApply {
         applied: Arc<Mutex<Vec<String>>>,
+        /// Local version the stub claims each apply landed at. `None` models an
+        /// apply that wrote no node row (edge / delete / gate-skipped upsert).
+        landed: Option<u64>,
     }
     impl ApplySupabase for RecordingApply {
         fn apply(
             &self,
             change: RemoteApply,
-        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + '_>> {
             let applied = self.applied.clone();
+            let landed = self.landed;
             Box::pin(async move {
                 applied.lock().unwrap().push(change.id().to_string());
-                Ok(())
+                Ok(landed)
             })
         }
     }
@@ -585,6 +631,7 @@ mod tests {
         let applied = Arc::new(Mutex::new(Vec::new()));
         let apply = RecordingApply {
             applied: applied.clone(),
+            landed: Some(3),
         };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
@@ -608,6 +655,104 @@ mod tests {
         // local write recorded ⇒ the domain event this local apply triggers is
         // recognised as our own echo and won't be re-pushed to cloud.
         assert!(echo.should_skip_domain_event("n1", 3, None));
+    }
+
+    /// Regression: the local-echo cache must be keyed on the version the LOCAL row
+    /// landed at, never on the cloud version the change carried.
+    ///
+    /// A sender that coalesced two keystrokes into one push moves cloud `4 → 6` in a
+    /// single write. The receiver applies that as ONE local update, so its row lands
+    /// at `5`, not `6`. Recording `6` would arm the echo cache with a version this
+    /// user's own next edit walks straight onto — and the push path would then drop
+    /// that genuine edit as a pull echo, permanently (the connect-heal sweep reads
+    /// `local_v > synced_v` as false and never re-pushes it either).
+    #[tokio::test]
+    async fn loop_records_landed_local_version_not_cloud_version() {
+        let echo = Arc::new(EchoGuard::new());
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply {
+            applied: applied.clone(),
+            // Cloud jumped to 6; the local row landed at 5 (existing.version + 1).
+            landed: Some(5),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(
+                rx,
+                echo.clone(),
+                Arc::new(CloudTimeCache::new()),
+                apply,
+                cancel.clone(),
+            )
+            .run(),
+        );
+
+        tx.send(upsert_change("n1", 6)).await.unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(*applied.lock().unwrap(), vec!["n1".to_string()]);
+        // The write we actually made locally is suppressed as an echo …
+        assert!(echo.is_local_echo("n1", 5));
+        // … and the user's next edit — which takes the local row to 6, the cloud
+        // version — is NOT mistaken for one.
+        assert!(
+            !echo.is_local_echo("n1", 6),
+            "the cloud version must never be armed as a local echo: the user's own \
+             next edit reaches it and would be silently dropped"
+        );
+    }
+
+    /// An apply that wrote no node row (an edge, a delete, or an upsert the
+    /// stale/LWW gate skipped) must arm no echo entry. The local row's current
+    /// version can belong to an unpushed user edit, and suppressing that edit's push
+    /// would lose it.
+    #[tokio::test]
+    async fn loop_records_no_echo_when_nothing_was_written() {
+        let echo = Arc::new(EchoGuard::new());
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply {
+            applied: applied.clone(),
+            landed: None,
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(
+                rx,
+                echo.clone(),
+                Arc::new(CloudTimeCache::new()),
+                apply,
+                cancel.clone(),
+            )
+            .run(),
+        );
+
+        tx.send(upsert_change("n1", 4)).await.unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(*applied.lock().unwrap(), vec!["n1".to_string()]);
+        assert!(!echo.is_local_echo("n1", 4));
+        assert!(!echo.is_local_echo("n1", 3));
+    }
+
+    /// The mark the pull records for the connect-heal sweep lives in LOCAL version
+    /// space (`find_unsynced_nodes` compares it against local versions), so it can
+    /// never be the raw cloud number.
+    #[test]
+    fn synced_mark_version_never_exceeds_the_local_row() {
+        // Cloud jumped 4 → 6; the local row landed at 5. Marking 6 would put the
+        // node permanently out of the sweep's reach (local 6 > synced 6 is false
+        // for the user's very next edit).
+        assert_eq!(synced_mark_version(5, 6), 5);
+        // Cloud and local in lockstep — the common case, unchanged.
+        assert_eq!(synced_mark_version(7, 7), 7);
+        // Local strictly ahead (a skipped apply over an unpushed local edit): the
+        // mark stays at what the cloud actually holds, so the sweep still sees the
+        // node as unsynced and pushes it.
+        assert_eq!(synced_mark_version(9, 6), 6);
     }
 
     /// The apply loop records a node change's server `commit_timestamp`
@@ -655,6 +800,7 @@ mod tests {
         let applied = Arc::new(Mutex::new(Vec::new()));
         let apply = RecordingApply {
             applied: applied.clone(),
+            landed: None,
         };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();

@@ -61,9 +61,16 @@ struct LocalApply {
 }
 
 impl ApplySupabase for LocalApply {
-    fn apply(&self, change: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+    fn apply(
+        &self,
+        change: RemoteApply,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + '_>> {
         let ns = self.ns.clone();
         Box::pin(async move {
+            // The LOCAL version each write landed at — the echo key the apply loop
+            // records. Never the cloud version: an update lands at
+            // `existing.version + 1`, which can sit below it.
+            let mut landed = None;
             match change {
                 RemoteApply::NodeUpsert { node } => {
                     let core = node.to_core_node();
@@ -74,22 +81,26 @@ impl ApplySupabase for LocalApply {
                         // desync OCC (the echo gate normally filters these; this
                         // is the belt-and-braces guard).
                         Some(existing) if existing.version < core.version => {
-                            ns.update_node(
-                                &id,
-                                existing.version,
-                                NodeUpdate {
-                                    content: Some(core.content.clone()),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .map_err(|e| anyhow!(e.to_string()))?;
+                            let updated = ns
+                                .update_node(
+                                    &id,
+                                    existing.version,
+                                    NodeUpdate {
+                                        content: Some(core.content.clone()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                .map_err(|e| anyhow!(e.to_string()))?;
+                            landed = Some(updated.version.max(0) as u64);
                         }
                         Some(_) => {}
                         None => {
+                            let created_version = core.version.max(0) as u64;
                             ns.create_node(core)
                                 .await
                                 .map_err(|e| anyhow!(e.to_string()))?;
+                            landed = Some(created_version);
                         }
                     }
                 }
@@ -106,7 +117,7 @@ impl ApplySupabase for LocalApply {
                 | RemoteApply::RelDelete { .. }
                 | RemoteApply::RelDeleteById { .. } => {}
             }
-            Ok(())
+            Ok(landed)
         })
     }
 }

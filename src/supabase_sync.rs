@@ -331,8 +331,11 @@ mod tests {
 
     struct StubApply;
     impl ApplySupabase for StubApply {
-        fn apply(&self, _c: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-            Box::pin(async { Ok(()) })
+        fn apply(
+            &self,
+            _c: RemoteApply,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + '_>> {
+            Box::pin(async { Ok(None) })
         }
     }
 

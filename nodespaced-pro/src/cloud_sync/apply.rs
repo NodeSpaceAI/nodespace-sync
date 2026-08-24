@@ -12,7 +12,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use nodespace_core::services::node_service::extract_mentions;
 use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
-use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
+use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
@@ -154,7 +154,7 @@ impl ApplySupabase for DaemonApply {
     fn apply(
         &self,
         change: RemoteApply,
-    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send + '_>> {
         let ns = self.ns.clone();
         let sync_state = self.sync_state.clone();
         let pending_edges = self.pending_edges.clone();
@@ -167,28 +167,40 @@ impl ApplySupabase for DaemonApply {
             // successful upsert must be recorded synced so the push sweep doesn't
             // re-upload it (#332 non-convergence). `None` for edges/deletes.
             let synced_node = change.synced_node();
-            let applied = apply_change(&ns, &pending_edges, &order_cache, change)
-                .await
-                .is_ok();
             // Advance the cursor only on a SUCCESSFUL apply, so a failed live
             // change isn't skipped — the next reconnect replays from a cursor that
             // never passed it. In-memory only (monotonic via set_sync_cursor);
             // persisting per change would thrash the state file under bursts — the
             // reconnect path flushes it.
-            if applied {
-                let mut st = sync_state.lock().await;
-                if let Some(s) = seq {
-                    st.set_sync_cursor(s);
-                }
-                // Record the pulled node synced at its cloud version. `mark_synced`
-                // is monotonic, so a later local edit (local_v > cloud_v) still reads
-                // as unsynced and is pushed — this only suppresses re-pushing an
-                // unchanged pulled node, never a genuine local change.
-                if let Some((id, cloud_v)) = synced_node {
-                    st.mark_synced(&id, cloud_v);
-                }
+            let Ok(applied) = apply_change(&ns, &pending_edges, &order_cache, change).await else {
+                return Ok(None);
+            };
+            let mut st = sync_state.lock().await;
+            if let Some(s) = seq {
+                st.set_sync_cursor(s);
             }
-            Ok(())
+            let Some((id, cloud_v)) = synced_node else {
+                return Ok(None);
+            };
+            // Record the pulled node synced in LOCAL version space — the space
+            // `find_unsynced_nodes` compares against. The cloud number can sit ABOVE
+            // the local row (one apply closes a multi-version cloud jump), and marking
+            // it there hides every later local edit from the connect-heal sweep
+            // forever. A gate-skipped row wrote nothing, and the gate only skips when
+            // the local row is at or ahead of cloud — so the cloud version is already
+            // the lower of the two in that branch.
+            let local_v = applied.local_version.map(|v| v.max(0) as u64);
+            st.mark_synced(
+                &id,
+                match local_v {
+                    Some(local_v) => synced_mark_version(local_v, cloud_v),
+                    None => cloud_v,
+                },
+            );
+            // The L2 local-echo key: armed only for a row we actually WROTE, and only
+            // at the version that row now holds — a version no later local edit can
+            // reach, which is what stops this cache from swallowing a genuine one.
+            Ok(local_v)
         })
     }
 }
@@ -204,20 +216,45 @@ pub fn is_node_delete(change: &RemoteApply) -> bool {
         || matches!(change, RemoteApply::NodeDelete { .. })
 }
 
-/// Apply one remote change. `Ok(true)` = durably applied; `Ok(false)` = deferred
-/// (a `has_child` edge whose endpoint hasn't landed, buffered for retry — NOT yet
-/// in the DB, so a cursor must not advance past it); `Err(())` = hard failure.
-/// Returns `Err(())` only when a **node** upsert/delete fails — so the reconnect
-/// replay can stop advancing the cursor past an unapplied row (a failed row is
-/// retried next reconnect, never skipped forever). Relationship-apply failures
-/// are logged but return `Ok` (they carry no `sync_seq`, and an edge can
-/// legitimately race ahead of its node rows).
+/// What applying one remote change did locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applied {
+    /// `true` = durably applied (a cursor may advance past it); `false` = deferred
+    /// (a `has_child` edge whose endpoint hasn't landed, buffered for retry — NOT
+    /// yet in the DB).
+    pub durable: bool,
+    /// The **local** version a node row landed at, when this change actually WROTE
+    /// one. `None` for edges, deletes, and upserts the stale/LWW gate skipped.
+    ///
+    /// Reported rather than inferred on purpose: the caller cannot recover it by
+    /// re-reading the row, because a concurrent local edit between the write and
+    /// that read is indistinguishable from the write itself — and mistaking a
+    /// user's own edit for a pull-applied one arms the echo cache against it.
+    pub local_version: Option<i64>,
+}
+
+impl Applied {
+    /// A change that wrote no node row.
+    fn no_node(durable: bool) -> Self {
+        Self {
+            durable,
+            local_version: None,
+        }
+    }
+}
+
+/// Apply one remote change. `Err(())` = hard failure, returned only when a
+/// **node** upsert/delete fails — so the reconnect replay can stop advancing the
+/// cursor past an unapplied row (a failed row is retried next reconnect, never
+/// skipped forever). Relationship-apply failures are logged but return `Ok` (they
+/// carry no `sync_seq`, and an edge can legitimately race ahead of its node rows).
 pub async fn apply_change(
     ns: &Arc<NodeService>,
     pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
     order_cache: &OrderCache,
     change: RemoteApply,
-) -> Result<bool, ()> {
+) -> Result<Applied, ()> {
+    let mut local_version = None;
     match change {
         RemoteApply::NodeUpsert { node } => {
             // Tombstone (ADR-042): a soft-deleted cloud row arrives here as
@@ -245,12 +282,15 @@ pub async fn apply_change(
                         return Err(());
                     }
                 }
-                return Ok(true);
+                return Ok(Applied::no_node(true));
             }
             let core = node.to_core_node();
-            if let Err(e) = apply_node_upsert(ns, &core.id, &core, core.version).await {
-                error!(node_id = %core.id, error = %e, "apply: node upsert failed");
-                return Err(());
+            match apply_node_upsert(ns, &core.id, &core, core.version).await {
+                Ok(landed) => local_version = landed,
+                Err(e) => {
+                    error!(node_id = %core.id, error = %e, "apply: node upsert failed");
+                    return Err(());
+                }
             }
             // Re-derive this node's outgoing mentions from its content (S5).
             // Mentions are a pure function of content (`nodespace://<id>`) and
@@ -302,7 +342,8 @@ pub async fn apply_change(
                     );
                 }
                 buf.push(PendingEdge::HasChild { child, parent });
-                return Ok(false); // deferred — buffered, not durably applied
+                // deferred — buffered, not durably applied
+                return Ok(Applied::no_node(false));
             }
         }
         // A remote has_child edge DELETE (a node moved/unparented on another
@@ -360,7 +401,7 @@ pub async fn apply_change(
                     // edge, record enough to trace its origin, and let the cursor
                     // advance so convergence continues.
                     warn!(member = %member, collection = %collection, reason = %e, "apply: member_of edge permanently rejected (member is not a root node) — skipping edge and advancing cursor");
-                    return Ok(true);
+                    return Ok(Applied::no_node(true));
                 }
                 // Transient failure. The node replay runs to completion before this
                 // sweep, so on a full catch-up both endpoints are already present; a
@@ -369,7 +410,7 @@ pub async fn apply_change(
                 // re-pulls it once the endpoint has landed, exactly as has_child
                 // buffering does.
                 debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — deferring");
-                return Ok(false);
+                return Ok(Applied::no_node(false));
             }
         }
         // A remote member_of DELETE (a node left / was removed from a collection
@@ -387,7 +428,10 @@ pub async fn apply_change(
         // mentions/custom edges aren't routed through the sync apply path.
         RemoteApply::RelUpsert { .. } | RemoteApply::RelDelete { .. } => {}
     }
-    Ok(true)
+    Ok(Applied {
+        durable: true,
+        local_version,
+    })
 }
 
 /// Outcome of [`apply_cold_rel_sweep_batched`], driving how far the caller may advance
@@ -574,7 +618,7 @@ pub async fn apply_cold_rel_sweep_batched(
     for change in rest {
         if !matches!(
             apply_change(ns, pending_edges, order_cache, change.clone()).await,
-            Ok(true)
+            Ok(Applied { durable: true, .. })
         ) {
             return ColdRelSweep::FellBack;
         }
@@ -876,12 +920,23 @@ fn skip_cloud_upsert(
 /// and the subsequent write, plus a stale-echo / virtual-date guard. Operates
 /// purely on the local NodeService (backend-agnostic), so it is reused verbatim
 /// from the SurrealDB path.
+///
+/// Returns the **local** version the row landed at, or `None` when the stale/LWW
+/// gate skipped the change and nothing was written. Callers must not substitute
+/// `cloud_version` for the returned value: an update lands at
+/// `existing.version + 1`, which sits BELOW the cloud version whenever one cloud
+/// write coalesced several edits. The distinction is load-bearing — the pull loop
+/// keys its local-echo cache on this number, and a cloud-space key is one a later
+/// genuine user edit can reach, at which point that edit is dropped as an echo.
 pub async fn apply_node_upsert(
     ns: &Arc<NodeService>,
     id: &str,
     core: &nodespace_core::Node,
     cloud_version: i64,
-) -> Result<(), NodeServiceError> {
+) -> Result<Option<i64>, NodeServiceError> {
+    // The local version the write below lands on. Assigned on every branch that
+    // reaches the end; the gate-skip branch returns `None` before that.
+    let landed: i64;
     // Apply ALL cloud-replicated fields, not just content — a remote edit that
     // changed only `properties` (or `node_type`) would otherwise be dropped while
     // the version still bumped, silently losing the change. `lifecycle_status` is
@@ -933,7 +988,7 @@ pub async fn apply_node_upsert(
                 )
             {
                 debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale / echo / local-newer on version tie)");
-                return Ok(());
+                return Ok(None);
             }
             // We're applying. On a version TIE with differing content, a genuine
             // local edit is being superseded by the LWW winner — snapshot it to the
@@ -948,26 +1003,34 @@ pub async fn apply_node_upsert(
                     core.modified_at,
                 );
             }
+            // The store bumps the row to `existing.version + 1` — NOT to
+            // `cloud_version`, which can be several ahead when one cloud write
+            // coalesced several edits. Report what the row actually holds.
             match ns
                 .update_node(id, existing.version, update(Some(&existing.properties)))
                 .await
             {
-                Ok(_) => {}
+                Ok(updated) => landed = updated.version,
                 Err(e) if is_node_not_found_error(&e) => {
                     ns.create_node(reconciled_node(Some(&existing.properties)))
                         .await?;
+                    landed = core.version;
                 }
                 Err(e) => return Err(e),
             }
         }
+        // A create persists the node's own `version`, so the local row lands
+        // exactly on the cloud version here.
         None => match ns.create_node(reconciled_node(None)).await {
-            Ok(_) => {}
+            Ok(_) => landed = core.version,
             Err(e) if is_already_exists_error(&e) => {
                 let Some(existing) = ns.get_node(id).await.ok().flatten() else {
                     return Err(e);
                 };
-                ns.update_node(id, existing.version, update(Some(&existing.properties)))
+                let updated = ns
+                    .update_node(id, existing.version, update(Some(&existing.properties)))
                     .await?;
+                landed = updated.version;
             }
             Err(e) => return Err(e),
         },
@@ -979,7 +1042,7 @@ pub async fn apply_node_upsert(
     // the apply outcome — a collision only adds a local marker; it never blocks,
     // skips, or reverses the write, so a benign duplicate can't wedge the cursor.
     mark_possible_duplicate(ns, id, core).await;
-    Ok(())
+    Ok(Some(landed))
 }
 
 /// Boolean property key, under a node's type-namespaced properties, that flags it
@@ -1532,6 +1595,120 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
+    // ── Pull-apply version reporting ─────────────────────────────────────────
+
+    async fn daemon_apply(dir: &std::path::Path, ns: Arc<NodeService>) -> DaemonApply {
+        DaemonApply {
+            ns,
+            sync_state: Arc::new(Mutex::new(
+                SyncStateManager::load(dir.join("sync_state.json")).unwrap(),
+            )),
+            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            order_cache: Arc::new(Mutex::new(EdgeCache::default())),
+        }
+    }
+
+    async fn seed_local(ns: &Arc<NodeService>, id: &str, content: &str, version: i64) {
+        let mut node = Node::new_with_id(
+            id.into(),
+            "text".into(),
+            content.into(),
+            serde_json::json!({}),
+        );
+        node.version = version;
+        ns.create_node(node).await.unwrap();
+    }
+
+    /// A pull-apply reports the version the LOCAL row landed at, and marks the sweep
+    /// in that same space — never the cloud version the change carried.
+    ///
+    /// A sender that coalesced two keystrokes into one push moves cloud `1 → 3` in a
+    /// single write. The receiver applies that as ONE local update, so its row lands
+    /// at `2`. Reporting `3` would arm the push path's local-echo cache with a
+    /// version this user's own next edit walks onto, and marking the sweep at `3`
+    /// hides every later local edit from `find_unsynced_nodes` (`local 3 > synced 3`
+    /// is false) — between them, the next edit is dropped and never re-pushed.
+    #[tokio::test]
+    async fn apply_reports_landed_local_version_not_cloud_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        seed_local(&ns, "n1", "typed here", 1).await;
+        let apply = daemon_apply(dir.path(), ns.clone()).await;
+
+        let landed = apply
+            .apply(upsert(
+                "n1",
+                3,
+                "from the other device",
+                "2026-06-16T10:05:00Z",
+                9,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ns.get_node("n1").await.unwrap().unwrap().version,
+            2,
+            "the store bumps the row to existing.version + 1, not to the cloud version"
+        );
+        assert_eq!(
+            landed,
+            Some(2),
+            "the echo key must be the version the local row actually landed at"
+        );
+        let st = apply.sync_state.lock().await;
+        assert_eq!(
+            st.get_node_state("n1").unwrap().last_synced_cloud_version,
+            2,
+            "the sweep mark lives in local version space too"
+        );
+        // The user's next edit takes the row to 3 — the cloud version. The sweep must
+        // still see it as unsynced, or a push that fails once is never retried.
+        let local = HashMap::from([("n1".to_string(), 3u64)]);
+        assert_eq!(st.find_unsynced_nodes(&local), vec!["n1".to_string()]);
+    }
+
+    /// An upsert the stale/LWW gate skips wrote nothing, so it must report no echo
+    /// key at all: the local row's version belongs to an unpushed user edit, and
+    /// arming the cache with it would suppress that edit's push. The sweep mark must
+    /// likewise stay at what the cloud actually holds, leaving the edit visible.
+    #[tokio::test]
+    async fn apply_reports_nothing_when_the_stale_gate_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = sync_ns(dir.path()).await;
+        // Local is strictly ahead of cloud: an edit made here that hasn't pushed yet.
+        seed_local(&ns, "n1", "my unpushed edit", 5).await;
+        let apply = daemon_apply(dir.path(), ns.clone()).await;
+
+        let landed = apply
+            .apply(upsert(
+                "n1",
+                3,
+                "stale cloud row",
+                "2026-06-16T10:00:00Z",
+                9,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            landed, None,
+            "nothing was written, so nothing may be echoed"
+        );
+        assert_eq!(
+            ns.get_node("n1").await.unwrap().unwrap().content,
+            "my unpushed edit",
+            "the stale cloud row must not overwrite the newer local edit"
+        );
+        let st = apply.sync_state.lock().await;
+        let local = HashMap::from([("n1".to_string(), 5u64)]);
+        assert_eq!(
+            st.find_unsynced_nodes(&local),
+            vec!["n1".to_string()],
+            "the unpushed local edit stays visible to the connect-heal sweep"
+        );
+    }
+
     #[test]
     fn skip_cloud_upsert_lww_tiebreak() {
         let older = ts("2026-06-16T10:00:00+00:00");
@@ -1657,7 +1834,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .durable;
         assert!(
             applied,
             "member_of upsert with both endpoints present applies"
@@ -1741,7 +1919,8 @@ mod tests {
             RemoteApply::RelUpsert { rel },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .durable;
         assert!(
             !applied,
             "a member_of edge whose member is absent defers (holds the cursor)"
@@ -1862,10 +2041,11 @@ mod tests {
             RemoteApply::RelUpsert { rel },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .durable;
         assert!(
             applied,
-            "a permanently-rejected non-root member_of edge is skipped and the cursor advances (Ok(true)), not deferred"
+            "a permanently-rejected non-root member_of edge is skipped and the cursor advances, not deferred"
         );
         // The offending edge was NOT written — the collection stays empty.
         assert!(
@@ -1943,10 +2123,11 @@ mod tests {
             RemoteApply::RelUpsert { rel },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .durable;
         assert!(
             applied,
-            "a permanently-rejected cyclic member_of edge is skipped and the cursor advances (Ok(true)), not deferred forever"
+            "a permanently-rejected cyclic member_of edge is skipped and the cursor advances, not deferred forever"
         );
         // The reverse edge was refused — coll_a holds only its original A→B membership,
         // never a B→A member.
@@ -2950,9 +3131,13 @@ mod tests {
         )
         .await;
 
-        assert_eq!(first, Ok(true), "first duplicate applies + advances cursor");
         assert_eq!(
-            second,
+            first.map(|a| a.durable),
+            Ok(true),
+            "first duplicate applies + advances cursor"
+        );
+        assert_eq!(
+            second.map(|a| a.durable),
             Ok(true),
             "the colliding duplicate ALSO applies + advances cursor — never rejected"
         );
