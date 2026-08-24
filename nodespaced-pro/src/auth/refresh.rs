@@ -916,7 +916,7 @@ mod tests {
 
         // On ReauthRequired the daemon wipes the persisted item so a restart
         // cannot resume the revoked session.
-        session::clear(&keychain, "u1");
+        session::clear(&keychain, "u1").expect("delete succeeds");
         assert!(
             session::load(&keychain, "u1").is_none(),
             "persisted token wiped → a restart cannot resume the revoked session"

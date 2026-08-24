@@ -191,11 +191,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 Ok(RefreshOutcome::Skipped) => {}
                 Ok(RefreshOutcome::ReauthRequired) => {
                     // The saved refresh token is dead — drop it so we don't retry it
-                    // every boot; fall back to a real sign-in.
-                    crate::auth::session::clear(
+                    // every boot; fall back to a real sign-in. A failed delete only
+                    // costs a wasted retry next boot (the token is already dead at the
+                    // IdP), so log and carry on.
+                    if let Err(e) = crate::auth::session::clear(
                         &crate::auth::keychain::KeychainStore::new(&config.schema),
                         &config.user_id,
-                    );
+                    ) {
+                        warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
+                    }
                     let _ = status_tx.send(SyncStatusEvent {
                         state: PbState::AuthRequired as i32,
                         detail: "refresh failed — awaiting re-sign-in".into(),

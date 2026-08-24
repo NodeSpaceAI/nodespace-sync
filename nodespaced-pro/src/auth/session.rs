@@ -44,9 +44,16 @@ pub fn load(store: &dyn SecretStore, user_id: &str) -> Option<PersistedSession> 
 }
 
 /// Remove the persisted session from the keychain (explicit sign-out / terminal
-/// reauth). Best-effort — a missing item is not an error.
-pub fn clear(store: &dyn SecretStore, user_id: &str) {
-    let _ = store.delete(user_id);
+/// reauth). A missing item is not an error — the store treats absent as already
+/// gone.
+///
+/// Returns the store's result rather than swallowing it: a delete that fails for
+/// a real reason (a locked keychain, a revoked ACL) leaves a live refresh token
+/// behind, which is precisely the state sign-out exists to prevent. Callers must
+/// surface the failure — they cannot fix it, but a silent success here is
+/// indistinguishable from a credential that was never destroyed.
+pub fn clear(store: &dyn SecretStore, user_id: &str) -> Result<()> {
+    store.delete(user_id)
 }
 
 /// One-time cleanup of the legacy plaintext session file, superseded by
@@ -82,7 +89,7 @@ mod tests {
         save(&store, "u1", "rt-2", "https://pro.nodespace.ai").unwrap();
         assert_eq!(load(&store, "u1").unwrap().refresh_token, "rt-2");
 
-        clear(&store, "u1");
+        clear(&store, "u1").expect("delete succeeds");
         assert!(load(&store, "u1").is_none(), "cleared");
     }
 
@@ -102,7 +109,7 @@ mod tests {
             load(&store, "u1").is_some(),
             "precondition: session present"
         );
-        clear(&store, "u1");
+        clear(&store, "u1").expect("delete succeeds");
 
         // Boot's `if let Some(sess) = load(...)` guard: no item → no resume.
         match load(&store, "u1") {
