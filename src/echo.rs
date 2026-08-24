@@ -11,6 +11,13 @@
 //!   is recorded in a TTL cache. If the same pair arrives via LIVE SELECT (push echo)
 //!   or a domain event (pull echo) it is skipped.
 //!
+//! Layer 2 keeps **deletes in their own namespace**, keyed by id alone. A soft delete
+//! (ADR-042) sets the tombstone flag without bumping the row's `version`, so a
+//! tombstone replicates back carrying exactly the `(node_id, version)` of the content
+//! write before it — which is frequently a write *this* device pushed. Matching a
+//! tombstone against the content-write versions would therefore read a peer's delete
+//! as our own echo and drop it. See [`EchoGuard::record_cloud_delete`].
+//!
 //! The two layers are independent safety nets. Even if an entry ages out of the TTL
 //! cache (5-minute default), the OCC version check in the write path detects the
 //! duplicate and the write becomes a no-op — no data corruption is possible.
@@ -66,7 +73,7 @@ const ECHO_TTL: Duration = Duration::from_secs(300);
 
 /// Default maximum number of entries in each TTL cache.
 ///
-/// At 10 000 entries per cache and two caches, memory footprint is bounded.
+/// At 10 000 entries per cache and three caches, memory footprint is bounded.
 /// In practice a single user edits far fewer nodes concurrently.
 const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 
@@ -81,9 +88,18 @@ const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 /// 3. LIVE SELECT echoes back — call should_skip_live_select(); skip if true
 /// ```
 ///
+/// **Push path — soft delete** (local → cloud), which carries no version of its
+/// own and so uses the delete namespace at both ends:
+/// ```text
+/// 1. Domain event arrives — Layer 1 origin tag; skip if it is ours
+/// 2. Soft delete lands in cloud — call record_cloud_delete(node_id)
+/// 3. LIVE SELECT echoes the tombstone back — call is_cloud_delete_echo(); skip if true
+/// ```
+///
 /// **Pull path** (cloud → local):
 /// ```text
-/// 1. LIVE SELECT delivers event — call should_skip_live_select(); skip if true
+/// 1. LIVE SELECT delivers event — call should_skip_live_select() for a content
+///    change, is_cloud_delete_echo() for a tombstone; skip if true
 /// 2. Write to local DB with source_client_id = SYNC_SERVICE_CLIENT_ID
 /// 3. call record_local_write(node_id, version)
 /// 4. Domain event fires — Layer 1 (origin tag) catches it automatically
@@ -93,6 +109,14 @@ pub struct EchoGuard {
     /// Versions we pushed to cloud: `node_id → version`.
     /// When LIVE SELECT echoes this version back, skip it.
     cloud_written: Cache<String, u64>,
+
+    /// Nodes whose soft-delete tombstone we pushed to cloud (ADR-042).
+    /// When LIVE SELECT echoes that tombstone back, skip it.
+    ///
+    /// Separate from [`Self::cloud_written`] and version-free — see
+    /// [`EchoGuard::record_cloud_delete`] for why a tombstone cannot be keyed by
+    /// version.
+    cloud_deleted: Cache<String, ()>,
 
     /// Versions we pulled to local: `node_id → version`.
     /// When a domain event fires with this version, skip it.
@@ -112,6 +136,10 @@ impl EchoGuard {
     pub fn with_config(ttl: Duration, max_capacity: u64) -> Self {
         Self {
             cloud_written: Cache::builder()
+                .max_capacity(max_capacity)
+                .time_to_live(ttl)
+                .build(),
+            cloud_deleted: Cache::builder()
                 .max_capacity(max_capacity)
                 .time_to_live(ttl)
                 .build(),
@@ -137,8 +165,31 @@ impl EchoGuard {
     ///
     /// Call this after every successful cloud write so the LIVE SELECT echo
     /// can be identified and skipped.
+    ///
+    /// Writes **both** push namespaces: it also clears any delete entry for
+    /// `node_id`, because pushing content for an id means this device now holds a
+    /// live node under it, so the next tombstone to arrive is a decision to apply
+    /// rather than an echo to drop.
+    ///
+    /// The clear hangs off a push we consider successful, so it does not reach a
+    /// device whose re-created node never gets a successful push at all — the
+    /// create-race where the local version has already moved past 1 by push time,
+    /// which routes to `update_node` and OCC-misses on the tombstone. That device
+    /// is already in the divergent state resurrection protection produces; this
+    /// does not rescue it, and does not make it worse.
     pub fn record_cloud_write(&self, node_id: &str, version: u64) {
         self.cloud_written.insert(node_id.to_owned(), version);
+        // Node ids are not all opaque UUIDs — date pages and schema slugs are fixed
+        // strings that can be re-created after a delete — so without this clear the
+        // delete namespace goes stale on exactly the ids that can come back, and
+        // suppresses the next genuine delete of the re-created node.
+        //
+        // Deliberately NOT phrased as "a content write landed, so the row is live
+        // again": on the re-create path the cloud row is still the tombstoned one
+        // (the insert 23505s against it and is reported applied without writing
+        // `nodes`). What is true on every path is the weaker statement above —
+        // we hold a live local node under this id.
+        self.cloud_deleted.invalidate(node_id);
     }
 
     /// Return `true` if the LIVE SELECT event is an echo of our own push.
@@ -174,6 +225,49 @@ impl EchoGuard {
         self.cloud_written
             .get(node_id)
             .is_some_and(|latest| version <= latest)
+    }
+
+    // ── Layer 2: Delete tracking (push path) ─────────────────────────────────
+
+    /// Record that we pushed the soft-delete tombstone for `node_id` to cloud.
+    ///
+    /// A delete is recorded here rather than as a version in
+    /// [`Self::record_cloud_write`] because a soft delete (ADR-042) is a PATCH
+    /// that sets the tombstone flag **without bumping `version`**. The tombstone
+    /// therefore replicates back carrying the version of whichever content write
+    /// preceded it — ours or a peer's — so the content-version namespace cannot
+    /// represent "we deleted this" without colliding with "we wrote this".
+    ///
+    /// Only a delete **we** pushed belongs here. Never stamp this from the pull
+    /// path on applying a *foreign* tombstone: that would make this device
+    /// suppress the next genuine delete of the same id.
+    pub fn record_cloud_delete(&self, node_id: &str) {
+        self.cloud_deleted.insert(node_id.to_owned(), ());
+    }
+
+    /// Return `true` if an incoming soft-delete tombstone for `node_id` is the
+    /// echo of a delete **we** pushed.
+    ///
+    /// Version-free by construction. The tombstone leaves `version` untouched, so
+    /// the version it carries identifies the last content write, never the delete
+    /// — comparing it would classify a *foreign* delete of a row we last wrote as
+    /// our own echo and silently drop it, leaving the node alive locally forever
+    /// (the cursor moves past the tombstone's `sync_seq` on the next live change,
+    /// and the replay only ever pulls `sync_seq > cursor`).
+    ///
+    /// An entry therefore means "we deleted this id and still hold no live node
+    /// under it", which is what makes the id alone a sufficient key. It is **not**
+    /// a claim that a node is deleted once and for all: `delete_node` carries no
+    /// `is_deleted` filter, so re-deleting an already-tombstoned row re-broadcasts
+    /// a fresh tombstone. Suppressing those is correct while the entry stands (the
+    /// node is already gone locally), and [`Self::record_cloud_write`] clears the
+    /// entry as soon as this device pushes a live node under that id again.
+    pub fn is_cloud_delete_echo(&self, node_id: &str) -> bool {
+        let hit = self.cloud_deleted.contains_key(node_id);
+        if hit {
+            tracing::trace!(node_id, "cloud delete echo suppressed (Layer 2)");
+        }
+        hit
     }
 
     // ── Layer 2: Version tracking (pull path) ────────────────────────────────
@@ -220,11 +314,16 @@ impl EchoGuard {
         self.is_local_echo(node_id, version)
     }
 
-    /// Full echo check for incoming LIVE SELECT events (pull-path entry point).
+    /// Echo check for an incoming LIVE SELECT **content** change (pull-path entry
+    /// point).
     ///
     /// Returns `true` if the event **should be skipped**.
     ///
     /// LIVE SELECT events carry no `source_client_id`, so only Layer 2 applies.
+    /// This is not the whole pull-path gate: a soft-delete tombstone carries no
+    /// version of its own and must go to [`Self::is_cloud_delete_echo`] instead —
+    /// routing one here matches it against the content write it inherited its
+    /// version from.
     pub fn should_skip_live_select(&self, node_id: &str, version: u64) -> bool {
         self.is_cloud_echo(node_id, version)
     }
@@ -343,6 +442,109 @@ mod tests {
         assert!(!guard.is_own_cloud_write("node-1", 1));
         guard.record_cloud_write("node-2", 5);
         assert!(!guard.is_own_cloud_write("node-1", 5));
+    }
+
+    // ── Layer 2: cloud_deleted (push path — soft-delete tombstones) ─────────
+
+    #[test]
+    fn cloud_delete_echo_detected_after_record() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_delete("node-1");
+        assert!(guard.is_cloud_delete_echo("node-1"));
+    }
+
+    #[test]
+    fn cloud_delete_echo_not_detected_before_record() {
+        let guard = EchoGuard::new();
+        assert!(!guard.is_cloud_delete_echo("node-1"));
+    }
+
+    #[test]
+    fn cloud_delete_echo_different_node_id_no_false_positive() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_delete("node-1");
+        assert!(!guard.is_cloud_delete_echo("node-2"));
+    }
+
+    /// The delete and content-version namespaces are independent in BOTH
+    /// directions, which is the whole point of separating them.
+    ///
+    /// A soft delete does not bump `version`, so a tombstone replicates back
+    /// carrying the version of the content write before it. Recording a content
+    /// push must therefore never make a *foreign* delete of that row look like our
+    /// own echo (that is what left deleted nodes alive as zombies), and recording
+    /// a delete must never make a content write at that version look like ours.
+    #[test]
+    fn cloud_delete_and_cloud_write_namespaces_are_independent() {
+        // Push content, then delete it — the production order, and the exact state
+        // a device is in when the tombstone collision fires. Both facts are held
+        // for the SAME id, and neither reads as the other. (The reverse order does
+        // not hold both: `record_cloud_write` clears the delete entry by design.)
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 5);
+        guard.record_cloud_delete("node-1");
+        assert!(
+            guard.is_cloud_echo("node-1", 5),
+            "the delete must not mask the content write it followed"
+        );
+        assert!(
+            guard.is_cloud_delete_echo("node-1"),
+            "the content write must not mask the delete that followed it"
+        );
+
+        // Neither namespace answers for the other's fact.
+        let guard = EchoGuard::new();
+        guard.record_cloud_write("node-1", 5);
+        assert!(
+            !guard.is_cloud_delete_echo("node-1"),
+            "our content push at v5 must not mask a peer's tombstone at v5"
+        );
+
+        let guard = EchoGuard::new();
+        guard.record_cloud_delete("node-1");
+        assert!(!guard.is_cloud_echo("node-1", 5));
+    }
+
+    /// A landed content write clears the delete entry for that id.
+    ///
+    /// Ids are not all opaque UUIDs — date pages and schema slugs are fixed
+    /// strings, so the same id genuinely can be deleted, re-created, and deleted
+    /// again. Without the clear, the second (genuine, possibly foreign) delete
+    /// would be suppressed as our own echo and the node would survive locally:
+    /// the very zombie this namespace exists to prevent, re-entered through the
+    /// back door.
+    #[test]
+    fn a_content_write_clears_the_delete_echo_for_that_id() {
+        let guard = EchoGuard::new();
+        guard.record_cloud_delete("2026-06-08");
+        assert!(guard.is_cloud_delete_echo("2026-06-08"));
+
+        // The date page is re-created and pushed — the row we tombstoned is not
+        // the row now under that id.
+        guard.record_cloud_write("2026-06-08", 1);
+        assert!(
+            !guard.is_cloud_delete_echo("2026-06-08"),
+            "a later tombstone for a re-created id is a NEW delete, not our echo"
+        );
+        assert!(guard.is_cloud_echo("2026-06-08", 1));
+
+        // Only that id is cleared.
+        guard.record_cloud_delete("other");
+        guard.record_cloud_write("2026-06-08", 2);
+        assert!(guard.is_cloud_delete_echo("other"));
+    }
+
+    #[test]
+    fn ttl_expiry_clears_delete_echo_entry() {
+        let guard = EchoGuard::with_config(Duration::from_millis(50), 100);
+        guard.record_cloud_delete("node-1");
+        assert!(guard.is_cloud_delete_echo("node-1"));
+
+        thread::sleep(Duration::from_millis(100));
+
+        // Past the TTL a re-broadcast tombstone is applied instead of skipped —
+        // harmless, the node is already gone locally.
+        assert!(!guard.is_cloud_delete_echo("node-1"));
     }
 
     // ── Layer 2: local_written (pull path) ───────────────────────────────────

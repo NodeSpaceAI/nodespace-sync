@@ -414,6 +414,11 @@ impl PostgrestWriter {
     /// DELETE a node by id. Zero affected rows → `NotApplied`. Intentionally has
     /// no OCC/version guard — delete-wins is the ADR-026 LWW tie-break, so a
     /// delete deliberately beats a racing concurrent update.
+    ///
+    /// On success the echo guard's **delete** namespace is stamped, not its
+    /// version namespace: the tombstone does not bump `version`, so recording it
+    /// as a cloud write would be indistinguishable from the content write already
+    /// recorded at that version (see `EchoGuard::record_cloud_delete`).
     pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
         // Delete-wins via SOFT delete (ADR-042): set the tombstone instead
         // of removing the row, so the delete replicates through Realtime AND the
@@ -437,7 +442,11 @@ impl PostgrestWriter {
             .context("soft-delete nodes request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        classify_mutation(status, &body, 0)
+        let outcome = classify_mutation(status, &body, 0)?;
+        if matches!(outcome, WriteOutcome::Applied { .. }) {
+            self.echo.record_cloud_delete(id);
+        }
+        Ok(outcome)
     }
 
     /// Atomically INSERT a new node together with its `member_of` edge, via the
@@ -1137,6 +1146,76 @@ mod tests {
         // const (its id argument here matches nothing in the body).
         assert!(FK_BODY.contains(RELATIONSHIPS_IN_NODE_FKEY));
         assert!(fk_violation_names_collection(FK_BODY, "no-such-id"));
+    }
+
+    /// A landed soft delete is stamped into the echo guard's DELETE namespace,
+    /// leaving the version namespace untouched.
+    ///
+    /// The tombstone PATCH does not bump `version`, so "we deleted n1" and "we
+    /// wrote n1@5" would be the same cache entry if the delete were recorded as a
+    /// cloud write — and the pull gate could no longer tell our own delete echo
+    /// from a peer's delete of the row we last wrote.
+    #[tokio::test]
+    async fn soft_delete_records_the_delete_echo_and_leaves_the_version_namespace_alone() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes") {
+                (
+                    200,
+                    r#"[{"id":"n1","version":5,"is_deleted":true}]"#.to_string(),
+                )
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let echo = Arc::new(EchoGuard::new());
+        // Our own last content push of n1 — the entry a tombstone collides with.
+        echo.record_cloud_write("n1", 5);
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            echo.clone(),
+        );
+
+        let out = writer.delete_node("jwt", "n1").await.unwrap();
+
+        assert!(matches!(out, WriteOutcome::Applied { .. }));
+        assert!(
+            echo.is_cloud_delete_echo("n1"),
+            "our own tombstone echo must be recognisable"
+        );
+        assert!(
+            echo.is_cloud_echo("n1", 5),
+            "the delete must not overwrite what the version namespace records"
+        );
+    }
+
+    /// A soft delete that affected no rows (RLS rejection / absent row) records
+    /// nothing: the delete never landed in the cloud, so a peer's later tombstone
+    /// for the same node must still be applied rather than read as our echo.
+    #[tokio::test]
+    async fn soft_delete_that_applied_nothing_records_no_delete_echo() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes") {
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let echo = Arc::new(EchoGuard::new());
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            echo.clone(),
+        );
+
+        let out = writer.delete_node("jwt", "n1").await.unwrap();
+
+        assert_eq!(out, WriteOutcome::NotApplied);
+        assert!(!echo.is_cloud_delete_echo("n1"));
     }
 
     /// Fresh-tenant defense-in-depth: when the atomic RPC FK-fails because the

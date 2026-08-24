@@ -150,6 +150,18 @@ impl RemoteApply {
         }
     }
 
+    /// Is this change a soft-delete tombstone (ADR-042) — a `nodes` row whose
+    /// `is_deleted` flag is set?
+    ///
+    /// A soft delete replicates as an **UPDATE**, so `is_deleted` is the only
+    /// thing that tells it apart from a content write: the tombstone PATCH does
+    /// not bump `version`, which makes its `(id, version)` byte-identical to the
+    /// pair the preceding content write carried. Anything that keys a node change
+    /// by version — above all the echo gate — must branch on this first.
+    pub fn is_node_tombstone(&self) -> bool {
+        matches!(self, RemoteApply::NodeUpsert { node } if node.is_deleted)
+    }
+
     /// Monotonic cursor to advance the reconnect sweep. Only node upserts carry
     /// one; negatives are dropped so a corrupt row can't rewind the cursor.
     pub fn sync_seq(&self) -> Option<u64> {
@@ -412,11 +424,34 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
             }
         }
 
-        // L2 cloud-echo gate: a node change carrying the exact version we just
-        // pushed to cloud is our own write coming back — skip it.
-        if let (id, Some(version)) = (apply.id(), apply.version()) {
-            if version >= 0 && self.echo.should_skip_live_select(id, version as u64) {
-                trace!(node_id = id, version, "supabase pull: skipping cloud echo");
+        // L2 cloud-echo gate. Which namespace answers depends on WHAT the change
+        // is, and the tombstone test has to come first:
+        //
+        // * A soft-delete tombstone (ADR-042) arrives as an UPDATE that sets
+        //   `is_deleted` WITHOUT bumping `version`, so it carries exactly the
+        //   `(id, version)` of the content write before it — routinely one of ours,
+        //   still sitting in the cloud-written cache. Comparing versions here would
+        //   read a PEER's delete as our own echo and drop it before apply: the node
+        //   stays alive and editable on this device permanently, because the cursor
+        //   advances past the tombstone's `sync_seq` on the next live change and the
+        //   reconnect replay only ever pulls `sync_seq > cursor`. Deletes are matched
+        //   against the delete namespace instead, which only our own `delete_node`
+        //   writes to.
+        // * Any other node change carrying the exact version we just pushed IS our
+        //   own write coming back — skip it.
+        let target = apply.id();
+        if apply.is_node_tombstone() {
+            if self.echo.is_cloud_delete_echo(target) {
+                trace!(node_id = target, "supabase pull: skipping own delete echo");
+                return;
+            }
+        } else if let Some(version) = apply.version() {
+            if version >= 0 && self.echo.should_skip_live_select(target, version as u64) {
+                trace!(
+                    node_id = target,
+                    version,
+                    "supabase pull: skipping cloud echo"
+                );
                 return;
             }
         }
@@ -654,6 +689,17 @@ mod tests {
         )
     }
 
+    /// A soft-delete tombstone as Realtime delivers it: an **UPDATE** that sets
+    /// `is_deleted` and leaves `version` exactly where the last content write left
+    /// it — so `(id, version)` is identical to [`upsert_change`] at that version.
+    fn tombstone_change(id: &str, version: i64) -> PostgresChange {
+        node_change(
+            "UPDATE",
+            json!({ "id": id, "node_type": "text", "version": version, "is_deleted": true }),
+            Value::Null,
+        )
+    }
+
     fn upsert_change_with_commit_timestamp(id: &str, version: i64, ts: &str) -> PostgresChange {
         let mut change = upsert_change(id, version);
         change.commit_timestamp = Some(ts.to_string());
@@ -859,6 +905,109 @@ mod tests {
         handle.await.unwrap();
 
         assert_eq!(*applied.lock().unwrap(), vec!["n2".to_string()]);
+    }
+
+    /// A tombstone and a content write can be identical on `(id, version)` —
+    /// `is_deleted` is the only thing that separates them, so anything keyed by
+    /// version has to branch on it first.
+    #[test]
+    fn tombstone_is_distinguishable_from_a_content_write_at_the_same_version() {
+        let content = map_change(&upsert_change("n1", 5)).unwrap().unwrap();
+        let tombstone = map_change(&tombstone_change("n1", 5)).unwrap().unwrap();
+
+        assert_eq!(content.id(), tombstone.id());
+        assert_eq!(content.version(), tombstone.version());
+        assert!(!content.is_node_tombstone());
+        assert!(tombstone.is_node_tombstone());
+
+        // A hard DELETE carries no version at all, so it never reaches the
+        // version gate and is not a tombstone in this sense.
+        let hard = map_change(&node_change("DELETE", Value::Null, json!({"id": "n1"})))
+            .unwrap()
+            .unwrap();
+        assert!(!hard.is_node_tombstone());
+        assert_eq!(hard.version(), None);
+    }
+
+    /// Regression: a **foreign** soft-delete tombstone that collides with this
+    /// device's own last content push must still be applied.
+    ///
+    /// This device pushes content of X at v5, so `cloud_written[X] = 5` for the
+    /// next five minutes. Inside that window a peer deletes X: the soft-delete
+    /// PATCH sets `is_deleted` *without* bumping `version`, so Realtime broadcasts
+    /// `{id: X, version: 5, is_deleted: true}` — the exact pair our own echo would
+    /// carry. Gating that on the content-version namespace dropped the delete
+    /// before apply, and nothing ever redelivered it: the next live change on any
+    /// node advanced the cursor past the tombstone's `sync_seq`, and the reconnect
+    /// replay only ever pulls `sync_seq > cursor`. X stayed alive and editable here
+    /// permanently while the peer and the cloud considered it deleted.
+    #[tokio::test]
+    async fn loop_applies_foreign_tombstone_colliding_with_our_last_pushed_version() {
+        let echo = Arc::new(EchoGuard::new());
+        // Our own content push of X@5 — the entry the tombstone collides with.
+        echo.record_cloud_write("X", 5);
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply {
+            applied: applied.clone(),
+            // A tombstone apply writes no node row — the delete branch reports
+            // `no_node`, so nothing lands in the local-version space.
+            landed: None,
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(rx, echo, Arc::new(CloudTimeCache::new()), apply, cancel).run(),
+        );
+
+        // The peer's delete of X, at our own recorded version — must be applied.
+        tx.send(PullEvent::Change(tombstone_change("X", 5)))
+            .await
+            .unwrap();
+        // The genuine echo of our own X@5 content push — must still be skipped,
+        // so the fix doesn't reopen the loop the echo gate exists to close.
+        tx.send(PullEvent::Change(upsert_change("X", 5)))
+            .await
+            .unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(
+            *applied.lock().unwrap(),
+            vec!["X".to_string()],
+            "the foreign tombstone applies exactly once; the content echo stays suppressed"
+        );
+    }
+
+    /// The echo gate still suppresses a delete WE pushed — it just reads the
+    /// delete namespace, which only our own `delete_node` writes to, instead of
+    /// the version namespace a peer's tombstone can collide with.
+    #[tokio::test]
+    async fn loop_skips_our_own_delete_echo_but_not_a_peers() {
+        let echo = Arc::new(EchoGuard::new());
+        echo.record_cloud_delete("X"); // we deleted X
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let apply = RecordingApply {
+            applied: applied.clone(),
+            landed: None, // a delete writes no node row
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(
+            SupabaseApplyLoop::new(rx, echo, Arc::new(CloudTimeCache::new()), apply, cancel).run(),
+        );
+
+        // Our echo — skipped.
+        tx.send(PullEvent::Change(tombstone_change("X", 5)))
+            .await
+            .unwrap();
+        // A peer's delete — applied.
+        tx.send(PullEvent::Change(tombstone_change("Y", 2)))
+            .await
+            .unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        assert_eq!(*applied.lock().unwrap(), vec!["Y".to_string()]);
     }
 
     #[tokio::test]

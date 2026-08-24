@@ -259,8 +259,7 @@ impl ApplySupabase for DaemonApply {
 /// live local node still reachable via another collection. Deletes belong on the
 /// cursor/live path, which gates and scopes them.
 pub fn is_node_delete(change: &RemoteApply) -> bool {
-    matches!(change, RemoteApply::NodeUpsert { node } if node.is_deleted)
-        || matches!(change, RemoteApply::NodeDelete { .. })
+    change.is_node_tombstone() || matches!(change, RemoteApply::NodeDelete { .. })
 }
 
 /// What applying one remote change did locally.
