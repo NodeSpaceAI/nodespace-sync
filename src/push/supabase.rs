@@ -229,6 +229,61 @@ async fn record_pushed(
     }
 }
 
+/// Re-issue every cloud delete parked by a failed push, and clear the ones that
+/// land. Returns how many entries the outbox shed.
+///
+/// This is the ONLY backstop a local delete has. The reconciliation sweep enumerates
+/// the LOCAL node snapshot, so a node deleted locally is structurally invisible to
+/// it — a delete dropped on a transient fault would otherwise never be re-sent, the
+/// cloud row would stay live for every peer, and the next foreign edit to it would
+/// re-create the node on the device that deleted it.
+///
+/// Both `Applied` (tombstoned) and `NotApplied` (already absent, or RLS-rejected and
+/// therefore never ours to remove) clear the entry — neither can be improved on by
+/// retrying. A transport fault stops the drain rather than working through the rest:
+/// these faults are overwhelmingly connectivity, and marching a long queue into the
+/// same timeout would stall the caller for one dead round-trip per entry. The
+/// remaining ids stay queued for the next drain.
+pub async fn retry_pending_deletes(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Arc<Mutex<SyncStateManager>>,
+) -> usize {
+    let pending: Vec<String> = state.lock().await.pending_deletes().to_vec();
+    if pending.is_empty() {
+        return 0;
+    }
+    let mut cleared: Vec<String> = Vec::new();
+    for node_id in &pending {
+        match writer.delete_node(jwt, node_id).await {
+            Ok(outcome) => {
+                debug!(node_id, ?outcome, "pending delete retry: cloud row settled");
+                cleared.push(node_id.clone());
+            }
+            Err(e) => {
+                warn!(node_id, error = %e, "pending delete retry failed — the outbox keeps it for the next drain");
+                break;
+            }
+        }
+    }
+    if cleared.is_empty() {
+        return 0;
+    }
+    let mut st = state.lock().await;
+    for node_id in &cleared {
+        st.clear_pending_delete(node_id);
+    }
+    if let Err(e) = st.save() {
+        warn!(error = %e, "pending delete retry: could not persist the drained outbox");
+    }
+    info!(
+        drained = cleared.len(),
+        remaining = pending.len() - cleared.len(),
+        "pending delete retry: replicated deletes the live push could not send"
+    );
+    cleared.len()
+}
+
 /// Has this node landed a confirmed push before? `None` (no sync-state entry)
 /// and a fresh `NodeSyncState::new` (still at its `last_synced_cloud_version ==
 /// 0` default) both mean "never synced" — a create-race, not a delete.
@@ -305,6 +360,17 @@ fn coalesce_push_batch(batch: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
 /// connect-heal reconciliation sweep re-pushes any node the window happened to
 /// gate, so nothing is permanently withheld.
 const RECOVERED_REPUSH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// Minimum spacing between pending-delete drains attempted from the push loop.
+///
+/// The drain is a network round-trip, so running one before every drained burst
+/// would, while the cloud is unreachable, add a dead request (and its full timeout)
+/// to each burst — and a head entry the cloud keeps erroring on would be retried
+/// forever at burst rate. Spacing them bounds that to one wasted round-trip per
+/// window while still re-sending a delete within seconds of the fault clearing. The
+/// connect-heal sweep drains on its own schedule regardless, so nothing depends on
+/// this window alone.
+const DELETE_DRAIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Breaks the self-feeding conflict loop (ADR-026 LWW).
 ///
@@ -394,6 +460,10 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// to Recovered Items, so a conflict resolution can't feed itself into a churn
     /// loop under a re-pull storm.
     recovered_debounce: RecoveredItemsDebounce,
+    /// When the push loop last attempted a pending-delete drain, so a queue that
+    /// keeps failing costs one dead round-trip per [`DELETE_DRAIN_INTERVAL`] rather
+    /// than one per burst. `None` until the first attempt.
+    last_delete_drain: Mutex<Option<Instant>>,
     // `fn() -> Fut` so the consumer is Send + Sync regardless of `Fut` — `Fut` is
     // only ever a return-type witness, never stored (mirrors `EventConsumer`).
     _phantom: PhantomData<fn() -> Fut>,
@@ -444,6 +514,7 @@ where
             cancel,
             sync_state,
             recovered_debounce: RecoveredItemsDebounce::new(RECOVERED_REPUSH_DEBOUNCE),
+            last_delete_drain: Mutex::new(None),
             _phantom: PhantomData,
         }
     }
@@ -530,6 +601,12 @@ where
                 continue;
             }
 
+            // Drain any delete the cloud never received before pushing this burst.
+            // The connect-heal sweep drains it too, but only fires on connect / a
+            // local node-create / an opt-in — so on a session that stays connected
+            // through a transient 5xx this is what actually re-sends the delete.
+            self.drain_pending_deletes().await;
+
             for env in coalesce_push_batch(batch) {
                 // Stay responsive to shutdown mid-burst; anything not yet pushed is
                 // recovered by the connect-heal reconciliation sweep.
@@ -593,6 +670,15 @@ where
 
         // L2: version cache. If the version we're about to push matches a recent
         // local-write echo, we're pushing our own pull-applied write — skip.
+        //
+        // Load-bearing invariant: the pull path records the version the LOCAL row
+        // landed at, never the cloud version the change carried (see
+        // [`crate::pull::supabase::ApplySupabase::apply`]). Local versions only ever
+        // increase, so a version the pull already wrote is one no future user edit
+        // can reach — which is what makes this check incapable of swallowing a
+        // genuine edit. A cloud-space key has no such property: one apply can close a
+        // multi-version cloud jump, leaving the local row below the cloud number and
+        // the user's own next edits walking straight onto it.
         let v = push.version;
         if v >= 0 && self.echo.is_local_echo(&node_id, v as u64) {
             debug!(node_id, version = v, "supabase push skip: L2 local-echo");
@@ -915,13 +1001,88 @@ where
         }
         // Delete-wins (ADR-026) — no OCC guard. Re-deleting an absent row is a
         // benign NotApplied.
-        match self.writer.delete_node(&self.token(), &node_id).await? {
-            WriteOutcome::Applied { .. } => debug!(node_id, "supabase push: deleted"),
-            WriteOutcome::NotApplied => {
-                debug!(node_id, "supabase push delete: absent / RLS-rejected")
+        match self.writer.delete_node(&self.token(), &node_id).await {
+            // Applied (tombstoned) and NotApplied (already absent, or RLS-rejected —
+            // not ours to remove) are both terminal: nothing is owed to the cloud.
+            Ok(WriteOutcome::Applied { .. }) => {
+                debug!(node_id, "supabase push: deleted");
+                self.clear_delete_retry(&node_id).await;
+            }
+            Ok(WriteOutcome::NotApplied) => {
+                debug!(node_id, "supabase push delete: absent / RLS-rejected");
+                self.clear_delete_retry(&node_id).await;
+            }
+            // Transport fault / 5xx — the delete did NOT reach the cloud. Letting
+            // this propagate would drop it for good: the local row is already gone,
+            // so the connect-heal sweep (which walks the LOCAL node snapshot) can
+            // never rediscover it, and every peer — and this device, on the next
+            // foreign edit's re-create — keeps a node the user deleted. Park it in
+            // the durable outbox instead and retry on the next drain.
+            Err(e) => {
+                warn!(node_id, error = %e, "supabase push delete failed — queued for retry");
+                self.queue_delete_retry(&node_id).await;
             }
         }
         Ok(())
+    }
+
+    /// Re-issue queued cloud deletes, at most once per [`DELETE_DRAIN_INTERVAL`].
+    ///
+    /// Free when the outbox is empty — the emptiness check is one uncontended lock
+    /// and no network, and it deliberately runs BEFORE the interval guard so a
+    /// delete queued moments ago is re-sent on the very next burst rather than
+    /// waiting out a window opened by an earlier no-op drain.
+    async fn drain_pending_deletes(&self) {
+        let Some(state) = &self.sync_state else {
+            return;
+        };
+        // Bound to a `let` so the guard is unambiguously released here:
+        // `retry_pending_deletes` re-locks the same (non-reentrant) mutex below.
+        let nothing_owed = state.lock().await.pending_deletes().is_empty();
+        if nothing_owed {
+            return;
+        }
+        {
+            let mut last = self.last_delete_drain.lock().await;
+            match *last {
+                Some(at) if at.elapsed() < DELETE_DRAIN_INTERVAL => return,
+                _ => *last = Some(Instant::now()),
+            }
+        }
+        retry_pending_deletes(&self.writer, &self.token(), state).await;
+    }
+
+    /// Park `node_id`'s failed cloud delete durably so a later drain re-issues it.
+    /// Persisted immediately: the delete-while-offline case usually ends with the
+    /// daemon stopping before it ever reconnects, so an in-memory mark would be lost
+    /// exactly when it matters. No sync-state handle (tests) ⇒ nothing to park.
+    async fn queue_delete_retry(&self, node_id: &str) {
+        let Some(state) = &self.sync_state else {
+            return;
+        };
+        let mut st = state.lock().await;
+        st.mark_pending_delete(node_id);
+        if let Err(e) = st.save() {
+            warn!(node_id, error = %e, "supabase push delete: could not persist the pending-delete outbox");
+        }
+    }
+
+    /// Drop `node_id` from the pending-delete outbox now that its cloud row is gone.
+    /// Only writes the state file when the id was actually parked — a delete that
+    /// succeeded first time (the overwhelmingly common case, and the one a bulk
+    /// cascade repeats thousands of times) must not cost an fsync.
+    async fn clear_delete_retry(&self, node_id: &str) {
+        let Some(state) = &self.sync_state else {
+            return;
+        };
+        let mut st = state.lock().await;
+        if !st.pending_deletes().iter().any(|id| id == node_id) {
+            return;
+        }
+        st.clear_pending_delete(node_id);
+        if let Err(e) = st.save() {
+            warn!(node_id, error = %e, "supabase push delete: could not persist the cleared pending-delete outbox");
+        }
     }
 
     async fn handle_rel_upsert(
@@ -1348,6 +1509,20 @@ mod tests {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<PushNode>>> + Send,
     {
+        test_consumer_with_state(base_url, fetch, None)
+    }
+
+    /// [`test_consumer`] with a real sync-state handle, for the paths whose whole
+    /// job is the bookkeeping (the pending-delete outbox).
+    fn test_consumer_with_state<F, Fut>(
+        base_url: &str,
+        fetch: F,
+        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    ) -> SupabasePushConsumer<F, Fut>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<PushNode>>> + Send,
+    {
         let (_event_tx, event_rx) = broadcast::channel::<EventEnvelope>(4);
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
         let (_gate_tx, gate_rx) = watch::channel(true);
@@ -1364,7 +1539,7 @@ mod tests {
             sync_enabled_rx: gate_rx,
             fetch,
             cancel: CancellationToken::new(),
-            sync_state: None,
+            sync_state,
         })
     }
 
@@ -1688,6 +1863,211 @@ mod tests {
         // Negative version and a None handle are both no-ops (no panic).
         record_pushed(&opt, "n1", -1).await;
         record_pushed(&None, "n1", 9).await;
+    }
+
+    // ── Pending-delete outbox ────────────────────────────────────────────────
+
+    /// A scripted stand-in plus a real sync-state handle on a temp path.
+    async fn delete_harness(
+        script: Arc<crate::push::test_server::Script>,
+        dir: &std::path::Path,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<Mutex<SyncStateManager>>,
+        std::path::PathBuf,
+    ) {
+        let path = dir.join("s.json");
+        let (base, seen) = crate::push::test_server::spawn(script).await;
+        let state = Arc::new(Mutex::new(SyncStateManager::load(path.clone()).unwrap()));
+        (base, seen, state, path)
+    }
+
+    fn no_fetch(_id: String) -> GateFut {
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// A local delete the cloud never received must be parked durably and re-sent.
+    ///
+    /// The reconciliation sweep enumerates the LOCAL node snapshot, and a deleted
+    /// node is not in it — so a delete dropped on a transient fault has no other
+    /// backstop. Left dropped, the cloud row stays live for every peer and the next
+    /// foreign edit to it re-creates the node on the very device that deleted it.
+    #[tokio::test]
+    async fn failed_delete_is_queued_durably_and_retried() {
+        // The tombstone PATCH is `?id=eq.n-del`, so `nth` counts this node's own
+        // attempts: the first 503s (offline / upstream fault), the retry lands.
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(
+                |nth, path| match (path.starts_with("/rest/v1/nodes?id=eq.n-del"), nth) {
+                    (true, 1) => (503, "upstream unavailable".to_string()),
+                    (true, _) => (200, r#"[{"id":"n-del","version":4}]"#.to_string()),
+                    _ => (500, format!("unexpected request: {path}")),
+                },
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, state_path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        // The user deletes a node while the network is down.
+        consumer
+            .handle_node_delete("n-del".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["n-del".to_string()],
+            "a delete the cloud never received stays owed"
+        );
+
+        // Durable across a restart — the offline-delete case usually ends with the
+        // daemon stopping before it ever reconnects.
+        assert_eq!(
+            SyncStateManager::load(state_path)
+                .unwrap()
+                .pending_deletes()
+                .to_vec(),
+            vec!["n-del".to_string()],
+            "the outbox survives the process that failed to send the delete"
+        );
+
+        // Network back: the drain re-issues the delete and empties the outbox.
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1
+        );
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "the delete is re-issued exactly once, not replayed forever"
+        );
+    }
+
+    /// A delete that lands — or that comes back zero-row (already absent, or
+    /// RLS-rejected and therefore never ours to remove) — is terminal. Neither may
+    /// leave an entry behind: an outbox that never drains would re-PATCH the same
+    /// rows on every drain for the life of the session.
+    #[tokio::test]
+    async fn settled_deletes_leave_nothing_queued() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.n-ok") {
+                // Applied — a tombstoned row comes back.
+                (200, r#"[{"id":"n-ok","version":2}]"#.to_string())
+            } else if path.starts_with("/rest/v1/nodes?id=eq.n-gone") {
+                // Zero rows: already absent, or RLS-rejected.
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        consumer
+            .handle_node_delete("n-ok".to_string(), None)
+            .await
+            .unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+
+        consumer
+            .handle_node_delete("n-gone".to_string(), None)
+            .await
+            .unwrap();
+        assert!(
+            state.lock().await.pending_deletes().is_empty(),
+            "an absent / RLS-rejected row is settled, not owed"
+        );
+    }
+
+    /// The drain stops at the first transport fault instead of marching the rest of
+    /// the queue into the same dead round-trip, and everything it did not reach
+    /// stays queued for the next drain.
+    #[tokio::test]
+    async fn drain_stops_at_the_first_fault_and_keeps_the_rest_queued() {
+        // `a` settles; everything after it hits the fault the drain must stop on.
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.a") {
+                (200, r#"[{"id":"a","version":2}]"#.to_string())
+            } else {
+                (503, "still down".to_string())
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        {
+            let mut st = state.lock().await;
+            for id in ["a", "b", "c"] {
+                st.mark_pending_delete(id);
+            }
+            // Re-parking an already-queued id must not duplicate it.
+            st.mark_pending_delete("a");
+        }
+
+        assert_eq!(retry_pending_deletes(&writer, "jwt", &state).await, 1);
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["b".to_string(), "c".to_string()],
+            "only the id that settled is dropped; the fault leaves the rest owed"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "the drain gives up after the first fault rather than one timeout per entry"
+        );
+    }
+
+    /// The push loop drains before every burst, so an outbox the cloud keeps
+    /// refusing must not cost a dead round-trip (and its full timeout) per burst.
+    /// The first drain goes out; a second one in the same window does not.
+    #[tokio::test]
+    async fn burst_drain_is_spaced_so_a_failing_outbox_costs_one_round_trip() {
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_nth, _path| (503, "still down".to_string()));
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+
+        // An empty outbox never opens the window, so a delete queued afterwards is
+        // still re-sent on the very next burst.
+        consumer.drain_pending_deletes().await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "nothing owed, nothing sent"
+        );
+
+        state.lock().await.mark_pending_delete("n-del");
+        consumer.drain_pending_deletes().await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "the first drain goes out");
+
+        consumer.drain_pending_deletes().await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a second drain inside the window is skipped, not re-issued per burst"
+        );
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["n-del".to_string()],
+            "and the delete is still owed"
+        );
     }
 
     fn ts(secs: i64) -> DateTime<Utc> {

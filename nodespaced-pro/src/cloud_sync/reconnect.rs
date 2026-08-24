@@ -19,6 +19,7 @@ use nodespace_sync::pull::membership::{
 use nodespace_sync::pull::replay::{
     replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
 };
+use nodespace_sync::pull::supabase::synced_mark_version;
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{watch, Mutex};
 use tracing::{debug, error, info, warn};
@@ -279,21 +280,42 @@ pub async fn run_reconnect_replay(
                     applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
                 }
                 applied_count += outcome.applied_count;
-                // Record every pulled node in this page's APPLIED prefix as synced at
-                // its cloud version, so the steady-state push sweep converges instead
-                // of re-uploading the whole tenant on every reconnect (#332). Keyed on
+                // Record every pulled node in this page's APPLIED prefix as synced, so
+                // the steady-state push sweep converges instead of re-uploading the
+                // whole tenant on every reconnect (#332). Keyed on
                 // `sync_seq <= outcome.applied_up_to` so a halted page marks only the
-                // rows that actually landed. One lock per page (not per node).
-                // `mark_synced` is monotonic — a later local edit still reads unsynced
-                // and is pushed, so this never suppresses a genuine local change.
+                // rows that actually landed. One lock (and one batched version read)
+                // per page, not per node. `mark_synced` is monotonic — a later local
+                // edit still reads unsynced and is pushed, so this never suppresses a
+                // genuine local change.
+                //
+                // The mark must be expressed in LOCAL version space
+                // (`find_unsynced_nodes` compares it against local versions), and the
+                // store lands a pulled row at `existing.version + 1` — below the cloud
+                // version whenever this page closed a multi-version cloud jump. Marking
+                // the raw cloud number there would put the node permanently beyond the
+                // sweep's reach, so record `min(local, cloud)` — see
+                // `synced_mark_version`.
                 if let Some(page_max) = outcome.applied_up_to {
-                    let mut st = sync_state.lock().await;
-                    for change in page {
-                        if let (Some((id, cloud_v)), Some(seq)) =
-                            (change.synced_node(), change.sync_seq())
-                        {
-                            if seq <= page_max {
-                                st.mark_synced(&id, cloud_v);
+                    let marked: Vec<(String, u64)> = page
+                        .iter()
+                        .filter(|c| c.sync_seq().is_some_and(|seq| seq <= page_max))
+                        .filter_map(|c| c.synced_node())
+                        .collect();
+                    // A page of nothing but tombstones marks nothing — skip the read
+                    // and the lock rather than round-trip on an empty id set.
+                    if !marked.is_empty() {
+                        let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
+                        let local_versions =
+                            ns.store().get_nodes_by_ids(&ids).await.unwrap_or_default();
+                        let mut st = sync_state.lock().await;
+                        for (id, cloud_v) in marked {
+                            // Absent locally (the row failed to write, or a later
+                            // page's tombstone removed it) ⇒ nothing converged ⇒
+                            // record nothing.
+                            if let Some(node) = local_versions.get(&id) {
+                                let local_v = node.version.max(0) as u64;
+                                st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
                             }
                         }
                     }
@@ -409,7 +431,10 @@ pub async fn run_reconnect_replay(
                                     } if rel.sync_seq >= 0 => Some(rel.sync_seq as u64),
                                     _ => None,
                                 };
-                            match apply_change(ns, &pending_edges, &order_cache, change).await {
+                            match apply_change(ns, &pending_edges, &order_cache, change)
+                                .await
+                                .map(|a| a.durable)
+                            {
                                 Ok(true) if !gap => {
                                     if let Some(s) = seq {
                                         applied_through =

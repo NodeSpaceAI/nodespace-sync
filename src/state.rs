@@ -101,6 +101,19 @@ pub struct SyncStateData {
     #[serde(default)]
     pub bound_person_id: Option<String>,
 
+    /// Node ids whose cloud delete was attempted and did not land (offline, a 5xx,
+    /// any transport fault), kept until a retry lands it.
+    ///
+    /// A delete is the one local change the reconciliation sweep structurally cannot
+    /// rediscover: `find_unsynced_nodes` walks the LOCAL node snapshot, and a deleted
+    /// node is not in it. Without this outbox a delete that fails once is gone — the
+    /// cloud row and every peer keep the node, and the next foreign edit re-creates
+    /// it on the very device that deleted it. Durable (it rides the atomic-write
+    /// metadata file) so the retry survives a restart, which is exactly the case a
+    /// delete-while-offline lands in.
+    #[serde(default)]
+    pub pending_deletes: Vec<String>,
+
     /// The Supabase uid (`sub`) that `bound_person_id` was bound for. Lets the
     /// identity-bind step detect when a *different* user signs in on a device that
     /// resumed a prior user's persisted session: if the signed-in uid differs from
@@ -411,6 +424,33 @@ impl SyncStateManager {
         collections.sort();
         collections.dedup();
         self.state.known_collections = collections;
+    }
+
+    // ── Pending cloud deletes ─────────────────────────────────────────────────
+
+    /// Park `node_id`'s cloud delete for retry after a failed attempt.
+    ///
+    /// Idempotent: re-parking an id already queued is a no-op, so a delete that
+    /// fails on several passes is queued once. Held in memory until [`save`] —
+    /// callers park a delete and persist in one step, since the whole point of the
+    /// entry is to outlive the process that failed to send it.
+    ///
+    /// [`save`]: Self::save
+    pub fn mark_pending_delete(&mut self, node_id: &str) {
+        if !self.state.pending_deletes.iter().any(|id| id == node_id) {
+            self.state.pending_deletes.push(node_id.to_owned());
+        }
+    }
+
+    /// Drop `node_id` from the pending-delete outbox — the cloud row is a tombstone
+    /// (or was never there), so nothing more is owed for it.
+    pub fn clear_pending_delete(&mut self, node_id: &str) {
+        self.state.pending_deletes.retain(|id| id != node_id);
+    }
+
+    /// Node ids still owed a cloud delete, oldest first.
+    pub fn pending_deletes(&self) -> &[String] {
+        &self.state.pending_deletes
     }
 
     // ── Per-node state ────────────────────────────────────────────────────────
@@ -1171,6 +1211,39 @@ mod tests {
         let local: HashMap<String, u64> = [("node-new".to_owned(), 1)].into();
         let unsynced = mgr.find_unsynced_nodes(&local);
         assert_eq!(unsynced, vec!["node-new"]);
+    }
+
+    // ── pending deletes ───────────────────────────────────────────────────────
+
+    /// The pending-delete outbox is the ONLY record that a cloud delete is owed:
+    /// `find_unsynced_nodes` walks the local node snapshot, and a deleted node is
+    /// not in it. So it has to be idempotent (a delete retried over several passes
+    /// is queued once) and it has to survive the process that failed to send it.
+    #[test]
+    fn pending_deletes_are_deduped_cleared_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.pending_deletes().is_empty());
+
+        mgr.mark_pending_delete("node-a");
+        mgr.mark_pending_delete("node-b");
+        mgr.mark_pending_delete("node-a"); // re-parked after a second failure
+        assert_eq!(mgr.pending_deletes(), ["node-a", "node-b"]);
+
+        mgr.clear_pending_delete("node-a");
+        assert_eq!(mgr.pending_deletes(), ["node-b"]);
+        // Clearing an id that was never queued is a no-op, not a panic.
+        mgr.clear_pending_delete("node-z");
+        assert_eq!(mgr.pending_deletes(), ["node-b"]);
+
+        mgr.save().unwrap();
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(
+            reloaded.pending_deletes(),
+            ["node-b"],
+            "a delete owed at shutdown is still owed on the next start"
+        );
     }
 
     // ── remove_node ───────────────────────────────────────────────────────────
