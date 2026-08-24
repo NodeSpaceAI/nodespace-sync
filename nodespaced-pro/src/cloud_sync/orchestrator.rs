@@ -690,6 +690,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 node_service: node_service.clone(),
                 sync_state: handles.sync_state.clone(),
                 cloud_time: cloud_time.clone(),
+                echo: echo.clone(),
                 collection: config.collection.clone(),
                 poisoned: poisoned_pushes.clone(),
                 swept_memberships: Default::default(),
@@ -860,6 +861,12 @@ struct PushSweepContext {
     /// value is the *writing peer's* wall clock, so a skewed peer would
     /// otherwise win or lose every tie-break against this device.
     cloud_time: Arc<CloudTimeCache>,
+    /// The push path's echo cache, shared with the writer and the live consumer.
+    /// The reconcile needs it for the same single-writer self-echo guard the live
+    /// conflict path applies: `cloud_time` holds server commit timestamps, which
+    /// are always newer than the `modified_at` this device sent, so a cloud row
+    /// that is our OWN recent write would otherwise win every LWW tie-break.
+    echo: Arc<EchoGuard>,
     collection: String,
     /// Session-scoped set of node ids whose push is permanently rejected by the
     /// cloud (RLS drop or a class-23 CHECK constraint the daemon can never
@@ -878,15 +885,21 @@ struct PushSweepContext {
     /// (bounded to multi-membership nodes, all idempotent), which is what makes a
     /// dropped edge eventually converge.
     swept_memberships: Arc<Mutex<HashSet<String>>>,
-    /// Node ids this connection resolved in the cloud row's favour — a newer
-    /// remote edit, a tombstone, or a first-contact id collision. `mark_synced`
-    /// records the CLOUD's version for these, which can be *below* the local
-    /// version, so `find_unsynced_nodes` keeps re-selecting them; skipping them
-    /// here is what stops the sweep re-inserting and re-probing the same rows on
-    /// every trigger for the rest of the connection. Deliberately not persisted:
-    /// the pull replay brings those rows local, and the next reconnect re-decides
-    /// from the state that actually exists then.
-    cloud_authoritative: Arc<Mutex<HashSet<String>>>,
+    /// Node ids this connection stopped pushing, mapped to the LOCAL version they
+    /// held when that decision was made — a newer remote edit won, the cloud row
+    /// was a tombstone, a first-contact id collision, or the reconcile had no
+    /// evidence to act on. `mark_synced` records the CLOUD's version for these,
+    /// which can be *below* the local version, so `find_unsynced_nodes` keeps
+    /// re-selecting them; skipping them is what stops the sweep re-inserting and
+    /// re-probing the same rows on every trigger.
+    ///
+    /// Keyed on the local version rather than a bare id so the skip **re-arms**: a
+    /// genuine new local edit lifts the version past the recorded one and the node
+    /// is swept again. Suppressing it outright would disable the sweep for that
+    /// node for the whole connection — and the sweep is the only backstop for
+    /// pushes the live event path drops. Not persisted: the pull replay brings
+    /// those rows local, and the next reconnect re-decides from current state.
+    cloud_authoritative: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 /// What the sweep decided about a node the cloud already held.
@@ -1064,16 +1077,21 @@ impl PushSweepContext {
         let before = unsynced.len();
         unsynced.retain(|id| !poisoned_snapshot.contains(id));
         let skipped_poisoned = before - unsynced.len();
-        // Drop ids this connection already resolved in the CLOUD's favour. Their
-        // local version can sit above the cloud version they were recorded at (a
-        // device that edited offline while a peer barely moved), so `find_unsynced`
-        // keeps re-selecting them — without this they would be re-inserted and
-        // re-probed on every trigger, and a superseded edit would be re-appended to
-        // the Recovered-Items log each time. The pull replay owns bringing those
-        // rows local; a reconnect clears the set and re-evaluates from the truth.
-        let cloud_owned: HashSet<String> = self.cloud_authoritative.lock().await.clone();
+        // Drop ids this connection already stopped pushing, but only while their
+        // local version has not moved since. Their recorded sync version is the
+        // CLOUD's, which can sit below the local one, so `find_unsynced` keeps
+        // re-selecting them — without this they would be re-inserted and re-probed
+        // on every trigger, and a superseded edit would be re-appended to the
+        // Recovered-Items log each time. Comparing versions rather than membership
+        // keeps a genuine NEW local edit sweeping: the sweep is the only backstop
+        // for pushes the live event path drops.
+        let cloud_owned: HashMap<String, u64> = self.cloud_authoritative.lock().await.clone();
         let before_cloud_owned = unsynced.len();
-        unsynced.retain(|id| !cloud_owned.contains(id));
+        unsynced.retain(|id| {
+            cloud_owned
+                .get(id)
+                .is_none_or(|yielded_at| local_versions.get(id).is_some_and(|v| v > yielded_at))
+        });
         let skipped_cloud_owned = before_cloud_owned - unsynced.len();
         if unsynced.is_empty() {
             if skipped_poisoned > 0 || skipped_cloud_owned > 0 {
@@ -1185,12 +1203,13 @@ impl PushSweepContext {
                     }
                 }
             }
-        }
-        if !newly_poisoned.is_empty() {
-            let mut p = self.poisoned.lock().await;
-            for id in newly_poisoned {
-                p.insert(id);
-            }
+            // Persist this page's marks before looking at the cancellation flag
+            // again. Holding them to the end of the sweep meant a cancellation threw
+            // away the record of writes that had ALREADY landed in the cloud — and
+            // the next sweep would then re-probe those rows against a stale base,
+            // read this device's own write as a foreign edit, and file the user's
+            // current text as superseded.
+            self.record_synced(&mut synced, &mut newly_poisoned).await;
         }
 
         // Reconcile every node the cloud already held. Empty on a first sync into a
@@ -1231,26 +1250,26 @@ impl PushSweepContext {
                     }
                     ReconcileOutcome::CloudWins(v) => {
                         cloud_won += 1;
-                        self.cloud_authoritative.lock().await.insert(id.clone());
+                        if let Some(&local_v) = local_versions.get(&id) {
+                            self.cloud_authoritative
+                                .lock()
+                                .await
+                                .insert(id.clone(), local_v);
+                        }
                         synced.push((id, v));
                     }
-                    ReconcileOutcome::Deferred => deferred += 1,
+                    // Undecidable this pass. Record the local version it was
+                    // undecidable AT, so the node stops being re-probed on every
+                    // trigger but starts again the moment a real local edit lands.
+                    ReconcileOutcome::Deferred => {
+                        deferred += 1;
+                        if let Some(&local_v) = local_versions.get(&id) {
+                            self.cloud_authoritative.lock().await.insert(id, local_v);
+                        }
+                    }
                 }
             }
-        }
-
-        // Record what the CLOUD row holds for each converged node, so steady-state
-        // sweeps skip them (find_unsynced compares local_v > last_synced). A node
-        // left out — RLS-rejected, errored, or a deferred reconcile — stays unsynced
-        // and is retried by the next sweep rather than being silently written off.
-        {
-            let mut st = self.sync_state.lock().await;
-            for (id, v) in &synced {
-                st.mark_synced(id, *v);
-            }
-            if let Err(e) = st.save() {
-                warn!(error = %e, "unsynced push sweep: state save failed");
-            }
+            self.record_synced(&mut synced, &mut newly_poisoned).await;
         }
 
         // Push has_child edges. A landed child's parent→child edge is owned by the
@@ -1309,6 +1328,31 @@ impl PushSweepContext {
             "unsynced push sweep: complete"
         );
         Ok(())
+    }
+
+    /// Drain a page's accumulated sync marks and poison entries into the durable
+    /// state. Called at the end of every page rather than once per sweep, because
+    /// the sweep can return at any page boundary on cancellation and marks held in
+    /// memory describe writes that already reached the cloud — losing them is worse
+    /// than the extra flush, since the next sweep would then reason from a base it
+    /// knows to be stale. `mark_synced` is monotonic, so re-recording is harmless.
+    async fn record_synced(&self, synced: &mut Vec<(String, u64)>, poisoned: &mut Vec<String>) {
+        if !poisoned.is_empty() {
+            let mut p = self.poisoned.lock().await;
+            for id in poisoned.drain(..) {
+                p.insert(id);
+            }
+        }
+        if synced.is_empty() {
+            return;
+        }
+        let mut st = self.sync_state.lock().await;
+        for (id, v) in synced.drain(..) {
+            st.mark_synced(&id, v);
+        }
+        if let Err(e) = st.save() {
+            warn!(error = %e, "unsynced push sweep: state save failed");
+        }
     }
 
     /// Reconcile one node whose atomic insert came back
@@ -1403,26 +1447,73 @@ impl PushSweepContext {
             is_deleted: false,
             parent_id: cloud.parent_id.clone(),
         };
-        if let ResolutionOutcome::MoveToRecoveredItems { reason } =
-            ConflictResolver::detect_and_resolve(&local, &cloud_info, base)
-        {
-            warn!(node = %id, %reason, "unsynced push sweep: a newer remote edit wins — the local edit is superseded");
-            self.snapshot_superseded_edit(node, cloud_modified_at);
-            return ReconcileOutcome::CloudWins(cloud_v);
+        match ConflictResolver::detect_and_resolve(&local, &cloud_info, base) {
+            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+                // Single-writer self-echo guard, same as the live push path's. The
+                // LWW tie-break reads the cloud side through `CloudTimeCache`, whose
+                // entries are Postgres commit timestamps — always strictly newer
+                // than the `modified_at` we sent. So a cloud row that is OUR OWN
+                // recent write always "wins", and without this guard the user's own
+                // current text would be filed as a superseded edit.
+                if self.echo.is_own_cloud_write(id, cloud_v) {
+                    debug!(node = %id, cloud_version = cloud.version, "unsynced push sweep: cloud row is this device's own write — not a conflict");
+                    return ReconcileOutcome::CloudWins(cloud_v);
+                }
+                warn!(node = %id, %reason, "unsynced push sweep: a newer remote edit wins — the local edit is superseded");
+                self.snapshot_superseded_edit(node, cloud_modified_at);
+                return ReconcileOutcome::CloudWins(cloud_v);
+            }
+            // A proven conflict the local edit won: both sides moved past a base the
+            // cloud also passed, so the two rows demonstrably share that ancestor and
+            // rebasing the local content onto the cloud version is sound.
+            ResolutionOutcome::PushMerged { .. } => {}
+            // `NoConflict` only means the resolver found no *divergence past `base`*
+            // — it is not a licence to overwrite. Two very different situations
+            // reach it, and `last_synced_cloud_version` cannot tell them apart:
+            //
+            //  - the cloud sits BELOW `base`, so it demonstrably holds an earlier
+            //    write of ours and this is a plain catch-up. Safe to write.
+            //  - the cloud sits AT `base`. That is the shape of a clean offline
+            //    fast-forward, but it is also the shape of an id collision the pull
+            //    path stamped: both apply paths call `mark_synced` for a row whose
+            //    upsert `skip_cloud_upsert` REJECTED (local version ahead), so a
+            //    fresh install that regenerates a deterministic id — a date page, a
+            //    core-schema slug — onto a peer's row gets `base == cloud.version`
+            //    without ever having held the peer's content. Writing there destroys
+            //    the peer's row with no conflict resolution and no recovery
+            //    snapshot, which is the very failure this sweep exists to prevent.
+            //
+            // Until the pull path stops claiming a skipped row as synced, the
+            // at-`base` case has no evidence behind it, so it defers rather than
+            // guesses. Deferring costs an unsynced node another sweep; guessing
+            // costs a peer their content.
+            ResolutionOutcome::NoConflict => {
+                if local.version <= base {
+                    // The snapshot this pass is working from predates a write that
+                    // has already landed (the live push got there first), so there
+                    // is no local divergence to defend — and writing would put stale
+                    // content over the newer row.
+                    debug!(node = %id, "unsynced push sweep: local snapshot no longer ahead of the recorded sync — nothing to rebase");
+                    return ReconcileOutcome::Deferred;
+                }
+                if cloud_v >= base {
+                    debug!(node = %id, base, cloud_version = cloud.version, "unsynced push sweep: cloud sits at the recorded sync point — cannot prove the local row descends from it, deferring");
+                    return ReconcileOutcome::Deferred;
+                }
+            }
         }
 
-        // Either no conflict (the cloud never moved past our last sync, so this is a
-        // plain catch-up) or local won the LWW tie-break. Both mean the offline edit
-        // is the one to keep: rebase it onto the version the cloud actually holds
-        // and write it there. A miss (the cloud moved between probe and write) is
-        // left unsynced for the next sweep instead of being papered over.
+        // Rebase the local content onto the version the cloud actually holds. A miss
+        // (the cloud moved between probe and write) is left unsynced for the next
+        // sweep instead of being papered over.
         //
-        // The written version clears BOTH sides' counters. Writing `cloud + 1`
-        // alone would land below a local version that ran ahead during the outage
-        // (local 9 over cloud 7 → cloud 8), leaving `local_v > last_synced` true and
-        // dragging the node through another whole sweep to converge. The OCC guard
-        // is `expected`, not the new value, so advancing past a gap is safe.
-        let rebased_version = cloud.version.saturating_add(1).max(node.version);
+        // Strictly `cloud + 1`: the local and cloud counters are independent
+        // (pull-apply bumps the local version by one, it never adopts the cloud's),
+        // so carrying a local counter that ran far ahead during an outage into the
+        // cloud column would leave every peer marked synced at a version its own
+        // local counter needs many edits to reach — blinding their sweep on exactly
+        // the nodes that are being contested.
+        let rebased_version = cloud.version.saturating_add(1);
         match self
             .writer
             .update_node(jwt, id, &node_row(node), cloud.version, rebased_version)
@@ -1434,6 +1525,15 @@ impl PushSweepContext {
             }
             Ok(WriteOutcome::NotApplied) => {
                 debug!(node = %id, "unsynced push sweep: reconcile update hit 0 rows (cloud moved / RLS) — retry next sweep");
+                ReconcileOutcome::Deferred
+            }
+            // A class-23 CHECK the daemon can never satisfy fails identically on
+            // every retry, so poison it exactly as the insert pass does — otherwise
+            // this node is re-inserted, re-probed and re-PATCHed on every trigger
+            // for the life of the connection.
+            Err(e) if is_permanent_push_rejection(&e) => {
+                warn!(node = %id, error = %e, "unsynced push sweep: reconcile update permanently rejected — poisoned for this session");
+                self.poisoned.lock().await.insert(id.to_string());
                 ReconcileOutcome::Deferred
             }
             Err(e) => {
@@ -2024,6 +2124,7 @@ mod tests {
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             )),
             cloud_time: Arc::new(CloudTimeCache::new()),
+            echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
@@ -2061,18 +2162,23 @@ mod tests {
     /// (query string included, so a probe GET and an OCC PATCH are separable).
     type CloudScript = dyn Fn(&str, &str) -> (u16, String) + Send + Sync;
 
-    /// Scripted PostgREST stand-in for the sweep tests. Records every
-    /// `(method, path)` it served, so a test can assert which writes the sweep
-    /// actually issued — not merely what it reported. One request per connection
-    /// (`Connection: close`), so no keep-alive parsing is needed.
+    /// One request the stand-in served: method, full path, and request body. The
+    /// body matters — a canned response can echo any version back, so asserting on
+    /// it would not prove what the sweep actually WROTE into the row.
+    type SeenRequest = (String, String, String);
+
+    /// Scripted PostgREST stand-in for the sweep tests. Records every request it
+    /// served, so a test can assert which writes the sweep actually issued — not
+    /// merely what it reported. One request per connection (`Connection: close`),
+    /// so no keep-alive parsing is needed.
     async fn spawn_scripted_cloud(
         script: Arc<CloudScript>,
-    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    ) -> (String, Arc<std::sync::Mutex<Vec<SeenRequest>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let seen: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        let seen: Arc<std::sync::Mutex<Vec<SeenRequest>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_srv = seen.clone();
         tokio::spawn(async move {
@@ -2114,9 +2220,10 @@ mod tests {
                     let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
                     let method = request_line.next().unwrap_or("").to_string();
                     let path = request_line.next().unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
                     seen.lock()
                         .expect("seen lock")
-                        .push((method.clone(), path.clone()));
+                        .push((method.clone(), path.clone(), body));
                     let (status, body) = script(&method, &path);
                     let resp = format!(
                         "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2139,14 +2246,18 @@ mod tests {
         state_path: std::path::PathBuf,
     ) -> (PushSweepContext, Arc<Mutex<SyncStateManager>>) {
         let sync_state = Arc::new(Mutex::new(SyncStateManager::load(state_path).unwrap()));
+        // One guard shared by the writer and the context, as in production — the
+        // self-echo check only sees the writer's records if they are the same cache.
+        let echo = Arc::new(EchoGuard::new());
         let ctx = PushSweepContext {
             writer: PostgrestWriter::new(
                 PostgrestConfig::new(base_url, "anon", "tenant_test"),
-                Arc::new(EchoGuard::new()),
+                echo.clone(),
             ),
             node_service: ns,
             sync_state: sync_state.clone(),
             cloud_time: Arc::new(CloudTimeCache::new()),
+            echo,
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
@@ -2255,12 +2366,26 @@ mod tests {
         let requests = seen.lock().unwrap().clone();
         let rebase = requests
             .iter()
-            .find(|(method, path)| method == "PATCH" && path.contains(&format!("id=eq.{id}")))
+            .find(|(method, path, _)| method == "PATCH" && path.contains(&format!("id=eq.{id}")))
             .expect("the offline edit is written to the already-present cloud row");
         assert!(
             rebase.1.contains("version=eq.7"),
-            "the write is rebased onto the version the cloud actually holds, not the local one: {}",
+            "the OCC base is the version the cloud actually holds, not the local one: {}",
             rebase.1
+        );
+        // The payload, not the canned reply. `classify_mutation` reads the version
+        // back out of the response body, so asserting only on the recorded sync
+        // version would pass even if the sweep wrote the local counter into the
+        // cloud's version column.
+        assert!(
+            rebase.2.contains("\"version\":8"),
+            "the row is written at cloud+1, so the two counters are not conflated: {}",
+            rebase.2
+        );
+        assert!(
+            rebase.2.contains("offline edit two"),
+            "the content written is the local edit, not the row the insert failed on: {}",
+            rebase.2
         );
         assert_eq!(
             sync_state
@@ -2311,7 +2436,7 @@ mod tests {
 
         let requests = seen.lock().unwrap().clone();
         assert!(
-            !requests.iter().any(|(method, _)| method == "PATCH"),
+            !requests.iter().any(|(method, ..)| method == "PATCH"),
             "a never-synced local row must not be written over the cloud row: {requests:?}"
         );
         assert_eq!(
@@ -2323,6 +2448,73 @@ mod tests {
             Some(7),
             "the cloud row's own version becomes the baseline, so the next genuine \
              local edit still sweeps"
+        );
+    }
+
+    /// The first-contact guard above cannot be trusted on its own, because
+    /// `last_synced_cloud_version` is not only set by a genuine sync: both pull
+    /// paths call `mark_synced` for a row whose upsert `skip_cloud_upsert` REJECTED
+    /// (local version ahead). So the same fresh-install collision can arrive with a
+    /// recorded sync point it never earned — local v2 against a peer's v1, base
+    /// stamped to 1 — and the conflict resolver then reports `NoConflict`, because
+    /// the cloud never moved past that base.
+    ///
+    /// `NoConflict` is not a licence to overwrite. With the cloud sitting AT the
+    /// recorded base there is no evidence the local row descends from it, so the
+    /// sweep must write nothing rather than destroy the peer's row with no conflict
+    /// resolution and no recovery snapshot.
+    #[tokio::test]
+    async fn push_sweep_refuses_to_overwrite_a_cloud_row_it_cannot_prove_it_descends_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &["locally regenerated"]).await;
+        assert_eq!(ns.get_node(&id).await.unwrap().unwrap().version, 2);
+
+        // The peer's row, older than the local one and BEHIND it in version — the
+        // shape that makes the pull path skip the apply yet still stamp the mark.
+        let script: Arc<CloudScript> = Arc::new(|method, path| {
+            match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "GET" => (
+                200,
+                r#"[{"version":1,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#
+                    .to_string(),
+            ),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        // What a skipped pull leaves behind: a sync point equal to the cloud version,
+        // recorded without this device ever holding the cloud row's content.
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&id, 1);
+            st.save().unwrap();
+        }
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            !requests.iter().any(|(method, ..)| method == "PATCH"),
+            "no evidence of descent means no write — the peer's row must survive: {requests:?}"
+        );
+
+        // And it must not re-probe the same undecidable row on every trigger.
+        let after_first_pass = seen.lock().unwrap().len();
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            after_first_pass,
+            "an undecidable node is not re-probed until its local version moves"
         );
     }
 
@@ -2366,7 +2558,7 @@ mod tests {
 
         let requests = seen.lock().unwrap().clone();
         assert!(
-            !requests.iter().any(|(method, _)| method == "PATCH"),
+            !requests.iter().any(|(method, ..)| method == "PATCH"),
             "the newer remote edit stands — no local content is written over it: {requests:?}"
         );
         assert_eq!(
@@ -2461,6 +2653,7 @@ mod tests {
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             )),
             cloud_time: Arc::new(CloudTimeCache::new()),
+            echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
@@ -2539,6 +2732,7 @@ mod tests {
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             )),
             cloud_time: Arc::new(CloudTimeCache::new()),
+            echo: Arc::new(EchoGuard::new()),
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),

@@ -72,10 +72,19 @@ pub enum InsertNodeOutcome {
     /// The INSERT landed; the cloud row now holds `cloud_version`.
     Inserted { cloud_version: i64 },
     /// A row with this id was already in cloud (`23505`). Its `member_of` edge has
-    /// been ensured idempotently, but the row itself was **not** written: its
-    /// content, version and `modified_at` are whatever the cloud already held, and
-    /// nothing was recorded in the echo cache. The caller must reconcile the local
-    /// row against the cloud one (probe + LWW) rather than treat this as a push.
+    /// been ensured idempotently, but the `nodes` row itself carries whatever
+    /// content, version and `modified_at` the cloud already held — this call did
+    /// not write it, and recorded no echo entry for it. The caller must reconcile
+    /// the local row against the cloud one (probe + LWW) rather than treat this as
+    /// a push.
+    ///
+    /// One exception, deliberate and narrow: a `collection` node also runs
+    /// [`PostgrestWriter::reconcile_placeholder_collection`], an OCC update that
+    /// replaces the placeholder title an FK-heal seeded. When it lands it *does*
+    /// bump the row's version and record its own echo entry, so a caller that
+    /// probes a collection right after this may see a version this call produced.
+    /// Harmless for reconciliation — the probe reads the live row either way — but
+    /// worth knowing before treating the outcome as "cloud untouched".
     AlreadyPresent,
     /// RLS rejected the INSERT (zero rows) — the node did not land.
     RlsRejected,
