@@ -136,6 +136,17 @@ pub struct SyncStateManager {
     dirty: HashSet<String>,
     /// Node ids removed since the last flush — deleted from the table on `save`.
     removed: HashSet<String>,
+    /// Whether a realtime pull gap is currently open — see [`Self::open_pull_gap`].
+    /// While set, `advance_live_cursor` is suppressed.
+    pull_gap_open: bool,
+    /// Generation of the most recently opened pull gap. Bumped on every open so a
+    /// catch-up that started before a newer gap cannot close it.
+    ///
+    /// Deliberately **in-memory only**. The freeze exists to stop the persisted
+    /// cursor from over-claiming, so on restart the persisted cursor is by
+    /// construction at or below the gap floor and the startup catch-up replays from
+    /// there — a persisted freeze flag would add nothing but a way to get stuck.
+    pull_gap_generation: u64,
 }
 
 impl SyncStateManager {
@@ -165,6 +176,8 @@ impl SyncStateManager {
             nodes,
             dirty: HashSet::new(),
             removed: HashSet::new(),
+            pull_gap_open: false,
+            pull_gap_generation: 0,
         })
     }
 
@@ -265,6 +278,65 @@ impl SyncStateManager {
         if cursor > current {
             self.state.last_sync_cursor = Some(cursor);
         }
+    }
+
+    // ── Realtime pull gap ─────────────────────────────────────────────────────
+
+    /// Open a realtime pull gap and return its generation.
+    ///
+    /// Supabase Realtime delivers only rows committed while a channel is
+    /// subscribed, so every transport reconnect and every token-rotation
+    /// leave+re-join leaves a window of cloud writes undelivered. While a gap is
+    /// open the LIVE apply path must not advance the node cursor
+    /// ([`Self::advance_live_cursor`] no-ops): the first change delivered *after*
+    /// the gap carries a HIGHER `sync_seq` than the rows missed *inside* it, so
+    /// letting it advance the watermark would push the cursor past those rows and
+    /// the `sync_seq > cursor` catch-up replay could never fetch them again — they
+    /// would be unreachable for good.
+    ///
+    /// The generation is bumped on every open, so a gap that opens while a catch-up
+    /// is already running is not closed by that (now stale) catch-up: the freeze
+    /// holds until a replay that started *after* the newer gap completes.
+    pub fn open_pull_gap(&mut self) -> u64 {
+        self.pull_gap_generation += 1;
+        self.pull_gap_open = true;
+        self.pull_gap_generation
+    }
+
+    /// Generation of the open pull gap, or `None` when the live cursor is free to
+    /// advance. A catch-up reads this BEFORE reading the cursor, and passes it back
+    /// to [`Self::close_pull_gap`] once the replayed window is durable.
+    pub fn pull_gap(&self) -> Option<u64> {
+        self.pull_gap_open.then_some(self.pull_gap_generation)
+    }
+
+    /// Release the freeze for the gap identified by `generation`, letting the live
+    /// path advance the cursor again. Returns `false` — leaving the freeze in place
+    /// — when a newer gap has opened since, because that window has not been
+    /// replayed yet.
+    pub fn close_pull_gap(&mut self, generation: u64) -> bool {
+        if self.pull_gap_open && self.pull_gap_generation == generation {
+            self.pull_gap_open = false;
+            return true;
+        }
+        false
+    }
+
+    /// Advance the cursor from a LIVE realtime apply.
+    ///
+    /// Same monotonic advance as [`Self::set_sync_cursor`], except it is suppressed
+    /// while a pull gap is open — a live row observed after a subscription
+    /// interruption proves nothing about the rows the interruption swallowed.
+    /// The catch-up replay uses `set_sync_cursor` directly: it *has* fetched the
+    /// whole window, so its advance is authoritative and unaffected by the freeze.
+    /// Returns whether the cursor actually moved.
+    pub fn advance_live_cursor(&mut self, cursor: u64) -> bool {
+        if self.pull_gap_open {
+            return false;
+        }
+        let before = self.state.last_sync_cursor;
+        self.set_sync_cursor(cursor);
+        self.state.last_sync_cursor != before
     }
 
     /// Return the last recorded `relationships` sweep cursor, if any (T10).
@@ -843,6 +915,102 @@ mod tests {
     }
 
     // ── cursor ────────────────────────────────────────────────────────────────
+
+    /// REGRESSION (pull gap): while a realtime subscription gap is open, a LIVE
+    /// change must not move the node cursor.
+    ///
+    /// This is the data-loss shape: peer edits node X (seq 100) while this device's
+    /// socket is down; the socket silently re-joins without replaying, then the peer
+    /// edits node Y (seq 101) which IS delivered live. If Y's apply advanced the
+    /// cursor to 101, X's row at 100 drops below the watermark and no future
+    /// `sync_seq > cursor` replay can ever fetch it — X is stale forever.
+    #[test]
+    fn a_live_change_cannot_advance_the_cursor_across_an_open_pull_gap() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+
+        // Caught up through seq 99 while the subscription was covering everything.
+        assert!(mgr.advance_live_cursor(99), "live advance while covered");
+        assert_eq!(mgr.last_sync_cursor(), Some(99));
+
+        // Socket drops (or the channels are left for a token rotation). Node X is
+        // edited on cloud at seq 100 during the gap — never broadcast to us.
+        let generation = mgr.open_pull_gap();
+        assert_eq!(mgr.pull_gap(), Some(generation));
+
+        // Re-joined; node Y at seq 101 arrives live and applies fine.
+        assert!(
+            !mgr.advance_live_cursor(101),
+            "a live row must not move the watermark across an unreplayed gap"
+        );
+        assert_eq!(
+            mgr.last_sync_cursor(),
+            Some(99),
+            "seq 100 must stay ABOVE the cursor so the catch-up replay still sees it"
+        );
+
+        // The catch-up replay fetched the window, so ITS advance is authoritative
+        // and releases the freeze.
+        mgr.set_sync_cursor(101);
+        assert!(mgr.close_pull_gap(generation));
+        assert_eq!(mgr.pull_gap(), None);
+        assert!(
+            mgr.advance_live_cursor(102),
+            "live advance resumes after replay"
+        );
+        assert_eq!(mgr.last_sync_cursor(), Some(102));
+    }
+
+    /// A gap that opens while a catch-up is mid-flight must NOT be closed by that
+    /// catch-up: it replayed up to a watermark taken before the newer gap existed,
+    /// so releasing the freeze would let a live row jump the newer window.
+    #[test]
+    fn a_newer_pull_gap_survives_an_older_catch_ups_release() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+
+        let first = mgr.open_pull_gap();
+        // A second interruption lands while the first catch-up is still running.
+        let second = mgr.open_pull_gap();
+        assert_ne!(first, second, "each gap gets its own generation");
+
+        assert!(
+            !mgr.close_pull_gap(first),
+            "the in-flight catch-up must not release a gap it never replayed"
+        );
+        assert_eq!(mgr.pull_gap(), Some(second), "the freeze holds");
+        assert!(!mgr.advance_live_cursor(500));
+
+        // The catch-up started after the second gap does release it.
+        assert!(mgr.close_pull_gap(second));
+        assert!(mgr.advance_live_cursor(500));
+    }
+
+    /// The freeze is in-memory only, and safely so: it exists to stop the PERSISTED
+    /// cursor from over-claiming, so a reload always resumes at or below the gap
+    /// floor and the startup catch-up replays forward from there.
+    #[test]
+    fn a_frozen_cursor_reloads_below_the_gap_floor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.advance_live_cursor(99);
+        mgr.open_pull_gap();
+        mgr.advance_live_cursor(101); // suppressed
+        mgr.save().unwrap();
+
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(
+            reloaded.last_sync_cursor(),
+            Some(99),
+            "the persisted cursor never claims the unreplayed window"
+        );
+        assert_eq!(
+            reloaded.pull_gap(),
+            None,
+            "a fresh process starts unfrozen — its startup catch-up replays from 99"
+        );
+    }
 
     #[test]
     fn cursor_starts_as_none_and_updates() {

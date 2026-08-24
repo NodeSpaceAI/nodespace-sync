@@ -133,6 +133,64 @@ async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: 
     }
 }
 
+/// One complete reconnect catch-up cycle: cursor replay → membership reconcile →
+/// the reconcile-gated cursor release → lifting the realtime pull-gap freeze.
+///
+/// Run once at session start **and** on every realtime resubscription — a transport
+/// reconnect or a token-rotation rejoin. Both are invisible to `svc.run()` (the
+/// transport self-heals internally), and Realtime only ever delivers rows committed
+/// while a channel is subscribed, so each interruption leaves a window of cloud
+/// writes that nothing else will ever fetch. The apply path freezes the node cursor
+/// for the duration of that window (`SyncStateManager::open_pull_gap`); this cycle
+/// is what replays it and releases the freeze.
+///
+/// The freeze generation is read BEFORE the replay reads the cursor, so a gap that
+/// opens while this cycle is running is not closed by it — the cursor stays held
+/// until a cycle that started after that newer gap completes. Returns whether the
+/// cycle got as far as persisting its cursor advance.
+pub async fn run_catch_up_cycle(
+    config: &ProConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    progress_tx: &watch::Sender<String>,
+) -> bool {
+    let gap = sync_state.lock().await.pull_gap();
+    // The cursor advance the replay computes is WITHHELD (returned, not persisted)
+    // and released by persist_reconnect_cursor only once the access-aware membership
+    // reconcile has run in this SAME cycle — the reconcile is the only step that
+    // removes rows the upsert-only replay cannot (offline hard-delete / access
+    // revocation). The shared CycleToken makes that ordering compile-time required
+    // and runtime-checked, not an artifact of the call order here.
+    let cycle = CycleToken::mint();
+    let pending = run_reconnect_replay(config, jwt, ns, sync_state, cycle, progress_tx).await;
+    // Membership reconcile: catch collections gained/lost while offline (T9). A
+    // kicked user's collection drops out of my_collection_ids here → the lost path
+    // wipes its local subtree. Returns the witness that releases the withheld
+    // cursor advance.
+    let witness = reconcile_membership(config, jwt, ns, sync_state, cycle).await;
+    // Skipped only when the replay GET itself failed (no advance to persist).
+    let Some(pending) = pending else {
+        warn!("reconnect catch-up: replay failed — cursor held for the next attempt");
+        return false;
+    };
+    if let Err(e) = persist_reconnect_cursor(sync_state, pending, witness).await {
+        error!(error = %e, "reconnect catch-up: cursor persist guard tripped — cursor held for next reconnect");
+        return false;
+    }
+    // The replayed window is durable, so the live apply path may move the cursor
+    // again — unless a NEW gap opened while this cycle ran, in which case the
+    // generation no longer matches and the freeze deliberately holds.
+    if let Some(generation) = gap {
+        let released = sync_state.lock().await.close_pull_gap(generation);
+        debug!(
+            generation,
+            released, "reconnect catch-up: realtime pull-gap freeze"
+        );
+    }
+    true
+}
+
 /// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
 /// `sync_seq > cursor` and apply it locally. Runs at the top of each orchestrator
 /// iteration so a freshly-(re)connected session closes the gap the down socket

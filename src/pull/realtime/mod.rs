@@ -16,6 +16,21 @@
 //! `NodeService` is the apply leg's job (T5); this module is intentionally just
 //! the transport + protocol so its surface stays small and testable.
 //!
+//! ## Subscription gaps
+//! Realtime delivers only rows committed **while a channel is subscribed**, and
+//! this client self-heals both socket drops (reconnect + re-join) and token
+//! rotations (leave + re-join) without its `run` ever returning. Every one of
+//! those interruptions is therefore a window of cloud writes that simply never
+//! arrive. So the transport does not just carry rows — it carries the coverage
+//! transitions around them, in band on the same channel: a
+//! [`PullEvent::SubscriptionLost`] when the subscription stops covering every
+//! table, and a [`PullEvent::Subscribed`] when it covers them all again.
+//! Riding the change channel (rather than a side signal) is what makes the marker
+//! *ordered* against the rows: the apply side sees the gap open strictly before
+//! any post-gap row, so it can hold its `sync_seq` cursor below the missed rows
+//! instead of letting the next live row advance the watermark past them — which
+//! would put them permanently out of reach of the `sync_seq > cursor` replay.
+//!
 //! ## Token source & identity reset (T9)
 //! The user JWT is carried in every `phx_join`, so it must stay valid across the
 //! socket's lifetime. The client reads its token from one of two sources: a fixed
@@ -64,6 +79,30 @@ const MAX_MISSED_HEARTBEATS: u32 = 2;
 /// is paced by the server's reply round-trip, so this is a bounded grace window,
 /// not a busy loop; after it, a full reconnect is the backstop.
 const MAX_JOIN_ATTEMPTS: u32 = 5;
+
+/// One item on the transport → apply hand-off channel.
+///
+/// Rows and subscription-coverage transitions share one ordered channel on
+/// purpose (see the module docs): the consumer must observe a gap opening
+/// *before* any row that was broadcast after it, or it cannot tell which of its
+/// cursor advances are safe.
+#[derive(Debug, Clone)]
+pub enum PullEvent {
+    /// A decoded `postgres_changes` row.
+    Change(PostgresChange),
+    /// The subscription stopped covering every replicated table — the socket
+    /// dropped, a channel was `phx_leave`d for a token rotation, or a `phx_join`
+    /// was rejected. Rows committed on cloud from here until the matching
+    /// [`Self::Subscribed`] are **not** delivered by Realtime.
+    SubscriptionLost,
+    /// Every replicated table is subscribed; rows committed from here on are
+    /// delivered live. Also emitted for the FIRST subscription of a run — a
+    /// consumer that only cares about gaps keys off whether it has an open
+    /// [`Self::SubscriptionLost`] rather than off this event alone. Any window
+    /// since a preceding `SubscriptionLost` still has to be replayed from the
+    /// cursor; the live stream will never carry it.
+    Subscribed,
+}
 
 /// Configuration for a [`RealtimeClient`].
 #[derive(Debug, Clone)]
@@ -218,6 +257,23 @@ impl SessionState {
         !self.channels.is_empty() && self.channels.iter().all(|c| c.state == JoinState::Joined)
     }
 
+    /// The subscription genuinely covers every replicated table right now:
+    /// every channel `Joined` **and** none with a `phx_leave` in flight.
+    ///
+    /// Stricter than [`Self::all_joined`] on purpose. A channel keeps its
+    /// `Joined` state until its leave is acknowledged (so a late reply can still
+    /// be correlated), but from the moment the `phx_leave` is *sent* the server
+    /// may stop broadcasting to it — so for gap accounting a leaving channel is
+    /// already uncovered. `all_joined` still drives the `established` latch,
+    /// which is about "did this connection ever work", not live coverage.
+    fn fully_subscribed(&self) -> bool {
+        !self.channels.is_empty()
+            && self
+                .channels
+                .iter()
+                .all(|c| c.state == JoinState::Joined && c.leave_ref.is_none())
+    }
+
     /// Call when a heartbeat is due. Returns `false` if the previous heartbeats
     /// went unanswered past the limit (half-open) → caller must reconnect.
     fn heartbeat_due(&mut self) -> bool {
@@ -280,20 +336,29 @@ impl RealtimeClient {
     /// reconnecting with jittered exponential backoff on transport failure. The
     /// backoff **resets** after any connection that actually established, so a
     /// drop following a long-healthy session retries fast rather than at the cap.
-    pub async fn run(
-        &self,
-        cancel: CancellationToken,
-        tx: mpsc::Sender<PostgresChange>,
-    ) -> Result<()> {
+    ///
+    /// Because this loop hides every reconnect from its caller, it is also what
+    /// announces the resulting subscription gaps: `covered` tracks coverage
+    /// **across** sessions, so a socket that drops while subscribed emits a
+    /// [`PullEvent::SubscriptionLost`] here and the next session's completed
+    /// re-join emits the matching [`PullEvent::Subscribed`].
+    pub async fn run(&self, cancel: CancellationToken, tx: mpsc::Sender<PullEvent>) -> Result<()> {
         let mut backoff = RECONNECT_BASE;
+        let mut covered = false;
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let (end, established) = self.run_session(&cancel, &tx).await;
+            let (end, established) = self.run_session(&cancel, &tx, &mut covered).await;
             match end {
                 SessionEnd::Stop => return Ok(()),
                 SessionEnd::Disconnected(err) => {
+                    // The socket is gone, so any coverage it had is gone with it.
+                    // Announced here rather than in the session so it is emitted
+                    // exactly once per drop, on every exit path.
+                    if !note_coverage(&mut covered, false, &tx).await {
+                        return Ok(());
+                    }
                     if established {
                         backoff = RECONNECT_BASE;
                     }
@@ -312,10 +377,15 @@ impl RealtimeClient {
     /// One connection lifecycle: connect → join all channels → heartbeat + read
     /// loop. Returns the end reason plus whether the session was ever
     /// established (a join confirmed), which drives the backoff reset.
+    ///
+    /// `covered` is the caller's cross-session view of subscription coverage; this
+    /// keeps it in step and emits the corresponding [`PullEvent`] on each
+    /// transition (see [`note_coverage`]).
     async fn run_session(
         &self,
         cancel: &CancellationToken,
-        tx: &mpsc::Sender<PostgresChange>,
+        tx: &mpsc::Sender<PullEvent>,
+        covered: &mut bool,
     ) -> (SessionEnd, bool) {
         let url = build_ws_url(&self.config.supabase_url, &self.config.anon_key);
         let (ws, _resp) = match connect_async(url.as_str()).await {
@@ -440,6 +510,15 @@ impl RealtimeClient {
                     state.established,
                 );
             }
+
+            // Announce any coverage change this iteration produced — a rotation's
+            // leaves going out, a leave ack dropping a channel back to `Joining`, a
+            // rejected join, or the last outstanding join being confirmed. Evaluated
+            // once per iteration, after the join drive, so the emitted state is the
+            // settled one rather than an intermediate.
+            if !note_coverage(covered, state.fully_subscribed(), tx).await {
+                return (SessionEnd::Stop, state.established);
+            }
         }
     }
 
@@ -463,11 +542,11 @@ impl RealtimeClient {
         &self,
         state: &mut SessionState,
         msg: PhxMessage,
-        tx: &mpsc::Sender<PostgresChange>,
+        tx: &mpsc::Sender<PullEvent>,
     ) -> Step {
         match classify(&msg) {
             Inbound::Change(change) => {
-                if tx.send(change).await.is_err() {
+                if tx.send(PullEvent::Change(change)).await.is_err() {
                     debug!("realtime: apply receiver dropped, stopping");
                     return Step::Stop;
                 }
@@ -559,6 +638,33 @@ impl RealtimeClient {
         }
         Step::Continue
     }
+}
+
+/// Emit a subscription-coverage transition on the pull channel, keeping the
+/// caller's `covered` flag in step. A no-op when nothing changed, so it is safe to
+/// call on every loop iteration.
+///
+/// Returns `false` when the apply receiver is gone (the caller must stop). The send
+/// is `await`ed on the same channel the rows travel on, so the marker keeps its
+/// position in the stream even under backpressure — that ordering is the whole
+/// point of the in-band design.
+async fn note_coverage(
+    covered: &mut bool,
+    now_covered: bool,
+    tx: &mpsc::Sender<PullEvent>,
+) -> bool {
+    if *covered == now_covered {
+        return true;
+    }
+    *covered = now_covered;
+    let event = if now_covered {
+        info!("realtime: every channel subscribed — pull coverage established");
+        PullEvent::Subscribed
+    } else {
+        warn!("realtime: pull coverage interrupted — changes committed from here are not delivered until re-subscribed");
+        PullEvent::SubscriptionLost
+    };
+    tx.send(event).await.is_ok()
 }
 
 /// Next backoff: double, capped at the max. Pure so the decay is testable.
@@ -790,7 +896,7 @@ mod tests {
             .collect()
     }
 
-    use serde_json::json;
+    use serde_json::{json, Value};
     use tokio::sync::watch;
 
     fn tables() -> Vec<String> {
@@ -1225,6 +1331,206 @@ mod tests {
                 .any(|t| t.contains("phx_join") && t.contains("NEW") && t.contains("OLD")),
             "no frame mixes tokens"
         );
+    }
+
+    // ── reconnect / rotation gaps, driven over a real websocket ───────────────
+
+    /// A scriptable stand-in for Supabase Realtime, over a real loopback socket, so
+    /// the reconnect and rotation paths below run the ACTUAL transport
+    /// (connect → join → read loop → reconnect) rather than a hand-driven state
+    /// machine.
+    ///
+    /// It acks every `phx_join` / `phx_leave` / `heartbeat`, tracks which topics are
+    /// currently joined, and each time all `tables` topics are joined pushes one
+    /// `postgres_changes` row tagged with the round number — so a test can tell
+    /// "delivered before the interruption" from "delivered after it" by row id.
+    /// `close_after_round` sends a close frame at the end of that round, which is
+    /// the socket drop the client self-heals from.
+    ///
+    /// Returns the base URL to point a [`RealtimeConfig`] at, plus the server task.
+    async fn fake_realtime(
+        tables: usize,
+        close_after_round: Option<u32>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let mut round = 0u32;
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                let mut joined: std::collections::HashSet<String> = Default::default();
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(text) = msg else { continue };
+                    let Ok(pm) = PhxMessage::decode(&text) else {
+                        continue;
+                    };
+                    let reply = json!({
+                        "topic": pm.topic,
+                        "event": "phx_reply",
+                        "ref": pm.msg_ref.clone().unwrap_or_default(),
+                        "payload": { "status": "ok", "response": {} },
+                    });
+                    if ws.send(Message::Text(reply.to_string())).await.is_err() {
+                        return;
+                    }
+                    match pm.event.as_str() {
+                        "phx_join" => {
+                            joined.insert(pm.topic.clone());
+                        }
+                        "phx_leave" => {
+                            joined.remove(&pm.topic);
+                            continue;
+                        }
+                        _ => continue,
+                    }
+                    if joined.len() != tables {
+                        continue;
+                    }
+                    // Fully subscribed for this round — broadcast one row.
+                    round += 1;
+                    let change = json!({
+                        "topic": pm.topic,
+                        "event": "postgres_changes",
+                        "ref": Value::Null,
+                        "payload": { "data": {
+                            "schema": "tenant_demo", "table": "nodes", "type": "INSERT",
+                            "record": { "id": format!("r{round}") }, "old_record": null,
+                        }},
+                    });
+                    if ws.send(Message::Text(change.to_string())).await.is_err() {
+                        return;
+                    }
+                    if close_after_round == Some(round) {
+                        let _ = ws.send(Message::Close(None)).await;
+                        break; // drop the socket; the client reconnects
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    /// Render a pull stream as short labels so an assert reads as the timeline it is.
+    fn labels(events: &[PullEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| match e {
+                PullEvent::Change(c) => format!(
+                    "change:{}",
+                    c.record.get("id").and_then(Value::as_str).unwrap_or("?")
+                ),
+                PullEvent::SubscriptionLost => "lost".to_string(),
+                PullEvent::Subscribed => "subscribed".to_string(),
+            })
+            .collect()
+    }
+
+    /// Drain `n` events, or fewer if the stream stalls — a timeout yields what
+    /// arrived so the assert reports the actual (short) timeline rather than hanging.
+    async fn drain(rx: &mut mpsc::Receiver<PullEvent>, n: usize) -> Vec<PullEvent> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+                Ok(Some(e)) => out.push(e),
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// A client wired to `url`, with the heartbeat pushed out of the way so it can't
+    /// interleave with the frames a test is asserting on.
+    fn client_for(url: &str, tables: Vec<String>) -> RealtimeClient {
+        let mut cfg = RealtimeConfig::new(url, "anon", "SEED", "tenant_demo", tables);
+        cfg.heartbeat = Duration::from_secs(3600);
+        RealtimeClient::new(cfg)
+    }
+
+    /// REGRESSION (pull gap): a transport reconnect MID-STREAM must be bracketed on
+    /// the pull channel — `SubscriptionLost` before it, `Subscribed` after — so the
+    /// apply side can hold its `sync_seq` cursor across the window.
+    ///
+    /// Realtime delivers only rows committed while subscribed, and `run` hides the
+    /// whole drop→backoff→reconnect→re-join dance from its caller. Without these
+    /// markers the post-reconnect row (`r2`) is indistinguishable from the
+    /// pre-drop one (`r1`), so its higher `sync_seq` advances the cursor past
+    /// everything committed during the outage and the `sync_seq > cursor` replay can
+    /// never fetch those rows again.
+    #[tokio::test]
+    async fn transport_reconnect_mid_stream_is_bracketed_by_gap_markers() {
+        let (url, server) = fake_realtime(1, Some(1)).await;
+        let client = client_for(&url, vec!["nodes".into()]);
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+
+        let events = drain(&mut rx, 5).await;
+        assert_eq!(
+            labels(&events),
+            [
+                "subscribed", // initial join confirmed
+                "change:r1",  // delivered while subscribed
+                "lost",       // socket dropped — the gap opens HERE
+                "subscribed", // reconnected + re-joined
+                "change:r2",  // delivered after the gap
+            ],
+            "a reconnect must separate pre- and post-outage rows with an explicit gap"
+        );
+
+        cancel.cancel();
+        let _ = run.await;
+        server.abort();
+    }
+
+    /// REGRESSION (pull gap): a token rotation is a leave + re-join on a LIVE socket,
+    /// so it never reaches the reconnect path above — yet it is the same gap (the
+    /// server stops broadcasting to a left channel). It must be bracketed too.
+    ///
+    /// The `lost` marker lands as soon as the leaves are SENT, not when they are
+    /// acked: from that moment the channel may already be missing broadcasts.
+    #[tokio::test]
+    async fn token_rotation_rejoin_is_bracketed_by_gap_markers() {
+        let (url, server) = fake_realtime(2, None).await;
+        let (token_tx, token_rx) = watch::channel("OLD".to_string());
+        let client = client_for(&url, vec!["nodes".into(), "relationships".into()])
+            .with_token_source(token_rx);
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let run = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { client.run(cancel, tx).await })
+        };
+
+        // Both channels joined under the OLD identity, one row delivered.
+        assert_eq!(
+            labels(&drain(&mut rx, 2).await),
+            ["subscribed", "change:r1"],
+            "initial subscription delivers live"
+        );
+
+        // Rotate the access token: leave every channel, re-join with the new one.
+        token_tx.send("NEW".to_string()).expect("publish rotation");
+
+        assert_eq!(
+            labels(&drain(&mut rx, 3).await),
+            ["lost", "subscribed", "change:r2"],
+            "a rotation's leave + re-join must open and close a gap, not look continuous"
+        );
+
+        cancel.cancel();
+        let _ = run.await;
+        server.abort();
     }
 
     /// Live smoke test against a real Supabase project. Ignored by default;
