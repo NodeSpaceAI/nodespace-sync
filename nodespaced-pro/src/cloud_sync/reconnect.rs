@@ -244,16 +244,21 @@ pub async fn run_reconnect_replay(
                         .filter(|c| c.sync_seq().is_some_and(|seq| seq <= page_max))
                         .filter_map(|c| c.synced_node())
                         .collect();
-                    let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
-                    let local_versions =
-                        ns.store().get_nodes_by_ids(&ids).await.unwrap_or_default();
-                    let mut st = sync_state.lock().await;
-                    for (id, cloud_v) in marked {
-                        // Absent locally (the row failed to write, or a later page's
-                        // tombstone removed it) ⇒ nothing converged ⇒ record nothing.
-                        if let Some(node) = local_versions.get(&id) {
-                            let local_v = node.version.max(0) as u64;
-                            st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
+                    // A page of nothing but tombstones marks nothing — skip the read
+                    // and the lock rather than round-trip on an empty id set.
+                    if !marked.is_empty() {
+                        let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
+                        let local_versions =
+                            ns.store().get_nodes_by_ids(&ids).await.unwrap_or_default();
+                        let mut st = sync_state.lock().await;
+                        for (id, cloud_v) in marked {
+                            // Absent locally (the row failed to write, or a later
+                            // page's tombstone removed it) ⇒ nothing converged ⇒
+                            // record nothing.
+                            if let Some(node) = local_versions.get(&id) {
+                                let local_v = node.version.max(0) as u64;
+                                st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
+                            }
                         }
                     }
                 }

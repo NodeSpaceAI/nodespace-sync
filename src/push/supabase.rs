@@ -1036,7 +1036,10 @@ where
         let Some(state) = &self.sync_state else {
             return;
         };
-        if state.lock().await.pending_deletes().is_empty() {
+        // Bound to a `let` so the guard is unambiguously released here:
+        // `retry_pending_deletes` re-locks the same (non-reentrant) mutex below.
+        let nothing_owed = state.lock().await.pending_deletes().is_empty();
+        if nothing_owed {
             return;
         }
         {
