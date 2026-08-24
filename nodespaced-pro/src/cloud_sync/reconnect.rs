@@ -204,9 +204,9 @@ pub async fn run_catch_up_cycle(
 /// offline never appears in a `sync_seq > cursor` SELECT — the row is gone, or RLS
 /// hides it — so the stale local copy is NOT removed by this replay. (A *soft*
 /// delete does come through, as a tombstone row inside the window.) Removing the
-/// rest is the membership reconcile's job. To make that
-/// dependency unbreakable, this returns the advance as a [`PendingCursorAdvance`]
-/// rather than persisting it; [`persist_reconnect_cursor`] releases it ONLY once
+/// rest is the membership reconcile's job. To make that dependency unbreakable,
+/// this returns the advance as a [`PendingCursorAdvance`] rather than persisting
+/// it; [`persist_reconnect_cursor`] releases it ONLY once
 /// [`reconcile_membership`] has run in the SAME cycle (its [`ReconcileWitness`] is
 /// required). Returns `None` when the replay GET itself failed — nothing to persist,
 /// same as before (the cursor is retried whole next reconnect).
