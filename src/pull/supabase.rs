@@ -434,7 +434,7 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
         //   read a PEER's delete as our own echo and drop it before apply: the node
         //   stays alive and editable on this device permanently, because the cursor
         //   advances past the tombstone's `sync_seq` on the next live change and the
-        //   upsert-only reconnect replay never re-delivers it. Deletes are matched
+        //   reconnect replay only ever pulls `sync_seq > cursor`. Deletes are matched
         //   against the delete namespace instead, which only our own `delete_node`
         //   writes to.
         // * Any other node change carrying the exact version we just pushed IS our
@@ -939,8 +939,8 @@ mod tests {
     /// carry. Gating that on the content-version namespace dropped the delete
     /// before apply, and nothing ever redelivered it: the next live change on any
     /// node advanced the cursor past the tombstone's `sync_seq`, and the reconnect
-    /// replay is upsert-only. X stayed alive and editable here permanently while
-    /// the peer and the cloud considered it deleted.
+    /// replay only ever pulls `sync_seq > cursor`. X stayed alive and editable here
+    /// permanently while the peer and the cloud considered it deleted.
     #[tokio::test]
     async fn loop_applies_foreign_tombstone_colliding_with_our_last_pushed_version() {
         let echo = Arc::new(EchoGuard::new());

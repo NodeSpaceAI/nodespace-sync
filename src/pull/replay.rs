@@ -134,12 +134,14 @@ async fn max_visible_sync_seq(
 /// after the initial max probe carry a higher `sync_seq` and are picked up on the
 /// next replay — the same snapshot boundary a single cursor pass always had.
 ///
-/// **Boundary — this primitive cannot carry removals.** A node deleted on cloud
-/// is gone from the `nodes` table, and a node whose access was revoked is hidden
-/// by RLS, so neither can ever appear in a `sync_seq > cursor` SELECT. Cursor
-/// replay therefore only ever *adds/updates* local rows; removing stale local
-/// rows after an offline delete/revocation needs a separate full-set reconcile or
-/// tombstones (the reconciliation sweep — T9 remainder), NOT this cursor.
+/// **Boundary — what this primitive can and cannot carry.** A *delete* it does
+/// carry: a soft delete (ADR-042) leaves the row in `nodes` with `is_deleted` set
+/// and bumps its `sync_seq`, so a tombstone within the window arrives as an
+/// ordinary row (which is why [`NODE_SELECT`] projects `is_deleted`). What it
+/// cannot carry is anything **outside** the window: a delete whose `sync_seq` the
+/// cursor has already passed, and a node whose access was revoked — RLS hides the
+/// row entirely, so no `sync_seq` can surface it. Removing those stale local rows
+/// needs a separate full-set reconcile (the reconciliation sweep), NOT this cursor.
 pub async fn replay_nodes_since(
     http: &reqwest::Client,
     base_url: &str,
@@ -427,6 +429,11 @@ mod tests {
         // The cursor column is needed to page/advance.
         assert!(NODE_SELECT.contains("sync_seq"));
         assert!(REL_SELECT.contains("sync_seq"));
+        // `is_deleted` decides whether a replayed row is a tombstone or content,
+        // and it defaults to `false` when absent — so dropping it from the
+        // projection would silently turn every replayed delete into a content
+        // upsert (resurrecting deleted nodes) with no decode error to catch it.
+        assert!(NODE_SELECT.contains("is_deleted"));
     }
 
     #[test]
