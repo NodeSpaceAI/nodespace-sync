@@ -14,7 +14,7 @@ use nodespace_core::services::node_service::extract_mentions;
 use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
 use nodespace_sync::state::SyncStateManager;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::{debug, error, info, warn};
 
 /// Safety cap on the live orphan-edge buffer (see [`DaemonApply::pending_edges`]).
@@ -140,6 +140,11 @@ pub(super) fn record_recovered_item(
 /// `sync-service`-tagged NodeService so the resulting domain event is L1-skipped
 /// on push. Also advances the in-memory `sync_seq` cursor on each applied node
 /// upsert (persisted on the next reconnect — see `run_reconnect_replay`).
+///
+/// It is also the transport's subscription-gap observer. Realtime self-heals socket
+/// drops and token rotations without the sync service ever exiting, and only
+/// delivers rows committed while subscribed — so this is where the cursor is frozen
+/// for the duration of a gap and where the catch-up that replays it is requested.
 pub struct DaemonApply {
     pub ns: Arc<NodeService>,
     pub sync_state: Arc<Mutex<SyncStateManager>>,
@@ -153,6 +158,13 @@ pub struct DaemonApply {
     pub pending_edges: Arc<Mutex<Vec<PendingEdge>>>,
     /// Authoritative cloud sibling order for has_child edges (S2).
     pub order_cache: OrderCache,
+    /// Raised when the realtime subscription is fully restored after an
+    /// interruption, so the orchestrator's catch-up task replays the window
+    /// Realtime could not deliver. `Notify::notify_one` stores a single permit, so
+    /// a flapping connection coalesces into one catch-up rather than queueing one
+    /// per reconnect, and a signal raised while a catch-up is mid-flight is
+    /// retained instead of lost.
+    pub gap_catch_up: Arc<Notify>,
 }
 
 impl ApplySupabase for DaemonApply {
@@ -177,13 +189,17 @@ impl ApplySupabase for DaemonApply {
                 .is_ok();
             // Advance the cursor only on a SUCCESSFUL apply, so a failed live
             // change isn't skipped — the next reconnect replays from a cursor that
-            // never passed it. In-memory only (monotonic via set_sync_cursor);
-            // persisting per change would thrash the state file under bursts — the
-            // reconnect path flushes it.
+            // never passed it. In-memory only (monotonic); persisting per change
+            // would thrash the state file under bursts — the reconnect path flushes
+            // it. `advance_live_cursor` (not `set_sync_cursor`) because a LIVE row
+            // may only move the watermark while the subscription has been covering
+            // every table continuously: after a reconnect / rotation gap this row's
+            // `sync_seq` is higher than the rows the gap swallowed, so advancing on
+            // it would strand them below the cursor forever.
             if applied {
                 let mut st = sync_state.lock().await;
                 if let Some(s) = seq {
-                    st.set_sync_cursor(s);
+                    st.advance_live_cursor(s);
                 }
                 // Record the pulled node synced at its cloud version. `mark_synced`
                 // is monotonic, so a later local edit (local_v > cloud_v) still reads
@@ -194,6 +210,32 @@ impl ApplySupabase for DaemonApply {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// Freeze the node cursor for the duration of the gap. Runs on the same
+    /// sequential path as `apply`, so it lands before the first row broadcast after
+    /// the re-join — which is exactly the row that would otherwise advance the
+    /// watermark past everything the gap swallowed.
+    fn subscription_lost(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let sync_state = self.sync_state.clone();
+        Box::pin(async move {
+            let generation = sync_state.lock().await.open_pull_gap();
+            warn!(
+                generation,
+                "pull: realtime subscription interrupted — holding the node cursor until the gap is replayed"
+            );
+        })
+    }
+
+    /// Ask the orchestrator's catch-up task to replay the gap. It is the catch-up —
+    /// not this hook — that releases the freeze, and only once the replayed window
+    /// is durable, so a failed or skipped catch-up degrades to re-replaying more
+    /// next time rather than to losing the window.
+    fn subscribed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let gap_catch_up = self.gap_catch_up.clone();
+        Box::pin(async move {
+            gap_catch_up.notify_one();
         })
     }
 }
@@ -1532,9 +1574,131 @@ mod tests {
     use super::*;
     use chrono::DateTime;
     use nodespace_core::{Node, SqliteStore};
+    use std::time::Duration;
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    /// Build a `DaemonApply` over a real local store + sync state, so the cursor
+    /// bookkeeping below runs against the same code the daemon does.
+    async fn daemon_apply(cursor: u64) -> (DaemonApply, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let mut state = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        state.set_sync_cursor(cursor);
+        (
+            DaemonApply {
+                ns,
+                sync_state: Arc::new(Mutex::new(state)),
+                pending_edges: Arc::new(Mutex::new(Vec::new())),
+                order_cache: Arc::new(Mutex::new(EdgeCache::default())),
+                gap_catch_up: Arc::new(Notify::new()),
+            },
+            dir,
+        )
+    }
+
+    /// A live `nodes` upsert as Realtime would deliver it.
+    fn live_upsert(id: &str, version: i64, sync_seq: i64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": "text", "content": "c",
+                    "version": version, "sync_seq": sync_seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// REGRESSION: the exact data-loss path. The transport self-heals a drop /
+    /// token rotation without the sync service exiting, so nothing replays the
+    /// window — and the first change delivered AFTER it used to advance the cursor
+    /// straight past everything committed inside it.
+    ///
+    /// Node X is edited on cloud at seq 100 while we are not subscribed; node Y at
+    /// seq 101 is then delivered live. The cursor must stay at 99, leaving X above
+    /// the `sync_seq > cursor` watermark for the catch-up replay to find — and the
+    /// catch-up must have been asked for.
+    #[tokio::test]
+    async fn a_live_change_after_a_gap_leaves_the_missed_row_replayable() {
+        let (apply, _dir) = daemon_apply(99).await;
+
+        // The socket drops (or the channels are left for a rotation). Node X's edit
+        // at seq 100 is committed on cloud during this window and never broadcast.
+        apply.subscription_lost().await;
+
+        // Re-subscribed: node Y's edit at seq 101 IS delivered, and applies.
+        apply.apply(live_upsert("Y", 1, 101)).await.unwrap();
+        assert!(
+            apply.ns.get_node("Y").await.unwrap().is_some(),
+            "the live change still applies — only the watermark is held"
+        );
+        assert_eq!(
+            apply.sync_state.lock().await.last_sync_cursor(),
+            Some(99),
+            "the cursor must NOT jump to 101 — that would strand X's seq 100 below it forever"
+        );
+
+        // And the catch-up that replays the window has been requested.
+        apply.subscribed().await;
+        tokio::time::timeout(Duration::from_secs(1), apply.gap_catch_up.notified())
+            .await
+            .expect("a restored subscription must request a gap catch-up");
+    }
+
+    /// The control: with the subscription continuously covering every table, a live
+    /// change advances the cursor exactly as before. The hold is the gap's doing,
+    /// not a blanket stall of live cursor progress.
+    #[tokio::test]
+    async fn a_live_change_without_a_gap_still_advances_the_cursor() {
+        let (apply, _dir) = daemon_apply(99).await;
+
+        apply.apply(live_upsert("Y", 1, 101)).await.unwrap();
+        assert_eq!(
+            apply.sync_state.lock().await.last_sync_cursor(),
+            Some(101),
+            "an uninterrupted live stream advances the watermark"
+        );
+    }
+
+    /// Once the catch-up has replayed and released the gap, live advances resume —
+    /// the freeze is scoped to the unreplayed window, not to the rest of the session.
+    #[tokio::test]
+    async fn live_cursor_advance_resumes_after_the_gap_is_replayed() {
+        let (apply, _dir) = daemon_apply(99).await;
+
+        apply.subscription_lost().await;
+        apply.apply(live_upsert("Y", 1, 101)).await.unwrap();
+
+        // Stand in for the catch-up cycle: it fetched the window (including X@100)
+        // and releases the generation it entered under.
+        {
+            let mut st = apply.sync_state.lock().await;
+            let generation = st.pull_gap().expect("gap open");
+            st.set_sync_cursor(101);
+            assert!(st.close_pull_gap(generation));
+        }
+
+        apply.apply(live_upsert("Z", 1, 102)).await.unwrap();
+        assert_eq!(
+            apply.sync_state.lock().await.last_sync_cursor(),
+            Some(102),
+            "post-replay live changes advance the watermark again"
+        );
     }
 
     #[test]

@@ -25,11 +25,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::conflict::CloudTimeCache;
 use crate::echo::EchoGuard;
-use crate::pull::realtime::{ChangeKind, PostgresChange};
+use crate::pull::realtime::{ChangeKind, PostgresChange, PullEvent};
 
 /// Table names the pull path applies. Anything else is ignored.
 pub const TABLE_NODES: &str = "nodes";
@@ -252,19 +252,43 @@ fn delete_id(old_record: &Value, table: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("{table} DELETE missing old_record.id"))
 }
 
-/// Orchestrator-supplied callback that writes a [`RemoteApply`] to the local DB
-/// (via `NodeService` with `source_client_id = "sync-service"` so the push-side
-/// echo gate skips the broadcast the local write triggers). Supplied by T6.
+/// Orchestrator-supplied sink for the pull stream: writes each [`RemoteApply`] to
+/// the local DB (via `NodeService` with `source_client_id = "sync-service"` so the
+/// push-side echo gate skips the broadcast the local write triggers), and observes
+/// the transport's subscription-coverage transitions.
+///
+/// The two coverage hooks are delivered on the SAME sequential path as
+/// [`Self::apply`], so an implementor that tracks a `sync_seq` cursor sees a gap
+/// open strictly before any row broadcast after it. That ordering is what lets it
+/// hold the cursor below the rows the gap swallowed instead of advancing past them
+/// — see [`crate::pull::realtime`]. They default to no-ops because a consumer with
+/// no cursor to protect (a probe, a test sink) has nothing to do with them.
 pub trait ApplySupabase: Send + Sync + 'static {
     fn apply(&self, change: RemoteApply) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+
+    /// The realtime subscription stopped covering every replicated table. Rows
+    /// committed on cloud from now until [`Self::subscribed`] are never broadcast,
+    /// so any watermark derived from the live stream is now provisional.
+    fn subscription_lost(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    /// Every replicated table is subscribed. Any window since a preceding
+    /// [`Self::subscription_lost`] still needs a cursor replay — the live stream
+    /// will never carry it. Also fired for the first subscription of a run, which
+    /// has no preceding gap to replay.
+    fn subscribed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
-/// Drains T3's [`PostgresChange`] channel: maps each row, applies the L2 cloud-
+/// Drains T3's [`PullEvent`] channel: maps each row, applies the L2 cloud-
 /// echo gate (skip changes that are our own just-pushed writes), dispatches
 /// surviving changes to the apply closure, and records the local write as an L2
-/// backup. Runs until cancelled or the channel closes.
+/// backup. Subscription-coverage markers on the same channel are forwarded to the
+/// sink in stream order. Runs until cancelled or the channel closes.
 pub struct SupabaseApplyLoop<A: ApplySupabase> {
-    rx: mpsc::Receiver<PostgresChange>,
+    rx: mpsc::Receiver<PullEvent>,
     echo: Arc<EchoGuard>,
     cloud_time: Arc<CloudTimeCache>,
     apply: A,
@@ -273,7 +297,7 @@ pub struct SupabaseApplyLoop<A: ApplySupabase> {
 
 impl<A: ApplySupabase> SupabaseApplyLoop<A> {
     pub fn new(
-        rx: mpsc::Receiver<PostgresChange>,
+        rx: mpsc::Receiver<PullEvent>,
         echo: Arc<EchoGuard>,
         cloud_time: Arc<CloudTimeCache>,
         apply: A,
@@ -298,7 +322,18 @@ impl<A: ApplySupabase> SupabaseApplyLoop<A> {
                     return;
                 }
                 next = self.rx.recv() => match next {
-                    Some(change) => self.handle(change).await,
+                    Some(PullEvent::Change(change)) => self.handle(change).await,
+                    // Coverage markers are applied in stream order, so the sink's
+                    // cursor is frozen before the first post-gap row reaches it and
+                    // thawed only after the replay the resubscribe triggers.
+                    Some(PullEvent::SubscriptionLost) => {
+                        warn!("supabase pull: realtime subscription interrupted — changes committed during the gap need a cursor replay");
+                        self.apply.subscription_lost().await;
+                    }
+                    Some(PullEvent::Subscribed) => {
+                        info!("supabase pull: realtime subscription active — requesting gap catch-up");
+                        self.apply.subscribed().await;
+                    }
                     None => {
                         info!("supabase pull apply loop: change channel closed");
                         return;
@@ -599,7 +634,9 @@ mod tests {
             .run(),
         );
 
-        tx.send(upsert_change("n1", 3)).await.unwrap();
+        tx.send(PullEvent::Change(upsert_change("n1", 3)))
+            .await
+            .unwrap();
         // drop tx → channel closes → loop returns after draining.
         drop(tx);
         handle.await.unwrap();
@@ -625,11 +662,11 @@ mod tests {
             SupabaseApplyLoop::new(rx, echo, cloud_time.clone(), apply, cancel.clone()).run(),
         );
 
-        tx.send(upsert_change_with_commit_timestamp(
+        tx.send(PullEvent::Change(upsert_change_with_commit_timestamp(
             "n1",
             3,
             "2026-06-03T10:05:00Z",
-        ))
+        )))
         .await
         .unwrap();
         drop(tx);
@@ -662,8 +699,12 @@ mod tests {
             SupabaseApplyLoop::new(rx, echo, Arc::new(CloudTimeCache::new()), apply, cancel).run(),
         );
 
-        tx.send(upsert_change("n1", 5)).await.unwrap(); // echo — must be skipped
-        tx.send(upsert_change("n2", 1)).await.unwrap(); // genuine — applied
+        tx.send(PullEvent::Change(upsert_change("n1", 5)))
+            .await
+            .unwrap(); // echo — must be skipped
+        tx.send(PullEvent::Change(upsert_change("n2", 1)))
+            .await
+            .unwrap(); // genuine — applied
         drop(tx);
         handle.await.unwrap();
 
