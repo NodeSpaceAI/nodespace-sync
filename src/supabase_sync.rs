@@ -5,9 +5,10 @@
 //! the three validated halves of the bridge into one supervised task:
 //!
 //! - **Pull** — [`RealtimeClient`] (T3) holds the Phoenix subscription and feeds
-//!   decoded `postgres_changes` rows into an `mpsc` channel; [`SupabaseApplyLoop`]
-//!   (T5) drains it, applies the L2 cloud-echo gate, and writes survivors to the
-//!   local DB via the orchestrator-supplied `apply` closure.
+//!   decoded `postgres_changes` rows — plus the subscription-coverage markers that
+//!   bracket each reconnect / token-rotation rejoin — into an `mpsc` channel;
+//!   [`SupabaseApplyLoop`] (T5) drains it, applies the L2 cloud-echo gate, and
+//!   writes survivors to the local DB via the orchestrator-supplied `apply` closure.
 //! - **Push** — [`SupabasePushConsumer`] subscribes to the local domain-event
 //!   broadcast, applies the L1/L2 echo gates, and writes through a
 //!   [`PostgrestWriter`] (T4).
@@ -45,7 +46,8 @@ use crate::sync_service::SyncStatus;
 /// Bound on the Realtime→apply hand-off channel. Generous: a burst of cloud
 /// changes queues here while the apply loop writes them to the local DB one at a
 /// time. Backpressure (a full channel) blocks the Realtime read, which is the
-/// correct behaviour — we'd rather slow intake than drop changes.
+/// correct behaviour — we'd rather slow intake than drop changes. Subscription
+/// gap markers ride the same channel so they stay ordered against the rows.
 const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 
 /// Inputs the orchestrator needs to build a [`SupabaseSyncService`].

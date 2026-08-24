@@ -26,7 +26,7 @@ use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOut
 use nodespace_sync::push::supabase::PushNode;
 use nodespace_sync::state::SyncStateManager;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
-use tokio::sync::{broadcast, watch, Mutex};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -37,10 +37,7 @@ use crate::pb::SyncStatusEvent;
 use super::apply::{init_recovery_log, DaemonApply, EdgeCache};
 use super::grpc::sync_status_to_pb;
 use super::identity::{ensure_identity_bound, jwt_email};
-use super::reconnect::{
-    persist_reconnect_cursor, reconcile_membership, redeem_pending_invites, run_reconnect_replay,
-    CycleToken,
-};
+use super::reconnect::{redeem_pending_invites, run_catch_up_cycle};
 use super::{OrchestratorHandles, ProConfig, SYNC_TABLES};
 
 /// Max in-flight push RPCs during the unsynced sweep. Each node/edge push is an
@@ -59,6 +56,13 @@ const PUSH_PAGE_SIZE: usize = 500;
 /// debouncing coalesces them into a single sweep once the import settles, instead
 /// of one sweep per event.
 const UNSYNCED_SWEEP_DEBOUNCE: Duration = Duration::from_secs(3);
+
+/// Backoff before a failed realtime-gap catch-up re-arms itself. A failure is not a
+/// correctness problem — the node cursor stays held, so the missed window is still
+/// reachable — but on a connection that then stays up there would be no further
+/// resubscription to retrigger it, so it would sit unreplayed. Long enough that a
+/// cloud outage isn't hammered, short enough that the gap doesn't linger.
+const GAP_CATCH_UP_RETRY: Duration = Duration::from_secs(30);
 
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
@@ -298,11 +302,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // configured on this service in `spawn_orchestrator`.
         let domain_events = node_service.subscribe_for_push();
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
+        // Raised by the pull-apply path each time the realtime subscription is fully
+        // restored after an interruption; serviced by `gap_catch_up_task` below.
+        let gap_catch_up = Arc::new(Notify::new());
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
             pending_edges: Arc::new(Mutex::new(Vec::new())),
             order_cache: Arc::new(Mutex::new(EdgeCache::default())),
+            gap_catch_up: gap_catch_up.clone(),
         };
 
         // Consent gate for the LIVE push consumer. The sweep half of the push
@@ -520,13 +528,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             warn!(error = %e, "orchestrator: reflecting auth_status=connected failed");
         }
 
-        // Background startup catch-up: reconnect replay + relationship
-        // reconciliation, pending-invite redemption, and membership reconcile. These
-        // formerly ran inline BEFORE the live service was built, gating first paint on
-        // a multi-minute sweep. They run in the SAME ORDER as before — replay → redeem
-        // → reconcile — but now concurrently with the live socket, so the daemon
-        // serves local reads immediately. (Identity bind was hoisted out to run inline
-        // above; the membership steps here still run strictly after it.)
+        // Background startup catch-up: pending-invite redemption, then one reconnect
+        // catch-up cycle (cursor replay + relationship reconciliation + membership
+        // reconcile). These formerly ran inline BEFORE the live service was built,
+        // gating first paint on a multi-minute sweep; they now run concurrently with
+        // the live socket, so the daemon serves local reads immediately. (Identity
+        // bind was hoisted out to run inline above; the membership steps here still
+        // run strictly after it.)
         //
         // Race safety: every step here uses the same idempotent apply path the live
         // pull uses (stale-version gate skips already-applied rows; edge creation is
@@ -546,53 +554,114 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 tokio::select! {
                     _ = sweep_cancel.cancelled() => {}
                     _ = async {
-                        // One reconnect catch-up cycle. The cursor advance the replay
-                        // computes is WITHHELD (returned, not persisted) and released by
-                        // persist_reconnect_cursor only once the access-aware membership
-                        // reconcile has run in this SAME cycle — the reconcile is the only
-                        // step that removes rows the upsert-only replay cannot (offline
-                        // hard-delete / access revocation). The shared CycleToken makes
-                        // that ordering compile-time required and runtime-checked, not an
-                        // artifact of the call order here.
-                        let cycle = CycleToken::mint();
-                        let pending = run_reconnect_replay(
+                        // Redeem any pending email-bound invites (M4) now that the
+                        // identity is bound (inline, above) and BEFORE the catch-up
+                        // cycle, so the cycle's membership reconcile pulls the
+                        // just-gained collections in the same pass. Redemption is a
+                        // cloud RPC that the replay neither feeds nor depends on, so
+                        // running it ahead of the replay only widens what the replay
+                        // can see.
+                        redeem_pending_invites(&config, &jwt).await;
+                        // One reconnect catch-up cycle — the same one every
+                        // resubscription runs (see `gap_catch_up` below), so a session
+                        // start and a mid-session reconnect close the pull gap
+                        // identically.
+                        run_catch_up_cycle(
                             &config,
                             &jwt,
                             &sync_service_local,
                             &sync_state,
-                            cycle,
                             &progress_tx,
                         )
                         .await;
-                        // Redeem any pending email-bound invites (M4) now that the
-                        // identity is bound (inline, above) — the reconcile below then
-                        // pulls the collection.
-                        redeem_pending_invites(&config, &jwt).await;
-                        // Membership reconcile: catch collections gained/lost while offline
-                        // (T9). A kicked user's collection drops out of my_collection_ids
-                        // here → the lost path wipes its local subtree. Returns the witness
-                        // that releases the withheld cursor advance.
-                        let witness = reconcile_membership(
-                            &config,
-                            &jwt,
-                            &sync_service_local,
-                            &sync_state,
-                            cycle,
-                        )
-                        .await;
-                        // Release the withheld advance now that the reconcile has run this
-                        // cycle. Skipped only when the replay GET itself failed (no advance
-                        // to persist), exactly as before.
-                        if let Some(pending) = pending {
-                            if let Err(e) =
-                                persist_reconnect_cursor(&sync_state, pending, witness).await
-                            {
-                                error!(error = %e, "reconnect cycle: cursor persist guard tripped — cursor held for next reconnect");
-                            }
-                        }
                     } => {
                         let _ = sweep_done_tx.send(true);
                     }
+                }
+            })
+        };
+
+        // Realtime subscription-gap catch-up. `RealtimeClient` self-heals socket
+        // drops (reconnect + re-join) and token rotations (leave + re-join) WITHOUT
+        // `svc.run()` ever returning, so the startup cycle above runs exactly once
+        // per orchestrator iteration and would never see those gaps — yet Realtime
+        // only delivers rows committed while a channel is subscribed, so each one
+        // silently swallows a window of cloud writes. `DaemonApply` holds the node
+        // cursor below that window for its duration and raises `gap_catch_up` once
+        // every channel is joined again; this task replays it and releases the hold.
+        //
+        // Without this a laptop that slept through a peer's edit, or whose hourly JWT
+        // rotation left the channels for one round-trip, would apply the peer's NEXT
+        // edit live, advance the cursor past the missed row, and never be able to
+        // fetch it again — stale content that a later local edit then pushes back
+        // over the peer's via LWW.
+        let gap_catch_up_task = {
+            let config = config.clone();
+            let sync_service_local = sync_service_local.clone();
+            let sync_state = handles.sync_state.clone();
+            let task_cancel = cancel.clone();
+            let notify = gap_catch_up.clone();
+            let progress_tx = progress_tx.clone();
+            let mut sweep_done_rx = sweep_done_rx.clone();
+            // The LIVE token bus, not the seed JWT: a gap caused by a token rotation
+            // is reported after the new identity joined, so the seed may already be
+            // expired by the time this replays.
+            let task_token_rx = token_rx.clone();
+            tokio::spawn(async move {
+                // The startup cycle drives the same replay/reconcile path against the
+                // same `sync_state`, so wait it out rather than running two cycles
+                // concurrently. Its sender is dropped when the task ends (including on
+                // cancel), so a closed channel means "no longer running" just as much
+                // as a `true` does.
+                loop {
+                    if *sweep_done_rx.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = task_cancel.cancelled() => return,
+                        changed = sweep_done_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                loop {
+                    tokio::select! {
+                        _ = task_cancel.cancelled() => return,
+                        _ = notify.notified() => {}
+                    }
+                    // No open gap ⇒ this is the initial subscription (or one the
+                    // startup cycle already closed), and the startup cycle is that
+                    // window's catch-up. Nothing to replay. Bound rather than tested
+                    // inline so the state lock is released before the replay below.
+                    let gap_open = sync_state.lock().await.pull_gap().is_some();
+                    if !gap_open {
+                        continue;
+                    }
+                    let jwt = task_token_rx.borrow().clone();
+                    info!("realtime gap catch-up: subscription restored — replaying the missed window");
+                    if run_catch_up_cycle(
+                        &config,
+                        &jwt,
+                        &sync_service_local,
+                        &sync_state,
+                        &progress_tx,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    // The cycle failed, so the cursor is still held and nothing is
+                    // lost — but leaving the retry until the next reconnect could hold
+                    // it for hours on a stable connection. Re-arm ourselves after a
+                    // short backoff instead. The sleep is what keeps this from
+                    // becoming a spin.
+                    tokio::select! {
+                        _ = task_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(GAP_CATCH_UP_RETRY) => {}
+                    }
+                    notify.notify_one();
                 }
             })
         };
@@ -674,19 +743,22 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         unsynced_sweep.abort();
         token_refresh.abort();
         startup_sweep.abort();
+        gap_catch_up_task.abort();
         push_gate.abort();
         // Await the aborted sweep before the next iteration spawns a replacement
         // (C1). `abort` only flags cancellation at the next poll, so a sweep
         // parked mid-HTTP could otherwise complete one more cloud write
         // concurrently with its fresh replacement — double-pushing. Awaiting the
         // handle guarantees the old task is gone first (returns promptly: the
-        // dropped future cancels the in-flight request). The startup catch-up is
-        // awaited for the same reason — its replay/reconcile applies must not run
-        // concurrently with the next iteration's replacement.
+        // dropped future cancels the in-flight request). The startup catch-up and the
+        // realtime-gap catch-up are awaited for the same reason — their
+        // replay/reconcile applies must not run concurrently with the next
+        // iteration's replacement.
         let _ = bridge.await;
         let _ = unsynced_sweep.await;
         let _ = token_refresh.await;
         let _ = startup_sweep.await;
+        let _ = gap_catch_up_task.await;
         let _ = push_gate.await;
         let uptime = iter_start.elapsed();
 

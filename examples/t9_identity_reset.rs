@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use nodespace_sync::auth::supabase::{refresh_session, sign_in_password};
 use nodespace_sync::echo::EchoGuard;
-use nodespace_sync::pull::realtime::{PostgresChange, RealtimeClient, RealtimeConfig};
+use nodespace_sync::pull::realtime::{PullEvent, RealtimeClient, RealtimeConfig};
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
@@ -43,7 +43,7 @@ async fn insert_and_await_live(
     writer: &PostgrestWriter,
     jwt: &str,
     collection: &str,
-    rx: &mut mpsc::Receiver<PostgresChange>,
+    rx: &mut mpsc::Receiver<PullEvent>,
     label: &str,
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
@@ -62,7 +62,7 @@ async fn insert_and_await_live(
     let deadline = Duration::from_secs(15);
     loop {
         match tokio::time::timeout(deadline, rx.recv()).await {
-            Ok(Some(change)) => {
+            Ok(Some(PullEvent::Change(change))) => {
                 let got = change.record.get("id").and_then(|v| v.as_str());
                 if got == Some(id.as_str()) {
                     info!(%id, "{label}: ✅ delivered live");
@@ -70,6 +70,9 @@ async fn insert_and_await_live(
                 }
                 // A different row (echo of an earlier probe) — keep waiting.
             }
+            // Coverage markers bracket the rotation's leave + re-join; the probe
+            // only cares about row delivery, so note them and keep waiting.
+            Ok(Some(marker)) => info!(?marker, "{label}: subscription coverage changed"),
             Ok(None) => bail!("{label}: realtime channel closed before delivery"),
             Err(_) => {
                 bail!("{label}: timed out waiting for live delivery (identity not subscribed?)")
@@ -120,7 +123,7 @@ async fn main() -> Result<()> {
     let (token_tx, token_rx) = watch::channel(access_token.clone());
 
     // Realtime on the `nodes` channel, reading from the bus.
-    let (changes_tx, mut changes_rx) = mpsc::channel::<PostgresChange>(64);
+    let (changes_tx, mut changes_rx) = mpsc::channel::<PullEvent>(64);
     let cancel = CancellationToken::new();
     let (est_tx, mut est_rx) = watch::channel(false);
     let client = RealtimeClient::new(RealtimeConfig::new(
