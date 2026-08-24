@@ -624,7 +624,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 collection: config.collection.clone(),
                 poisoned: poisoned_pushes.clone(),
                 swept_memberships: Default::default(),
-                recovered_snapshots: Default::default(),
+                cloud_authoritative: Default::default(),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -806,10 +806,15 @@ struct PushSweepContext {
     /// (bounded to multi-membership nodes, all idempotent), which is what makes a
     /// dropped edge eventually converge.
     swept_memberships: Arc<Mutex<HashSet<String>>>,
-    /// Node ids whose superseded local edit has already been written to the
-    /// Recovered-Items log on this connection — see
-    /// [`Self::snapshot_superseded_edit`] for why one entry per node is enough.
-    recovered_snapshots: Arc<Mutex<HashSet<String>>>,
+    /// Node ids this connection resolved in the cloud row's favour — a newer
+    /// remote edit, a tombstone, or a first-contact id collision. `mark_synced`
+    /// records the CLOUD's version for these, which can be *below* the local
+    /// version, so `find_unsynced_nodes` keeps re-selecting them; skipping them
+    /// here is what stops the sweep re-inserting and re-probing the same rows on
+    /// every trigger for the rest of the connection. Deliberately not persisted:
+    /// the pull replay brings those rows local, and the next reconnect re-decides
+    /// from the state that actually exists then.
+    cloud_authoritative: Arc<Mutex<HashSet<String>>>,
 }
 
 /// What the sweep decided about a node the cloud already held.
@@ -987,18 +992,32 @@ impl PushSweepContext {
         let before = unsynced.len();
         unsynced.retain(|id| !poisoned_snapshot.contains(id));
         let skipped_poisoned = before - unsynced.len();
+        // Drop ids this connection already resolved in the CLOUD's favour. Their
+        // local version can sit above the cloud version they were recorded at (a
+        // device that edited offline while a peer barely moved), so `find_unsynced`
+        // keeps re-selecting them — without this they would be re-inserted and
+        // re-probed on every trigger, and a superseded edit would be re-appended to
+        // the Recovered-Items log each time. The pull replay owns bringing those
+        // rows local; a reconnect clears the set and re-evaluates from the truth.
+        let cloud_owned: HashSet<String> = self.cloud_authoritative.lock().await.clone();
+        let before_cloud_owned = unsynced.len();
+        unsynced.retain(|id| !cloud_owned.contains(id));
+        let skipped_cloud_owned = before_cloud_owned - unsynced.len();
         if unsynced.is_empty() {
-            if skipped_poisoned > 0 {
+            if skipped_poisoned > 0 || skipped_cloud_owned > 0 {
                 debug!(
                     skipped_poisoned,
-                    "unsynced push sweep: all unsynced nodes permanently rejected — converged, nothing to push"
+                    skipped_cloud_owned,
+                    "unsynced push sweep: every unsynced node is permanently rejected or cloud-owned — converged, nothing to push"
                 );
             }
             return Ok(());
         }
         info!(
             count = unsynced.len(),
-            skipped_poisoned, "unsynced push sweep: pushing cloud-missing nodes"
+            skipped_poisoned,
+            skipped_cloud_owned,
+            "unsynced push sweep: pushing cloud-missing nodes"
         );
 
         // Push nodes first so the edges below find their endpoints present.
@@ -1102,31 +1121,49 @@ impl PushSweepContext {
             }
         }
 
-        // Reconcile every node the cloud already held. Sequential and one page at a
-        // time: this set is empty on a first sync into a fresh tenant and small in
-        // steady state (the collision cases are a re-pushed date page, a
-        // core-schema slug, and — the case this exists for — a node edited on this
-        // device while offline that a peer also advanced). Each reconcile is a probe
-        // plus at most one OCC update, so paying for it here is far cheaper than the
-        // silent divergence the old blind-INSERT produced.
+        // Reconcile every node the cloud already held. Empty on a first sync into a
+        // fresh tenant and small in steady state, but a device reconnecting after a
+        // long outage brings back one entry per node it edited — so this gets the
+        // same bounded-concurrency, page-at-a-time treatment as the insert pass
+        // above, for the same reason: each reconcile is an independent probe plus at
+        // most one OCC update, and running them one at a time would turn a
+        // reconnect into a crawl. Per-node semantics are untouched; only the network
+        // waits overlap.
         let mut reconcile_pushed = 0;
         let mut cloud_won = 0;
         let mut deferred = 0;
-        for id in &to_reconcile {
+        for page in to_reconcile.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let Some(node) = by_id.get(id) else { continue };
-            match self.reconcile_already_present(jwt, node).await {
-                ReconcileOutcome::Pushed(v) => {
-                    reconcile_pushed += 1;
-                    synced.push((id.clone(), v));
+            // Materialise owned pairs before streaming, for the same reason the
+            // insert pass does: a stream item borrowed from `by_id` trips the
+            // higher-ranked-lifetime inference on `buffer_unordered`.
+            let owned: Vec<(String, nodespace_core::Node)> = page
+                .iter()
+                .filter_map(|id| by_id.get(id).map(|node| (id.clone(), node.clone())))
+                .collect();
+            let outcomes: Vec<(String, ReconcileOutcome)> = futures::stream::iter(owned)
+                .map(|(id, node)| async move {
+                    let outcome = self.reconcile_already_present(jwt, &node).await;
+                    (id, outcome)
+                })
+                .buffer_unordered(PUSH_CONCURRENCY)
+                .collect()
+                .await;
+            for (id, outcome) in outcomes {
+                match outcome {
+                    ReconcileOutcome::Pushed(v) => {
+                        reconcile_pushed += 1;
+                        synced.push((id, v));
+                    }
+                    ReconcileOutcome::CloudWins(v) => {
+                        cloud_won += 1;
+                        self.cloud_authoritative.lock().await.insert(id.clone());
+                        synced.push((id, v));
+                    }
+                    ReconcileOutcome::Deferred => deferred += 1,
                 }
-                ReconcileOutcome::CloudWins(v) => {
-                    cloud_won += 1;
-                    synced.push((id.clone(), v));
-                }
-                ReconcileOutcome::Deferred => deferred += 1,
             }
         }
 
@@ -1239,6 +1276,7 @@ impl PushSweepContext {
             }
         };
         let cloud_v = cloud_version_for_echo(cloud.version, id);
+        let cloud_modified_at = self.cloud_time.get(id).unwrap_or(cloud.modified_at);
         let base = self
             .sync_state
             .lock()
@@ -1260,10 +1298,17 @@ impl PushSweepContext {
                 cloud_version = cloud.version,
                 "unsynced push sweep: cloud already holds this id and this device never synced it — adopting the cloud row"
             );
+            // Untouched scaffolding (still at its creation version) carries nothing
+            // worth keeping — the cloud row about to arrive holds the real content.
+            // A row edited locally since creation does, and the pull replay cannot
+            // preserve it either (its snapshot needs a version tie a never-synced
+            // node has no reason to hit), so record it before yielding.
+            if node.version > 1 {
+                self.snapshot_superseded_edit(node, cloud_modified_at);
+            }
             return ReconcileOutcome::CloudWins(cloud_v);
         }
 
-        let cloud_modified_at = self.cloud_time.get(id).unwrap_or(cloud.modified_at);
         let local = NodeVersionInfo {
             node_id: id.to_string(),
             version: node.version.max(0) as u64,
@@ -1290,7 +1335,7 @@ impl PushSweepContext {
             ConflictResolver::detect_and_resolve(&local, &cloud_info, base)
         {
             warn!(node = %id, %reason, "unsynced push sweep: a newer remote edit wins — the local edit is superseded");
-            self.snapshot_superseded_edit(node, cloud_modified_at).await;
+            self.snapshot_superseded_edit(node, cloud_modified_at);
             return ReconcileOutcome::CloudWins(cloud_v);
         }
 
@@ -1332,25 +1377,17 @@ impl PushSweepContext {
     /// which an offline edit never does (it trails the peer's version), so without
     /// this the text would be gone with no record anywhere.
     ///
-    /// At most one entry per node per connection: local versions can run ahead of
-    /// the cloud's, so a losing node can stay in the unsynced set and be re-decided
-    /// on every sweep trigger until the pull replay retires it. Re-appending the
-    /// same superseded text each time would bury the real losses in duplicates.
-    async fn snapshot_superseded_edit(
+    /// Called at most once per node per connection, because every caller yields the
+    /// node to `cloud_authoritative` in the same step and the sweep stops selecting
+    /// it from then on — otherwise a losing node whose local version sits above the
+    /// cloud's would re-append the same text on every trigger.
+    fn snapshot_superseded_edit(
         &self,
         node: &nodespace_core::Node,
         winning_modified_at: DateTime<Utc>,
     ) {
         if node.content.is_empty() {
             return; // nothing to preserve
-        }
-        if !self
-            .recovered_snapshots
-            .lock()
-            .await
-            .insert(node.id.clone())
-        {
-            return;
         }
         record_recovered_item(
             &node.id,
@@ -1918,7 +1955,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
-            recovered_snapshots: Default::default(),
+            cloud_authoritative: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -2041,7 +2078,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
-            recovered_snapshots: Default::default(),
+            cloud_authoritative: Default::default(),
         };
         (ctx, sync_state)
     }
@@ -2269,6 +2306,21 @@ mod tests {
             Some(7),
             "converged on the cloud version rather than re-probing this row forever"
         );
+
+        // The recorded version is the CLOUD's, which for a device that edited
+        // offline can sit BELOW its local version — so `find_unsynced_nodes` would
+        // hand the node straight back on the next trigger. A second pass must issue
+        // no network work at all, or every trigger would re-insert, re-probe, and
+        // re-append the same superseded text to the Recovered-Items log.
+        let after_first_pass = seen.lock().unwrap().len();
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            after_first_pass,
+            "a node already resolved in the cloud's favour is not swept again on this connection"
+        );
     }
 
     /// The membership sweep honors the same consent gate, and once enabled it
@@ -2340,7 +2392,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
-            recovered_snapshots: Default::default(),
+            cloud_authoritative: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -2418,7 +2470,7 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
-            recovered_snapshots: Default::default(),
+            cloud_authoritative: Default::default(),
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
