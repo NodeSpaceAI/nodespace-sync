@@ -949,6 +949,9 @@ mod tests {
         let applied = Arc::new(Mutex::new(Vec::new()));
         let apply = RecordingApply {
             applied: applied.clone(),
+            // A tombstone apply writes no node row — the delete branch reports
+            // `no_node`, so nothing lands in the local-version space.
+            landed: None,
         };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
@@ -957,10 +960,14 @@ mod tests {
         );
 
         // The peer's delete of X, at our own recorded version — must be applied.
-        tx.send(tombstone_change("X", 5)).await.unwrap();
+        tx.send(PullEvent::Change(tombstone_change("X", 5)))
+            .await
+            .unwrap();
         // The genuine echo of our own X@5 content push — must still be skipped,
         // so the fix doesn't reopen the loop the echo gate exists to close.
-        tx.send(upsert_change("X", 5)).await.unwrap();
+        tx.send(PullEvent::Change(upsert_change("X", 5)))
+            .await
+            .unwrap();
         drop(tx);
         handle.await.unwrap();
 
@@ -981,6 +988,7 @@ mod tests {
         let applied = Arc::new(Mutex::new(Vec::new()));
         let apply = RecordingApply {
             applied: applied.clone(),
+            landed: None, // a delete writes no node row
         };
         let (tx, rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
@@ -988,8 +996,14 @@ mod tests {
             SupabaseApplyLoop::new(rx, echo, Arc::new(CloudTimeCache::new()), apply, cancel).run(),
         );
 
-        tx.send(tombstone_change("X", 5)).await.unwrap(); // our echo — skipped
-        tx.send(tombstone_change("Y", 2)).await.unwrap(); // a peer's delete — applied
+        // Our echo — skipped.
+        tx.send(PullEvent::Change(tombstone_change("X", 5)))
+            .await
+            .unwrap();
+        // A peer's delete — applied.
+        tx.send(PullEvent::Change(tombstone_change("Y", 2)))
+            .await
+            .unwrap();
         drop(tx);
         handle.await.unwrap();
 
