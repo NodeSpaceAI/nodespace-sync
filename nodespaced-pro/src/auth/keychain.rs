@@ -6,8 +6,15 @@
 //!
 //! The store is a small trait so it can be dependency-injected: the daemon passes
 //! [`KeychainStore`] (the real macOS keychain), tests pass [`InMemoryStore`] — so
-//! the test suite never touches the real keychain (no prompts, no leftover items)
+//! an injected path never writes the real keychain (no prompts, no leftover items)
 //! and stays parallel-safe (no process-global state).
+//!
+//! Injection is not yet universal: the session-resume read inside
+//! `CloudSyncSvc::activate` still builds a [`KeychainStore`] directly, so a test
+//! driving a database switch performs a real *read* for that tenant. Absent items
+//! come back as `NoEntry` without a prompt, so this is benign — but it does mean
+//! the resume path cannot be exercised against a substitute store, and nothing
+//! writes the real keychain either way.
 //!
 //! Dev-tooling secrets that are not tenant-scoped (e.g. a Supabase
 //! service-role key used by out-of-workspace dev tooling) follow the

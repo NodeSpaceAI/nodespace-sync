@@ -167,8 +167,11 @@ impl SessionRegistrar {
         // Remember the tenant before anything else: a session persists its rotating
         // refresh token under this schema's keychain, and sign-out clears exactly the
         // tenants recorded here (plus the registry's), so a session that started
-        // without being recorded would leave a credential nothing can name. Taken
-        // before the `active` lock so the two are never held nested.
+        // without being recorded would leave a credential nothing can name.
+        //
+        // The guard is a statement temporary, so it is released before `active` is
+        // locked below — the two are never held at once. Keep it that way: binding
+        // this guard to a local would nest the locks.
         if !schema.is_empty() {
             self.session_schemas.lock().await.insert(schema.clone());
         }
