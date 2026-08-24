@@ -6,8 +6,15 @@
 //!
 //! The store is a small trait so it can be dependency-injected: the daemon passes
 //! [`KeychainStore`] (the real macOS keychain), tests pass [`InMemoryStore`] — so
-//! the test suite never touches the real keychain (no prompts, no leftover items)
+//! an injected path never writes the real keychain (no prompts, no leftover items)
 //! and stays parallel-safe (no process-global state).
+//!
+//! Injection is not yet universal: the session-resume read inside
+//! `CloudSyncSvc::activate` still builds a [`KeychainStore`] directly, so a test
+//! driving a database switch performs a real *read* for that tenant. Absent items
+//! come back as `NoEntry` without a prompt, so this is benign — but it does mean
+//! the resume path cannot be exercised against a substitute store, and nothing
+//! writes the real keychain either way.
 //!
 //! Dev-tooling secrets that are not tenant-scoped (e.g. a Supabase
 //! service-role key used by out-of-workspace dev tooling) follow the
@@ -17,6 +24,7 @@
 //! call `keyring::Entry` directly rather than through [`KeychainStore`].
 
 use anyhow::{Context, Result};
+use std::sync::Arc;
 
 /// A secret store keyed by an opaque account string. Values are the rotating
 /// refresh token (wrapped in the session JSON by `session.rs`). `None` from
@@ -25,6 +33,27 @@ pub trait SecretStore: Send + Sync {
     fn set(&self, account: &str, secret: &str) -> Result<()>;
     fn get(&self, account: &str) -> Result<Option<String>>;
     fn delete(&self, account: &str) -> Result<()>;
+}
+
+/// Mints a [`SecretStore`] for one tenant schema.
+///
+/// Items are tenant-scoped (`service = "nodespace.<tenant_schema>"`), and under
+/// ADR-053 one daemon can hold a persisted session per registered database — each
+/// under its own tenant's service name. A caller that must act on *every* one of
+/// them (sign-out) therefore cannot be handed a single store; it needs to build
+/// one per schema, so this factory is the injection point for those callers
+/// (tests substitute an in-memory factory and never touch the real keychain).
+pub trait SecretStoreFactory: Send + Sync {
+    fn store_for(&self, tenant_schema: &str) -> Arc<dyn SecretStore>;
+}
+
+/// The real OS keychain: one [`KeychainStore`] per tenant schema.
+pub struct KeychainStoreFactory;
+
+impl SecretStoreFactory for KeychainStoreFactory {
+    fn store_for(&self, tenant_schema: &str) -> Arc<dyn SecretStore> {
+        Arc::new(KeychainStore::new(tenant_schema))
+    }
 }
 
 /// The real macOS keychain (generic password item) via the `keyring` crate.
@@ -102,6 +131,37 @@ impl SecretStore for InMemoryStore {
     }
 }
 
+/// In-memory factory for tests: one [`InMemoryStore`] per tenant schema, created
+/// on first use and handed back on every later call for that schema — so a test
+/// can seed a session for a tenant and afterwards assert against the very item
+/// the code under test acted on.
+#[cfg(test)]
+#[derive(Default)]
+pub struct InMemoryStoreFactory {
+    stores: std::sync::Mutex<std::collections::HashMap<String, Arc<InMemoryStore>>>,
+}
+
+#[cfg(test)]
+impl InMemoryStoreFactory {
+    /// The store backing `tenant_schema`, creating it on first use.
+    pub fn store(&self, tenant_schema: &str) -> Arc<InMemoryStore> {
+        Arc::clone(
+            self.stores
+                .lock()
+                .unwrap()
+                .entry(tenant_schema.to_string())
+                .or_default(),
+        )
+    }
+}
+
+#[cfg(test)]
+impl SecretStoreFactory for InMemoryStoreFactory {
+    fn store_for(&self, tenant_schema: &str) -> Arc<dyn SecretStore> {
+        self.store(tenant_schema)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +177,41 @@ mod tests {
         s.delete("u1").unwrap();
         assert!(s.get("u1").unwrap().is_none(), "deleted");
         s.delete("u1").unwrap(); // delete-absent is a no-op, not an error
+    }
+
+    /// The factory's whole point is tenant scoping: two schemas must resolve to
+    /// two independent stores (so one tenant's session can never be read or
+    /// deleted through another's), while one schema always resolves to the same
+    /// store (so a write and a later read agree — the real keychain's behaviour).
+    #[test]
+    fn factory_isolates_stores_per_tenant_schema() {
+        let f = InMemoryStoreFactory::default();
+
+        f.store_for("tenant_a").set("u1", "a").unwrap();
+        f.store_for("tenant_b").set("u1", "b").unwrap();
+
+        assert_eq!(
+            f.store_for("tenant_a").get("u1").unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            f.store_for("tenant_b").get("u1").unwrap().as_deref(),
+            Some("b")
+        );
+
+        // Deleting one tenant's item leaves the other's intact.
+        f.store_for("tenant_a").delete("u1").unwrap();
+        assert!(f.store_for("tenant_a").get("u1").unwrap().is_none());
+        assert_eq!(
+            f.store_for("tenant_b").get("u1").unwrap().as_deref(),
+            Some("b")
+        );
+
+        // An unseen schema is empty, not an error.
+        assert!(f
+            .store_for("tenant_never_used")
+            .get("u1")
+            .unwrap()
+            .is_none());
     }
 }
