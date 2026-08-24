@@ -30,6 +30,7 @@ mod subtree_gate;
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator, AutoSignin};
 pub use subtree_gate::ProSubtreeAccessGate;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -124,6 +125,15 @@ pub struct CloudSyncSvc {
     /// most one orchestrator loop runs and it always tracks the active database.
     /// `None` when no session is live (signed out, or a local-only database).
     active: Arc<Mutex<Option<ActiveSession>>>,
+    /// Every tenant schema this daemon has started a cloud-sync session for, in
+    /// this process. A session persists its rotating refresh token under its own
+    /// tenant's keychain, so sign-out must clear all of them — and a tenant that
+    /// was switched away from is no longer named by [`Self::active`], nor
+    /// necessarily by the registry mirror (a bind whose mirror write failed still
+    /// leaves the database's node bound, and activating it later starts a session).
+    /// Recorded by [`SessionRegistrar::begin`], the single choke point every spawn
+    /// path goes through.
+    session_schemas: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -147,12 +157,21 @@ pub(crate) struct ActiveSession {
 pub struct SessionRegistrar {
     cancel: CancellationToken,
     active: Arc<Mutex<Option<ActiveSession>>>,
+    session_schemas: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl SessionRegistrar {
     /// Cancel any live session, then record a new one for `(db_id, schema)` and
     /// return the child token to hand to [`spawn_orchestrator`].
     pub async fn begin(&self, db_id: String, schema: String) -> CancellationToken {
+        // Remember the tenant before anything else: a session persists its rotating
+        // refresh token under this schema's keychain, and sign-out clears exactly the
+        // tenants recorded here (plus the registry's), so a session that started
+        // without being recorded would leave a credential nothing can name. Taken
+        // before the `active` lock so the two are never held nested.
+        if !schema.is_empty() {
+            self.session_schemas.lock().await.insert(schema.clone());
+        }
         let mut slot = self.active.lock().await;
         if let Some(prev) = slot.take() {
             if let Some(c) = prev.cancel {
@@ -175,6 +194,7 @@ impl SessionRegistrar {
         Self {
             cancel,
             active: Arc::new(Mutex::new(None)),
+            session_schemas: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 }
@@ -293,6 +313,7 @@ impl CloudSyncSvc {
             manager,
             default_db_id,
             active: Arc::new(Mutex::new(None)),
+            session_schemas: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -302,6 +323,7 @@ impl CloudSyncSvc {
         SessionRegistrar {
             cancel: self.cancel.clone(),
             active: self.active.clone(),
+            session_schemas: self.session_schemas.clone(),
         }
     }
 
