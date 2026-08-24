@@ -19,7 +19,7 @@ use nodespace_core::{NodeService, SqliteStore};
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::RemoteApply;
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+use nodespace_sync::push::postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter};
 use serde_json::json;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
     let o = writer
         .insert_node_with_member_of(&jwt, &node, &collection, 1)
         .await?;
-    if !matches!(o, WriteOutcome::Applied { .. }) {
+    if !matches!(o, InsertNodeOutcome::Inserted { .. }) {
         bail!("seed cloud insert not applied: {o:?}");
     }
     info!(%id, "offline: a node was created in cloud by another writer");

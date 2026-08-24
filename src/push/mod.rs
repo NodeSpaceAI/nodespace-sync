@@ -17,7 +17,7 @@
 pub mod postgrest;
 pub mod supabase;
 
-pub use postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+pub use postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter, WriteOutcome};
 pub use supabase::{PushNode, SupabasePushConsumer};
 
 /// Minimal scripted HTTP/1.1 responder for exercising the PostgREST writer

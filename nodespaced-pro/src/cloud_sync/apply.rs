@@ -98,7 +98,12 @@ pub fn init_recovery_log(user_id: &str) {
 
 /// Append one superseded local edit to the recovery log. Best-effort: a recovery
 /// failure (or an uninitialised log, e.g. in a unit test) must never break sync.
-fn record_recovered_item(
+///
+/// Shared with the connect-heal push sweep: when it finds a newer remote edit on a
+/// node this device changed offline, the local text must be preserved here before
+/// the pull replay writes the cloud content over it — that replay only snapshots on
+/// an exact version tie, which an offline edit never has.
+pub(super) fn record_recovered_item(
     node_id: &str,
     superseded_content: &str,
     superseded_modified_at: DateTime<Utc>,

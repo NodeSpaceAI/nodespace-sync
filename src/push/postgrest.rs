@@ -57,6 +57,30 @@ pub enum WriteOutcome {
     NotApplied,
 }
 
+/// Outcome of the atomic node + `member_of` INSERT
+/// ([`PostgrestWriter::insert_node_with_member_of`]).
+///
+/// Deliberately **not** [`WriteOutcome`]: "a row with this id was already there"
+/// is not a write, and reporting it as `Applied { cloud_version }` claims a
+/// version the cloud never received. Callers acted on that claim — marking the
+/// node synced at a local version the cloud row does not hold — so an edit made
+/// while offline was hidden from every later sweep without ever being uploaded
+/// or conflict-resolved. Keeping the three cases distinct forces each caller to
+/// say what it does about a pre-existing row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertNodeOutcome {
+    /// The INSERT landed; the cloud row now holds `cloud_version`.
+    Inserted { cloud_version: i64 },
+    /// A row with this id was already in cloud (`23505`). Its `member_of` edge has
+    /// been ensured idempotently, but the row itself was **not** written: its
+    /// content, version and `modified_at` are whatever the cloud already held, and
+    /// nothing was recorded in the echo cache. The caller must reconcile the local
+    /// row against the cloud one (probe + LWW) rather than treat this as a push.
+    AlreadyPresent,
+    /// RLS rejected the INSERT (zero rows) — the node did not land.
+    RlsRejected,
+}
+
 /// Per-request timeout. A sync daemon must bound every network call — the error
 /// taxonomy treats a slow/dead endpoint as transient-retryable, which only works
 /// if the call actually returns rather than hanging the push pipeline behind it.
@@ -416,13 +440,15 @@ impl PostgrestWriter {
     /// owns that seed, but a not-yet-seeded tenant must not wedge every first
     /// push), the collection row is materialized idempotently and the RPC is
     /// retried exactly once.
+    ///
+    /// A `23505` is **not** a write: see [`InsertNodeOutcome::AlreadyPresent`].
     pub async fn insert_node_with_member_of(
         &self,
         jwt: &str,
         node: &Value,
         collection_id: &str,
         version: i64,
-    ) -> Result<WriteOutcome> {
+    ) -> Result<InsertNodeOutcome> {
         let id = require_id(node)?;
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
         let (mut status, mut body) = self.call_insert_node_with_member_of(jwt, &args).await?;
@@ -438,7 +464,8 @@ impl PostgrestWriter {
         // earlier run — e.g. today's date page). The atomic RPC is all-or-nothing,
         // so its member_of edge may be MISSING for such a row, which makes every
         // has_child edge onto it RLS-reject and its children never nest. Ensure the
-        // membership edge idempotently and report success — the node IS present.
+        // membership edge idempotently and report that the row is PRESENT but
+        // UNWRITTEN — the caller reconciles the two sides.
         if is_unique_violation(status, &body) {
             // Heal a missing collection the same way the first-push (FK-retry) path
             // does: if the membership edge itself FK-fails because the collection's
@@ -447,26 +474,30 @@ impl PostgrestWriter {
             // path instead of dropping the membership.
             self.ensure_member_of_healing_collection(jwt, id, collection_id)
                 .await?;
-            self.echo
-                .record_cloud_write(id, cloud_version_for_echo(version, id));
+            // No echo entry: the `nodes` row was NOT written, so there is no
+            // Realtime round-trip of ours to suppress. Recording `version` here
+            // would claim a cloud write that never happened, which both swallows a
+            // genuine remote event at that version and makes the push conflict
+            // path's `is_own_cloud_write` mistake a foreign edit for our own.
+            //
             // A collection re-pushed onto a placeholder that a child's first push
             // seeded still carries the placeholder title — reconcile the real local
-            // title over it. Done AFTER the base echo record so the reconcile's own
-            // (higher) echo entry is the one that suppresses its Realtime round-trip.
+            // title over it. That OCC update records its own echo entry for the one
+            // write it actually performs.
             if node.get("node_type").and_then(Value::as_str) == Some("collection") {
                 self.reconcile_placeholder_collection(jwt, id, node, version)
                     .await;
             }
-            return Ok(WriteOutcome::Applied {
-                cloud_version: version,
-            });
+            return Ok(InsertNodeOutcome::AlreadyPresent);
         }
-        let outcome = classify_insert(status, &body, version)?;
-        if matches!(outcome, WriteOutcome::Applied { .. }) {
-            self.echo
-                .record_cloud_write(id, cloud_version_for_echo(version, id));
+        match classify_insert(status, &body, version)? {
+            WriteOutcome::Applied { cloud_version } => {
+                self.echo
+                    .record_cloud_write(id, cloud_version_for_echo(version, id));
+                Ok(InsertNodeOutcome::Inserted { cloud_version })
+            }
+            WriteOutcome::NotApplied => Ok(InsertNodeOutcome::RlsRejected),
         }
-        Ok(outcome)
     }
 
     /// One `insert_node_with_member_of` RPC round-trip → `(status, body)`.
@@ -1124,7 +1155,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert!(matches!(
+            out,
+            InsertNodeOutcome::Inserted { cloud_version: 1 }
+        ));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -1160,7 +1194,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert!(matches!(
+            out,
+            InsertNodeOutcome::Inserted { cloud_version: 1 }
+        ));
         assert_eq!(
             seen.lock().unwrap().len(),
             3,
@@ -1236,7 +1273,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -1289,9 +1326,10 @@ mod tests {
             .await
             .unwrap();
 
-        // The node IS present, so the caller still reports Applied at the local
-        // version (the reconciliation's own version bump self-heals on the next edit).
-        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        // The node IS present but this call wrote nothing to its row, so the outcome
+        // says exactly that — the title reconciliation below is a separate, OCC-gated
+        // write with its own version bump.
+        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -1330,7 +1368,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(out, WriteOutcome::Applied { cloud_version: 1 }));
+        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
@@ -1429,7 +1467,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(o, WriteOutcome::Applied { .. }),
+            matches!(o, InsertNodeOutcome::Inserted { .. }),
             "atomic insert: {o:?}"
         );
 

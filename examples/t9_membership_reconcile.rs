@@ -31,7 +31,7 @@ use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::membership::{diff_membership, fetch_my_collections};
 use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::RemoteApply;
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+use nodespace_sync::push::postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter};
 use serde_json::json;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
         writer
             .insert_node_with_member_of(&jwt, &node, &collection, 1)
             .await?,
-        WriteOutcome::Applied { .. }
+        InsertNodeOutcome::Inserted { .. }
     ) {
         bail!("seed cloud insert not applied");
     }
