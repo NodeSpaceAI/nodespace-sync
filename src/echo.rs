@@ -73,7 +73,7 @@ const ECHO_TTL: Duration = Duration::from_secs(300);
 
 /// Default maximum number of entries in each TTL cache.
 ///
-/// At 10 000 entries per cache and two caches, memory footprint is bounded.
+/// At 10 000 entries per cache and three caches, memory footprint is bounded.
 /// In practice a single user edits far fewer nodes concurrently.
 const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 
@@ -88,9 +88,18 @@ const ECHO_CACHE_MAX_CAPACITY: u64 = 10_000;
 /// 3. LIVE SELECT echoes back — call should_skip_live_select(); skip if true
 /// ```
 ///
+/// **Push path — soft delete** (local → cloud), which carries no version of its
+/// own and so uses the delete namespace at both ends:
+/// ```text
+/// 1. Domain event arrives — Layer 1 origin tag; skip if it is ours
+/// 2. Soft delete lands in cloud — call record_cloud_delete(node_id)
+/// 3. LIVE SELECT echoes the tombstone back — call is_cloud_delete_echo(); skip if true
+/// ```
+///
 /// **Pull path** (cloud → local):
 /// ```text
-/// 1. LIVE SELECT delivers event — call should_skip_live_select(); skip if true
+/// 1. LIVE SELECT delivers event — call should_skip_live_select() for a content
+///    change, is_cloud_delete_echo() for a tombstone; skip if true
 /// 2. Write to local DB with source_client_id = SYNC_SERVICE_CLIENT_ID
 /// 3. call record_local_write(node_id, version)
 /// 4. Domain event fires — Layer 1 (origin tag) catches it automatically
