@@ -165,14 +165,30 @@ impl EchoGuard {
     ///
     /// Call this after every successful cloud write so the LIVE SELECT echo
     /// can be identified and skipped.
+    ///
+    /// Writes **both** push namespaces: it also clears any delete entry for
+    /// `node_id`, because pushing content for an id means this device now holds a
+    /// live node under it, so the next tombstone to arrive is a decision to apply
+    /// rather than an echo to drop.
+    ///
+    /// The clear hangs off a push we consider successful, so it does not reach a
+    /// device whose re-created node never gets a successful push at all — the
+    /// create-race where the local version has already moved past 1 by push time,
+    /// which routes to `update_node` and OCC-misses on the tombstone. That device
+    /// is already in the divergent state resurrection protection produces; this
+    /// does not rescue it, and does not make it worse.
     pub fn record_cloud_write(&self, node_id: &str, version: u64) {
         self.cloud_written.insert(node_id.to_owned(), version);
-        // A landed content write supersedes any tombstone we recorded for this id:
-        // the row is live again, so the next tombstone to arrive is a NEW delete
-        // event, not the echo of ours. Node ids are not all opaque UUIDs — date
-        // pages and schema slugs are fixed strings that can be re-created after a
-        // delete — so without this the delete namespace would go stale on exactly
-        // the ids that can come back, and suppress a genuine peer delete.
+        // Node ids are not all opaque UUIDs — date pages and schema slugs are fixed
+        // strings that can be re-created after a delete — so without this clear the
+        // delete namespace goes stale on exactly the ids that can come back, and
+        // suppresses the next genuine delete of the re-created node.
+        //
+        // Deliberately NOT phrased as "a content write landed, so the row is live
+        // again": on the re-create path the cloud row is still the tombstoned one
+        // (the insert 23505s against it and is reported applied without writing
+        // `nodes`). What is true on every path is the weaker statement above —
+        // we hold a live local node under this id.
         self.cloud_deleted.invalidate(node_id);
     }
 
@@ -239,13 +255,13 @@ impl EchoGuard {
     /// (the cursor moves past the tombstone's `sync_seq` on the next live change,
     /// and the replay only ever pulls `sync_seq > cursor`).
     ///
-    /// An entry therefore means "the tombstone currently on that cloud row is
-    /// ours", which is what makes the id alone a sufficient key. It is **not** a
-    /// claim that a node is deleted once and for all: `delete_node` carries no
+    /// An entry therefore means "we deleted this id and still hold no live node
+    /// under it", which is what makes the id alone a sufficient key. It is **not**
+    /// a claim that a node is deleted once and for all: `delete_node` carries no
     /// `is_deleted` filter, so re-deleting an already-tombstoned row re-broadcasts
-    /// a fresh tombstone. Suppressing those is correct while the entry stands
-    /// (the node is already gone locally), and [`Self::record_cloud_write`] clears
-    /// the entry the moment a content write puts a live row back under that id.
+    /// a fresh tombstone. Suppressing those is correct while the entry stands (the
+    /// node is already gone locally), and [`Self::record_cloud_write`] clears the
+    /// entry as soon as this device pushes a live node under that id again.
     pub fn is_cloud_delete_echo(&self, node_id: &str) -> bool {
         let hit = self.cloud_deleted.contains_key(node_id);
         if hit {
@@ -460,22 +476,33 @@ mod tests {
     /// a delete must never make a content write at that version look like ours.
     #[test]
     fn cloud_delete_and_cloud_write_namespaces_are_independent() {
-        // Both facts recorded for the SAME id — the case that actually
-        // distinguishes the namespaces, and the one a tombstone lands in.
+        // Push content, then delete it — the production order, and the exact state
+        // a device is in when the tombstone collision fires. Both facts are held
+        // for the SAME id, and neither reads as the other. (The reverse order does
+        // not hold both: `record_cloud_write` clears the delete entry by design.)
         let guard = EchoGuard::new();
-        guard.record_cloud_delete("node-1");
         guard.record_cloud_write("node-1", 5);
+        guard.record_cloud_delete("node-1");
         assert!(
             guard.is_cloud_echo("node-1", 5),
-            "the delete must not mask the content write recorded after it"
+            "the delete must not mask the content write it followed"
+        );
+        assert!(
+            guard.is_cloud_delete_echo("node-1"),
+            "the content write must not mask the delete that followed it"
         );
 
+        // Neither namespace answers for the other's fact.
         let guard = EchoGuard::new();
         guard.record_cloud_write("node-1", 5);
         assert!(
             !guard.is_cloud_delete_echo("node-1"),
             "our content push at v5 must not mask a peer's tombstone at v5"
         );
+
+        let guard = EchoGuard::new();
+        guard.record_cloud_delete("node-1");
+        assert!(!guard.is_cloud_echo("node-1", 5));
     }
 
     /// A landed content write clears the delete entry for that id.
