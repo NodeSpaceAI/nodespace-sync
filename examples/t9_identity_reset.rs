@@ -25,7 +25,7 @@ use anyhow::{bail, Context, Result};
 use nodespace_sync::auth::supabase::{refresh_session, sign_in_password};
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::realtime::{PullEvent, RealtimeClient, RealtimeConfig};
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+use nodespace_sync::push::postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -54,7 +54,7 @@ async fn insert_and_await_live(
         .insert_node_with_member_of(jwt, &node, collection, 1)
         .await
         .with_context(|| format!("insert under {label} token"))?;
-    if !matches!(o, WriteOutcome::Applied { .. }) {
+    if !matches!(o, InsertNodeOutcome::Inserted { .. }) {
         bail!("{label}: insert not applied: {o:?}");
     }
     info!(%id, "{label}: inserted; awaiting live delivery");

@@ -13,7 +13,9 @@ use nodespace_core::{Node, NodeService};
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
-use crate::push::postgrest::{PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION};
+use crate::push::postgrest::{
+    InsertNodeOutcome, PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION,
+};
 use crate::push::supabase::edge_id;
 
 /// Whether a local node id can be migrated to the cloud `nodes` table.
@@ -59,7 +61,10 @@ pub fn node_row(node: &Node) -> Value {
 pub enum NodePushOutcome {
     /// Newly inserted into cloud.
     Pushed,
-    /// Already in cloud (idempotent `23505` skip) — counts as landed.
+    /// A row with this id was already in cloud (`23505`). The node is present —
+    /// but this push wrote **nothing** to it, so its cloud content is untouched
+    /// and may differ from the local row. The caller decides how to reconcile;
+    /// it must not be recorded as a completed push.
     AlreadyPresent,
     /// RLS rejected the insert (0 rows) — the node did **not** land. A real drop
     /// the caller must surface, not bucket with benign skips.
@@ -68,8 +73,9 @@ pub enum NodePushOutcome {
 
 /// Push one node via the atomic node+`member_of` insert into `collection`.
 ///
-/// A `23505` duplicate-PK means the node was already migrated — an idempotent
-/// `AlreadyPresent`, so a re-run after a partial migration is safe.
+/// A `23505` duplicate-PK means a row with this id is already in cloud — reported
+/// as `AlreadyPresent` (never as a push), so a re-run after a partial migration is
+/// safe and a caller holding diverged local content can reconcile it.
 pub async fn push_node(
     writer: &PostgrestWriter,
     jwt: &str,
@@ -80,13 +86,18 @@ pub async fn push_node(
         .insert_node_with_member_of(jwt, &node_row(node), collection, node.version)
         .await
     {
-        Ok(WriteOutcome::Applied { .. }) => Ok(NodePushOutcome::Pushed),
-        Ok(WriteOutcome::NotApplied) => {
+        Ok(InsertNodeOutcome::Inserted { .. }) => Ok(NodePushOutcome::Pushed),
+        Ok(InsertNodeOutcome::AlreadyPresent) => {
+            debug!(node_id = %node.id, "migration: node already present (23505) — cloud row untouched");
+            Ok(NodePushOutcome::AlreadyPresent)
+        }
+        Ok(InsertNodeOutcome::RlsRejected) => {
             warn!(node_id = %node.id, "migration: node insert RLS-rejected — NOT migrated");
             Ok(NodePushOutcome::RlsRejected)
         }
-        // A duplicate primary key ⇒ already migrated. classify_insert surfaces it
-        // as an error carrying the SQLSTATE; treat it as an idempotent skip.
+        // A duplicate primary key surfaced as an error instead of the 409 the
+        // writer classifies (an unexpected status carrying the SQLSTATE) — same
+        // meaning: the row is present and unwritten.
         Err(e) if e.to_string().contains(SQLSTATE_UNIQUE_VIOLATION) => {
             debug!(node_id = %node.id, "migration: node already present (23505)");
             Ok(NodePushOutcome::AlreadyPresent)

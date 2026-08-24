@@ -493,7 +493,7 @@ mod tests {
     #[ignore = "requires a live, seeded Supabase tenant + owner JWT in env"]
     async fn live_replay() {
         use crate::echo::EchoGuard;
-        use crate::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+        use crate::push::postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter};
         use std::sync::Arc;
 
         let url = std::env::var("SUPABASE_URL").expect("SUPABASE_URL");
@@ -514,7 +514,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(o, WriteOutcome::Applied { .. }),
+            matches!(o, InsertNodeOutcome::Inserted { .. }),
             "seed insert: {o:?}"
         );
 

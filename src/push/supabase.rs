@@ -45,7 +45,7 @@ use tracing::{debug, error, info, warn};
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{
-    FkViolation, PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
+    FkViolation, InsertNodeOutcome, PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -702,13 +702,25 @@ where
                     .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
                     .await?;
                 match outcome {
-                    WriteOutcome::Applied { cloud_version } => {
+                    InsertNodeOutcome::Inserted { cloud_version } => {
                         debug!(node_id, cloud_version, "supabase push: inserted");
                         self.mark_pushed(&node_id, cloud_version).await;
                     }
+                    // A row with this id was already in cloud, and this push wrote
+                    // nothing to it. Record NO push: claiming a sync at a version
+                    // the cloud row does not hold is what hid such a node from the
+                    // connect-heal sweep. Leaving it unsynced routes it to that
+                    // sweep, which probes the cloud row and reconciles under LWW.
+                    InsertNodeOutcome::AlreadyPresent => {
+                        debug!(
+                            node_id,
+                            "supabase push: cloud already holds this id — membership ensured, \
+                             row untouched; deferring reconciliation to the connect-heal sweep"
+                        )
+                    }
                     // An INSERT 0-rows is an RLS rejection (stranger / lost access),
                     // not an OCC conflict — there's nothing to rebase onto.
-                    WriteOutcome::NotApplied => {
+                    InsertNodeOutcome::RlsRejected => {
                         warn!(node_id, "supabase push: insert RLS-rejected")
                     }
                 }
@@ -784,7 +796,7 @@ where
                         )
                         .await
                     {
-                        Ok(WriteOutcome::Applied { cloud_version }) => {
+                        Ok(InsertNodeOutcome::Inserted { cloud_version }) => {
                             debug!(
                                 node_id = id,
                                 cloud_version,
@@ -792,7 +804,13 @@ where
                             );
                             self.mark_pushed(id, cloud_version).await;
                         }
-                        Ok(WriteOutcome::NotApplied) => {
+                        // The row reappeared between the probe and the re-insert (a
+                        // concurrent create). Nothing of ours was written, so record
+                        // no push — the connect-heal sweep reconciles the two rows.
+                        Ok(InsertNodeOutcome::AlreadyPresent) => {
+                            warn!(node_id = id, "supabase push: re-insert raced a concurrent create — cloud row present and untouched")
+                        }
+                        Ok(InsertNodeOutcome::RlsRejected) => {
                             warn!(node_id = id, "supabase push: re-insert RLS-rejected")
                         }
                         Err(e) => {
@@ -1210,14 +1228,23 @@ where
                 .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
                 .await?
             {
-                WriteOutcome::Applied { cloud_version } => {
+                InsertNodeOutcome::Inserted { cloud_version } => {
                     debug!(
                         node_id = missing,
                         cloud_version, "supabase push: inserted missing edge endpoint"
                     );
                     self.mark_pushed(missing, cloud_version).await;
                 }
-                WriteOutcome::NotApplied => {
+                // The endpoint row exists after all (it raced in, or the FK named a
+                // row RLS-hidden from the probe) — which is all the edge retry needs.
+                // No push is recorded: this wrote nothing to the endpoint's row.
+                InsertNodeOutcome::AlreadyPresent => {
+                    debug!(
+                        node_id = missing,
+                        "supabase push: missing edge endpoint already present in cloud"
+                    );
+                }
+                InsertNodeOutcome::RlsRejected => {
                     warn!(
                         node_id = missing,
                         "supabase push: missing edge endpoint insert RLS-rejected — giving up"
