@@ -66,6 +66,23 @@ const UNSYNCED_SWEEP_DEBOUNCE: Duration = Duration::from_secs(3);
 /// cloud outage isn't hammered, short enough that the gap doesn't linger.
 const GAP_CATCH_UP_RETRY: Duration = Duration::from_secs(30);
 
+/// Ceiling the gap catch-up backoff grows to. A cycle can fail for a reason retrying
+/// never fixes — a row the local store rejects halts the replay every time — and each
+/// attempt re-fetches the whole window from the held cursor up to the current cloud
+/// max, a window that only grows. Doubling up to this cap keeps a transient failure
+/// converging in seconds while a permanently poisoned row settles into a cheap
+/// heartbeat instead of an unbounded download loop.
+const GAP_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(15 * 60);
+
+/// Floor on the spacing between two realtime-gap catch-up cycles.
+///
+/// The signal that drives them keeps a single permit, so one raised WHILE a cycle is
+/// running is consumed the instant it finishes — and every failed live apply raises
+/// one. A steady trickle of failures would otherwise drive back-to-back cycles, each
+/// a replay plus a relationship sweep plus a membership RPC, with nothing between
+/// them. Short enough that a genuine resubscription is still replayed promptly.
+const GAP_CATCH_UP_MIN_SPACING: Duration = Duration::from_secs(5);
+
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -308,8 +325,37 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // configured on this service in `spawn_orchestrator`.
         let domain_events = node_service.subscribe_for_push();
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
+        // The pre-connect window is a pull gap like any other, so open one before the
+        // sync service exists.
+        //
+        // The startup catch-up below and the realtime socket are spawned
+        // concurrently. If the catch-up's `sync_seq` probe completes before the
+        // socket's first `phx_join` is confirmed — the "small tenant, slow socket"
+        // ordering, where the replay short-circuits in a couple of round-trips — rows
+        // committed in between are delivered by neither: they are above the replay's
+        // snapshot boundary, and Realtime only carries post-join commits. Nothing was
+        // LOST here (there was never any coverage to lose), so no interruption opens a
+        // gap and the next live change would advance the cursor straight past that
+        // window.
+        //
+        // Opening the gap here holds the live cursor from the very start of the
+        // iteration. Which cycle closes it falls out of the generation machinery: a
+        // cycle may only release a gap if the subscription was ALREADY covering when
+        // it started, so the startup cycle closes this one when the socket joined
+        // first (the common case — no extra work), and otherwise leaves it for the
+        // first `Subscribed` to drive a second, cheap cycle (the cursor is caught up
+        // by then, so it is a probe plus a window or two).
+        {
+            let generation = handles.sync_state.lock().await.open_pull_gap();
+            debug!(
+                generation,
+                "orchestrator: holding the node cursor until a catch-up runs with the subscription joined"
+            );
+        }
         // Raised by the pull-apply path each time the realtime subscription is fully
-        // restored after an interruption; serviced by `gap_catch_up_task` below.
+        // restored after an interruption — and for the first join of the session, which
+        // is what services the pre-connect gap opened above. Serviced by
+        // `gap_catch_up_task` below.
         let gap_catch_up = Arc::new(Notify::new());
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
@@ -632,41 +678,80 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         }
                     }
                 }
+                let mut retry = GAP_CATCH_UP_RETRY;
+                let mut last_cycle: Option<tokio::time::Instant> = None;
                 loop {
                     tokio::select! {
                         _ = task_cancel.cancelled() => return,
                         _ = notify.notified() => {}
                     }
-                    // No open gap ⇒ this is the initial subscription (or one the
-                    // startup cycle already closed), and the startup cycle is that
-                    // window's catch-up. Nothing to replay. Bound rather than tested
-                    // inline so the state lock is released before the replay below.
-                    let gap_open = sync_state.lock().await.pull_gap().is_some();
-                    if !gap_open {
+                    // Nothing held ⇒ the startup cycle already closed the pre-connect
+                    // gap (it ran with the channels joined, so its replay and the live
+                    // stream meet), no interruption has opened another, and no live
+                    // apply has failed. Nothing to replay. Both holds are checked, not
+                    // just the gap: a failed apply raises the same signal and its floor
+                    // has no other release. Bound rather than tested inline so the
+                    // state lock is released before the replay below.
+                    let held = {
+                        let st = sync_state.lock().await;
+                        st.pull_gap().is_some() || st.failed_live_apply_floor().is_some()
+                    };
+                    if !held {
+                        // Nothing is held, so whatever an earlier run of failures
+                        // escalated the backoff to no longer describes anything. A
+                        // later gap deserves its first retry promptly.
+                        retry = GAP_CATCH_UP_RETRY;
                         continue;
                     }
+                    // Keep two cycles from running back to back. Every failed live
+                    // apply raises the signal above, and its single permit is consumed
+                    // the moment a running cycle finishes — so a trickle of failures
+                    // would otherwise chain full cycles with nothing between them.
+                    if let Some(finished) = last_cycle {
+                        let since = finished.elapsed();
+                        if since < GAP_CATCH_UP_MIN_SPACING {
+                            tokio::select! {
+                                _ = task_cancel.cancelled() => return,
+                                _ = tokio::time::sleep(GAP_CATCH_UP_MIN_SPACING - since) => {}
+                            }
+                        }
+                    }
                     let jwt = task_token_rx.borrow().clone();
-                    info!("realtime gap catch-up: subscription restored — replaying the missed window");
-                    if run_catch_up_cycle(
+                    info!(
+                        "realtime gap catch-up: replaying the window the live cursor is held below"
+                    );
+                    let completed = run_catch_up_cycle(
                         &config,
                         &jwt,
                         &sync_service_local,
                         &sync_state,
                         &progress_tx,
                     )
-                    .await
-                    {
+                    .await;
+                    last_cycle = Some(tokio::time::Instant::now());
+                    if completed {
+                        retry = GAP_CATCH_UP_RETRY;
                         continue;
                     }
-                    // The cycle failed, so the cursor is still held and nothing is
-                    // lost — but leaving the retry until the next reconnect could hold
-                    // it for hours on a stable connection. Re-arm ourselves after a
-                    // short backoff instead. The sleep is what keeps this from
-                    // becoming a spin.
+                    // The cycle did not fully catch up, so the cursor is still held and
+                    // nothing is lost — but leaving the retry until the next reconnect
+                    // could hold it for hours on a stable connection. Re-arm ourselves
+                    // after a backoff instead.
+                    //
+                    // The backoff GROWS because a cycle can fail for a reason no retry
+                    // fixes — a row the local store rejects every time halts the replay
+                    // forever. Each attempt re-fetches the whole window from the held
+                    // cursor to the current cloud max, which only gets bigger, so a
+                    // fixed interval would turn a permanently-poisoned row into an
+                    // unbounded download loop for the life of the session. Growing to
+                    // the cap keeps a transient failure converging in seconds while a
+                    // permanent one settles into a cheap heartbeat. Reset on the first
+                    // cycle that completes.
                     tokio::select! {
                         _ = task_cancel.cancelled() => return,
-                        _ = tokio::time::sleep(GAP_CATCH_UP_RETRY) => {}
+                        _ = tokio::time::sleep(retry) => {}
                     }
+                    retry = (retry * 2).min(GAP_CATCH_UP_RETRY_CAP);
                     notify.notify_one();
                 }
             })

@@ -83,6 +83,13 @@ pub struct PendingCursorAdvance {
     /// The node `sync_seq` the replay caught up to (monotonic; may equal the prior
     /// cursor when the batch was empty but the live path advanced it in-memory).
     applied_up_to: Option<u64>,
+    /// Whether the replay stopped on a failed row instead of reaching the end of its
+    /// window. The applied prefix is still durable (and worth persisting), but the
+    /// window is NOT closed: rows above `applied_up_to` were fetched and not applied.
+    /// A cycle that halted therefore must not release any cursor freeze — doing so
+    /// would let the next live change advance straight past the row it just failed
+    /// to apply, which is the very unreachability the freezes exist to prevent.
+    halted: bool,
     /// The cycle this advance belongs to — must match the reconcile witness.
     cycle: CycleToken,
 }
@@ -135,20 +142,25 @@ async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: 
 }
 
 /// One complete reconnect catch-up cycle: cursor replay → membership reconcile →
-/// the reconcile-gated cursor release → lifting the realtime pull-gap freeze.
+/// the reconcile-gated cursor release → lifting the live-cursor freezes.
 ///
 /// Run once at session start **and** on every realtime resubscription — a transport
 /// reconnect or a token-rotation rejoin. Both are invisible to `svc.run()` (the
 /// transport self-heals internally), and Realtime only ever delivers rows committed
 /// while a channel is subscribed, so each interruption leaves a window of cloud
-/// writes that nothing else will ever fetch. The apply path freezes the node cursor
-/// for the duration of that window (`SyncStateManager::open_pull_gap`); this cycle
-/// is what replays it and releases the freeze.
+/// writes that nothing else will ever fetch. The same is true of the window before
+/// the FIRST join, and of a row whose live apply failed. Each of those holds the
+/// live node cursor down; this cycle is what replays them and releases the holds.
 ///
-/// The freeze generation is read BEFORE the replay reads the cursor, so a gap that
-/// opens while this cycle is running is not closed by it — the cursor stays held
-/// until a cycle that started after that newer gap completes. Returns whether the
-/// cycle got as far as persisting its cursor advance.
+/// The freezes are captured BEFORE the replay reads the cursor or probes the cloud
+/// snapshot boundary, so anything that opens or re-arms a freeze while this cycle is
+/// running is not released by it — the cursor stays held until a cycle that started
+/// after it completes. A cycle whose replay HALTED on a failed row releases nothing
+/// at all: it never reached the end of its window.
+///
+/// Returns whether the cycle fully caught up (and therefore released its freezes).
+/// `false` asks the caller to retry — the cursor is held meanwhile, so a failure is
+/// slow, never lossy.
 pub async fn run_catch_up_cycle(
     config: &ProConfig,
     jwt: &str,
@@ -156,7 +168,7 @@ pub async fn run_catch_up_cycle(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     progress_tx: &watch::Sender<String>,
 ) -> bool {
-    let gap = sync_state.lock().await.pull_gap();
+    let freezes = sync_state.lock().await.capture_freezes();
     // The cursor advance the replay computes is WITHHELD (returned, not persisted)
     // and released by persist_reconnect_cursor only once the access-aware membership
     // reconcile has run in this SAME cycle — the reconcile is the only step that
@@ -175,20 +187,30 @@ pub async fn run_catch_up_cycle(
         warn!("reconnect catch-up: replay failed — cursor held for the next attempt");
         return false;
     };
+    // Read before the advance is consumed: a halted replay still persists its applied
+    // prefix (that work is durable and worth keeping), but must not release anything.
+    let halted = pending.halted;
     if let Err(e) = persist_reconnect_cursor(sync_state, pending, witness).await {
         error!(error = %e, "reconnect catch-up: cursor persist guard tripped — cursor held for next reconnect");
         return false;
     }
-    // The replayed window is durable, so the live apply path may move the cursor
-    // again — unless a NEW gap opened while this cycle ran, in which case the
-    // generation no longer matches and the freeze deliberately holds.
-    if let Some(generation) = gap {
-        let released = sync_state.lock().await.close_pull_gap(generation);
-        debug!(
-            generation,
-            released, "reconnect catch-up: realtime pull-gap freeze"
+    if halted {
+        warn!(
+            "reconnect catch-up: replay halted on a failed row — every cursor freeze held for the next attempt"
         );
+        return false;
     }
+    // The replayed window is durable, so the live apply path may move the cursor
+    // again — each freeze only to the extent this cycle actually covered it. A gap or
+    // an apply failure that landed while this cycle ran carries a newer generation and
+    // deliberately still holds.
+    let released = sync_state.lock().await.release_freezes(freezes);
+    debug!(
+        ?freezes,
+        gap_released = released.gap_released,
+        floor_cleared = released.floor_cleared,
+        "reconnect catch-up: live-cursor freezes"
+    );
     true
 }
 
@@ -498,6 +520,7 @@ pub async fn run_reconnect_replay(
             // batch" guard would have dropped).
             Some(PendingCursorAdvance {
                 applied_up_to,
+                halted,
                 cycle,
             })
         }
@@ -1071,6 +1094,7 @@ mod tests {
         assert_ne!(cycle_a, cycle_b, "mint yields distinct cycle tokens");
         let pending = PendingCursorAdvance {
             applied_up_to: Some(42),
+            halted: false,
             cycle: cycle_a,
         };
         let stale_witness = ReconcileWitness { cycle: cycle_b };
@@ -1093,6 +1117,7 @@ mod tests {
         let cycle = CycleToken::mint();
         let pending = PendingCursorAdvance {
             applied_up_to: Some(42),
+            halted: false,
             cycle,
         };
         let witness = ReconcileWitness { cycle };
@@ -1117,6 +1142,7 @@ mod tests {
         let cycle = CycleToken::mint();
         let pending = PendingCursorAdvance {
             applied_up_to: None,
+            halted: false,
             cycle,
         };
         persist_reconnect_cursor(&sync_state, pending, ReconcileWitness { cycle })
