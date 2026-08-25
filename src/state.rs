@@ -635,10 +635,14 @@ struct PersistedTenantLedgerData {
 ///
 /// # Concurrency
 ///
-/// One file per user id, rewritten whole under [`atomic_write`], and a daemon owns
-/// its user's databases exclusively — so the only writer is the single daemon
-/// process, and a crash mid-write leaves the previous content intact rather than a
-/// truncated file.
+/// One file per user id, rewritten whole under [`atomic_write`], so a crash or a
+/// concurrent reader sees either the previous content or the new one — never a
+/// truncated file, which would silently under-report tenants.
+///
+/// It assumes one daemon per user id, and does not enforce it. That is the same
+/// assumption the tenant-scoped keychain item already makes: two daemons sharing a
+/// user id resolve to the same item and clobber each other's refresh token, so they
+/// are not a supported configuration to begin with.
 pub struct PersistedTenantLedger {
     /// Path of the atomic-write JSON file backing this ledger.
     path: PathBuf,

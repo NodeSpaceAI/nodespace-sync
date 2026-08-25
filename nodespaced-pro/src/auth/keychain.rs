@@ -116,6 +116,12 @@ pub struct InMemoryStore {
     /// place — the shape a locked keychain or a revoked ACL has. Lets a test
     /// exercise the branch where a credential provably survives a sign-out.
     deletes_fail: std::sync::atomic::AtomicBool,
+    /// When set, [`delete`](SecretStore::delete) reports success and leaves the
+    /// item in place — the nastier shape, because the caller has no error to react
+    /// to. A real keychain can do this when the delete lands on a different item
+    /// than the read resolves to, or when another writer re-creates it. Lets a test
+    /// prove sign-out confirms destruction rather than trusting the return value.
+    deletes_lie: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -124,6 +130,13 @@ impl InMemoryStore {
     /// that refuses the removal.
     pub fn fail_deletes(&self) {
         self.deletes_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make every later `delete` on this store report success while leaving the
+    /// item readable, modelling a removal that silently did not take.
+    pub fn lie_about_deletes(&self) {
+        self.deletes_lie
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
@@ -145,6 +158,11 @@ impl SecretStore for InMemoryStore {
             // The item deliberately stays: a failed delete means the credential
             // survived, which is the state callers must not mistake for success.
             anyhow::bail!("keychain delete refused (test)");
+        }
+        if self.deletes_lie.load(std::sync::atomic::Ordering::SeqCst) {
+            // Success reported, item kept — the caller learns nothing from the
+            // return value and has to read back to find out.
+            return Ok(());
         }
         self.items.lock().unwrap().remove(account);
         Ok(())
@@ -213,6 +231,23 @@ mod tests {
             s.get("u1").unwrap().as_deref(),
             Some("secret"),
             "a refused delete leaves the credential in place"
+        );
+    }
+
+    /// The lying-store harness must report success while keeping the item, so a test
+    /// asserting "sign-out confirmed destruction rather than trusting the return
+    /// value" is asserting the real thing.
+    #[test]
+    fn a_lying_store_reports_success_and_keeps_the_item() {
+        let s = InMemoryStore::default();
+        s.set("u1", "secret").unwrap();
+        s.lie_about_deletes();
+
+        s.delete("u1").expect("the delete claims to have succeeded");
+        assert_eq!(
+            s.get("u1").unwrap().as_deref(),
+            Some("secret"),
+            "the credential is still readable — only a read-back can tell"
         );
     }
 

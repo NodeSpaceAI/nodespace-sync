@@ -181,21 +181,21 @@ impl SessionRegistrar {
         // written. `record` keeps the tenant in memory regardless, so a write failure
         // costs only the durability half — this run can still name it, exactly as an
         // in-process-only record would — and it is logged rather than propagated.
+        // `record` also owns the "an empty schema is a local-only database, ignore it"
+        // rule, so there is no second copy of it here.
         //
         // The guard is a statement temporary, so it is released before `active` is
         // locked below — the two are never held at once, and neither is held across an
         // `.await`. Keep it that way: binding this guard to a local would nest the
         // locks.
-        if !schema.is_empty() {
-            let recorded = self.tenant_ledger.lock().await.record(&schema);
-            if let Err(e) = recorded {
-                warn!(
-                    error = %e,
-                    tenant = %schema,
-                    "could not record this tenant durably; a sign-out in a LATER run may not \
-                     be able to name it once its database is unbound or unregistered"
-                );
-            }
+        let recorded = self.tenant_ledger.lock().await.record(&schema);
+        if let Err(e) = recorded {
+            warn!(
+                error = %e,
+                tenant = %schema,
+                "could not record this tenant durably; a sign-out in a LATER run may not \
+                 be able to name it once its database is unbound or unregistered"
+            );
         }
         let mut slot = self.active.lock().await;
         if let Some(prev) = slot.take() {
@@ -645,8 +645,15 @@ impl CloudSyncSvc {
                     load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await?;
                 // Reuse the shared signed-in token across tenants (the Supabase JWT
                 // is tenant-agnostic); if the store is empty, resume from this
-                // tenant's own keychain session so a switch after sign-out can still
-                // pick sync back up.
+                // tenant's own keychain session, so a switch made before this
+                // process has acquired a token — the first switch after a restart —
+                // picks sync up without a fresh sign-in.
+                //
+                // NOT after a sign-out. Sign-out destroys the persisted session of
+                // every tenant it can name, precisely so this read finds nothing:
+                // resuming a signed-out account here would re-authenticate it with no
+                // credential prompt (S6). The read is a restart convenience, and it
+                // is safe only for as long as sign-out's reach stays complete.
                 if self.token_store.current().await.is_none() {
                     if let Some(sess) = crate::auth::session::load(
                         &*self.secrets.store_for(&schema),
