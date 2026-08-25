@@ -400,6 +400,27 @@ When a mistake is caught during development or review, the fix MUST be recorded 
   The general rule: if a gate's presence depends on a step someone can skip, it will be
   skipped, and skipping it must be loud.
 
+- **Never mutate process-global state from code the test harness can reach.** `cargo test` runs
+  every test in one process on a thread pool, so anything process-wide — `umask(2)`,
+  environment variables, the current working directory — is shared by tests that know nothing
+  about each other. The UDS bind used to narrow the process umask to `0o177` around
+  `bind()`, and a test exercised that path under a deliberately permissive umask. Every
+  concurrent test that created a directory in that window got it back without its execute bit
+  (`0o777 & !0o177 == 0o600`), so unrelated tests failed on their own brand-new temp directory
+  with `Permission denied (os error 13)`. That single test made roughly one full-suite run in
+  three red — and since the pre-push gate is the only gate here, it blocked a third of
+  legitimate pushes. Reach for a mechanism scoped to the operation instead (here: an
+  owner-only containing directory, checked fail-closed), and treat "the failure is on a path
+  the failing test just created itself" as the signature of exactly this class of bug.
+
+- **A concurrency test must assert what the design guarantees, not what one scheduling order
+  happens to produce.** The N-concurrent-refresh test asserted that all ten callers return
+  `Refreshed`. The design only guarantees at most one network round-trip: a caller that reaches
+  its pre-lock due-check after the winner has already swapped the token store correctly returns
+  `Skipped`, and which callers land where is the scheduler's choice. Assert the real invariant
+  (one round-trip, every caller usable), and cover the interleaving-specific branch with a
+  separate test that forces the interleaving instead of racing for it.
+
 - **Implementors MUST NOT post duplicate "Review Feedback Addressed" comments.** A PR being in `CHANGES_REQUESTED` state does NOT mean work is needed — it means a reviewer at some point asked for changes. Work is only needed if the latest commit is newer than the latest `CHANGES_REQUESTED` review. When the PR is already addressed, the correct action is to re-request review via `gh api --method POST /repos/{owner}/{repo}/pulls/{n}/requested_reviewers` (GitHub's official signal) and **stop touching the PR** — no status comment, no re-run of `/address-review`. The implementor cron Priority 1 loop and `/address-review` Step 0 both enforce this.
 
 ## Implementation Checklist
