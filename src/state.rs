@@ -28,8 +28,16 @@
 //!   durability is unaffected — those never live in the table.
 //!
 //! See `cloud-sync.md § Sync State Persistence` and `§ Reconciliation Sweep`.
+//!
+//! ## Daemon-wide state
+//!
+//! [`SyncStateManager`] is scoped per `(user, database)` — a cursor describes one
+//! database. [`PersistedTenantLedger`] sits on a different axis: it is per *user*
+//! and spans every database, because the credential it tracks (the keychain item
+//! holding a tenant's rotating refresh token) is keyed by the user id and outlives
+//! any one database's registration. It reuses the same atomic-write machinery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -580,6 +588,156 @@ impl SyncStateManager {
     /// use [`get_node_state`](Self::get_node_state) for that.
     pub fn data(&self) -> &SyncStateData {
         &self.state
+    }
+}
+
+/// The on-disk shape of [`PersistedTenantLedger`].
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedTenantLedgerData {
+    /// Tenant schemas this daemon has started a cloud-sync session for. A
+    /// `BTreeSet` so the file is canonical (sorted, deduplicated) and two runs
+    /// that recorded the same tenants produce byte-identical content.
+    #[serde(default)]
+    tenant_schemas: BTreeSet<String>,
+}
+
+/// Durable, daemon-wide record of the tenant schemas this user's daemon has
+/// started a cloud-sync session for — i.e. the tenants whose OS-keychain item may
+/// hold a rotating refresh token.
+///
+/// # Why the live enumeration is not enough
+///
+/// A session persists its refresh token under its *own* tenant's keychain service,
+/// and sign-out has to destroy every one of them. Sign-out can otherwise only reach
+/// a tenant while something still **names** it: the boot config's schema, the set of
+/// sessions started in this process, the live session, or a registered database's
+/// bound-tenant mirror. Two ordinary, error-free user actions erase the last name —
+/// unbinding a database (which clears both the authoritative binding and the
+/// registry mirror) and dropping a database from the registry (which removes the
+/// entry while leaving the file, and its binding, on disk). After a restart the
+/// in-process set is empty too, so the tenant's credential survives sign-out and
+/// re-adding or re-binding that database silently resumes the signed-out account.
+///
+/// A database becoming un-nameable *is* the failure mode, so the fix cannot be a
+/// better enumeration of what is nameable. This ledger is the one name that does not
+/// disappear: written when a session starts, pruned only once that tenant's
+/// credential has actually been destroyed.
+///
+/// # Fail-open
+///
+/// Every failure mode leaves the ledger *smaller*, never blocking. A missing,
+/// unreadable, or corrupt file loads as an empty ledger, and a write error is
+/// returned for the caller to log rather than to abort on. The ledger only ever
+/// *adds* tenants to a sign-out that still runs its live enumeration, and no other
+/// decision consults it — so treating a ledger fault as a reason to refuse a
+/// sign-out or a session start would trade a credential-cleanup gap for a user who
+/// can neither sign out nor sync.
+///
+/// # Concurrency
+///
+/// One file per user id, rewritten whole under [`atomic_write`], and a daemon owns
+/// its user's databases exclusively — so the only writer is the single daemon
+/// process, and a crash mid-write leaves the previous content intact rather than a
+/// truncated file.
+pub struct PersistedTenantLedger {
+    /// Path of the atomic-write JSON file backing this ledger.
+    path: PathBuf,
+    /// The recorded tenant schemas, mirrored to `path` on every mutation.
+    schemas: BTreeSet<String>,
+}
+
+impl PersistedTenantLedger {
+    /// Load the ledger at `path`, or an empty one when it does not exist yet.
+    ///
+    /// Infallible by design (see the fail-open note on the type): an unreadable or
+    /// corrupt file is reported through `tracing` and yields an empty ledger, which
+    /// degrades sign-out to exactly the live enumeration it had before rather than
+    /// failing the call. The next mutation rewrites the file, so a corrupt ledger
+    /// heals itself.
+    pub fn load(path: PathBuf) -> Self {
+        let schemas = match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<PersistedTenantLedgerData>(&raw) {
+                Ok(data) => data.tenant_schemas,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "persisted-tenant ledger is corrupt — continuing with an empty one; \
+                         sign-out falls back to the tenants it can still name"
+                    );
+                    BTreeSet::new()
+                }
+            },
+            // Absent is the ordinary first-run state, not a fault.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "persisted-tenant ledger could not be read — continuing with an empty one"
+                );
+                BTreeSet::new()
+            }
+        };
+        Self { path, schemas }
+    }
+
+    /// The recorded tenant schemas.
+    pub fn schemas(&self) -> &BTreeSet<String> {
+        &self.schemas
+    }
+
+    /// Record that a cloud-sync session has started for `schema`, so a later
+    /// sign-out can destroy its keychain item even after nothing else names it.
+    ///
+    /// Recorded when the session *starts* rather than when a token is first
+    /// persisted: the write happens on a refresh task the caller does not observe,
+    /// and over-inclusion is free — deleting an absent keychain item is a no-op,
+    /// while under-inclusion is the bug this exists to prevent. An empty schema
+    /// (a local-only database) is ignored, and re-recording a known tenant does not
+    /// touch the disk.
+    ///
+    /// Returns the write error for the caller to log; a session must start whether
+    /// or not this file could be written.
+    pub fn record(&mut self, schema: &str) -> Result<(), anyhow::Error> {
+        if schema.is_empty() || !self.schemas.insert(schema.to_owned()) {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    /// Drop `schemas` from the ledger.
+    ///
+    /// Call it with exactly the tenants whose persisted session was **provably**
+    /// destroyed. A tenant whose delete failed still holds a live credential, so it
+    /// has to stay recorded for the next sign-out to retry — that is the whole
+    /// reason this takes an explicit list instead of clearing everything.
+    ///
+    /// Returns the write error for the caller to log. A failed prune is harmless:
+    /// the stale entry only costs a redundant delete of an already-absent item on
+    /// the next sign-out.
+    pub fn forget(&mut self, schemas: &[String]) -> Result<(), anyhow::Error> {
+        let before = self.schemas.len();
+        for schema in schemas {
+            self.schemas.remove(schema);
+        }
+        if self.schemas.len() == before {
+            return Ok(());
+        }
+        self.save()
+    }
+
+    /// Mirror the in-memory set to disk with the same atomic-write durability the
+    /// cursor metadata gets — a crash mid-write must never leave a truncated ledger,
+    /// since a half-written one would silently under-report tenants.
+    fn save(&self) -> Result<(), anyhow::Error> {
+        let data = PersistedTenantLedgerData {
+            tenant_schemas: self.schemas.clone(),
+        };
+        let json = serde_json::to_string_pretty(&data)
+            .context("failed to serialise the persisted-tenant ledger")?;
+        atomic_write(&self.path, json.as_bytes())
+            .with_context(|| format!("failed to write persisted-tenant ledger to {:?}", self.path))
     }
 }
 
@@ -1278,6 +1436,120 @@ mod tests {
     }
 
     // ── atomic write ─────────────────────────────────────────────────────────
+
+    // ── persisted-tenant ledger ───────────────────────────────────────────────
+
+    /// The ledger's whole purpose is to outlive the process: a tenant recorded by
+    /// one run must be readable by the next, because that is the run in which
+    /// nothing else can name it any more.
+    #[test]
+    fn recorded_tenants_survive_a_reload() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tenants.json");
+
+        let mut ledger = PersistedTenantLedger::load(path.clone());
+        assert!(ledger.schemas().is_empty(), "first run starts empty");
+        ledger.record("tenant_b").unwrap();
+        ledger.record("tenant_a").unwrap();
+        // Re-recording a known tenant is a no-op, not a duplicate.
+        ledger.record("tenant_a").unwrap();
+        // A local-only database carries no tenant — nothing to record.
+        ledger.record("").unwrap();
+
+        let reloaded = PersistedTenantLedger::load(path);
+        assert_eq!(
+            reloaded
+                .schemas()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["tenant_a", "tenant_b"],
+            "the next daemon run sees every tenant an earlier one started a session for"
+        );
+    }
+
+    /// Pruning is scoped to what was provably destroyed: a tenant whose keychain
+    /// delete failed still holds a live credential and must stay recorded, or the
+    /// next sign-out would have nothing left to retry against.
+    #[test]
+    fn forget_drops_only_the_named_tenants_and_persists() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tenants.json");
+
+        let mut ledger = PersistedTenantLedger::load(path.clone());
+        for schema in ["tenant_a", "tenant_b", "tenant_c"] {
+            ledger.record(schema).unwrap();
+        }
+
+        ledger
+            .forget(&["tenant_a".to_string(), "tenant_c".to_string()])
+            .unwrap();
+        // Forgetting an unrecorded tenant is a no-op, not an error.
+        ledger.forget(&["tenant_never_seen".to_string()]).unwrap();
+
+        let reloaded = PersistedTenantLedger::load(path);
+        assert_eq!(
+            reloaded
+                .schemas()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["tenant_b"],
+            "the tenant that was not cleared stays recorded across the restart"
+        );
+    }
+
+    /// FAIL-OPEN: a corrupt or unreadable ledger must degrade to an empty one, never
+    /// to an error. Sign-out and session start both consult it, and neither may be
+    /// blocked by a damaged bookkeeping file — that would trade a credential-cleanup
+    /// gap for a user who can neither sign out nor sync. The next write heals it.
+    #[test]
+    fn a_corrupt_ledger_loads_empty_and_heals_on_the_next_write() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tenants.json");
+        std::fs::write(&path, b"}{ not json").unwrap();
+
+        let mut ledger = PersistedTenantLedger::load(path.clone());
+        assert!(
+            ledger.schemas().is_empty(),
+            "a corrupt ledger reads as empty rather than failing the caller"
+        );
+
+        ledger.record("tenant_a").expect("recording still works");
+        assert_eq!(
+            PersistedTenantLedger::load(path)
+                .schemas()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["tenant_a"],
+            "the corrupt file is replaced, not appended to"
+        );
+    }
+
+    /// FAIL-OPEN, write half: an unwritable ledger surfaces the error to the caller
+    /// (which logs and continues) instead of panicking, and the in-memory set still
+    /// carries the tenant for the rest of this process's life.
+    #[test]
+    fn an_unwritable_ledger_reports_the_error_without_losing_the_in_memory_record() {
+        let dir = tempdir().unwrap();
+        // No such directory → the atomic write cannot even create its temp file.
+        let path = dir.path().join("missing-dir").join("tenants.json");
+
+        let mut ledger = PersistedTenantLedger::load(path);
+        assert!(
+            ledger.schemas().is_empty(),
+            "an absent ledger is the ordinary first-run state"
+        );
+        assert!(
+            ledger.record("tenant_a").is_err(),
+            "the write failure is reported, not swallowed"
+        );
+        assert!(
+            ledger.schemas().contains("tenant_a"),
+            "this process still knows the tenant even though the file could not be written"
+        );
+    }
 
     #[test]
     fn atomic_write_leaves_no_temp_file_on_success() {

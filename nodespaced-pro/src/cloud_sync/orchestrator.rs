@@ -197,7 +197,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     // costs a wasted retry next boot (the token is already dead at the
                     // IdP), so log and carry on.
                     if let Err(e) = crate::auth::session::clear(
-                        &crate::auth::keychain::KeychainStore::new(&config.schema),
+                        &*handles.secrets.store_for(&config.schema),
                         &config.user_id,
                     ) {
                         warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
@@ -2076,7 +2076,11 @@ mod tests {
     /// cancelled by the second; the second's token stays live.
     #[tokio::test]
     async fn session_registrar_begin_cancels_the_previous_session() {
-        let registrar = super::super::SessionRegistrar::for_test(CancellationToken::new());
+        let dir = tempfile::tempdir().unwrap();
+        let registrar = super::super::SessionRegistrar::for_test(
+            CancellationToken::new(),
+            dir.path().join("tenants.json"),
+        );
         let first = registrar.begin("db-a".into(), "tenant_a".into()).await;
         assert!(!first.is_cancelled(), "first session starts live");
         let second = registrar.begin("db-b".into(), "tenant_b".into()).await;
@@ -2795,6 +2799,7 @@ mod tests {
         });
         let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
         let handles = OrchestratorHandles {
+            secrets: Arc::new(crate::auth::keychain::InMemoryStoreFactory::default()),
             token_store: TokenStore::new(),
             auth_state_tx,
             last_worker_url: Arc::new(Mutex::new(None)),
