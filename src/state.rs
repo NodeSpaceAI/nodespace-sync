@@ -196,7 +196,7 @@ pub struct SyncStateManager {
 /// a live apply that failed. Each carries its own generation, and a release only
 /// ever clears the exact freeze state the cycle observed at its start — which is
 /// what stops one trigger's release from silently clearing another's hold.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct FreezeSnapshot {
     /// Generation of the pull gap this cycle may close. `None` when no gap is open,
     /// and also when the subscription was **not** covering at capture time: this
@@ -425,16 +425,37 @@ impl SyncStateManager {
     /// Tracking the LOWEST failure is sufficient: a replay from below it re-fetches
     /// every later failure in the same pass.
     ///
-    /// Returns the new floor generation. It is bumped on every call, even when the
-    /// floor does not move, so a catch-up already in flight — whose replay snapshot
-    /// may predate this row's commit — cannot clear it.
-    pub fn record_failed_live_apply(&mut self, seq: u64) -> u64 {
+    /// Returns the new floor generation, or `None` when `seq` is at or below the
+    /// cursor and no floor was armed.
+    ///
+    /// The generation is bumped on every call that arms, even when the floor does not
+    /// move, so a catch-up already in flight — whose replay snapshot may predate this
+    /// row's commit — cannot clear it.
+    ///
+    /// **A row at or below the cursor is refused.** `sync_seq` is assigned when a
+    /// cloud row is written, not when its transaction commits, so a lower seq can be
+    /// broadcast after a higher one — and a concurrent catch-up replay advances the
+    /// cursor independently of this path. A floor at or below the cursor would be
+    /// worse than useless in both cases: the replay window is `sync_seq > cursor`, so
+    /// it would never contain that row, while the clamp would pin the live cursor
+    /// below where it already sits and freeze it for the rest of the session — a
+    /// wedge, plus a catch-up that clears the floor and reports success over a row it
+    /// never fetched. Refusing keeps the invariant the floor rests on: an armed floor
+    /// is always strictly above the cursor, so the next replay's window contains it.
+    pub fn record_failed_live_apply(&mut self, seq: u64) -> Option<u64> {
+        if self
+            .state
+            .last_sync_cursor
+            .is_some_and(|cursor| seq <= cursor)
+        {
+            return None;
+        }
         self.failed_live_apply_generation += 1;
         self.failed_live_apply_floor = Some(match self.failed_live_apply_floor {
             Some(floor) => floor.min(seq),
             None => seq,
         });
-        self.failed_live_apply_generation
+        Some(self.failed_live_apply_generation)
     }
 
     /// The lowest live `sync_seq` that failed to apply since the last catch-up
@@ -1204,7 +1225,7 @@ mod tests {
 
         // Node A at seq 200 is delivered and its apply fails (a transient local DB
         // error, a conflict path returning `Err`).
-        mgr.record_failed_live_apply(200);
+        assert!(mgr.record_failed_live_apply(200).is_some());
 
         // Node B at seq 202 is delivered next and applies fine.
         assert!(
@@ -1219,7 +1240,7 @@ mod tests {
 
         // A second, HIGHER failure does not raise the floor — the lowest one governs,
         // because a replay from below it re-fetches every later failure in one pass.
-        mgr.record_failed_live_apply(205);
+        assert!(mgr.record_failed_live_apply(205).is_some());
         assert_eq!(mgr.failed_live_apply_floor(), Some(200));
 
         // The catch-up replayed from 199, so both 200 and 205 landed; it releases.
@@ -1233,6 +1254,53 @@ mod tests {
         assert_eq!(mgr.last_sync_cursor(), Some(210));
     }
 
+    /// A failure at or below the cursor arms nothing.
+    ///
+    /// `sync_seq` is assigned when a cloud row is WRITTEN, not when its transaction
+    /// commits, so a lower seq can be broadcast after a higher one; a concurrent
+    /// catch-up replay also advances the cursor on its own. Either way a floor at or
+    /// below the cursor would be doubly wrong: the replay window is
+    /// `sync_seq > cursor`, so no catch-up would ever fetch that row — yet the clamp
+    /// would pin the live cursor below where it already sits and never let it move
+    /// again, and the next catch-up would clear the floor and report success over a
+    /// row it never touched. Refusing keeps the invariant the floor rests on.
+    #[test]
+    fn a_failure_at_or_below_the_cursor_arms_nothing() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.mark_subscription_covering();
+        mgr.set_sync_cursor(300);
+
+        // A row at seq 200 is delivered late (its transaction took the `sync_seq` at
+        // write time but committed after 300's) and its apply fails.
+        assert_eq!(
+            mgr.record_failed_live_apply(200),
+            None,
+            "a row below the cursor is past any replay window — nothing to hold it for"
+        );
+        assert_eq!(mgr.failed_live_apply_floor(), None);
+        assert_eq!(
+            mgr.record_failed_live_apply(300),
+            None,
+            "and a row exactly AT the cursor is equally out of reach"
+        );
+
+        // The cursor is not wedged: it still advances, as it would have before the
+        // failure — pinning it at 199 would freeze it for the whole session and buy
+        // nothing, since no replay can reach seq 200 either way.
+        assert!(mgr.advance_live_cursor(400));
+        assert_eq!(mgr.last_sync_cursor(), Some(400));
+
+        // And a catch-up finds no floor to clear, so it cannot report success over a
+        // row it never fetched.
+        let freezes = mgr.capture_freezes();
+        assert!(!mgr.release_freezes(freezes).floor_cleared);
+
+        // A failure ABOVE the cursor still arms normally.
+        assert!(mgr.record_failed_live_apply(500).is_some());
+        assert_eq!(mgr.failed_live_apply_floor(), Some(500));
+    }
+
     /// A failure recorded while a catch-up is mid-flight must NOT be cleared by that
     /// catch-up: its replay snapshot may have been taken before that row was even
     /// committed. The generation is bumped on EVERY failure — not only one that
@@ -1243,12 +1311,12 @@ mod tests {
         let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
         mgr.mark_subscription_covering();
         mgr.set_sync_cursor(99);
-        mgr.record_failed_live_apply(200);
+        assert!(mgr.record_failed_live_apply(200).is_some());
 
         let in_flight = mgr.capture_freezes();
         // A second row fails while that cycle is still running. It does not lower the
         // floor…
-        mgr.record_failed_live_apply(300);
+        assert!(mgr.record_failed_live_apply(300).is_some());
         assert_eq!(mgr.failed_live_apply_floor(), Some(200));
         // …but it must still keep the cycle from clearing it.
         assert!(
@@ -1332,7 +1400,7 @@ mod tests {
         mgr.set_sync_cursor(99);
 
         // Both holds armed: a live apply failed at 200, then the socket dropped.
-        mgr.record_failed_live_apply(200);
+        assert!(mgr.record_failed_live_apply(200).is_some());
         let gap = mgr.open_pull_gap();
 
         // A cycle that runs INSIDE the outage replays the failed row (it is below the
@@ -1366,7 +1434,7 @@ mod tests {
         // flight. That cycle captured no floor at all, so its release cannot clear the
         // one that appeared behind its back.
         let in_flight = mgr.capture_freezes();
-        mgr.record_failed_live_apply(500);
+        assert!(mgr.record_failed_live_apply(500).is_some());
         assert!(
             !mgr.release_freezes(in_flight).floor_cleared,
             "a failure the cycle never replayed must survive it"

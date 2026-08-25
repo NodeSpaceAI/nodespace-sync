@@ -176,6 +176,7 @@ impl ApplySupabase for DaemonApply {
         let sync_state = self.sync_state.clone();
         let pending_edges = self.pending_edges.clone();
         let order_cache = self.order_cache.clone();
+        let gap_catch_up = self.gap_catch_up.clone();
         Box::pin(async move {
             // Steady-state apply: log-and-continue on failure rather than tearing
             // down the long-running subscription.
@@ -202,12 +203,32 @@ impl ApplySupabase for DaemonApply {
                 // is retried from its own pending-edge queue), so `None` here is a
                 // change no cursor tracks.
                 if let Some(s) = seq {
-                    let generation = sync_state.lock().await.record_failed_live_apply(s);
-                    warn!(
-                        sync_seq = s,
-                        generation,
-                        "pull: live apply failed — holding the node cursor below it until a catch-up replays it"
-                    );
+                    match sync_state.lock().await.record_failed_live_apply(s) {
+                        Some(generation) => {
+                            warn!(
+                                sync_seq = s,
+                                generation,
+                                "pull: live apply failed — holding the node cursor below it until a catch-up replays it"
+                            );
+                            // And ask for that catch-up. Without this the hold has no
+                            // release: nothing else here raises the signal, so on a
+                            // healthy socket the cursor would stay clamped — and the
+                            // row unreplayed — until the next resubscription, which
+                            // on a stable connection is the hourly token rotation.
+                            gap_catch_up.notify_one();
+                        }
+                        // Refused because the row is already at or below the cursor,
+                        // so no `sync_seq > cursor` replay can reach it. That is
+                        // either benign (a concurrent catch-up already applied it and
+                        // moved the cursor past) or a row stranded by a `sync_seq`
+                        // assigned before an earlier-committing transaction's — a
+                        // pre-existing property of the cursor, not something a floor
+                        // here can repair.
+                        None => warn!(
+                            sync_seq = s,
+                            "pull: live apply failed at or below the node cursor — no replay window covers it"
+                        ),
+                    }
                 }
                 return Ok(None);
             };
@@ -1860,6 +1881,14 @@ mod tests {
             Some(199),
             "the cursor must NOT jump to 202 — that would strand A's seq 200 below it forever"
         );
+
+        // And the catch-up that replays A has been requested. Without it the hold has
+        // no release on a socket that never drops: the cursor would stay clamped, and
+        // A unreplayed, until the next resubscription — the hourly token rotation on a
+        // stable connection.
+        tokio::time::timeout(Duration::from_secs(1), apply.gap_catch_up.notified())
+            .await
+            .expect("a failed live apply must request a catch-up to replay it");
     }
 
     /// The hold is scoped to the unreplayed failure, not to the rest of the session:
