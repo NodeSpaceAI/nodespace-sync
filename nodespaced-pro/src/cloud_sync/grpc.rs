@@ -228,6 +228,14 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 })
                 .await;
             *handles.last_worker_url.lock().await = Some(worker_url.clone());
+            // Record the session BEFORE persisting it. `begin` is what puts this
+            // tenant within sign-out's reach, and `persist_session` is what writes the
+            // credential — doing them the other way round would leave a window in
+            // which a keychain item exists that nothing has named. Harmless today,
+            // because this path's schema is the boot config's and sign-out enumerates
+            // that unconditionally; not harmless the moment interactive sign-in learns
+            // to target a switched database, which the comment above anticipates.
+            let child = registrar.begin(default_db, config.schema.clone()).await;
             // Persist so a daemon restart resumes without re-signing-in.
             handles.persist_session(&config.user_id).await;
             let _ = handles
@@ -239,7 +247,6 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 detail: "orchestrator: connecting to Supabase".into(),
                 ..Default::default()
             });
-            let child = registrar.begin(default_db, config.schema.clone()).await;
             spawn_orchestrator(handles, node_service, config, status_tx, child);
         });
 
@@ -783,8 +790,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // Wipe the persisted refresh token from EVERY tenant-scoped OS keychain this
         // daemon could have written one to, so neither a restart nor a database
         // switch can silently resume this session (S6).
-        self.do_sign_out(&crate::auth::keychain::KeychainStoreFactory)
-            .await;
+        self.do_sign_out().await;
         Ok(Response::new(SignOutResponse {}))
     }
 
@@ -884,35 +890,35 @@ impl CloudSyncSvc {
     /// user just signed out of, with no credential prompt.
     ///
     /// Sources, because no single one is sufficient:
+    /// - the **tenant ledger** — every tenant this daemon has started a session for,
+    ///   in this process and in every earlier one. It covers a database that was
+    ///   switched away from (which the live session no longer names), a session from
+    ///   an earlier run (which this process has no memory of), and — because it is
+    ///   file-backed and pruned only on a successful wipe — a database that has since
+    ///   been unbound or dropped from the registry, which nothing else can name at
+    ///   all;
     /// - the boot config's tenant — the session an interactive sign-in or a boot
     ///   resume runs under, and the daemon's fallback when nothing is active;
-    /// - every session this process has started (`session_schemas`) — covers a
-    ///   database that was switched away from, which neither the live session nor
-    ///   necessarily the registry names;
-    /// - every registered database's bound tenant — covers sessions written by
-    ///   *earlier* runs of the daemon, which this process has no memory of;
+    /// - every registered database's bound tenant — covers a database bound by an
+    ///   earlier run whose session this daemon has never started, so no `begin` ever
+    ///   recorded it;
     /// - the live session's tenant. Deliberately redundant: today its only writer
-    ///   with a non-empty schema is `SessionRegistrar::begin`, which already
-    ///   records into `session_schemas`. It is read anyway so that a future path
-    ///   which sets the active session without going through the registrar cannot
-    ///   quietly drop a tenant out of sign-out's reach. One extra mutex acquisition
-    ///   on a rare RPC.
+    ///   with a non-empty schema is `SessionRegistrar::begin`, which already records
+    ///   into the ledger. It is read anyway so that a future path which sets the
+    ///   active session without going through the registrar cannot quietly drop a
+    ///   tenant out of sign-out's reach. One extra mutex acquisition on a rare RPC.
+    ///
+    /// The sources overlap heavily; the union is taken because each covers a case the
+    /// others structurally cannot, and over-inclusion is free — deleting an absent
+    /// keychain item is a documented no-op.
     ///
     /// Bindings come from the registry mirror rather than from opening each
     /// database: the mirror exists precisely so a database's bound tenant can be
     /// named *before* it is opened (ADR-053), and opening is not something sign-out
     /// may do — a registry entry whose file is missing would be materialized as a
     /// fresh empty database by the open.
-    ///
-    /// **Known gap.** A tenant is reachable here only while something still names
-    /// it. Unbinding a database, or removing it from the registry (which leaves the
-    /// database file — and its binding — on disk), erases the last name; after a
-    /// restart, `session_schemas` is empty too, so that tenant's keychain item
-    /// survives a sign-out and re-adding the database can resume from it. Closing
-    /// that needs a record of persisted tenants which outlives the process, or a
-    /// keychain wipe at unbind/remove time — tracked separately.
     async fn persisted_session_schemas(&self) -> Vec<String> {
-        let mut schemas: BTreeSet<String> = self.session_schemas.lock().await.clone();
+        let mut schemas: BTreeSet<String> = self.tenant_ledger.lock().await.schemas().clone();
         schemas.insert(self.config.schema.clone());
         if let Some(active) = self.active.lock().await.as_ref() {
             schemas.insert(active.schema.clone());
@@ -928,13 +934,15 @@ impl CloudSyncSvc {
         schemas.into_iter().filter(|s| !s.is_empty()).collect()
     }
 
-    /// Sign-out core (S6), with the secret-store factory injected so tests exercise
-    /// it against in-memory stores instead of the real OS keychain. Drops the
-    /// in-memory token (→ the loop's Step 1 requires a fresh sign-in), clears the
-    /// persisted refresh token of every tenant [`Self::persisted_session_schemas`]
-    /// can name, clears the surfaced identity, signals the live connection to tear
-    /// down, and reflects AUTH_REQUIRED immediately.
-    pub(super) async fn do_sign_out(&self, stores: &dyn crate::auth::keychain::SecretStoreFactory) {
+    /// Sign-out core (S6). Drops the in-memory token (→ the loop's Step 1 requires a
+    /// fresh sign-in), clears the persisted refresh token of every tenant
+    /// [`Self::persisted_session_schemas`] can name, clears the surfaced identity,
+    /// signals the live connection to tear down, and reflects AUTH_REQUIRED
+    /// immediately.
+    ///
+    /// Secret stores come from the service's injected factory, so a test drives the
+    /// whole thing against in-memory stores instead of the real OS keychain.
+    pub(super) async fn do_sign_out(&self) {
         // User-initiated revoke (S-06): BEFORE wiping local state, best-effort tell
         // the IdP to invalidate this session's refresh token so a token captured
         // before sign-out (keychain read, memory dump) can't keep minting access
@@ -960,16 +968,56 @@ impl CloudSyncSvc {
         // token, and the switch path resumes from it. A failed delete is logged and
         // the sweep continues — one unreachable tenant must not strand the others,
         // but it must not pass silently either: it means a live credential survived.
+        let mut destroyed: Vec<String> = Vec::new();
         for schema in self.persisted_session_schemas().await {
-            if let Err(e) =
-                crate::auth::session::clear(&*stores.store_for(&schema), &self.config.user_id)
-            {
+            let store = self.secrets.store_for(&schema);
+            if let Err(e) = crate::auth::session::clear(&*store, &self.config.user_id) {
                 error!(
                     error = %e,
                     tenant = %schema,
                     "SignOut: could not delete this tenant's persisted session — a refresh \
                      token may still be resumable for it"
                 );
+                continue;
+            }
+            // Confirm by reading back, rather than trusting that the delete returned
+            // `Ok`. Only a store that reports the item ABSENT proves the credential is
+            // gone; a read that errors, or that still finds the item, leaves the tenant
+            // recorded so the next sign-out retries it. This is the difference between
+            // "we asked" and "it is gone", and only the second may drop a name.
+            match store.get(&self.config.user_id) {
+                Ok(None) => destroyed.push(schema),
+                Ok(Some(_)) => error!(
+                    tenant = %schema,
+                    "SignOut: this tenant's persisted session survived a delete that \
+                     reported success — a refresh token may still be resumable for it"
+                ),
+                Err(e) => warn!(
+                    error = %e,
+                    tenant = %schema,
+                    "SignOut: could not confirm this tenant's persisted session was \
+                     destroyed; keeping it recorded so the next sign-out retries it"
+                ),
+            }
+        }
+        // Prune the ledger down to the tenants whose credential is provably gone. One
+        // whose delete failed — or could not be confirmed — still holds a live
+        // credential, so it stays recorded and the next sign-out retries it.
+        //
+        // Best-effort in both directions: a failed prune only costs a redundant delete
+        // of an absent item later, and must never fail the sign-out.
+        //
+        // This does not make the prune safe against a concurrent `ActivateDatabase`.
+        // That path can read a tenant's item, seed the token bus, and start an
+        // orchestrator that re-persists the credential after this loop has passed the
+        // tenant — leaving it live and unnamed. The window belongs to sign-out and
+        // activate not being serialised against each other, which already lets the
+        // switch resume a signed-out account outright; it is tracked separately, and
+        // the fix is to serialise the two rather than to complicate this prune.
+        {
+            let pruned = self.tenant_ledger.lock().await.forget(&destroyed);
+            if let Err(e) = pruned {
+                warn!(error = %e, "SignOut: pruning the persisted-tenant ledger failed");
             }
         }
         // Clear the local identity binding too (S1 invariant 3): a complete
@@ -997,11 +1045,38 @@ impl CloudSyncSvc {
             detail: "signed out".into(),
             ..Default::default()
         });
-        // Reflect signed-out on the active database's DatabaseSettingsNode so the
+        // Reflect signed-out on the ACTIVE database's DatabaseSettingsNode so the
         // Pro-sync UI variant leaves `connected`. `sync_enabled` stays true (the user
         // opted in; they're just signed out), so the variant becomes `sign-in`.
-        if let Err(e) = self.node_service.set_auth_status("local").await {
-            warn!(error = %e, "SignOut: reflecting auth_status=local failed");
+        //
+        // It has to be the active database, not `self.node_service` (the boot one):
+        // under ADR-053 single-active sync the orchestrator writes `connected` on the
+        // database ITS session runs against, so after a switch the boot database was
+        // never `connected` while the switched one is — reverting the boot one would
+        // leave the switched database's Collaboration surface unlocked for a session
+        // that no longer exists. `deactivate` already covers every database switched
+        // AWAY from; the one active at this moment is the gap.
+        //
+        // A resolve failure is logged rather than propagated: sign-out has already
+        // destroyed the credentials by this point and must report success, and the
+        // stale flag is corrected by the next activate/deactivate.
+        //
+        // Note the asymmetry it introduces: where the old code always reverted the
+        // boot database, this reverts nothing if the active database cannot be
+        // resolved — reachable, since removing a database from the registry does not
+        // clear the active-session slot. Falling back to the boot database would
+        // contradict `active_node_service`'s contract (never silently mutate a
+        // database other than the one asked for) and would buy nothing: a switch away
+        // from the boot database already reverted it through `deactivate`.
+        match self.active_node_service().await {
+            Ok(ns) => {
+                if let Err(e) = ns.set_auth_status("local").await {
+                    warn!(error = %e, "SignOut: reflecting auth_status=local failed");
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "SignOut: could not resolve the active database to reflect auth_status=local")
+            }
         }
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
     }
@@ -1109,7 +1184,7 @@ mod tests {
     use crate::auth::TokenEntry;
     use chrono::Duration as ChronoDuration;
     use nodespace_core::NodeService;
-    use nodespace_sync::state::SyncStateManager;
+    use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager};
     use std::sync::Arc;
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
@@ -1248,9 +1323,13 @@ mod tests {
         (manager, default_id.to_string())
     }
 
-    /// Build a `CloudSyncSvc` over a fresh temp SQLite DB. Returns the temp
-    /// dir too so the DB outlives the service.
+    /// Build a `CloudSyncSvc` over a fresh temp SQLite DB, with in-memory secret
+    /// stores and a tenant ledger inside `dir` so nothing touches the real keychain
+    /// or the real `~/.nodespace`. Returns the temp dir too so both outlive the
+    /// service — and so a test can "restart" the daemon over the same state via
+    /// [`restart_svc`].
     async fn make_test_svc() -> (CloudSyncSvc, tempfile::TempDir) {
+        use crate::auth::keychain::InMemoryStoreFactory;
         use nodespace_core::SqliteStore;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1268,15 +1347,55 @@ mod tests {
         );
         let (manager, default_id) = test_manager(dir.path()).await;
         let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let ledger = PersistedTenantLedger::load(dir.path().join("tenants.json"));
         let svc = CloudSyncSvc::new(
             make_test_config(),
             ns,
             manager,
             default_id,
             Arc::new(Mutex::new(sync_state)),
+            Arc::new(Mutex::new(ledger)),
             CancellationToken::new(),
-        );
+        )
+        .with_secret_stores(Arc::new(InMemoryStoreFactory::default()));
         (svc, dir)
+    }
+
+    /// The next daemon run over the same machine state: the same registry, the same
+    /// secret stores (an OS keychain survives a restart) and the same on-disk tenant
+    /// ledger — but a brand-new service, so its in-memory ledger is whatever the file
+    /// holds and its active-session slot starts empty.
+    ///
+    /// This is the state the reported failures are reached from, and the only way to
+    /// exercise a durable record honestly: clearing an in-process set by hand would be
+    /// asserting against a model of a restart rather than a restart.
+    ///
+    /// It does not stop `prev`'s orchestrators — they run on `prev`'s own cancel
+    /// token, which a real restart would have taken down with the process. Every
+    /// caller here reaches a quiesced `prev` first, by deactivating or by unbinding
+    /// (which deactivates), and the assertion below holds them to it.
+    async fn restart_svc(prev: &CloudSyncSvc, dir: &std::path::Path) -> CloudSyncSvc {
+        assert!(
+            prev.active
+                .lock()
+                .await
+                .as_ref()
+                .is_none_or(|s| s.cancel.is_none()),
+            "restart_svc models a process restart: quiesce the previous service first, \
+             or its orchestrator keeps running alongside the new one"
+        );
+        let sync_state = SyncStateManager::load(dir.join("state.json")).unwrap();
+        let ledger = PersistedTenantLedger::load(dir.join("tenants.json"));
+        CloudSyncSvc::new(
+            prev.config.clone(),
+            prev.node_service.clone(),
+            prev.manager.clone(),
+            prev.default_db_id.clone(),
+            Arc::new(Mutex::new(sync_state)),
+            Arc::new(Mutex::new(ledger)),
+            CancellationToken::new(),
+        )
+        .with_secret_stores(prev.secrets.clone())
     }
 
     /// Sign-out wipes the keychain item. A live session persists the
@@ -1285,19 +1404,16 @@ mod tests {
     /// lingers for a restart to silently resume.
     #[tokio::test]
     async fn sign_out_wipes_persisted_keychain_item() {
-        use crate::auth::keychain::{InMemoryStoreFactory, SecretStore};
-
         let (svc, _dir) = make_test_svc().await;
 
-        let stores = InMemoryStoreFactory::default();
-        let boot = stores.store(&svc.config.schema);
+        let boot = svc.secrets.store_for(&svc.config.schema);
         crate::auth::session::save(&*boot, &svc.config.user_id, "rt", "http://w").unwrap();
         assert!(
             boot.get(&svc.config.user_id).unwrap().is_some(),
             "precondition: refresh token persisted"
         );
 
-        svc.do_sign_out(&stores).await;
+        svc.do_sign_out().await;
 
         assert!(
             boot.get(&svc.config.user_id).unwrap().is_none(),
@@ -1320,8 +1436,6 @@ mod tests {
     /// session no longer names, so only the registry enumeration can reach it).
     #[tokio::test]
     async fn sign_out_wipes_every_registered_databases_keychain_session() {
-        use crate::auth::keychain::{InMemoryStoreFactory, SecretStore};
-
         let (svc, dir) = make_test_svc().await;
 
         // Two more databases, each bound to its own tenant. `bind_tenant` activates
@@ -1344,17 +1458,16 @@ mod tests {
 
         // All three tenants hold a persisted session: the boot one from the original
         // sign-in, B's and C's from the rotations their sessions persisted.
-        let stores = InMemoryStoreFactory::default();
         let seeded: Vec<_> = [svc.config.schema.as_str(), "tenant_b", "tenant_c"]
             .into_iter()
             .map(|schema| {
-                let store = stores.store(schema);
+                let store = svc.secrets.store_for(schema);
                 crate::auth::session::save(&*store, &svc.config.user_id, "rt", "http://w").unwrap();
                 (schema.to_string(), store)
             })
             .collect();
 
-        svc.do_sign_out(&stores).await;
+        svc.do_sign_out().await;
 
         for (schema, store) in &seeded {
             assert!(
@@ -1367,19 +1480,17 @@ mod tests {
         svc.deactivate().await; // stop the parked orchestrator task
     }
 
-    /// The registry-mirror leg carries the case an in-process record can never
-    /// reach: a session persisted by an *earlier run* of the daemon. This process
-    /// has no memory of it — `session_schemas` is empty after a restart — and it is
-    /// not the live session either, so the registry is the only thing that still
-    /// names its tenant.
+    /// The registry-mirror leg carries the one case the tenant ledger cannot: a
+    /// database that is *bound* but whose session no run of this daemon has ever
+    /// started, so no `begin` ever recorded it. It is not the live session either,
+    /// which leaves the registry as the only thing naming its tenant.
     ///
-    /// Modelled by mirroring a binding WITHOUT activating it, which is what a fresh
-    /// daemon sees on boot for a database some previous run had synced. This is the
-    /// "restart plus a switch" half of the reported failure.
+    /// Modelled by mirroring a binding WITHOUT activating it — what a fresh daemon
+    /// sees on boot for a database bound elsewhere, or bound and then never switched
+    /// into. A session started by an earlier *run* is a different case, and belongs
+    /// to the ledger rather than here.
     #[tokio::test]
     async fn sign_out_wipes_a_tenant_only_the_registry_still_names() {
-        use crate::auth::keychain::{InMemoryStoreFactory, SecretStore};
-
         let (svc, dir) = make_test_svc().await;
         let entry = svc
             .manager
@@ -1395,21 +1506,21 @@ mod tests {
             .await
             .unwrap();
 
-        // No session was ever started for it in THIS process, and it is not active.
+        // No session was ever started for it by this daemon, and it is not active —
+        // the registry mirror is the only thing that names its tenant.
         assert!(
-            svc.session_schemas.lock().await.is_empty(),
-            "precondition: nothing recorded in-process"
+            svc.tenant_ledger.lock().await.schemas().is_empty(),
+            "precondition: no session recorded, this run or any earlier one"
         );
         assert!(
             svc.active.lock().await.is_none(),
             "precondition: no live session"
         );
 
-        let stores = InMemoryStoreFactory::default();
-        let prior = stores.store("tenant_prior");
+        let prior = svc.secrets.store_for("tenant_prior");
         crate::auth::session::save(&*prior, &svc.config.user_id, "rt", "http://w").unwrap();
 
-        svc.do_sign_out(&stores).await;
+        svc.do_sign_out().await;
 
         assert!(
             prior.get(&svc.config.user_id).unwrap().is_none(),
@@ -1422,13 +1533,12 @@ mod tests {
     /// could have been persisted under: a database whose node is bound but whose
     /// mirror was never written (a bind whose mirror write failed) still starts a
     /// session when activated, because `activate` reads the authoritative binding.
-    /// Sign-out must reach that tenant too — so it also clears every tenant this
-    /// process has actually started a session for, including one it has since
-    /// switched away from.
+    /// Sign-out must reach that tenant too — so it also clears every tenant the
+    /// ledger records a session for, including one this run has since switched away
+    /// from. Pins the ledger leg within a single process; the restart tests below
+    /// pin its durability.
     #[tokio::test]
     async fn sign_out_wipes_a_session_tenant_the_registry_mirror_never_recorded() {
-        use crate::auth::keychain::{InMemoryStoreFactory, SecretStore};
-
         let (svc, dir) = make_test_svc().await;
         let entry = svc
             .manager
@@ -1463,17 +1573,378 @@ mod tests {
         // Switch away, so the live session no longer names it either.
         svc.deactivate().await;
 
-        let stores = InMemoryStoreFactory::default();
-        let orphan = stores.store("tenant_unmirrored");
+        let orphan = svc.secrets.store_for("tenant_unmirrored");
         crate::auth::session::save(&*orphan, &svc.config.user_id, "rt", "http://w").unwrap();
 
-        svc.do_sign_out(&stores).await;
+        svc.do_sign_out().await;
 
         assert!(
             orphan.get(&svc.config.user_id).unwrap().is_none(),
             "a tenant this daemon started a session for must be cleared even when no \
              registry entry and no live session names it"
         );
+    }
+
+    /// Security regression (UI state): sign-out must revert `auth_status` on the
+    /// database whose session is actually live, not unconditionally on the boot one.
+    ///
+    /// Under ADR-053 single-active sync the orchestrator writes `connected` on the
+    /// `DatabaseSettingsNode` of the database ITS session runs against. After a
+    /// switch that is the switched database — so reverting the boot database (which
+    /// was never `connected`) leaves the switched one advertising a session that no
+    /// longer exists, and the Pro-sync UI variant machine keeps its
+    /// Collaboration/admin surface unlocked.
+    #[tokio::test]
+    async fn sign_out_reverts_auth_status_on_the_database_that_is_actually_active() {
+        let (svc, dir) = make_test_svc().await;
+
+        let entry = svc
+            .manager
+            .create("Switched".into(), Some(dir.path().join("switched.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.active_or_default_db_id().await,
+            entry.id.to_string(),
+            "precondition: the switched database owns the live session"
+        );
+
+        // What a connected session leaves behind on the database it syncs.
+        let switched_ns = svc
+            .manager
+            .get_or_open(&entry.id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        switched_ns.set_auth_status("connected").await.unwrap();
+
+        svc.do_sign_out().await;
+
+        assert_eq!(
+            switched_ns.get_auth_status().await.unwrap(),
+            "local",
+            "sign-out left the ACTIVE database showing connected — the Pro-sync UI keeps \
+             the Collaboration surface unlocked for a session that no longer exists"
+        );
+
+        svc.deactivate().await; // stop the parked orchestrator task
+    }
+
+    /// SECURITY (durable record): unbinding a database erases the *last* name of its
+    /// tenant. `bind_tenant` with an empty schema clears both the authoritative node
+    /// binding and the registry mirror, and after a restart the in-process record of
+    /// started sessions is empty too — so a live "enumerate what is nameable right
+    /// now" sweep cannot reach that tenant's keychain item at all, and the credential
+    /// survives sign-out.
+    ///
+    /// The record of tenants this daemon has started a session for is therefore
+    /// file-backed: it is the one name that does not disappear when the database that
+    /// carried it does.
+    #[tokio::test]
+    async fn sign_out_after_a_restart_wipes_a_tenant_whose_database_was_unbound() {
+        let (svc, dir) = make_test_svc().await;
+
+        let entry = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+        // Its session persisted a rotating refresh token under its own tenant.
+        let b = svc.secrets.store_for("tenant_b");
+        crate::auth::session::save(&*b, &svc.config.user_id, "rt", "http://w").unwrap();
+
+        // The user unbinds it — nothing names tenant_b any more.
+        svc.bind_tenant(entry.id.to_string(), String::new(), String::new())
+            .await
+            .unwrap();
+        assert!(
+            svc.manager
+                .list()
+                .await
+                .databases
+                .iter()
+                .all(|l| l.entry.bound_tenant_schema.is_none()),
+            "precondition: the registry no longer names tenant_b"
+        );
+
+        // Daemon restart: the in-process session record is gone with the process.
+        let next = restart_svc(&svc, dir.path()).await;
+        assert!(
+            next.active.lock().await.is_none(),
+            "precondition: a fresh process has no live session"
+        );
+
+        next.do_sign_out().await;
+
+        assert!(
+            b.get(&svc.config.user_id).unwrap().is_none(),
+            "sign-out left the unbound database's tenant credential behind — re-binding \
+             that database resumes the signed-out account with no prompt (S6)"
+        );
+        assert!(
+            next.tenant_ledger.lock().await.schemas().is_empty(),
+            "a tenant whose credential is provably gone no longer needs a record"
+        );
+    }
+
+    /// SECURITY (durable record), the other erasure route: dropping a database from
+    /// the registry. `DatabaseManager::remove` deletes only the registry entry — the
+    /// database file, and the binding on its settings node, stay on disk — so the
+    /// registry mirror stops naming the tenant while a re-add would still activate it.
+    #[tokio::test]
+    async fn sign_out_after_a_restart_wipes_a_tenant_whose_database_left_the_registry() {
+        let (svc, dir) = make_test_svc().await;
+
+        let db_file = dir.path().join("b.db");
+        let entry = svc
+            .manager
+            .create("B".into(), Some(db_file.clone()))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+        let b = svc.secrets.store_for("tenant_b");
+        crate::auth::session::save(&*b, &svc.config.user_id, "rt", "http://w").unwrap();
+
+        svc.deactivate().await; // the UI switches away before unregistering
+        svc.manager.remove(&entry.id).await.unwrap();
+        assert!(
+            db_file.exists(),
+            "precondition: removing from the registry leaves the file — and its binding — \
+             on disk, which is why the tenant is still reachable by a re-add"
+        );
+
+        let next = restart_svc(&svc, dir.path()).await;
+        next.do_sign_out().await;
+
+        assert!(
+            b.get(&svc.config.user_id).unwrap().is_none(),
+            "sign-out left the unregistered database's tenant credential behind — re-adding \
+             that database resumes the signed-out account with no prompt (S6)"
+        );
+    }
+
+    /// The end-to-end shape of the failure, not just the deletion: after a sign-out,
+    /// re-binding the database must NOT bring the account back.
+    ///
+    /// `activate` resumes from the target tenant's persisted session whenever the
+    /// in-memory token store is empty, so a surviving keychain item is silently
+    /// re-authenticated with no credential prompt. This asserts the token store stays
+    /// empty across the re-bind, which is the S6 guarantee itself rather than a proxy
+    /// for it.
+    #[tokio::test]
+    async fn re_binding_after_a_signed_out_restart_does_not_resume_the_session() {
+        let (svc, dir) = make_test_svc().await;
+
+        let entry = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+        crate::auth::session::save(
+            &*svc.secrets.store_for("tenant_b"),
+            &svc.config.user_id,
+            "rt",
+            "http://w",
+        )
+        .unwrap();
+        svc.bind_tenant(entry.id.to_string(), String::new(), String::new())
+            .await
+            .unwrap();
+
+        let next = restart_svc(&svc, dir.path()).await;
+        next.do_sign_out().await;
+        assert!(
+            next.token_store.current().await.is_none(),
+            "precondition: signed out, no in-memory token"
+        );
+
+        // The user re-binds the same database to the same tenant.
+        next.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+
+        assert!(
+            next.token_store.current().await.is_none(),
+            "re-binding resumed the signed-out session from a surviving keychain item — the \
+             account is back with no credential prompt, violating S6"
+        );
+
+        next.deactivate().await;
+    }
+
+    /// FAIL-OPEN: a damaged tenant ledger must block nothing. It is bookkeeping that
+    /// only ever ADDS tenants to a sign-out which still runs its live enumeration, so
+    /// treating a corrupt file as a reason to refuse a sign-out or a bind would trade
+    /// a credential-cleanup gap for a user who can neither sign out nor sync.
+    #[tokio::test]
+    async fn a_corrupt_tenant_ledger_blocks_neither_a_bind_nor_a_sign_out() {
+        let (svc, dir) = make_test_svc().await;
+        std::fs::write(dir.path().join("tenants.json"), b"}{ not json").unwrap();
+
+        let next = restart_svc(&svc, dir.path()).await;
+        assert!(
+            next.tenant_ledger.lock().await.schemas().is_empty(),
+            "a corrupt ledger reads as empty rather than failing the load"
+        );
+
+        // Binding still succeeds and still starts a session.
+        let entry = next
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        let (synced, schema) = next
+            .bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .expect("a damaged ledger must not fail a bind");
+        assert!(synced);
+        assert_eq!(schema, "tenant_b");
+
+        // And sign-out still clears every tenant the live enumeration names.
+        let b = next.secrets.store_for("tenant_b");
+        crate::auth::session::save(&*b, &next.config.user_id, "rt", "http://w").unwrap();
+        next.do_sign_out().await;
+        assert!(
+            b.get(&next.config.user_id).unwrap().is_none(),
+            "a damaged ledger must not stop the tenants that ARE nameable from being wiped"
+        );
+
+        next.deactivate().await;
+    }
+
+    /// A tenant whose keychain delete FAILED still holds a live credential. Sign-out
+    /// must (a) keep going so one unreachable tenant does not strand the rest, and
+    /// (b) keep that tenant recorded, because dropping it would leave the surviving
+    /// credential with no name for the next attempt to find — the exact bug the
+    /// durable record exists to prevent, reintroduced through the cleanup path.
+    #[tokio::test]
+    async fn a_tenant_whose_wipe_failed_stays_recorded_while_the_rest_are_cleared() {
+        use crate::auth::keychain::{InMemoryStoreFactory, SecretStore};
+
+        let stores = Arc::new(InMemoryStoreFactory::default());
+        let (svc, dir) = make_test_svc().await;
+        let svc = svc.with_secret_stores(stores.clone());
+
+        for (name, schema) in [("B", "tenant_b"), ("C", "tenant_c")] {
+            let entry = svc
+                .manager
+                .create(name.into(), Some(dir.path().join(format!("{name}.db"))))
+                .await
+                .unwrap();
+            svc.bind_tenant(entry.id.to_string(), schema.into(), format!("c-{schema}"))
+                .await
+                .unwrap();
+            crate::auth::session::save(
+                &*stores.store(schema),
+                &svc.config.user_id,
+                "rt",
+                "http://w",
+            )
+            .unwrap();
+        }
+        // tenant_b's keychain refuses the delete (a locked keychain, a revoked ACL).
+        stores.store("tenant_b").fail_deletes();
+
+        svc.do_sign_out().await;
+
+        assert!(
+            stores
+                .store("tenant_c")
+                .get(&svc.config.user_id)
+                .unwrap()
+                .is_none(),
+            "one tenant that could not be cleared must not strand the others"
+        );
+        assert!(
+            stores
+                .store("tenant_b")
+                .get(&svc.config.user_id)
+                .unwrap()
+                .is_some(),
+            "precondition: the refused delete really did leave the credential in place"
+        );
+        assert_eq!(
+            svc.tenant_ledger
+                .lock()
+                .await
+                .schemas()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["tenant_b"],
+            "the surviving credential must stay named for the next sign-out to retry, and \
+             the cleared one must not"
+        );
+
+        svc.deactivate().await;
+    }
+
+    /// A delete that reports success but leaves the item readable is the worst case
+    /// for the prune: there is no error to react to, so a sign-out that trusted the
+    /// return value would drop the tenant's name while its credential is still live —
+    /// re-creating the very gap the durable record exists to close, through the
+    /// cleanup path. Sign-out must confirm destruction by reading back.
+    #[tokio::test]
+    async fn a_tenant_whose_delete_silently_did_not_take_stays_recorded() {
+        use crate::auth::keychain::{InMemoryStoreFactory, SecretStore};
+
+        let stores = Arc::new(InMemoryStoreFactory::default());
+        let (svc, dir) = make_test_svc().await;
+        let svc = svc.with_secret_stores(stores.clone());
+
+        let entry = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+        crate::auth::session::save(
+            &*stores.store("tenant_b"),
+            &svc.config.user_id,
+            "rt",
+            "http://w",
+        )
+        .unwrap();
+        stores.store("tenant_b").lie_about_deletes();
+
+        svc.do_sign_out().await;
+
+        assert!(
+            stores
+                .store("tenant_b")
+                .get(&svc.config.user_id)
+                .unwrap()
+                .is_some(),
+            "precondition: the delete really did leave the credential readable"
+        );
+        assert_eq!(
+            svc.tenant_ledger
+                .lock()
+                .await
+                .schemas()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["tenant_b"],
+            "a credential that survived a 'successful' delete must keep its name, or \
+             nothing can find it once its database is unbound"
+        );
+
+        svc.deactivate().await;
     }
 
     /// S-06 (user-initiated revoke): sign-out must POST the IdP's
@@ -1483,7 +1954,6 @@ mod tests {
     /// no such call.)
     #[tokio::test]
     async fn sign_out_revokes_session_at_idp() {
-        use crate::auth::keychain::InMemoryStoreFactory;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Minimal mock IdP: accept one connection, capture the request, 204.
@@ -1511,7 +1981,7 @@ mod tests {
             })
             .await;
 
-        svc.do_sign_out(&InMemoryStoreFactory::default()).await;
+        svc.do_sign_out().await;
 
         let req = tokio::time::timeout(Duration::from_secs(5), req_rx)
             .await
@@ -1693,8 +2163,6 @@ mod tests {
     /// AUTH_REQUIRED immediately.
     #[tokio::test]
     async fn sign_out_clears_session_and_signals_teardown() {
-        use crate::auth::keychain::{InMemoryStoreFactory, SecretStore};
-
         let (svc, _dir) = make_test_svc().await;
 
         // Simulate a live session: in-memory token + surfaced identity + a persisted
@@ -1711,8 +2179,7 @@ mod tests {
             .lock()
             .await
             .set_bound_person_id("person-mayank", "uid-mayank");
-        let stores = InMemoryStoreFactory::default();
-        let boot = stores.store(&svc.config.schema);
+        let boot = svc.secrets.store_for(&svc.config.schema);
         crate::auth::session::save(&*boot, &svc.config.user_id, "rt", "http://w").unwrap();
         assert!(
             boot.get(&svc.config.user_id).unwrap().is_some(),
@@ -1731,7 +2198,7 @@ mod tests {
         let mut signout_rx = svc.signout_tx.subscribe();
         signout_rx.borrow_and_update();
 
-        svc.do_sign_out(&stores).await;
+        svc.do_sign_out().await;
 
         assert!(
             svc.token_store.current().await.is_none(),
@@ -1788,12 +2255,14 @@ mod tests {
 
         let (manager, default_id) = test_manager(dir.path()).await;
         let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
+        let ledger = PersistedTenantLedger::load(dir.path().join("tenants.json"));
         let svc = CloudSyncSvc::new(
             make_test_config(),
             ns.clone(),
             manager,
             default_id,
             Arc::new(Mutex::new(sync_state)),
+            Arc::new(Mutex::new(ledger)),
             CancellationToken::new(),
         );
 

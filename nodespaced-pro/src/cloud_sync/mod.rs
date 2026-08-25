@@ -30,7 +30,6 @@ mod subtree_gate;
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator, AutoSignin};
 pub use subtree_gate::ProSubtreeAccessGate;
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,11 +37,12 @@ use anyhow::{anyhow, Context};
 use nodespace_core::services::node_service::access_gate::{AlwaysAllowGate, SubtreeAccessGate};
 use nodespace_core::NodeService;
 use nodespace_daemon::{DatabaseManager, SubtreeGateFactory};
-use nodespace_sync::state::SyncStateManager;
+use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager};
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::auth::keychain::{KeychainStoreFactory, SecretStoreFactory};
 use crate::auth::{
     refresh_if_due, AuthState, RefreshConfig, RefreshGate, RefreshOutcome, TokenEntry, TokenStore,
 };
@@ -125,15 +125,23 @@ pub struct CloudSyncSvc {
     /// most one orchestrator loop runs and it always tracks the active database.
     /// `None` when no session is live (signed out, or a local-only database).
     active: Arc<Mutex<Option<ActiveSession>>>,
-    /// Every tenant schema this daemon has started a cloud-sync session for, in
-    /// this process. A session persists its rotating refresh token under its own
-    /// tenant's keychain, so sign-out must clear all of them — and a tenant that
-    /// was switched away from is no longer named by [`Self::active`], nor
-    /// necessarily by the registry mirror (a bind whose mirror write failed still
-    /// leaves the database's node bound, and activating it later starts a session).
-    /// Recorded by [`SessionRegistrar::begin`], the single choke point every spawn
-    /// path goes through.
-    session_schemas: Arc<Mutex<BTreeSet<String>>>,
+    /// Every tenant schema this daemon has started a cloud-sync session for — in
+    /// this process *and* in every earlier one, since the ledger is file-backed.
+    ///
+    /// A session persists its rotating refresh token under its own tenant's
+    /// keychain, so sign-out must clear all of them; a tenant that was switched away
+    /// from is no longer named by [`Self::active`], and one whose database has been
+    /// unbound or dropped from the registry is not named by the registry mirror
+    /// either. Written by [`SessionRegistrar::begin`], the single choke point every
+    /// spawn path goes through, and pruned by sign-out once a tenant's credential has
+    /// provably been destroyed.
+    tenant_ledger: Arc<Mutex<PersistedTenantLedger>>,
+    /// Mints the tenant-scoped secret store for every session read, write and
+    /// delete. Injected so tests substitute in-memory stores for the whole session
+    /// lifecycle — including `activate`'s resume read, which is what lets a test
+    /// prove a switch after sign-out finds nothing to resume from rather than only
+    /// that an item was deleted.
+    secrets: Arc<dyn SecretStoreFactory>,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -157,7 +165,7 @@ pub(crate) struct ActiveSession {
 pub struct SessionRegistrar {
     cancel: CancellationToken,
     active: Arc<Mutex<Option<ActiveSession>>>,
-    session_schemas: Arc<Mutex<BTreeSet<String>>>,
+    tenant_ledger: Arc<Mutex<PersistedTenantLedger>>,
 }
 
 impl SessionRegistrar {
@@ -169,11 +177,25 @@ impl SessionRegistrar {
         // tenants recorded here (plus the registry's), so a session that started
         // without being recorded would leave a credential nothing can name.
         //
+        // Fail-open: a session must start whether or not the ledger file could be
+        // written. `record` keeps the tenant in memory regardless, so a write failure
+        // costs only the durability half — this run can still name it, exactly as an
+        // in-process-only record would — and it is logged rather than propagated.
+        // `record` also owns the "an empty schema is a local-only database, ignore it"
+        // rule, so there is no second copy of it here.
+        //
         // The guard is a statement temporary, so it is released before `active` is
-        // locked below — the two are never held at once. Keep it that way: binding
-        // this guard to a local would nest the locks.
-        if !schema.is_empty() {
-            self.session_schemas.lock().await.insert(schema.clone());
+        // locked below — the two are never held at once, and neither is held across an
+        // `.await`. Keep it that way: binding this guard to a local would nest the
+        // locks.
+        let recorded = self.tenant_ledger.lock().await.record(&schema);
+        if let Err(e) = recorded {
+            warn!(
+                error = %e,
+                tenant = %schema,
+                "could not record this tenant durably; a sign-out in a LATER run may not \
+                 be able to name it once its database is unbound or unregistered"
+            );
         }
         let mut slot = self.active.lock().await;
         if let Some(prev) = slot.take() {
@@ -190,14 +212,15 @@ impl SessionRegistrar {
         child
     }
 
-    /// Construct a registrar over a bare shutdown token, for tests that exercise
-    /// the single-active cancel semantics without a full `CloudSyncSvc`.
+    /// Construct a registrar over a bare shutdown token and a throwaway ledger
+    /// path, for tests that exercise the single-active cancel semantics without a
+    /// full `CloudSyncSvc`.
     #[cfg(test)]
-    pub fn for_test(cancel: CancellationToken) -> Self {
+    pub fn for_test(cancel: CancellationToken, ledger_path: PathBuf) -> Self {
         Self {
             cancel,
             active: Arc::new(Mutex::new(None)),
-            session_schemas: Arc::new(Mutex::new(BTreeSet::new())),
+            tenant_ledger: Arc::new(Mutex::new(PersistedTenantLedger::load(ledger_path))),
         }
     }
 }
@@ -285,6 +308,7 @@ impl CloudSyncSvc {
         manager: Arc<DatabaseManager>,
         default_db_id: String,
         sync_state: Arc<Mutex<SyncStateManager>>,
+        tenant_ledger: Arc<Mutex<PersistedTenantLedger>>,
         cancel: CancellationToken,
     ) -> Self {
         let init = SyncStatusEvent {
@@ -316,17 +340,35 @@ impl CloudSyncSvc {
             manager,
             default_db_id,
             active: Arc::new(Mutex::new(None)),
-            session_schemas: Arc::new(Mutex::new(BTreeSet::new())),
+            tenant_ledger,
+            secrets: Arc::new(KeychainStoreFactory),
         }
     }
 
-    /// A [`SessionRegistrar`] over this service's shutdown token and active-session
-    /// slot, so the async spawn paths can record their session before spawning.
+    /// Substitute the secret-store factory, so a test drives the whole session
+    /// lifecycle — persist, resume, sign-out delete — against in-memory stores
+    /// instead of the real OS keychain.
+    #[cfg(test)]
+    pub(crate) fn with_secret_stores(mut self, secrets: Arc<dyn SecretStoreFactory>) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    /// The factory every tenant-scoped session secret is read from, written to and
+    /// deleted through. Exposed so the boot-resume path reads the same way the
+    /// running service does, rather than constructing a keychain store of its own.
+    pub fn secret_stores(&self) -> Arc<dyn SecretStoreFactory> {
+        self.secrets.clone()
+    }
+
+    /// A [`SessionRegistrar`] over this service's shutdown token, active-session
+    /// slot and tenant records, so the async spawn paths can record their session
+    /// before spawning.
     pub fn session_registrar(&self) -> SessionRegistrar {
         SessionRegistrar {
             cancel: self.cancel.clone(),
             active: self.active.clone(),
-            session_schemas: self.session_schemas.clone(),
+            tenant_ledger: self.tenant_ledger.clone(),
         }
     }
 
@@ -352,6 +394,7 @@ impl CloudSyncSvc {
         schema: String,
     ) -> OrchestratorHandles {
         OrchestratorHandles {
+            secrets: self.secrets.clone(),
             token_store: self.token_store.clone(),
             auth_state_tx: self.auth_state_tx.clone(),
             last_worker_url: self.last_worker_url.clone(),
@@ -370,6 +413,10 @@ impl CloudSyncSvc {
 /// Auth + state plumbing the orchestrator loop carries across iterations.
 #[derive(Clone)]
 pub struct OrchestratorHandles {
+    /// Mints this session's tenant-scoped secret store. Carried on the handles so
+    /// the refresh loop persists (and, on a dead refresh token, drops) the session
+    /// through the same injected factory the rest of the service uses.
+    pub secrets: Arc<dyn SecretStoreFactory>,
     pub token_store: TokenStore,
     pub auth_state_tx: watch::Sender<AuthState>,
     pub last_worker_url: Arc<Mutex<Option<String>>>,
@@ -450,8 +497,8 @@ impl OrchestratorHandles {
             .await
             .and_then(|e| e.refresh_token);
         if let (Some(worker), Some(rt)) = (worker, refresh) {
-            let store = crate::auth::keychain::KeychainStore::new(&self.schema);
-            if let Err(e) = crate::auth::session::save(&store, user_id, &rt, &worker) {
+            let store = self.secrets.store_for(&self.schema);
+            if let Err(e) = crate::auth::session::save(&*store, user_id, &rt, &worker) {
                 tracing::debug!(error = %e, "persist session: skipped");
             }
         }
@@ -468,6 +515,33 @@ pub fn sync_state_path(user_id: &str, db_id: &str) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home)
         .join(".nodespace")
         .join(format!("sync-state-{user_id}-{db_id}.json")))
+}
+
+/// Path of the durable per-user tenant ledger — the record of every tenant this
+/// daemon has started a cloud-sync session for.
+///
+/// Scoped by user only, unlike [`sync_state_path`]: the keychain item a sign-out has
+/// to destroy is keyed by the user id, and the whole point of the ledger is to name
+/// tenants whose database is no longer registered, so a per-database file could not
+/// hold them.
+pub fn persisted_tenants_path(user_id: &str) -> anyhow::Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME unset; cannot resolve tenant-ledger path")?;
+    Ok(PathBuf::from(home)
+        .join(".nodespace")
+        .join(format!("persisted-tenants-{user_id}.json")))
+}
+
+/// Open the durable per-user tenant ledger, creating its directory if needed.
+pub async fn load_tenant_ledger(
+    user_id: &str,
+) -> anyhow::Result<Arc<Mutex<PersistedTenantLedger>>> {
+    let path = persisted_tenants_path(user_id)?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create tenant-ledger parent dir {}", parent.display()))?;
+    }
+    Ok(Arc::new(Mutex::new(PersistedTenantLedger::load(path))))
 }
 
 /// Load the per-database sync state, running the DB-identity (`db_epoch`) guard:
@@ -571,11 +645,18 @@ impl CloudSyncSvc {
                     load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await?;
                 // Reuse the shared signed-in token across tenants (the Supabase JWT
                 // is tenant-agnostic); if the store is empty, resume from this
-                // tenant's own keychain session so a switch after sign-out can still
-                // pick sync back up.
+                // tenant's own keychain session, so a switch made before this
+                // process has acquired a token — the first switch after a restart —
+                // picks sync up without a fresh sign-in.
+                //
+                // NOT after a sign-out. Sign-out destroys the persisted session of
+                // every tenant it can name, precisely so this read finds nothing:
+                // resuming a signed-out account here would re-authenticate it with no
+                // credential prompt (S6). The read is a restart convenience, and it
+                // is safe only for as long as sign-out's reach stays complete.
                 if self.token_store.current().await.is_none() {
                     if let Some(sess) = crate::auth::session::load(
-                        &crate::auth::keychain::KeychainStore::new(&schema),
+                        &*self.secrets.store_for(&schema),
                         &self.config.user_id,
                     ) {
                         let h = self.handles_for(sync_state.clone(), schema.clone());

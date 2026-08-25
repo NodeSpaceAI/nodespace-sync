@@ -2898,7 +2898,6 @@ dependencies = [
  "futures",
  "hyper-util",
  "keyring",
- "libc",
  "nodespace-agent",
  "nodespace-core",
  "nodespace-daemon",
