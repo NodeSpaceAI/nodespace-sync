@@ -1062,7 +1062,7 @@ pub async fn apply_node_upsert(
     cloud_version: i64,
 ) -> Result<UpsertApplied, NodeServiceError> {
     // The local version the write below lands on. Assigned on every branch that
-    // reaches the end; the gate-skip branch returns `None` before that.
+    // reaches the end; the two gate-skip branches return before that.
     let landed: i64;
     // Apply ALL cloud-replicated fields, not just content — a remote edit that
     // changed only `properties` (or `node_type`) would otherwise be dropped while

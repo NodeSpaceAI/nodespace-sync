@@ -1600,6 +1600,14 @@ impl PushSweepContext {
     /// node to `cloud_authoritative` in the same step and the sweep stops selecting
     /// it from then on — otherwise a losing node whose local version sits above the
     /// cloud's would re-append the same text on every trigger.
+    ///
+    /// Across connections it can repeat, and for one shape it repeats indefinitely:
+    /// a local row permanently AHEAD of the cloud one (a regenerated deterministic
+    /// id colliding with a peer's row) is refused by the pull gate forever, so it
+    /// never converges and every session yields it once more. Bounded to one line
+    /// per node per session in a local-only, append-only log — the loss-averse
+    /// direction, and cheaper than a second copy of the pull's LWW gate here to
+    /// predict whether that row will ever actually be overwritten.
     fn snapshot_superseded_edit(
         &self,
         node: &nodespace_core::Node,
