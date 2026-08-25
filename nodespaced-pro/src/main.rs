@@ -352,6 +352,25 @@ fn check_supabase_url_scheme(url: &str, allow_http: bool) -> Result<()> {
     anyhow::bail!("supabase_url must use https:// (got {url:?})")
 }
 
+/// Create a directory (and any missing parents) owner-only from the instant it
+/// exists. `create_dir_all` applies the ambient umask to a default `0o777`, so a
+/// create-then-`chmod` leaves the directory group/other-traversable in between —
+/// and a process of another uid that opens a descriptor on it during that window
+/// keeps resolving names inside it afterwards, because path resolution from an
+/// existing directory descriptor never re-checks the directory's execute bit. The
+/// `~/.nodespace` tree holds the local database, session artifacts, and the UDS
+/// whose mode is the local authorization boundary (ADR-052), so it must never be
+/// reachable at all, not even briefly. `umask` can only clear bits, so requesting
+/// `0o700` is owner-only under every ambient umask.
+async fn create_dir_owner_only(dir: &std::path::Path) -> Result<()> {
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .await
+        .with_context(|| format!("create dir {}", dir.display()))
+}
+
 /// Bind the daemon's UDS so no other local user can ever reach it, without
 /// mutating any process-global state. The socket carries the full community gRPC
 /// surface plus `CloudSyncService`, so a group/other-reachable socket is a local
@@ -375,10 +394,10 @@ fn check_supabase_url_scheme(url: &str, allow_http: bool) -> Result<()> {
 fn bind_uds_owner_only(sock: &std::path::Path) -> Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = match sock.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => std::path::Path::new("."),
-    };
+    let dir = sock
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .with_context(|| format!("socket path {} has no directory", sock.display()))?;
     let dir_mode = std::fs::metadata(dir)
         .with_context(|| format!("stat socket directory {}", dir.display()))?
         .permissions()
@@ -434,16 +453,18 @@ async fn main() -> Result<()> {
     let db_path = resolve_db_path(&args)?;
     let socket_path = resolve_socket_path(&args)?;
     if let Some(parent) = db_path.parent() {
-        tokio::fs::create_dir_all(parent)
+        create_dir_owner_only(parent)
             .await
             .with_context(|| format!("create db parent dir {}", parent.display()))?;
     }
     if let Some(parent) = socket_path.parent() {
-        tokio::fs::create_dir_all(parent)
+        create_dir_owner_only(parent)
             .await
             .with_context(|| format!("create socket parent dir {}", parent.display()))?;
         // Tighten ~/.nodespace to owner-only, independent of umask (ADR-052) —
         // it also holds the local DB, daemon config, and session artifacts.
+        // `create_dir_owner_only` covers a directory we create; this covers one
+        // that already existed at a wider mode.
         restrict_to_owner(parent, 0o700).await?;
     }
     // Remove a stale socket from a previous run. UnixListener::bind

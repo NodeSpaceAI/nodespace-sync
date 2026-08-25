@@ -411,7 +411,12 @@ When a mistake is caught during development or review, the fix MUST be recorded 
   three red — and since the pre-push gate is the only gate here, it blocked a third of
   legitimate pushes. Reach for a mechanism scoped to the operation instead (here: an
   owner-only containing directory, checked fail-closed), and treat "the failure is on a path
-  the failing test just created itself" as the signature of exactly this class of bug.
+  the failing test just created itself" as the signature of exactly this class of bug. The
+  sibling trap when you do: `create_dir_all` applies the umask to a default `0o777`, so
+  create-then-`chmod` still leaves a window — and a descriptor another process opens during it
+  keeps resolving names inside afterwards, because resolution from an existing directory
+  descriptor never re-checks the execute bit. Ask for the mode at creation
+  (`DirBuilder::mode`); the umask can only clear bits, so the request is a ceiling.
 
 - **A concurrency test must assert what the design guarantees, not what one scheduling order
   happens to produce.** The N-concurrent-refresh test asserted that all ten callers return

@@ -758,12 +758,12 @@ mod tests {
         let config = RefreshConfig::worker(worker_url);
 
         const N: usize = 10;
-        // Barrier forces all 10 tasks to reach `refresh_if_due` at
-        // the same scheduler tick. Without it, `tokio::spawn` order +
-        // worker thread count + cooperative scheduling can serialize
-        // the calls — each completing before the next starts —
-        // which would let the test pass *without ever exercising
-        // the lock-then-recheck branch* the design rests on.
+        // Barrier releases all 10 tasks at the same scheduler tick, so the
+        // collapse is measured against genuinely concurrent callers rather than
+        // against `tokio::spawn` order serializing them into ten sequential
+        // calls. It makes the contention real; it cannot dictate the order the
+        // scheduler then runs them in, which is why the assertions below turn on
+        // the round-trip count rather than on who took which path.
         let barrier = Arc::new(tokio::sync::Barrier::new(N));
 
         let mut handles = Vec::with_capacity(N);
@@ -805,16 +805,16 @@ mod tests {
         // loaded machine. The invariant that actually matters is the round-trip
         // count below; `refresh_recheck_reports_refreshed_when_the_store_was_swapped`
         // covers the lock-then-recheck branch deterministically.
-        let mut refreshed = 0;
         for (i, outcome) in outcomes.iter().enumerate() {
             assert!(
                 matches!(outcome, RefreshOutcome::Refreshed | RefreshOutcome::Skipped),
                 "caller {i}: expected Refreshed or Skipped, got {outcome:?}"
             );
-            if outcome == &RefreshOutcome::Refreshed {
-                refreshed += 1;
-            }
         }
+        let refreshed = outcomes
+            .iter()
+            .filter(|o| **o == RefreshOutcome::Refreshed)
+            .count();
         assert!(
             refreshed >= 1,
             "at least the caller that won the gate must report Refreshed"
@@ -892,6 +892,58 @@ mod tests {
         // The winner's token stands — the waiter must not have overwritten it.
         let current = tokens.current().await.expect("store populated");
         assert_eq!(current.access_token, "refreshed-jwt");
+
+        server_handle.abort();
+    }
+
+    /// The other half of the recheck guard: a *different* token in the store is
+    /// not on its own reason to stand down. If what the winner installed is
+    /// itself already inside the proactive threshold, the waiting caller must
+    /// still run its own round-trip rather than report someone else's
+    /// about-to-expire token as `Refreshed` and leave the daemon holding it.
+    ///
+    /// Without this case, dropping the freshness half of the guard in
+    /// `do_refresh` — reporting `Refreshed` on any swap — passes every other
+    /// test in the suite while silently skipping a refresh that was due.
+    #[tokio::test]
+    async fn refresh_recheck_still_refreshes_when_the_swapped_token_is_also_due() {
+        let (worker_url, counter, server_handle) = spawn_fake_token_server().await;
+
+        let initial = TokenEntry {
+            access_token: "jwt".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Utc::now() + Duration::seconds(60),
+        };
+        // A different token landed while we waited — but it expires just as soon,
+        // so it is no help to anyone.
+        let tokens = TokenStore::new();
+        tokens
+            .set(TokenEntry {
+                access_token: "other-jwt".into(),
+                refresh_token: Some("other-rt".into()),
+                expires_at: Utc::now() + Duration::seconds(60),
+            })
+            .await;
+
+        let lock = Arc::new(Mutex::new(RefreshGate::default()));
+        let (tx, _rx) = watch::channel(AuthState::Authenticated);
+        let config = RefreshConfig::worker(worker_url);
+
+        let outcome = do_refresh(&tokens, &lock, &tx, &config, initial)
+            .await
+            .expect("refresh must not error");
+
+        assert_eq!(outcome, RefreshOutcome::Refreshed);
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a swapped-but-still-due token must not short-circuit the refresh"
+        );
+        let current = tokens.current().await.expect("store populated");
+        assert_eq!(
+            current.access_token, "refreshed-jwt",
+            "the store must end up holding the token this caller fetched"
+        );
 
         server_handle.abort();
     }
