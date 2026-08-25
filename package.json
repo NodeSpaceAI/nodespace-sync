@@ -6,11 +6,11 @@
   "type": "module",
   "scripts": {
     "bump:core-rev": "bun run scripts/bump-core-rev.ts",
-    "prepare": "husky"
+    "hooks:install": "bun run scripts/install-git-hooks.ts",
+    "prepare": "bun run scripts/install-git-hooks.ts"
   },
   "devDependencies": {
-    "bun-types": "latest",
-    "husky": "^9.1.7"
+    "bun-types": "latest"
   },
   "engines": {
     "bun": ">=1.0.0",
