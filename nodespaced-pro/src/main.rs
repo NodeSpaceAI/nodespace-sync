@@ -352,29 +352,67 @@ fn check_supabase_url_scheme(url: &str, allow_http: bool) -> Result<()> {
     anyhow::bail!("supabase_url must use https:// (got {url:?})")
 }
 
-/// Bind the daemon's UDS with no window where it is exposed at the ambient umask.
-/// `UnixListener::bind` creates the socket file honoring the process umask, so a
-/// plain `bind`-then-`chmod` leaves the socket briefly group/other-reachable if
-/// the umask is permissive. Narrow the umask to `0o177` (owner rw only) for the
-/// duration of the bind so the socket is `0o600` from the instant it appears,
-/// then restore the prior umask. This mirrors the community daemon's
-/// `bind_uds_owner_only` (ADR-052: the socket mode is the local authorization
-/// boundary for the full gRPC surface plus `CloudSyncService`).
+/// Create a directory (and any missing parents) owner-only from the instant it
+/// exists. `create_dir_all` applies the ambient umask to a default `0o777`, so a
+/// create-then-`chmod` leaves the directory group/other-traversable in between —
+/// and a process of another uid that opens a descriptor on it during that window
+/// keeps resolving names inside it afterwards, because path resolution from an
+/// existing directory descriptor never re-checks the directory's execute bit. The
+/// `~/.nodespace` tree holds the local database, session artifacts, and the UDS
+/// whose mode is the local authorization boundary (ADR-052), so it must never be
+/// reachable at all, not even briefly. `umask` can only clear bits, so requesting
+/// `0o700` is owner-only under every ambient umask.
+async fn create_dir_owner_only(dir: &std::path::Path) -> Result<()> {
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .await
+        .with_context(|| format!("create dir {}", dir.display()))
+}
+
+/// Bind the daemon's UDS so no other local user can ever reach it, without
+/// mutating any process-global state. The socket carries the full community gRPC
+/// surface plus `CloudSyncService`, so a group/other-reachable socket is a local
+/// privilege escalation into this user's graph and cloud identity (ADR-052: the
+/// socket mode is the local authorization boundary).
 ///
-/// Precondition: not called concurrently with another bind on the same process —
-/// `umask` is process-global, not per-thread. Safe here: `main` binds exactly one
-/// UDS at startup before any other task binds a socket.
+/// `UnixListener::bind` creates the socket file honoring the ambient umask, so a
+/// plain `bind`-then-`chmod` leaves it briefly at a wider mode. The tempting fix —
+/// narrowing the umask around the bind — is not usable here: `umask(2)` is
+/// process-global rather than per-thread, so mutating it silently re-modes every
+/// file and directory any *other* thread creates in that window. This bind happens
+/// with a multi-threaded Tokio runtime already live (the shared services and their
+/// background tasks are built first), and the test binary runs every test in one
+/// process, so that race is real in both.
+///
+/// The containing directory carries the guarantee instead: the caller restricts it
+/// to owner-only before binding (`restrict_to_owner`), so nobody else can traverse
+/// into it and the post-`bind` window is unreachable. Because that precondition is
+/// the entire basis of the guarantee, it is enforced here fail-closed rather than
+/// assumed.
 fn bind_uds_owner_only(sock: &std::path::Path) -> Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
 
-    // SAFETY: umask(2) is a plain libc call; no pointers involved.
-    let prev_umask = unsafe { libc::umask(0o177) };
-    let result = UnixListener::bind(sock);
-    unsafe { libc::umask(prev_umask) };
+    let dir = sock
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .with_context(|| format!("socket path {} has no directory", sock.display()))?;
+    let dir_mode = std::fs::metadata(dir)
+        .with_context(|| format!("stat socket directory {}", dir.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    anyhow::ensure!(
+        dir_mode & 0o077 == 0,
+        "refusing to bind {}: its directory {} is mode {dir_mode:o} — group/other can reach \
+         the socket during the window between bind and chmod",
+        sock.display(),
+        dir.display()
+    );
 
-    let listener = result.with_context(|| format!("bind unix socket {}", sock.display()))?;
-    // Defense-in-depth: the umask already guarantees 0o600 at creation, but set
-    // it explicitly in case the umask was somehow not honored.
+    let listener =
+        UnixListener::bind(sock).with_context(|| format!("bind unix socket {}", sock.display()))?;
     std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod 0o600 {}", sock.display()))?;
     Ok(listener)
@@ -415,16 +453,18 @@ async fn main() -> Result<()> {
     let db_path = resolve_db_path(&args)?;
     let socket_path = resolve_socket_path(&args)?;
     if let Some(parent) = db_path.parent() {
-        tokio::fs::create_dir_all(parent)
+        create_dir_owner_only(parent)
             .await
             .with_context(|| format!("create db parent dir {}", parent.display()))?;
     }
     if let Some(parent) = socket_path.parent() {
-        tokio::fs::create_dir_all(parent)
+        create_dir_owner_only(parent)
             .await
             .with_context(|| format!("create socket parent dir {}", parent.display()))?;
         // Tighten ~/.nodespace to owner-only, independent of umask (ADR-052) —
         // it also holds the local DB, daemon config, and session artifacts.
+        // `create_dir_owner_only` covers a directory we create; this covers one
+        // that already existed at a wider mode.
         restrict_to_owner(parent, 0o700).await?;
     }
     // Remove a stale socket from a previous run. UnixListener::bind
@@ -786,10 +826,11 @@ async fn main() -> Result<()> {
             .await
             .context("tonic server (tcp)")?;
     } else {
-        // Bind with the umask narrowed so the socket is born 0o600 — no window
-        // where it exists at the ambient umask. A world-readable socket is a full
-        // local-privilege escalation into this user's graph and cloud identity
-        // (ADR-052); mirrors the community daemon's umask-around-bind.
+        // Bind owner-only. The socket's directory was restricted to 0o700 above,
+        // so nobody else can reach the socket at any point; the helper enforces
+        // that precondition and chmods the socket to 0o600. A world-readable
+        // socket is a full local-privilege escalation into this user's graph and
+        // cloud identity (ADR-052).
         let listener = bind_uds_owner_only(&socket_path)?;
         info!(
             socket = %socket_path.display(),
@@ -1079,30 +1120,40 @@ mod tests {
         );
     }
 
-    // The bind must produce a 0o600 socket with no ambient-umask window. Force a
-    // permissive umask first, so a plain bind would have left it group/other-
-    // reachable — the helper's umask-around-bind must still yield 0o600.
+    // The bind must leave the socket at 0o600 whatever the ambient umask would
+    // have created it as. Note what these two tests deliberately do NOT do: touch
+    // the process umask. `umask(2)` is process-global, not per-thread, so a test
+    // that mutates it re-modes every file and directory every *other* test creates
+    // while it is in flight — a narrowed umask strips the execute bit off their
+    // fresh temp directories and they fail with a bogus `Permission denied`.
     #[tokio::test]
-    async fn bind_uds_owner_only_is_born_0o600_under_permissive_umask() {
+    async fn bind_uds_owner_only_forces_socket_to_0o600() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock = dir.path().join("pro.sock");
-        // SAFETY: umask(2) is a plain libc call; single-threaded test setup.
-        let prev = unsafe { libc::umask(0o000) };
+
         let listener = bind_uds_owner_only(&sock).unwrap();
-        // The helper must restore the ambient umask it narrowed — otherwise a
-        // leaked 0o177 would silently harden every later file creation in the
-        // process. Observe it without changing it (read-then-restore).
-        let observed = unsafe { libc::umask(prev) };
-        assert_eq!(
-            observed, 0o000,
-            "bind_uds_owner_only must restore the ambient umask it narrowed"
-        );
-        assert_eq!(
-            mode_of(&sock),
-            0o600,
-            "UDS must be owner-only even when bound under a permissive umask"
-        );
+
+        assert_eq!(mode_of(&sock), 0o600, "UDS must be owner-only once bound");
         drop(listener);
+    }
+
+    // The owner-only socket directory is what makes the window between `bind` and
+    // the chmod harmless, so a directory anyone else can traverse must fail closed
+    // rather than bind and hope (ADR-052).
+    #[tokio::test]
+    async fn bind_uds_owner_only_refuses_a_group_or_other_reachable_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = dir.path().join("pro.sock");
+
+        let err = bind_uds_owner_only(&sock).unwrap_err().to_string();
+
+        assert!(
+            err.contains("group/other can reach"),
+            "a traversable socket directory must be refused, got: {err}"
+        );
+        assert!(!sock.exists(), "nothing may be bound when the check fails");
     }
 
     // https is always accepted. http is a localhost-dev-harness affordance only,
