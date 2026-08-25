@@ -690,12 +690,19 @@ async fn main() -> Result<()> {
     )
     .await?;
 
+    // Daemon-wide (per-user) record of every tenant a session has ever started for.
+    // Unlike the per-database sync state, it survives a database being unbound or
+    // dropped from the registry — which is what keeps sign-out able to destroy that
+    // tenant's keychain item once nothing else names it.
+    let tenant_ledger = cloud_sync::load_tenant_ledger(&pro_config.user_id).await?;
+
     let cloud_sync = CloudSyncSvc::new(
         pro_config.clone(),
         node_service.clone(),
         manager.clone(),
         default_id.to_string(),
         sync_state,
+        tenant_ledger,
         cancel.clone(),
     );
     let status_tx_for_auto = cloud_sync.status_tx_handle();
@@ -754,7 +761,7 @@ async fn main() -> Result<()> {
             }
         });
     } else if let Some(sess) = auth::session::load(
-        &auth::keychain::KeychainStore::new(&pro_config.schema),
+        &*cloud_sync.secret_stores().store_for(&pro_config.schema),
         &pro_config.user_id,
     ) {
         // + S3: resume without the pill. Seed the saved refresh token
