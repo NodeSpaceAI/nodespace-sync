@@ -308,8 +308,37 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // configured on this service in `spawn_orchestrator`.
         let domain_events = node_service.subscribe_for_push();
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
+        // The pre-connect window is a pull gap like any other, so open one before the
+        // sync service exists.
+        //
+        // The startup catch-up below and the realtime socket are spawned
+        // concurrently. If the catch-up's `sync_seq` probe completes before the
+        // socket's first `phx_join` is confirmed — the "small tenant, slow socket"
+        // ordering, where the replay short-circuits in a couple of round-trips — rows
+        // committed in between are delivered by neither: they are above the replay's
+        // snapshot boundary, and Realtime only carries post-join commits. Nothing was
+        // LOST here (there was never any coverage to lose), so no interruption opens a
+        // gap and the next live change would advance the cursor straight past that
+        // window.
+        //
+        // Opening the gap here holds the live cursor from the very start of the
+        // iteration. Which cycle closes it falls out of the generation machinery: a
+        // cycle may only release a gap if the subscription was ALREADY covering when
+        // it started, so the startup cycle closes this one when the socket joined
+        // first (the common case — no extra work), and otherwise leaves it for the
+        // first `Subscribed` to drive a second, cheap cycle (the cursor is caught up
+        // by then, so it is a probe plus a window or two).
+        {
+            let generation = handles.sync_state.lock().await.open_pull_gap();
+            debug!(
+                generation,
+                "orchestrator: holding the node cursor until a catch-up runs with the subscription joined"
+            );
+        }
         // Raised by the pull-apply path each time the realtime subscription is fully
-        // restored after an interruption; serviced by `gap_catch_up_task` below.
+        // restored after an interruption — and for the first join of the session, which
+        // is what services the pre-connect gap opened above. Serviced by
+        // `gap_catch_up_task` below.
         let gap_catch_up = Arc::new(Notify::new());
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
@@ -637,10 +666,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         _ = task_cancel.cancelled() => return,
                         _ = notify.notified() => {}
                     }
-                    // No open gap ⇒ this is the initial subscription (or one the
-                    // startup cycle already closed), and the startup cycle is that
-                    // window's catch-up. Nothing to replay. Bound rather than tested
-                    // inline so the state lock is released before the replay below.
+                    // No open gap ⇒ the startup cycle already closed the pre-connect
+                    // one (it ran with the channels joined, so its replay and the live
+                    // stream meet), and no interruption has opened another. Nothing to
+                    // replay. Bound rather than tested inline so the state lock is
+                    // released before the replay below.
                     let gap_open = sync_state.lock().await.pull_gap().is_some();
                     if !gap_open {
                         continue;

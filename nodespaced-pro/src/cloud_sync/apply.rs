@@ -184,16 +184,31 @@ impl ApplySupabase for DaemonApply {
             // successful upsert must be recorded synced so the push sweep doesn't
             // re-upload it (#332 non-convergence). `None` for edges/deletes.
             let synced_node = change.synced_node();
-            // Advance the cursor only on a SUCCESSFUL apply, so a failed live
-            // change isn't skipped — the next reconnect replays from a cursor that
-            // never passed it. In-memory only (monotonic); persisting per change
-            // would thrash the state file under bursts — the reconnect path flushes
-            // it. `advance_live_cursor` (not `set_sync_cursor`) because a LIVE row
-            // may only move the watermark while the subscription has been covering
-            // every table continuously: after a reconnect / rotation gap this row's
-            // `sync_seq` is higher than the rows the gap swallowed, so advancing on
-            // it would strand them below the cursor forever.
+            // Advance the cursor only on a SUCCESSFUL apply. In-memory only
+            // (monotonic); persisting per change would thrash the state file under
+            // bursts — the reconnect path flushes it. `advance_live_cursor` (not
+            // `set_sync_cursor`) because a LIVE row may only move the watermark
+            // subject to the freezes that path carries: after a reconnect / rotation
+            // gap, and above a row whose own apply failed, this row's `sync_seq` is
+            // higher than rows that still need fetching, so advancing on it would
+            // strand them below the cursor forever.
             let Ok(applied) = apply_change(&ns, &pending_edges, &order_cache, change).await else {
+                // Skipping the advance is NOT enough on its own: the next live change
+                // applies fine and carries a higher `sync_seq`, and ITS advance jumps
+                // the watermark past this row — after which no `sync_seq > cursor`
+                // replay can reach it and the node is stale for good. Hold the cursor
+                // strictly below it until a catch-up has replayed it. Only node
+                // upserts carry a seq (an edge that merely buffered carries none and
+                // is retried from its own pending-edge queue), so `None` here is a
+                // change no cursor tracks.
+                if let Some(s) = seq {
+                    let generation = sync_state.lock().await.record_failed_live_apply(s);
+                    warn!(
+                        sync_seq = s,
+                        generation,
+                        "pull: live apply failed — holding the node cursor below it until a catch-up replays it"
+                    );
+                }
                 return Ok(None);
             };
             let mut st = sync_state.lock().await;
@@ -225,9 +240,10 @@ impl ApplySupabase for DaemonApply {
         })
     }
 
-    /// Freeze the node cursor for the duration of the gap. Runs on the same
-    /// sequential path as `apply`, so it lands before the first row broadcast after
-    /// the re-join — which is exactly the row that would otherwise advance the
+    /// Freeze the node cursor for the duration of the gap, and drop the coverage
+    /// mark so no catch-up running inside the gap can claim it closed. Runs on the
+    /// same sequential path as `apply`, so it lands before the first row broadcast
+    /// after the re-join — which is exactly the row that would otherwise advance the
     /// watermark past everything the gap swallowed.
     fn subscription_lost(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         let sync_state = self.sync_state.clone();
@@ -240,13 +256,22 @@ impl ApplySupabase for DaemonApply {
         })
     }
 
-    /// Ask the orchestrator's catch-up task to replay the gap. It is the catch-up —
-    /// not this hook — that releases the freeze, and only once the replayed window
-    /// is durable, so a failed or skipped catch-up degrades to re-replaying more
-    /// next time rather than to losing the window.
+    /// Record that the live stream is covering every table again, then ask the
+    /// orchestrator's catch-up task to replay the gap. It is the catch-up — not this
+    /// hook — that releases the freeze, and only once the replayed window is durable,
+    /// so a failed or skipped catch-up degrades to re-replaying more next time rather
+    /// than to losing the window.
+    ///
+    /// The coverage mark is what makes that release sound, and it is why this is
+    /// recorded even for the FIRST subscription of a session (which follows no
+    /// interruption): a catch-up cycle only ever replays up to the snapshot its probe
+    /// took, so the rows committed after that probe are covered by nothing unless the
+    /// channels were already joined when the cycle started.
     fn subscribed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let sync_state = self.sync_state.clone();
         let gap_catch_up = self.gap_catch_up.clone();
         Box::pin(async move {
+            sync_state.lock().await.mark_subscription_covering();
             gap_catch_up.notify_one();
         })
     }
@@ -1745,20 +1770,122 @@ mod tests {
 
         apply.subscription_lost().await;
         apply.apply(live_upsert("Y", 1, 101)).await.unwrap();
+        // Coverage is back — the half a snapshot replay cannot supply, and what makes
+        // the release below sound.
+        apply.subscribed().await;
 
         // Stand in for the catch-up cycle: it fetched the window (including X@100)
-        // and releases the generation it entered under.
+        // and releases exactly the freezes it entered under.
         {
             let mut st = apply.sync_state.lock().await;
-            let generation = st.pull_gap().expect("gap open");
+            let freezes = st.capture_freezes();
             st.set_sync_cursor(101);
-            assert!(st.close_pull_gap(generation));
+            assert!(st.release_freezes(freezes).gap_released);
         }
 
         apply.apply(live_upsert("Z", 1, 102)).await.unwrap();
         assert_eq!(
             apply.sync_state.lock().await.last_sync_cursor(),
             Some(102),
+            "post-replay live changes advance the watermark again"
+        );
+    }
+
+    /// Make every local read and write on this store fail, standing in for the
+    /// transient local-DB error a live apply can hit. The store's own connection is
+    /// already open, so the files are clobbered underneath it — the next statement
+    /// fails with "file is not a database". Returns the original bytes for
+    /// [`repair_local_store`], so the SAME `DaemonApply` can go on to apply the next
+    /// live change (which is the half of the scenario that strands the failed row).
+    fn break_local_store(dir: &tempfile::TempDir) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut saved = Vec::new();
+        for name in ["db", "db-wal", "db-shm"] {
+            let path = dir.path().join(name);
+            if path.exists() {
+                saved.push((path.clone(), std::fs::read(&path).unwrap()));
+                std::fs::write(&path, b"not a database").unwrap();
+            }
+        }
+        assert!(
+            !saved.is_empty(),
+            "the store must exist before it can break"
+        );
+        saved
+    }
+
+    /// Put back what [`break_local_store`] clobbered.
+    fn repair_local_store(saved: Vec<(std::path::PathBuf, Vec<u8>)>) {
+        for (path, bytes) in saved {
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    /// REGRESSION: a live apply that FAILS must keep its row above the watermark.
+    ///
+    /// Not advancing the cursor on the failure itself is not enough. The NEXT live
+    /// change applies fine and carries a HIGHER `sync_seq`, and its advance jumps the
+    /// watermark straight past the failure — after which no `sync_seq > cursor`
+    /// replay can fetch the failed row again. That node is stale for good, and a
+    /// later local edit pushes the stale content over the peer's via the LWW rebase.
+    ///
+    /// No subscription interruption happens here, so the pull-gap freeze is not
+    /// involved: this is the same permanent-unreachability shape reached by a
+    /// different route.
+    #[tokio::test]
+    async fn a_failed_live_apply_leaves_its_row_replayable() {
+        let (apply, dir) = daemon_apply(199).await;
+
+        // Node A's edit at seq 200 is delivered live, and its apply fails.
+        let saved = break_local_store(&dir);
+        apply.apply(live_upsert("A", 1, 200)).await.unwrap();
+        repair_local_store(saved);
+        assert!(
+            apply.ns.get_node("A").await.unwrap().is_none(),
+            "the failed apply wrote nothing — A exists only in the cloud"
+        );
+        assert_eq!(
+            apply.sync_state.lock().await.failed_live_apply_floor(),
+            Some(200),
+            "the failure arms the floor at its own seq"
+        );
+
+        // Node B's edit at seq 202 is delivered next and applies fine.
+        apply.apply(live_upsert("B", 1, 202)).await.unwrap();
+        assert!(
+            apply.ns.get_node("B").await.unwrap().is_some(),
+            "the later live change still applies — only the watermark is held"
+        );
+        assert_eq!(
+            apply.sync_state.lock().await.last_sync_cursor(),
+            Some(199),
+            "the cursor must NOT jump to 202 — that would strand A's seq 200 below it forever"
+        );
+    }
+
+    /// The hold is scoped to the unreplayed failure, not to the rest of the session:
+    /// once a catch-up has replayed the failed row, live advances resume.
+    #[tokio::test]
+    async fn live_cursor_advance_resumes_after_the_failed_row_is_replayed() {
+        let (apply, dir) = daemon_apply(199).await;
+
+        let saved = break_local_store(&dir);
+        apply.apply(live_upsert("A", 1, 200)).await.unwrap();
+        repair_local_store(saved);
+        apply.apply(live_upsert("B", 1, 202)).await.unwrap();
+
+        // Stand in for the catch-up cycle: `sync_seq > 199` re-fetched A@200, it
+        // applied this time, and the cycle releases exactly what it entered under.
+        {
+            let mut st = apply.sync_state.lock().await;
+            let freezes = st.capture_freezes();
+            st.set_sync_cursor(202);
+            assert!(st.release_freezes(freezes).floor_cleared);
+        }
+
+        apply.apply(live_upsert("C", 1, 203)).await.unwrap();
+        assert_eq!(
+            apply.sync_state.lock().await.last_sync_cursor(),
+            Some(203),
             "post-replay live changes advance the watermark again"
         );
     }

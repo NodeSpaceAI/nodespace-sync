@@ -160,6 +160,63 @@ pub struct SyncStateManager {
     /// construction at or below the gap floor and the startup catch-up replays from
     /// there — a persisted freeze flag would add nothing but a way to get stuck.
     pull_gap_generation: u64,
+    /// Whether the realtime subscription currently covers every replicated table.
+    ///
+    /// Starts `false` — a process that has not joined a channel yet has no coverage
+    /// at all. This is what makes a catch-up's gap release sound: a replay is only
+    /// ever caught up to the snapshot its `sync_seq` probe took, and the rows
+    /// committed after that probe are covered by the LIVE stream *only* if the
+    /// subscription was already joined when the cycle started. A cycle that ran
+    /// before the first join (or during an outage) has no such partner, so it may
+    /// not release a gap — see [`Self::capture_freezes`].
+    subscription_covering: bool,
+    /// Lowest node `sync_seq` whose LIVE apply failed since the last catch-up that
+    /// cleared it, or `None` when every delivered row applied.
+    ///
+    /// A failed apply leaves the cursor where it was, but the NEXT live row applies
+    /// fine and carries a higher `sync_seq` — so without this floor that row's
+    /// advance jumps the watermark straight past the failure and no
+    /// `sync_seq > cursor` replay can ever fetch it again. In-memory only, for the
+    /// same reason the gap freeze is: it exists to stop the *persisted* cursor from
+    /// over-claiming, so a reload always resumes at or below the floor.
+    failed_live_apply_floor: Option<u64>,
+    /// Generation of the failed-apply floor, bumped on EVERY recorded failure — not
+    /// only one that lowers the floor. A catch-up that started before a failure was
+    /// recorded may have taken its replay snapshot before that row was even
+    /// committed, so it must not clear it.
+    failed_live_apply_generation: u64,
+}
+
+/// The cursor freezes one catch-up cycle is entitled to release, captured at the
+/// cycle's start and handed back to [`SyncStateManager::release_freezes`] once the
+/// cycle's replayed window is durable.
+///
+/// Several independent things hold the live cursor down: a realtime subscription
+/// gap, the pre-join startup window (opened as a gap before the socket exists), and
+/// a live apply that failed. Each carries its own generation, and a release only
+/// ever clears the exact freeze state the cycle observed at its start — which is
+/// what stops one trigger's release from silently clearing another's hold.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FreezeSnapshot {
+    /// Generation of the pull gap this cycle may close. `None` when no gap is open,
+    /// and also when the subscription was **not** covering at capture time: this
+    /// cycle's replay stops at its snapshot boundary and nothing covers the rows
+    /// after it, so it cannot prove the window is closed.
+    gap: Option<u64>,
+    /// Generation of the failed-apply floor this cycle may clear, or `None` when no
+    /// live apply has failed since the last release.
+    failed_apply: Option<u64>,
+}
+
+/// What [`SyncStateManager::release_freezes`] actually released. A `false` means a
+/// newer freeze of that kind opened mid-cycle and deliberately still holds — logged
+/// rather than acted on, because holding is always the safe direction.
+#[derive(Clone, Copy, Debug)]
+pub struct FreezeRelease {
+    /// The realtime pull gap was closed.
+    pub gap_released: bool,
+    /// The failed-apply floor was cleared.
+    pub floor_cleared: bool,
 }
 
 impl SyncStateManager {
@@ -191,6 +248,9 @@ impl SyncStateManager {
             removed: HashSet::new(),
             pull_gap_open: false,
             pull_gap_generation: 0,
+            subscription_covering: false,
+            failed_live_apply_floor: None,
+            failed_live_apply_generation: 0,
         })
     }
 
@@ -310,24 +370,42 @@ impl SyncStateManager {
     /// The generation is bumped on every open, so a gap that opens while a catch-up
     /// is already running is not closed by that (now stale) catch-up: the freeze
     /// holds until a replay that started *after* the newer gap completes.
+    ///
+    /// Opening a gap also drops [`Self::subscription_covering`] — a gap IS the
+    /// statement that the live stream is not covering this window, whether it was
+    /// lost mid-session or never established (a fresh connection attempt opens one
+    /// before the socket exists, so the pre-join window is held too).
     pub fn open_pull_gap(&mut self) -> u64 {
         self.pull_gap_generation += 1;
         self.pull_gap_open = true;
+        self.subscription_covering = false;
         self.pull_gap_generation
     }
 
     /// Generation of the open pull gap, or `None` when the live cursor is free to
-    /// advance. A catch-up reads this BEFORE reading the cursor, and passes it back
-    /// to [`Self::close_pull_gap`] once the replayed window is durable.
+    /// advance. A catch-up reads this (via [`Self::capture_freezes`]) BEFORE reading
+    /// the cursor, and passes it back to [`Self::release_freezes`] once the replayed
+    /// window is durable.
     pub fn pull_gap(&self) -> Option<u64> {
         self.pull_gap_open.then_some(self.pull_gap_generation)
     }
 
-    /// Release the freeze for the gap identified by `generation`, letting the live
-    /// path advance the cursor again. Returns `false` — leaving the freeze in place
-    /// — when a newer gap has opened since, because that window has not been
-    /// replayed yet.
-    pub fn close_pull_gap(&mut self, generation: u64) -> bool {
+    /// Record that the realtime subscription covers every replicated table again.
+    ///
+    /// Deliberately does NOT close an open gap: coverage restored says nothing about
+    /// the window that was missed while it was absent — only a replay closes that.
+    /// What it does establish is that from here on the live stream carries
+    /// everything, which is the half a catch-up's snapshot replay cannot supply and
+    /// the reason [`Self::capture_freezes`] refuses to hand a gap to a cycle that
+    /// started without it.
+    pub fn mark_subscription_covering(&mut self) {
+        self.subscription_covering = true;
+    }
+
+    /// Release the freeze for the gap identified by `generation`. Returns `false` —
+    /// leaving the freeze in place — when a newer gap has opened since, because that
+    /// window has not been replayed yet.
+    fn close_pull_gap(&mut self, generation: u64) -> bool {
         if self.pull_gap_open && self.pull_gap_generation == generation {
             self.pull_gap_open = false;
             return true;
@@ -335,20 +413,102 @@ impl SyncStateManager {
         false
     }
 
+    // ── Failed live apply ─────────────────────────────────────────────────────
+
+    /// Record that the LIVE apply of the row at `seq` failed, and hold the live
+    /// cursor strictly below it until a catch-up has replayed it.
+    ///
+    /// A failed apply on its own leaves the cursor untouched, which looks safe — but
+    /// the next live row applies fine and carries a HIGHER `sync_seq`, and its
+    /// advance jumps the watermark past the failure. From then on the failed row sits
+    /// below the cursor and no `sync_seq > cursor` replay can ever fetch it again.
+    /// Tracking the LOWEST failure is sufficient: a replay from below it re-fetches
+    /// every later failure in the same pass.
+    ///
+    /// Returns the new floor generation. It is bumped on every call, even when the
+    /// floor does not move, so a catch-up already in flight — whose replay snapshot
+    /// may predate this row's commit — cannot clear it.
+    pub fn record_failed_live_apply(&mut self, seq: u64) -> u64 {
+        self.failed_live_apply_generation += 1;
+        self.failed_live_apply_floor = Some(match self.failed_live_apply_floor {
+            Some(floor) => floor.min(seq),
+            None => seq,
+        });
+        self.failed_live_apply_generation
+    }
+
+    /// The lowest live `sync_seq` that failed to apply since the last catch-up
+    /// cleared the floor, if any. The live cursor is clamped strictly below it.
+    pub fn failed_live_apply_floor(&self) -> Option<u64> {
+        self.failed_live_apply_floor
+    }
+
+    // ── Freeze capture / release ──────────────────────────────────────────────
+
+    /// The cursor freezes this catch-up cycle is entitled to release, read at the
+    /// cycle's start — BEFORE its replay reads the cursor or probes the cloud
+    /// snapshot boundary. Anything that opens or re-arms a freeze after this point
+    /// bumps its generation and is therefore NOT released by this cycle.
+    pub fn capture_freezes(&self) -> FreezeSnapshot {
+        FreezeSnapshot {
+            // Only a cycle that starts with the subscription already covering can
+            // close a gap: its replay reaches its snapshot probe, and the live stream
+            // has to carry everything past it. A cycle that runs before the first
+            // join — or during an outage — leaves rows between its probe and the next
+            // join covered by nothing, so it must hold.
+            gap: self.pull_gap().filter(|_| self.subscription_covering),
+            failed_apply: self
+                .failed_live_apply_floor
+                .map(|_| self.failed_live_apply_generation),
+        }
+    }
+
+    /// Release the freezes `snapshot` captured, now that this cycle's replayed window
+    /// is durable, letting the live path advance the cursor again.
+    ///
+    /// Each freeze is released against its OWN generation, so the triggers compose
+    /// rather than override: a subscription gap that opened mid-cycle still holds
+    /// even though the failed-apply floor is cleared, and vice versa. A caller whose
+    /// replay did not run to completion must not call this at all — a partial replay
+    /// has not covered the window either freeze is protecting.
+    pub fn release_freezes(&mut self, snapshot: FreezeSnapshot) -> FreezeRelease {
+        let gap_released = snapshot.gap.is_some_and(|g| self.close_pull_gap(g));
+        let floor_cleared = snapshot.failed_apply.is_some_and(|g| {
+            let current = self.failed_live_apply_generation;
+            if current == g {
+                self.failed_live_apply_floor = None;
+            }
+            current == g
+        });
+        FreezeRelease {
+            gap_released,
+            floor_cleared,
+        }
+    }
+
     /// Advance the cursor from a LIVE realtime apply.
     ///
-    /// Same monotonic advance as [`Self::set_sync_cursor`], except it is suppressed
-    /// while a pull gap is open — a live row observed after a subscription
-    /// interruption proves nothing about the rows the interruption swallowed.
+    /// Same monotonic advance as [`Self::set_sync_cursor`], except it is held back by
+    /// the two live-path freezes — a live row proves only what it itself carries:
+    ///
+    /// * **Pull gap open** ⇒ suppressed entirely. A row observed after a subscription
+    ///   interruption proves nothing about the rows the interruption swallowed.
+    /// * **Failed-apply floor set** ⇒ clamped strictly below it. The failed row is
+    ///   only still reachable while it sits ABOVE the cursor.
+    ///
     /// The catch-up replay uses `set_sync_cursor` directly: it *has* fetched the
-    /// whole window, so its advance is authoritative and unaffected by the freeze.
+    /// whole window, so its advance is authoritative and unaffected by either.
     /// Returns whether the cursor actually moved.
     pub fn advance_live_cursor(&mut self, cursor: u64) -> bool {
         if self.pull_gap_open {
             return false;
         }
+        let capped = match self.failed_live_apply_floor {
+            Some(floor) => cursor.min(floor.saturating_sub(1)),
+            None => cursor,
+        };
         let before = self.state.last_sync_cursor;
-        self.set_sync_cursor(cursor);
+        self.set_sync_cursor(capped);
         self.state.last_sync_cursor != before
     }
 
@@ -1024,6 +1184,200 @@ mod tests {
         // The catch-up started after the second gap does release it.
         assert!(mgr.close_pull_gap(second));
         assert!(mgr.advance_live_cursor(500));
+    }
+
+    /// REGRESSION (failed live apply): a live apply that fails leaves the cursor
+    /// where it was, which looks safe — but the NEXT live change applies fine and
+    /// carries a HIGHER `sync_seq`, and its advance jumps the watermark past the
+    /// failure. From then on the failed row sits below the cursor and no
+    /// `sync_seq > cursor` replay can ever fetch it again.
+    ///
+    /// No subscription interruption happens here, so the pull-gap freeze never fires:
+    /// this is the same permanent-unreachability shape by a different route, and it
+    /// needs a per-session low-water mark of its own.
+    #[test]
+    fn a_live_change_cannot_advance_the_cursor_past_a_failed_apply() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.mark_subscription_covering();
+        assert!(mgr.advance_live_cursor(199), "live advance while healthy");
+
+        // Node A at seq 200 is delivered and its apply fails (a transient local DB
+        // error, a conflict path returning `Err`).
+        mgr.record_failed_live_apply(200);
+
+        // Node B at seq 202 is delivered next and applies fine.
+        assert!(
+            !mgr.advance_live_cursor(202),
+            "a live row must not move the watermark past a row that failed to apply"
+        );
+        assert_eq!(
+            mgr.last_sync_cursor(),
+            Some(199),
+            "seq 200 must stay ABOVE the cursor so the catch-up replay still sees it"
+        );
+
+        // A second, HIGHER failure does not raise the floor — the lowest one governs,
+        // because a replay from below it re-fetches every later failure in one pass.
+        mgr.record_failed_live_apply(205);
+        assert_eq!(mgr.failed_live_apply_floor(), Some(200));
+
+        // The catch-up replayed from 199, so both 200 and 205 landed; it releases.
+        let freezes = mgr.capture_freezes();
+        mgr.set_sync_cursor(205);
+        assert!(mgr.release_freezes(freezes).floor_cleared);
+        assert!(
+            mgr.advance_live_cursor(210),
+            "live advance resumes after replay"
+        );
+        assert_eq!(mgr.last_sync_cursor(), Some(210));
+    }
+
+    /// A failure recorded while a catch-up is mid-flight must NOT be cleared by that
+    /// catch-up: its replay snapshot may have been taken before that row was even
+    /// committed. The generation is bumped on EVERY failure — not only one that
+    /// lowers the floor — precisely so this still holds for a higher second failure.
+    #[test]
+    fn a_failure_recorded_mid_catch_up_survives_that_catch_ups_release() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.mark_subscription_covering();
+        mgr.set_sync_cursor(99);
+        mgr.record_failed_live_apply(200);
+
+        let in_flight = mgr.capture_freezes();
+        // A second row fails while that cycle is still running. It does not lower the
+        // floor…
+        mgr.record_failed_live_apply(300);
+        assert_eq!(mgr.failed_live_apply_floor(), Some(200));
+        // …but it must still keep the cycle from clearing it.
+        assert!(
+            !mgr.release_freezes(in_flight).floor_cleared,
+            "the in-flight catch-up must not clear a failure it never replayed"
+        );
+        assert_eq!(mgr.failed_live_apply_floor(), Some(200), "the floor holds");
+        assert!(mgr.advance_live_cursor(400));
+        assert_eq!(
+            mgr.last_sync_cursor(),
+            Some(199),
+            "the live cursor may climb to just below the floor, never past it"
+        );
+
+        // A cycle that starts after it does clear it.
+        let fresh = mgr.capture_freezes();
+        assert!(mgr.release_freezes(fresh).floor_cleared);
+        assert_eq!(mgr.failed_live_apply_floor(), None);
+        assert!(mgr.advance_live_cursor(400));
+    }
+
+    /// REGRESSION (pre-connect startup window): the startup catch-up and the realtime
+    /// socket are spawned concurrently. If the cycle's `sync_seq` probe completes
+    /// before the first `phx_join` is confirmed, the rows committed in between reach
+    /// neither path — they are above the replay's snapshot boundary, and Realtime only
+    /// carries post-join commits. Nothing was LOST (there was never coverage to lose),
+    /// so no interruption opens a gap and the next live change would advance straight
+    /// past that window.
+    ///
+    /// The orchestrator therefore holds the cursor with a gap opened before the socket
+    /// exists — and the cycle that ran before the join must not be the one to release
+    /// it, or the hold buys nothing.
+    #[test]
+    fn a_catch_up_that_ran_before_the_first_join_cannot_close_the_startup_gap() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.set_sync_cursor(99);
+
+        // The orchestrator holds the cursor before it builds the sync service.
+        let startup = mgr.open_pull_gap();
+
+        // The startup catch-up runs to completion while the socket is still
+        // handshaking: it replays up to ITS probe and finds nothing beyond.
+        let early = mgr.capture_freezes();
+        mgr.set_sync_cursor(150);
+        assert!(
+            !mgr.release_freezes(early).gap_released,
+            "a cycle that ran before the first join has no live stream to hand off to"
+        );
+        assert_eq!(mgr.pull_gap(), Some(startup), "the pre-connect gap holds");
+        assert!(
+            !mgr.advance_live_cursor(400),
+            "so the first post-join row cannot jump the window either"
+        );
+        assert_eq!(mgr.last_sync_cursor(), Some(150));
+
+        // The socket joins. The cycle the first `Subscribed` drives DOES have the live
+        // stream carrying everything past its probe, so it releases the hold.
+        mgr.mark_subscription_covering();
+        assert_eq!(
+            mgr.pull_gap(),
+            Some(startup),
+            "coverage alone does not close the window it never covered"
+        );
+        let joined = mgr.capture_freezes();
+        mgr.set_sync_cursor(300);
+        assert!(mgr.release_freezes(joined).gap_released);
+        assert!(mgr.advance_live_cursor(400));
+        assert_eq!(mgr.last_sync_cursor(), Some(400));
+    }
+
+    /// The triggers that hold the live cursor — a subscription gap, the pre-connect
+    /// startup window (a gap opened before the socket exists), and a failed live
+    /// apply — each release against their OWN generation, so releasing one never
+    /// silently clears another.
+    #[test]
+    fn releasing_one_freeze_never_clears_another() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.mark_subscription_covering();
+        mgr.set_sync_cursor(99);
+
+        // Both holds armed: a live apply failed at 200, then the socket dropped.
+        mgr.record_failed_live_apply(200);
+        let gap = mgr.open_pull_gap();
+
+        // A cycle that runs INSIDE the outage replays the failed row (it is below the
+        // cycle's probe, so `sync_seq > cursor` fetches it) but cannot vouch for the
+        // rows after that probe — nothing is subscribed to carry them. So it clears
+        // the floor and leaves the gap holding.
+        let inside = mgr.capture_freezes();
+        let released = mgr.release_freezes(inside);
+        assert!(
+            released.floor_cleared,
+            "the replay did re-fetch and apply the failed row"
+        );
+        assert!(
+            !released.gap_released,
+            "but nothing covers the rows committed after its probe"
+        );
+        assert_eq!(mgr.pull_gap(), Some(gap));
+        assert!(
+            !mgr.advance_live_cursor(400),
+            "the gap still holds the cursor on its own"
+        );
+
+        // Coverage returns and the cycle the `Subscribed` drives closes the gap.
+        mgr.mark_subscription_covering();
+        let after = mgr.capture_freezes();
+        assert!(mgr.release_freezes(after).gap_released);
+        assert!(mgr.advance_live_cursor(400));
+        assert_eq!(mgr.last_sync_cursor(), Some(400));
+
+        // The other direction: a live apply fails while a catch-up is already in
+        // flight. That cycle captured no floor at all, so its release cannot clear the
+        // one that appeared behind its back.
+        let in_flight = mgr.capture_freezes();
+        mgr.record_failed_live_apply(500);
+        assert!(
+            !mgr.release_freezes(in_flight).floor_cleared,
+            "a failure the cycle never replayed must survive it"
+        );
+        assert_eq!(mgr.failed_live_apply_floor(), Some(500));
+        assert!(mgr.advance_live_cursor(600));
+        assert_eq!(
+            mgr.last_sync_cursor(),
+            Some(499),
+            "clamped strictly below the failure rather than jumping past it"
+        );
     }
 
     /// The freeze is in-memory only, and safely so: it exists to stop the PERSISTED
