@@ -299,9 +299,13 @@ pub async fn retry_pending_deletes(
 /// left the stale edge in place, and its follow-up edge pass is additive, so a node
 /// moved while offline ended up with two incoming `has_child` edges. The ordering
 /// guarantee above is the part that must not be re-derived per call site.
+///
+/// `token` is read once per request rather than taken as a `&str`, so a JWT
+/// rotation landing between the insert and the delete reaches the delete with the
+/// fresh credential instead of retrying the whole move next sweep.
 pub async fn repush_parent_move(
     writer: &PostgrestWriter,
-    jwt: &str,
+    token: impl Fn() -> String,
     id: &str,
     old_parent: Option<&str>,
     new_parent: Option<&str>,
@@ -319,7 +323,7 @@ pub async fn repush_parent_move(
             "relationship_type": "has_child",
             "properties": json!({}),
         });
-        match writer.insert_relationship(jwt, &edge).await {
+        match writer.insert_relationship(&token(), &edge).await {
             Ok(WriteOutcome::Applied { .. }) => debug!(
                 node_id = id,
                 new_parent = parent,
@@ -341,7 +345,7 @@ pub async fn repush_parent_move(
     }
     if let Some(parent) = old {
         let stale = edge_id(parent, id, "has_child");
-        if let Err(e) = writer.delete_relationship(jwt, &stale).await {
+        if let Err(e) = writer.delete_relationship(&token(), &stale).await {
             error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored");
         }
     }
@@ -1027,7 +1031,7 @@ where
         old_parent: Option<&str>,
         new_parent: Option<&str>,
     ) {
-        repush_parent_move(&self.writer, &self.token(), id, old_parent, new_parent).await
+        repush_parent_move(&self.writer, || self.token(), id, old_parent, new_parent).await
     }
 
     async fn handle_node_delete(&self, node_id: String, source: Option<String>) -> Result<()> {
