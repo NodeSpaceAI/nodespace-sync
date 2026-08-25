@@ -1546,14 +1546,28 @@ impl PushSweepContext {
                 // two parents for every peer. Repair it here with the same
                 // insert-then-delete ordering the live push path uses, so the node is
                 // never parentless mid-move.
-                repush_parent_move(
-                    &self.writer,
-                    jwt,
-                    id,
-                    cloud.parent_id.as_deref(),
-                    local.parent_id.as_deref(),
-                )
-                .await;
+                //
+                // Re-read the parent rather than reusing the one gathered for the
+                // conflict comparison, and act only on a read that SUCCEEDED. That
+                // comparison tolerates a failed lookup (it degrades to a spurious
+                // structural classification, which resolves identically), but the
+                // repair does not: a failed read that reads as "root" would delete
+                // the node's cloud parent edge and orphan it there.
+                match self.node_service.get_parent(id).await {
+                    Ok(local_parent) => {
+                        repush_parent_move(
+                            &self.writer,
+                            jwt,
+                            id,
+                            cloud.parent_id.as_deref(),
+                            local_parent.as_ref().map(|p| p.id.as_str()),
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        warn!(node = %id, error = %e, "unsynced push sweep: local parent unreadable — leaving the cloud edges alone rather than guessing this node is a root")
+                    }
+                }
                 ReconcileOutcome::Pushed(cloud_version_for_echo(cloud_version, id))
             }
             Ok(WriteOutcome::NotApplied) => {
