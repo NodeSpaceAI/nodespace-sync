@@ -154,7 +154,25 @@ impl SyncError {
 pub struct NodeSyncState {
     /// The node being tracked
     pub node_id: String,
-    /// Cloud version confirmed as synced
+    /// Cloud version confirmed as synced — recorded **only** when this device's row
+    /// and the cloud row are known to have held the same content at that cloud
+    /// version: a confirmed push, or a pull apply that actually landed (or that the
+    /// stale/LWW gate recognised as this device's own echo).
+    ///
+    /// The restriction is load-bearing, not decorative. Two consumers read this as
+    /// evidence rather than as a hint:
+    /// - it is the OCC base for conflict resolution, so a value recorded without the
+    ///   corresponding content makes `ConflictResolver::detect` report `NoConflict`
+    ///   for two rows that share no ancestor — and the connect-heal sweep then
+    ///   fast-forwards a write over the other side with no conflict resolution and
+    ///   no recovery snapshot;
+    /// - it gates the push sweep (`find_unsynced_nodes` selects
+    ///   `local_version > last_synced_cloud_version`), so raising it on a row this
+    ///   device never adopted also narrows what the sweep will ever re-push.
+    ///
+    /// A pull whose upsert the gate DECLINED, and a sweep that YIELDS to the cloud,
+    /// therefore record nothing here: neither leaves the local row holding the cloud
+    /// content.
     pub last_synced_cloud_version: u64,
     /// Version awaiting cloud confirmation (partial write recovery)
     pub pending_confirmation: Option<u64>,

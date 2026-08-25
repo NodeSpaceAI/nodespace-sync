@@ -298,10 +298,18 @@ pub async fn run_reconnect_replay(
                 // the raw cloud number there would put the node permanently beyond the
                 // sweep's reach, so record `min(local, cloud)` — see
                 // `synced_mark_version`.
+                //
+                // Rows the stale/LWW gate DECLINED are excluded. Their `sync_seq` is
+                // covered by `page_max` (nothing is owed to the cursor for them), but
+                // the local row kept its own content and never held the cloud row's —
+                // recording `last_synced_cloud_version` there asserts a descent this
+                // device cannot back, and the connect-heal sweep reads that assertion
+                // as permission to write local content over the cloud row.
                 if let Some(page_max) = outcome.applied_up_to {
                     let marked: Vec<(String, u64)> = page
                         .iter()
                         .filter(|c| c.sync_seq().is_some_and(|seq| seq <= page_max))
+                        .filter(|c| !outcome.gate_declined.contains(c.id()))
                         .filter_map(|c| c.synced_node())
                         .collect();
                     // A page of nothing but tombstones marks nothing — skip the read

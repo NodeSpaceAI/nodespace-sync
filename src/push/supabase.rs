@@ -132,7 +132,7 @@ const EDGE_ID_NAMESPACE: uuid::Uuid =
 /// relationship deletes are wired (the follow-up), the `DELETE ?id=eq.<id>`
 /// MUST recompute `edge_id(in, out, type)` with the identical inputs, or it won't
 /// find the row to remove.
-pub(crate) fn edge_id(in_node: &str, out_node: &str, relationship_type: &str) -> String {
+pub fn edge_id(in_node: &str, out_node: &str, relationship_type: &str) -> String {
     let name = format!("{in_node}:{out_node}:{relationship_type}");
     uuid::Uuid::new_v5(&EDGE_ID_NAMESPACE, name.as_bytes()).to_string()
 }
@@ -282,6 +282,69 @@ pub async fn retry_pending_deletes(
         "pending delete retry: replicated deletes the live push could not send"
     );
     cleared.len()
+}
+
+/// Re-propagate a structural move after an LWW content win.
+///
+/// A content write carries no edge change, so when the local parent differs from
+/// the cloud's the `has_child` edge has to be moved too: insert the new-parent
+/// edge FIRST (the node is never parentless mid-move), then delete the stale one.
+/// Both endpoints are deterministic edge ids, so this is idempotent — a `23505` on
+/// insert and a zero-row delete each mean "already converged". A `None` parent is a
+/// root: nothing to insert (became root) or nothing to delete (was root).
+///
+/// Free rather than a method because BOTH write paths that resolve a
+/// `StructuralAndContent` conflict need it — the live push consumer and the
+/// connect-heal sweep's reconcile. The sweep previously wrote only the node row and
+/// left the stale edge in place, and its follow-up edge pass is additive, so a node
+/// moved while offline ended up with two incoming `has_child` edges. The ordering
+/// guarantee above is the part that must not be re-derived per call site.
+pub async fn repush_parent_move(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    id: &str,
+    old_parent: Option<&str>,
+    new_parent: Option<&str>,
+) {
+    let old = old_parent.map(strip_thing);
+    let new = new_parent.map(strip_thing);
+    if old == new {
+        return; // no structural change
+    }
+    if let Some(parent) = new {
+        let edge = json!({
+            "id": edge_id(parent, id, "has_child"),
+            "in_node": parent,
+            "out_node": id,
+            "relationship_type": "has_child",
+            "properties": json!({}),
+        });
+        match writer.insert_relationship(jwt, &edge).await {
+            Ok(WriteOutcome::Applied { .. }) => debug!(
+                node_id = id,
+                new_parent = parent,
+                "supabase push: moved has_child edge to new parent"
+            ),
+            // NotApplied = the new-parent edge was RLS-rejected (42501) or an OCC
+            // miss — 0 rows written. Under open-default moving a node
+            // under a restricted collection the actor can't write lands here. Do
+            // NOT delete the old edge, or the node is stranded parentless.
+            Ok(WriteOutcome::NotApplied) => {
+                warn!(node_id = id, new_parent = parent, "supabase push: move-edge insert not applied (RLS reject / OCC) — keeping old parent edge");
+                return;
+            }
+            Err(e) => {
+                error!(error = %e, node_id = id, "supabase push: move-edge insert errored — leaving stale edge");
+                return; // don't delete the old edge if the new one didn't land
+            }
+        }
+    }
+    if let Some(parent) = old {
+        let stale = edge_id(parent, id, "has_child");
+        if let Err(e) = writer.delete_relationship(jwt, &stale).await {
+            error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored");
+        }
+    }
 }
 
 /// Has this node landed a confirmed push before? `None` (no sync-state entry)
@@ -955,58 +1018,16 @@ where
         }
     }
 
-    /// Re-propagate a structural move after an LWW content win. The content
-    /// `update_node` carries no edge change, so when the local parent differs from
-    /// cloud's we move the `has_child` edge too: insert the new parent edge first
-    /// (the node is never parentless mid-move), then delete the stale one. Both
-    /// endpoints are deterministic edge ids, so this is idempotent — a `23505` on
-    /// insert and a zero-row delete each mean "already converged". A `None` parent
-    /// is a root: nothing to insert (became root) or nothing to delete (was root).
+    /// Re-propagate a structural move after this consumer's LWW content win.
+    /// Delegates to the free [`repush_parent_move`] so the connect-heal sweep,
+    /// which resolves the same conflict class, runs the identical repair.
     async fn repush_parent_move(
         &self,
         id: &str,
         old_parent: Option<&str>,
         new_parent: Option<&str>,
     ) {
-        let old = old_parent.map(strip_thing);
-        let new = new_parent.map(strip_thing);
-        if old == new {
-            return; // no structural change
-        }
-        if let Some(parent) = new {
-            let edge = json!({
-                "id": edge_id(parent, id, "has_child"),
-                "in_node": parent,
-                "out_node": id,
-                "relationship_type": "has_child",
-                "properties": json!({}),
-            });
-            match self.writer.insert_relationship(&self.token(), &edge).await {
-                Ok(WriteOutcome::Applied { .. }) => debug!(
-                    node_id = id,
-                    new_parent = parent,
-                    "supabase push: moved has_child edge to new parent"
-                ),
-                // NotApplied = the new-parent edge was RLS-rejected (42501) or an OCC
-                // miss — 0 rows written. Under open-default moving a node
-                // under a restricted collection the actor can't write lands here. Do
-                // NOT delete the old edge, or the node is stranded parentless.
-                Ok(WriteOutcome::NotApplied) => {
-                    warn!(node_id = id, new_parent = parent, "supabase push: move-edge insert not applied (RLS reject / OCC) — keeping old parent edge");
-                    return;
-                }
-                Err(e) => {
-                    error!(error = %e, node_id = id, "supabase push: move-edge insert errored — leaving stale edge");
-                    return; // don't delete the old edge if the new one didn't land
-                }
-            }
-        }
-        if let Some(parent) = old {
-            let stale = edge_id(parent, id, "has_child");
-            if let Err(e) = self.writer.delete_relationship(&self.token(), &stale).await {
-                error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored");
-            }
-        }
+        repush_parent_move(&self.writer, &self.token(), id, old_parent, new_parent).await
     }
 
     async fn handle_node_delete(&self, node_id: String, source: Option<String>) -> Result<()> {
