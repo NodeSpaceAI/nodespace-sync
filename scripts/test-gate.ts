@@ -10,10 +10,14 @@
  * immediately" does not hold here; a pre-push gate is where that protection
  * pays for itself.
  *
- * This gate only activates once Husky has wired it in via the `prepare` script
- * (i.e. after `bun install`). It is a local convenience, not a server-side
- * enforcement backstop — a push from a machine that never ran `bun install` is
- * not gated.
+ * Invoked by `.githooks/pre-push`, which is a tracked file in a tracked
+ * directory: it is present in every checkout and in every tree made by
+ * `git worktree add`, with no install or generation step in between.
+ * `core.hooksPath` points at that directory and is inherited by every linked
+ * worktree of a clone; `scripts/install-git-hooks.ts` sets it, and `bun install`
+ * runs that script. It is still a local gate rather than a server-side backstop
+ * — a clone that has never had its hooks wired is not gated — but every hook
+ * path that does run says so, loudly, one way or the other.
  *
  * Bypass: git push --no-verify. Reserved for WIP Handoff Commits (see
  * CLAUDE.md) — multi-session work, approaching context limits, a natural

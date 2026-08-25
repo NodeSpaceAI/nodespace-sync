@@ -1,1 +1,25 @@
-bun run scripts/test-gate.ts
+#!/usr/bin/env sh
+#
+# Tripwire, not a hook implementation. The real pre-push test gate is
+# `.githooks/pre-push`.
+#
+# A clone whose `core.hooksPath` still reads `.husky/_` reaches this file
+# through the husky wrapper that an earlier `bun install` generated. Left to
+# itself that wrapper would find no hook to run and let the push through in
+# silence, which is precisely the failure this repo moved its hooks to fix. So
+# refuse the push and say what to run.
+#
+# This is a safety device, not compatibility support: it does not keep the old
+# path working, it makes the old path impossible to use unnoticed. It stops
+# being reachable — and the `.husky` directory can go — once every clone in use
+# has been re-wired.
+
+echo "" >&2
+echo "✗ pre-push gate: this clone is still wired to the old husky hook path." >&2
+echo "  core.hooksPath is '$(git config --get core.hooksPath)'; the gate now lives in .githooks." >&2
+echo "  Push blocked — the test suite did NOT run." >&2
+echo "" >&2
+echo "  Re-wire this clone (once, and every worktree of it follows):" >&2
+echo "    bun install          # or: bun run hooks:install" >&2
+echo "" >&2
+exit 1
