@@ -239,21 +239,32 @@ impl ApplySupabase for DaemonApply {
             let Some((id, cloud_v)) = synced_node else {
                 return Ok(None);
             };
+            let local_v = applied.local_version.map(|v| v.max(0) as u64);
             // Record the pulled node synced in LOCAL version space — the space
             // `find_unsynced_nodes` compares against. The cloud number can sit ABOVE
             // the local row (one apply closes a multi-version cloud jump), and marking
             // it there hides every later local edit from the connect-heal sweep
-            // forever. A gate-skipped row wrote nothing, and the gate only skips when
-            // the local row is at or ahead of cloud — so the cloud version is already
-            // the lower of the two in that branch.
-            let local_v = applied.local_version.map(|v| v.max(0) as u64);
-            st.mark_synced(
-                &id,
-                match local_v {
-                    Some(local_v) => synced_mark_version(local_v, cloud_v),
-                    None => cloud_v,
-                },
-            );
+            // forever.
+            //
+            // ONLY for a row that now holds the cloud content: either it was written,
+            // or the gate recognised it as this device's own echo. A row the gate
+            // DECLINED (local ahead, or local newer on a version tie) kept its own,
+            // different content — recording it synced at the cloud version it just
+            // refused would make `last_synced_cloud_version` assert a descent this
+            // device never had, and the connect-heal sweep reads that assertion as
+            // permission to write local content over the cloud row.
+            if applied.converged {
+                st.mark_synced(
+                    &id,
+                    match local_v {
+                        Some(local_v) => synced_mark_version(local_v, cloud_v),
+                        // Own echo: nothing was written, but the local row sits at
+                        // exactly this cloud version (that is what the gate matched
+                        // on), so the cloud number IS the local one here.
+                        None => cloud_v,
+                    },
+                );
+            }
             // The L2 local-echo key: armed only for a row we actually WROTE, and only
             // at the version that row now holds — a version no later local edit can
             // reach, which is what stops this cache from swallowing a genuine one.
@@ -323,6 +334,21 @@ pub struct Applied {
     /// that read is indistinguishable from the write itself — and mistaking a
     /// user's own edit for a pull-applied one arms the echo cache against it.
     pub local_version: Option<i64>,
+    /// Does the local row hold the CLOUD content this change carried?
+    ///
+    /// `true` when the upsert was written, and when the gate skipped it as this
+    /// device's own echo (version tie, identical `modified_at`) — in both cases
+    /// the row genuinely reflects the cloud version, so recording it as synced is
+    /// an honest claim. `false` when the gate DECLINED the write because the local
+    /// row is ahead of, or newer than, the cloud row: the row keeps its own
+    /// content, and `last_synced_cloud_version` recorded there would assert a
+    /// descent this device cannot back. That claim is exactly what the
+    /// connect-heal sweep reads as permission to rebase a write onto the cloud
+    /// row, so a false one puts a peer's content at risk.
+    ///
+    /// Always `false` for edges, deletes and tombstones — none of them is a node
+    /// the pull marks synced.
+    pub converged: bool,
 }
 
 impl Applied {
@@ -331,6 +357,7 @@ impl Applied {
         Self {
             durable,
             local_version: None,
+            converged: false,
         }
     }
 }
@@ -347,6 +374,9 @@ pub async fn apply_change(
     change: RemoteApply,
 ) -> Result<Applied, ()> {
     let mut local_version = None;
+    // Only a node upsert whose content the local row now holds sets this — see
+    // `Applied::converged`.
+    let mut converged = false;
     match change {
         RemoteApply::NodeUpsert { node } => {
             // Tombstone (ADR-042): a soft-deleted cloud row arrives here as
@@ -378,7 +408,17 @@ pub async fn apply_change(
             }
             let core = node.to_core_node();
             match apply_node_upsert(ns, &core.id, &core, core.version).await {
-                Ok(landed) => local_version = landed,
+                Ok(UpsertApplied::Written(landed)) => {
+                    local_version = Some(landed);
+                    converged = true;
+                }
+                // Nothing written, but the row already holds this cloud content —
+                // honest to record synced, and doing so is what stops the sweep
+                // re-uploading the tenant on every reconnect.
+                Ok(UpsertApplied::AlreadyConverged) => converged = true,
+                // Nothing written and the local row kept its own content: recording
+                // a sync mark here would claim a descent this device never had.
+                Ok(UpsertApplied::LocalRetained) => {}
                 Err(e) => {
                     error!(node_id = %core.id, error = %e, "apply: node upsert failed");
                     return Err(());
@@ -523,6 +563,7 @@ pub async fn apply_change(
     Ok(Applied {
         durable: true,
         local_version,
+        converged,
     })
 }
 
@@ -982,30 +1023,101 @@ async fn drain_pending_edges(
     }
 }
 
-/// Decide whether an incoming cloud upsert should be SKIPPED rather than written
-/// locally. Pure so the LWW tie-break is unit-testable:
+/// What the stale / echo / LWW gate decided about an incoming cloud upsert.
 ///
-/// - local **strictly ahead** in version ⇒ skip (stale re-delivery).
-/// - version **tie** ⇒ Last-Writer-Wins by `modified_at`: skip when local is at
-///   least as recent (our own echo when the times are equal, or a concurrent local
-///   edit that should win on the push side when local is newer); apply only when
-///   the cloud row is **strictly newer**. The old `local.version >= cloud` gate
-///   skipped *every* tie, stranding the offline-reconnect loser (B's unpushed edit
-///   and A's cloud edit are the same version) on its losing content forever.
-/// - local **behind** ⇒ apply (normal catch-up).
-fn skip_cloud_upsert(
+/// The two skip cases are kept apart because they say opposite things about what
+/// the local row now holds, and every caller that records a sync mark depends on
+/// the difference — see [`Applied::converged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpsertGate {
+    /// Write the cloud row locally.
+    Apply,
+    /// Skip: the local row ALREADY holds this cloud row's content — a version tie
+    /// with an identical `modified_at`, i.e. this device's own write echoed back.
+    /// Nothing is written, but the row genuinely reflects the cloud version.
+    AlreadyConverged,
+    /// Skip: the local row is strictly ahead of the cloud row (a stale
+    /// re-delivery), or wins the LWW tie-break on a version tie. Either way the
+    /// local row KEEPS ITS OWN, different content — it does not hold the cloud
+    /// row's.
+    LocalRetained,
+}
+
+/// Re-quantise a timestamp to the resolution the cloud column actually stores.
+///
+/// The tenant schema types `nodes.modified_at` as `TIMESTAMPTZ` — microseconds —
+/// while the local store writes an RFC 3339 string straight off `Utc::now()`, which
+/// carries nanoseconds. A timestamp that round-trips through the cloud therefore
+/// comes back at a DIFFERENT sub-microsecond value from the row it was sent from,
+/// purely from re-quantisation. Comparing at the finer resolution compares that,
+/// not the writes, and this device's own echo would read as a locally-newer edit
+/// and never be recognised as converged — leaving the pull with no mark to record
+/// for a row it genuinely shares with the cloud.
+///
+/// **Rounds rather than truncates, to match Postgres.** Postgres rounds fractional
+/// seconds to the nearest microsecond on input, so truncating here disagrees with
+/// it by one microsecond exactly when the nanoseconds round UP — and the local side
+/// then reads as *older* than its own echo, which classifies as `Apply` and rewrites
+/// the row with content it already holds, bumping its version for nothing. Rounding
+/// agrees with Postgres; and if the cloud ever truncated instead, the disagreement
+/// would land on `LocalRetained`, i.e. a missed mark and an extra probe rather than
+/// a spurious write. Wrong in the harmless direction either way.
+fn at_cloud_resolution(t: DateTime<Utc>) -> DateTime<Utc> {
+    use chrono::SubsecRound as _;
+    t.round_subsecs(6)
+}
+
+/// Classify an incoming cloud upsert. Pure so the LWW tie-break is unit-testable:
+///
+/// - local **strictly ahead** in version ⇒ `LocalRetained` (stale re-delivery).
+/// - version **tie** ⇒ Last-Writer-Wins by `modified_at`: an identical timestamp
+///   is our own echo (`AlreadyConverged`); a strictly newer local timestamp is a
+///   concurrent local edit that should win on the push side (`LocalRetained`);
+///   apply only when the cloud row is **strictly newer**. The old
+///   `local.version >= cloud` gate skipped *every* tie, stranding the
+///   offline-reconnect loser (B's unpushed edit and A's cloud edit are the same
+///   version) on its losing content forever.
+/// - local **behind** ⇒ `Apply` (normal catch-up).
+fn classify_cloud_upsert(
     local_version: i64,
     local_modified_at: DateTime<Utc>,
     cloud_version: i64,
     cloud_modified_at: DateTime<Utc>,
-) -> bool {
-    if local_version > cloud_version {
-        return true;
+) -> UpsertGate {
+    use std::cmp::Ordering;
+    match local_version.cmp(&cloud_version) {
+        Ordering::Greater => UpsertGate::LocalRetained,
+        Ordering::Less => UpsertGate::Apply,
+        // Compared at the cloud column's own resolution — see `at_cloud_resolution`.
+        // Only pairs inside a single microsecond are affected, which is exactly the
+        // band where the difference is the round trip rather than the writes.
+        Ordering::Equal => {
+            match at_cloud_resolution(local_modified_at)
+                .cmp(&at_cloud_resolution(cloud_modified_at))
+            {
+                Ordering::Equal => UpsertGate::AlreadyConverged,
+                Ordering::Greater => UpsertGate::LocalRetained,
+                Ordering::Less => UpsertGate::Apply,
+            }
+        }
     }
-    if local_version == cloud_version {
-        return local_modified_at >= cloud_modified_at;
-    }
-    false
+}
+
+/// What [`apply_node_upsert`] did with one cloud row.
+///
+/// Three states, not two, because "nothing was written" splits into a row that
+/// already holds the cloud content and a row that kept its own — and only the
+/// former may be recorded as synced at that cloud version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertApplied {
+    /// The cloud row was written locally; carries the **local** version it landed
+    /// at (never the cloud version — see the note on [`Applied::local_version`]).
+    Written(i64),
+    /// Nothing was written: the local row already holds this cloud row's content
+    /// (this device's own write echoed back).
+    AlreadyConverged,
+    /// Nothing was written: the local row kept its own, divergent content.
+    LocalRetained,
 }
 
 /// Apply a node Upsert with a single retry on the narrow race between `get_node`
@@ -1013,9 +1125,9 @@ fn skip_cloud_upsert(
 /// purely on the local NodeService (backend-agnostic), so it is reused verbatim
 /// from the SurrealDB path.
 ///
-/// Returns the **local** version the row landed at, or `None` when the stale/LWW
-/// gate skipped the change and nothing was written. Callers must not substitute
-/// `cloud_version` for the returned value: an update lands at
+/// Returns [`UpsertApplied::Written`] with the **local** version the row landed
+/// at, or one of the two skip states when the gate wrote nothing. Callers must not
+/// substitute `cloud_version` for the reported version: an update lands at
 /// `existing.version + 1`, which sits BELOW the cloud version whenever one cloud
 /// write coalesced several edits. The distinction is load-bearing — the pull loop
 /// keys its local-echo cache on this number, and a cloud-space key is one a later
@@ -1025,9 +1137,9 @@ pub async fn apply_node_upsert(
     id: &str,
     core: &nodespace_core::Node,
     cloud_version: i64,
-) -> Result<Option<i64>, NodeServiceError> {
+) -> Result<UpsertApplied, NodeServiceError> {
     // The local version the write below lands on. Assigned on every branch that
-    // reaches the end; the gate-skip branch returns `None` before that.
+    // reaches the end; the two gate-skip branches return before that.
     let landed: i64;
     // Apply ALL cloud-replicated fields, not just content — a remote edit that
     // changed only `properties` (or `node_type`) would otherwise be dropped while
@@ -1071,16 +1183,29 @@ pub async fn apply_node_upsert(
             // cloud edit land at the same version, the old `>=` gate skipped forever
             // and B stayed stranded on its losing content. A locally-NEWER edit on a
             // tie is still skipped here so the push-side LWW can defend/rebase it.
-            if !is_virtual_date
-                && skip_cloud_upsert(
+            let gate = if is_virtual_date {
+                // A virtual date row (content == id) is "row absent" for the gate,
+                // or the date page would never be written and any has_child onto it
+                // would fail.
+                UpsertGate::Apply
+            } else {
+                classify_cloud_upsert(
                     existing.version,
                     existing.modified_at,
                     cloud_version,
                     core.modified_at,
                 )
-            {
-                debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale / echo / local-newer on version tie)");
-                return Ok(None);
+            };
+            match gate {
+                UpsertGate::Apply => {}
+                UpsertGate::AlreadyConverged => {
+                    debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (own echo — the local row already holds this cloud content)");
+                    return Ok(UpsertApplied::AlreadyConverged);
+                }
+                UpsertGate::LocalRetained => {
+                    debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale re-delivery / local-newer on version tie — the local row keeps its own content)");
+                    return Ok(UpsertApplied::LocalRetained);
+                }
             }
             // We're applying. On a version TIE with differing content, a genuine
             // local edit is being superseded by the LWW winner — snapshot it to the
@@ -1134,7 +1259,7 @@ pub async fn apply_node_upsert(
     // the apply outcome — a collision only adds a local marker; it never blocks,
     // skips, or reverses the write, so a benign duplicate can't wedge the cursor.
     mark_possible_duplicate(ns, id, core).await;
-    Ok(Some(landed))
+    Ok(UpsertApplied::Written(landed))
 }
 
 /// Boolean property key, under a node's type-namespaced properties, that flags it
@@ -1356,6 +1481,18 @@ pub struct PageApplyOutcome {
     /// this page (the failed row + everything after it is re-pulled next reconnect),
     /// exactly as the old per-row loop broke on the first `apply_change` error.
     pub halted: bool,
+    /// Ids in this page whose upsert the stale/LWW gate DECLINED: the local row
+    /// kept its own content and does NOT hold the cloud row's.
+    ///
+    /// Carried out because the caller marks a whole page synced by `sync_seq`, and
+    /// these rows are covered by that watermark without ever having been adopted.
+    /// Recording them at the cloud version they just refused would make
+    /// `last_synced_cloud_version` assert a descent this device never had — which
+    /// the connect-heal sweep reads as permission to write over the cloud row. The
+    /// own-echo skip is deliberately NOT listed: that row genuinely holds the cloud
+    /// content, and marking it is what keeps steady-state reconnects from
+    /// re-uploading the whole tenant.
+    pub gate_declined: HashSet<String>,
 }
 
 /// Highest positive `sync_seq` across a page (its caught-up watermark).
@@ -1420,28 +1557,36 @@ async fn apply_page_per_row(
     let mut applied_up_to: Option<u64> = None;
     let mut applied_count = 0usize;
     let mut halted = false;
+    let mut gate_declined: HashSet<String> = HashSet::new();
     for change in page {
         let seq = change.sync_seq();
         // `apply_change` takes an owned change; clone the boxed row (cheap relative to
-        // the DB round-trip this fallback exists to avoid). `.is_ok()` matches the old
-        // loop: Ok(true)/Ok(false) both count as caught-up (node upserts never buffer).
-        if apply_change(ns, pending_edges, order_cache, change.clone())
-            .await
-            .is_ok()
-        {
-            if let Some(s) = seq {
-                applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
+        // the DB round-trip this fallback exists to avoid). `Ok(..)` matches the old
+        // loop: durable and deferred both count as caught-up (node upserts never buffer).
+        match apply_change(ns, pending_edges, order_cache, change.clone()).await {
+            Ok(applied) => {
+                // A node upsert the gate declined leaves the local row holding its
+                // own content — the caller must not mark it synced (see
+                // `PageApplyOutcome::gate_declined`).
+                if !applied.converged && change.synced_node().is_some() {
+                    gate_declined.insert(change.id().to_string());
+                }
+                if let Some(s) = seq {
+                    applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
+                }
+                applied_count += 1;
             }
-            applied_count += 1;
-        } else {
-            halted = true;
-            break;
+            Err(()) => {
+                halted = true;
+                break;
+            }
         }
     }
     PageApplyOutcome {
         applied_up_to,
         applied_count,
         halted,
+        gate_declined,
     }
 }
 
@@ -1454,7 +1599,7 @@ async fn apply_page_per_row(
 /// row. At ~10k that's fine (~95/s); at 100k+ the per-row fsync dominates. This
 /// collapses a page into: one `get_nodes_by_ids` read, one `bulk_create`
 /// transaction, and one `bulk_update` transaction — preserving the EXACT LWW/echo
-/// gate ([`skip_cloud_upsert`]), recovered-items snapshotting, tombstone
+/// gate ([`classify_cloud_upsert`]), recovered-items snapshotting, tombstone
 /// delete-wins, and mention reconciliation of the per-row path.
 ///
 /// Contract:
@@ -1534,6 +1679,9 @@ pub async fn apply_node_upserts_batched(
     let mut deletes: Vec<PendingDelete> = Vec::new();
     // (id, content) for nodes we actually wrote and that need mention reconciliation.
     let mut mention_targets: Vec<(String, String)> = Vec::new();
+    // Rows the gate declined — reported so the caller's mark-synced pass skips them
+    // (see `PageApplyOutcome::gate_declined`).
+    let mut gate_declined: HashSet<String> = HashSet::new();
 
     for change in page {
         let RemoteApply::NodeUpsert { node } = change else {
@@ -1556,12 +1704,29 @@ pub async fn apply_node_upserts_batched(
                 // A virtual date row (content == id) is "row absent" for the gate, so
                 // the date page and any has_child onto it actually get written.
                 let is_virtual_date = ex.node_type == "date" && ex.content == ex.id;
-                if !is_virtual_date
-                    && skip_cloud_upsert(ex.version, ex.modified_at, core.version, core.modified_at)
-                {
-                    // Stale / echo / local-newer-on-tie — nothing to write, but the
-                    // row still counts as caught-up (its seq is covered by page_max).
-                    continue;
+                let gate = if is_virtual_date {
+                    UpsertGate::Apply
+                } else {
+                    classify_cloud_upsert(
+                        ex.version,
+                        ex.modified_at,
+                        core.version,
+                        core.modified_at,
+                    )
+                };
+                match gate {
+                    UpsertGate::Apply => {}
+                    // Our own echo — nothing to write, but the row still counts as
+                    // caught-up (its seq is covered by page_max) AND genuinely holds
+                    // this cloud version, so the caller may mark it synced.
+                    UpsertGate::AlreadyConverged => continue,
+                    // The local row kept its own content. Still caught-up for cursor
+                    // purposes, but the caller must NOT mark it synced at a cloud
+                    // version it declined to apply.
+                    UpsertGate::LocalRetained => {
+                        gate_declined.insert(id);
+                        continue;
+                    }
                 }
                 if ex.version == core.version && ex.content != core.content {
                     recovered_upserts.push((
@@ -1674,6 +1839,7 @@ pub async fn apply_node_upserts_batched(
         applied_up_to: if halted { None } else { page_max_seq(page) },
         applied_count: page.len(),
         halted,
+        gate_declined,
     }
 }
 
@@ -2020,22 +2186,79 @@ mod tests {
         );
     }
 
+    /// The gate's three-way classification. The two skip states are what keeps
+    /// `last_synced_cloud_version` honest: only `AlreadyConverged` describes a
+    /// local row that holds the cloud content, so only it may be recorded synced
+    /// at that cloud version.
     #[test]
-    fn skip_cloud_upsert_lww_tiebreak() {
+    fn classify_cloud_upsert_separates_the_two_skips() {
         let older = ts("2026-06-16T10:00:00+00:00");
         let newer = ts("2026-06-16T10:05:00+00:00");
-        // Local strictly ahead in version ⇒ skip (stale re-delivery).
-        assert!(skip_cloud_upsert(3, newer, 2, older));
+        // Local strictly ahead in version ⇒ stale re-delivery; the local row keeps
+        // its own (unpushed) content, so this must NOT count as converged.
+        assert_eq!(
+            classify_cloud_upsert(3, newer, 2, older),
+            UpsertGate::LocalRetained
+        );
         // Local behind ⇒ apply (normal catch-up).
-        assert!(!skip_cloud_upsert(1, newer, 2, older));
+        assert_eq!(classify_cloud_upsert(1, newer, 2, older), UpsertGate::Apply);
         // Version TIE, cloud strictly newer ⇒ APPLY — the offline-reconnect fix
         // (old `>=` gate skipped this and stranded the loser forever).
-        assert!(!skip_cloud_upsert(2, older, 2, newer));
-        // Version TIE, local strictly newer ⇒ skip (push-side LWW defends/rebases
-        // the local edit; never let an older cloud row clobber a newer local one).
-        assert!(skip_cloud_upsert(2, newer, 2, older));
-        // Version TIE, equal modified_at (our own echo) ⇒ skip.
-        assert!(skip_cloud_upsert(2, older, 2, older));
+        assert_eq!(classify_cloud_upsert(2, older, 2, newer), UpsertGate::Apply);
+        // Version TIE, local strictly newer ⇒ skip, and the local row keeps its own
+        // content (push-side LWW defends/rebases it). Not converged.
+        assert_eq!(
+            classify_cloud_upsert(2, newer, 2, older),
+            UpsertGate::LocalRetained
+        );
+        // Version TIE, equal modified_at — our own write echoed back. Nothing to
+        // write, but the row DOES hold this cloud content, so it stays markable.
+        assert_eq!(
+            classify_cloud_upsert(2, older, 2, older),
+            UpsertGate::AlreadyConverged
+        );
+    }
+
+    /// The echo case has to survive the round trip that produces it.
+    ///
+    /// The local store stamps `modified_at` from `Utc::now()`, which carries
+    /// nanoseconds; the tenant schema's `TIMESTAMPTZ` keeps microseconds. So this
+    /// device's own write comes back strictly EARLIER than the row it was sent from
+    /// — an exact-equality test would read the echo as a locally-newer edit, refuse
+    /// to record it, and leave the pull with no mark for a row it genuinely shares
+    /// with the cloud. Compared at the cloud's resolution, it is converged.
+    #[test]
+    fn classify_cloud_upsert_recognises_an_echo_truncated_by_the_round_trip() {
+        // Nanoseconds that round DOWN to the stored microsecond.
+        let local = ts("2026-06-16T10:00:00.123456123+00:00");
+        let round_tripped = ts("2026-06-16T10:00:00.123456+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, local, 4, round_tripped),
+            UpsertGate::AlreadyConverged
+        );
+        // And nanoseconds that round UP — Postgres rounds to the nearest microsecond,
+        // so the stored value is AHEAD of a truncation of the local one. Truncating
+        // here would read this device's own echo as older than the cloud, apply it,
+        // and rewrite the row with content it already holds.
+        let local_rounds_up = ts("2026-06-16T10:00:00.123456789+00:00");
+        let stored_rounded_up = ts("2026-06-16T10:00:00.123457+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, local_rounds_up, 4, stored_rounded_up),
+            UpsertGate::AlreadyConverged
+        );
+        // A genuinely later local edit still wins the tie-break — the truncation
+        // band is one microsecond, not a free pass.
+        let genuinely_newer = ts("2026-06-16T10:00:00.223456789+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, genuinely_newer, 4, round_tripped),
+            UpsertGate::LocalRetained
+        );
+        // And a strictly newer cloud row is still applied.
+        let cloud_newer = ts("2026-06-16T10:00:01.000000+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, local, 4, cloud_newer),
+            UpsertGate::Apply
+        );
     }
 
     #[test]
@@ -2584,6 +2807,91 @@ mod tests {
             ns.get_node("keep").await.unwrap().unwrap().content,
             "local",
             "a local-newer node is not clobbered"
+        );
+    }
+
+    /// The batched replay reports which rows the gate DECLINED, so the reconnect
+    /// caller can keep them out of its mark-synced pass.
+    ///
+    /// Every row in the page is covered by the page's `sync_seq` watermark, so
+    /// without this report the caller marks all of them — including rows whose
+    /// upsert was refused because the local copy is ahead. That records
+    /// `last_synced_cloud_version` for content the local row never held, which the
+    /// connect-heal sweep later reads as evidence it may rebase a write onto the
+    /// cloud row.
+    ///
+    /// The own-echo skip (version tie, identical `modified_at`) is deliberately NOT
+    /// reported: that row genuinely holds the cloud content, and marking it is what
+    /// stops the sweep re-uploading the whole tenant on every reconnect.
+    #[tokio::test]
+    async fn batched_apply_reports_the_declined_rows_and_not_the_echo() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        for (id, content) in [
+            ("behind", "old"),
+            ("ahead", "unpushed local edit"),
+            ("echo", "our own write"),
+        ] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                content.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        // Push "ahead" past the cloud version so its row is a stale re-delivery.
+        let current = ns.get_node("ahead").await.unwrap().unwrap();
+        ns.update_node(
+            "ahead",
+            current.version,
+            NodeUpdate {
+                content: Some("edited again while offline".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ahead = ns.get_node("ahead").await.unwrap().unwrap();
+        assert_eq!(ahead.version, 2);
+        // The echo row carries the local row's own version AND timestamp — the pair
+        // the gate recognises as this device's write coming back.
+        let echo = ns.get_node("echo").await.unwrap().unwrap();
+
+        let page = vec![
+            // Cloud ahead → applies.
+            upsert("behind", 2, "new", "2026-07-20T10:00:00+00:00", 40),
+            // Local strictly ahead → declined; the local row keeps its own content.
+            upsert("ahead", 1, "clobber", "2000-01-01T00:00:00+00:00", 41),
+            // Version tie, identical modified_at → our own echo; converged.
+            upsert(
+                "echo",
+                echo.version,
+                "our own write",
+                &echo.modified_at.to_rfc3339(),
+                42,
+            ),
+        ];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+
+        assert!(!out.halted);
+        assert_eq!(
+            out.applied_up_to,
+            Some(42),
+            "a declined row is still caught-up for the cursor — only the sync MARK is withheld"
+        );
+        assert_eq!(
+            out.gate_declined,
+            HashSet::from(["ahead".to_string()]),
+            "only the row whose upsert was refused is unmarkable"
+        );
+        assert_eq!(
+            ns.get_node("ahead").await.unwrap().unwrap().content,
+            "edited again while offline",
+            "the declined row kept its own content — which is why marking it synced \
+             at the cloud version would be a false claim"
         );
     }
 

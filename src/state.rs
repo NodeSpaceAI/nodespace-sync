@@ -652,8 +652,14 @@ impl SyncStateManager {
         self.nodes.get(node_id)
     }
 
-    /// Record a successful push: advance the synced version and clear transient
-    /// fields (`pending_confirmation`, `last_error`).
+    /// Record convergence with the cloud row: advance the synced version and clear
+    /// transient fields (`pending_confirmation`, `last_error`).
+    ///
+    /// Call this ONLY when this device's row and the cloud row are known to have
+    /// held the same content at `cloud_version` — a confirmed push, or a pull apply
+    /// that landed (or was recognised as this device's own echo). Consumers read
+    /// [`NodeSyncState::last_synced_cloud_version`] as evidence of exactly that; see
+    /// its docs for what a call made without it costs.
     ///
     /// Enforces monotonicity: only updates if `cloud_version >=` the currently
     /// stored synced version, guarding against late-arriving or reordered acks.

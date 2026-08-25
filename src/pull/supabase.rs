@@ -321,12 +321,14 @@ pub trait ApplySupabase: Send + Sync + 'static {
 /// multi-version jump puts the mark permanently above the local row, and the sweep
 /// then reads every later local edit as already-synced and never re-pushes it.
 ///
-/// Taking the minimum is the conservative choice in both directions:
-/// - a write landed (`local <= cloud`, or `local == cloud + 1` on a version tie the
-///   cloud won on `modified_at`) → the mark tracks what actually converged;
-/// - the apply was skipped because the local row is strictly AHEAD of cloud (an
-///   unpushed local edit) → the mark stays at the cloud version, leaving the node
-///   visible to the sweep so its edit is still pushed.
+/// Taking the minimum is the conservative choice: whether the write landed
+/// (`local <= cloud`) or landed at `cloud + 1` (a version tie the cloud won on
+/// `modified_at`), the mark tracks what actually converged rather than the higher
+/// of two independent counters.
+///
+/// Only ever called for a row the local copy genuinely holds. An apply the
+/// stale/LWW gate DECLINED records nothing at all — the local row kept its own
+/// content, and `last_synced_cloud_version` is read as evidence that it did not.
 pub fn synced_mark_version(local_version: u64, cloud_version: u64) -> u64 {
     local_version.min(cloud_version)
 }

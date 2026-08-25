@@ -19,7 +19,7 @@ use nodespace_sync::pull::membership::{
 use nodespace_sync::pull::replay::{
     replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
 };
-use nodespace_sync::pull::supabase::synced_mark_version;
+use nodespace_sync::pull::supabase::{synced_mark_version, RemoteApply};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{watch, Mutex};
 use tracing::{debug, error, info, warn};
@@ -112,7 +112,7 @@ pub struct ReconcileWitness {
 use super::apply::{
     apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched,
     cold_rel_cursor_advance, is_node_delete, reconcile_mentions_sweep, ColdRelSweep, EdgeCache,
-    OrderCache,
+    OrderCache, PageApplyOutcome,
 };
 use super::ProConfig;
 
@@ -236,6 +236,32 @@ pub async fn run_catch_up_cycle(
 /// The relationship-sweep cursor set within this call is flushed by the eventual
 /// `persist_reconnect_cursor` (or the reconcile's own save) — both share the one
 /// `sync_state`.
+/// The `(id, cloud_version)` pairs a replayed page may record as synced.
+///
+/// Two filters, for two different reasons:
+/// - `sync_seq <= applied_up_to` — a halted page marks only the prefix that
+///   actually ran. A page that halted before any row (`applied_up_to == None`)
+///   marks nothing.
+/// - not in `gate_declined` — the row's `sync_seq` IS covered by the watermark
+///   (nothing is owed to the cursor for it), but the stale/LWW gate refused its
+///   upsert, so the local row kept its own content and never held the cloud row's.
+///   Recording `last_synced_cloud_version` there asserts a descent this device
+///   cannot back, and the connect-heal sweep reads that assertion as permission to
+///   write local content over the cloud row.
+///
+/// Tombstones and edges are dropped by `synced_node` — a node being removed is not
+/// a node being synced.
+fn markable_nodes(page: &[RemoteApply], outcome: &PageApplyOutcome) -> Vec<(String, u64)> {
+    let Some(page_max) = outcome.applied_up_to else {
+        return Vec::new();
+    };
+    page.iter()
+        .filter(|c| c.sync_seq().is_some_and(|seq| seq <= page_max))
+        .filter(|c| !outcome.gate_declined.contains(c.id()))
+        .filter_map(|c| c.synced_node())
+        .collect()
+}
+
 pub async fn run_reconnect_replay(
     config: &ProConfig,
     jwt: &str,
@@ -304,43 +330,34 @@ pub async fn run_reconnect_replay(
                     applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
                 }
                 applied_count += outcome.applied_count;
-                // Record every pulled node in this page's APPLIED prefix as synced, so
-                // the steady-state push sweep converges instead of re-uploading the
-                // whole tenant on every reconnect (#332). Keyed on
-                // `sync_seq <= outcome.applied_up_to` so a halted page marks only the
-                // rows that actually landed. One lock (and one batched version read)
-                // per page, not per node. `mark_synced` is monotonic — a later local
-                // edit still reads unsynced and is pushed, so this never suppresses a
-                // genuine local change.
-                //
-                // The mark must be expressed in LOCAL version space
-                // (`find_unsynced_nodes` compares it against local versions), and the
-                // store lands a pulled row at `existing.version + 1` — below the cloud
-                // version whenever this page closed a multi-version cloud jump. Marking
-                // the raw cloud number there would put the node permanently beyond the
-                // sweep's reach, so record `min(local, cloud)` — see
-                // `synced_mark_version`.
-                if let Some(page_max) = outcome.applied_up_to {
-                    let marked: Vec<(String, u64)> = page
-                        .iter()
-                        .filter(|c| c.sync_seq().is_some_and(|seq| seq <= page_max))
-                        .filter_map(|c| c.synced_node())
-                        .collect();
-                    // A page of nothing but tombstones marks nothing — skip the read
-                    // and the lock rather than round-trip on an empty id set.
-                    if !marked.is_empty() {
-                        let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
-                        let local_versions =
-                            ns.store().get_nodes_by_ids(&ids).await.unwrap_or_default();
-                        let mut st = sync_state.lock().await;
-                        for (id, cloud_v) in marked {
-                            // Absent locally (the row failed to write, or a later
-                            // page's tombstone removed it) ⇒ nothing converged ⇒
-                            // record nothing.
-                            if let Some(node) = local_versions.get(&id) {
-                                let local_v = node.version.max(0) as u64;
-                                st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
-                            }
+                // Record this page's converged nodes as synced, so the steady-state
+                // push sweep converges instead of re-uploading the whole tenant on
+                // every reconnect. One lock (and one batched version read) per page,
+                // not per node. `mark_synced` is monotonic — a later local edit still
+                // reads unsynced and is pushed, so this never suppresses a genuine
+                // local change.
+                let marked = markable_nodes(page, &outcome);
+                // A page of nothing but tombstones and declined rows marks nothing —
+                // skip the read and the lock rather than round-trip on an empty id set.
+                if !marked.is_empty() {
+                    let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
+                    let local_versions =
+                        ns.store().get_nodes_by_ids(&ids).await.unwrap_or_default();
+                    let mut st = sync_state.lock().await;
+                    for (id, cloud_v) in marked {
+                        // Absent locally (the row failed to write, or a later
+                        // page's tombstone removed it) ⇒ nothing converged ⇒
+                        // record nothing.
+                        if let Some(node) = local_versions.get(&id) {
+                            // The mark must be expressed in LOCAL version space
+                            // (`find_unsynced_nodes` compares it against local
+                            // versions), and the store lands a pulled row at
+                            // `existing.version + 1` — below the cloud version
+                            // whenever this page closed a multi-version cloud jump.
+                            // Marking the raw cloud number there would put the node
+                            // permanently beyond the sweep's reach.
+                            let local_v = node.version.max(0) as u64;
+                            st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
                         }
                     }
                 }
@@ -1011,6 +1028,68 @@ mod tests {
         assert_eq!(with_commas(1_000), "1,000");
         assert_eq!(with_commas(24_191), "24,191");
         assert_eq!(with_commas(1_234_567), "1,234,567");
+    }
+
+    fn replayed(id: &str, version: i64, sync_seq: i64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "node_type": "text",
+                    "version": version,
+                    "sync_seq": sync_seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// The replay marks a page's converged nodes and NOTHING else.
+    ///
+    /// A row whose upsert the stale/LWW gate declined is still covered by the
+    /// page's caught-up watermark — the cursor owes it nothing — but the local row
+    /// kept its own content and never held the cloud row's. Recording it as synced
+    /// at the cloud version it just refused is what let a fresh install's
+    /// regenerated id look, to the connect-heal sweep, like a row that descends
+    /// from the peer's.
+    #[test]
+    fn markable_nodes_skips_the_rows_the_gate_declined() {
+        let page = vec![
+            replayed("applied", 4, 10),
+            replayed("declined", 1, 11),
+            replayed("also-applied", 9, 12),
+        ];
+        let outcome = PageApplyOutcome {
+            applied_up_to: Some(12),
+            applied_count: 3,
+            halted: false,
+            gate_declined: ["declined".to_string()].into_iter().collect(),
+        };
+        assert_eq!(
+            markable_nodes(&page, &outcome),
+            vec![("applied".to_string(), 4), ("also-applied".to_string(), 9)],
+            "the declined row is not recorded as synced at the version it refused"
+        );
+
+        // A halted page marks only its applied prefix, and a page that halted
+        // before any row marks nothing at all.
+        let halted_prefix = PageApplyOutcome {
+            applied_up_to: Some(10),
+            applied_count: 1,
+            halted: true,
+            gate_declined: Default::default(),
+        };
+        assert_eq!(
+            markable_nodes(&page, &halted_prefix),
+            vec![("applied".to_string(), 4)]
+        );
+        let halted_immediately = PageApplyOutcome {
+            applied_up_to: None,
+            applied_count: 0,
+            halted: true,
+            gate_declined: Default::default(),
+        };
+        assert!(markable_nodes(&page, &halted_immediately).is_empty());
     }
 
     /// The lost-collection drop removes the collection's whole `has_child` subtree
