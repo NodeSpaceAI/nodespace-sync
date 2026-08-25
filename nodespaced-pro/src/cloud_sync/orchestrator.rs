@@ -2887,16 +2887,24 @@ mod tests {
         );
     }
 
-    /// The fast-forward branch must not touch the cloud's `has_child` edges.
+    /// The fast-forward branch must not touch the cloud's `has_child` edges, in
+    /// EITHER move direction — this test covers the peer's move, the one below covers
+    /// this device's own.
     ///
     /// A move does not bump `nodes.version` — it replicates as relationship rows — so
-    /// a peer's move leaves the cloud row at exactly `base`, which is the shape this
-    /// branch now writes. `ConflictResolver::detect` returns before it ever compares
-    /// `parent_id` there, so the parents were never resolved and this device's view of
-    /// them can simply be older than the cloud's. Moving the edge on the strength of a
-    /// CONTENT fast-forward would silently revert the peer's move, with no conflict
-    /// detection, no recovery record, and no way back: the replay is a
-    /// `sync_seq > cursor` SELECT, and a deleted `relationships` row is gone.
+    /// a move on either side leaves the cloud row at exactly `base`, which is the
+    /// shape this branch now writes. `ConflictResolver::detect` returns before it ever
+    /// compares `parent_id` there, so the two directions arrive here **identical**:
+    /// `cloud.version == base`, `NoConflict`, parents differ. Nothing in the reconcile
+    /// separates them — the probe carries no edge timestamp, and the local store keeps
+    /// no record of an edge it has removed.
+    ///
+    /// Faced with that, the reconcile refuses. Guessing "this device moved it" when
+    /// the peer did silently reverts the peer's move, with no conflict detection, no
+    /// recovery record, and no way back: the replay is a `sync_seq > cursor` SELECT,
+    /// and a deleted `relationships` row is gone. Guessing the other way leaves a
+    /// duplicate edge — visible, and retirable later by anything that acquires real
+    /// evidence. The costs are not symmetric, so neither is the default.
     #[tokio::test]
     async fn push_sweep_fast_forward_does_not_move_the_cloud_edge() {
         use nodespace_core::{InsertPosition, Node, NodeUpdate, SqliteStore};
@@ -2997,6 +3005,138 @@ mod tests {
             !requests.iter().any(|(method, path, _)| method == "DELETE"
                 && path.starts_with("/rest/v1/relationships")),
             "no edge is retired at all on the fast-forward branch: {requests:?}"
+        );
+    }
+
+    /// The other move direction, and the one that costs something: this device moved
+    /// the node itself while offline and nobody contested it.
+    ///
+    /// The reconcile sees exactly what the peer-move case above presents —
+    /// `cloud.version == base`, `NoConflict`, parents differ — so it refuses here too,
+    /// and the node is left with the new-parent edge the additive `push_children_edges`
+    /// pass inserts ALONGSIDE the stale one the cloud still holds. Two incoming
+    /// `has_child` edges: the defect this PR fixes for the peer-conflict trigger, still
+    /// reachable through the uncontested one.
+    ///
+    /// Pinned rather than fixed, deliberately. The reconcile has no evidence that
+    /// separates the two directions, and the refusal is the cheaper mistake — a
+    /// duplicate edge is visible and retirable, a reverted peer move is neither.
+    /// Closing it needs evidence the probe does not currently carry (the cloud edge's
+    /// own timestamp, against the local edge's, i.e. LWW on the structural axis);
+    /// that is tracked separately. This test exists so the gap is a recorded
+    /// behaviour with a stated reason rather than a silent hole, and so whoever adds
+    /// that evidence has to come back and change it on purpose.
+    #[tokio::test]
+    async fn push_sweep_fast_forward_leaves_an_uncontested_local_move_unrepaired() {
+        use nodespace_core::{InsertPosition, Node, NodeUpdate, SqliteStore};
+        use nodespace_sync::push::supabase::edge_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        ns.set_sync_enabled(true).await.unwrap();
+        let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
+        // The cloud still holds the parent this device synced the node under; this
+        // device moved it and edited it while offline, and no peer touched it.
+        let cloud_parent = ns
+            .create_node(text("the parent the cloud holds"))
+            .await
+            .unwrap();
+        let local_parent = ns
+            .create_node(text("where this device moved it"))
+            .await
+            .unwrap();
+        let node = ns
+            .create_node(text("moved and edited offline"))
+            .await
+            .unwrap();
+        ns.create_parent_edge(&node, &local_parent, InsertPosition::End)
+            .await
+            .unwrap();
+        let current = ns.get_node(&node).await.unwrap().unwrap();
+        ns.update_node(
+            &node,
+            current.version,
+            NodeUpdate {
+                content: Some("moved and edited while offline".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let synced_at = (ns.get_node(&node).await.unwrap().unwrap().version - 1) as u64;
+        let stale_parent = cloud_parent.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            match method {
+                "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                    (409, DUPLICATE_PK.to_string())
+                }
+                "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+                "DELETE" if path.starts_with("/rest/v1/relationships") => {
+                    (200, r#"[{"id":"deleted"}]"#.to_string())
+                }
+                // Untouched by any peer: still at this device's recorded sync point,
+                // still under the parent it was synced beneath.
+                "GET" => (
+                    200,
+                    format!(
+                        r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{stale_parent}"}}]}}]"#
+                    ),
+                ),
+                "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, synced_at + 1)),
+                _ => (500, format!("unexpected {method} {path}")),
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&cloud_parent, 99);
+            st.mark_synced(&local_parent, 99);
+            st.mark_synced(&node, synced_at);
+            st.save().unwrap();
+        }
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        // The content fast-forward lands — that half is what this PR fixes.
+        assert!(
+            requests.iter().any(|(method, path, _)| method == "PATCH"
+                && path.contains(&format!("version=eq.{synced_at}"))),
+            "the offline edit is pushed: {requests:?}"
+        );
+        // The additive edge pass inserts the new parent's edge.
+        let new_edge = edge_id(&local_parent, &node, "has_child");
+        assert!(
+            requests.iter().any(|(method, path, body)| method == "POST"
+                && path.starts_with("/rest/v1/relationships")
+                && body.contains(&new_edge)),
+            "the edge pass inserts the new parent's edge: {requests:?}"
+        );
+        // And the stale one survives — the node has two cloud parents. Recorded, not
+        // endorsed: see this test's doc comment for why the reconcile cannot act.
+        let stale_edge = edge_id(&cloud_parent, &node, "has_child");
+        assert!(
+            !requests.iter().any(|(method, path, _)| method == "DELETE"
+                && path.contains(&format!("id=eq.{stale_edge}"))),
+            "the reconcile cannot prove this device moved the node rather than a peer, \
+             so it retires nothing — leaving the duplicate edge for a fix that carries \
+             real evidence: {requests:?}"
         );
     }
 

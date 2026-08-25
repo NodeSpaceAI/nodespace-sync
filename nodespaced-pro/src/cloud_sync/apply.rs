@@ -1043,19 +1043,28 @@ enum UpsertGate {
     LocalRetained,
 }
 
-/// Truncate a timestamp to the resolution the cloud column actually stores.
+/// Re-quantise a timestamp to the resolution the cloud column actually stores.
 ///
 /// The tenant schema types `nodes.modified_at` as `TIMESTAMPTZ` — microseconds —
 /// while the local store writes an RFC 3339 string straight off `Utc::now()`, which
 /// carries nanoseconds. A timestamp that round-trips through the cloud therefore
-/// comes back strictly EARLIER than the row it was sent from, purely from
-/// truncation. Comparing at the finer resolution compares that truncation rather
-/// than the writes, and this device's own echo would read as a locally-newer edit
+/// comes back at a DIFFERENT sub-microsecond value from the row it was sent from,
+/// purely from re-quantisation. Comparing at the finer resolution compares that,
+/// not the writes, and this device's own echo would read as a locally-newer edit
 /// and never be recognised as converged — leaving the pull with no mark to record
 /// for a row it genuinely shares with the cloud.
+///
+/// **Rounds rather than truncates, to match Postgres.** Postgres rounds fractional
+/// seconds to the nearest microsecond on input, so truncating here disagrees with
+/// it by one microsecond exactly when the nanoseconds round UP — and the local side
+/// then reads as *older* than its own echo, which classifies as `Apply` and rewrites
+/// the row with content it already holds, bumping its version for nothing. Rounding
+/// agrees with Postgres; and if the cloud ever truncated instead, the disagreement
+/// would land on `LocalRetained`, i.e. a missed mark and an extra probe rather than
+/// a spurious write. Wrong in the harmless direction either way.
 fn at_cloud_resolution(t: DateTime<Utc>) -> DateTime<Utc> {
     use chrono::SubsecRound as _;
-    t.trunc_subsecs(6)
+    t.round_subsecs(6)
 }
 
 /// Classify an incoming cloud upsert. Pure so the LWW tie-break is unit-testable:
@@ -2220,10 +2229,21 @@ mod tests {
     /// with the cloud. Compared at the cloud's resolution, it is converged.
     #[test]
     fn classify_cloud_upsert_recognises_an_echo_truncated_by_the_round_trip() {
-        let local = ts("2026-06-16T10:00:00.123456789+00:00");
+        // Nanoseconds that round DOWN to the stored microsecond.
+        let local = ts("2026-06-16T10:00:00.123456123+00:00");
         let round_tripped = ts("2026-06-16T10:00:00.123456+00:00");
         assert_eq!(
             classify_cloud_upsert(4, local, 4, round_tripped),
+            UpsertGate::AlreadyConverged
+        );
+        // And nanoseconds that round UP — Postgres rounds to the nearest microsecond,
+        // so the stored value is AHEAD of a truncation of the local one. Truncating
+        // here would read this device's own echo as older than the cloud, apply it,
+        // and rewrite the row with content it already holds.
+        let local_rounds_up = ts("2026-06-16T10:00:00.123456789+00:00");
+        let stored_rounded_up = ts("2026-06-16T10:00:00.123457+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, local_rounds_up, 4, stored_rounded_up),
             UpsertGate::AlreadyConverged
         );
         // A genuinely later local edit still wins the tie-break — the truncation
