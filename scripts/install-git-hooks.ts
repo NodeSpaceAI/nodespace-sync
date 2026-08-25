@@ -62,8 +62,10 @@ if (!existsSync(PRE_PUSH)) {
 
 // Git silently ignores a hook it cannot execute, which is the exact failure mode
 // this wiring exists to eliminate. Git tracks the executable bit, so a checkout
-// should always have it — check anyway rather than assume.
-if ((statSync(PRE_PUSH).mode & 0o111) === 0) {
+// should always have it — check anyway rather than assume. Windows checkouts
+// carry no POSIX permission bits and Git for Windows does not need them, so the
+// check would only ever be a false alarm there.
+if (process.platform !== "win32" && (statSync(PRE_PUSH).mode & 0o111) === 0) {
   fail(
     `${PRE_PUSH} is not executable — git would ignore it.`,
     `Restore it with: chmod +x ${PRE_PUSH} && git update-index --chmod=+x ${PRE_PUSH}`,

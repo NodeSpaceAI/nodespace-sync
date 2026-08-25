@@ -16,7 +16,7 @@
 
 echo "" >&2
 echo "✗ pre-push gate: this clone is still wired to the old husky hook path." >&2
-echo "  core.hooksPath is '$(git config --local --get core.hooksPath)'; the gate now lives in .githooks." >&2
+echo "  core.hooksPath is '$(git config --get core.hooksPath)'; the gate now lives in .githooks." >&2
 echo "  Push blocked — the test suite did NOT run." >&2
 echo "" >&2
 echo "  Re-wire this clone (once, and every worktree of it follows):" >&2
