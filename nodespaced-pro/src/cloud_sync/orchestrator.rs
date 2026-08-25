@@ -3002,9 +3002,9 @@ mod tests {
 
     /// The losing side of the same reconcile: this device edited the node offline,
     /// but the peer's edit is strictly newer, so the cloud row stands (ADR-026). The
-    /// sweep must issue no content write and still take the node out of the unsynced
-    /// set at the CLOUD version, so it neither clobbers the peer nor re-probes the
-    /// same row on every reconnect.
+    /// sweep must issue no content write, leave the recorded sync point where it is
+    /// (yielding is not adopting — the local row still holds the superseded text),
+    /// and still stop re-probing the same row on every trigger.
     #[tokio::test]
     async fn push_sweep_yields_to_a_newer_remote_edit() {
         let dir = tempfile::tempdir().unwrap();

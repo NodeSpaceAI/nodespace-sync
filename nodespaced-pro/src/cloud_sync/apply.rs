@@ -1043,6 +1043,21 @@ enum UpsertGate {
     LocalRetained,
 }
 
+/// Truncate a timestamp to the resolution the cloud column actually stores.
+///
+/// The tenant schema types `nodes.modified_at` as `TIMESTAMPTZ` — microseconds —
+/// while the local store writes an RFC 3339 string straight off `Utc::now()`, which
+/// carries nanoseconds. A timestamp that round-trips through the cloud therefore
+/// comes back strictly EARLIER than the row it was sent from, purely from
+/// truncation. Comparing at the finer resolution compares that truncation rather
+/// than the writes, and this device's own echo would read as a locally-newer edit
+/// and never be recognised as converged — leaving the pull with no mark to record
+/// for a row it genuinely shares with the cloud.
+fn at_cloud_resolution(t: DateTime<Utc>) -> DateTime<Utc> {
+    use chrono::SubsecRound as _;
+    t.trunc_subsecs(6)
+}
+
 /// Classify an incoming cloud upsert. Pure so the LWW tie-break is unit-testable:
 ///
 /// - local **strictly ahead** in version ⇒ `LocalRetained` (stale re-delivery).
@@ -1064,11 +1079,18 @@ fn classify_cloud_upsert(
     match local_version.cmp(&cloud_version) {
         Ordering::Greater => UpsertGate::LocalRetained,
         Ordering::Less => UpsertGate::Apply,
-        Ordering::Equal => match local_modified_at.cmp(&cloud_modified_at) {
-            Ordering::Equal => UpsertGate::AlreadyConverged,
-            Ordering::Greater => UpsertGate::LocalRetained,
-            Ordering::Less => UpsertGate::Apply,
-        },
+        // Compared at the cloud column's own resolution — see `at_cloud_resolution`.
+        // Only pairs inside a single microsecond are affected, which is exactly the
+        // band where the difference is the round trip rather than the writes.
+        Ordering::Equal => {
+            match at_cloud_resolution(local_modified_at)
+                .cmp(&at_cloud_resolution(cloud_modified_at))
+            {
+                Ordering::Equal => UpsertGate::AlreadyConverged,
+                Ordering::Greater => UpsertGate::LocalRetained,
+                Ordering::Less => UpsertGate::Apply,
+            }
+        }
     }
 }
 
@@ -2185,6 +2207,37 @@ mod tests {
         assert_eq!(
             classify_cloud_upsert(2, older, 2, older),
             UpsertGate::AlreadyConverged
+        );
+    }
+
+    /// The echo case has to survive the round trip that produces it.
+    ///
+    /// The local store stamps `modified_at` from `Utc::now()`, which carries
+    /// nanoseconds; the tenant schema's `TIMESTAMPTZ` keeps microseconds. So this
+    /// device's own write comes back strictly EARLIER than the row it was sent from
+    /// — an exact-equality test would read the echo as a locally-newer edit, refuse
+    /// to record it, and leave the pull with no mark for a row it genuinely shares
+    /// with the cloud. Compared at the cloud's resolution, it is converged.
+    #[test]
+    fn classify_cloud_upsert_recognises_an_echo_truncated_by_the_round_trip() {
+        let local = ts("2026-06-16T10:00:00.123456789+00:00");
+        let round_tripped = ts("2026-06-16T10:00:00.123456+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, local, 4, round_tripped),
+            UpsertGate::AlreadyConverged
+        );
+        // A genuinely later local edit still wins the tie-break — the truncation
+        // band is one microsecond, not a free pass.
+        let genuinely_newer = ts("2026-06-16T10:00:00.223456789+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, genuinely_newer, 4, round_tripped),
+            UpsertGate::LocalRetained
+        );
+        // And a strictly newer cloud row is still applied.
+        let cloud_newer = ts("2026-06-16T10:00:01.000000+00:00");
+        assert_eq!(
+            classify_cloud_upsert(4, local, 4, cloud_newer),
+            UpsertGate::Apply
         );
     }
 
