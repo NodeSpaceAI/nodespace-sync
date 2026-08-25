@@ -181,6 +181,31 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 - `package.json` carries no runtime JS dependencies — only dev-only tooling typings. Do not
   turn this into a JavaScript project.
 
+### Pre-Push Test Gate
+
+There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` — which runs
+`bun run scripts/test-gate.ts`, i.e. `cargo test --workspace` — is the only automated gate
+standing between a local change and `main`.
+
+- The hooks are **tracked files in a tracked directory**. `.githooks/pre-push` exists the
+  moment a working tree exists, including a tree created by `git worktree add`, which copies
+  nothing that is untracked or generated.
+- `core.hooksPath` is set to `.githooks` by `scripts/install-git-hooks.ts`, which `bun install`
+  runs through the `prepare` lifecycle script. Run it directly with `bun run hooks:install`.
+- That setting lives in the clone's **shared** local config, so wiring it once in any tree
+  covers every worktree of that clone — including worktrees created later.
+- **A fresh worktree needs no `bun install` of its own.** The gate needs only `bun` and
+  `cargo` on PATH.
+- Every reachable failure path exits non-zero and explains itself. If the gate cannot run, the
+  push is refused — it is never waved through in silence.
+- The one thing that cannot travel with a checkout is the config itself: git will not let
+  tracked content enable its own hooks, so a clone where the wiring step has never run has no
+  gate and no way to say so. That is why `bun install` is the first line of the Quick start.
+- Bypass with `git push --no-verify`, reserved for WIP Handoff Commits.
+
+Verify a tree is gated by watching for the `▶ cargo test --workspace` line on push, or by
+running `bun run hooks:install`, which reports the wiring it found.
+
 ### Code Quality
 
 - Follow Rust formatting standards (`rustfmt`)
@@ -366,6 +391,15 @@ When a mistake is caught during development or review, the fix MUST be recorded 
 
 - **CI status scripts must handle both `CheckRun` and `StatusContext` types.** GitHub's `statusCheckRollup` returns two different object types: `CheckRun` (GitHub Actions, with a `conclusion` field) and `StatusContext` (external integrations, with a `state` field). Checking only `.conclusion` causes `StatusContext` entries to appear as PENDING even when they've succeeded, blocking all reviews and merges. When writing jq filters against `statusCheckRollup`, always normalize: use `.state` for `StatusContext` (`__typename == "StatusContext"`) and `.conclusion` for `CheckRun`.
 
+- **A git hook MUST NOT live in a generated, git-ignored directory.** The pre-push test gate
+  used to be wired through husky's generated `.husky/_` wrapper. That directory is created by
+  `bun install` and ignores itself, so `git worktree add` — the convention for parallel agent
+  work — produced a tree with no hook in it. Git found nothing to run and pushed with no
+  output and no warning, which cost this repo real ungated pushes before anyone noticed. Hooks
+  now live in the tracked `.githooks/` directory, so they arrive with the working tree itself.
+  The general rule: if a gate's presence depends on a step someone can skip, it will be
+  skipped, and skipping it must be loud.
+
 - **Implementors MUST NOT post duplicate "Review Feedback Addressed" comments.** A PR being in `CHANGES_REQUESTED` state does NOT mean work is needed — it means a reviewer at some point asked for changes. Work is only needed if the latest commit is newer than the latest `CHANGES_REQUESTED` review. When the PR is already addressed, the correct action is to re-request review via `gh api --method POST /repos/{owner}/{repo}/pulls/{n}/requested_reviewers` (GitHub's official signal) and **stop touching the PR** — no status comment, no re-run of `/address-review`. The implementor cron Priority 1 loop and `/address-review` Step 0 both enforce this.
 
 ## Implementation Checklist
@@ -413,6 +447,8 @@ nodespace-sync/
 │   ├── migration/                # Core → Pro migration (membership stamping)
 │   └── state/                    # Sync state persistence (cursors, version maps)
 ├── tests/                        # Integration tests
+├── scripts/                      # Bun/TypeScript tooling (test gate, core-rev bump, hooks)
+├── .githooks/                    # Tracked git hooks — pre-push test gate
 ├── Cargo.toml                    # Dependencies (includes nodespace-core git dep)
 ├── CLAUDE.md                     # This file
 └── .claude/                      # Claude Code configuration

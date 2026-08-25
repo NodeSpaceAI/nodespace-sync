@@ -14,6 +14,7 @@ references to this one.
 ## Quick start
 
 ```bash
+bun install    # wires the pre-push test gate into this clone (once per clone)
 cargo build -p nodespaced-pro --bin nodespaced-pro
 cargo test
 ```

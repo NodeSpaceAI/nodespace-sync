@@ -1,0 +1,58 @@
+#!/usr/bin/env sh
+#
+# Pre-push test gate.
+#
+# This script is tracked in git and lives in a tracked directory, so it exists
+# the instant a working tree exists — including a tree created by
+# `git worktree add`, which copies no untracked or generated files. Nothing has
+# to be installed or generated for the gate to be present.
+#
+# `core.hooksPath` points here. That setting lives in the repository's shared
+# config, so every linked worktree inherits it, and git resolves the relative
+# path against the top level of whichever worktree is being pushed from.
+# `scripts/install-git-hooks.ts` sets it; `bun install` runs that script.
+#
+# Every failure path below exits non-zero with an explanation. A push must never
+# come out the far side of this hook ungated and unremarked.
+#
+# Bypass: git push --no-verify. Reserved for WIP Handoff Commits (see
+# CLAUDE.md), not for "the suite is slow right now."
+
+set -e
+
+# Git runs hooks from the top level of the working tree, so a relative path
+# resolves against the worktree this push originates from.
+GATE="scripts/test-gate.ts"
+
+if [ ! -f "$GATE" ]; then
+	echo "" >&2
+	echo "✗ pre-push gate: $GATE not found — push blocked." >&2
+	echo "  Hook ran from: $(pwd)" >&2
+	echo "  The hook is wired but the gate script is missing from this tree." >&2
+	echo "" >&2
+	exit 1
+fi
+
+# Bun is a required prerequisite for this repo. A GUI git client or a login
+# shell that never sourced a profile can start with a minimal PATH, so check the
+# default install location before concluding it is absent.
+if ! command -v bun >/dev/null 2>&1; then
+	for candidate in "${BUN_INSTALL:-$HOME/.bun}/bin/bun" "$HOME/.bun/bin/bun"; do
+		if [ -x "$candidate" ]; then
+			PATH="$(dirname "$candidate"):$PATH"
+			export PATH
+			break
+		fi
+	done
+fi
+
+if ! command -v bun >/dev/null 2>&1; then
+	echo "" >&2
+	echo "✗ pre-push gate: 'bun' not found on PATH — push blocked." >&2
+	echo "  Bun is a required prerequisite for this repo. Install it with:" >&2
+	echo "    curl -fsSL https://bun.sh/install | bash" >&2
+	echo "" >&2
+	exit 1
+fi
+
+exec bun run "$GATE"
