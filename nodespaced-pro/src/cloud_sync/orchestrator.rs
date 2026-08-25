@@ -74,6 +74,15 @@ const GAP_CATCH_UP_RETRY: Duration = Duration::from_secs(30);
 /// heartbeat instead of an unbounded download loop.
 const GAP_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(15 * 60);
 
+/// Floor on the spacing between two realtime-gap catch-up cycles.
+///
+/// The signal that drives them keeps a single permit, so one raised WHILE a cycle is
+/// running is consumed the instant it finishes — and every failed live apply raises
+/// one. A steady trickle of failures would otherwise drive back-to-back cycles, each
+/// a replay plus a relationship sweep plus a membership RPC, with nothing between
+/// them. Short enough that a genuine resubscription is still replayed promptly.
+const GAP_CATCH_UP_MIN_SPACING: Duration = Duration::from_secs(5);
+
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -670,6 +679,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     }
                 }
                 let mut retry = GAP_CATCH_UP_RETRY;
+                let mut last_cycle: Option<tokio::time::Instant> = None;
                 loop {
                     tokio::select! {
                         _ = task_cancel.cancelled() => return,
@@ -687,21 +697,39 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         st.pull_gap().is_some() || st.failed_live_apply_floor().is_some()
                     };
                     if !held {
+                        // Nothing is held, so whatever an earlier run of failures
+                        // escalated the backoff to no longer describes anything. A
+                        // later gap deserves its first retry promptly.
+                        retry = GAP_CATCH_UP_RETRY;
                         continue;
+                    }
+                    // Keep two cycles from running back to back. Every failed live
+                    // apply raises the signal above, and its single permit is consumed
+                    // the moment a running cycle finishes — so a trickle of failures
+                    // would otherwise chain full cycles with nothing between them.
+                    if let Some(finished) = last_cycle {
+                        let since = finished.elapsed();
+                        if since < GAP_CATCH_UP_MIN_SPACING {
+                            tokio::select! {
+                                _ = task_cancel.cancelled() => return,
+                                _ = tokio::time::sleep(GAP_CATCH_UP_MIN_SPACING - since) => {}
+                            }
+                        }
                     }
                     let jwt = task_token_rx.borrow().clone();
                     info!(
                         "realtime gap catch-up: replaying the window the live cursor is held below"
                     );
-                    if run_catch_up_cycle(
+                    let completed = run_catch_up_cycle(
                         &config,
                         &jwt,
                         &sync_service_local,
                         &sync_state,
                         &progress_tx,
                     )
-                    .await
-                    {
+                    .await;
+                    last_cycle = Some(tokio::time::Instant::now());
+                    if completed {
                         retry = GAP_CATCH_UP_RETRY;
                         continue;
                     }

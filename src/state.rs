@@ -515,7 +515,10 @@ impl SyncStateManager {
     /// * **Pull gap open** ⇒ suppressed entirely. A row observed after a subscription
     ///   interruption proves nothing about the rows the interruption swallowed.
     /// * **Failed-apply floor set** ⇒ clamped strictly below it. The failed row is
-    ///   only still reachable while it sits ABOVE the cursor.
+    ///   only still reachable while it sits ABOVE the cursor. A floor of `0` has no
+    ///   "strictly below" to clamp to and suppresses the advance outright — the safe
+    ///   direction, and unreachable anyway: the cloud sequence starts at 1, and
+    ///   arming is refused for a seq at or below the cursor.
     ///
     /// The catch-up replay uses `set_sync_cursor` directly: it *has* fetched the
     /// whole window, so its advance is authoritative and unaffected by either.
