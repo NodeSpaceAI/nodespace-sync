@@ -169,6 +169,25 @@ pub struct SessionRegistrar {
 }
 
 impl SessionRegistrar {
+    /// Cancel whatever session is currently recorded and return the lock guard
+    /// still held, so the caller writes its replacement while still holding the
+    /// same critical section the cancel happened in. That atomicity is the whole
+    /// point: a session another task registers between this call's cancel and the
+    /// caller's write is impossible, because the lock is never released in
+    /// between. Shared by [`Self::begin`] and [`Self::begin_local_only`] so both
+    /// spawn paths — the ones that start an orchestrator and the one that
+    /// doesn't — go through one cancel-then-set implementation instead of two
+    /// that could drift.
+    async fn cancel_current(&self) -> tokio::sync::MutexGuard<'_, Option<ActiveSession>> {
+        let mut slot = self.active.lock().await;
+        if let Some(prev) = slot.take() {
+            if let Some(c) = prev.cancel {
+                c.cancel();
+            }
+        }
+        slot
+    }
+
     /// Cancel any live session, then record a new one for `(db_id, schema)` and
     /// return the child token to hand to [`spawn_orchestrator`].
     pub async fn begin(&self, db_id: String, schema: String) -> CancellationToken {
@@ -197,12 +216,7 @@ impl SessionRegistrar {
                  be able to name it once its database is unbound or unregistered"
             );
         }
-        let mut slot = self.active.lock().await;
-        if let Some(prev) = slot.take() {
-            if let Some(c) = prev.cancel {
-                c.cancel();
-            }
-        }
+        let mut slot = self.cancel_current().await;
         let child = self.cancel.child_token();
         *slot = Some(ActiveSession {
             db_id,
@@ -210,6 +224,32 @@ impl SessionRegistrar {
             cancel: Some(child.clone()),
         });
         child
+    }
+
+    /// Cancel any live session, then record `db_id` as active with NO cloud
+    /// session (a local-only / unbound database) — the unbound counterpart of
+    /// [`Self::begin`], for the exact same chokepoint.
+    ///
+    /// Going through `cancel_current` (rather than writing `self.active` directly)
+    /// is the fix for a real orphan: `activate`'s deactivate-then-match sequence
+    /// awaits real I/O (opening the outgoing database, writing its `auth_status`)
+    /// between clearing the slot and reaching this branch. A second `activate`
+    /// call — for a different, BOUND database — can register a live session in
+    /// that window via `begin`. A raw write here would silently clobber that
+    /// session's slot entry without cancelling its orchestrator's token, leaving it
+    /// running forever with nothing able to stop it (double-sync, ADR-053's
+    /// single-active invariant broken until restart). Routing through
+    /// `cancel_current` means whichever call's write actually lands last is the one
+    /// that tears down whatever it replaces — the race can still pick either
+    /// caller as the "winner", but the loser's session is always cancelled, never
+    /// orphaned.
+    pub async fn begin_local_only(&self, db_id: String) {
+        let mut slot = self.cancel_current().await;
+        *slot = Some(ActiveSession {
+            db_id,
+            schema: String::new(),
+            cancel: None,
+        });
     }
 
     /// Construct a registrar over a bare shutdown token and a throwaway ledger
@@ -630,12 +670,14 @@ impl CloudSyncSvc {
 
         match bound {
             None => {
-                // Local-only database: recorded active, but no cloud session.
-                *self.active.lock().await = Some(ActiveSession {
-                    db_id: db_id.clone(),
-                    schema: String::new(),
-                    cancel: None,
-                });
+                // Local-only database: recorded active, but no cloud session. Goes
+                // through the registrar (not a direct write to `self.active`) so a
+                // session another `activate` call registered concurrently — in the
+                // window `deactivate` just awaited above — is cancelled here rather
+                // than silently orphaned (see `SessionRegistrar::begin_local_only`).
+                self.session_registrar()
+                    .begin_local_only(db_id.clone())
+                    .await;
                 info!(database = %db_id, "activate: database is local-only (unbound) — no cloud session");
                 Ok((false, String::new()))
             }
@@ -923,5 +965,183 @@ impl CloudSyncSvc {
         // Activate-on-bind: `activate` re-reads the binding just written, so a
         // local-only → bound transition starts a session rather than no-op'ing.
         self.activate(db_id).await
+    }
+
+    /// The `(NodeService, ProConfig, sync-state)` trio a fresh interactive
+    /// sign-in/re-authentication should spawn its orchestrator against: the
+    /// currently ACTIVE database's own bound tenant, re-read live, so
+    /// `InitiateOAuth` resumes sync on the database the user is actually looking
+    /// at instead of unconditionally restarting it on the boot/default one — the
+    /// gap reported as a switched database's sync silently going dead on
+    /// re-sign-in.
+    ///
+    /// Mirrors [`Self::active_node_service`]'s contract: no session active at all
+    /// (nothing has ever switched, e.g. the very first sign-in) is the ONLY case
+    /// that falls back to the boot database. Once a session IS active, a resolve
+    /// failure or a local-only target (no tenant to sign in against) is reported
+    /// as an error rather than silently mistargeting the new session at the boot
+    /// database — the exact failure mode this exists to close.
+    pub(crate) async fn interactive_signin_target(
+        &self,
+    ) -> anyhow::Result<(
+        String,
+        Arc<NodeService>,
+        ProConfig,
+        Arc<Mutex<SyncStateManager>>,
+    )> {
+        let boot = || {
+            (
+                self.default_db_id.clone(),
+                self.node_service.clone(),
+                self.config.clone(),
+                self.sync_state.clone(),
+            )
+        };
+        let Some(db_id) = self.active.lock().await.as_ref().map(|s| s.db_id.clone()) else {
+            return Ok(boot());
+        };
+        if db_id == self.default_db_id {
+            return Ok(boot());
+        }
+
+        let id = self
+            .manager
+            .resolve_database_id(Some(db_id.as_str()))
+            .await
+            .with_context(|| format!("interactive sign-in: resolve active database {db_id}"))?;
+        let services = self
+            .manager
+            .get_or_open(&id)
+            .await
+            .with_context(|| format!("interactive sign-in: open active database {db_id}"))?;
+        let ns = services.node_service_grpc.node_service();
+        let bound = ns
+            .get_bound_tenant()
+            .await
+            .with_context(|| format!("interactive sign-in: read bound tenant for {db_id}"))?;
+        let Some((schema, collection)) = bound else {
+            return Err(anyhow!(
+                "interactive sign-in: active database {db_id} is local-only (no tenant \
+                 bound) — nothing to sign in against"
+            ));
+        };
+        let db_file = self.database_path(&db_id).await?;
+        let sync_state = load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await?;
+        let config = ProConfig {
+            schema,
+            collection,
+            ..self.config.clone()
+        };
+        Ok((db_id, ns, config, sync_state))
+    }
+
+    /// The bound-person id `GetIdentity` should report: the ACTIVE database's own
+    /// recorded bind, not the boot database's [`Self::sync_state`]. A switched
+    /// database's identity bind is written into that database's OWN per-database
+    /// sync-state file (`identity::ensure_identity_bound` is handed the session's
+    /// `sync_state`, which for a switched database is its own, via
+    /// [`Self::handles_for`]) — `self.sync_state` never sees it, so reading that
+    /// field unconditionally returns the boot database's binding (or none) even
+    /// after a switch. Re-reads the active database's file fresh rather than
+    /// caching it, matching every other active-database resolver in this file.
+    /// `None` when nothing is bound yet, or when the active database's sync-state
+    /// can't be read (logged, not propagated — `GetIdentity` is best-effort and
+    /// the UI already treats an empty id as "role unknown").
+    pub(crate) async fn active_bound_person_id(&self) -> Option<String> {
+        let db_id = self.active.lock().await.as_ref().map(|s| s.db_id.clone());
+        let sync_state = match db_id {
+            None => self.sync_state.clone(),
+            Some(db_id) if db_id == self.default_db_id => self.sync_state.clone(),
+            Some(db_id) => {
+                let db_file = match self.database_path(&db_id).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn!(error = %e, database = %db_id, "GetIdentity: could not resolve active database's path");
+                        return None;
+                    }
+                };
+                match load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!(error = %e, database = %db_id, "GetIdentity: could not load active database's sync state");
+                        return None;
+                    }
+                }
+            }
+        };
+        let guard = sync_state.lock().await;
+        guard.bound_person_id().map(|s| s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Single-active sync (ADR-053), the unbound counterpart of the sibling test
+    /// `session_registrar_begin_cancels_the_previous_session` in
+    /// `orchestrator::tests`: `begin_local_only` must cancel a session another task
+    /// registered via `begin` — not just one an earlier `begin` call started.
+    ///
+    /// This is the concurrency race reported as a real bug: two concurrent
+    /// `activate()` calls — one for an unbound database, one for a bound one — can
+    /// interleave so the bound call's `begin()` completes WHILE the unbound call is
+    /// still awaiting its own `deactivate()` I/O. The unbound call then reaches its
+    /// own registrar write only after the bound session already exists. Forced
+    /// deterministically here (per this repo's documented concurrency-test lesson:
+    /// assert the guarantee, don't race for the interleaving) by simply calling
+    /// `begin` before `begin_local_only` — the exact ordering the race produces.
+    #[tokio::test]
+    async fn begin_local_only_cancels_a_session_registered_by_a_concurrent_begin() {
+        let dir = tempfile::tempdir().unwrap();
+        let registrar =
+            SessionRegistrar::for_test(CancellationToken::new(), dir.path().join("tenants.json"));
+
+        let bound = registrar
+            .begin("db-bound".into(), "tenant_bound".into())
+            .await;
+        assert!(!bound.is_cancelled(), "the bound session starts live");
+
+        registrar.begin_local_only("db-unbound".into()).await;
+
+        assert!(
+            bound.is_cancelled(),
+            "begin_local_only must cancel whatever live session it replaces — a raw \
+             overwrite here would orphan the bound session's orchestrator with no way \
+             to ever cancel it (double-sync, ADR-053's single-active invariant broken \
+             until the daemon restarts)"
+        );
+        let active = registrar.active.lock().await;
+        let active = active
+            .as_ref()
+            .expect("the unbound session is recorded active");
+        assert_eq!(active.db_id, "db-unbound");
+        assert!(
+            active.schema.is_empty(),
+            "a local-only session records no tenant schema"
+        );
+        assert!(
+            active.cancel.is_none(),
+            "a local-only session has no orchestrator token to cancel"
+        );
+    }
+
+    /// The reverse ordering: a `begin` (bound) call after a prior
+    /// `begin_local_only` must not try to cancel a nonexistent token (the
+    /// local-only session recorded `cancel: None`) and must still replace the slot.
+    #[tokio::test]
+    async fn begin_after_local_only_replaces_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let registrar =
+            SessionRegistrar::for_test(CancellationToken::new(), dir.path().join("tenants.json"));
+
+        registrar.begin_local_only("db-unbound".into()).await;
+        let bound = registrar
+            .begin("db-bound".into(), "tenant_bound".into())
+            .await;
+
+        assert!(!bound.is_cancelled());
+        let active = registrar.active.lock().await;
+        assert_eq!(active.as_ref().unwrap().db_id, "db-bound");
     }
 }

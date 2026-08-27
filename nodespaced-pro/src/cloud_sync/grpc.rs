@@ -175,15 +175,27 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let attempt_id = uuid::Uuid::new_v4().to_string();
         info!(attempt = %attempt_id, worker = %worker_url, provider = %provider, "InitiateOAuth: starting");
 
+        // Re-authentication targets the ACTIVE database (ADR-053 single-active
+        // sync), not unconditionally the boot/default one: a switched database
+        // whose session expired must resume on that SAME database, not silently
+        // restart sync on the one the daemon booted on while every edit the user
+        // makes in the switched database keeps not syncing. Resolved synchronously
+        // (before opening a browser) so a stale/unresolvable target fails fast as
+        // an RPC error instead of only surfacing later via the status stream.
+        let (target_db_id, node_service, config, sync_state) =
+            match self.interactive_signin_target().await {
+                Ok(t) => t,
+                Err(e) => {
+                    error!(error = %e, "InitiateOAuth: could not resolve a sign-in target");
+                    return Err(Status::failed_precondition(e.to_string()));
+                }
+            };
+
         let status_tx = self.status_tx.clone();
-        let node_service = self.node_service.clone();
-        let config = self.config.clone();
-        // Interactive sign-in targets the default database (the initial session);
-        // a later switch re-targets sync via ActivateDatabase. Register through the
-        // registrar so that switch can stop this session (single-active sync).
+        // Register through the registrar so that a later switch can stop this
+        // session (single-active sync).
         let registrar = self.session_registrar();
-        let default_db = self.default_db_id.clone();
-        let handles = self.handles();
+        let handles = self.handles_for(sync_state, config.schema.clone());
 
         tokio::spawn(async move {
             let detail = if provider.is_empty() {
@@ -231,11 +243,11 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             // Record the session BEFORE persisting it. `begin` is what puts this
             // tenant within sign-out's reach, and `persist_session` is what writes the
             // credential — doing them the other way round would leave a window in
-            // which a keychain item exists that nothing has named. Harmless today,
-            // because this path's schema is the boot config's and sign-out enumerates
-            // that unconditionally; not harmless the moment interactive sign-in learns
-            // to target a switched database, which the comment above anticipates.
-            let child = registrar.begin(default_db, config.schema.clone()).await;
+            // which a keychain item exists that nothing has named. `target_db_id`
+            // may be a switched (non-boot) database, so this schema is not always
+            // the boot config's — `begin`'s ledger record is what keeps that
+            // tenant within sign-out's reach regardless of which database it is.
+            let child = registrar.begin(target_db_id, config.schema.clone()).await;
             // Persist so a daemon restart resumes without re-signing-in.
             handles.persist_session(&config.user_id).await;
             let _ = handles
@@ -729,15 +741,13 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // Caller identity — both fields are best-effort and may be empty
         // (bind not yet landed / signed out). The UI treats an empty
         // person_node_id as "role unknown" and hides admin controls, so this never
-        // errors on an un-bound device. person id is the LOCAL bound pointer;
-        // email mirrors what the status stream surfaces (`user_email_tx`).
-        let person_node_id = self
-            .sync_state
-            .lock()
-            .await
-            .bound_person_id()
-            .unwrap_or_default()
-            .to_string();
+        // errors on an un-bound device. person id is the LOCAL bound pointer for
+        // the ACTIVE database (ADR-053) — a switched database binds its identity
+        // in its OWN per-database sync-state, not `self.sync_state` (always the
+        // boot database's), so this must follow the active database the same way
+        // `active_schema`/`active_node_service` do. email mirrors what the
+        // status stream surfaces (`user_email_tx`).
+        let person_node_id = self.active_bound_person_id().await.unwrap_or_default();
         let email = self.user_email_tx.borrow().clone();
         Ok(Response::new(GetIdentityResponse {
             person_node_id,
@@ -2592,6 +2602,229 @@ mod tests {
         );
         assert_eq!(schema, "tenant_demo");
         svc.deactivate().await;
+    }
+
+    /// Regression: `interactive_signin_target` (what `InitiateOAuth` now resolves
+    /// against instead of unconditionally the boot database) must follow a
+    /// switched database's OWN tenant, not fall back to the boot config's
+    /// `tenant_demo`. Before the fix, a re-authentication after switching to a
+    /// different tenant would silently restart sync on the boot database while the
+    /// switched one kept not syncing.
+    #[tokio::test]
+    async fn interactive_signin_target_follows_a_switched_database() {
+        let (svc, dir) = make_test_svc().await;
+        // No session active yet → falls back to the boot database, unchanged from
+        // the original behavior (first-ever sign-in has nothing to follow).
+        let (db_id, _ns, config, _state) = svc.interactive_signin_target().await.unwrap();
+        assert_eq!(db_id, svc.default_db_id);
+        assert_eq!(config.schema, "tenant_demo");
+
+        // Switch to a DIFFERENT tenant.
+        let entry = svc
+            .manager
+            .create("Ws".into(), Some(dir.path().join("ws.db")))
+            .await
+            .unwrap();
+        let switched_id = entry.id.to_string();
+        svc.bind_tenant(switched_id.clone(), "tenant_other".into(), "c-o".into())
+            .await
+            .unwrap();
+
+        let (db_id, ns, config, _state) = svc.interactive_signin_target().await.unwrap();
+        assert_eq!(
+            db_id, switched_id,
+            "must target the switched database, not the boot one"
+        );
+        assert_eq!(
+            config.schema, "tenant_other",
+            "must use the switched database's own tenant schema, not the boot config's"
+        );
+        assert_eq!(
+            ns.get_bound_tenant().await.unwrap(),
+            Some(("tenant_other".to_string(), "c-o".to_string())),
+            "the resolved NodeService must be the switched database's own"
+        );
+
+        svc.deactivate().await;
+    }
+
+    /// Edge case: an active database with NO tenant bound (local-only) has
+    /// nothing to sign in against. Falling back to the boot database here would
+    /// silently reintroduce the same mistargeting bug for a different reason, so
+    /// this must be reported as an error instead.
+    #[tokio::test]
+    async fn interactive_signin_target_errors_on_a_local_only_active_database() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Local".into(), Some(dir.path().join("local.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+        svc.activate(db_id).await.unwrap();
+
+        // `unwrap_err` needs the whole tuple to be `Debug`, which `NodeService`
+        // isn't — match instead.
+        let err = match svc.interactive_signin_target().await {
+            Ok(_) => panic!("expected a local-only target to error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("local-only"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// End-to-end at the RPC boundary: `InitiateOAuth` against a local-only
+    /// active database must fail the RPC itself (FAILED_PRECONDITION) rather than
+    /// silently spawning a session against the boot database.
+    #[tokio::test]
+    async fn initiate_o_auth_fails_precondition_for_a_local_only_active_database() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("Local".into(), Some(dir.path().join("local.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+        svc.activate(db_id).await.unwrap();
+
+        let status = svc
+            .initiate_o_auth(Request::new(InitiateOAuthRequest {
+                worker_url: "http://127.0.0.1:1".into(),
+                user_hint: String::new(),
+                provider: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// Regression, wired through a real `CloudSyncSvc`: a database bound and
+    /// activated (a live orchestrator session, matching `bind_tenant_writes_binding_and_activates`)
+    /// must have its session cancelled if a DIFFERENT `activate()` call's unbound
+    /// branch lands after it — the concurrent-activate race, exercised through the
+    /// same `session_registrar()` handle `activate` itself uses (proving the fix's
+    /// wiring, not just the bare `SessionRegistrar` unit in `cloud_sync::tests`).
+    #[tokio::test]
+    async fn concurrent_unbound_activation_cancels_a_racing_bound_session() {
+        let (svc, dir) = make_test_svc().await;
+        let bound = svc
+            .manager
+            .create("Bound".into(), Some(dir.path().join("bound.db")))
+            .await
+            .unwrap();
+        let (synced, _) = svc
+            .bind_tenant(bound.id.to_string(), "tenant_bound".into(), "c-b".into())
+            .await
+            .unwrap();
+        assert!(
+            synced,
+            "precondition: the bound database is actively syncing"
+        );
+        let bound_cancel = svc
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone()
+            .expect("the bound database has a live orchestrator token");
+        assert!(!bound_cancel.is_cancelled());
+
+        // Simulate the reported race's interleaving: an unbound `activate()`
+        // call's write lands AFTER the bound one already won the slot (rather than
+        // before it, which `deactivate()` already handles correctly in the
+        // sequential case).
+        svc.session_registrar()
+            .begin_local_only("db-unbound".into())
+            .await;
+
+        assert!(
+            bound_cancel.is_cancelled(),
+            "the unbound write must cancel the bound session it replaces, or its \
+             orchestrator keeps running forever with nothing able to cancel it \
+             (double-sync)"
+        );
+        let active = svc.active.lock().await;
+        let active = active.as_ref().unwrap();
+        assert_eq!(active.db_id, "db-unbound");
+        assert!(active.cancel.is_none());
+    }
+
+    /// Regression: `GetIdentity` must return the ACTIVE database's own bound
+    /// person id, not the boot database's `sync_state` field. A switched
+    /// database's identity bind is recorded in its OWN per-database sync-state
+    /// file (`identity::ensure_identity_bound` writes through the session's own
+    /// handle, not the boot one) — before the fix, `GetIdentity` always read
+    /// `self.sync_state`, so a switched-to database's admin controls stayed
+    /// hidden because the returned id matched no row in that tenant's roster.
+    #[tokio::test]
+    async fn get_identity_follows_the_active_database_not_the_boot_one() {
+        let (svc, dir) = make_test_svc().await;
+
+        // The boot database is bound to a DIFFERENT person than the switched-to
+        // one — the pre-fix bug returns this value even after the switch.
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_bound_person_id("person-boot", "uid-boot");
+            st.save().unwrap();
+        }
+
+        let entry = svc
+            .manager
+            .create("Ws".into(), Some(dir.path().join("ws.db")))
+            .await
+            .unwrap();
+        let db_id = entry.id.to_string();
+        svc.bind_tenant(db_id.clone(), "tenant_other".into(), "c-o".into())
+            .await
+            .unwrap();
+
+        // Record the switched database's OWN identity bind directly in its own
+        // per-database sync-state file — what a real reconnect's
+        // `ensure_identity_bound` does.
+        let db_file = svc.database_path(&db_id).await.unwrap();
+        let switched_state =
+            super::super::load_sync_state_for_db(&svc.config.user_id, &db_id, &db_file)
+                .await
+                .unwrap();
+        {
+            let mut st = switched_state.lock().await;
+            st.set_bound_person_id("person-switched", "uid-switched");
+            st.save().unwrap();
+        }
+
+        let resp = svc
+            .get_identity(Request::new(GetIdentityRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            resp.person_node_id, "person-switched",
+            "GetIdentity must follow the active database, not the boot one"
+        );
+
+        svc.deactivate().await;
+    }
+
+    /// With no active session, `GetIdentity` keeps its original behavior —
+    /// the boot database's own bound person.
+    #[tokio::test]
+    async fn get_identity_falls_back_to_the_boot_database_when_nothing_is_active() {
+        let (svc, _dir) = make_test_svc().await;
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_bound_person_id("person-boot", "uid-boot");
+            st.save().unwrap();
+        }
+        let resp = svc
+            .get_identity(Request::new(GetIdentityRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.person_node_id, "person-boot");
     }
 
     /// Structural proof of the disconnect→cancel wiring: dropping the
