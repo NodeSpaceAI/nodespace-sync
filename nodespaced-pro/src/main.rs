@@ -2,7 +2,8 @@
 //!
 //! ## Composition
 //!
-//! - `SqliteStore` at `--db-path` (default `$HOME/.nodespace/daemon-pro-db`)
+//! - `SqliteStore` at `--db-path` (default `<nodespace_dir>/daemon-pro-db`, which
+//!   itself follows `NODESPACE_HOME`)
 //! - `nodespace_core::NodeService` over the store
 //! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`,
 //!   with background embedding generation when the NLP model is present
@@ -54,8 +55,8 @@ use nodespace_core::services::{
 // so Pro stays in lock-step with the community daemon and `DbManagerLayer` can
 // route requests that name a specific database.
 use nodespace_daemon::{
-    build_base_router, build_shared_services, BaseServices, DatabaseManager, DatabaseServiceImpl,
-    DbManagerLayer,
+    build_base_router, build_shared_services, nodespace_dir, BaseServices, DatabaseManager,
+    DatabaseServiceImpl, DbManagerLayer,
 };
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -148,12 +149,17 @@ struct Args {
     grpc_addr: Option<String>,
 }
 
+/// Resolved through `nodespace_daemon::nodespace_dir()` (not a raw `$HOME` read) so
+/// this honors `NODESPACE_HOME` in lockstep with the community daemon and with
+/// `resolve_registry_path`'s default-user-id case. Reading `$HOME` directly here
+/// used to mean an isolated `NODESPACE_HOME` redirected the registry but not the
+/// database it registers, so a test/dev run pointed at a scratch `NODESPACE_HOME`
+/// would silently register — and open — the real user's live Pro database.
 fn resolve_db_path(args: &Args) -> Result<PathBuf> {
     if let Some(p) = args.db_path.clone() {
         return Ok(p);
     }
-    let home = std::env::var("HOME").context("HOME unset and --db-path not provided")?;
-    Ok(PathBuf::from(home).join(".nodespace").join("daemon-pro-db"))
+    Ok(nodespace_dir()?.join("daemon-pro-db"))
 }
 
 /// The cloud tenant a database syncs to: a persisted per-database binding wins over
@@ -1227,5 +1233,76 @@ mod tests {
         assert!(resolve_registry_path(&smoke)
             .unwrap()
             .ends_with("databases-smoke-a.toml"));
+    }
+
+    // Serializes tests that mutate the process-wide `NODESPACE_HOME` / `NODESPACED_DB_PATH`
+    // env vars — `cargo test` runs every test in this binary on a shared thread pool, so two
+    // tests racing on the same process-global env var would flake or clobber each other's
+    // expectations (the same class of bug CLAUDE.md's umask lesson warns about generally).
+    static NODESPACE_HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Restores a snapshotted env var on drop, so a test that mutates process-global
+    /// state can't leave it mutated for whatever runs next even if an assertion panics.
+    struct EnvVarRestore {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarRestore {
+        fn snapshot(key: &'static str) -> Self {
+            Self {
+                key,
+                previous: std::env::var(key).ok(),
+            }
+        }
+    }
+
+    impl Drop for EnvVarRestore {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// `resolve_db_path()` must fall through to `nodespace_daemon::nodespace_dir()` — and
+    /// therefore honor `NODESPACE_HOME` — whenever `--db-path` is not given. Before this was
+    /// fixed, the function read `$HOME` directly and ignored `NODESPACE_HOME` entirely, so an
+    /// isolated test/dev harness silently resolved against the real user's home directory
+    /// instead of the isolated one it asked for.
+    #[test]
+    fn resolve_db_path_honors_nodespace_home_when_no_explicit_db_path() {
+        let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
+        let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
+        let _restore_db_path = EnvVarRestore::snapshot("NODESPACED_DB_PATH");
+        std::env::remove_var("NODESPACED_DB_PATH");
+        std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-pro-test-nodespace-home");
+
+        let args = Args::parse_from(["nodespaced-pro"]);
+
+        assert_eq!(
+            resolve_db_path(&args).unwrap(),
+            PathBuf::from("/tmp/nodespaced-pro-test-nodespace-home")
+                .join(".nodespace")
+                .join("daemon-pro-db"),
+            "resolve_db_path must be built from NODESPACE_HOME, not the ambient $HOME"
+        );
+    }
+
+    /// An explicit `--db-path` always wins over `NODESPACE_HOME` — the flag is a stronger,
+    /// per-invocation override than the environment-wide one.
+    #[test]
+    fn resolve_db_path_prefers_an_explicit_db_path_over_nodespace_home() {
+        let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
+        let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
+        std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-pro-test-nodespace-home");
+
+        let args = Args::parse_from(["nodespaced-pro", "--db-path", "/tmp/explicit-db-path"]);
+
+        assert_eq!(
+            resolve_db_path(&args).unwrap(),
+            PathBuf::from("/tmp/explicit-db-path")
+        );
     }
 }
