@@ -25,7 +25,7 @@ use nodespace_sync::pull::membership::{
 };
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
-use nodespace_sync::push::supabase::{repush_parent_move, PushNode};
+use nodespace_sync::push::supabase::{repush_parent_move, LocalParent, PushNode};
 use nodespace_sync::state::SyncStateManager;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
 use tokio::sync::{broadcast, watch, Mutex, Notify};
@@ -2030,8 +2030,21 @@ fn build_fetch(
             // conflict path re-inserts it atomically with member_of, and needs the
             // collection to do so.
             let collection_id = Some(collection.clone());
-            // Local parent (its has_child parent) for structural-conflict detection.
-            let local_parent_id = ns.get_parent(&node_id).await.ok().flatten().map(|p| p.id);
+            // Local parent (its has_child parent), for structural-conflict
+            // detection AND, on a resolved structural win, the move repair
+            // (`repush_parent_move`). `LocalParent::from_lookup` keeps a failed
+            // lookup (store contention, a transient error) distinct from a
+            // genuine root — folding it into `None` here would let the repair
+            // read "the lookup failed" as "this node moved to root" and delete
+            // the node's real cloud parent edge.
+            let local_parent_id =
+                LocalParent::from_lookup(ns.get_parent(&node_id).await.map(|p| p.map(|n| n.id)));
+            if local_parent_id == LocalParent::Unknown {
+                warn!(
+                    node_id = %node_id,
+                    "supabase push: local parent lookup failed — treating as unknown, not root"
+                );
+            }
             Ok(Some(PushNode {
                 row,
                 expected_cloud_version: expected,
