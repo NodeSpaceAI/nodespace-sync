@@ -112,9 +112,58 @@ pub struct PushNode {
     /// Local `modified_at` — the true-LWW tie-break key when a push hits an OCC
     /// conflict. Compared against the cloud row's `modified_at`.
     pub local_modified_at: DateTime<Utc>,
-    /// Local parent node id (its `has_child` parent), for structural-conflict
-    /// detection. `None` for a root / unparented node.
-    pub local_parent_id: Option<String>,
+    /// Local parent (its `has_child` parent), for structural-conflict detection
+    /// AND, on a resolved structural win, the move repair below. See
+    /// [`LocalParent`] for why this is not a bare `Option<String>`.
+    pub local_parent_id: LocalParent,
+}
+
+/// The outcome of resolving a node's local parent, as seen by the push path.
+///
+/// A bare `Option<String>` cannot tell "this node genuinely has no parent" (a
+/// root) apart from "the local lookup itself failed" (store contention, a
+/// transient SQLite error — anything non-fatal) — `Option::flatten()`ing a
+/// `Result<Option<Node>, _>` collapses both to `None`.
+///
+/// That ambiguity is tolerable for the LWW *conflict comparison*
+/// ([`conflict_info`]): a spurious `None` only shifts the classification from
+/// `ContentOnly` to `StructuralAndContent`, which `resolve` treats identically,
+/// so the outcome is unchanged. It is NOT tolerable for
+/// [`repush_parent_move`]: reading a failed lookup as "this node is now a
+/// root" deletes the node's real cloud parent edge on nothing more than a
+/// transient local read failure, orphaning it for every peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalParent {
+    /// The node genuinely has no local parent (a root).
+    Root,
+    /// The node's local `has_child` parent id.
+    Under(String),
+    /// The local lookup failed. Neither "root" nor a parent id is known — the
+    /// push logic must not guess either way.
+    Unknown,
+}
+
+impl LocalParent {
+    /// Build from a `NodeService::get_parent` result: `Ok(Some(parent))` →
+    /// [`LocalParent::Under`], `Ok(None)` → [`LocalParent::Root`], `Err(_)` →
+    /// [`LocalParent::Unknown`] (the failure is not folded into "root").
+    pub fn from_lookup<E>(result: Result<Option<String>, E>) -> Self {
+        match result {
+            Ok(Some(id)) => LocalParent::Under(id),
+            Ok(None) => LocalParent::Root,
+            Err(_) => LocalParent::Unknown,
+        }
+    }
+
+    /// Degrade to a comparison-only `Option`, where `Unknown` folds into
+    /// `None`. Safe only for the conflict *comparison* — see the type docs —
+    /// never for deciding whether to delete a cloud edge.
+    fn for_comparison(&self) -> Option<String> {
+        match self {
+            LocalParent::Under(id) => Some(id.clone()),
+            LocalParent::Root | LocalParent::Unknown => None,
+        }
+    }
 }
 
 /// Fixed namespace for deriving deterministic relationship-edge ids (UUIDv5).
@@ -900,7 +949,7 @@ where
             push.version,
             push.local_modified_at,
             false, // a local push is never a delete
-            push.local_parent_id.clone(),
+            push.local_parent_id.for_comparison(),
         );
         let cloud_modified_at = authoritative_cloud_time(&self.cloud_time, id, cloud.modified_at);
         let cloud_info = conflict_info(
@@ -974,14 +1023,32 @@ where
                     Ok(WriteOutcome::Applied { cloud_version }) => {
                         debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)");
                         self.mark_pushed(id, cloud_version).await;
-                        // The content patch landed; now move the has_child
-                        // edge if the local parent differs from cloud's.
-                        self.repush_parent_move(
-                            id,
-                            cloud.parent_id.as_deref(),
-                            push.local_parent_id.as_deref(),
-                        )
-                        .await;
+                        // The content patch landed; now move the has_child edge
+                        // if the local parent differs from cloud's — but ONLY
+                        // when the local parent lookup itself succeeded.
+                        // `LocalParent::Unknown` (the lookup failed) must NOT be
+                        // read as "this node is now a root": that would delete
+                        // the node's real cloud parent edge on nothing more
+                        // than a transient local read failure, orphaning it for
+                        // every peer until something re-pushes the edge.
+                        match &push.local_parent_id {
+                            LocalParent::Unknown => warn!(
+                                node_id = id,
+                                "supabase push: local parent unreadable — leaving the cloud parent edge alone rather than guessing this node is a root"
+                            ),
+                            LocalParent::Root => {
+                                self.repush_parent_move(id, cloud.parent_id.as_deref(), None)
+                                    .await;
+                            }
+                            LocalParent::Under(parent) => {
+                                self.repush_parent_move(
+                                    id,
+                                    cloud.parent_id.as_deref(),
+                                    Some(parent.as_str()),
+                                )
+                                .await;
+                            }
+                        }
                     }
                     Ok(WriteOutcome::NotApplied) => warn!(
                         node_id = id,
@@ -1477,7 +1544,7 @@ mod tests {
                 collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
                 version: 1,
                 local_modified_at: Utc::now(),
-                local_parent_id: None,
+                local_parent_id: LocalParent::Root,
             }))
         })
     }
@@ -1643,7 +1710,7 @@ mod tests {
                     collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
                     version: 3,
                     local_modified_at: Utc::now(),
-                    local_parent_id: None,
+                    local_parent_id: LocalParent::Root,
                 }))
             })
         };
@@ -1708,7 +1775,7 @@ mod tests {
                     collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
                     version: 1,
                     local_modified_at: Utc::now(),
-                    local_parent_id: None,
+                    local_parent_id: LocalParent::Root,
                 }))
             })
         };
@@ -1773,7 +1840,7 @@ mod tests {
                     collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
                     version: 1,
                     local_modified_at: Utc::now(),
-                    local_parent_id: None,
+                    local_parent_id: LocalParent::Root,
                 }))
             })
         };
@@ -2439,7 +2506,7 @@ mod tests {
                         collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
                         version: 5,
                         local_modified_at: older,
-                        local_parent_id: None,
+                        local_parent_id: LocalParent::Root,
                     }))
                 } else {
                     Ok(Some(PushNode {
@@ -2448,7 +2515,7 @@ mod tests {
                         collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
                         version: 1,
                         local_modified_at: Utc::now(),
-                        local_parent_id: None,
+                        local_parent_id: LocalParent::Root,
                     }))
                 }
             })
@@ -2488,6 +2555,150 @@ mod tests {
                 .iter()
                 .any(|p| p.starts_with("/rest/v1/rpc/insert_node_with_member_of")),
             "an unrelated node pushes normally in the same pass"
+        );
+    }
+
+    /// #462 regression: a resolved structural win (the local parent differs from
+    /// the cloud's, so `repush_parent_move` is warranted) must NOT touch the
+    /// cloud's `has_child` edge when the local parent lookup itself FAILED.
+    /// `LocalParent::Unknown` models exactly that — the orchestrator's
+    /// `NodeService::get_parent` returned `Err`, not `Ok(None)` — and the old
+    /// `.ok().flatten()` call site folded both into the same `None`, so a
+    /// transient local read failure read as "this node moved to root" and
+    /// deleted the node's real cloud parent edge, orphaning it for every peer.
+    /// The fix must leave the edge alone and merely log.
+    #[tokio::test]
+    async fn structural_win_with_unreadable_local_parent_leaves_cloud_edge_alone() {
+        use crate::push::test_server;
+
+        // Cloud holds the node under "old-parent" at v5, written before the local
+        // (winning) edit — an OCC-missed UPDATE (base=1) resolves to a local LWW
+        // win. The comparison degrades `Unknown` to `None`, same ambiguity a
+        // genuine root would produce, so this still classifies as a structural
+        // win — the repair site is what must tell the two apart.
+        let probe = r#"[{"version":5,"modified_at":"2026-07-17T13:20:00+00:00","is_deleted":false,"relationships":[{"in_node":"old-parent"}]}]"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") {
+                if path.contains("select=") {
+                    (200, probe.to_string()) // probe GET → cloud row under old-parent
+                } else if path.contains("version=eq.1") {
+                    (200, "[]".to_string()) // initial OCC UPDATE (base=1) → 0 rows
+                } else {
+                    (200, r#"[{"version":6}]"#.to_string()) // rebase UPDATE (base=5) → applied
+                }
+            } else {
+                // Any relationships write — insert OR delete — would be the bug:
+                // a failed local lookup must never touch the cloud edge. Answer
+                // it anyway (rather than 500) so a regression surfaces as the
+                // assertion below failing, not an unrelated request error.
+                (200, r#"[{"id":"unexpected-edge-write"}]"#.to_string())
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        // Local edit is newer than the cloud row, so it wins the LWW tie-break
+        // and takes the PushMerged → repair path.
+        let newer = DateTime::parse_from_rfc3339("2026-07-17T13:20:20+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch = move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "local", "version": 5 }),
+                    expected_cloud_version: Some(1), // OCC base below both sides → real conflict
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 5,
+                    local_modified_at: newer,
+                    // The lookup FAILED (e.g. store contention) — this is NOT
+                    // "the node has no parent."
+                    local_parent_id: LocalParent::Unknown,
+                }))
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        consumer
+            .handle_node_upsert("moved".into(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships")),
+            "an unreadable local parent must not trigger ANY relationship write — \
+             the cloud's has_child edge to old-parent must stand exactly as it was: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// Companion to the regression above, pinning the case the fix must NOT
+    /// suppress: when the local parent lookup SUCCEEDS and correctly reports no
+    /// parent (a genuine offline move to root), the same structural win must
+    /// still delete the stale cloud edge — existing behavior, unchanged.
+    #[tokio::test]
+    async fn structural_win_with_genuine_root_move_deletes_stale_cloud_edge() {
+        use crate::push::test_server;
+
+        let probe = r#"[{"version":5,"modified_at":"2026-07-17T13:20:00+00:00","is_deleted":false,"relationships":[{"in_node":"old-parent"}]}]"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") {
+                if path.contains("select=") {
+                    (200, probe.to_string())
+                } else if path.contains("version=eq.1") {
+                    (200, "[]".to_string())
+                } else {
+                    (200, r#"[{"version":6}]"#.to_string())
+                }
+            } else if path.starts_with("/rest/v1/relationships") {
+                // A move-to-root only ever DELETEs the stale edge — `new_parent`
+                // is `None`, so `repush_parent_move`'s insert branch is skipped
+                // entirely and this is the only relationship write expected.
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let newer = DateTime::parse_from_rfc3339("2026-07-17T13:20:20+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch = move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "local", "version": 5 }),
+                    expected_cloud_version: Some(1),
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 5,
+                    local_modified_at: newer,
+                    // The lookup SUCCEEDED and correctly found no local parent.
+                    local_parent_id: LocalParent::Root,
+                }))
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        consumer
+            .handle_node_upsert("moved".into(), None)
+            .await
+            .unwrap();
+
+        let stale_edge = edge_id("old-parent", "moved", "has_child");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships") && p.contains(&stale_edge)),
+            "a genuine move-to-root still deletes the stale cloud parent edge: {:?}",
+            seen.lock().unwrap()
+        );
+        assert!(
+            !seen.lock().unwrap().iter().any(|p| p == "/rest/v1/relationships"),
+            "new_parent is None, so no edge INSERT (a bare POST to /rest/v1/relationships) happens: {:?}",
+            seen.lock().unwrap()
         );
     }
 }

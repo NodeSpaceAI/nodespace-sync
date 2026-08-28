@@ -34,7 +34,7 @@ use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
 use nodespace_sync::push::postgrest::PostgrestConfig;
-use nodespace_sync::push::supabase::PushNode;
+use nodespace_sync::push::supabase::{LocalParent, PushNode};
 use nodespace_sync::supabase_sync::{SupabaseSyncConfig, SupabaseSyncService};
 use nodespace_sync::sync_service::SyncStatus;
 use serde_json::json;
@@ -201,7 +201,8 @@ async fn spawn_device(
                 Some(node.version - 1)
             };
             let collection_id = expected.is_none().then(|| collection.clone());
-            let local_parent_id = ns.get_parent(&node_id).await.ok().flatten().map(|p| p.id);
+            let local_parent_id =
+                LocalParent::from_lookup(ns.get_parent(&node_id).await.map(|p| p.map(|n| n.id)));
             Ok(Some(PushNode {
                 row,
                 expected_cloud_version: expected,
