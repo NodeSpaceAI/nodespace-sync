@@ -952,7 +952,21 @@ impl CloudSyncSvc {
     ///
     /// Secret stores come from the service's injected factory, so a test drives the
     /// whole thing against in-memory stores instead of the real OS keychain.
+    ///
+    /// Acquires `CloudSyncSvc::transition_lock` (see its doc in `mod.rs`) for its
+    /// entire body, so a concurrent `ActivateDatabase` can never read a tenant's
+    /// persisted session while this is mid-wipe, and can never re-arm a session
+    /// for a tenant this has already wiped and pruned. Whichever of `SignOut` and
+    /// `ActivateDatabase` starts first runs to completion before the other is let
+    /// past the lock.
     pub(super) async fn do_sign_out(&self) {
+        let _transition = self.transition_lock.lock().await;
+        self.do_sign_out_locked().await;
+    }
+
+    /// [`Self::do_sign_out`]'s body. Assumes the transition lock is already held
+    /// by the caller.
+    async fn do_sign_out_locked(&self) {
         // User-initiated revoke (S-06): BEFORE wiping local state, best-effort tell
         // the IdP to invalidate this session's refresh token so a token captured
         // before sign-out (keychain read, memory dump) can't keep minting access
@@ -1017,13 +1031,12 @@ impl CloudSyncSvc {
         // Best-effort in both directions: a failed prune only costs a redundant delete
         // of an absent item later, and must never fail the sign-out.
         //
-        // This does not make the prune safe against a concurrent `ActivateDatabase`.
-        // That path can read a tenant's item, seed the token bus, and start an
-        // orchestrator that re-persists the credential after this loop has passed the
-        // tenant — leaving it live and unnamed. The window belongs to sign-out and
-        // activate not being serialised against each other, which already lets the
-        // switch resume a signed-out account outright; it is tracked separately, and
-        // the fix is to serialise the two rather than to complicate this prune.
+        // Safe against a concurrent `ActivateDatabase` now that sign-out and
+        // activate are serialised against each other (the transition lock
+        // `do_sign_out`'s caller holds for this whole function — see its doc):
+        // no activation can read a tenant's item, seed the token bus, or start an
+        // orchestrator while this loop is running, so nothing can re-persist a
+        // credential after this loop has passed and pruned it.
         {
             let pruned = self.tenant_ledger.lock().await.forget(&destroyed);
             if let Err(e) = pruned {
@@ -1086,6 +1099,26 @@ impl CloudSyncSvc {
             }
             Err(e) => {
                 warn!(error = %e, "SignOut: could not resolve the active database to reflect auth_status=local")
+            }
+        }
+        // Clear the active-session slot too, now that the reflect-auth_status step
+        // above has used it to find the right database: a signed-out daemon must
+        // not keep advertising a live session. Cancelling the child token here is
+        // immediate and redundant with `signout_tx` above (belt-and-suspenders,
+        // not load-bearing on its own), but clearing the slot itself is — without
+        // it, `activate`'s idempotent no-op check and every other reader of
+        // `active` would keep seeing a database as "still syncing" for a session
+        // sign-out has already destroyed the credential of, until the next
+        // `activate`/`deactivate` happens to overwrite it. Taken directly rather
+        // than through `deactivate_locked` (which would send its own Disconnected
+        // status event, clobbering the AuthRequired one sent above/below it in a
+        // `watch` channel's last-write-wins semantics) and rather than through
+        // `SessionRegistrar::begin_local_only` (which would record the database as
+        // still "active but local-only" — wrong; sign-out leaves no database
+        // recorded active at all).
+        if let Some(session) = self.active.lock().await.take() {
+            if let Some(c) = session.cancel {
+                c.cancel();
             }
         }
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
@@ -1493,7 +1526,7 @@ mod tests {
             );
         }
 
-        svc.deactivate().await; // stop the parked orchestrator task
+        svc.deactivate_locked().await; // stop the parked orchestrator task
     }
 
     /// The registry-mirror leg carries the one case the tenant ledger cannot: a
@@ -1587,7 +1620,7 @@ mod tests {
         );
 
         // Switch away, so the live session no longer names it either.
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
 
         let orphan = svc.secrets.store_for("tenant_unmirrored");
         crate::auth::session::save(&*orphan, &svc.config.user_id, "rt", "http://w").unwrap();
@@ -1647,7 +1680,40 @@ mod tests {
              the Collaboration surface unlocked for a session that no longer exists"
         );
 
-        svc.deactivate().await; // stop the parked orchestrator task
+        svc.deactivate_locked().await; // stop the parked orchestrator task
+    }
+
+    /// Implementation-notes regression (sync#464): sign-out must clear the
+    /// active-session slot itself, not just the credentials it names. Before this
+    /// fix, `do_sign_out` wiped every persisted keychain item but left
+    /// `CloudSyncSvc::active` pointing at whatever database was switched to, cancel
+    /// token and all — so a signed-out daemon kept advertising a live session to
+    /// every later reader of `active` (`activate`'s idempotent no-op check among
+    /// them) until the next `activate`/`deactivate` happened to overwrite it.
+    #[tokio::test]
+    async fn sign_out_clears_the_active_session_slot() {
+        let (svc, dir) = make_test_svc().await;
+
+        let entry = svc
+            .manager
+            .create("Switched".into(), Some(dir.path().join("switched.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
+            .await
+            .unwrap();
+        assert!(
+            svc.active.lock().await.is_some(),
+            "precondition: a database is recorded active"
+        );
+
+        svc.do_sign_out().await;
+
+        assert!(
+            svc.active.lock().await.is_none(),
+            "a signed-out daemon must not keep advertising a live session — the active \
+             slot must be cleared, not just the credential it named"
+        );
     }
 
     /// SECURITY (durable record): unbinding a database erases the *last* name of its
@@ -1730,7 +1796,7 @@ mod tests {
         let b = svc.secrets.store_for("tenant_b");
         crate::auth::session::save(&*b, &svc.config.user_id, "rt", "http://w").unwrap();
 
-        svc.deactivate().await; // the UI switches away before unregistering
+        svc.deactivate_locked().await; // the UI switches away before unregistering
         svc.manager.remove(&entry.id).await.unwrap();
         assert!(
             db_file.exists(),
@@ -1797,7 +1863,7 @@ mod tests {
              account is back with no credential prompt, violating S6"
         );
 
-        next.deactivate().await;
+        next.deactivate_locked().await;
     }
 
     /// FAIL-OPEN: a damaged tenant ledger must block nothing. It is bookkeeping that
@@ -1837,7 +1903,7 @@ mod tests {
             "a damaged ledger must not stop the tenants that ARE nameable from being wiped"
         );
 
-        next.deactivate().await;
+        next.deactivate_locked().await;
     }
 
     /// A tenant whose keychain delete FAILED still holds a live credential. Sign-out
@@ -1904,7 +1970,7 @@ mod tests {
              the cleared one must not"
         );
 
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
     }
 
     /// A delete that reports success but leaves the item readable is the worst case
@@ -1960,7 +2026,7 @@ mod tests {
              nothing can find it once its database is unbound"
         );
 
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
     }
 
     /// S-06 (user-initiated revoke): sign-out must POST the IdP's
@@ -2426,7 +2492,7 @@ mod tests {
                 "a bound database has a live session"
             );
         }
-        svc.deactivate().await; // stop the parked orchestrator task
+        svc.deactivate_locked().await; // stop the parked orchestrator task
     }
 
     /// Binding a tenant with an empty collection is rejected (INVALID_ARGUMENT):
@@ -2534,7 +2600,245 @@ mod tests {
         assert!(synced);
         assert_eq!(schema, "tenant_other");
 
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
+    }
+
+    /// sync#464 acceptance criterion: `bind_tenant` calls `activate` internally
+    /// (activate-on-bind) — since both now acquire `CloudSyncSvc::transition_lock`
+    /// on entry, a naive "hold the lock, then call activate" shape would deadlock
+    /// a bind against itself. `bind_tenant` is deliberately written to NOT
+    /// pre-acquire the lock (it calls the public `activate`, which takes it fresh
+    /// for just that call), so this must complete promptly rather than hang. A
+    /// bounded timeout turns a regression into a fast, readable failure instead of
+    /// the whole test binary hanging until the harness's own timeout.
+    #[tokio::test]
+    async fn bind_tenant_does_not_deadlock_against_its_own_internal_activate_call() {
+        let (svc, dir) = make_test_svc().await;
+        let entry = svc
+            .manager
+            .create("NoDeadlock".into(), Some(dir.path().join("nodeadlock.db")))
+            .await
+            .unwrap();
+
+        let (synced, schema) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            svc.bind_tenant(
+                entry.id.to_string(),
+                "tenant_nodeadlock".into(),
+                "c-x".into(),
+            ),
+        )
+        .await
+        .expect("bind_tenant deadlocked against its own internal activate call")
+        .unwrap();
+        assert!(synced);
+        assert_eq!(schema, "tenant_nodeadlock");
+
+        svc.deactivate_locked().await;
+    }
+
+    /// A [`SecretStoreFactory`] that blocks the *first* `get()` call against one
+    /// specific tenant schema's store on a channel, so a test can park a caller
+    /// deterministically inside that read and release it on demand — the "force
+    /// the interleaving instead of racing for it" shape this repo's tests use
+    /// (see the concurrency-test lesson in `CLAUDE.md`). `get()` is a synchronous
+    /// trait method (the real `KeychainStore` does blocking I/O directly inside
+    /// it too, with no `spawn_blocking`), so the block is a plain `std::sync::mpsc`
+    /// wait — safe under a multi-thread runtime, where the parked caller occupies
+    /// one worker thread while the others keep running. `set`/`delete`, and `get`
+    /// for every other schema, pass straight through to the wrapped real factory.
+    struct BlockGetOnceFactory {
+        inner: Arc<dyn crate::auth::keychain::SecretStoreFactory>,
+        target_schema: String,
+        blocked: Arc<BlockedStore>,
+    }
+
+    struct BlockedStore {
+        inner: Arc<dyn crate::auth::keychain::SecretStore>,
+        armed: std::sync::atomic::AtomicBool,
+        // `mpsc::Sender`/`Receiver` are `Send` but not `Sync`, and `SecretStore:
+        // Send + Sync` needs `&self` access from any thread — wrap in a
+        // `std::sync::Mutex` (uncontended in practice: `get` is called from one
+        // caller at a time) purely to satisfy that bound.
+        reached_tx: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl crate::auth::keychain::SecretStore for BlockedStore {
+        fn set(&self, account: &str, secret: &str) -> anyhow::Result<()> {
+            self.inner.set(account, secret)
+        }
+        fn get(&self, account: &str) -> anyhow::Result<Option<String>> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let _ = self.reached_tx.lock().unwrap().send(());
+                let _ = self.release_rx.lock().unwrap().recv();
+            }
+            self.inner.get(account)
+        }
+        fn delete(&self, account: &str) -> anyhow::Result<()> {
+            self.inner.delete(account)
+        }
+    }
+
+    impl crate::auth::keychain::SecretStoreFactory for BlockGetOnceFactory {
+        fn store_for(&self, tenant_schema: &str) -> Arc<dyn crate::auth::keychain::SecretStore> {
+            if tenant_schema == self.target_schema {
+                self.blocked.clone() as Arc<dyn crate::auth::keychain::SecretStore>
+            } else {
+                self.inner.store_for(tenant_schema)
+            }
+        }
+    }
+
+    /// Builds a [`BlockGetOnceFactory`] wrapping `inner`, blocking the first
+    /// `get()` call against `target_schema`'s store. Returns the wrapped factory,
+    /// a receiver that fires the instant that `get()` is entered (the caller's
+    /// deterministic "now parked" signal), and a sender that releases it.
+    fn block_get_once(
+        inner: Arc<dyn crate::auth::keychain::SecretStoreFactory>,
+        target_schema: &str,
+    ) -> (
+        Arc<dyn crate::auth::keychain::SecretStoreFactory>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocked = Arc::new(BlockedStore {
+            inner: inner.store_for(target_schema),
+            armed: std::sync::atomic::AtomicBool::new(true),
+            reached_tx: std::sync::Mutex::new(reached_tx),
+            release_rx: std::sync::Mutex::new(release_rx),
+        });
+        let factory = Arc::new(BlockGetOnceFactory {
+            inner,
+            target_schema: target_schema.to_string(),
+            blocked,
+        });
+        (factory, reached_rx, release_tx)
+    }
+
+    /// The core sync#464 regression: `SignOut` and `ActivateDatabase` must never
+    /// interleave, so a switch racing a sign-out can never resume the just-signed-
+    /// out account. Forces the exact window the issue describes — sign-out has
+    /// cleared the token store and is mid-way through wiping persisted tenant
+    /// sessions when a switch's resume read would, pre-fix, race in — deterministically:
+    ///
+    /// 1. A second database is bound to `tenant_target` (sorts after the boot
+    ///    tenant `tenant_demo`, so `do_sign_out`'s `BTreeSet`-ordered wipe loop
+    ///    reaches it SECOND), and a persisted session is seeded into its store —
+    ///    as if this daemon had signed in to it on an earlier run/switch.
+    /// 2. `SignOut` is spawned. Its wipe loop reaches `tenant_demo` first and
+    ///    parks there, inside `get()`'s confirm-read, the instant it's entered —
+    ///    deterministically "mid-sign-out" and strictly before it has touched
+    ///    `tenant_target` at all.
+    /// 3. Once sign-out is confirmed parked, `ActivateDatabase` for the second
+    ///    database is raced in. Because the transition lock is strictly
+    ///    outermost and sign-out is still holding it (parked inside `get()`), the
+    ///    activation must be unable to complete — asserted via a bounded wait
+    ///    (this repo's own lesson: assert the invariant the design guarantees,
+    ///    not one scheduling order; a generous 300ms margin against
+    ///    microsecond-scale in-memory work is not a race).
+    /// 4. Sign-out is released, finishes its wipe (now reaching and deleting
+    ///    `tenant_target`'s persisted session too), and only THEN does the
+    ///    activation proceed — its resume read finds nothing, because sign-out
+    ///    already wiped it.
+    ///
+    /// Mutation-tested: reverting the transition-lock acquisition in `activate`/
+    /// `do_sign_out` makes step 3's "must still be pending" assertion fail (the
+    /// unserialised activation completes within the 300ms window instead of
+    /// blocking), confirming this test is load-bearing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sign_out_and_activate_never_interleave_so_a_switch_cannot_resume_a_wiped_tenant() {
+        let (svc, dir) = make_test_svc().await;
+        let base = svc.secret_stores();
+        let (wrapped, reached_rx, release_tx) = block_get_once(base, "tenant_demo");
+        let svc = svc.with_secret_stores(wrapped);
+
+        // Register + bind a second database to a tenant that sorts AFTER the boot
+        // tenant, so `do_sign_out`'s wipe loop reaches it second.
+        let entry = svc
+            .manager
+            .create("TargetB".into(), Some(dir.path().join("target-b.db")))
+            .await
+            .unwrap();
+        let db_b_id = entry.id.to_string();
+        svc.bind_tenant(db_b_id.clone(), "tenant_target".into(), "c-target".into())
+            .await
+            .unwrap();
+        svc.deactivate_locked().await; // stop the orchestrator bind_tenant's activate started
+
+        // Seed a persisted session for tenant_target, as if this daemon had signed
+        // in to it on an earlier run/switch and its refresh token is still in the
+        // keychain — the exact precondition `activate`'s resume read exploits.
+        crate::auth::session::save(
+            &*svc.secret_stores().store_for("tenant_target"),
+            &svc.config.user_id,
+            "rt-target-resumed",
+            "https://worker.example",
+        )
+        .unwrap();
+
+        let svc = Arc::new(svc);
+
+        // Kick off SignOut. Its wipe loop parks inside tenant_demo's confirm-read
+        // the instant it's reached — before tenant_target has been touched.
+        let sign_out_svc = svc.clone();
+        let sign_out_handle = tokio::spawn(async move { sign_out_svc.do_sign_out().await });
+
+        // Deterministic "sign-out is now parked" signal — not a sleep.
+        tokio::task::spawn_blocking(move || reached_rx.recv())
+            .await
+            .expect("join")
+            .expect("do_sign_out reached the blocked confirm-read");
+
+        // Race an ActivateDatabase for the tenant sign-out hasn't reached yet.
+        let activate_svc = svc.clone();
+        let db_b_id_for_assert = db_b_id.clone();
+        let activate_handle = tokio::spawn(async move { activate_svc.activate(db_b_id).await });
+
+        // The transition lock is strictly outermost and sign-out is still holding
+        // it (parked inside `get()`), so the concurrent activation must NOT be
+        // able to complete yet.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !activate_handle.is_finished(),
+            "ActivateDatabase must be blocked behind the session-transition lock \
+             while SignOut is still mid-wipe — without the lock this returns \
+             almost immediately with a resumed session"
+        );
+
+        // Let sign-out finish its wipe (it now reaches and deletes tenant_target's
+        // persisted session too).
+        release_tx.send(()).expect("release sign-out");
+        sign_out_handle.await.expect("sign_out task panicked");
+
+        // Only now does the parked activation proceed.
+        let (synced, schema) = activate_handle
+            .await
+            .expect("activate task panicked")
+            .expect("activate returned Err");
+        assert!(synced, "a bound tenant still starts a session");
+        assert_eq!(schema, "tenant_target");
+
+        // The invariant this issue exists to guarantee: sign-out ran to
+        // completion — wiping tenant_target's persisted session — before the
+        // activation's resume read could observe it, so nothing was seeded onto
+        // the token bus. A sign-out is never silently undone by an in-flight
+        // switch.
+        assert!(
+            svc.token_store.current().await.is_none(),
+            "no token may be in the store once both operations have completed — a \
+             sign-out must never be silently undone by an in-flight switch"
+        );
+        {
+            let active = svc.active.lock().await;
+            let active = active.as_ref().expect("the activation is recorded active");
+            assert_eq!(active.db_id, db_b_id_for_assert);
+            assert_eq!(active.schema, "tenant_target");
+        }
+
+        svc.deactivate_locked().await;
     }
 
     /// Tenant-scoped control-plane RPCs (membership, enable-sync) follow the
@@ -2574,7 +2878,7 @@ mod tests {
         );
 
         // Deactivate → back to the boot schema.
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
         assert_eq!(svc.active_schema().await, "tenant_demo");
     }
 
@@ -2610,7 +2914,7 @@ mod tests {
             "a rebind must re-activate, not be swallowed by the no-op check"
         );
         assert_eq!(schema, "tenant_demo");
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
     }
 
     /// Regression: `interactive_signin_target` (what `InitiateOAuth` now resolves
@@ -2654,7 +2958,7 @@ mod tests {
             "the resolved NodeService must be the switched database's own"
         );
 
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
     }
 
     /// Edge case: an active database with NO tenant bound (local-only) has
@@ -2819,7 +3123,7 @@ mod tests {
             "GetIdentity must follow the active database, not the boot one"
         );
 
-        svc.deactivate().await;
+        svc.deactivate_locked().await;
     }
 
     /// With no active session, `GetIdentity` keeps its original behavior —

@@ -153,6 +153,29 @@ pub struct CloudSyncSvc {
     /// agree, which is why both come from one `state_root` computed once by the
     /// caller.
     state_root: PathBuf,
+    /// Serialises `SignOut` against `activate`/`deactivate` (S6): the whole body
+    /// of each runs under this lock, so a database switch can never read a
+    /// not-yet-wiped credential sign-out is mid-deleting, and sign-out can never
+    /// finish believing every named tenant is wiped while a switch it raced has
+    /// already re-armed one. Deliberately the one exception to this file's "every
+    /// guard is a statement temporary, never held across an `.await`" discipline
+    /// (see `SessionRegistrar::begin`) — the whole point is to hold it across
+    /// every `.await` in `do_sign_out` and `activate`/`deactivate`. To keep lock
+    /// ordering acyclic it must stay strictly outermost: acquired before
+    /// `tenant_ledger`, `active` and `sync_state`, and never acquired while any
+    /// of those is already held.
+    ///
+    /// `activate` (here) and `do_sign_out` (`grpc.rs`) are the two
+    /// externally-reachable entry points that acquire it, before running their
+    /// locked bodies (`activate_locked`, `do_sign_out_locked`). `deactivate` has
+    /// no public wrapper of its own — a real caller only ever reaches
+    /// `deactivate_locked` through `activate(String::new())` or from within
+    /// `activate_locked` itself, both already holding this lock, so it never
+    /// needs to acquire it. `bind_tenant` does NOT pre-acquire it either: it
+    /// calls the public `activate`, which takes the lock fresh for just that
+    /// call, so a bind never re-enters while already holding it — the
+    /// reentrancy hazard the issue this lock closes explicitly calls out.
+    transition_lock: Arc<Mutex<()>>,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -412,6 +435,7 @@ impl CloudSyncSvc {
             tenant_ledger,
             secrets: Arc::new(KeychainStoreFactory),
             state_root,
+            transition_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -675,9 +699,25 @@ impl CloudSyncSvc {
     /// orchestrator against that tenant, reusing the signed-in session. An empty
     /// `db_id` or an unbound target deactivates sync (the database is local-only).
     /// Returns `(session_started, schema)`. Idempotent for the active database.
+    ///
+    /// Acquires [`Self::transition_lock`] for its entire body, so a concurrent
+    /// `SignOut` can never interleave with a switch: whichever of the two starts
+    /// first runs to completion before the other is even let onto the token store
+    /// or the persisted-session keychain.
     pub async fn activate(&self, db_id: String) -> anyhow::Result<(bool, String)> {
+        let _transition = self.transition_lock.lock().await;
+        self.activate_locked(db_id).await
+    }
+
+    /// [`Self::activate`]'s body. Assumes [`Self::transition_lock`] is already
+    /// held by the caller — never call this directly from outside this impl;
+    /// call [`Self::activate`] (or, for the activate-on-bind path,
+    /// [`Self::bind_tenant`], which itself goes through the public `activate`
+    /// rather than pre-acquiring the lock, so it never re-enters while already
+    /// holding it).
+    async fn activate_locked(&self, db_id: String) -> anyhow::Result<(bool, String)> {
         if db_id.is_empty() {
-            self.deactivate().await;
+            self.deactivate_locked().await;
             return Ok((false, String::new()));
         }
         // Resolve + open the target (validates it is registered) and read the
@@ -712,7 +752,7 @@ impl CloudSyncSvc {
         }
 
         // Stop the outgoing session before starting the new one (single-active).
-        self.deactivate().await;
+        self.deactivate_locked().await;
 
         match bound {
             None => {
@@ -776,8 +816,16 @@ impl CloudSyncSvc {
     /// Tear down the live cloud-sync session (if any): cancel its orchestrator
     /// loop, reflect local-only on the outgoing database's settings, and report
     /// Disconnected. Leaves no active session — the daemon is local-only until the
-    /// next [`activate`].
-    pub async fn deactivate(&self) {
+    /// next [`activate`] — equivalently, [`Self::activate`]`(String::new())`:
+    /// there is no separate externally-reachable "deactivate" entry point, so
+    /// this has no public wrapper of its own. A real caller only ever reaches it
+    /// through `activate` with an empty id (`ActivateDatabase` with an empty id)
+    /// or from within [`Self::activate_locked`] itself, both of which already
+    /// hold [`Self::transition_lock`] — so, unlike [`Self::activate`] and
+    /// `CloudSyncSvc::do_sign_out` (`grpc.rs`), this never needs to acquire it
+    /// itself. Tests call this directly for teardown; there is no concurrent
+    /// caller in those bodies, so the lock is immaterial there.
+    async fn deactivate_locked(&self) {
         let prev = self.active.lock().await.take();
         if let Some(session) = prev {
             if let Some(c) = session.cancel {
