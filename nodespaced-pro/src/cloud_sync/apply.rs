@@ -74,17 +74,21 @@ impl PendingEdge {
     }
 }
 
-/// Per-user **local-only** recovered-items log. When a
-/// conflict-loss is about to overwrite a genuine local edit on apply, the superseded
-/// content is snapshotted here — one JSON object per line. It stays on THIS device
-/// (never synced — collaborators must not see another user's superseded edit); a
-/// future desktop viewer reads it back. Loser-preservation, not silent drop.
-pub fn recovery_log_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
-    use anyhow::Context;
-    let home = std::env::var("HOME").context("HOME unset; cannot resolve recovery-log path")?;
-    Ok(std::path::PathBuf::from(home)
-        .join(".nodespace")
-        .join(format!("recovered-items-{user_id}.jsonl")))
+/// Per-user **local-only** recovered-items log, under the given `state_root`
+/// (`~/.nodespace` in production, an isolated `TempDir` in tests — see
+/// [`super::state_root`](super::CloudSyncSvc) / [`super::OrchestratorHandles::state_root`]).
+/// When a conflict-loss is about to overwrite a genuine local edit on apply, the
+/// superseded content is snapshotted here — one JSON object per line. It stays on
+/// THIS device (never synced — collaborators must not see another user's
+/// superseded edit); a future desktop viewer reads it back. Loser-preservation,
+/// not silent drop.
+///
+/// Takes its root by injection rather than resolving `$HOME` itself, for the same
+/// reason as `sync_state_path`: a function that reached into the environment on
+/// its own would put the real `~/.nodespace` back in reach of any orchestrator
+/// loop a test spins up.
+pub fn recovery_log_path(state_root: &std::path::Path, user_id: &str) -> std::path::PathBuf {
+    state_root.join(format!("recovered-items-{user_id}.jsonl"))
 }
 
 /// Process-global recovery-log path, set once at daemon startup so the free-function
@@ -92,8 +96,8 @@ pub fn recovery_log_path(user_id: &str) -> anyhow::Result<std::path::PathBuf> {
 static RECOVERY_LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
 /// Initialise the recovery-log path for this daemon's user (first set wins).
-pub fn init_recovery_log(user_id: &str) {
-    let _ = RECOVERY_LOG.set(recovery_log_path(user_id).ok());
+pub fn init_recovery_log(state_root: &std::path::Path, user_id: &str) {
+    let _ = RECOVERY_LOG.set(Some(recovery_log_path(state_root, user_id)));
 }
 
 /// Append one superseded local edit to the recovery log. Best-effort: a recovery

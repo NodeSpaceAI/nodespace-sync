@@ -1363,8 +1363,11 @@ mod tests {
             ns,
             manager,
             default_id,
-            Arc::new(Mutex::new(sync_state)),
-            Arc::new(Mutex::new(ledger)),
+            super::super::LocalState {
+                sync_state: Arc::new(Mutex::new(sync_state)),
+                tenant_ledger: Arc::new(Mutex::new(ledger)),
+                state_root: dir.path().to_path_buf(),
+            },
             CancellationToken::new(),
         )
         .with_secret_stores(Arc::new(InMemoryStoreFactory::default()));
@@ -1401,8 +1404,11 @@ mod tests {
             prev.node_service.clone(),
             prev.manager.clone(),
             prev.default_db_id.clone(),
-            Arc::new(Mutex::new(sync_state)),
-            Arc::new(Mutex::new(ledger)),
+            super::super::LocalState {
+                sync_state: Arc::new(Mutex::new(sync_state)),
+                tenant_ledger: Arc::new(Mutex::new(ledger)),
+                state_root: dir.to_path_buf(),
+            },
             CancellationToken::new(),
         )
         .with_secret_stores(prev.secrets.clone())
@@ -2271,8 +2277,11 @@ mod tests {
             ns.clone(),
             manager,
             default_id,
-            Arc::new(Mutex::new(sync_state)),
-            Arc::new(Mutex::new(ledger)),
+            super::super::LocalState {
+                sync_state: Arc::new(Mutex::new(sync_state)),
+                tenant_ledger: Arc::new(Mutex::new(ledger)),
+                state_root: dir.path().to_path_buf(),
+            },
             CancellationToken::new(),
         );
 
@@ -2786,10 +2795,14 @@ mod tests {
         // per-database sync-state file — what a real reconnect's
         // `ensure_identity_bound` does.
         let db_file = svc.database_path(&db_id).await.unwrap();
-        let switched_state =
-            super::super::load_sync_state_for_db(&svc.config.user_id, &db_id, &db_file)
-                .await
-                .unwrap();
+        let switched_state = super::super::load_sync_state_for_db(
+            &svc.state_root,
+            &svc.config.user_id,
+            &db_id,
+            &db_file,
+        )
+        .await
+        .unwrap();
         {
             let mut st = switched_state.lock().await;
             st.set_bound_person_id("person-switched", "uid-switched");

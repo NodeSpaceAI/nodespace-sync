@@ -156,8 +156,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         cancel,
     } = ctx;
 
-    // Local-only recovered-items log for this user.
-    init_recovery_log(&config.user_id);
+    // Local-only recovered-items log for this user, under the same injected
+    // state root the sync-state paths resolve under (never `$HOME` directly —
+    // see `apply::recovery_log_path`).
+    init_recovery_log(&handles.state_root, &config.user_id);
 
     // Sign-out signal (S6): the connected phase selects on this to tear the
     // live connection down when the user signs out.
@@ -426,6 +428,17 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             })
         };
 
+        // Per-iteration cancellation for the Supabase sync service, distinct from
+        // the orchestrator-SESSION-wide `cancel` (shared across every iteration —
+        // switch/sign-out/daemon-shutdown scoped, not reset here). `svc_cancel` is
+        // a child of it, so a switch or shutdown still tears this down too, but it
+        // also gives sign-out its own lever: `run_until_signed_out` below cancels
+        // exactly this token and awaits `svc.run()` to real completion, so the
+        // realtime/apply/push tasks `run()` owns are actually gone — not merely
+        // detached — before the next iteration builds a replacement. See
+        // `run_until_signed_out` for why racing `svc.run()` against sign-out in a
+        // bare `select!` (the previous shape here) leaked them instead.
+        let svc_cancel = cancel.child_token();
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
             realtime,
             postgrest,
@@ -443,7 +456,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             // (leave+re-join) and push, keeping the session alive until logout.
             session: None,
             external_token_rx: Some(token_rx.clone()),
-            cancel: cancel.clone(),
+            cancel: svc_cancel.clone(),
             // Live-push bookkeeping: mark_synced on each successful push so
             // the connect-heal sweep skips the already-synced graph next reconnect.
             sync_state: Some(handles.sync_state.clone()),
@@ -826,13 +839,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // iteration to re-auth. It's the user's own session, so no data exposure —
         // just not an instant socket teardown in that narrow window.
         signout_rx.borrow_and_update();
-        let result = tokio::select! {
-            r = svc.run() => r,
-            _ = signout_rx.changed() => {
-                info!("orchestrator loop: sign-out requested — tearing down live connection");
-                Ok(())
-            }
-        };
+        let result = run_until_signed_out(svc.run(), &svc_cancel, &mut signout_rx).await;
         bridge.abort();
         unsynced_sweep.abort();
         token_refresh.abort();
@@ -876,6 +883,49 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         } else {
             wait_or_cancel(&cancel, backoff).await;
             backoff = (backoff * 2).min(BACKOFF_CAP);
+        }
+    }
+}
+
+/// Drive `run` (a live `SupabaseSyncService::run()` call) to completion, tearing
+/// it down early if `signout_rx` fires first (S6).
+///
+/// This is deliberately NOT `tokio::select! { r = run => r, _ = signout_rx.changed() => Ok(()) }`.
+/// That shape looks equivalent but is not: taking the sign-out arm of a bare
+/// `select!` DROPS the `run` future while it is still suspended mid-poll (inside
+/// `run()`'s own `select_all` over its realtime/apply/push tasks). Dropping it
+/// drops the `JoinHandle`s `run()` holds for those tasks — but a dropped
+/// `JoinHandle` does not abort what it names, it only detaches from being able to
+/// observe or join it (`tokio::spawn` runs independently of the handle). `run()`
+/// never reaches its own teardown (`cancel.cancel()` + joining the survivors),
+/// because that code lives AFTER the very await point the drop interrupted. The
+/// realtime socket, the pull-apply loop, and the push consumer all keep running,
+/// unjoinable, holding whatever `Arc`-shared state they were built with — for the
+/// pull-apply loop that includes the session's `sync_state` (cursor-freeze state),
+/// which the NEXT orchestrator iteration or session assumes is exclusively its
+/// own from this point on.
+///
+/// Cancelling `svc_cancel` and then continuing to poll the SAME pinned future
+/// (rather than a fresh call to `run`) instead lets `run()` run its own graceful
+/// shutdown to completion: its sub-tasks observe the cancellation, `run()` joins
+/// them, and only THEN does this function return — so by the time the caller
+/// moves on, every task `run()` ever spawned is provably gone, not merely
+/// unreachable.
+async fn run_until_signed_out<Fut>(
+    run: Fut,
+    svc_cancel: &CancellationToken,
+    signout_rx: &mut watch::Receiver<u64>,
+) -> anyhow::Result<()>
+where
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let mut run = Box::pin(run);
+    tokio::select! {
+        r = &mut run => r,
+        _ = signout_rx.changed() => {
+            info!("orchestrator loop: sign-out requested — cancelling and joining the live connection");
+            svc_cancel.cancel();
+            run.await
         }
     }
 }
@@ -3569,6 +3619,7 @@ mod tests {
             signout_rx: watch::channel(0u64).1,
             enable_sync_rx: watch::channel(0u64).1,
             user_email_tx: watch::channel(String::new()).0,
+            state_root: dir.path().to_path_buf(),
         };
         (handles, dir)
     }
@@ -3731,6 +3782,81 @@ mod tests {
             handles.last_worker_url.lock().await.as_deref(),
             Some("https://pro.nodespace.ai"),
             "worker URL recorded for the refresh grant"
+        );
+    }
+
+    /// sync#463 regression: sign-out must not just stop OBSERVING `svc.run()` — it
+    /// must cancel it and wait for its own graceful shutdown to finish. `run` here
+    /// stands in for a real `SupabaseSyncService::run()`: it blocks until it sees
+    /// `svc_cancel` fire, then does its own teardown work (recorded in
+    /// `torn_down`) before returning — exactly the shape `run()` has (join its
+    /// spawned realtime/apply/push tasks, then return). The bug this guards
+    /// against: a bare `tokio::select! { r = run => r, _ = signout_rx.changed() =>
+    /// Ok(()) }` drops `run` the instant sign-out fires, which drops the
+    /// `JoinHandle`s it holds WITHOUT aborting the tasks they name — so `run`'s own
+    /// teardown code, sitting just past the await point that got dropped, never
+    /// executes, and the old session's tasks keep running unjoined (see this
+    /// function's doc comment).
+    #[tokio::test]
+    async fn run_until_signed_out_awaits_the_runs_own_graceful_shutdown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let svc_cancel = CancellationToken::new();
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let torn_down_in_run = torn_down.clone();
+        let cancel_in_run = svc_cancel.clone();
+        let run = async move {
+            cancel_in_run.cancelled().await;
+            // Stand-in for `run()` joining its spawned sub-tasks after observing
+            // cancellation — give the scheduler a real chance to run something
+            // else first, so a shape that merely stops polling (rather than
+            // driving this future to completion) would visibly fail to reach it.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            torn_down_in_run.store(true, Ordering::SeqCst);
+            Ok(())
+        };
+
+        let (signout_tx, mut signout_rx) = watch::channel(0u64);
+        signout_rx.borrow_and_update();
+
+        let signaler = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = signout_tx.send(1);
+        });
+
+        let result = run_until_signed_out(run, &svc_cancel, &mut signout_rx).await;
+        signaler.await.unwrap();
+
+        assert!(result.is_ok(), "sign-out tears down cleanly: Ok(())");
+        assert!(
+            svc_cancel.is_cancelled(),
+            "sign-out must cancel svc_cancel so run()'s own tasks observe it"
+        );
+        assert!(
+            torn_down.load(Ordering::SeqCst),
+            "run_until_signed_out must await run() to its own real completion — a \
+             dropped future never reaches its post-cancellation teardown, which is \
+             exactly the leak sync#463 reports"
+        );
+    }
+
+    /// The non-sign-out path: when `run` finishes on its own, its result passes
+    /// through untouched and `svc_cancel` is left alone (a switch or shutdown
+    /// cancels it elsewhere — sign-out has no reason to).
+    #[tokio::test]
+    async fn run_until_signed_out_passes_through_runs_own_result_when_uninterrupted() {
+        let svc_cancel = CancellationToken::new();
+        let run = async { Ok(()) };
+        let (_signout_tx, mut signout_rx) = watch::channel(0u64);
+        signout_rx.borrow_and_update();
+
+        let result = run_until_signed_out(run, &svc_cancel, &mut signout_rx).await;
+
+        assert!(result.is_ok());
+        assert!(
+            !svc_cancel.is_cancelled(),
+            "no sign-out fired — svc_cancel must stay untouched"
         );
     }
 }
