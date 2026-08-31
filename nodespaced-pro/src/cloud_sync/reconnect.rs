@@ -299,7 +299,11 @@ pub async fn run_reconnect_replay(
             // freshly-started daemon's children aren't left orphaned (see
             // apply_change / drain_pending_edges).
             let pending_edges = Arc::new(Mutex::new(Vec::new()));
-            let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            // Persistent, not a throwaway `EdgeCache::default()` — a has_child
+            // edge id learned by an earlier replay/session still resolves a
+            // later `RelDeleteById`.
+            let order_cache: OrderCache =
+                Arc::new(Mutex::new(EdgeCache::persistent(sync_state).await));
             let n = applies.len();
             let mut applied_count = 0usize;
             // Apply in pages — one `bulk_create`/`bulk_update` transaction per page,
@@ -834,7 +838,9 @@ pub async fn reconcile_membership(
                 let mut all_applied = true;
                 let mut skipped_deletes = 0usize;
                 let pending_edges = Arc::new(Mutex::new(Vec::new()));
-                let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+                // Persistent — see the analogous seeding in `run_reconnect_replay`.
+                let order_cache: OrderCache =
+                    Arc::new(Mutex::new(EdgeCache::persistent(sync_state).await));
                 // Coalesce the gained-collection catch-up into one render burst.
                 let gained_batch = ns.begin_batch_emit();
                 for change in &applies {

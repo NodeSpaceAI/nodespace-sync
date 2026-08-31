@@ -157,6 +157,17 @@ pub struct SyncStateManager {
     dirty: HashSet<String>,
     /// Node ids removed since the last flush — deleted from the table on `save`.
     removed: HashSet<String>,
+    /// Deterministic cloud has_child edge id → local `(parent, child)`
+    /// endpoints, loaded from the `has_child_edge_endpoints` table at startup
+    /// and mirrored back to it on `save()`. Durable so a `RelDeleteById`
+    /// (Realtime's PK-only relationship DELETE payload) can resolve an edge
+    /// this PROCESS never itself upserted — e.g. one pulled in a prior session
+    /// before a daemon restart. See [`Self::record_edge_endpoints`].
+    edge_endpoints: HashMap<String, (String, String)>,
+    /// Edge ids mutated since the last flush — upserted into the table on `save`.
+    edges_dirty: HashSet<String>,
+    /// Edge ids removed since the last flush — deleted from the table on `save`.
+    edges_removed: HashSet<String>,
     /// Whether a realtime pull gap is currently open — see [`Self::open_pull_gap`].
     /// While set, `advance_live_cursor` is suppressed.
     pull_gap_open: bool,
@@ -237,6 +248,7 @@ impl SyncStateManager {
         let db_path = node_table_path(&file_path);
         let conn = open_node_table(&db_path)?;
         let nodes = read_node_table(&conn)?;
+        let edge_endpoints = read_edge_table(&conn)?;
 
         let state = if file_path.exists() {
             let raw = std::fs::read_to_string(&file_path)
@@ -254,6 +266,9 @@ impl SyncStateManager {
             nodes,
             dirty: HashSet::new(),
             removed: HashSet::new(),
+            edge_endpoints,
+            edges_dirty: HashSet::new(),
+            edges_removed: HashSet::new(),
             pull_gap_open: false,
             pull_gap_generation: 0,
             subscription_covering: false,
@@ -275,7 +290,13 @@ impl SyncStateManager {
         atomic_write(&self.file_path, json.as_bytes())
             .with_context(|| format!("failed to write sync state to {:?}", self.file_path))?;
         self.flush_node_table()
-            .with_context(|| format!("failed to flush node sync state for {:?}", self.file_path))
+            .with_context(|| format!("failed to flush node sync state for {:?}", self.file_path))?;
+        self.flush_edge_table().with_context(|| {
+            format!(
+                "failed to flush has_child edge endpoints for {:?}",
+                self.file_path
+            )
+        })
     }
 
     /// Flush dirty upserts and pending deletes to the per-node table in one
@@ -340,6 +361,92 @@ impl SyncStateManager {
     fn mark_dirty(&mut self, node_id: &str) {
         self.removed.remove(node_id);
         self.dirty.insert(node_id.to_owned());
+    }
+
+    // ── has_child edge endpoints ────────────────────────────────────────────
+
+    /// Flush dirty upserts and removals to the `has_child_edge_endpoints`
+    /// table in one transaction. No-op when nothing changed since the last
+    /// flush.
+    fn flush_edge_table(&mut self) -> Result<(), anyhow::Error> {
+        if self.edges_dirty.is_empty() && self.edges_removed.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .context("failed to begin edge-endpoints transaction")?;
+
+        for id in &self.edges_removed {
+            tx.execute(
+                "DELETE FROM has_child_edge_endpoints WHERE edge_id = ?1",
+                params![id],
+            )
+            .context("failed to delete has_child edge endpoints row")?;
+        }
+
+        for id in &self.edges_dirty {
+            if let Some((parent_id, child_id)) = self.edge_endpoints.get(id) {
+                tx.execute(
+                    "INSERT INTO has_child_edge_endpoints (edge_id, parent_id, child_id) \
+                     VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(edge_id) DO UPDATE SET \
+                        parent_id = excluded.parent_id, \
+                        child_id  = excluded.child_id",
+                    params![id, parent_id, child_id],
+                )
+                .context("failed to upsert has_child edge endpoints row")?;
+            }
+        }
+
+        tx.commit()
+            .context("failed to commit edge-endpoints transaction")?;
+        self.edges_dirty.clear();
+        self.edges_removed.clear();
+        Ok(())
+    }
+
+    /// Record (or refresh) the local `(parent, child)` endpoints a
+    /// deterministic cloud has_child edge id resolves to. Called whenever a
+    /// has_child edge is applied locally from the cloud — the live per-row
+    /// path, the reconnect replay, and the cold-sweep bulk path alike — so a
+    /// LATER `RelDeleteById` for the same id resolves correctly even in a
+    /// fresh process that never itself saw the upsert. Durable: persisted on
+    /// the next [`Self::save`], surviving a daemon restart.
+    pub fn record_edge_endpoints(&mut self, edge_id: &str, parent_id: &str, child_id: &str) {
+        self.edge_endpoints.insert(
+            edge_id.to_owned(),
+            (parent_id.to_owned(), child_id.to_owned()),
+        );
+        self.edges_removed.remove(edge_id);
+        self.edges_dirty.insert(edge_id.to_owned());
+    }
+
+    /// Resolve a deterministic cloud has_child edge id to the `(parent,
+    /// child)` endpoints recorded for it, if any — this session's or a prior
+    /// one's.
+    pub fn edge_endpoints(&self, edge_id: &str) -> Option<(&str, &str)> {
+        self.edge_endpoints
+            .get(edge_id)
+            .map(|(parent, child)| (parent.as_str(), child.as_str()))
+    }
+
+    /// Full snapshot of every recorded edge-id → endpoints mapping, for
+    /// seeding an in-memory cache (see `EdgeCache::persistent` in
+    /// `nodespaced-pro`).
+    pub fn edge_endpoints_snapshot(&self) -> HashMap<String, (String, String)> {
+        self.edge_endpoints.clone()
+    }
+
+    /// Forget a has_child edge's endpoint mapping once it has actually been
+    /// detached locally, so the durable table stays bounded to edges that
+    /// currently exist rather than growing for the tenant's lifetime.
+    pub fn forget_edge_endpoints(&mut self, edge_id: &str) {
+        if self.edge_endpoints.remove(edge_id).is_some() {
+            self.edges_dirty.remove(edge_id);
+            self.edges_removed.insert(edge_id.to_owned());
+        }
     }
 
     // ── Cursor ────────────────────────────────────────────────────────────────
@@ -963,10 +1070,40 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             pending_confirmation      INTEGER,
             idempotency_key           TEXT,
             last_error                TEXT
+        );
+        CREATE TABLE IF NOT EXISTS has_child_edge_endpoints (
+            edge_id   TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL,
+            child_id  TEXT NOT NULL
         )",
     )
-    .context("failed to create node_sync_state table")?;
+    .context("failed to create node_sync_state / has_child_edge_endpoints tables")?;
     Ok(conn)
+}
+
+/// Read the whole `has_child_edge_endpoints` table into memory (called once at
+/// startup, alongside [`read_node_table`]).
+fn read_edge_table(conn: &Connection) -> Result<HashMap<String, (String, String)>, anyhow::Error> {
+    let mut stmt = conn
+        .prepare("SELECT edge_id, parent_id, child_id FROM has_child_edge_endpoints")
+        .context("failed to prepare has_child_edge_endpoints read")?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let edge_id: String = row.get(0)?;
+            let parent_id: String = row.get(1)?;
+            let child_id: String = row.get(2)?;
+            Ok((edge_id, parent_id, child_id))
+        })
+        .context("failed to query has_child_edge_endpoints")?;
+
+    let mut edges = HashMap::new();
+    for row in rows {
+        let (edge_id, parent_id, child_id) =
+            row.context("failed to read has_child_edge_endpoints row")?;
+        edges.insert(edge_id, (parent_id, child_id));
+    }
+    Ok(edges)
 }
 
 /// Read the whole per-node table into memory (called once at startup).
@@ -1122,6 +1259,49 @@ mod tests {
         assert_eq!(
             SyncStateManager::load(path).unwrap().last_rel_cursor(),
             Some(500)
+        );
+    }
+
+    /// A has_child edge id → endpoints mapping recorded and saved by one
+    /// `SyncStateManager` instance must be readable by a completely separate
+    /// instance loaded from the same path afterward — the durability a
+    /// process restart depends on to resolve a later `RelDeleteById`.
+    #[test]
+    fn edge_endpoints_round_trip_across_a_fresh_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.edge_endpoints("edge-1"), None);
+
+        mgr.record_edge_endpoints("edge-1", "parent-1", "child-1");
+        assert_eq!(mgr.edge_endpoints("edge-1"), Some(("parent-1", "child-1")));
+        mgr.save().unwrap();
+
+        // A fresh instance — no in-memory state shared with `mgr` — still
+        // resolves the mapping from disk.
+        let mgr2 = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(
+            mgr2.edge_endpoints("edge-1"),
+            Some(("parent-1", "child-1")),
+            "a mapping saved by one process must resolve in a freshly-loaded one"
+        );
+        assert_eq!(
+            mgr2.edge_endpoints_snapshot().get("edge-1"),
+            Some(&("parent-1".to_string(), "child-1".to_string()))
+        );
+
+        // Forgetting it (the edge was detached) removes it durably too.
+        let mut mgr3 = SyncStateManager::load(path.clone()).unwrap();
+        mgr3.forget_edge_endpoints("edge-1");
+        assert_eq!(mgr3.edge_endpoints("edge-1"), None);
+        mgr3.save().unwrap();
+
+        let mgr4 = SyncStateManager::load(path).unwrap();
+        assert_eq!(
+            mgr4.edge_endpoints("edge-1"),
+            None,
+            "a forgotten mapping must not resurrect on the next load"
         );
     }
 
