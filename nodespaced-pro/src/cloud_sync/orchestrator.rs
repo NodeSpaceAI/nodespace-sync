@@ -359,11 +359,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // is what services the pre-connect gap opened above. Serviced by
         // `gap_catch_up_task` below.
         let gap_catch_up = Arc::new(Notify::new());
+        // Persistent — not `EdgeCache::default()` — so a has_child edge id
+        // learned in a PRIOR process still resolves a `RelDeleteById` after a
+        // daemon restart.
+        let order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&handles.sync_state).await));
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
             pending_edges: Arc::new(Mutex::new(Vec::new())),
-            order_cache: Arc::new(Mutex::new(EdgeCache::default())),
+            order_cache,
             gap_catch_up: gap_catch_up.clone(),
         };
 

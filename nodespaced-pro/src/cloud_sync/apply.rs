@@ -38,12 +38,96 @@ pub struct EdgeCache {
     /// Realtime delivers only the PK on DELETE (REPLICA IDENTITY FULL is not
     /// reflected in its payload), so a relationship DELETE can't carry endpoints —
     /// this resolves the id (recorded on every upsert) back to them.
+    ///
+    /// In-memory mirror of [`Self::durable`]'s table when this is a persistent
+    /// instance (see [`Self::persistent`]) — reads never need to touch the
+    /// durable store, only writes do.
     endpoints: HashMap<String, (String, String)>,
+    /// Durable backing for `endpoints`, so a process restart doesn't lose a
+    /// mapping learned in a previous session. `None` for an ephemeral instance
+    /// (tests) — for those, losing `endpoints` on drop was always fine.
+    durable: Option<Arc<Mutex<SyncStateManager>>>,
 }
 
-/// Reconnect replay re-applies every edge, so a cold cache (restart) refills
-/// before it matters.
+impl EdgeCache {
+    /// Build a cache pre-seeded from `sync_state`'s durable
+    /// `has_child_edge_endpoints` table, and wired to keep writing through to
+    /// it. This is what makes `RelDeleteById` resolve an edge id this
+    /// PROCESS never itself upserted — one pulled (live, reconnect replay, or
+    /// the cold-sweep bulk path) in a session that has since restarted. A
+    /// non-persistent cache (`EdgeCache::default()`) starts cold and forgets
+    /// everything on drop: a peer that restarted after pulling an edge could
+    /// then never resolve its later deletion, because Supabase Realtime's
+    /// relationship DELETE payload carries only the edge's PK, not its
+    /// endpoints, and the id is a one-way UUIDv5 hash — nothing but a
+    /// previously-recorded mapping can invert it back to `(parent, child)`.
+    pub async fn persistent(sync_state: &Arc<Mutex<SyncStateManager>>) -> Self {
+        let endpoints = sync_state.lock().await.edge_endpoints_snapshot();
+        Self {
+            order: HashMap::new(),
+            endpoints,
+            durable: Some(sync_state.clone()),
+        }
+    }
+
+    /// Cheap clone of the durable handle, if this is a persistent instance.
+    /// Callers use this to update the durable table AFTER releasing this
+    /// cache's own lock — never while holding it — so the two locks are never
+    /// nested and can't deadlock against a caller that (elsewhere) takes them
+    /// in the other order.
+    fn durable_handle(&self) -> Option<Arc<Mutex<SyncStateManager>>> {
+        self.durable.clone()
+    }
+}
+
+/// A restarted process starts with an EMPTY in-memory cache. For an
+/// [`EdgeCache::persistent`] instance this is not the whole story — it is
+/// re-seeded from the durable `has_child_edge_endpoints` table, which every
+/// upsert (live, reconnect replay, or cold-sweep) has been write-through
+/// persisting to since it was first created. An `EdgeCache::default()`
+/// instance (tests, and nowhere in production) has no such backing and
+/// really does start cold every time.
 pub type OrderCache = Arc<Mutex<EdgeCache>>;
+
+/// Record a has_child edge's cloud id → `(parent, child)` endpoints in
+/// `order_cache` (this session) and, if it is a persistent instance, the
+/// durable table (survives a restart) — see [`EdgeCache::persistent`].
+async fn cache_edge_endpoint(order_cache: &OrderCache, id: &str, parent: &str, child: &str) {
+    let durable = {
+        let mut cache = order_cache.lock().await;
+        cache
+            .endpoints
+            .insert(id.to_owned(), (parent.to_owned(), child.to_owned()));
+        cache.durable_handle()
+    };
+    if let Some(sync_state) = durable {
+        sync_state
+            .lock()
+            .await
+            .record_edge_endpoints(id, parent, child);
+    }
+}
+
+/// Resolve a has_child edge's cloud id to its `(parent, child)` endpoints, if
+/// this cache (this session, or — for a persistent instance — a prior one)
+/// has ever recorded an upsert for it.
+async fn resolve_edge_endpoint(order_cache: &OrderCache, id: &str) -> Option<(String, String)> {
+    order_cache.lock().await.endpoints.get(id).cloned()
+}
+
+/// Forget a has_child edge's cached endpoints once it has actually been
+/// detached locally, so the durable table stays bounded to edges that
+/// currently exist rather than growing for the tenant's lifetime.
+async fn forget_edge_endpoint(order_cache: &OrderCache, id: &str) {
+    let durable = {
+        let mut cache = order_cache.lock().await;
+        cache.endpoints.remove(id);
+        cache.durable_handle()
+    };
+    if let Some(sync_state) = durable {
+        sync_state.lock().await.forget_edge_endpoints(id);
+    }
+}
 
 /// An edge buffered because one of its endpoint nodes hadn't landed locally yet.
 /// The `nodes` and `relationships` streams are independent (and a cold sweep can
@@ -451,13 +535,11 @@ pub async fn apply_change(
             // `2026-06-08` etc.) — no symbolic restore needed (ADR-037).
             let parent = rel.in_node.clone();
             let child = rel.out_node.clone();
-            // Remember the deterministic edge id → endpoints so a later PK-only
-            // realtime DELETE for this edge can be resolved (S4).
-            order_cache
-                .lock()
-                .await
-                .endpoints
-                .insert(rel.id.clone(), (parent.clone(), child.clone()));
+            // Remember the deterministic edge id → endpoints (write-through to
+            // the durable table for a persistent cache) so a later PK-only
+            // realtime DELETE for this edge can be resolved — even from a
+            // process that restarted since this upsert (S4).
+            cache_edge_endpoint(order_cache, &rel.id, &parent, &child).await;
             // The sender's authoritative sibling order (S2). Absent on
             // legacy edges → apply_has_child falls back to append-at-end.
             let order = rel.properties.get("order").and_then(|v| v.as_f64());
@@ -488,20 +570,26 @@ pub async fn apply_change(
         // no-op. Endpoints are raw TEXT ids, matching the local ids.
         RemoteApply::RelDelete { rel } if rel.relationship_type == "has_child" => {
             detach_has_child(ns, &rel.in_node, &rel.out_node).await;
+            // Keep the durable table bounded to edges that currently exist —
+            // this one just stopped existing.
+            forget_edge_endpoint(order_cache, &rel.id).await;
         }
         // PK-only realtime DELETE (the common case — see EdgeCache::endpoints):
-        // resolve the deterministic edge id to its endpoints and detach. An id not
-        // in the cache (never applied this session, or not a has_child edge) is a
-        // no-op; the relationship sweep reconciles it on the next reconnect.
-        RemoteApply::RelDeleteById { id } => {
-            let endpoints = order_cache.lock().await.endpoints.get(&id).cloned();
-            match endpoints {
-                Some((parent, child)) => detach_has_child(ns, &parent, &child).await,
-                None => {
-                    debug!(edge_id = %id, "apply: has_child edge delete (by id) — endpoints not cached, skipping")
-                }
+        // resolve the deterministic edge id to its endpoints and detach. This
+        // resolves correctly even in a fresh process that never itself saw the
+        // edge upserted, as long as SOME process persisted it durably before
+        // restarting — an id truly never recorded by any session (or not a
+        // has_child edge) is a no-op; the relationship sweep reconciles it on
+        // the next reconnect.
+        RemoteApply::RelDeleteById { id } => match resolve_edge_endpoint(order_cache, &id).await {
+            Some((parent, child)) => {
+                detach_has_child(ns, &parent, &child).await;
+                forget_edge_endpoint(order_cache, &id).await;
             }
-        }
+            None => {
+                debug!(edge_id = %id, "apply: has_child edge delete (by id) — endpoints not cached, skipping")
+            }
+        },
         // member_of (collection membership). The desktop app resolves a
         // collection's contents from its members' `member_of` edges, so a
         // recipient that only got node CONTENT (NodeUpsert never carries the edge)
@@ -658,7 +746,10 @@ pub async fn apply_cold_rel_sweep_batched(
     order_cache: &OrderCache,
     rel_applies: &[RemoteApply],
 ) -> ColdRelSweep {
-    let mut has_child: Vec<(String, String, f64)> = Vec::new();
+    // (id, parent, child, order) — the id is carried alongside so a successful
+    // bulk create can still record the edge-endpoints mapping;
+    // `bulk_create_has_child_edges` itself only wants the trailing 3-tuple.
+    let mut has_child: Vec<(String, String, String, f64)> = Vec::new();
     // (member, collection, sync_seq): the seq lets a deferred edge cap the cursor.
     let mut member_of: Vec<(String, String, Option<u64>)> = Vec::new();
     let mut rest: Vec<&RemoteApply> = Vec::new();
@@ -666,7 +757,12 @@ pub async fn apply_cold_rel_sweep_batched(
         match change {
             RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
                 match rel.properties.get("order").and_then(|v| v.as_f64()) {
-                    Some(o) => has_child.push((rel.in_node.clone(), rel.out_node.clone(), o)),
+                    Some(o) => has_child.push((
+                        rel.id.clone(),
+                        rel.in_node.clone(),
+                        rel.out_node.clone(),
+                        o,
+                    )),
                     // No explicit order → let the per-row path place it (append).
                     None => return ColdRelSweep::FellBack,
                 }
@@ -680,9 +776,20 @@ pub async fn apply_cold_rel_sweep_batched(
     }
     // Batch has_child (one transaction). A missing endpoint (FK) or any error rolls it
     // back → fall back to per-row.
-    if let Err(e) = ns.bulk_create_has_child_edges(&has_child).await {
+    let has_child_edges: Vec<(String, String, f64)> = has_child
+        .iter()
+        .map(|(_, parent, child, order)| (parent.clone(), child.clone(), *order))
+        .collect();
+    if let Err(e) = ns.bulk_create_has_child_edges(&has_child_edges).await {
         warn!(error = %e, "cold rel sweep: bulk has_child failed — falling back to per-row");
         return ColdRelSweep::FellBack;
+    }
+    // The batch landed — record each edge's cloud id → endpoints so a later
+    // PK-only realtime DELETE resolves, even from a process that restarts
+    // before ever seeing another upsert for it. This is the reconnect/cold-sweep
+    // counterpart of the live per-row RelUpsert path.
+    for (id, parent, child, _) in &has_child {
+        cache_edge_endpoint(order_cache, id, parent, child).await;
     }
     // Pre-filter member_of by endpoint existence so one genuinely-early edge doesn't
     // FK-roll back the whole page's membership. One batched read of every endpoint id
@@ -2462,6 +2569,129 @@ mod tests {
         assert!(
             !applied,
             "a member_of edge whose member is absent defers (holds the cursor)"
+        );
+    }
+
+    /// REGRESSION: a peer that pulled a has_child edge, then restarted its
+    /// daemon before the edge was ever unparented, must still be able to
+    /// resolve a later `RelDeleteById` for it — even though the process that
+    /// applies the delete has NEVER, in its own in-memory history, seen this
+    /// edge upserted.
+    ///
+    /// Simulates the two sessions explicitly rather than reusing one
+    /// `EdgeCache`: "session 1" applies the upsert against a persistent cache
+    /// backed by a `SyncStateManager` at a fixed path and saves it (flushing
+    /// to the durable `has_child_edge_endpoints` table), then is dropped
+    /// entirely. "Session 2" builds a BRAND NEW `SyncStateManager` from that
+    /// same path (a fresh `load`, exactly what daemon startup does) and a
+    /// brand new persistent `EdgeCache` seeded from it — never touched by
+    /// session 1's in-memory state — and applies the delete through that.
+    /// Realtime's PK-only delete payload (`RelDeleteById`) is the shape this
+    /// exercises: the id is a one-way UUIDv5 hash of the endpoints, so
+    /// nothing but a previously-recorded mapping can resolve it.
+    #[tokio::test]
+    async fn rel_delete_by_id_resolves_after_a_process_restart() {
+        use nodespace_sync::pull::supabase::SupabaseRelationship;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        ns.create_node(Node::new_with_id(
+            "parent-1".into(),
+            "text".into(),
+            "a parent page".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            "child-1".into(),
+            "text".into(),
+            "a child line".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        let rel: Box<SupabaseRelationship> = Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": "edge-1",
+                "in_node": "parent-1",
+                "out_node": "child-1",
+                "relationship_type": "has_child",
+            }))
+            .unwrap(),
+        );
+
+        let state_path = dir.path().join("sync_state.json");
+
+        // ── Session 1: pull the edge, persist, exit. ────────────────────────
+        {
+            let sync_state = Arc::new(Mutex::new(
+                SyncStateManager::load(state_path.clone()).unwrap(),
+            ));
+            let order_cache: OrderCache =
+                Arc::new(Mutex::new(EdgeCache::persistent(&sync_state).await));
+            let pending_edges = Arc::new(Mutex::new(Vec::new()));
+
+            let applied = apply_change(
+                &ns,
+                &pending_edges,
+                &order_cache,
+                RemoteApply::RelUpsert { rel: rel.clone() },
+            )
+            .await
+            .unwrap();
+            assert!(applied.durable, "the has_child upsert applies");
+            assert_eq!(
+                ns.get_children("parent-1").await.unwrap().len(),
+                1,
+                "the edge landed locally"
+            );
+
+            sync_state
+                .lock()
+                .await
+                .save()
+                .expect("session 1 flushes the edge-endpoints mapping to disk");
+            // `sync_state` and `order_cache` are dropped here — nothing from
+            // this session survives into session 2 except the file on disk.
+        }
+
+        // ── Session 2: a fresh process. Neither structure below has ever, in
+        // its own history, seen `edge-1` upserted. ─────────────────────────
+        let sync_state_2 = Arc::new(Mutex::new(SyncStateManager::load(state_path).unwrap()));
+        let order_cache_2: OrderCache =
+            Arc::new(Mutex::new(EdgeCache::persistent(&sync_state_2).await));
+        let pending_edges_2 = Arc::new(Mutex::new(Vec::new()));
+
+        apply_change(
+            &ns,
+            &pending_edges_2,
+            &order_cache_2,
+            RemoteApply::RelDeleteById {
+                id: "edge-1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            ns.get_children("parent-1").await.unwrap().is_empty(),
+            "a RelDeleteById must detach the edge using ONLY the durably-persisted \
+             mapping — a peer that restarted since pulling this edge must still \
+             converge on an unparent/move-to-root"
         );
     }
 
