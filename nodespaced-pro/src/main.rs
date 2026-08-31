@@ -679,6 +679,13 @@ async fn main() -> Result<()> {
         password: std::env::var("NODESPACED_PRO_PASSWORD").unwrap_or_default(),
         access_token: std::env::var("NODESPACED_PRO_ACCESS_TOKEN").unwrap_or_default(),
     };
+    // Base directory for this daemon's own local sync-service state (per-database
+    // sync-state, the recovered-items log) — resolved through `nodespace_dir()`
+    // (not a raw `$HOME` read), for the same reason as `resolve_db_path` and
+    // friends: so an isolated `NODESPACE_HOME` redirects this too, and so
+    // `CloudSyncSvc` never has to reach into the environment on its own.
+    let state_root = nodespace_dir()?;
+
     // File-backed per-database sync state — the reconnect-replay cursor, scoped by
     // database id (ADR-053) so a daemon that switches between databases keeps a
     // distinct cursor per tenant. `load_sync_state_for_db` (shared with the switch
@@ -690,6 +697,7 @@ async fn main() -> Result<()> {
         .await
         .unwrap_or_else(|| db_path.clone());
     let sync_state = cloud_sync::load_sync_state_for_db(
+        &state_root,
         &pro_config.user_id,
         default_id.as_str(),
         &served_db_path,
@@ -707,8 +715,11 @@ async fn main() -> Result<()> {
         node_service.clone(),
         manager.clone(),
         default_id.to_string(),
-        sync_state,
-        tenant_ledger,
+        cloud_sync::LocalState {
+            sync_state,
+            tenant_ledger,
+            state_root,
+        },
         cancel.clone(),
     );
     let status_tx_for_auto = cloud_sync.status_tx_handle();

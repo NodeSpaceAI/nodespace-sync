@@ -142,6 +142,17 @@ pub struct CloudSyncSvc {
     /// prove a switch after sign-out finds nothing to resume from rather than only
     /// that an item was deleted.
     secrets: Arc<dyn SecretStoreFactory>,
+    /// Base directory the sync service's own local state files (per-database
+    /// sync-state, the recovered-items log) live under: `~/.nodespace` in
+    /// production, an isolated `TempDir` in tests. Injected here — rather than
+    /// resolved from `$HOME` at the point of use — so the `activate` switch path
+    /// and the orchestrator's recovery log never reach outside a directory the
+    /// caller controls. The boot database's own sync-state file is loaded by the
+    /// caller (`main.rs`) BEFORE this struct exists and handed in as `sync_state`,
+    /// so it needs the same root passed to it separately; the two must always
+    /// agree, which is why both come from one `state_root` computed once by the
+    /// caller.
+    state_root: PathBuf,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -341,16 +352,34 @@ impl ActiveSchema {
     }
 }
 
+/// Durable local state the caller loads before constructing [`CloudSyncSvc`]:
+/// the boot database's sync-state (reconnect cursor), the daemon-wide tenant
+/// ledger, and the base directory both — and every later switch's sync-state and
+/// the orchestrator's recovered-items log — live under. Bundled into one struct
+/// rather than three trailing constructor parameters so `new` doesn't grow an
+/// unbounded positional-argument list as more injected local state is added.
+pub struct LocalState {
+    pub sync_state: Arc<Mutex<SyncStateManager>>,
+    pub tenant_ledger: Arc<Mutex<PersistedTenantLedger>>,
+    /// See [`CloudSyncSvc`]'s `state_root` field doc for why this is injected
+    /// rather than resolved from `$HOME` internally.
+    pub state_root: PathBuf,
+}
+
 impl CloudSyncSvc {
     pub fn new(
         config: ProConfig,
         node_service: Arc<NodeService>,
         manager: Arc<DatabaseManager>,
         default_db_id: String,
-        sync_state: Arc<Mutex<SyncStateManager>>,
-        tenant_ledger: Arc<Mutex<PersistedTenantLedger>>,
+        local_state: LocalState,
         cancel: CancellationToken,
     ) -> Self {
+        let LocalState {
+            sync_state,
+            tenant_ledger,
+            state_root,
+        } = local_state;
         let init = SyncStatusEvent {
             state: PbState::Disconnected as i32,
             detail: "daemon boot — no sign-in attempt yet".into(),
@@ -382,6 +411,7 @@ impl CloudSyncSvc {
             active: Arc::new(Mutex::new(None)),
             tenant_ledger,
             secrets: Arc::new(KeychainStoreFactory),
+            state_root,
         }
     }
 
@@ -446,6 +476,7 @@ impl CloudSyncSvc {
             signout_rx: self.signout_tx.subscribe(),
             enable_sync_rx: self.enable_sync_tx.subscribe(),
             user_email_tx: self.user_email_tx.clone(),
+            state_root: self.state_root.clone(),
         }
     }
 }
@@ -487,6 +518,12 @@ pub struct OrchestratorHandles {
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
     /// onto outgoing events (S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,
+    /// Base directory for this daemon's local sync-service state — the same
+    /// injected root `CloudSyncSvc` resolves its own per-database sync-state paths
+    /// under. Threaded through so the orchestrator's recovered-items log
+    /// (`apply::init_recovery_log`) resolves under it too, instead of `$HOME` on
+    /// its own.
+    pub state_root: PathBuf,
 }
 
 impl OrchestratorHandles {
@@ -545,16 +582,20 @@ impl OrchestratorHandles {
     }
 }
 
-/// Per-database sync-state file path. Scoped by both user and database id so a
-/// daemon that switches between several local databases (ADR-053) keeps a
-/// distinct reconnect cursor + `known_collections` set per database — sharing one
-/// file would clobber cursors across tenants and trip the `db_epoch` reset on
-/// every switch.
-pub fn sync_state_path(user_id: &str, db_id: &str) -> anyhow::Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME unset; cannot resolve sync-state path")?;
-    Ok(PathBuf::from(home)
-        .join(".nodespace")
-        .join(format!("sync-state-{user_id}-{db_id}.json")))
+/// Per-database sync-state file path, under the given `state_root` (`~/.nodespace`
+/// in production; an isolated `TempDir` in tests — see [`CloudSyncSvc::state_root`]).
+/// Scoped by both user and database id so a daemon that switches between several
+/// local databases (ADR-053) keeps a distinct reconnect cursor + `known_collections`
+/// set per database — sharing one file would clobber cursors across tenants and trip
+/// the `db_epoch` reset on every switch.
+///
+/// Takes its root by injection rather than resolving `$HOME` itself — every caller
+/// (the boot path in `main.rs`, and the switch path in [`CloudSyncSvc::activate`])
+/// has one to hand, and a function that reached into the environment on its own
+/// would put the real `~/.nodespace` back in reach of any test that calls it,
+/// exactly the leak this shape exists to close.
+pub fn sync_state_path(state_root: &Path, user_id: &str, db_id: &str) -> PathBuf {
+    state_root.join(format!("sync-state-{user_id}-{db_id}.json"))
 }
 
 /// Path of the durable per-user tenant ledger — the record of every tenant this
@@ -590,12 +631,17 @@ pub async fn load_tenant_ledger(
 /// DB identity (its file creation time) and drop both cursors when it changes, so
 /// "wipe DB + state together" stays load-bearing. Shared by the boot path and by
 /// [`CloudSyncSvc::activate`] so a switched-into database gets the same guarantee.
+///
+/// `state_root` is injected (see [`sync_state_path`]) — this is the switch path's
+/// only source of a sync-state file location, so it never reaches into `$HOME` on
+/// its own.
 pub async fn load_sync_state_for_db(
+    state_root: &Path,
     user_id: &str,
     db_id: &str,
     db_file: &Path,
 ) -> anyhow::Result<Arc<Mutex<SyncStateManager>>> {
-    let path = sync_state_path(user_id, db_id)?;
+    let path = sync_state_path(state_root, user_id, db_id);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -683,8 +729,13 @@ impl CloudSyncSvc {
             }
             Some((schema, collection)) => {
                 let db_file = self.database_path(&db_id).await?;
-                let sync_state =
-                    load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await?;
+                let sync_state = load_sync_state_for_db(
+                    &self.state_root,
+                    &self.config.user_id,
+                    &db_id,
+                    &db_file,
+                )
+                .await?;
                 // Reuse the shared signed-in token across tenants (the Supabase JWT
                 // is tenant-agnostic); if the store is empty, resume from this
                 // tenant's own keychain session, so a switch made before this
@@ -1026,7 +1077,9 @@ impl CloudSyncSvc {
             ));
         };
         let db_file = self.database_path(&db_id).await?;
-        let sync_state = load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await?;
+        let sync_state =
+            load_sync_state_for_db(&self.state_root, &self.config.user_id, &db_id, &db_file)
+                .await?;
         let config = ProConfig {
             schema,
             collection,
@@ -1060,7 +1113,14 @@ impl CloudSyncSvc {
                         return None;
                     }
                 };
-                match load_sync_state_for_db(&self.config.user_id, &db_id, &db_file).await {
+                match load_sync_state_for_db(
+                    &self.state_root,
+                    &self.config.user_id,
+                    &db_id,
+                    &db_file,
+                )
+                .await
+                {
                     Ok(s) => s,
                     Err(e) => {
                         warn!(error = %e, database = %db_id, "GetIdentity: could not load active database's sync state");
@@ -1143,5 +1203,113 @@ mod tests {
         assert!(!bound.is_cancelled());
         let active = registrar.active.lock().await;
         assert_eq!(active.as_ref().unwrap().db_id, "db-bound");
+    }
+
+    /// Serializes every test in this module that mutates the process-wide `HOME`
+    /// env var (`cargo test` runs the whole crate in one process, so an unguarded
+    /// mutation here would race any other test reading it concurrently — see this
+    /// repo's own CLAUDE.md lesson on process-global test state).
+    static HOME_ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+    /// sync#461 regression: `sync_state_path` must be a pure function of its
+    /// `state_root` argument, never of `$HOME`. Before the fix it ignored any
+    /// caller-supplied root entirely and re-derived the path from `$HOME` itself,
+    /// so every caller landed in the developer's real `~/.nodespace` regardless of
+    /// what it thought it was passing.
+    #[test]
+    fn sync_state_path_is_a_pure_function_of_state_root_not_home() {
+        let _lock = HOME_ENV_LOCK.blocking_lock();
+        let prev_home = std::env::var("HOME").ok();
+        // A HOME that cannot possibly be resolved into a valid path — if
+        // `sync_state_path` ever consults it, the assertions below catch it either
+        // as a wrong path or (in the sibling I/O test) as an outright failure.
+        std::env::set_var("HOME", "/nonexistent-home-for-sync461-regression/nope");
+
+        let root_a = PathBuf::from("/tmp/sync461-state-root-a");
+        let root_b = PathBuf::from("/tmp/sync461-state-root-b");
+        let path_a = sync_state_path(&root_a, "alice", "db1");
+        let path_b = sync_state_path(&root_b, "alice", "db1");
+
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(path_a, root_a.join("sync-state-alice-db1.json"));
+        assert_eq!(path_b, root_b.join("sync-state-alice-db1.json"));
+        assert_ne!(
+            path_a, path_b,
+            "different state_root must produce a different path — proves the root \
+             is actually what determines the path, not a red herring next to a \
+             hidden $HOME read"
+        );
+    }
+
+    /// sync#461 regression, I/O level: `load_sync_state_for_db` — the function
+    /// `CloudSyncSvc::activate` calls on every switch — must succeed and write
+    /// entirely under the injected `state_root` even when `$HOME` points somewhere
+    /// that does not exist and cannot be created. Before the fix this function
+    /// resolved its path via `std::env::var("HOME")` directly: every `activate()`
+    /// call in the test suite (every `bind_tenant` test exercises it) wrote a real
+    /// `sync-state-*` file into the developer's own `~/.nodespace`, thousands of
+    /// them, never cleaned up.
+    #[tokio::test]
+    async fn load_sync_state_for_db_never_touches_home_env_var() {
+        let _lock = HOME_ENV_LOCK.lock().await;
+        let prev_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", "/nonexistent-home-for-sync461-regression/nope");
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let state_root = root_dir.path().join("state-root");
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_file = db_dir.path().join("db.sqlite");
+        std::fs::write(&db_file, b"stand-in db file").unwrap();
+
+        let result = load_sync_state_for_db(&state_root, "alice", "db-1", &db_file).await;
+
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        result.expect(
+            "must succeed purely from the injected state_root, independent of $HOME \
+             (a real $HOME read would fail here — the bogus path can't be created)",
+        );
+        assert!(
+            state_root.join("sync-state-alice-db-1.json").exists(),
+            "the sync-state file must land under the injected state_root"
+        );
+        assert!(
+            !std::path::Path::new("/nonexistent-home-for-sync461-regression").exists(),
+            "must never have attempted to create anything under the bogus $HOME"
+        );
+    }
+
+    /// sync#461 regression, sibling path: the orchestrator's local-only
+    /// recovered-items log (`apply::init_recovery_log` / `recovery_log_path`) must
+    /// have the same property as the sync-state path — the issue explicitly calls
+    /// out that this path shares the leak. `init_recovery_log` no longer returns a
+    /// `Result` (it cannot fail once it stops reading `$HOME`), so the regression
+    /// here is that it must land under the injected root and never touch `$HOME`.
+    #[test]
+    fn recovery_log_path_never_touches_home_env_var() {
+        let _lock = HOME_ENV_LOCK.blocking_lock();
+        let prev_home = std::env::var("HOME").ok();
+        std::env::set_var("HOME", "/nonexistent-home-for-sync461-regression/nope");
+
+        let root_a = PathBuf::from("/tmp/sync461-recovery-root-a");
+        let root_b = PathBuf::from("/tmp/sync461-recovery-root-b");
+        let path_a = super::apply::recovery_log_path(&root_a, "alice");
+        let path_b = super::apply::recovery_log_path(&root_b, "alice");
+
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(path_a, root_a.join("recovered-items-alice.jsonl"));
+        assert_eq!(path_b, root_b.join("recovered-items-alice.jsonl"));
+        assert_ne!(path_a, path_b);
     }
 }
