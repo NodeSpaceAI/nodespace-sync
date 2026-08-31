@@ -19,6 +19,18 @@
 //! (transport error, an error that is not the RPC's own refusal, unparseable body, no usable
 //! session) allows the delete rather than blocking the user's local edit on cloud reachability.
 //! Only two outcomes deny: a positive count, and the RPC's own "cannot read the root" raise.
+//!
+//! **One caller is exempt: the membership-reconcile lost-collection wipe.** `reconnect`'s
+//! `drop_collection_subtree` deletes a collection's local subtree only after an authoritative
+//! membership diff has already determined the caller lost access to it. Asking this same gate
+//! about those very nodes is not a meaningful second opinion — the tenant's answer is *certain*
+//! to be the RPC's own refusal, because access loss is why the wipe is running at all. Denying
+//! on it doesn't protect anything: it just leaves the revoked subtree on disk forever, since
+//! every retry re-derives the same certain refusal, and the user cannot manually clear it either
+//! because the identical gate denies their UI delete too (sync#426). `bypass_for_reconcile_wipe`
+//! scopes an exemption, via a task-local, to exactly that one call site — every other caller
+//! (including a user-initiated delete of the same node, run outside the scope) is still gated
+//! normally.
 
 use std::time::Duration;
 
@@ -64,6 +76,14 @@ const SQLSTATE_UNBOUND_IDENTITY: &str = "28000";
 /// Budget for the readability probe. A delete is interactive, so a stalled tenant must fail open
 /// promptly instead of freezing the UI behind the default (much longer) client timeout.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+tokio::task_local! {
+    /// Set only for the duration of the membership-reconcile lost-collection wipe's own
+    /// delete calls (see [`ProSubtreeAccessGate::bypass_for_reconcile_wipe`]). Every gate
+    /// instance reads the same task-local, so the exemption is keyed to the *call*, not to
+    /// which database's gate happens to be answering it.
+    static RECONCILE_WIPE_IN_PROGRESS: ();
+}
 
 /// Answers core's pre-delete readability question from the bound cloud tenant.
 ///
@@ -114,11 +134,40 @@ impl ProSubtreeAccessGate {
             http,
         })
     }
+
+    /// Run `f` — an async subtree delete — with every gate's check bypassed for its duration.
+    ///
+    /// The exemption lives in a task-local, so it covers exactly `f`'s own call tree on the
+    /// current task (`f` itself and whatever it `.await`s directly) and nothing else: a
+    /// concurrent user-initiated delete running on any other task is unaffected, and the same
+    /// delete run again outside this scope is gated normally. This is the sole sanctioned
+    /// bypass of the subtree access gate — reserved for `reconnect::drop_collection_subtree`'s
+    /// membership-reconcile lost-collection wipe (sync#426). Do not reach for it elsewhere: the
+    /// gate is meant to keep protecting every other caller unchanged.
+    pub async fn bypass_for_reconcile_wipe<F, Fut, T>(f: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        RECONCILE_WIPE_IN_PROGRESS.scope((), f()).await
+    }
 }
 
 #[async_trait]
 impl SubtreeAccessGate for ProSubtreeAccessGate {
     async fn check_subtree_access(&self, node_ids: &[String]) -> SubtreeAccessDecision {
+        // The membership-reconcile lost-collection wipe is exempt (see module docs and
+        // `bypass_for_reconcile_wipe`): its caller already holds an authoritative
+        // access-loss signal, so asking the tenant again would only ever reproduce the
+        // refusal that signal predicts — denying here would leave the revoked subtree
+        // stranded on disk forever instead of actually being cleaned up.
+        if RECONCILE_WIPE_IN_PROGRESS.try_with(|_| ()).is_ok() {
+            debug!(
+                "subtree access gate: bypassed for the membership-reconcile lost-collection wipe"
+            );
+            return SubtreeAccessDecision::Allowed;
+        }
+
         // Core passes the target first, then every descendant. The RPC walks the subtree
         // server-side, so only the root travels.
         let Some(root) = node_ids.first() else {
@@ -238,8 +287,12 @@ fn parse_scalar_count(body: &str) -> Option<u64> {
     body.trim().trim_matches('"').trim().parse::<u64>().ok()
 }
 
+/// Test doubles for [`ProSubtreeAccessGate`], shared with `reconnect`'s integration tests for
+/// the sync#426 membership-reconcile-wipe bypass (`bypass_for_reconcile_wipe`) — a real gate
+/// pointed at a mock PostgREST is the only way those tests exercise the actual code path
+/// `NodeService::delete_node` calls in production, rather than a hand-rolled trait double.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use crate::auth::TokenEntry;
     use chrono::{Duration as ChronoDuration, Utc};
@@ -249,7 +302,9 @@ mod tests {
 
     /// One-shot mock PostgREST: accepts a single connection, captures the raw request, and
     /// replies with `response`. Returns the bound address and a receiver for the request text.
-    async fn mock_postgrest(response: String) -> (SocketAddr, oneshot::Receiver<String>) {
+    pub(crate) async fn mock_postgrest(
+        response: String,
+    ) -> (SocketAddr, oneshot::Receiver<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (req_tx, req_rx) = oneshot::channel::<String>();
@@ -289,14 +344,14 @@ mod tests {
     }
 
     /// An HTTP response with `body` under `status` (e.g. `"200 OK"`).
-    fn http_response(status: &str, body: &str) -> String {
+    pub(crate) fn http_response(status: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
     }
 
-    fn test_config(base_url: String) -> ProConfig {
+    pub(crate) fn test_config(base_url: String) -> ProConfig {
         ProConfig {
             base_url,
             anon_key: "anon".into(),
@@ -309,8 +364,8 @@ mod tests {
         }
     }
 
-    /// A gate pointed at `base_url` with a live session token.
-    async fn signed_in_gate(base_url: String) -> ProSubtreeAccessGate {
+    /// A gate pointed at `base_url` with a live session token, guarding `db-default`.
+    pub(crate) async fn signed_in_gate(base_url: String) -> ProSubtreeAccessGate {
         let token_store = TokenStore::new();
         token_store
             .set(TokenEntry {
@@ -330,7 +385,7 @@ mod tests {
 
     /// A signed-in gate guarding `db-default` while `active_schema` reflects whatever
     /// session the caller sets up — used to exercise the cross-database cases.
-    async fn signed_in_gate_with_schema(
+    pub(crate) async fn signed_in_gate_with_schema(
         base_url: String,
         active_schema: ActiveSchema,
     ) -> ProSubtreeAccessGate {
@@ -350,6 +405,14 @@ mod tests {
         )
         .unwrap()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::auth::TokenEntry;
+    use chrono::Utc;
 
     fn ids(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -457,6 +520,64 @@ mod tests {
             SubtreeAccessDecision::Denied {
                 inaccessible_count: 3
             }
+        );
+    }
+
+    /// sync#426: the reconcile-wipe bypass returns `Allowed` without ever asking the tenant —
+    /// even when the tenant is armed with the RPC's own genuine refusal. This is the fix: the
+    /// wipe's caller already holds an access-loss signal the RPC could only confirm, so asking
+    /// it would just reproduce the same refusal on every reconnect, forever.
+    #[tokio::test]
+    async fn reconcile_wipe_bypass_allows_without_calling_out() {
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        let target_ids = ids(&["root", "kid-1", "kid-2"]);
+
+        let decision = ProSubtreeAccessGate::bypass_for_reconcile_wipe(|| {
+            gate.check_subtree_access(&target_ids)
+        })
+        .await;
+
+        assert_eq!(decision, SubtreeAccessDecision::Allowed);
+        assert!(
+            req_rx.try_recv().is_err(),
+            "the reconcile-wipe bypass must not call the tenant at all"
+        );
+    }
+
+    /// The bypass is scoped to its own call: the identical gate, asked again immediately
+    /// outside the scope, still denies. Guards against the exemption leaking into ordinary,
+    /// non-reconcile-driven deletes — sync#413's original protection must stay intact for
+    /// every other caller.
+    #[tokio::test]
+    async fn reconcile_wipe_bypass_does_not_leak_outside_its_scope() {
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        let bypassed_ids = ids(&["root"]);
+
+        let bypassed = ProSubtreeAccessGate::bypass_for_reconcile_wipe(|| {
+            gate.check_subtree_access(&bypassed_ids)
+        })
+        .await;
+        assert_eq!(
+            bypassed,
+            SubtreeAccessDecision::Allowed,
+            "inside the scope, the wipe's own delete is allowed"
+        );
+
+        // Outside the scope, the SAME gate instance reaches the tenant (the one-shot mock's
+        // only connection, proving the bypassed call above made none) and is denied exactly
+        // as sync#413 intended.
+        let unscoped_ids = ids(&["root", "kid-1", "kid-2"]);
+        let unscoped = gate.check_subtree_access(&unscoped_ids).await;
+        assert_eq!(
+            unscoped,
+            SubtreeAccessDecision::Denied {
+                inaccessible_count: 3
+            },
+            "an unauthorized/non-reconcile-driven delete outside the scope is still refused"
         );
     }
 

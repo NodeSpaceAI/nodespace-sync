@@ -24,6 +24,8 @@ use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{watch, Mutex};
 use tracing::{debug, error, info, warn};
 
+use super::ProSubtreeAccessGate;
+
 /// Emit a catch-up progress count to the sync pill at most once per this many
 /// rows applied, so a large replay (tens of thousands of rows) advances the
 /// counter without formatting and sending a string per row.
@@ -976,6 +978,12 @@ pub async fn reconcile_membership(
 /// Returns `true` when the drop fully succeeded (including the vacuous "nothing
 /// local to drop" case), `false` if any delete errored — the caller keeps a
 /// partially-dropped collection in the known set so it is retried next reconnect.
+///
+/// Each delete runs under [`ProSubtreeAccessGate::bypass_for_reconcile_wipe`] (sync#426):
+/// this function only ever runs on a collection membership diff has already classified as
+/// lost, so the Pro subtree access gate would otherwise deny every one of these deletes —
+/// the tenant answers exactly the refusal that access loss predicts — and this cleanup
+/// could never complete.
 async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
     // Gather the subtree (parents before children) via iterative DFS, guarding
     // against cycles, then delete in reverse so children go before their parents.
@@ -998,7 +1006,11 @@ async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> 
     let mut all_ok = true;
     for id in order.iter().rev() {
         if let Some(existing) = ns.get_node(id).await.ok().flatten() {
-            match ns.delete_node(id, existing.version).await {
+            let version = existing.version;
+            let outcome =
+                ProSubtreeAccessGate::bypass_for_reconcile_wipe(|| ns.delete_node(id, version))
+                    .await;
+            match outcome {
                 Ok(_) => dropped += 1,
                 Err(e) => {
                     all_ok = false;
@@ -1146,6 +1158,133 @@ mod tests {
 
         // Dropping a collection with nothing local is a vacuous success.
         assert!(drop_collection_subtree(&ns, "not-present").await);
+    }
+
+    /// sync#426: the gate that correctly denies a synced peer's own delete of a subtree it
+    /// cannot fully read must NOT also block the sync service's own reconcile-driven wipe of
+    /// a collection membership diff has already classified as lost — that wipe is exactly
+    /// what should happen once access is revoked. This wires up the REAL
+    /// `ProSubtreeAccessGate` against a mock tenant armed with the RPC's own genuine refusal
+    /// (the answer the tenant truly gives once access is gone) for every node in the subtree:
+    /// the wipe must still fully succeed, and — because it never needs to ask — the mock must
+    /// never even receive a connection.
+    #[tokio::test]
+    async fn drop_collection_subtree_wipes_locally_even_when_the_tenant_still_denies_access() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        ns.set_subtree_access_gate(Arc::new(gate));
+
+        let mk = |id: &str, content: &str| {
+            Node::new_with_id(
+                id.to_string(),
+                "text".to_string(),
+                content.to_string(),
+                serde_json::json!({}),
+            )
+        };
+        ns.create_node(mk("col", "collection")).await.unwrap();
+        ns.create_node(mk("child", "child")).await.unwrap();
+        ns.create_parent_edge("child", "col", InsertPosition::End)
+            .await
+            .unwrap();
+        ns.create_node(mk("grandchild", "grandchild"))
+            .await
+            .unwrap();
+        ns.create_parent_edge("grandchild", "child", InsertPosition::End)
+            .await
+            .unwrap();
+
+        assert!(
+            drop_collection_subtree(&ns, "col").await,
+            "the reconcile wipe must succeed even though the tenant denies every node"
+        );
+        for id in ["col", "child", "grandchild"] {
+            assert!(
+                ns.get_node(id).await.ok().flatten().is_none(),
+                "{id} should be removed"
+            );
+        }
+        assert!(
+            req_rx.try_recv().is_err(),
+            "the reconcile wipe must never call the tenant at all"
+        );
+    }
+
+    /// The other half of the sync#426 fix: the SAME gate, asked about a node through an
+    /// ordinary (non-reconcile) delete, is still denied. Proves the bypass is scoped to
+    /// `drop_collection_subtree` and that sync#413's original protection is intact for every
+    /// other caller — including a user's own UI delete of a subtree they cannot fully read.
+    #[tokio::test]
+    async fn direct_delete_outside_reconcile_is_still_denied_by_the_same_gate() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        ns.set_subtree_access_gate(Arc::new(gate));
+
+        ns.create_node(Node::new_with_id(
+            "lonely".to_string(),
+            "text".to_string(),
+            "lonely".to_string(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let existing = ns.get_node("lonely").await.unwrap().unwrap();
+
+        let err = ns
+            .delete_node("lonely", existing.version)
+            .await
+            .expect_err("a delete outside the reconcile-wipe bypass must still be denied");
+        assert!(
+            matches!(
+                err,
+                nodespace_core::NodeServiceError::SubtreeAccessDenied { .. }
+            ),
+            "expected SubtreeAccessDenied, got {err:?}"
+        );
+        assert!(
+            ns.get_node("lonely").await.ok().flatten().is_some(),
+            "the node must survive a denied delete"
+        );
     }
 
     async fn state_with_cursor(start: u64) -> Arc<Mutex<SyncStateManager>> {
