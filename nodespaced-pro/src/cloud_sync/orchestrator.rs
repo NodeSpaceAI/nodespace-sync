@@ -3466,8 +3466,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        ns.store().add_to_collection(&doc, &coll_a).await.unwrap();
-        ns.store().add_to_collection(&doc, &coll_b).await.unwrap();
+        ns.store()
+            .add_to_collection(&doc, &coll_a, &serde_json::json!({}))
+            .await
+            .unwrap();
+        ns.store()
+            .add_to_collection(&doc, &coll_b, &serde_json::json!({}))
+            .await
+            .unwrap();
 
         let writer = PostgrestWriter::new(
             PostgrestConfig::new(format!("http://{addr}"), "anon", "tenant_test"),
