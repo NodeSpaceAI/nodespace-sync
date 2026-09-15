@@ -757,6 +757,14 @@ where
                 self.handle_rel_delete(&from_id, &to_id, &relationship_type, source)
                     .await
             }
+            // A background-import failure is local UI-notification-facing —
+            // it reports that an already-acknowledged create didn't finish
+            // populating, not a node/relationship mutation. There is nothing
+            // for the push path to upsert or delete: the (empty) root node
+            // this event names already went through its own NodeCreated,
+            // and any content that DID land already went through its own
+            // NodeUpdated/RelationshipCreated events, each pushed normally.
+            DomainEvent::BackgroundImportFailed { .. } => Ok(()),
         }
     }
 

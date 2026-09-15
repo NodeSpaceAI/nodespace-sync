@@ -202,6 +202,7 @@ async fn mint_restricted_landing_collection(node_service: &NodeService) -> Resul
             parent_id: None,
             position: InsertPositionOwned::End,
             properties: serde_json::json!({ "collection": { "restrictedToMembers": true } }),
+            lifecycle_status: None,
         })
         .await
         .context("mint restricted landing collection")?;
@@ -1144,6 +1145,7 @@ mod tests {
                 parent_id: None,
                 position: InsertPositionOwned::End,
                 properties: serde_json::json!({}),
+                lifecycle_status: None,
             })
             .await
             .unwrap();
@@ -1157,6 +1159,7 @@ mod tests {
                 parent_id: None,
                 position: InsertPositionOwned::End,
                 properties: serde_json::json!({}),
+                lifecycle_status: None,
             })
             .await
             .unwrap();
@@ -1177,6 +1180,7 @@ mod tests {
                 parent_id: None,
                 position: InsertPositionOwned::End,
                 properties: serde_json::json!({}),
+                lifecycle_status: None,
             })
             .await
             .unwrap();

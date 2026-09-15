@@ -40,7 +40,8 @@ async fn main() -> Result<()> {
             content: "EMBTEST semantic search: the quick brown fox jumps over the lazy dog by the riverbank at dawn.".into(),
             parent_id: None, // top-level → its own embeddable root
             properties: "{}".into(),
-            collection: None,
+            collections: vec![],
+            collection_ids: vec![],
             lifecycle_status: None,
             id: None,
             position: None,
