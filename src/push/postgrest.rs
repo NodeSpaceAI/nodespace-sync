@@ -752,7 +752,8 @@ impl PostgrestWriter {
                 ("id".to_string(), format!("eq.{id}")),
                 (
                     "select".to_string(),
-                    "version,modified_at,is_deleted,relationships!out_node(in_node)".to_string(),
+                    "version,modified_at,is_deleted,relationships!out_node(in_node,modified_at)"
+                        .to_string(),
                 ),
                 (
                     "relationships.relationship_type".to_string(),
@@ -822,6 +823,29 @@ pub struct CloudNodeProbe {
     /// delete instead of re-creating the node.
     pub is_deleted: bool,
     pub parent_id: Option<String>,
+    /// The parent `has_child` edge's own `modified_at` — not the parent or
+    /// child node's — so the connect-heal sweep can tell "this device moved
+    /// the node" apart from "a peer moved it" on the `NoConflict` branch,
+    /// where a move never bumps `nodes.version` and `parent_id` alone cannot
+    /// disambiguate direction. `None` when the row has no parent edge (root)
+    /// or the edge's `modified_at` was missing/unparseable — deliberately
+    /// NOT defaulted to the epoch (unlike `modified_at` above): an epoch
+    /// fallback here would make the local edge look unconditionally newer
+    /// and bias the sweep toward deleting a peer's real edge on nothing more
+    /// than a parse failure. Treat `None` as "no evidence, leave it alone".
+    ///
+    /// This is the client-set (replicated) column, not a Postgres commit
+    /// timestamp — `CloudTimeCache` (see `crate::conflict`), which exists
+    /// precisely to give the content LWW tie-break a writer-clock-skew-immune
+    /// cloud time, only ever records from `nodes` table Realtime events
+    /// (`crate::pull::supabase::handle` gates that recording on
+    /// `change.table == TABLE_NODES`); `relationships` changes never populate
+    /// it. Extending it to edges is real new plumbing, not this accessor's
+    /// job. The structural comparison this field feeds therefore carries the
+    /// same bounded residual reliance on both devices' wall clocks that the
+    /// content LWW already accepts for its own fallback path — see
+    /// `authoritative_cloud_time`'s doc comment for the precedent.
+    pub parent_edge_modified_at: Option<DateTime<Utc>>,
 }
 
 /// Parse a `probe_node` embedded-select response body into a [`CloudNodeProbe`].
@@ -860,18 +884,29 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
     // Parent = the `in_node` of the incoming `has_child` edge (this node is the
     // edge's `out_node`/child). The embed is already filtered to `has_child` and
     // capped at one row, so the first element is the sole parent (None ⇒ root).
-    let parent_id = row
+    let parent_edge = row
         .get("relationships")
         .and_then(Value::as_array)
-        .and_then(|edges| edges.first())
+        .and_then(|edges| edges.first());
+    let parent_id = parent_edge
         .and_then(|edge| edge.get("in_node"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    // No epoch fallback here — see the field doc on `parent_edge_modified_at`.
+    // A missing/unparseable edge timestamp must read as "no evidence", not
+    // as "infinitely old", so it never falsely wins a comparison it should
+    // decline.
+    let parent_edge_modified_at = parent_edge
+        .and_then(|edge| edge.get("modified_at"))
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
     Ok(Some(CloudNodeProbe {
         version,
         modified_at,
         is_deleted,
         parent_id,
+        parent_edge_modified_at,
     }))
 }
 
@@ -931,12 +966,12 @@ mod tests {
     #[test]
     fn probe_response_extracts_fields_and_parent() {
         // A node with a parent: the embedded `relationships` array carries the
-        // parent edge's `in_node`.
+        // parent edge's `in_node` and its own `modified_at`.
         let body = json!([{
             "version": 3,
             "modified_at": "2026-07-28T12:34:56+00:00",
             "is_deleted": false,
-            "relationships": [{ "in_node": "parent-abc" }],
+            "relationships": [{ "in_node": "parent-abc", "modified_at": "2026-07-20T00:00:00+00:00" }],
         }])
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
@@ -949,6 +984,45 @@ mod tests {
                 .unwrap()
                 .with_timezone(&Utc)
         );
+        assert_eq!(
+            probe.parent_edge_modified_at,
+            Some(
+                DateTime::parse_from_rfc3339("2026-07-20T00:00:00+00:00")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+    }
+
+    #[test]
+    fn probe_response_edge_with_missing_modified_at_yields_no_evidence() {
+        // The parent edge is present (in_node) but its own modified_at is absent
+        // from the payload — must NOT fall back to the epoch (that would make the
+        // edge look infinitely old and bias a structural LWW comparison).
+        let body = json!([{
+            "version": 3,
+            "modified_at": "2026-07-28T12:34:56+00:00",
+            "is_deleted": false,
+            "relationships": [{ "in_node": "parent-abc" }],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
+        assert_eq!(probe.parent_edge_modified_at, None);
+    }
+
+    #[test]
+    fn probe_response_edge_with_unparseable_modified_at_yields_no_evidence() {
+        let body = json!([{
+            "version": 3,
+            "modified_at": "2026-07-28T12:34:56+00:00",
+            "is_deleted": false,
+            "relationships": [{ "in_node": "parent-abc", "modified_at": "garbage" }],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
+        assert_eq!(probe.parent_edge_modified_at, None);
     }
 
     #[test]
