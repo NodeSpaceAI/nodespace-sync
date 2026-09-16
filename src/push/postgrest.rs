@@ -725,26 +725,39 @@ impl PostgrestWriter {
         classify_mutation(status, &body, 0)
     }
 
-    /// DELETE a relationship edge by id, but ONLY if its `created_at` still
-    /// equals `expected_created_at`. Zero affected rows (id gone, or its
-    /// `created_at` moved) → `NotApplied` — the same "0 rows written" contract
+    /// DELETE a relationship edge by id, but ONLY if its `sync_seq` still
+    /// equals `expected_sync_seq`. Zero affected rows (id gone, or its
+    /// `sync_seq` moved) → `NotApplied` — the same "0 rows written" contract
     /// [`Self::delete_relationship`] has for an RLS reject or an absent row, so
     /// callers that already treat `NotApplied` as "nothing to do here" need no
     /// special case for the new failure mode.
     ///
     /// A genuine compare-and-delete for the edge-delete backstop
-    /// (`crate::migration::push::plan_edge_write`): its decision to retire a
-    /// stale edge is made from a `parent_edges` snapshot, and without this guard
-    /// a `created_at` that changed between that read and this write — the row
-    /// was deleted and a DIFFERENT edge re-created at the same deterministic id,
-    /// the only thing that can move `created_at` at all (see
-    /// `CloudNodeProbe::parent_edge_created_at`'s doc comment) — would delete
-    /// whatever now sits at that id on stale evidence.
-    pub async fn delete_relationship_if_created_at(
+    /// (`crate::migration::push::plan_edge_write`) and for
+    /// [`crate::push::supabase::repush_parent_move`]: the decision to retire a
+    /// stale edge is made from a snapshot (`parent_edges` / `probe_node`) taken
+    /// some time before this DELETE actually fires, and the cloud row can change
+    /// in that window.
+    ///
+    /// `sync_seq` — not `created_at` — is the guard key, deliberately: every
+    /// `relationships` row is BEFORE INSERT-OR-UPDATE triggered
+    /// (`relationships_sync_seq` in the tenant schema) to stamp a fresh,
+    /// monotonic `nextval()` on ANY write, including an ordinary UPSERT
+    /// re-affirmation of the SAME logical edge (`insert_relationship`'s
+    /// `resolution=merge-duplicates`) that leaves `created_at` untouched.
+    /// `created_at` is the right signal for the *decision* of whether an edge is
+    /// stale (see `CloudNodeProbe::parent_edge_created_at`'s doc comment — it is
+    /// deliberately stable across a same-parent reorder), but that stability is
+    /// exactly the wrong property for this guard: a peer's legitimate re-push of
+    /// the edge being deleted must invalidate the delete, and only `sync_seq`
+    /// reliably changes on that write. Guarding on `created_at` instead would
+    /// let the delete land anyway — erasing a peer's just-reconfirmed edge on
+    /// stale evidence, not just failing to clean up a genuinely stale one.
+    pub async fn delete_relationship_if_sync_seq(
         &self,
         jwt: &str,
         id: &str,
-        expected_created_at: DateTime<Utc>,
+        expected_sync_seq: i64,
     ) -> Result<WriteOutcome> {
         let resp = self
             .auth(
@@ -754,10 +767,7 @@ impl PostgrestWriter {
             )
             .query(&[
                 ("id", format!("eq.{id}")),
-                (
-                    "created_at",
-                    format!("eq.{}", expected_created_at.to_rfc3339()),
-                ),
+                ("sync_seq", format!("eq.{expected_sync_seq}")),
             ])
             .header("Content-Profile", &self.config.schema)
             .header("Accept-Profile", &self.config.schema)
@@ -803,6 +813,14 @@ impl PostgrestWriter {
     /// ever touches the columns the client actually sends (`properties`) —
     /// `created_at` is never in that payload, so it never moves on a reorder.
     ///
+    /// It also selects `sync_seq`, the row's own write-generation counter —
+    /// unlike `created_at`, this DOES move on that same reorder UPSERT (a
+    /// `relationships_sync_seq` `BEFORE INSERT OR UPDATE` trigger stamps a fresh
+    /// `nextval()` on any write to the row at all). That instability is exactly
+    /// what makes it the correct compare-and-delete guard for
+    /// [`Self::delete_relationship_if_sync_seq`] — see
+    /// `CloudNodeProbe::parent_edge_sync_seq`'s doc comment.
+    ///
     /// `relationships.order=created_at.desc` makes the `limit=1` deterministic:
     /// if the row is ever mid-repair or already holds two live `has_child` edges
     /// (the unsynced push sweep's edge-delete backstop, `push_children_edges`, is
@@ -819,7 +837,7 @@ impl PostgrestWriter {
                 ("id".to_string(), format!("eq.{id}")),
                 (
                     "select".to_string(),
-                    "version,modified_at,is_deleted,relationships!out_node(in_node,created_at)"
+                    "version,modified_at,is_deleted,relationships!out_node(in_node,created_at,sync_seq)"
                         .to_string(),
                 ),
                 (
@@ -860,7 +878,12 @@ impl PostgrestWriter {
     /// `relationships` has no `modified_at` column at all, and `created_at` is
     /// actually the cleaner signal anyway (immune to a same-parent reorder, since
     /// the deterministic edge id makes a reparent always a fresh row while a
-    /// reorder only ever UPSERTs `properties` on the existing one).
+    /// reorder only ever UPSERTs `properties` on the existing one). Also selects
+    /// `sync_seq` — the row's write-generation counter, bumped by ANY write
+    /// including that same reorder UPSERT — so a caller that decides to retire
+    /// one of these edges can guard the DELETE with
+    /// [`PostgrestWriter::delete_relationship_if_sync_seq`] against a peer
+    /// re-affirming it in the window between this read and that write.
     pub async fn parent_edges(&self, jwt: &str, child_id: &str) -> Result<Vec<ParentEdge>> {
         let resp = self
             .auth(
@@ -871,7 +894,10 @@ impl PostgrestWriter {
             .query(&[
                 ("out_node".to_string(), format!("eq.{child_id}")),
                 ("relationship_type".to_string(), "eq.has_child".to_string()),
-                ("select".to_string(), "in_node,created_at".to_string()),
+                (
+                    "select".to_string(),
+                    "in_node,created_at,sync_seq".to_string(),
+                ),
             ])
             .header("Accept-Profile", &self.config.schema)
             .send()
@@ -963,6 +989,18 @@ pub struct CloudNodeProbe {
     /// skew), unlike the client-set `modified_at` the top-level `nodes` row
     /// carries.
     pub parent_edge_created_at: Option<DateTime<Utc>>,
+    /// The parent `has_child` edge's own `sync_seq` — the row's write-generation
+    /// counter, bumped by a `relationships_sync_seq` `BEFORE INSERT OR UPDATE`
+    /// trigger on EVERY write to the row, including an ordinary same-edge UPSERT
+    /// re-affirmation (`insert_relationship`'s `resolution=merge-duplicates`)
+    /// that leaves `created_at` untouched. `None` under the same conditions as
+    /// `parent_edge_created_at` (no parent edge, or a missing/unparseable
+    /// value) — never defaulted, for the same reason: a caller using this as a
+    /// compare-and-delete guard
+    /// (`PostgrestWriter::delete_relationship_if_sync_seq`, via
+    /// `crate::push::supabase::repush_parent_move`) must decline to delete
+    /// rather than guess when it has no snapshot to guard against a race.
+    pub parent_edge_sync_seq: Option<i64>,
 }
 
 /// Parse a `probe_node` embedded-select response body into a [`CloudNodeProbe`].
@@ -1018,12 +1056,18 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc));
+    // Same "no evidence, never guess" posture as `parent_edge_created_at` —
+    // see the field doc on `parent_edge_sync_seq`.
+    let parent_edge_sync_seq = parent_edge
+        .and_then(|edge| edge.get("sync_seq"))
+        .and_then(Value::as_i64);
     Ok(Some(CloudNodeProbe {
         version,
         modified_at,
         is_deleted,
         parent_id,
         parent_edge_created_at,
+        parent_edge_sync_seq,
     }))
 }
 
@@ -1038,7 +1082,21 @@ pub struct ParentEdge {
     /// not defaulted to the epoch: an epoch fallback would make the edge look
     /// infinitely old and bias a structural LWW comparison toward deleting it on
     /// nothing more than a parse failure.
+    ///
+    /// This is the DECISION signal only (is this edge stale enough to retire) —
+    /// it is deliberately stable across a same-parent reorder UPSERT. It must
+    /// NOT be used to guard the DELETE itself; see `sync_seq` below.
     pub created_at: Option<DateTime<Utc>>,
+    /// The edge row's `sync_seq` — its write-generation counter, bumped by ANY
+    /// write to the row (a `relationships_sync_seq` `BEFORE INSERT OR UPDATE`
+    /// trigger), including an ordinary same-edge UPSERT re-affirmation that
+    /// leaves `created_at` untouched. This is the GUARD signal: a row whose
+    /// `sync_seq` is missing or unparseable carries no safe value to
+    /// compare-and-delete against, so — unlike `created_at` — a row without one
+    /// is dropped entirely by the parser rather than kept with a `None` here;
+    /// see [`parse_parent_edges_response`]. Pass this (never `created_at`) to
+    /// [`PostgrestWriter::delete_relationship_if_sync_seq`].
+    pub sync_seq: i64,
 }
 
 /// Parse a `parent_edges` response body — a plain (un-embedded) `relationships`
@@ -1052,6 +1110,13 @@ pub struct ParentEdge {
 /// surfaces as an `Err` instead of silently degrading to `vec![]`: swallowing it
 /// would silently disable the edge-delete backstop for this child with no
 /// diagnostic trail, rather than the caller's existing "probe failed" warn log.
+///
+/// Unlike `created_at` (optional evidence — missing just means "decline the
+/// retire decision"), a row with a missing or unparseable `sync_seq` is
+/// skipped entirely, the same as a row missing `in_node`: `sync_seq` is the
+/// delete's compare-and-delete guard, and a row this caller might later decide
+/// to retire must carry a real value to guard that delete with, or it is not
+/// safe to act on at all.
 fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
     let rows: Vec<Value> =
         serde_json::from_str(body).context("parse parent_edges response body")?;
@@ -1059,6 +1124,7 @@ fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
         .into_iter()
         .filter_map(|row| {
             let in_node = row.get("in_node")?.as_str()?.to_owned();
+            let sync_seq = row.get("sync_seq")?.as_i64()?;
             let created_at = row
                 .get("created_at")
                 .and_then(Value::as_str)
@@ -1067,6 +1133,7 @@ fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
             Some(ParentEdge {
                 in_node,
                 created_at,
+                sync_seq,
             })
         })
         .collect())
@@ -1128,12 +1195,12 @@ mod tests {
     #[test]
     fn probe_response_extracts_fields_and_parent() {
         // A node with a parent: the embedded `relationships` array carries the
-        // parent edge's `in_node` and its own `created_at`.
+        // parent edge's `in_node`, its own `created_at`, and its own `sync_seq`.
         let body = json!([{
             "version": 3,
             "modified_at": "2026-07-28T12:34:56+00:00",
             "is_deleted": false,
-            "relationships": [{ "in_node": "parent-abc", "created_at": "2026-07-20T00:00:00+00:00" }],
+            "relationships": [{ "in_node": "parent-abc", "created_at": "2026-07-20T00:00:00+00:00", "sync_seq": 42 }],
         }])
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
@@ -1154,6 +1221,7 @@ mod tests {
                     .with_timezone(&Utc)
             )
         );
+        assert_eq!(probe.parent_edge_sync_seq, Some(42));
     }
 
     #[test]
@@ -1165,12 +1233,13 @@ mod tests {
             "version": 3,
             "modified_at": "2026-07-28T12:34:56+00:00",
             "is_deleted": false,
-            "relationships": [{ "in_node": "parent-abc" }],
+            "relationships": [{ "in_node": "parent-abc", "sync_seq": 7 }],
         }])
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
         assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
         assert_eq!(probe.parent_edge_created_at, None);
+        assert_eq!(probe.parent_edge_sync_seq, Some(7));
     }
 
     #[test]
@@ -1179,12 +1248,31 @@ mod tests {
             "version": 3,
             "modified_at": "2026-07-28T12:34:56+00:00",
             "is_deleted": false,
-            "relationships": [{ "in_node": "parent-abc", "created_at": "garbage" }],
+            "relationships": [{ "in_node": "parent-abc", "created_at": "garbage", "sync_seq": 7 }],
         }])
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
         assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
         assert_eq!(probe.parent_edge_created_at, None);
+    }
+
+    #[test]
+    fn probe_response_edge_with_missing_sync_seq_yields_no_guard_evidence() {
+        // Symmetric case to the created_at tests above: `sync_seq` absent from
+        // the payload must NOT be defaulted to anything — a caller relying on it
+        // to guard a delete (`repush_parent_move`) must see `None` and decline,
+        // never a value that could accidentally match (or fail to match) a real
+        // row.
+        let body = json!([{
+            "version": 3,
+            "modified_at": "2026-07-28T12:34:56+00:00",
+            "is_deleted": false,
+            "relationships": [{ "in_node": "parent-abc", "created_at": "2026-07-20T00:00:00+00:00" }],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&body).unwrap().unwrap();
+        assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
+        assert_eq!(probe.parent_edge_sync_seq, None);
     }
 
     #[test]
@@ -1268,8 +1356,8 @@ mod tests {
         // The whole point of this endpoint vs. probe_node's embed: it must not
         // stop at one row when a duplicate has_child edge already exists.
         let body = json!([
-            { "in_node": "p1", "created_at": "2026-07-20T00:00:00+00:00" },
-            { "in_node": "p2", "created_at": "2026-07-28T00:00:00+00:00" },
+            { "in_node": "p1", "created_at": "2026-07-20T00:00:00+00:00", "sync_seq": 10 },
+            { "in_node": "p2", "created_at": "2026-07-28T00:00:00+00:00", "sync_seq": 11 },
         ])
         .to_string();
         let edges = parse_parent_edges_response(&body).unwrap();
@@ -1283,7 +1371,9 @@ mod tests {
                     .with_timezone(&Utc)
             )
         );
+        assert_eq!(edges[0].sync_seq, 10);
         assert_eq!(edges[1].in_node, "p2");
+        assert_eq!(edges[1].sync_seq, 11);
     }
 
     #[test]
@@ -1302,7 +1392,7 @@ mod tests {
 
     #[test]
     fn parent_edges_response_missing_created_at_yields_no_evidence() {
-        let body = json!([{ "in_node": "p1" }]).to_string();
+        let body = json!([{ "in_node": "p1", "sync_seq": 1 }]).to_string();
         let edges = parse_parent_edges_response(&body).unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].created_at, None);
@@ -1310,7 +1400,7 @@ mod tests {
 
     #[test]
     fn parent_edges_response_unparseable_created_at_yields_no_evidence() {
-        let body = json!([{ "in_node": "p1", "created_at": "garbage" }]).to_string();
+        let body = json!([{ "in_node": "p1", "created_at": "garbage", "sync_seq": 1 }]).to_string();
         let edges = parse_parent_edges_response(&body).unwrap();
         assert_eq!(edges[0].created_at, None);
     }
@@ -1320,13 +1410,32 @@ mod tests {
         // Defensive: a malformed row (no in_node at all) never becomes a
         // "delete this edge" candidate with a bogus empty parent id.
         let body = json!([
-            { "created_at": "2026-07-20T00:00:00+00:00" },
-            { "in_node": "p1", "created_at": "2026-07-28T00:00:00+00:00" },
+            { "created_at": "2026-07-20T00:00:00+00:00", "sync_seq": 1 },
+            { "in_node": "p1", "created_at": "2026-07-28T00:00:00+00:00", "sync_seq": 2 },
         ])
         .to_string();
         let edges = parse_parent_edges_response(&body).unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].in_node, "p1");
+    }
+
+    #[test]
+    fn parent_edges_response_row_missing_sync_seq_is_skipped() {
+        // A row with no usable `sync_seq` carries nothing a caller could safely
+        // guard a delete with, so — unlike a missing `created_at` (which just
+        // means "decline the retire decision") — it must not become a
+        // "delete this edge" candidate at all: it is dropped the same way a row
+        // missing `in_node` is.
+        let body = json!([
+            { "in_node": "p1", "created_at": "2026-07-20T00:00:00+00:00" },
+            { "in_node": "p2", "created_at": "2026-07-28T00:00:00+00:00", "sync_seq": "not-a-number" },
+            { "in_node": "p3", "created_at": "2026-07-29T00:00:00+00:00", "sync_seq": 3 },
+        ])
+        .to_string();
+        let edges = parse_parent_edges_response(&body).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].in_node, "p3");
+        assert_eq!(edges[0].sync_seq, 3);
     }
 
     #[test]
