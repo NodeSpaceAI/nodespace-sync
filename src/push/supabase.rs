@@ -352,11 +352,27 @@ pub async fn retry_pending_deletes(
 /// `token` is read once per request rather than taken as a `&str`, so a JWT
 /// rotation landing between the insert and the delete reaches the delete with the
 /// fresh credential instead of retrying the whole move next sweep.
+///
+/// `old_parent_edge_sync_seq` is the stale edge's own `sync_seq`, snapshotted by
+/// whatever probe (`PostgrestWriter::probe_node`) told this caller `old_parent` in
+/// the first place — the delete is a genuine compare-and-delete against it via
+/// [`PostgrestWriter::delete_relationship_if_sync_seq`], never a bare
+/// delete-by-id. Without this guard, ANY write landing on that edge id between the
+/// probe and this DELETE's HTTP call — in particular a peer's ordinary UPSERT
+/// re-affirming that SAME edge (a later, legitimate move back to `old_parent`) —
+/// would be silently erased: the old edge id is a deterministic hash of its
+/// endpoints, so a peer's re-affirmation lands on the exact row this call is about
+/// to delete. `None` (no snapshot — a defensive/parse-failure case, see
+/// `CloudNodeProbe::parent_edge_sync_seq`) declines the delete entirely rather
+/// than fall back to the unguarded behavior: leaving a stale edge in place is a
+/// visible, retirable state the next pass can still fix; deleting it blind is not
+/// recoverable.
 pub async fn repush_parent_move(
     writer: &PostgrestWriter,
     token: impl Fn() -> String,
     id: &str,
     old_parent: Option<&str>,
+    old_parent_edge_sync_seq: Option<i64>,
     new_parent: Option<&str>,
 ) {
     let old = old_parent.map(strip_thing);
@@ -394,8 +410,40 @@ pub async fn repush_parent_move(
     }
     if let Some(parent) = old {
         let stale = edge_id(parent, id, "has_child");
-        if let Err(e) = writer.delete_relationship(&token(), &stale).await {
-            error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored");
+        match old_parent_edge_sync_seq {
+            Some(sync_seq) => {
+                match writer
+                    .delete_relationship_if_sync_seq(&token(), &stale, sync_seq)
+                    .await
+                {
+                    Ok(WriteOutcome::Applied { .. }) => debug!(
+                        node_id = id,
+                        old_parent = parent,
+                        "supabase push: retired stale move-edge"
+                    ),
+                    // The guard caught a race: something wrote this edge id
+                    // (most likely a peer re-affirming it) between the probe
+                    // that gave us `old_parent` and this DELETE landing. Leave
+                    // it — deleting on the stale snapshot would erase whatever
+                    // just landed there.
+                    Ok(WriteOutcome::NotApplied) => debug!(
+                        node_id = id,
+                        old_parent = parent,
+                        "supabase push: stale move-edge changed or vanished since the probe — delete guard declined, leaving it for the next reconcile pass"
+                    ),
+                    Err(e) => {
+                        error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored")
+                    }
+                }
+            }
+            // No snapshot to guard the delete with — decline rather than fall
+            // back to an unconditional delete-by-id (the exact TOCTOU hazard
+            // this guard exists to close).
+            None => warn!(
+                node_id = id,
+                old_parent = parent,
+                "supabase push: no sync_seq snapshot for the stale parent edge — declining to delete unconditionally rather than risk erasing a peer's concurrent write"
+            ),
         }
     }
 }
@@ -1139,13 +1187,19 @@ where
                                 "supabase push: local parent unreadable — leaving the cloud parent edge alone rather than guessing this node is a root"
                             ),
                             LocalParent::Root => {
-                                self.repush_parent_move(id, cloud.parent_id.as_deref(), None)
-                                    .await;
+                                self.repush_parent_move(
+                                    id,
+                                    cloud.parent_id.as_deref(),
+                                    cloud.parent_edge_sync_seq,
+                                    None,
+                                )
+                                .await;
                             }
                             LocalParent::Under(parent) => {
                                 self.repush_parent_move(
                                     id,
                                     cloud.parent_id.as_deref(),
+                                    cloud.parent_edge_sync_seq,
                                     Some(parent.as_str()),
                                 )
                                 .await;
@@ -1198,9 +1252,18 @@ where
         &self,
         id: &str,
         old_parent: Option<&str>,
+        old_parent_edge_sync_seq: Option<i64>,
         new_parent: Option<&str>,
     ) {
-        repush_parent_move(&self.writer, || self.token(), id, old_parent, new_parent).await
+        repush_parent_move(
+            &self.writer,
+            || self.token(),
+            id,
+            old_parent,
+            old_parent_edge_sync_seq,
+            new_parent,
+        )
+        .await
     }
 
     async fn handle_node_delete(&self, node_id: String, source: Option<String>) -> Result<()> {
@@ -2744,7 +2807,7 @@ mod tests {
     async fn structural_win_with_genuine_root_move_deletes_stale_cloud_edge() {
         use crate::push::test_server;
 
-        let probe = r#"[{"version":5,"modified_at":"2026-07-17T13:20:00+00:00","is_deleted":false,"relationships":[{"in_node":"old-parent"}]}]"#;
+        let probe = r#"[{"version":5,"modified_at":"2026-07-17T13:20:00+00:00","is_deleted":false,"relationships":[{"in_node":"old-parent","sync_seq":42}]}]"#;
         let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {
             if path.starts_with("/rest/v1/nodes") {
                 if path.contains("select=") {
@@ -2798,8 +2861,158 @@ mod tests {
             seen.lock().unwrap()
         );
         assert!(
+            seen.lock().unwrap().iter().any(|p| p
+                .starts_with("/rest/v1/relationships")
+                && p.contains(&stale_edge)
+                // The delete is a genuine compare-and-delete guarded on the
+                // edge's own sync_seq (nodespace-sync#484's TOCTOU fix), not a
+                // bare delete-by-id — see `repush_parent_move`'s doc comment for
+                // why `created_at` is the wrong guard key here.
+                && p.contains("sync_seq=eq.42")),
+            "the stale-edge delete is guarded on the sync_seq value the probe \
+             actually read: {:?}",
+            seen.lock().unwrap()
+        );
+        assert!(
             !seen.lock().unwrap().iter().any(|p| p == "/rest/v1/relationships"),
             "new_parent is None, so no edge INSERT (a bare POST to /rest/v1/relationships) happens: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// nodespace-sync#484 finding 3: `repush_parent_move` used to be a bare,
+    /// unconditional `delete_relationship(id)` with no guard at all — reachable
+    /// from this exact live-push structural-win path. Without a `sync_seq`
+    /// snapshot to guard the delete with (modeled here by the probe's parent
+    /// edge carrying no `sync_seq` at all — a defensive/parse-failure case, see
+    /// `CloudNodeProbe::parent_edge_sync_seq`), the fix must decline to delete
+    /// entirely rather than fall back to the old unguarded behavior: a stale
+    /// edge left in place is recoverable next pass, an edge deleted on no
+    /// evidence at all is not.
+    #[tokio::test]
+    async fn structural_win_with_no_sync_seq_snapshot_declines_the_delete() {
+        use crate::push::test_server;
+
+        // No `sync_seq` on the embedded parent edge at all.
+        let probe = r#"[{"version":5,"modified_at":"2026-07-17T13:20:00+00:00","is_deleted":false,"relationships":[{"in_node":"old-parent","created_at":"2026-07-17T13:19:00+00:00"}]}]"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") {
+                if path.contains("select=") {
+                    (200, probe.to_string())
+                } else if path.contains("version=eq.1") {
+                    (200, "[]".to_string())
+                } else {
+                    (200, r#"[{"version":6}]"#.to_string())
+                }
+            } else {
+                // ANY relationships write would be the bug: with no sync_seq
+                // snapshot, the delete must never even be attempted.
+                (200, r#"[{"id":"unexpected-edge-write"}]"#.to_string())
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let newer = DateTime::parse_from_rfc3339("2026-07-17T13:20:20+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch = move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "local", "version": 5 }),
+                    expected_cloud_version: Some(1),
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 5,
+                    local_modified_at: newer,
+                    local_parent_id: LocalParent::Root,
+                }))
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        consumer
+            .handle_node_upsert("moved".into(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships")),
+            "no sync_seq snapshot means no relationship write at all — the stale \
+             edge must be left for the next reconcile pass, not deleted blind: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// TOCTOU guard on `repush_parent_move` itself (nodespace-sync#484 finding
+    /// 1/3): the DELETE is a genuine compare-and-delete on `sync_seq`, so a race
+    /// between the probe that read `old_parent` and this DELETE's HTTP call —
+    /// modeled here by the mocked DELETE returning 0 affected rows, as if a peer
+    /// had just re-affirmed the same edge (an ordinary UPSERT that bumps
+    /// `sync_seq` without touching `created_at`) — must be handled as a declined
+    /// delete, not an error, and must NOT be retried as an unconditional delete.
+    #[tokio::test]
+    async fn repush_parent_move_delete_guard_declines_on_a_raced_row() {
+        use crate::push::test_server;
+
+        let probe = r#"[{"version":5,"modified_at":"2026-07-17T13:20:00+00:00","is_deleted":false,"relationships":[{"in_node":"old-parent","created_at":"2026-07-17T13:19:00+00:00","sync_seq":7}]}]"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") {
+                if path.contains("select=") {
+                    (200, probe.to_string())
+                } else if path.contains("version=eq.1") {
+                    (200, "[]".to_string())
+                } else {
+                    (200, r#"[{"version":6}]"#.to_string())
+                }
+            } else if path.starts_with("/rest/v1/relationships") {
+                // The guard fires: 0 rows matched, as if a peer's UPSERT had
+                // already bumped sync_seq past the snapshot this delete carries.
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let newer = DateTime::parse_from_rfc3339("2026-07-17T13:20:20+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch = move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "local", "version": 5 }),
+                    expected_cloud_version: Some(1),
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 5,
+                    local_modified_at: newer,
+                    local_parent_id: LocalParent::Root,
+                }))
+            })
+        };
+        let consumer = test_consumer(&base, fetch);
+
+        // Must complete without erroring — a declined delete is not a failure.
+        consumer
+            .handle_node_upsert("moved".into(), None)
+            .await
+            .unwrap();
+
+        let stale_edge = edge_id("old-parent", "moved", "has_child");
+        let delete_req = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.starts_with("/rest/v1/relationships") && p.contains(&stale_edge))
+            .cloned();
+        assert!(
+            delete_req
+                .as_deref()
+                .is_some_and(|p| p.contains("sync_seq=eq.7")),
+            "the sweep still attempts the guarded delete exactly once, carrying \
+             the snapshot sync_seq: {:?}",
             seen.lock().unwrap()
         );
     }
