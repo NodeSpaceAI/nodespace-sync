@@ -400,6 +400,100 @@ pub async fn repush_parent_move(
     }
 }
 
+/// LWW on the structural axis: given a local `has_child` edge's own
+/// `modified_at` and a cloud `has_child` edge's own `modified_at` for the same
+/// child, does the local edge win? `true` ⇒ the local edge is the more recent
+/// structural write and the cloud edge should be repaired/retired to match it;
+/// `false` ⇒ leave both edges alone rather than guess.
+///
+/// Used wherever a structural divergence is found with no OCC/version evidence
+/// to lean on — the connect-heal reconcile's `NoConflict` branch (comparing the
+/// reconciled node's own edge) and the unsynced push sweep's `has_child` pass
+/// (comparing an UNedited child's edge, discovered via its current local
+/// parent rather than via `find_unsynced_nodes`). Both reach here because a
+/// move never bumps `nodes.version`, so `ConflictResolver::detect`
+/// (`crate::conflict`) — which classifies purely from `cloud.version` vs.
+/// `base_version` — cannot see it, and the only evidence available to tell
+/// "this device moved the node" apart from "a peer moved it" is each side's
+/// `has_child` edge's own `modified_at` (not either node's — a node's
+/// `modified_at` conflates content and structural history and is never
+/// consulted here). Strictly newer wins; anything else — a tie, or either
+/// timestamp missing (no parent edge on that side, or an unparseable cloud
+/// value) — declines rather than guesses. A tie deliberately does NOT favour
+/// local: with no timestamp evidence that local is actually the newer write,
+/// treating a coincidence as a win risks deleting a peer's real edge.
+/// Guessing wrong in the other direction only ever leaves a visible,
+/// retirable duplicate — the two mistakes are not symmetric, so this never
+/// resolves a tie or an evidence gap by picking local anyway.
+pub fn local_parent_edge_wins(
+    local_edge_modified_at: Option<DateTime<Utc>>,
+    cloud_edge_modified_at: Option<DateTime<Utc>>,
+) -> bool {
+    match (local_edge_modified_at, cloud_edge_modified_at) {
+        (Some(local), Some(cloud)) => local > cloud,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod local_parent_edge_wins_tests {
+    use super::local_parent_edge_wins;
+    use chrono::{DateTime, Utc};
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn strictly_newer_local_wins() {
+        assert!(local_parent_edge_wins(
+            Some(ts("2026-01-02T00:00:00Z")),
+            Some(ts("2026-01-01T00:00:00Z")),
+        ));
+    }
+
+    #[test]
+    fn strictly_newer_cloud_does_not_win_for_local() {
+        assert!(!local_parent_edge_wins(
+            Some(ts("2026-01-01T00:00:00Z")),
+            Some(ts("2026-01-02T00:00:00Z")),
+        ));
+    }
+
+    #[test]
+    fn an_exact_tie_does_not_favour_local() {
+        // Guessing on a coincidence is exactly the unsafe direction: no
+        // evidence local is actually newer, so it must not win.
+        let same = ts("2026-01-01T00:00:00Z");
+        assert!(!local_parent_edge_wins(Some(same), Some(same)));
+    }
+
+    #[test]
+    fn missing_local_evidence_does_not_win() {
+        // Local has no parent edge at all (root) — nothing to compare.
+        assert!(!local_parent_edge_wins(
+            None,
+            Some(ts("2026-01-01T00:00:00Z"))
+        ));
+    }
+
+    #[test]
+    fn missing_cloud_evidence_does_not_win() {
+        // Cloud has no parent edge, or its timestamp was unparseable —
+        // either way, no evidence to weigh against, so local does not win by
+        // default even though it has a real timestamp.
+        assert!(!local_parent_edge_wins(
+            Some(ts("2026-01-01T00:00:00Z")),
+            None
+        ));
+    }
+
+    #[test]
+    fn missing_evidence_on_both_sides_does_not_win() {
+        assert!(!local_parent_edge_wins(None, None));
+    }
+}
+
 /// Has this node landed a confirmed push before? `None` (no sync-state entry)
 /// and a fresh `NodeSyncState::new` (still at its `last_synced_cloud_version ==
 /// 0` default) both mean "never synced" — a create-race, not a delete.

@@ -247,7 +247,10 @@ impl MigrationPlan {
             if cancel.is_cancelled() {
                 bail!("migration: cancelled mid-edge-push");
             }
-            edges_pushed += push_children_edges(ns, writer, jwt, &node.id)
+            // `false`: a first-ever sync into a fresh tenant can never have a
+            // pre-existing has_child edge to retire, so skip the connect-heal
+            // sweep's stale-parent backstop and its extra per-child probe.
+            edges_pushed += push_children_edges(ns, writer, jwt, &node.id, false)
                 .await
                 .context("migration: push edges")?;
         }

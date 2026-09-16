@@ -742,6 +742,13 @@ impl PostgrestWriter {
     /// required to disambiguate). It is a left-join (no `!inner`), so a root node
     /// with no parent edge still returns its row with an empty embed. Best-effort
     /// per ADR-052: a malformed/empty body degrades to `Ok(None)`.
+    ///
+    /// `relationships.order=modified_at.desc` makes the `limit=1` deterministic:
+    /// if the row is ever mid-repair or already holds two live `has_child` edges
+    /// (the unsynced push sweep's edge-delete backstop, `push_children_edges`, is
+    /// best-effort and does not guarantee same-sweep convergence), this always
+    /// reads the newer edge rather than an arbitrary one — the caller sees the
+    /// edge most likely to still be correct, not a coin flip between the two.
     pub async fn probe_node(&self, jwt: &str, id: &str) -> Result<Option<CloudNodeProbe>> {
         let resp = self
             .auth(
@@ -759,6 +766,10 @@ impl PostgrestWriter {
                     "relationships.relationship_type".to_string(),
                     "eq.has_child".to_string(),
                 ),
+                (
+                    "relationships.order".to_string(),
+                    "modified_at.desc".to_string(),
+                ),
                 ("relationships.limit".to_string(), "1".to_string()),
             ])
             .header("Accept-Profile", &self.config.schema)
@@ -771,6 +782,41 @@ impl PostgrestWriter {
             bail!("PostgREST probe failed: HTTP {status}: {body}");
         }
         parse_probe_response(&body)
+    }
+
+    /// List EVERY live `has_child` edge currently pointing at `child_id`, each with
+    /// its own `in_node` (parent) and `modified_at`.
+    ///
+    /// A direct, un-embedded, un-limited `relationships` select — unlike
+    /// `probe_node`'s single-edge embed, this must see every row, including a
+    /// second (stale, duplicate) one, so a caller diffing the set against a known
+    /// local parent can find ALL of them, not just whichever one PostgREST happens
+    /// to return first. Used by the unsynced push sweep's edge-delete backstop
+    /// (`push_children_edges` in `crate::migration::push`) to retire an offline
+    /// move's stale cloud edge for a child that was never itself edited — the case
+    /// no version-based reconcile ever selects.
+    pub async fn parent_edges(&self, jwt: &str, child_id: &str) -> Result<Vec<ParentEdge>> {
+        let resp = self
+            .auth(
+                self.http
+                    .get(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("out_node".to_string(), format!("eq.{child_id}")),
+                ("relationship_type".to_string(), "eq.has_child".to_string()),
+                ("select".to_string(), "in_node,modified_at".to_string()),
+            ])
+            .header("Accept-Profile", &self.config.schema)
+            .send()
+            .await
+            .context("parent edges request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST parent-edges list failed: HTTP {status}: {body}");
+        }
+        parse_parent_edges_response(&body)
     }
 
     /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
@@ -908,6 +954,42 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         parent_id,
         parent_edge_modified_at,
     }))
+}
+
+/// One live `has_child` edge into a child, as returned by
+/// [`PostgrestWriter::parent_edges`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentEdge {
+    pub in_node: String,
+    /// `None` on a missing/unparseable value — deliberately not defaulted to the
+    /// epoch, for the same reason as `CloudNodeProbe::parent_edge_modified_at`: an
+    /// epoch fallback would make the edge look infinitely old and bias a
+    /// structural LWW comparison toward deleting it on nothing more than a parse
+    /// failure.
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+/// Parse a `parent_edges` response body — a plain (un-embedded) `relationships`
+/// select — into the full set of live `has_child` edges it returned. A malformed
+/// row is skipped rather than failing the whole batch: the caller only ever acts
+/// on rows it has real (parseable) endpoint data for.
+fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
+    let rows: Vec<Value> = serde_json::from_str(body).unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let in_node = row.get("in_node")?.as_str()?.to_owned();
+            let modified_at = row
+                .get("modified_at")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc));
+            Some(ParentEdge {
+                in_node,
+                modified_at,
+            })
+        })
+        .collect())
 }
 
 /// A node write must carry a non-empty client-supplied `id` so echo prevention
@@ -1099,6 +1181,63 @@ mod tests {
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
         assert_eq!(probe.parent_id, None);
+    }
+
+    #[test]
+    fn parent_edges_response_extracts_every_row() {
+        // The whole point of this endpoint vs. probe_node's embed: it must not
+        // stop at one row when a duplicate has_child edge already exists.
+        let body = json!([
+            { "in_node": "p1", "modified_at": "2026-07-20T00:00:00+00:00" },
+            { "in_node": "p2", "modified_at": "2026-07-28T00:00:00+00:00" },
+        ])
+        .to_string();
+        let edges = parse_parent_edges_response(&body).unwrap();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].in_node, "p1");
+        assert_eq!(
+            edges[0].modified_at,
+            Some(
+                DateTime::parse_from_rfc3339("2026-07-20T00:00:00+00:00")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            )
+        );
+        assert_eq!(edges[1].in_node, "p2");
+    }
+
+    #[test]
+    fn parent_edges_response_empty_body_yields_empty_vec() {
+        assert_eq!(parse_parent_edges_response("[]").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn parent_edges_response_missing_modified_at_yields_no_evidence() {
+        let body = json!([{ "in_node": "p1" }]).to_string();
+        let edges = parse_parent_edges_response(&body).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].modified_at, None);
+    }
+
+    #[test]
+    fn parent_edges_response_unparseable_modified_at_yields_no_evidence() {
+        let body = json!([{ "in_node": "p1", "modified_at": "garbage" }]).to_string();
+        let edges = parse_parent_edges_response(&body).unwrap();
+        assert_eq!(edges[0].modified_at, None);
+    }
+
+    #[test]
+    fn parent_edges_response_row_missing_in_node_is_skipped() {
+        // Defensive: a malformed row (no in_node at all) never becomes a
+        // "delete this edge" candidate with a bogus empty parent id.
+        let body = json!([
+            { "modified_at": "2026-07-20T00:00:00+00:00" },
+            { "in_node": "p1", "modified_at": "2026-07-28T00:00:00+00:00" },
+        ])
+        .to_string();
+        let edges = parse_parent_edges_response(&body).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].in_node, "p1");
     }
 
     #[test]
