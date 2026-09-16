@@ -1043,10 +1043,18 @@ pub struct ParentEdge {
 
 /// Parse a `parent_edges` response body — a plain (un-embedded) `relationships`
 /// select — into the full set of live `has_child` edges it returned. A malformed
-/// row is skipped rather than failing the whole batch: the caller only ever acts
-/// on rows it has real (parseable) endpoint data for.
+/// INDIVIDUAL row is skipped rather than failing the whole batch: the caller
+/// only ever acts on rows it has real (parseable) endpoint data for. The
+/// top-level body itself, unlike `parse_probe_response`'s (where an absent/
+/// malformed body legitimately means "the node row is gone or unreadable"), has
+/// no such legitimate-empty reading of a parse failure — an empty list here
+/// only ever means "genuinely no edges", so a body that fails to parse at all
+/// surfaces as an `Err` instead of silently degrading to `vec![]`: swallowing it
+/// would silently disable the edge-delete backstop for this child with no
+/// diagnostic trail, rather than the caller's existing "probe failed" warn log.
 fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
-    let rows: Vec<Value> = serde_json::from_str(body).unwrap_or_default();
+    let rows: Vec<Value> =
+        serde_json::from_str(body).context("parse parent_edges response body")?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -1281,6 +1289,15 @@ mod tests {
     #[test]
     fn parent_edges_response_empty_body_yields_empty_vec() {
         assert_eq!(parse_parent_edges_response("[]").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn parent_edges_response_malformed_body_errors_rather_than_silently_empty() {
+        // Unlike an empty array (a real "no edges" answer), a body that fails to
+        // parse at all must surface as an error — silently treating it as
+        // "no stale edges" would disable the backstop for this child with no
+        // diagnostic trail at all.
+        assert!(parse_parent_edges_response("not json").is_err());
     }
 
     #[test]
