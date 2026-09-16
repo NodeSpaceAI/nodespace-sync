@@ -1124,7 +1124,24 @@ fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
         .into_iter()
         .filter_map(|row| {
             let in_node = row.get("in_node")?.as_str()?.to_owned();
-            let sync_seq = row.get("sync_seq")?.as_i64()?;
+            let sync_seq = match row.get("sync_seq").and_then(Value::as_i64) {
+                Some(v) => v,
+                None => {
+                    // Not expected in practice — the column is `NOT NULL DEFAULT
+                    // 0` and the select always names it — but logged, unlike a
+                    // row missing `in_node` entirely: a `sync_seq`-less row is a
+                    // real edge this caller might otherwise have retired, so its
+                    // silent disappearance from the backstop is worth a trail if
+                    // the schema assumption above is ever wrong.
+                    warn!(
+                        parent = %in_node,
+                        "parent_edges: row has no usable sync_seq — dropping it \
+                         from the stale-edge candidate set entirely (no safe \
+                         value to guard a compare-and-delete with)"
+                    );
+                    return None;
+                }
+            };
             let created_at = row
                 .get("created_at")
                 .and_then(Value::as_str)
