@@ -725,6 +725,51 @@ impl PostgrestWriter {
         classify_mutation(status, &body, 0)
     }
 
+    /// DELETE a relationship edge by id, but ONLY if its `created_at` still
+    /// equals `expected_created_at`. Zero affected rows (id gone, or its
+    /// `created_at` moved) → `NotApplied` — the same "0 rows written" contract
+    /// [`Self::delete_relationship`] has for an RLS reject or an absent row, so
+    /// callers that already treat `NotApplied` as "nothing to do here" need no
+    /// special case for the new failure mode.
+    ///
+    /// A genuine compare-and-delete for the edge-delete backstop
+    /// (`crate::migration::push::plan_edge_write`): its decision to retire a
+    /// stale edge is made from a `parent_edges` snapshot, and without this guard
+    /// a `created_at` that changed between that read and this write — the row
+    /// was deleted and a DIFFERENT edge re-created at the same deterministic id,
+    /// the only thing that can move `created_at` at all (see
+    /// `CloudNodeProbe::parent_edge_created_at`'s doc comment) — would delete
+    /// whatever now sits at that id on stale evidence.
+    pub async fn delete_relationship_if_created_at(
+        &self,
+        jwt: &str,
+        id: &str,
+        expected_created_at: DateTime<Utc>,
+    ) -> Result<WriteOutcome> {
+        let resp = self
+            .auth(
+                self.http
+                    .delete(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("id", format!("eq.{id}")),
+                (
+                    "created_at",
+                    format!("eq.{}", expected_created_at.to_rfc3339()),
+                ),
+            ])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .context("DELETE relationships request (conditional)")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        classify_mutation(status, &body, 0)
+    }
+
     /// Probe the live cloud state of a node for OCC conflict resolution (RLS-gated,
     /// as the acting user): its `version` + `modified_at` (the true-LWW tie-break)
     /// and its parent — the `in_node` of its incoming `has_child` edge — for
@@ -743,7 +788,22 @@ impl PostgrestWriter {
     /// with no parent edge still returns its row with an empty embed. Best-effort
     /// per ADR-052: a malformed/empty body degrades to `Ok(None)`.
     ///
-    /// `relationships.order=modified_at.desc` makes the `limit=1` deterministic:
+    /// The embed selects the edge's `created_at`, NOT `modified_at` — the
+    /// `relationships` table has no `modified_at` column at all (confirmed
+    /// against the tenant schema, `nodespace-cloud/db/tenant-schema.sql`; only
+    /// `id, in_node, out_node, relationship_type, properties, version, sync_seq,
+    /// created_at`), so a query naming it fails outright (`42703 undefined
+    /// column`). `created_at` is populated (Postgres `DEFAULT now()`) and, unlike
+    /// a naive `modified_at` would have been, immune to a same-parent reorder:
+    /// the edge id is a deterministic hash of `(in_node, out_node,
+    /// relationship_type)` (`crate::push::supabase::edge_id`), so a genuine
+    /// reparent always creates a brand-new row (a different `in_node` hashes to a
+    /// different id) while a reorder hits the existing row through
+    /// `insert_relationship`'s `resolution=merge-duplicates` UPSERT, which only
+    /// ever touches the columns the client actually sends (`properties`) —
+    /// `created_at` is never in that payload, so it never moves on a reorder.
+    ///
+    /// `relationships.order=created_at.desc` makes the `limit=1` deterministic:
     /// if the row is ever mid-repair or already holds two live `has_child` edges
     /// (the unsynced push sweep's edge-delete backstop, `push_children_edges`, is
     /// best-effort and does not guarantee same-sweep convergence), this always
@@ -759,7 +819,7 @@ impl PostgrestWriter {
                 ("id".to_string(), format!("eq.{id}")),
                 (
                     "select".to_string(),
-                    "version,modified_at,is_deleted,relationships!out_node(in_node,modified_at)"
+                    "version,modified_at,is_deleted,relationships!out_node(in_node,created_at)"
                         .to_string(),
                 ),
                 (
@@ -768,7 +828,7 @@ impl PostgrestWriter {
                 ),
                 (
                     "relationships.order".to_string(),
-                    "modified_at.desc".to_string(),
+                    "created_at.desc".to_string(),
                 ),
                 ("relationships.limit".to_string(), "1".to_string()),
             ])
@@ -785,7 +845,7 @@ impl PostgrestWriter {
     }
 
     /// List EVERY live `has_child` edge currently pointing at `child_id`, each with
-    /// its own `in_node` (parent) and `modified_at`.
+    /// its own `in_node` (parent) and `created_at`.
     ///
     /// A direct, un-embedded, un-limited `relationships` select — unlike
     /// `probe_node`'s single-edge embed, this must see every row, including a
@@ -795,6 +855,12 @@ impl PostgrestWriter {
     /// (`push_children_edges` in `crate::migration::push`) to retire an offline
     /// move's stale cloud edge for a child that was never itself edited — the case
     /// no version-based reconcile ever selects.
+    ///
+    /// Selects `created_at`, not `modified_at` — see `probe_node`'s doc comment:
+    /// `relationships` has no `modified_at` column at all, and `created_at` is
+    /// actually the cleaner signal anyway (immune to a same-parent reorder, since
+    /// the deterministic edge id makes a reparent always a fresh row while a
+    /// reorder only ever UPSERTs `properties` on the existing one).
     pub async fn parent_edges(&self, jwt: &str, child_id: &str) -> Result<Vec<ParentEdge>> {
         let resp = self
             .auth(
@@ -805,7 +871,7 @@ impl PostgrestWriter {
             .query(&[
                 ("out_node".to_string(), format!("eq.{child_id}")),
                 ("relationship_type".to_string(), "eq.has_child".to_string()),
-                ("select".to_string(), "in_node,modified_at".to_string()),
+                ("select".to_string(), "in_node,created_at".to_string()),
             ])
             .header("Accept-Profile", &self.config.schema)
             .send()
@@ -869,29 +935,34 @@ pub struct CloudNodeProbe {
     /// delete instead of re-creating the node.
     pub is_deleted: bool,
     pub parent_id: Option<String>,
-    /// The parent `has_child` edge's own `modified_at` — not the parent or
+    /// The parent `has_child` edge's own `created_at` — not the parent or
     /// child node's — so the connect-heal sweep can tell "this device moved
     /// the node" apart from "a peer moved it" on the `NoConflict` branch,
     /// where a move never bumps `nodes.version` and `parent_id` alone cannot
     /// disambiguate direction. `None` when the row has no parent edge (root)
-    /// or the edge's `modified_at` was missing/unparseable — deliberately
-    /// NOT defaulted to the epoch (unlike `modified_at` above): an epoch
-    /// fallback here would make the local edge look unconditionally newer
-    /// and bias the sweep toward deleting a peer's real edge on nothing more
-    /// than a parse failure. Treat `None` as "no evidence, leave it alone".
+    /// or the edge's `created_at` was missing/unparseable — deliberately NOT
+    /// defaulted to the epoch (unlike `modified_at` above): an epoch fallback
+    /// here would make the local edge look unconditionally newer and bias the
+    /// sweep toward deleting a peer's real edge on nothing more than a parse
+    /// failure. Treat `None` as "no evidence, leave it alone".
     ///
-    /// This is the client-set (replicated) column, not a Postgres commit
-    /// timestamp — `CloudTimeCache` (see `crate::conflict`), which exists
-    /// precisely to give the content LWW tie-break a writer-clock-skew-immune
-    /// cloud time, only ever records from `nodes` table Realtime events
-    /// (`crate::pull::supabase::handle` gates that recording on
-    /// `change.table == TABLE_NODES`); `relationships` changes never populate
-    /// it. Extending it to edges is real new plumbing, not this accessor's
-    /// job. The structural comparison this field feeds therefore carries the
-    /// same bounded residual reliance on both devices' wall clocks that the
-    /// content LWW already accepts for its own fallback path — see
-    /// `authoritative_cloud_time`'s doc comment for the precedent.
-    pub parent_edge_modified_at: Option<DateTime<Utc>>,
+    /// `created_at`, not `modified_at`: the `relationships` table has no
+    /// `modified_at` column (confirmed against `nodespace-cloud`'s tenant
+    /// schema — only `id, in_node, out_node, relationship_type, properties,
+    /// version, sync_seq, created_at`), so selecting one 400s the whole probe.
+    /// `created_at` is a real, populated (Postgres `DEFAULT now()`) column, and
+    /// the cleaner signal regardless: the edge id is a deterministic hash of
+    /// `(in_node, out_node, relationship_type)`
+    /// (`crate::push::supabase::edge_id`), so a genuine reparent always lands
+    /// as a brand-new row (a different `in_node` hashes to a different id)
+    /// while a same-parent reorder hits the SAME row through
+    /// `insert_relationship`'s `resolution=merge-duplicates` UPSERT, which only
+    /// touches the columns the client actually sends (`properties`) —
+    /// `created_at` is never in that payload, so a reorder never moves it. This
+    /// is a Postgres-assigned server timestamp (immune to a writer's own clock
+    /// skew), unlike the client-set `modified_at` the top-level `nodes` row
+    /// carries.
+    pub parent_edge_created_at: Option<DateTime<Utc>>,
 }
 
 /// Parse a `probe_node` embedded-select response body into a [`CloudNodeProbe`].
@@ -938,12 +1009,12 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         .and_then(|edge| edge.get("in_node"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    // No epoch fallback here — see the field doc on `parent_edge_modified_at`.
+    // No epoch fallback here — see the field doc on `parent_edge_created_at`.
     // A missing/unparseable edge timestamp must read as "no evidence", not
     // as "infinitely old", so it never falsely wins a comparison it should
     // decline.
-    let parent_edge_modified_at = parent_edge
-        .and_then(|edge| edge.get("modified_at"))
+    let parent_edge_created_at = parent_edge
+        .and_then(|edge| edge.get("created_at"))
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc));
@@ -952,7 +1023,7 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         modified_at,
         is_deleted,
         parent_id,
-        parent_edge_modified_at,
+        parent_edge_created_at,
     }))
 }
 
@@ -961,12 +1032,13 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParentEdge {
     pub in_node: String,
-    /// `None` on a missing/unparseable value — deliberately not defaulted to the
-    /// epoch, for the same reason as `CloudNodeProbe::parent_edge_modified_at`: an
-    /// epoch fallback would make the edge look infinitely old and bias a
-    /// structural LWW comparison toward deleting it on nothing more than a parse
-    /// failure.
-    pub modified_at: Option<DateTime<Utc>>,
+    /// The edge row's `created_at` — see `CloudNodeProbe::parent_edge_created_at`
+    /// for why this column (not the nonexistent `relationships.modified_at`) is
+    /// the evidence source. `None` on a missing/unparseable value — deliberately
+    /// not defaulted to the epoch: an epoch fallback would make the edge look
+    /// infinitely old and bias a structural LWW comparison toward deleting it on
+    /// nothing more than a parse failure.
+    pub created_at: Option<DateTime<Utc>>,
 }
 
 /// Parse a `parent_edges` response body — a plain (un-embedded) `relationships`
@@ -979,14 +1051,14 @@ fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
         .into_iter()
         .filter_map(|row| {
             let in_node = row.get("in_node")?.as_str()?.to_owned();
-            let modified_at = row
-                .get("modified_at")
+            let created_at = row
+                .get("created_at")
                 .and_then(Value::as_str)
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc));
             Some(ParentEdge {
                 in_node,
-                modified_at,
+                created_at,
             })
         })
         .collect())
@@ -1048,12 +1120,12 @@ mod tests {
     #[test]
     fn probe_response_extracts_fields_and_parent() {
         // A node with a parent: the embedded `relationships` array carries the
-        // parent edge's `in_node` and its own `modified_at`.
+        // parent edge's `in_node` and its own `created_at`.
         let body = json!([{
             "version": 3,
             "modified_at": "2026-07-28T12:34:56+00:00",
             "is_deleted": false,
-            "relationships": [{ "in_node": "parent-abc", "modified_at": "2026-07-20T00:00:00+00:00" }],
+            "relationships": [{ "in_node": "parent-abc", "created_at": "2026-07-20T00:00:00+00:00" }],
         }])
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
@@ -1067,7 +1139,7 @@ mod tests {
                 .with_timezone(&Utc)
         );
         assert_eq!(
-            probe.parent_edge_modified_at,
+            probe.parent_edge_created_at,
             Some(
                 DateTime::parse_from_rfc3339("2026-07-20T00:00:00+00:00")
                     .unwrap()
@@ -1077,8 +1149,8 @@ mod tests {
     }
 
     #[test]
-    fn probe_response_edge_with_missing_modified_at_yields_no_evidence() {
-        // The parent edge is present (in_node) but its own modified_at is absent
+    fn probe_response_edge_with_missing_created_at_yields_no_evidence() {
+        // The parent edge is present (in_node) but its own created_at is absent
         // from the payload — must NOT fall back to the epoch (that would make the
         // edge look infinitely old and bias a structural LWW comparison).
         let body = json!([{
@@ -1090,21 +1162,21 @@ mod tests {
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
         assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
-        assert_eq!(probe.parent_edge_modified_at, None);
+        assert_eq!(probe.parent_edge_created_at, None);
     }
 
     #[test]
-    fn probe_response_edge_with_unparseable_modified_at_yields_no_evidence() {
+    fn probe_response_edge_with_unparseable_created_at_yields_no_evidence() {
         let body = json!([{
             "version": 3,
             "modified_at": "2026-07-28T12:34:56+00:00",
             "is_deleted": false,
-            "relationships": [{ "in_node": "parent-abc", "modified_at": "garbage" }],
+            "relationships": [{ "in_node": "parent-abc", "created_at": "garbage" }],
         }])
         .to_string();
         let probe = parse_probe_response(&body).unwrap().unwrap();
         assert_eq!(probe.parent_id.as_deref(), Some("parent-abc"));
-        assert_eq!(probe.parent_edge_modified_at, None);
+        assert_eq!(probe.parent_edge_created_at, None);
     }
 
     #[test]
@@ -1188,15 +1260,15 @@ mod tests {
         // The whole point of this endpoint vs. probe_node's embed: it must not
         // stop at one row when a duplicate has_child edge already exists.
         let body = json!([
-            { "in_node": "p1", "modified_at": "2026-07-20T00:00:00+00:00" },
-            { "in_node": "p2", "modified_at": "2026-07-28T00:00:00+00:00" },
+            { "in_node": "p1", "created_at": "2026-07-20T00:00:00+00:00" },
+            { "in_node": "p2", "created_at": "2026-07-28T00:00:00+00:00" },
         ])
         .to_string();
         let edges = parse_parent_edges_response(&body).unwrap();
         assert_eq!(edges.len(), 2);
         assert_eq!(edges[0].in_node, "p1");
         assert_eq!(
-            edges[0].modified_at,
+            edges[0].created_at,
             Some(
                 DateTime::parse_from_rfc3339("2026-07-20T00:00:00+00:00")
                     .unwrap()
@@ -1212,18 +1284,18 @@ mod tests {
     }
 
     #[test]
-    fn parent_edges_response_missing_modified_at_yields_no_evidence() {
+    fn parent_edges_response_missing_created_at_yields_no_evidence() {
         let body = json!([{ "in_node": "p1" }]).to_string();
         let edges = parse_parent_edges_response(&body).unwrap();
         assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].modified_at, None);
+        assert_eq!(edges[0].created_at, None);
     }
 
     #[test]
-    fn parent_edges_response_unparseable_modified_at_yields_no_evidence() {
-        let body = json!([{ "in_node": "p1", "modified_at": "garbage" }]).to_string();
+    fn parent_edges_response_unparseable_created_at_yields_no_evidence() {
+        let body = json!([{ "in_node": "p1", "created_at": "garbage" }]).to_string();
         let edges = parse_parent_edges_response(&body).unwrap();
-        assert_eq!(edges[0].modified_at, None);
+        assert_eq!(edges[0].created_at, None);
     }
 
     #[test]
@@ -1231,8 +1303,8 @@ mod tests {
         // Defensive: a malformed row (no in_node at all) never becomes a
         // "delete this edge" candidate with a bogus empty parent id.
         let body = json!([
-            { "modified_at": "2026-07-20T00:00:00+00:00" },
-            { "in_node": "p1", "modified_at": "2026-07-28T00:00:00+00:00" },
+            { "created_at": "2026-07-20T00:00:00+00:00" },
+            { "in_node": "p1", "created_at": "2026-07-28T00:00:00+00:00" },
         ])
         .to_string();
         let edges = parse_parent_edges_response(&body).unwrap();

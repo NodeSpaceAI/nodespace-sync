@@ -1707,30 +1707,35 @@ impl PushSweepContext {
                 // peer did would silently revert the peer's move (no conflict
                 // record, no way back — the replay is a `sync_seq > cursor`
                 // SELECT and the deleted edge row is gone), so only act on real
-                // evidence: LWW on the structural axis, using each `has_child`
-                // EDGE's own `modified_at` (not either node's — a node's
-                // `modified_at` conflates content and structural history and
-                // is never consulted on this branch regardless). Strictly newer
-                // wins; a tie or missing evidence on EITHER side leaves the
-                // edges alone for the relationship replay to reconcile, matching
-                // the same "never guess" posture `LocalParent::Unknown` gets in
-                // the live push path below. Both timestamps are client-set
-                // wall-clock values — there is no `CloudTimeCache`-equivalent
-                // commit-timestamp correction for `relationships` rows (see
-                // `CloudNodeProbe::parent_edge_modified_at`'s doc comment) — so
-                // this bears the same bounded cross-device clock-skew reliance
-                // the content LWW already accepts on its own fallback path.
+                // evidence: LWW on the structural axis, comparing the LOCAL
+                // `has_child` edge's own `modified_at` (not either node's — a
+                // node's `modified_at` conflates content and structural history
+                // and is never consulted on this branch regardless) against the
+                // CLOUD edge's own `created_at`. Strictly newer wins; a tie or
+                // missing evidence on EITHER side leaves the edges alone for the
+                // relationship replay to reconcile, matching the same "never
+                // guess" posture `LocalParent::Unknown` gets in the live push
+                // path below.
+                //
+                // `created_at`, not `modified_at`, on the cloud side: the
+                // `relationships` table has no `modified_at` column at all (see
+                // `CloudNodeProbe::parent_edge_created_at`'s doc comment) —
+                // `created_at` is the real, populated column, and a
+                // Postgres-assigned server timestamp rather than a client-set
+                // one, so unlike the content LWW's own fallback path this
+                // structural comparison is NOT symmetrically exposed to both
+                // devices' wall-clock skew — only the local side's.
                 if cloud_info.parent_id != local.parent_id {
                     match self.node_service.get_parent_edge_modified_at(id).await {
                         Ok(local_edge_modified_at) => {
                             if local_parent_edge_wins(
                                 local_edge_modified_at,
-                                cloud.parent_edge_modified_at,
+                                cloud.parent_edge_created_at,
                             ) {
                                 debug!(
                                     node = %id,
                                     ?local_edge_modified_at,
-                                    cloud_edge_modified_at = ?cloud.parent_edge_modified_at,
+                                    cloud_edge_created_at = ?cloud.parent_edge_created_at,
                                     "unsynced push sweep: local parent edge is newer — this device moved it; repairing the cloud edge"
                                 );
                                 local_won_structural = true;
@@ -1738,7 +1743,7 @@ impl PushSweepContext {
                                 debug!(
                                     node = %id,
                                     ?local_edge_modified_at,
-                                    cloud_edge_modified_at = ?cloud.parent_edge_modified_at,
+                                    cloud_edge_created_at = ?cloud.parent_edge_created_at,
                                     "unsynced push sweep: cloud parent edge is newer, tied, or evidence is missing on one side — leaving the edges for relationship replay"
                                 );
                             }
@@ -3098,7 +3103,7 @@ mod tests {
             "GET" => (
                 200,
                 format!(
-                    r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{cloud_parent}","modified_at":"2030-01-01T00:00:00Z"}}]}}]"#
+                    r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{cloud_parent}","created_at":"2030-01-01T00:00:00Z"}}]}}]"#
                 ),
             ),
             "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, synced_at + 1)),
@@ -3212,13 +3217,13 @@ mod tests {
                 }
                 // Untouched by any peer: still at this device's recorded sync point,
                 // still under the parent it was synced beneath. The cloud edge's own
-                // modified_at (2010) predates the local edge this test just created
+                // created_at (2010) predates the local edge this test just created
                 // (real "now"), so the LWW comparison reads this as "this device
                 // moved it".
                 "GET" => (
                     200,
                     format!(
-                        r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{stale_parent}","modified_at":"2010-01-01T00:00:00Z"}}]}}]"#
+                        r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{stale_parent}","created_at":"2010-01-01T00:00:00Z"}}]}}]"#
                     ),
                 ),
                 "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, synced_at + 1)),
@@ -3349,7 +3354,7 @@ mod tests {
             "GET" => (
                 200,
                 format!(
-                    r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{cloud_p1}","modified_at":"2020-01-01T00:00:00Z"}}]}}]"#
+                    r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{cloud_p1}","created_at":"2020-01-01T00:00:00Z"}}]}}]"#
                 ),
             ),
             "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, synced_at + 1)),
@@ -3484,7 +3489,7 @@ mod tests {
             // offline move.
             "GET" if path.starts_with("/rest/v1/relationships") => (
                 200,
-                format!(r#"[{{"in_node":"{cloud_p1}","modified_at":"2010-01-01T00:00:00Z"}}]"#),
+                format!(r#"[{{"in_node":"{cloud_p1}","created_at":"2010-01-01T00:00:00Z"}}]"#),
             ),
             "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, p2_synced_at + 1)),
             _ => (500, format!("unexpected {method} {path}")),
@@ -3522,9 +3527,15 @@ mod tests {
         );
         assert!(
             requests.iter().any(|(method, path, _)| method == "DELETE"
-                && path.contains(&format!("id=eq.{p1_edge}"))),
-            "has_child(P1 -> X) is retired even though X itself was never edited \
-             and never entered the unsynced set: {requests:?}"
+                && path.contains(&format!("id=eq.{p1_edge}"))
+                // The delete is a genuine compare-and-delete, not a bare
+                // delete-by-id: it must carry the exact created_at the probe
+                // read, so a race that changes the row between probe and delete
+                // (nodespace-sync#484's TOCTOU fix) causes 0 rows to match
+                // instead of deleting whatever now sits at that id.
+                && path.contains("created_at=eq.2010-01-01T00%3A00%3A00%2B00%3A00")),
+            "the stale-edge delete is guarded on the created_at value the probe \
+             actually read: {requests:?}"
         );
     }
 
@@ -3602,7 +3613,7 @@ mod tests {
             // real evidence the peer's move is the newer write.
             "GET" if path.starts_with("/rest/v1/relationships") => (
                 200,
-                format!(r#"[{{"in_node":"{cloud_p3}","modified_at":"2099-01-01T00:00:00Z"}}]"#),
+                format!(r#"[{{"in_node":"{cloud_p3}","created_at":"2099-01-01T00:00:00Z"}}]"#),
             ),
             "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, p2_synced_at + 1)),
             _ => (500, format!("unexpected {method} {path}")),
@@ -3642,6 +3653,127 @@ mod tests {
             "this device's stale has_child(P2 -> X) belief must not be pushed \
              when the cloud already holds real evidence of a newer peer move: \
              {requests:?}"
+        );
+    }
+
+    /// TOCTOU guard: `plan_edge_write` decides to retire the stale P1 edge from a
+    /// `parent_edges` snapshot, but between that read and the DELETE actually
+    /// firing, something changes the row (a peer touched it, or it's already
+    /// gone) — modeled here by the mocked DELETE returning 0 affected rows
+    /// (`[]`) even though the id matches. The conditional delete
+    /// (`created_at=eq.<snapshot value>`) must be what the sweep actually sends,
+    /// and a 0-row response must be handled as a declined delete, not an error —
+    /// the sweep still completes the pass (P2's edit still lands, the new edge
+    /// still gets written) and simply leaves the stale edge for the next pass
+    /// rather than deleting whatever now sits at that id on stale evidence.
+    #[tokio::test]
+    async fn push_sweep_stale_edge_delete_guard_declines_on_a_raced_row() {
+        use nodespace_core::{InsertPosition, Node, NodeUpdate, SqliteStore};
+        use nodespace_sync::push::supabase::edge_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        ns.set_sync_enabled(true).await.unwrap();
+        let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
+
+        let p1 = ns.create_node(text("P1")).await.unwrap();
+        let p2 = ns.create_node(text("P2")).await.unwrap();
+        let x = ns.create_node(text("X")).await.unwrap();
+        ns.create_parent_edge(&x, &p1, InsertPosition::End)
+            .await
+            .unwrap();
+        ns.move_node_unchecked(&x, Some(&p2), InsertPosition::End)
+            .await
+            .unwrap();
+
+        let p2_before = ns.get_node(&p2).await.unwrap().unwrap();
+        ns.update_node(
+            &p2,
+            p2_before.version,
+            NodeUpdate {
+                content: Some("P2, edited offline".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let p2_synced_at = p2_before.version as u64;
+
+        let cloud_p1 = p1.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            // The guard fires: 0 rows matched (as if the row's created_at moved,
+            // or it was already deleted, since the probe read it).
+            "DELETE" if path.starts_with("/rest/v1/relationships") => (200, "[]".to_string()),
+            "GET" if path.starts_with("/rest/v1/nodes") => (
+                200,
+                format!(
+                    r#"[{{"version":{p2_synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}}]"#
+                ),
+            ),
+            "GET" if path.starts_with("/rest/v1/relationships") => (
+                200,
+                format!(r#"[{{"in_node":"{cloud_p1}","created_at":"2010-01-01T00:00:00Z"}}]"#),
+            ),
+            "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, p2_synced_at + 1)),
+            _ => (500, format!("unexpected {method} {path}")),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&p1, 99);
+            st.mark_synced(&x, 99);
+            st.mark_synced(&p2, p2_synced_at);
+            st.save().unwrap();
+        }
+
+        // Must complete without erroring — a declined delete is not a sweep failure.
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let p1_edge = edge_id(&p1, &x, "has_child");
+        let delete_req = requests
+            .iter()
+            .find(|(method, path, _)| {
+                method == "DELETE" && path.contains(&format!("id=eq.{p1_edge}"))
+            })
+            .unwrap_or_else(|| panic!("the sweep still attempts the delete: {requests:?}"));
+        assert!(
+            delete_req.1.contains("created_at=eq."),
+            "the attempted delete still carries the compare-and-delete guard: {delete_req:?}"
+        );
+        // The rest of the pass is unaffected by the declined delete: P2's content
+        // still lands and the new P2->X edge is still written.
+        assert!(
+            requests.iter().any(|(method, path, _)| method == "PATCH"
+                && path.contains(&format!("version=eq.{p2_synced_at}"))),
+            "P2's offline edit still lands despite the declined stale-edge delete: {requests:?}"
+        );
+        let p2_edge = edge_id(&p2, &x, "has_child");
+        assert!(
+            requests.iter().any(|(method, path, body)| method == "POST"
+                && path.starts_with("/rest/v1/relationships")
+                && body.contains(&p2_edge)),
+            "the new has_child(P2 -> X) edge is still written despite the declined \
+             stale-edge delete: {requests:?}"
         );
     }
 

@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info, warn};
 
 use crate::push::postgrest::{
-    InsertNodeOutcome, PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION,
+    InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION,
 };
 use crate::push::supabase::{edge_id, local_parent_edge_wins};
 
@@ -123,15 +123,19 @@ pub async fn push_node(
 ///
 /// `retire_stale_parents` gates the backstop that closes that gap: for each
 /// child, additionally list every OTHER live `has_child` edge the cloud holds
-/// into it and retire (delete) any whose own `modified_at` this child's LOCAL
-/// parent edge strictly postdates ([`local_parent_edge_wins`]) — the same
-/// evidence-or-decline rule the connect-heal reconcile uses for a node that DID
-/// get edited, so a peer's own concurrent, not-yet-pulled move is never silently
-/// reverted. Pass `true` for the connect-heal sweep, where stale cloud edges are
-/// the whole point of this function existing. Pass `false` for the Core→Pro
-/// migration (`crate::migration::plan`): a first-ever sync into a fresh tenant
-/// can never have a pre-existing edge to retire, so the extra per-child probe
-/// would only slow down a bulk one-time push for no benefit.
+/// into it (via [`PostgrestWriter::parent_edges`]) and retire (delete) any whose
+/// own `created_at` this child's LOCAL parent edge's `modified_at` strictly
+/// postdates ([`local_parent_edge_wins`]) — the same evidence-or-decline rule
+/// the connect-heal reconcile uses for a node that DID get edited, so a peer's
+/// own concurrent, not-yet-pulled move is never silently reverted. See
+/// `PostgrestWriter::parent_edges`'s doc comment for why the cloud side reads
+/// `created_at`, not `modified_at` — the `relationships` table has no
+/// `modified_at` column at all. Pass `true` for the connect-heal sweep, where
+/// stale cloud edges are the whole point of this function existing. Pass
+/// `false` for the Core→Pro migration (`crate::migration::plan`): a first-ever
+/// sync into a fresh tenant can never have a pre-existing edge to retire, so the
+/// extra per-child probe would only slow down a bulk one-time push for no
+/// benefit.
 pub async fn push_children_edges(
     ns: &NodeService,
     writer: &PostgrestWriter,
@@ -192,19 +196,47 @@ pub async fn push_children_edges(
             }
         }
 
-        if let EdgeWritePlan::WriteAndRetire(stale_parents) = plan {
-            for stale_parent in stale_parents {
-                let stale_id = edge_id(&stale_parent, &child.id, "has_child");
-                match writer.delete_relationship(jwt, &stale_id).await {
-                    Ok(_) => info!(
+        if let EdgeWritePlan::WriteAndRetire(stale_edges) = plan {
+            for stale_edge in stale_edges {
+                let stale_id = edge_id(&stale_edge.in_node, &child.id, "has_child");
+                // `plan_edge_write` only ever puts an edge in `WriteAndRetire` after
+                // `local_parent_edge_wins` compared it against a `Some` value (the
+                // function declines on `None` for either side) — so `created_at` is
+                // always present here. The `None` arm is unreachable in practice,
+                // but a warn-and-skip costs nothing and keeps this free of a panic
+                // on a future refactor that loosens that invariant.
+                let Some(created_at) = stale_edge.created_at else {
+                    warn!(
+                        child = %child.id,
+                        stale_parent = %stale_edge.in_node,
+                        "push sweep: stale has_child edge had no created_at evidence at decision time — skipping the delete rather than firing unconditionally"
+                    );
+                    continue;
+                };
+                match writer
+                    .delete_relationship_if_created_at(jwt, &stale_id, created_at)
+                    .await
+                {
+                    Ok(WriteOutcome::Applied { .. }) => info!(
                         parent = %parent_id,
                         child = %child.id,
-                        stale_parent = %stale_parent,
+                        stale_parent = %stale_edge.in_node,
                         "push sweep: retired a stale has_child edge left by an untracked offline move"
+                    ),
+                    // The guard caught a race (the row's created_at moved, or the
+                    // row is already gone) since `plan_edge_write`'s snapshot —
+                    // safe to leave alone: either it was already retired by
+                    // whatever changed it, or it is no longer the stale edge this
+                    // decision was made about.
+                    Ok(WriteOutcome::NotApplied) => debug!(
+                        parent = %parent_id,
+                        child = %child.id,
+                        stale_parent = %stale_edge.in_node,
+                        "push sweep: stale has_child edge changed or vanished since the probe — delete guard declined, leaving it for next pass"
                     ),
                     Err(e) => warn!(
                         child = %child.id,
-                        stale_parent = %stale_parent,
+                        stale_parent = %stale_edge.in_node,
                         error = %e,
                         "push sweep: stale has_child edge delete errored — will retry next pass"
                     ),
@@ -224,8 +256,10 @@ enum EdgeWritePlan {
     /// A divergence was found and this device's local parent edge is evidence
     /// (per [`local_parent_edge_wins`]) that its move is the newer structural
     /// write for every stale cloud edge found. Write the new edge, then retire
-    /// each of these stale `in_node`s.
-    WriteAndRetire(Vec<String>),
+    /// each of these stale edges — carried whole (not just `in_node`) so the
+    /// retire step can guard its DELETE on the same `created_at` this decision
+    /// was made from.
+    WriteAndRetire(Vec<ParentEdge>),
     /// A divergence was found and at least one stale cloud edge is NOT one this
     /// device has evidence to override (a tie, missing evidence, or the cloud
     /// edge is strictly newer — likely a peer's own, not-yet-pulled move). Do
@@ -272,15 +306,25 @@ async fn plan_edge_write(
             return EdgeWritePlan::Write;
         }
     };
-    let mut stale_parents = Vec::with_capacity(stale.len());
+    let mut stale_edges = Vec::with_capacity(stale.len());
     for edge in stale {
+        // Compares local `modified_at` (the LOCAL edge's last touch — reparent OR
+        // a same-parent reorder, see `NodeService::get_parent_edge_modified_at`'s
+        // doc comment) against cloud `created_at` (when this cloud row was last
+        // (re)created — immune to a cloud-side reorder, see
+        // `CloudNodeProbe::parent_edge_created_at`'s doc comment). The two axes
+        // aren't perfectly symmetric — a local reorder can inflate the local side
+        // without a real reparent — but this is the same bounded, already-accepted
+        // residual risk `local_parent_edge_wins` carries wherever it is used
+        // (nodespace-sync#483), not a new one this comparison introduces.
+        //
         // Declines on a tie or missing evidence, same as the reconcile path — see
         // `local_parent_edge_wins`'s doc comment for why guessing local is the
         // unsafe direction. ANY declined edge aborts the whole write for this
         // child (not just that one edge): the cloud edge may be a peer's
         // genuinely newer move, and writing our own belief alongside it would
         // itself be a fresh duplicate, not a fix.
-        if !local_parent_edge_wins(local_edge_modified_at, edge.modified_at) {
+        if !local_parent_edge_wins(local_edge_modified_at, edge.created_at) {
             debug!(
                 parent = %parent_id,
                 child = %child_id,
@@ -289,9 +333,9 @@ async fn plan_edge_write(
             );
             return EdgeWritePlan::Skip;
         }
-        stale_parents.push(edge.in_node);
+        stale_edges.push(edge);
     }
-    EdgeWritePlan::WriteAndRetire(stale_parents)
+    EdgeWritePlan::WriteAndRetire(stale_edges)
 }
 
 #[cfg(test)]
