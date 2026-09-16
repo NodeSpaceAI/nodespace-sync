@@ -2865,8 +2865,8 @@ mod tests {
                 .starts_with("/rest/v1/relationships")
                 && p.contains(&stale_edge)
                 // The delete is a genuine compare-and-delete guarded on the
-                // edge's own sync_seq (nodespace-sync#484's TOCTOU fix), not a
-                // bare delete-by-id — see `repush_parent_move`'s doc comment for
+                // edge's own sync_seq (the repush_parent_move TOCTOU fix), not
+                // a bare delete-by-id — see `repush_parent_move`'s doc comment for
                 // why `created_at` is the wrong guard key here.
                 && p.contains("sync_seq=eq.42")),
             "the stale-edge delete is guarded on the sync_seq value the probe \
@@ -2880,8 +2880,8 @@ mod tests {
         );
     }
 
-    /// nodespace-sync#484 finding 3: `repush_parent_move` used to be a bare,
-    /// unconditional `delete_relationship(id)` with no guard at all — reachable
+    /// `repush_parent_move` used to be a bare, unconditional
+    /// `delete_relationship(id)` with no guard at all — reachable
     /// from this exact live-push structural-win path. Without a `sync_seq`
     /// snapshot to guard the delete with (modeled here by the probe's parent
     /// edge carrying no `sync_seq` at all — a defensive/parse-failure case, see
@@ -2946,8 +2946,8 @@ mod tests {
         );
     }
 
-    /// TOCTOU guard on `repush_parent_move` itself (nodespace-sync#484 finding
-    /// 1/3): the DELETE is a genuine compare-and-delete on `sync_seq`, so a race
+    /// TOCTOU guard on `repush_parent_move` itself: the DELETE is a genuine
+    /// compare-and-delete on `sync_seq`, so a race
     /// between the probe that read `old_parent` and this DELETE's HTTP call —
     /// modeled here by the mocked DELETE returning 0 affected rows, as if a peer
     /// had just re-affirmed the same edge (an ordinary UPSERT that bumps

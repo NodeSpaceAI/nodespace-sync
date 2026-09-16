@@ -3220,8 +3220,8 @@ mod tests {
                 // still under the parent it was synced beneath. The cloud edge's own
                 // created_at (2010) predates the local edge this test just created
                 // (real "now"), so the LWW comparison reads this as "this device
-                // moved it". sync_seq guards the stale-edge delete below
-                // (nodespace-sync#484's TOCTOU fix).
+                // moved it". sync_seq guards the stale-edge delete below (the
+                // repush_parent_move TOCTOU fix).
                 "GET" => (
                     200,
                     format!(
@@ -3359,8 +3359,8 @@ mod tests {
             }
             // Step 3: the probe reports version == base, parent P1, an edge
             // timestamp from well before B's offline move, and its sync_seq
-            // (needed to guard the stale-edge delete below,
-            // nodespace-sync#484's TOCTOU fix).
+            // (needed to guard the stale-edge delete below, the
+            // repush_parent_move TOCTOU fix).
             "GET" => (
                 200,
                 format!(
@@ -3406,7 +3406,7 @@ mod tests {
         assert!(
             requests.iter().any(|(method, path, _)| method == "DELETE"
                 && path.contains(&format!("id=eq.{p1_edge}"))
-                // Guarded on sync_seq (nodespace-sync#484 finding 3): this
+                // Guarded on sync_seq: this
                 // reconcile branch's delete used to be a bare, unconditional
                 // `delete_relationship(id)` with no compare-and-delete guard at
                 // all — see `repush_parent_move`'s doc comment.
@@ -3550,7 +3550,7 @@ mod tests {
                 // The delete is a genuine compare-and-delete, not a bare
                 // delete-by-id: it must carry the exact sync_seq the probe
                 // read, so a race that changes the row between probe and delete
-                // (nodespace-sync#484's TOCTOU fix) causes 0 rows to match
+                // (the repush_parent_move TOCTOU fix) causes 0 rows to match
                 // instead of deleting whatever now sits at that id. sync_seq
                 // (not created_at) is the guard key because an ordinary UPSERT
                 // re-affirmation of the SAME edge bumps sync_seq without
@@ -3563,27 +3563,24 @@ mod tests {
         );
     }
 
-    /// Adversarial counterpart to the repro above: the cloud's edge for X is NOT
-    /// stale — a peer moved X to P3 more recently than this device's own local
-    /// move to P2, and this device just hasn't pulled that yet. The backstop must
-    /// decline to RETIRE P3's edge (evidence-based per `local_parent_edge_wins`)
-    /// rather than silently reverting a peer's real, newer move — the exact
-    /// data-loss shape a same-side-always-wins backstop would produce.
-    ///
-    /// It must still WRITE this device's own P2 belief (nodespace-sync#484
-    /// finding 2): an earlier version additionally suppressed the write itself
-    /// whenever any stale edge was declined, which converges cleanly here (a
-    /// single-pass snapshot) but does not in general — two devices each moving
-    /// the same child to a different new parent compare the SAME fixed
-    /// timestamps on every subsequent sweep, so whichever reconnects second can
-    /// decline identically forever and this child's cloud edge is never
-    /// repaired from that device again. Writing X's P2 edge regardless leaves a
-    /// second, visible, retirable edge next to P3's — worse than a clean
-    /// decline in this single-pass test, but recoverable, unlike a permanently
-    /// stuck non-repair.
+    /// Adversarial counterpart to the repro above: the cloud holds TWO other
+    /// edges for X — P1's, unambiguously old, and P3's, strictly newer than this
+    /// device's own local move to P2 (a peer moved X to P3 more recently, and
+    /// this device just hasn't pulled that yet). The backstop must:
+    /// - decline to RETIRE P3's edge (evidence-based per `local_parent_edge_wins`)
+    ///   rather than silently reverting a peer's real, newer move — the exact
+    ///   data-loss shape a same-side-always-wins backstop would produce;
+    /// - decline to WRITE this device's own P2 belief at all, because P3's edge
+    ///   being undecidable means the cloud may already have a genuinely current
+    ///   parent for X — writing P2 alongside it would leave X under two live
+    ///   cloud parents with no guaranteed later pass to clean that up (this
+    ///   backstop only ever runs opportunistically, never as a periodic
+    ///   full-tree sweep);
+    /// - but STILL retire P1's edge: one stale edge being undecidable must not
+    ///   stop a DIFFERENT, unambiguously-stale edge in the same batch from being
+    ///   cleaned up (the actual bug this backstop's per-edge decision fixes).
     #[tokio::test]
-    async fn push_sweep_backstop_declines_the_retire_but_still_writes_when_the_cloud_edge_is_newer()
-    {
+    async fn push_sweep_backstop_declines_the_write_but_still_retires_an_unambiguous_stale_edge() {
         use nodespace_core::{InsertPosition, Node, NodeUpdate, SqliteStore};
         use nodespace_sync::push::supabase::edge_id;
 
@@ -3603,6 +3600,10 @@ mod tests {
         ns.set_sync_enabled(true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
+        let p1 = ns
+            .create_node(text("P1 (unambiguously stale)"))
+            .await
+            .unwrap();
         let p2 = ns.create_node(text("P2")).await.unwrap();
         let p3 = ns
             .create_node(text("P3 (peer's newer move)"))
@@ -3627,15 +3628,20 @@ mod tests {
         .unwrap();
         let p2_synced_at = p2_before.version as u64;
 
-        // The cloud already holds X under P3, with an edge timestamp strictly
-        // newer than this device's own P2 move — real evidence a peer moved it
-        // more recently.
+        // The cloud holds X under BOTH P1 (an old edge, well before this
+        // device's local move — unambiguous evidence to retire) and P3 (an edge
+        // timestamped in the far future relative to X's local edge, created
+        // "now" by `create_parent_edge` above — unambiguous real evidence the
+        // peer's move to P3 is the newer write).
+        let cloud_p1 = p1.clone();
         let cloud_p3 = p3.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
             "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            // Only P1's edge is ever expected to be deleted (asserted below) —
+            // any DELETE that reaches here is the guarded compare-and-delete.
             "DELETE" if path.starts_with("/rest/v1/relationships") => {
                 (200, r#"[{"id":"deleted"}]"#.to_string())
             }
@@ -3645,13 +3651,11 @@ mod tests {
                     r#"[{{"version":{p2_synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}}]"#
                 ),
             ),
-            // P3's edge is timestamped in the far future relative to X's local
-            // edge (created "now" by `create_parent_edge` above) — unambiguous
-            // real evidence the peer's move is the newer write.
             "GET" if path.starts_with("/rest/v1/relationships") => (
                 200,
                 format!(
-                    r#"[{{"in_node":"{cloud_p3}","created_at":"2099-01-01T00:00:00Z","sync_seq":99}}]"#
+                    r#"[{{"in_node":"{cloud_p1}","created_at":"2010-01-01T00:00:00Z","sync_seq":2}},
+                        {{"in_node":"{cloud_p3}","created_at":"2099-01-01T00:00:00Z","sync_seq":99}}]"#
                 ),
             ),
             "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, p2_synced_at + 1)),
@@ -3662,6 +3666,7 @@ mod tests {
             scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
         {
             let mut st = sync_state.lock().await;
+            st.mark_synced(&p1, 99);
             st.mark_synced(&p3, 99);
             st.mark_synced(&x, 99);
             st.mark_synced(&p2, p2_synced_at);
@@ -3680,21 +3685,28 @@ mod tests {
             "P3's genuinely newer has_child(P3 -> X) edge must NOT be deleted just \
              because this device's local view still shows X under P2: {requests:?}"
         );
-        // This device's own (possibly-stale) belief IS still written
-        // (nodespace-sync#484 finding 2): declining to RETIRE P3's edge must not
-        // also mean declining to WRITE this device's own edge, or a device stuck
-        // on the losing side of a genuine concurrent divergence never gets
-        // another chance to converge. The idempotent UPSERT (merge-duplicates)
-        // means this is additive — it leaves a second, visible, retirable edge
-        // next to P3's rather than destroying anything.
+        // This device's own (possibly-stale) belief is NOT written while P3's
+        // edge remains undecidable: writing P2 alongside a possibly-current peer
+        // edge would leave X under two live cloud parents that this
+        // opportunistic (non-periodic) backstop has no guaranteed way to ever
+        // revisit and clean up.
         let p2_edge = edge_id(&p2, &x, "has_child");
         assert!(
-            requests.iter().any(|(method, path, body)| method == "POST"
+            !requests.iter().any(|(method, path, body)| method == "POST"
                 && path.starts_with("/rest/v1/relationships")
                 && body.contains(&p2_edge)),
-            "this device's has_child(P2 -> X) belief is still pushed even though \
-             the cloud already holds real evidence of a newer peer move — only \
-             the RETIRE of P3's edge is declined, not this write: {requests:?}"
+            "this device's has_child(P2 -> X) belief must NOT be pushed while the \
+             cloud holds an undecidable (possibly newer) peer edge for X: {requests:?}"
+        );
+        // But P1's edge — unambiguously stale, and judged independently of P3's
+        // — IS still retired, guarded on the sync_seq the probe actually read.
+        let p1_edge = edge_id(&p1, &x, "has_child");
+        assert!(
+            requests.iter().any(|(method, path, _)| method == "DELETE"
+                && path.contains(&format!("id=eq.{p1_edge}"))
+                && path.contains("sync_seq=eq.2")),
+            "P1's unambiguously-stale has_child(P1 -> X) edge is retired even \
+             though P3's edge in the same batch was declined: {requests:?}"
         );
     }
 
@@ -3962,7 +3974,7 @@ mod tests {
             "DELETE" if path.starts_with("/rest/v1/relationships") => {
                 (200, r#"[{"id":"deleted"}]"#.to_string())
             }
-            // sync_seq guards the stale-edge delete below (nodespace-sync#484's
+            // sync_seq guards the stale-edge delete below (the repush_parent_move
             // TOCTOU fix) — without a value here the delete is declined outright.
             "GET" => (
                 200,
