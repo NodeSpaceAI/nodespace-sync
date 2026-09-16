@@ -137,22 +137,15 @@ pub async fn push_node(
 /// extra per-child probe would only slow down a bulk one-time push for no
 /// benefit.
 ///
-/// This device's own edge is ALWAYS written when the backstop runs, even when
-/// some (or all) of the other stale edges found for this child are declined —
-/// only the *retire* decision is per-edge (nodespace-sync#484 finding 2). An
-/// earlier version aborted the ENTIRE write for a child on the first declined
-/// stale edge, which is not merely slower to converge: with two devices each
-/// independently moving the same child to a different new parent, whichever
-/// reconnects second compares the SAME fixed local/cloud timestamps on every
-/// subsequent sweep and can decline identically forever, permanently freezing
-/// that child's cloud edge at whichever device happened to land first — with
-/// nothing ever nudging it out, since a move never bumps `nodes.version` and
-/// this backstop is the only path that ever revisits the child. Writing our
-/// own belief regardless can, at worst, leave a second live edge next to one
-/// this device declined to retire — the same visible, retirable duplicate a
-/// declined delete already risks, and the safe failure mode per
-/// `local_parent_edge_wins`'s doc comment; it never destroys the edge that was
-/// left alone.
+/// Each of the child's OTHER stale cloud edges is judged independently
+/// ([`plan_edge_write`]): one being undecidable does not stop a DIFFERENT,
+/// unambiguously-stale edge from being retired. Whether THIS device's own edge
+/// gets written, though, still depends on every stale edge clearing — see
+/// [`EdgeWritePlan::RetireOnly`] for why writing alongside an undecidable one is
+/// the wrong call here specifically (unlike the live push/connect-heal path,
+/// this backstop only ever runs opportunistically as a side effect of sweeping
+/// some OTHER child's parent, not on a periodic full-tree pass, so there is no
+/// guaranteed later pass to clean up a duplicate it created).
 pub async fn push_children_edges(
     ns: &NodeService,
     writer: &PostgrestWriter,
@@ -172,104 +165,122 @@ pub async fn push_children_edges(
             continue;
         }
 
-        // Decide BEFORE writing anything which of the child's OTHER cloud edges
-        // (if any) this device has evidence to retire — see `plan_edge_write`.
-        // The write below always happens regardless of what this decides.
+        // Decide BEFORE writing anything: whether to write this device's own
+        // edge at all, and which of the child's OTHER cloud edges (if any) this
+        // device has evidence to retire regardless — see `plan_edge_write`.
         let plan = if retire_stale_parents {
             plan_edge_write(ns, writer, jwt, parent_id, &child.id).await
         } else {
             EdgeWritePlan::Write
         };
+        let (should_write, stale_edges) = match plan {
+            EdgeWritePlan::Write => (true, Vec::new()),
+            EdgeWritePlan::WriteAndRetire(stale) => (true, stale),
+            EdgeWritePlan::RetireOnly(stale) => (false, stale),
+        };
 
-        // Carry a sibling `order` so the receiver places the children in the
-        // sender's order instead of appending at the end (mirroring the live
-        // path's edge row). `get_children` returns children sorted by their
-        // local fractional order; the exact float values live on the local edge
-        // rows (not reachable through `NodeService`), so project the sorted
-        // POSITION as a 1-based sequence — the receiver only sorts by the
-        // value, so the ordering round-trips exactly, and later live reorders
-        // carry their real fractional values which interleave correctly.
-        let edge = json!({
-            "id": edge_id(parent_id, &child.id, "has_child"),
-            "in_node": parent_id,
-            "out_node": child.id,
-            "relationship_type": "has_child",
-            "properties": { "order": (position + 1) as f64 },
-        });
-        match writer.insert_relationship(jwt, &edge).await? {
-            WriteOutcome::Applied { .. } => pushed += 1,
-            WriteOutcome::NotApplied => {
-                warn!(parent = %parent_id, child = %child.id, "migration: edge insert RLS-rejected");
-                // Nothing landed under this parent — retiring the child's OTHER
-                // cloud edge(s) now would leave it parentless in the cloud, so skip
-                // the backstop for this child entirely.
-                continue;
+        if should_write {
+            // Carry a sibling `order` so the receiver places the children in the
+            // sender's order instead of appending at the end (mirroring the live
+            // path's edge row). `get_children` returns children sorted by their
+            // local fractional order; the exact float values live on the local
+            // edge rows (not reachable through `NodeService`), so project the
+            // sorted POSITION as a 1-based sequence — the receiver only sorts by
+            // the value, so the ordering round-trips exactly, and later live
+            // reorders carry their real fractional values which interleave
+            // correctly.
+            let edge = json!({
+                "id": edge_id(parent_id, &child.id, "has_child"),
+                "in_node": parent_id,
+                "out_node": child.id,
+                "relationship_type": "has_child",
+                "properties": { "order": (position + 1) as f64 },
+            });
+            match writer.insert_relationship(jwt, &edge).await? {
+                WriteOutcome::Applied { .. } => pushed += 1,
+                WriteOutcome::NotApplied => {
+                    warn!(parent = %parent_id, child = %child.id, "migration: edge insert RLS-rejected");
+                    // Nothing landed under this parent — retiring the child's
+                    // OTHER cloud edge(s) now would leave it parentless in the
+                    // cloud, so skip the backstop for this child entirely.
+                    continue;
+                }
             }
         }
+        // A `RetireOnly` plan means the child already has a live cloud parent
+        // (the undecidable edge this device declined to touch), so retiring the
+        // OTHER, unambiguously-stale edges here — with no insert above at all —
+        // cannot leave it parentless.
 
-        if let EdgeWritePlan::WriteAndRetire(stale_edges) = plan {
-            for stale_edge in stale_edges {
-                let stale_id = edge_id(&stale_edge.in_node, &child.id, "has_child");
-                // Guarded on `sync_seq`, not `created_at`: an ordinary UPSERT
-                // re-affirming this SAME edge (a peer's legitimate re-push)
-                // bumps `sync_seq` without touching `created_at`, so a
-                // `created_at` guard would still match and delete a peer's
-                // just-reconfirmed edge out from under it. `ParentEdge::sync_seq`
-                // is always present here (the parser drops any row missing one —
-                // see `parse_parent_edges_response`), so there is no `None` arm
-                // to handle.
-                match writer
-                    .delete_relationship_if_sync_seq(jwt, &stale_id, stale_edge.sync_seq)
-                    .await
-                {
-                    Ok(WriteOutcome::Applied { .. }) => info!(
-                        parent = %parent_id,
-                        child = %child.id,
-                        stale_parent = %stale_edge.in_node,
-                        "push sweep: retired a stale has_child edge left by an untracked offline move"
-                    ),
-                    // The guard caught a race (the row's sync_seq moved — most
-                    // likely a peer re-affirming or itself retiring it — or the
-                    // row is already gone) since `plan_edge_write`'s snapshot —
-                    // safe to leave alone: either it was already retired by
-                    // whatever changed it, or it is no longer the stale edge this
-                    // decision was made about.
-                    Ok(WriteOutcome::NotApplied) => debug!(
-                        parent = %parent_id,
-                        child = %child.id,
-                        stale_parent = %stale_edge.in_node,
-                        "push sweep: stale has_child edge changed or vanished since the probe — delete guard declined, leaving it for next pass"
-                    ),
-                    Err(e) => warn!(
-                        child = %child.id,
-                        stale_parent = %stale_edge.in_node,
-                        error = %e,
-                        "push sweep: stale has_child edge delete errored — will retry next pass"
-                    ),
-                }
+        for stale_edge in stale_edges {
+            let stale_id = edge_id(&stale_edge.in_node, &child.id, "has_child");
+            // Guarded on `sync_seq`, not `created_at`: an ordinary UPSERT
+            // re-affirming this SAME edge (a peer's legitimate re-push)
+            // bumps `sync_seq` without touching `created_at`, so a
+            // `created_at` guard would still match and delete a peer's
+            // just-reconfirmed edge out from under it. `ParentEdge::sync_seq`
+            // is always present here (the parser drops any row missing one —
+            // see `parse_parent_edges_response`), so there is no `None` arm
+            // to handle.
+            match writer
+                .delete_relationship_if_sync_seq(jwt, &stale_id, stale_edge.sync_seq)
+                .await
+            {
+                Ok(WriteOutcome::Applied { .. }) => info!(
+                    parent = %parent_id,
+                    child = %child.id,
+                    stale_parent = %stale_edge.in_node,
+                    "push sweep: retired a stale has_child edge left by an untracked offline move"
+                ),
+                // The guard caught a race (the row's sync_seq moved — most
+                // likely a peer re-affirming or itself retiring it — or the
+                // row is already gone) since `plan_edge_write`'s snapshot —
+                // safe to leave alone: either it was already retired by
+                // whatever changed it, or it is no longer the stale edge this
+                // decision was made about.
+                Ok(WriteOutcome::NotApplied) => debug!(
+                    parent = %parent_id,
+                    child = %child.id,
+                    stale_parent = %stale_edge.in_node,
+                    "push sweep: stale has_child edge changed or vanished since the probe — delete guard declined, leaving it for next pass"
+                ),
+                Err(e) => warn!(
+                    child = %child.id,
+                    stale_parent = %stale_edge.in_node,
+                    error = %e,
+                    "push sweep: stale has_child edge delete errored — will retry next pass"
+                ),
             }
         }
     }
     Ok(pushed)
 }
 
-/// What `push_children_edges` should do about one child's OTHER cloud edges,
-/// decided by [`plan_edge_write`] before anything is written. The child's own
-/// edge to `parent_id` is always written regardless of this — see
-/// [`push_children_edges`]'s doc comment (nodespace-sync#484 finding 2).
+/// What `push_children_edges` should do for one child, decided by
+/// [`plan_edge_write`] before anything is written.
 enum EdgeWritePlan {
-    /// No divergence found (or the backstop is disabled) — nothing to retire.
+    /// No divergence found (or the backstop is disabled) — write this device's
+    /// own edge, nothing to retire.
     Write,
-    /// A divergence was found. Carries every stale cloud edge this device has
-    /// evidence (per [`local_parent_edge_wins`]) is superseded by its own local
-    /// move — possibly a STRICT SUBSET of what was found, since each stale edge
-    /// is judged independently and a declined one is simply left out rather than
-    /// aborting the whole decision. Carried whole (not just `in_node`) so the
+    /// Every stale cloud edge found has evidence (per [`local_parent_edge_wins`])
+    /// that this device's local move supersedes it. Write this device's own
+    /// edge AND retire all of them — carried whole (not just `in_node`) so the
     /// retire step can guard its DELETE on the same `sync_seq` this decision was
-    /// made from. Empty is equivalent to `Write` (nothing to retire) but is
-    /// still produced by this variant when the probe found edges yet evidence
-    /// couldn't clear any of them.
+    /// made from. Never empty: this variant is only produced when the stale set
+    /// was non-empty and every edge in it cleared.
     WriteAndRetire(Vec<ParentEdge>),
+    /// At least one stale cloud edge is undecidable (a tie, missing evidence, or
+    /// the cloud edge is strictly newer — likely a peer's own, not-yet-pulled
+    /// move). Do NOT write this device's own edge this pass: the undecidable
+    /// edge may be a peer's genuinely current parent, and writing our own belief
+    /// alongside it would leave the child under two live cloud parents at once
+    /// with no guarantee this backstop — which only ever runs opportunistically,
+    /// never on a periodic full-tree sweep — revisits the child again to clean
+    /// that up. Still carries (and `push_children_edges` still retires) every
+    /// OTHER stale edge that DOES have clear evidence: declining on one
+    /// undecidable edge is no reason to also leave a genuinely-stale, unrelated
+    /// edge in place. May be empty when every stale edge found was undecidable.
+    RetireOnly(Vec<ParentEdge>),
 }
 
 /// The edge-delete backstop's decision step for one child of `parent_id`. See
@@ -309,7 +320,8 @@ async fn plan_edge_write(
             return EdgeWritePlan::Write;
         }
     };
-    let mut stale_edges = Vec::with_capacity(stale.len());
+    let mut retire = Vec::with_capacity(stale.len());
+    let mut undecidable = false;
     for edge in stale {
         // Compares local `modified_at` (the LOCAL edge's last touch — reparent OR
         // a same-parent reorder, see `NodeService::get_parent_edge_modified_at`'s
@@ -318,32 +330,32 @@ async fn plan_edge_write(
         // `CloudNodeProbe::parent_edge_created_at`'s doc comment). The two axes
         // aren't perfectly symmetric — a local reorder can inflate the local side
         // without a real reparent — but this is the same bounded, already-accepted
-        // residual risk `local_parent_edge_wins` carries wherever it is used
-        // (nodespace-sync#483), not a new one this comparison introduces.
+        // residual risk `local_parent_edge_wins` carries wherever it is used, not
+        // a new one this comparison introduces.
         //
         // Declines on a tie or missing evidence, same as the reconcile path — see
         // `local_parent_edge_wins`'s doc comment for why guessing local is the
-        // unsafe direction. A declined edge is left OUT of the retire set but
-        // does NOT abort the child's write: two devices independently moving the
-        // same child to different new parents compare the same fixed
-        // local/cloud timestamps on every sweep, so aborting the whole write
-        // here would make whichever device reconnects second decline
-        // identically forever — a permanent, not merely delayed, non-repair
-        // (nodespace-sync#484 finding 2). Writing our own edge regardless
-        // converges to a visible, retirable duplicate instead — the same safe
-        // failure mode `local_parent_edge_wins` already accepts elsewhere.
+        // unsafe direction. A declined edge is left OUT of the retire set, and
+        // ALSO marks the whole decision undecidable (see `EdgeWritePlan::RetireOnly`)
+        // — but a declined edge does NOT stop some OTHER, unambiguously-stale
+        // edge found in the same batch from being retired.
         if local_parent_edge_wins(local_edge_modified_at, edge.created_at) {
-            stale_edges.push(edge);
+            retire.push(edge);
         } else {
+            undecidable = true;
             debug!(
                 parent = %parent_id,
                 child = %child_id,
                 cloud_parent = %edge.in_node,
-                "push sweep: cloud parent edge is newer, tied, or evidence is missing — leaving this stale edge alone (still writing this device's own edge)"
+                "push sweep: cloud parent edge is newer, tied, or evidence is missing — declining to write this device's own edge this pass, but still retiring any other unambiguously-stale edge"
             );
         }
     }
-    EdgeWritePlan::WriteAndRetire(stale_edges)
+    if undecidable {
+        EdgeWritePlan::RetireOnly(retire)
+    } else {
+        EdgeWritePlan::WriteAndRetire(retire)
+    }
 }
 
 #[cfg(test)]
