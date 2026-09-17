@@ -329,10 +329,31 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
 
         let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
         let plan = MigrationPlan::new(MigrationConfig { collection }, tx);
+        // Cloned so the spawned task below owns a handle independent of `self`'s
+        // borrow, which ends when this RPC method returns (the migration itself
+        // keeps running in the background).
+        let enable_sync_tx = self.enable_sync_tx.clone();
 
         let plan_handle = tokio::spawn(async move {
             match plan.run(&node_service, &writer, &jwt, &plan_cancel).await {
-                Ok(r) if r.ok() => Ok(()),
+                Ok(r) if r.ok() => {
+                    // `MigrationPlan::run` always pushes has_child edges with
+                    // `retire_stale_parents: false` — a first-ever migration into
+                    // a fresh tenant never has a pre-existing edge to retire. But
+                    // an INTERRUPTED-then-resumed migration can: if a local move
+                    // races the gap between the interrupted attempt (which may
+                    // already have pushed the old edge) and the retry, the retry
+                    // inserts the new edge without ever revisiting the old one,
+                    // leaving a permanent duplicate. Migration also never touches
+                    // `SyncStateManager`, so every migrated id reads as "never
+                    // synced" here — kicking the same connect-heal push sweep
+                    // `EnableSync` uses (a no-op if no orchestrator session is
+                    // live) runs it with `retire_stale_parents: true` for the
+                    // migrated nodes' parents, closing that gap instead of
+                    // waiting for an unrelated future trigger.
+                    enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
+                    Ok(())
+                }
                 Ok(r) => Err(anyhow!(
                     "migration incomplete: {} of {} migrated nodes present in cloud \
                      ({} RLS-rejected, {} non-UUID skipped)",
@@ -2364,6 +2385,146 @@ mod tests {
             .await
             .unwrap();
         assert!(ns.get_sync_enabled().await.unwrap());
+    }
+
+    /// Stand-in cloud that accepts every write and reports every node already
+    /// present, generically enough for a real `MigrationPlan::run` pass over
+    /// `make_test_svc`'s default scaffolding graph to reach `Done` — so
+    /// `migration_success_kicks_the_push_sweep` below can drive the actual
+    /// `initiate_migration` RPC end-to-end instead of asserting against a stub.
+    /// Unlike `orchestrator::tests::spawn_scripted_cloud`, this doesn't need to
+    /// record or discriminate individual requests: the migration's specific
+    /// writes are already covered by `push_children_edges`'s own tests and by
+    /// `push_sweep_retires_a_migration_retry_duplicate_edge_after_a_racing_local_move`
+    /// in `orchestrator.rs`; this test only needs migration to succeed so it can
+    /// isolate the assertion to the bump `initiate_migration` fires on success.
+    async fn spawn_success_cloud() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const DUPLICATE_PK: &str = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let head_end = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + content_length {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = request_line.next().unwrap_or("").to_string();
+                    let path = request_line.next().unwrap_or("").to_string();
+                    // Every node insert reports AlreadyPresent (never RLS-rejected,
+                    // so the migration report stays `.ok()`); every relationship
+                    // write and the final `count_present` probe report success —
+                    // with a huge count so `cloud_present >= local_total` holds
+                    // regardless of how many scaffolding nodes this test's fresh
+                    // database happens to carry.
+                    let (status, body) = if method == "GET" && path.starts_with("/rest/v1/nodes") {
+                        (200, r#"[{"count":999999}]"#.to_string())
+                    } else if method == "POST"
+                        && path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    {
+                        (409, DUPLICATE_PK.to_string())
+                    } else {
+                        (201, String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A completed migration kicks the same connect-heal push sweep `EnableSync`
+    /// uses (`enable_sync_tx`) — closing the gap an interrupted-then-resumed
+    /// migration can leave: `MigrationPlan::run` always pushes has_child edges
+    /// with `retire_stale_parents: false` (a first-ever migration into a fresh
+    /// tenant never has a pre-existing edge to retire) and never records
+    /// anything in `SyncStateManager`, so if a local move races the gap between
+    /// an interrupted attempt and its retry, nothing else ever revisits the
+    /// stale edge the interrupted attempt may have left behind.
+    /// `push_sweep_retires_a_migration_retry_duplicate_edge_after_a_racing_local_move`
+    /// in `orchestrator.rs` proves the sweep this bump kicks actually retires
+    /// the duplicate; this test proves the migration path fires the bump at all.
+    #[tokio::test]
+    async fn migration_success_kicks_the_push_sweep() {
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = spawn_success_cloud().await;
+        svc.node_service.set_sync_enabled(true).await.unwrap();
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        // Mirrors the live orchestrator loop's own subscription to this sender;
+        // `orchestrator::tests::enable_sync_bump_kicks_the_push_sweep` proves a
+        // bump on it wakes a live sweep immediately, so this test only needs to
+        // prove the migration path fires the bump.
+        let mut enable_sync_rx = svc.enable_sync_tx.subscribe();
+        enable_sync_rx.borrow_and_update();
+
+        let mut stream = svc
+            .initiate_migration(Request::new(MigrationRequest {
+                collection: "c0000000-0000-0000-0000-000000000001".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        // Drain to completion: the spawned plan task (which fires the bump on
+        // success) has finished by the time the stream ends.
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await {
+            events.push(ev);
+        }
+
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, Ok(e) if e.phase == PbMigrationPhase::Done as i32)),
+            "precondition: the migration itself must complete cleanly against the \
+             stand-in cloud, or the bump this test asserts on is unreachable: {events:?}"
+        );
+        assert!(
+            enable_sync_rx.has_changed().unwrap(),
+            "a successful migration kicks the push sweep so a duplicate has_child \
+             edge left by a retried migration racing a local move gets the same \
+             retire_stale_parents backstop as the rest of the app"
+        );
     }
 
     /// ActivateDatabase with an empty id deactivates: no session started, no
