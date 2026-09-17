@@ -367,6 +367,15 @@ pub async fn retry_pending_deletes(
 /// than fall back to the unguarded behavior: leaving a stale edge in place is a
 /// visible, retirable state the next pass can still fix; deleting it blind is not
 /// recoverable.
+///
+/// Returns a [`ParentMoveOutcome`] rather than `()`: the insert and the delete are
+/// two independent, unguarded network calls, so a new edge that lands followed by
+/// a delete that does NOT (an error, a raced-row decline, or no snapshot to guard
+/// it with at all) leaves the child with two live `has_child` edges in the cloud.
+/// Every caller MUST inspect the result and treat anything other than
+/// [`ParentMoveOutcome::Converged`] as "not settled this pass" — see
+/// [`ParentMoveOutcome`]'s own doc comment for why marking the node synced anyway
+/// would let that duplicate go permanently unrepaired.
 pub async fn repush_parent_move(
     writer: &PostgrestWriter,
     token: impl Fn() -> String,
@@ -374,12 +383,20 @@ pub async fn repush_parent_move(
     old_parent: Option<&str>,
     old_parent_edge_sync_seq: Option<i64>,
     new_parent: Option<&str>,
-) {
+) -> ParentMoveOutcome {
     let old = old_parent.map(strip_thing);
     let new = new_parent.map(strip_thing);
     if old == new {
-        return; // no structural change
+        return ParentMoveOutcome::Converged; // no structural change
     }
+    // Tracks whether a NEW edge now actually exists in the cloud — the only
+    // circumstance under which a stale old-parent edge left in place is a
+    // DUPLICATE rather than merely a move that didn't happen. An insert that was
+    // declined or errored leaves exactly the pre-existing single edge (at
+    // `old_parent`, untouched below), which is the same "unconverged but not
+    // duplicated" shape the RLS/OCC-decline case has always left the caller —
+    // unchanged by this fix.
+    let mut new_edge_landed = false;
     if let Some(parent) = new {
         let edge = json!({
             "id": edge_id(parent, id, "has_child"),
@@ -389,22 +406,25 @@ pub async fn repush_parent_move(
             "properties": json!({}),
         });
         match writer.insert_relationship(&token(), &edge).await {
-            Ok(WriteOutcome::Applied { .. }) => debug!(
-                node_id = id,
-                new_parent = parent,
-                "supabase push: moved has_child edge to new parent"
-            ),
+            Ok(WriteOutcome::Applied { .. }) => {
+                debug!(
+                    node_id = id,
+                    new_parent = parent,
+                    "supabase push: moved has_child edge to new parent"
+                );
+                new_edge_landed = true;
+            }
             // NotApplied = the new-parent edge was RLS-rejected (42501) or an OCC
             // miss — 0 rows written. Under open-default moving a node
             // under a restricted collection the actor can't write lands here. Do
             // NOT delete the old edge, or the node is stranded parentless.
             Ok(WriteOutcome::NotApplied) => {
                 warn!(node_id = id, new_parent = parent, "supabase push: move-edge insert not applied (RLS reject / OCC) — keeping old parent edge");
-                return;
+                return ParentMoveOutcome::Converged;
             }
             Err(e) => {
                 error!(error = %e, node_id = id, "supabase push: move-edge insert errored — leaving stale edge");
-                return; // don't delete the old edge if the new one didn't land
+                return ParentMoveOutcome::Converged; // don't delete the old edge if the new one didn't land
             }
         }
     }
@@ -425,27 +445,74 @@ pub async fn repush_parent_move(
                     // (most likely a peer re-affirming it) between the probe
                     // that gave us `old_parent` and this DELETE landing. Leave
                     // it — deleting on the stale snapshot would erase whatever
-                    // just landed there.
-                    Ok(WriteOutcome::NotApplied) => debug!(
-                        node_id = id,
-                        old_parent = parent,
-                        "supabase push: stale move-edge changed or vanished since the probe — delete guard declined, leaving it for the next reconcile pass"
-                    ),
+                    // just landed there. If the new edge also landed above, the
+                    // child now has two live parents until a later pass revisits
+                    // it.
+                    Ok(WriteOutcome::NotApplied) => {
+                        debug!(
+                            node_id = id,
+                            old_parent = parent,
+                            "supabase push: stale move-edge changed or vanished since the probe — delete guard declined, leaving it for the next reconcile pass"
+                        );
+                        if new_edge_landed {
+                            return ParentMoveOutcome::StaleEdgeMayRemain;
+                        }
+                    }
                     Err(e) => {
-                        error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored")
+                        error!(error = %e, node_id = id, "supabase push: stale move-edge delete errored");
+                        if new_edge_landed {
+                            return ParentMoveOutcome::StaleEdgeMayRemain;
+                        }
                     }
                 }
             }
             // No snapshot to guard the delete with — decline rather than fall
             // back to an unconditional delete-by-id (the exact TOCTOU hazard
-            // this guard exists to close).
-            None => warn!(
-                node_id = id,
-                old_parent = parent,
-                "supabase push: no sync_seq snapshot for the stale parent edge — declining to delete unconditionally rather than risk erasing a peer's concurrent write"
-            ),
+            // this guard exists to close). If the new edge also landed above,
+            // the child now has two live parents until a later pass revisits it.
+            None => {
+                warn!(
+                    node_id = id,
+                    old_parent = parent,
+                    "supabase push: no sync_seq snapshot for the stale parent edge — declining to delete unconditionally rather than risk erasing a peer's concurrent write"
+                );
+                if new_edge_landed {
+                    return ParentMoveOutcome::StaleEdgeMayRemain;
+                }
+            }
         }
     }
+    ParentMoveOutcome::Converged
+}
+
+/// What [`repush_parent_move`] actually left behind in the cloud.
+///
+/// The insert (new-parent edge) and the delete (stale old-parent edge) are two
+/// separate, unguarded network calls. When the insert lands and the delete does
+/// NOT — for any reason, not just a bare transport error — the child ends up with
+/// two live `has_child` edges in the cloud. A caller that marks the node
+/// "settled"/"synced" anyway hides that duplicate from every later sweep: nothing
+/// else in this codebase does a periodic full-tree scan for it (the edge-delete
+/// backstop in `crate::migration::push::push_children_edges` only fires as a side
+/// effect of sweeping some OTHER child's parent), so a node marked settled with a
+/// duplicate edge can carry it forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ParentMoveOutcome {
+    /// No duplicate `has_child` edge is left behind: either no structural move
+    /// was needed, the move fully landed (new edge inserted and the stale edge
+    /// retired, or there was no stale edge to retire), or the new edge never
+    /// landed at all (RLS reject, OCC miss, or a transport error on the INSERT)
+    /// so the child still has exactly the one edge it always did. Safe for the
+    /// caller to treat this pass as fully settled.
+    Converged,
+    /// The new-parent edge landed, but the stale old-parent edge's delete did
+    /// NOT conclusively land — it errored, was declined by the `sync_seq` race
+    /// guard, or was declined outright for lack of a snapshot to guard it with.
+    /// The child may now have TWO live `has_child` edges in the cloud. The
+    /// caller MUST NOT treat this pass as fully settled — leave the node
+    /// eligible for a later push/reconcile pass to retry the retire.
+    StaleEdgeMayRemain,
 }
 
 /// LWW on the structural axis: given a local `has_child` edge's own
@@ -1172,7 +1239,6 @@ where
                 {
                     Ok(WriteOutcome::Applied { cloud_version }) => {
                         debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)");
-                        self.mark_pushed(id, cloud_version).await;
                         // The content patch landed; now move the has_child edge
                         // if the local parent differs from cloud's — but ONLY
                         // when the local parent lookup itself succeeded.
@@ -1181,11 +1247,26 @@ where
                         // the node's real cloud parent edge on nothing more
                         // than a transient local read failure, orphaning it for
                         // every peer until something re-pushes the edge.
-                        match &push.local_parent_id {
-                            LocalParent::Unknown => warn!(
-                                node_id = id,
-                                "supabase push: local parent unreadable — leaving the cloud parent edge alone rather than guessing this node is a root"
-                            ),
+                        //
+                        // Only mark this node synced once the edge move is known
+                        // to have fully converged — a `StaleEdgeMayRemain` result
+                        // means the insert landed but the stale-edge delete did
+                        // not, so a duplicate `has_child` edge may be live in the
+                        // cloud right now. Marking synced anyway would drop the
+                        // node from `find_unsynced_nodes` and hide that duplicate
+                        // from every later connect-heal sweep, with nothing left
+                        // to ever retire it. Withholding the mark costs at most a
+                        // redundant re-push of already-correct content next sweep
+                        // (`ConflictResolver`'s `NoConflict` fast-forward), which
+                        // is exactly how the retry is meant to happen.
+                        let move_converged = match &push.local_parent_id {
+                            LocalParent::Unknown => {
+                                warn!(
+                                    node_id = id,
+                                    "supabase push: local parent unreadable — leaving the cloud parent edge alone rather than guessing this node is a root"
+                                );
+                                true // no edge write attempted — no duplicate risk
+                            }
                             LocalParent::Root => {
                                 self.repush_parent_move(
                                     id,
@@ -1193,7 +1274,8 @@ where
                                     cloud.parent_edge_sync_seq,
                                     None,
                                 )
-                                .await;
+                                .await
+                                    == ParentMoveOutcome::Converged
                             }
                             LocalParent::Under(parent) => {
                                 self.repush_parent_move(
@@ -1202,8 +1284,18 @@ where
                                     cloud.parent_edge_sync_seq,
                                     Some(parent.as_str()),
                                 )
-                                .await;
+                                .await
+                                    == ParentMoveOutcome::Converged
                             }
+                        };
+                        if move_converged {
+                            self.mark_pushed(id, cloud_version).await;
+                        } else {
+                            warn!(
+                                node_id = id,
+                                cloud_version,
+                                "supabase push: has_child edge move did not fully converge (stale edge may remain) — not marking this node synced, so a later sweep retries the retire"
+                            );
                         }
                     }
                     Ok(WriteOutcome::NotApplied) => warn!(
@@ -1254,7 +1346,7 @@ where
         old_parent: Option<&str>,
         old_parent_edge_sync_seq: Option<i64>,
         new_parent: Option<&str>,
-    ) {
+    ) -> ParentMoveOutcome {
         repush_parent_move(
             &self.writer,
             || self.token(),
@@ -3014,6 +3106,257 @@ mod tests {
             "the sweep still attempts the guarded delete exactly once, carrying \
              the snapshot sync_seq: {:?}",
             seen.lock().unwrap()
+        );
+    }
+
+    // ── #482: repush_parent_move's convergence signal ───────────────────────
+
+    /// Build a bare writer against a scripted server, for exercising
+    /// `repush_parent_move` directly without a whole consumer/event round-trip.
+    fn direct_writer(base_url: &str) -> PostgrestWriter {
+        PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+    }
+
+    /// The fully-converged case: the new-parent edge lands AND the stale
+    /// old-parent edge is retired. No duplicate risk — `Converged`.
+    #[tokio::test]
+    async fn repush_parent_move_converges_when_insert_and_delete_both_land() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (201, String::new()) // new-parent edge insert
+            } else if path.starts_with("/rest/v1/relationships?") {
+                (200, r#"[{"id":"deleted"}]"#.to_string()) // stale edge retired
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = direct_writer(&base);
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            Some("new-parent"),
+        )
+        .await;
+        assert_eq!(outcome, ParentMoveOutcome::Converged);
+    }
+
+    /// The literal #482 repro: the new-parent edge insert lands, but the
+    /// stale-edge delete fails with a genuine transient error (a 5xx, not a
+    /// raced-row decline). The child may now have two live `has_child` edges
+    /// in the cloud, so the caller must be told this pass did NOT converge —
+    /// returning `()` here (the pre-fix behavior) gave callers no way to tell
+    /// this apart from a clean success.
+    #[tokio::test]
+    async fn repush_parent_move_reports_stale_edge_may_remain_when_delete_errors() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else if path.starts_with("/rest/v1/relationships?") {
+                (500, r#"{"message":"internal error"}"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = direct_writer(&base);
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            Some("new-parent"),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            ParentMoveOutcome::StaleEdgeMayRemain,
+            "an insert that lands followed by a delete that errors must NOT be reported as converged"
+        );
+    }
+
+    /// Same duplicate-edge hazard, reached via the sync_seq race guard
+    /// declining the delete (0 rows) rather than an outright transport error —
+    /// the child may still have two live edges (something else wrote the old
+    /// edge id between the probe and this delete), so this must ALSO report
+    /// `StaleEdgeMayRemain`, not `Converged`.
+    #[tokio::test]
+    async fn repush_parent_move_reports_stale_edge_may_remain_when_delete_guard_declines() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else if path.starts_with("/rest/v1/relationships?") {
+                (200, "[]".to_string()) // guard declines: 0 rows matched
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = direct_writer(&base);
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            Some("new-parent"),
+        )
+        .await;
+        assert_eq!(outcome, ParentMoveOutcome::StaleEdgeMayRemain);
+    }
+
+    /// The new-parent insert being RLS-rejected is a pre-existing, unrelated
+    /// decline (not #482's concern): the old edge is left exactly as it was,
+    /// so there is no second edge to duplicate it. Unchanged by this fix —
+    /// still `Converged`, and the old edge must never even be touched.
+    #[tokio::test]
+    async fn repush_parent_move_converges_when_the_new_edge_insert_is_declined() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path == "/rest/v1/relationships" {
+                // RLS rejection on the insert (42501).
+                (
+                    403,
+                    r#"{"code":"42501","message":"row-level security"}"#.to_string(),
+                )
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = direct_writer(&base);
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            Some("new-parent"),
+        )
+        .await;
+        assert_eq!(outcome, ParentMoveOutcome::Converged);
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships?")),
+            "the old edge must never be touched when the new one didn't land: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// #482 regression at the live-push call site: a `PushMerged` structural
+    /// win whose edge insert lands but whose stale-edge delete errors must NOT
+    /// mark the node synced. Marking it anyway would drop it from
+    /// `find_unsynced_nodes` and leave a possible duplicate `has_child` edge
+    /// with no connect-heal sweep left to ever revisit it.
+    #[tokio::test]
+    async fn push_merged_structural_win_withholds_the_sync_mark_when_the_stale_edge_delete_errors()
+    {
+        use crate::push::test_server;
+        use crate::state::SyncStateManager;
+
+        let probe = r#"[{"version":5,"modified_at":"2026-07-17T13:20:00+00:00","is_deleted":false,"relationships":[{"in_node":"old-parent","created_at":"2026-07-17T13:19:00+00:00","sync_seq":7}]}]"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") {
+                if path.contains("select=") {
+                    (200, probe.to_string())
+                } else if path.contains("version=eq.1") {
+                    (200, "[]".to_string()) // initial OCC UPDATE (base=1) → 0 rows
+                } else {
+                    (200, r#"[{"version":6}]"#.to_string()) // rebase UPDATE → applied at v6
+                }
+            } else if path == "/rest/v1/relationships" {
+                (201, String::new()) // new-parent edge insert lands
+            } else if path.starts_with("/rest/v1/relationships?") {
+                // The stale-edge delete: a genuine transient failure, not a
+                // raced-row decline — the exact #482 shape.
+                (500, r#"{"message":"internal error"}"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+
+        let newer = DateTime::parse_from_rfc3339("2026-07-17T13:20:20+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let fetch = move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "local", "version": 5 }),
+                    expected_cloud_version: Some(1),
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 5,
+                    local_modified_at: newer,
+                    local_parent_id: LocalParent::Under("new-parent".into()),
+                }))
+            })
+        };
+        let consumer = test_consumer_with_state(&base, fetch, Some(state.clone()));
+
+        // Must complete without erroring — the caller degrades to "not settled
+        // this pass", not a hard failure.
+        consumer
+            .handle_node_upsert("moved".into(), None)
+            .await
+            .unwrap();
+
+        // Both writes were genuinely attempted (the insert landed; the delete
+        // was attempted, guarded on the snapshot sync_seq, and errored).
+        let stale_edge = edge_id("old-parent", "moved", "has_child");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "/rest/v1/relationships"),
+            "the new-parent edge insert is attempted: {:?}",
+            seen.lock().unwrap()
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains(&stale_edge) && p.contains("sync_seq=eq.7")),
+            "the stale-edge delete is attempted with the snapshot sync_seq: {:?}",
+            seen.lock().unwrap()
+        );
+
+        // The load-bearing assertion: the node must NOT be recorded as synced
+        // at the new cloud version (6) — a `find_unsynced_nodes` check keyed on
+        // a local version of 6 must still report it unsynced, so a later
+        // connect-heal sweep retries the retire instead of the duplicate edge
+        // going permanently unrepaired.
+        let local = HashMap::from([("moved".to_string(), 6u64)]);
+        assert_eq!(
+            state.lock().await.find_unsynced_nodes(&local),
+            vec!["moved"],
+            "the sync mark must be withheld when the stale-edge delete failed, \
+             so the node stays eligible for a later sweep to retry it"
         );
     }
 }

@@ -26,7 +26,7 @@ use nodespace_sync::pull::membership::{
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
 use nodespace_sync::push::supabase::{
-    local_parent_edge_wins, repush_parent_move, LocalParent, PushNode,
+    local_parent_edge_wins, repush_parent_move, LocalParent, ParentMoveOutcome, PushNode,
 };
 use nodespace_sync::state::SyncStateManager;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
@@ -1800,7 +1800,16 @@ impl PushSweepContext {
                 // structural classification, which resolves identically), but the
                 // repair does not: a failed read that reads as "root" would delete
                 // the node's cloud parent edge and orphan it there.
-                if local_won_structural {
+                //
+                // Only report `Pushed` (which records the sync mark and stops any
+                // later sweep from revisiting this node) once the edge move is
+                // known to have fully converged. `repush_parent_move` returning
+                // `StaleEdgeMayRemain` means the new edge landed but the stale
+                // one's delete did not — the child may carry two live `has_child`
+                // edges in the cloud right now, and `Deferred` is what keeps this
+                // node eligible for the next reconcile pass to retry the retire
+                // instead of it going permanently unrepaired.
+                let move_converged = if local_won_structural {
                     match self.node_service.get_parent(id).await {
                         Ok(local_parent) => {
                             repush_parent_move(
@@ -1812,13 +1821,22 @@ impl PushSweepContext {
                                 local_parent.as_ref().map(|p| p.id.as_str()),
                             )
                             .await
+                                == ParentMoveOutcome::Converged
                         }
                         Err(e) => {
-                            warn!(node = %id, error = %e, "unsynced push sweep: local parent unreadable — leaving the cloud edges alone rather than guessing this node is a root")
+                            warn!(node = %id, error = %e, "unsynced push sweep: local parent unreadable — leaving the cloud edges alone rather than guessing this node is a root");
+                            true // no edge write attempted — no duplicate risk
                         }
                     }
+                } else {
+                    true // no structural repair was warranted this pass
+                };
+                if move_converged {
+                    ReconcileOutcome::Pushed(cloud_version_for_echo(cloud_version, id))
+                } else {
+                    debug!(node = %id, "unsynced push sweep: has_child edge move did not fully converge (stale edge may remain) — deferring so a later pass retries the retire");
+                    ReconcileOutcome::Deferred
                 }
-                ReconcileOutcome::Pushed(cloud_version_for_echo(cloud_version, id))
             }
             Ok(WriteOutcome::NotApplied) => {
                 debug!(node = %id, "unsynced push sweep: reconcile update hit 0 rows (cloud moved / RLS) — retry next sweep");
@@ -3291,6 +3309,154 @@ mod tests {
                 .count(),
             1,
             "exactly one edge is retired — the node ends with a single cloud parent: {requests:?}"
+        );
+    }
+
+    /// #482 regression: same uncontested-offline-move shape as the test above,
+    /// but the stale-edge DELETE fails with a genuine transient error (a 5xx,
+    /// not a raced-row decline and not an RLS rejection) after the new-parent
+    /// edge insert already landed. The child may now carry TWO live `has_child`
+    /// edges in the cloud. Before this fix, `repush_parent_move` returned `()`
+    /// and `reconcile_already_present` unconditionally reported
+    /// `ReconcileOutcome::Pushed`, which records `last_synced_cloud_version` at
+    /// the new version and permanently removes the node from
+    /// `find_unsynced_nodes` — no later sweep would ever revisit it, so the
+    /// duplicate edge would linger forever. The fix must report `Deferred`
+    /// instead, leaving the OLD sync mark in place so the very next sweep
+    /// selects the node again and retries the retire.
+    #[tokio::test]
+    async fn push_sweep_defers_the_sync_mark_when_the_stale_edge_delete_errors() {
+        use nodespace_core::{InsertPosition, Node, NodeUpdate, SqliteStore};
+        use nodespace_sync::push::supabase::edge_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        ns.set_sync_enabled(true).await.unwrap();
+        let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
+        let cloud_parent = ns
+            .create_node(text("the parent the cloud holds"))
+            .await
+            .unwrap();
+        let local_parent = ns
+            .create_node(text("where this device moved it"))
+            .await
+            .unwrap();
+        let node = ns
+            .create_node(text("moved and edited offline"))
+            .await
+            .unwrap();
+        ns.create_parent_edge(&node, &local_parent, InsertPosition::End)
+            .await
+            .unwrap();
+        let current = ns.get_node(&node).await.unwrap().unwrap();
+        ns.update_node(
+            &node,
+            current.version,
+            NodeUpdate {
+                content: Some("moved and edited while offline".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let synced_at = (ns.get_node(&node).await.unwrap().unwrap().version - 1) as u64;
+        let stale_parent = cloud_parent.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (409, DUPLICATE_PK.to_string())
+            }
+            // The new-parent edge insert lands cleanly.
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            // The stale-edge delete: a genuine transient failure (5xx) — not a
+            // raced-row decline (which would be a 200 with 0 rows) and not an
+            // RLS rejection. This is the exact "insert lands, delete errors"
+            // shape #482 is about.
+            "DELETE" if path.starts_with("/rest/v1/relationships") => {
+                (500, r#"{"message":"internal error"}"#.to_string())
+            }
+            "GET" if path.starts_with("/rest/v1/nodes") => (
+                200,
+                format!(
+                    r#"[{{"version":{synced_at},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[{{"in_node":"{stale_parent}","created_at":"2010-01-01T00:00:00Z","sync_seq":8}}]}}]"#
+                ),
+            ),
+            // The unrelated has_child-edges backstop pass also probes for OTHER
+            // stale parent edges after the reconcile above — answer "none" so
+            // it takes the plain `Write` path and cannot interfere with the
+            // assertions below.
+            "GET" if path.starts_with("/rest/v1/relationships") => (200, "[]".to_string()),
+            "PATCH" => (200, format!(r#"[{{"version":{}}}]"#, synced_at + 1)),
+            _ => (500, format!("unexpected {method} {path}")),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&cloud_parent, 99);
+            st.mark_synced(&local_parent, 99);
+            st.mark_synced(&node, synced_at);
+            st.save().unwrap();
+        }
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        // The content fast-forward still lands...
+        assert!(
+            requests.iter().any(|(method, path, _)| method == "PATCH"
+                && path.contains(&format!("version=eq.{synced_at}"))),
+            "the offline edit is still pushed even though the edge move will fail \
+             to converge: {requests:?}"
+        );
+        // ...the new-parent edge is still inserted first (never parentless
+        // mid-move)...
+        let new_edge = edge_id(&local_parent, &node, "has_child");
+        assert!(
+            requests.iter().any(|(method, path, body)| method == "POST"
+                && path.starts_with("/rest/v1/relationships")
+                && body.contains(&new_edge)),
+            "the new-parent has_child edge is still inserted: {requests:?}"
+        );
+        // ...and the stale-edge delete really was attempted, guarded on the
+        // sync_seq the probe read, before it errored.
+        assert!(
+            requests
+                .iter()
+                .any(|(method, path, _)| method == "DELETE" && path.contains("sync_seq=eq.8")),
+            "the stale-edge delete is attempted with the snapshot sync_seq: {requests:?}"
+        );
+
+        // The load-bearing assertion: because the delete errored, the child may
+        // now have TWO live has_child edges in the cloud, so this pass must NOT
+        // advance the sync mark. A `Pushed` outcome here would drop the node out
+        // of `find_unsynced_nodes` and leave the duplicate edge with no sweep
+        // left to ever retire it.
+        let recorded = sync_state
+            .lock()
+            .await
+            .get_node_state(&node)
+            .map(|s| s.last_synced_cloud_version);
+        assert_eq!(
+            recorded,
+            Some(synced_at),
+            "the sync mark must stay at the OLD synced version — the reconcile \
+             must defer, not report Pushed, when the stale-edge delete failed: \
+             {recorded:?}"
         );
     }
 
