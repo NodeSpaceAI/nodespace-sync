@@ -446,8 +446,8 @@ pub async fn repush_parent_move(
                     // that gave us `old_parent` and this DELETE landing. Leave
                     // it — deleting on the stale snapshot would erase whatever
                     // just landed there. If the new edge also landed above, the
-                    // child now has two live parents until a later pass revisits
-                    // it.
+                    // child now has two live parents; see `ParentMoveOutcome`'s
+                    // doc comment for what actually retires the duplicate.
                     Ok(WriteOutcome::NotApplied) => {
                         debug!(
                             node_id = id,
@@ -469,7 +469,8 @@ pub async fn repush_parent_move(
             // No snapshot to guard the delete with — decline rather than fall
             // back to an unconditional delete-by-id (the exact TOCTOU hazard
             // this guard exists to close). If the new edge also landed above,
-            // the child now has two live parents until a later pass revisits it.
+            // the child now has two live parents; see `ParentMoveOutcome`'s
+            // doc comment for what actually retires the duplicate.
             None => {
                 warn!(
                     node_id = id,
@@ -496,6 +497,19 @@ pub async fn repush_parent_move(
 /// backstop in `crate::migration::push::push_children_edges` only fires as a side
 /// effect of sweeping some OTHER child's parent), so a node marked settled with a
 /// duplicate edge can carry it forever.
+///
+/// A caller that instead withholds settlement (see [`StaleEdgeMayRemain`] below)
+/// does NOT make a later call to `repush_parent_move` itself retry the delete:
+/// once the new edge has landed, any later probe of this node's cloud parent
+/// (`PostgrestWriter::probe_node`'s `created_at DESC LIMIT 1` embed) reports the
+/// NEW edge as the only one it sees, so `old_parent == new_parent` on the next
+/// attempt and this function short-circuits straight to `Converged` with zero
+/// network calls — it never re-attempts the failed delete. What actually retires
+/// the duplicate is `push_children_edges`'s separate, un-capped `parent_edges`
+/// probe, which sees every live edge (not just the newest) and retires whichever
+/// ones it has evidence for.
+///
+/// [`StaleEdgeMayRemain`]: ParentMoveOutcome::StaleEdgeMayRemain
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum ParentMoveOutcome {
@@ -511,7 +525,9 @@ pub enum ParentMoveOutcome {
     /// guard, or was declined outright for lack of a snapshot to guard it with.
     /// The child may now have TWO live `has_child` edges in the cloud. The
     /// caller MUST NOT treat this pass as fully settled — leave the node
-    /// eligible for a later push/reconcile pass to retry the retire.
+    /// eligible for `push_children_edges` (not a repeated call to this
+    /// function — see this type's own doc comment) to retire the duplicate on
+    /// a later pass.
     StaleEdgeMayRemain,
 }
 
@@ -1253,12 +1269,20 @@ where
                         // means the insert landed but the stale-edge delete did
                         // not, so a duplicate `has_child` edge may be live in the
                         // cloud right now. Marking synced anyway would drop the
-                        // node from `find_unsynced_nodes` and hide that duplicate
-                        // from every later connect-heal sweep, with nothing left
-                        // to ever retire it. Withholding the mark costs at most a
-                        // redundant re-push of already-correct content next sweep
-                        // (`ConflictResolver`'s `NoConflict` fast-forward), which
-                        // is exactly how the retry is meant to happen.
+                        // node from `find_unsynced_nodes`, and this live-push
+                        // path has no has_child-edges backstop of its own — the
+                        // node staying unsynced is the ONLY thing that gives a
+                        // later connect-heal sweep's `push_children_edges`
+                        // backstop (`crate::migration::push`) a chance to ever
+                        // retire the duplicate. This function itself does NOT
+                        // retry the delete on a later attempt: once the new edge
+                        // has landed, `probe_node`'s `created_at DESC LIMIT 1`
+                        // ordering makes it the only parent any later probe sees,
+                        // so `repush_parent_move` short-circuits to `Converged`
+                        // with zero network calls. Withholding the mark costs at
+                        // most a redundant re-push of already-correct content
+                        // next sweep (`ConflictResolver`'s `NoConflict`
+                        // fast-forward).
                         let move_converged = match &push.local_parent_id {
                             LocalParent::Unknown => {
                                 warn!(
@@ -1294,7 +1318,7 @@ where
                             warn!(
                                 node_id = id,
                                 cloud_version,
-                                "supabase push: has_child edge move did not fully converge (stale edge may remain) — not marking this node synced, so a later sweep retries the retire"
+                                "supabase push: has_child edge move did not fully converge (stale edge may remain) — not marking this node synced, so it stays eligible for a later connect-heal sweep's push_children_edges backstop to retire the duplicate"
                             );
                         }
                     }
@@ -3348,15 +3372,18 @@ mod tests {
 
         // The load-bearing assertion: the node must NOT be recorded as synced
         // at the new cloud version (6) — a `find_unsynced_nodes` check keyed on
-        // a local version of 6 must still report it unsynced, so a later
-        // connect-heal sweep retries the retire instead of the duplicate edge
-        // going permanently unrepaired.
+        // a local version of 6 must still report it unsynced, so it stays
+        // eligible for a later connect-heal sweep's `push_children_edges`
+        // backstop to retire the duplicate instead of it going permanently
+        // unrepaired (this live-push path has no such backstop of its own —
+        // see `ParentMoveOutcome`'s doc comment for why a later call here would
+        // NOT itself retry the delete).
         let local = HashMap::from([("moved".to_string(), 6u64)]);
         assert_eq!(
             state.lock().await.find_unsynced_nodes(&local),
             vec!["moved"],
             "the sync mark must be withheld when the stale-edge delete failed, \
-             so the node stays eligible for a later sweep to retry it"
+             so the node stays eligible for the push_children_edges backstop"
         );
     }
 }
