@@ -3986,6 +3986,143 @@ mod tests {
         );
     }
 
+    /// Core→Pro migration retry, not a live push: `MigrationPlan::run` calls
+    /// `push_children_edges` with `retire_stale_parents: false` for every
+    /// migratable node (a fresh tenant has nothing to retire, so a first-ever
+    /// migration never needs the backstop) and never touches
+    /// `SyncStateManager` — it writes straight through `PostgrestWriter`. So an
+    /// interrupted-then-resumed migration leaves every migrated id reading as
+    /// "never synced" to this device, and if a local move races the gap between
+    /// the interrupted attempt and the retry, the retry's `false` flag means it
+    /// inserts the new `has_child` edge but never revisits the old one — the
+    /// exact gap the migration now closes by kicking a connect-heal sweep pass
+    /// right after it completes.
+    ///
+    /// Unlike the sibling repro above (`..._unedited_offline_move`), where only
+    /// the independently-edited P2 needs to be unsynced to drag the untouched X
+    /// in as one of its current children, NOTHING here is ever marked synced —
+    /// modeling the migration path's own bookkeeping directly — so P1, P2 and X
+    /// all land as `AlreadyPresent` on their own and P2 (X's current local
+    /// parent) is swept without needing any node to be edited.
+    ///
+    /// The has_child pushes themselves go through the real
+    /// `push_children_edges` primitive `MigrationPlan::run` calls (imported
+    /// above), exercised twice — once for the interrupted first attempt, once
+    /// for the resumed one — so this proves the sweep this migration now
+    /// triggers is a real backstop for the race, not just that the backstop
+    /// exists somewhere.
+    #[tokio::test]
+    async fn push_sweep_retires_a_migration_retry_duplicate_edge_after_a_racing_local_move() {
+        use nodespace_core::{InsertPosition, Node, SqliteStore};
+        use nodespace_sync::push::supabase::edge_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        ns.set_sync_enabled(true).await.unwrap();
+        let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
+
+        let p1 = ns.create_node(text("P1")).await.unwrap();
+        let p2 = ns.create_node(text("P2")).await.unwrap();
+        let x = ns.create_node(text("X")).await.unwrap();
+        ns.create_parent_edge(&x, &p1, InsertPosition::End)
+            .await
+            .unwrap();
+
+        // A stand-in cloud that accepts every write and, when probed for X's
+        // other live parent edges, reports the stale P1 one from well before
+        // this device's local move — so the assertions below prove the DELETE
+        // it triggers, not merely that a request was sent.
+        let cloud_p1 = p1.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "DELETE" if path.starts_with("/rest/v1/relationships") => {
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            }
+            // Each landed node's OCC reconcile probe. What it decides doesn't
+            // matter here: `landed` (and so the edge sweep below) is populated
+            // from the AlreadyPresent insert outcome itself, before this probe
+            // ever runs.
+            "GET" if path.starts_with("/rest/v1/nodes") => (
+                200,
+                r#"[{"version":1,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#.to_string(),
+            ),
+            "GET" if path.starts_with("/rest/v1/relationships") => (
+                200,
+                format!(
+                    r#"[{{"in_node":"{cloud_p1}","created_at":"2010-01-01T00:00:00Z","sync_seq":5}}]"#
+                ),
+            ),
+            "PATCH" => (200, r#"[{"version":2}]"#.to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        // Migration's first, interrupted attempt: pushes has_child(P1, X) —
+        // `retire_stale_parents: false`, same as `MigrationPlan::run`.
+        push_children_edges(&ns, &ctx.writer, "jwt", &p1, false)
+            .await
+            .unwrap();
+
+        // Before the migration retries, a local move races it: X moves to P2.
+        // A pure move never bumps X's `node.version` — the exact reason
+        // `push_children_edges`'s stale-parent backstop exists at all.
+        ns.move_node_unchecked(&x, Some(&p2), InsertPosition::End)
+            .await
+            .unwrap();
+
+        // The migration resumes and walks every node as a parent again, still
+        // with `retire_stale_parents: false`. It inserts has_child(P2, X) but
+        // never looks at X's other cloud edges, so the stale has_child(P1, X)
+        // survives — the gap this migration's post-completion sweep exists to
+        // close.
+        push_children_edges(&ns, &ctx.writer, "jwt", &p2, false)
+            .await
+            .unwrap();
+
+        // Nothing above ever touched `SyncStateManager` — matching
+        // `MigrationPlan::run` exactly — so every id here reads as "never
+        // synced" to this first post-migration sweep pass, same as a freshly
+        // migrated device's.
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let p2_edge = edge_id(&p2, &x, "has_child");
+        let p1_edge = edge_id(&p1, &x, "has_child");
+        assert!(
+            requests.iter().any(|(method, path, body)| method == "POST"
+                && path.starts_with("/rest/v1/relationships")
+                && body.contains(&p2_edge)),
+            "has_child(P2 -> X) is (re)written as one of P2's current children: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(method, path, _)| method == "DELETE"
+                && path.contains(&format!("id=eq.{p1_edge}"))
+                && path.contains("sync_seq=eq.5")),
+            "the post-migration sweep retires the stale has_child(P1 -> X) edge the \
+             interrupted-then-resumed migration left behind: {requests:?}"
+        );
+    }
+
     /// Adversarial counterpart to the repro above: the cloud holds TWO other
     /// edges for X — P1's, unambiguously old, and P3's, strictly newer than this
     /// device's own local move to P2 (a peer moved X to P3 more recently, and
