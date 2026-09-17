@@ -9,6 +9,7 @@
 //! per-item write helpers so they stay small and reusable.
 
 use anyhow::{anyhow, Result};
+use futures::stream::{self, StreamExt};
 use nodespace_core::{Node, NodeService};
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
@@ -17,6 +18,15 @@ use crate::push::postgrest::{
     InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION,
 };
 use crate::push::supabase::{edge_id, local_parent_edge_wins};
+
+/// Bounded concurrency for the per-child edge work (probe, insert, optional
+/// delete) within one [`push_children_edges`] call. Mirrors the value of
+/// `PUSH_CONCURRENCY` in `nodespaced-pro`'s orchestrator, which fans the OUTER
+/// loop across DIFFERENT parents out the same way — but that constant is
+/// private to a crate that DEPENDS ON this one (`nodespaced-pro` →
+/// `nodespace-sync`), not the reverse, so it can't be imported directly here.
+/// Keep the two values in sync if either changes.
+const CHILD_EDGE_CONCURRENCY: usize = 24;
 
 /// Whether a local node id can be migrated to the cloud `nodes` table.
 ///
@@ -146,6 +156,10 @@ pub async fn push_node(
 /// this backstop only ever runs opportunistically as a side effect of sweeping
 /// some OTHER child's parent, not on a periodic full-tree pass, so there is no
 /// guaranteed later pass to clean up a duplicate it created).
+///
+/// Children are processed with bounded concurrency (`CHILD_EDGE_CONCURRENCY`),
+/// not sequentially — see the comment inside this function for why each
+/// child's decide-then-write sequence is safe to run alongside its siblings'.
 pub async fn push_children_edges(
     ns: &NodeService,
     writer: &PostgrestWriter,
@@ -157,100 +171,183 @@ pub async fn push_children_edges(
         .get_children(parent_id)
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
-    let mut pushed = 0;
-    for (position, child) in children.iter().enumerate() {
-        // Skip edges to non-migratable children (symbolic/date ids) — their node
-        // wasn't pushed, and the cloud `relationships` endpoints are UUID.
-        if !is_migratable_id(&child.id) {
-            continue;
-        }
 
-        // Decide BEFORE writing anything: whether to write this device's own
-        // edge at all, and which of the child's OTHER cloud edges (if any) this
-        // device has evidence to retire regardless — see `plan_edge_write`.
-        let plan = if retire_stale_parents {
-            plan_edge_write(ns, writer, jwt, parent_id, &child.id).await
-        } else {
-            EdgeWritePlan::Write
-        };
-        let (should_write, stale_edges) = match plan {
-            EdgeWritePlan::Write => (true, Vec::new()),
-            EdgeWritePlan::WriteAndRetire(stale) => (true, stale),
-            EdgeWritePlan::RetireOnly(stale) => (false, stale),
-        };
-
-        if should_write {
-            // Carry a sibling `order` so the receiver places the children in the
-            // sender's order instead of appending at the end (mirroring the live
-            // path's edge row). `get_children` returns children sorted by their
-            // local fractional order; the exact float values live on the local
-            // edge rows (not reachable through `NodeService`), so project the
-            // sorted POSITION as a 1-based sequence — the receiver only sorts by
-            // the value, so the ordering round-trips exactly, and later live
-            // reorders carry their real fractional values which interleave
-            // correctly.
-            let edge = json!({
-                "id": edge_id(parent_id, &child.id, "has_child"),
-                "in_node": parent_id,
-                "out_node": child.id,
-                "relationship_type": "has_child",
-                "properties": { "order": (position + 1) as f64 },
-            });
-            match writer.insert_relationship(jwt, &edge).await? {
-                WriteOutcome::Applied { .. } => pushed += 1,
-                WriteOutcome::NotApplied => {
-                    warn!(parent = %parent_id, child = %child.id, "migration: edge insert RLS-rejected");
-                    // Nothing landed under this parent — retiring the child's
-                    // OTHER cloud edge(s) now would leave it parentless in the
-                    // cloud, so skip the backstop for this child entirely.
-                    continue;
-                }
-            }
-        }
-        // A `RetireOnly` plan means the child already has a live cloud parent
-        // (the undecidable edge this device declined to touch), so retiring the
-        // OTHER, unambiguously-stale edges here — with no insert above at all —
-        // cannot leave it parentless.
-
-        for stale_edge in stale_edges {
-            let stale_id = edge_id(&stale_edge.in_node, &child.id, "has_child");
-            // Guarded on `sync_seq`, not `created_at`: an ordinary UPSERT
-            // re-affirming this SAME edge (a peer's legitimate re-push)
-            // bumps `sync_seq` without touching `created_at`, so a
-            // `created_at` guard would still match and delete a peer's
-            // just-reconfirmed edge out from under it. `ParentEdge::sync_seq`
-            // is always present here (the parser drops any row missing one —
-            // see `parse_parent_edges_response`), so there is no `None` arm
-            // to handle.
-            match writer
-                .delete_relationship_if_sync_seq(jwt, &stale_id, stale_edge.sync_seq)
+    // Each child's decide-then-write sequence (probe, insert, optional delete)
+    // is self-contained: `plan_edge_write` decides purely from THAT child's own
+    // cloud parent edges, never from a sibling's. The sibling `order` value
+    // written below comes from each child's PRECOMPUTED `position` in
+    // `children` (the local fractional-order sort already captured before this
+    // point) rather than from write order, so it round-trips identically no
+    // matter which child's network round-trip happens to land first. That
+    // makes it safe to fan the children out with the same bounded concurrency
+    // the OUTER loop across DIFFERENT parents already uses
+    // (`buffer_unordered(PUSH_CONCURRENCY)` in nodespaced-pro's orchestrator) —
+    // closing the gap where a parent with many children paid up to 3
+    // sequential round-trips (probe, insert, conditional delete) PER CHILD.
+    //
+    // `ns`/`writer` are cheap, Arc-backed clones (see `PostgrestWriter`'s and
+    // `NodeService`'s own doc comments) and `jwt`/`parent_id` are short-lived
+    // owned strings — cloning one set per child keeps every task's captures
+    // fully owned, so nothing borrows across `buffer_unordered`.
+    //
+    // A hard error from one child's edge insert still surfaces as THIS call's
+    // `Err` — the same contract the pre-concurrency sequential loop had, which
+    // the Core→Pro migration path (`retire_stale_parents: false`) relies on to
+    // abort the whole migration via `.context(...)?`. The one difference
+    // concurrency introduces: sequentially, an error stopped every LATER child
+    // from ever being attempted; concurrently, up to `CHILD_EDGE_CONCURRENCY`
+    // children may already be in flight by the time one child's error is
+    // noticed. Every write here is idempotent (deterministic edge id,
+    // `sync_seq`-guarded delete), so a retried pass after the error surfaces
+    // converges the same way regardless.
+    //
+    // Materialise owned (position, id) pairs before streaming so the stream
+    // carries no borrowed lifetimes (avoids a higher-ranked-lifetime
+    // inference failure — same reason nodespaced-pro's orchestrator does the
+    // same before its own `buffer_unordered` passes).
+    let owned: Vec<(usize, String)> = children
+        .iter()
+        .enumerate()
+        .map(|(position, child)| (position, child.id.clone()))
+        .collect();
+    let outcomes: Vec<Result<usize>> = stream::iter(owned)
+        .map(|(position, child_id)| {
+            let ns = ns.clone();
+            let writer = writer.clone();
+            let jwt = jwt.to_string();
+            let parent_id = parent_id.to_string();
+            async move {
+                push_one_child_edge(
+                    &ns,
+                    &writer,
+                    &jwt,
+                    &parent_id,
+                    position,
+                    &child_id,
+                    retire_stale_parents,
+                )
                 .await
-            {
-                Ok(WriteOutcome::Applied { .. }) => info!(
-                    parent = %parent_id,
-                    child = %child.id,
-                    stale_parent = %stale_edge.in_node,
-                    "push sweep: retired a stale has_child edge left by an untracked offline move"
-                ),
-                // The guard caught a race (the row's sync_seq moved — most
-                // likely a peer re-affirming or itself retiring it — or the
-                // row is already gone) since `plan_edge_write`'s snapshot —
-                // safe to leave alone: either it was already retired by
-                // whatever changed it, or it is no longer the stale edge this
-                // decision was made about.
-                Ok(WriteOutcome::NotApplied) => debug!(
-                    parent = %parent_id,
-                    child = %child.id,
-                    stale_parent = %stale_edge.in_node,
-                    "push sweep: stale has_child edge changed or vanished since the probe — delete guard declined, leaving it for next pass"
-                ),
-                Err(e) => warn!(
-                    child = %child.id,
-                    stale_parent = %stale_edge.in_node,
-                    error = %e,
-                    "push sweep: stale has_child edge delete errored — will retry next pass"
-                ),
             }
+        })
+        .buffer_unordered(CHILD_EDGE_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut pushed = 0;
+    for outcome in outcomes {
+        pushed += outcome?;
+    }
+    Ok(pushed)
+}
+
+/// One child's full decide-then-write sequence for the has_child edge-delete
+/// backstop — the per-child body `push_children_edges` fans out concurrently.
+/// Returns `Ok(1)` when this device's own `has_child` edge was newly written
+/// this call, `Ok(0)` when it was skipped (non-migratable id), declined
+/// (`EdgeWritePlan::RetireOnly`), or RLS-rejected, and `Err` only when the edge
+/// INSERT itself errored (the retire-loop's deletes are best-effort and never
+/// propagate — see the loop below).
+async fn push_one_child_edge(
+    ns: &NodeService,
+    writer: &PostgrestWriter,
+    jwt: &str,
+    parent_id: &str,
+    position: usize,
+    child_id: &str,
+    retire_stale_parents: bool,
+) -> Result<usize> {
+    // Skip edges to non-migratable children (symbolic/date ids) — their node
+    // wasn't pushed, and the cloud `relationships` endpoints are UUID.
+    if !is_migratable_id(child_id) {
+        return Ok(0);
+    }
+
+    // Decide BEFORE writing anything: whether to write this device's own
+    // edge at all, and which of the child's OTHER cloud edges (if any) this
+    // device has evidence to retire regardless — see `plan_edge_write`.
+    let plan = if retire_stale_parents {
+        plan_edge_write(ns, writer, jwt, parent_id, child_id).await
+    } else {
+        EdgeWritePlan::Write
+    };
+    let (should_write, stale_edges) = match plan {
+        EdgeWritePlan::Write => (true, Vec::new()),
+        EdgeWritePlan::WriteAndRetire(stale) => (true, stale),
+        EdgeWritePlan::RetireOnly(stale) => (false, stale),
+    };
+
+    let mut pushed = 0;
+    if should_write {
+        // Carry a sibling `order` so the receiver places the children in the
+        // sender's order instead of appending at the end (mirroring the live
+        // path's edge row). `get_children` returns children sorted by their
+        // local fractional order; the exact float values live on the local
+        // edge rows (not reachable through `NodeService`), so project the
+        // sorted POSITION as a 1-based sequence — the receiver only sorts by
+        // the value, so the ordering round-trips exactly, and later live
+        // reorders carry their real fractional values which interleave
+        // correctly.
+        let edge = json!({
+            "id": edge_id(parent_id, child_id, "has_child"),
+            "in_node": parent_id,
+            "out_node": child_id,
+            "relationship_type": "has_child",
+            "properties": { "order": (position + 1) as f64 },
+        });
+        match writer.insert_relationship(jwt, &edge).await? {
+            WriteOutcome::Applied { .. } => pushed += 1,
+            WriteOutcome::NotApplied => {
+                warn!(parent = %parent_id, child = %child_id, "migration: edge insert RLS-rejected");
+                // Nothing landed under this parent — retiring the child's
+                // OTHER cloud edge(s) now would leave it parentless in the
+                // cloud, so skip the backstop for this child entirely.
+                return Ok(pushed);
+            }
+        }
+    }
+    // A `RetireOnly` plan means the child already has a live cloud parent
+    // (the undecidable edge this device declined to touch), so retiring the
+    // OTHER, unambiguously-stale edges here — with no insert above at all —
+    // cannot leave it parentless.
+
+    for stale_edge in stale_edges {
+        let stale_id = edge_id(&stale_edge.in_node, child_id, "has_child");
+        // Guarded on `sync_seq`, not `created_at`: an ordinary UPSERT
+        // re-affirming this SAME edge (a peer's legitimate re-push)
+        // bumps `sync_seq` without touching `created_at`, so a
+        // `created_at` guard would still match and delete a peer's
+        // just-reconfirmed edge out from under it. `ParentEdge::sync_seq`
+        // is always present here (the parser drops any row missing one —
+        // see `parse_parent_edges_response`), so there is no `None` arm
+        // to handle.
+        match writer
+            .delete_relationship_if_sync_seq(jwt, &stale_id, stale_edge.sync_seq)
+            .await
+        {
+            Ok(WriteOutcome::Applied { .. }) => info!(
+                parent = %parent_id,
+                child = %child_id,
+                stale_parent = %stale_edge.in_node,
+                "push sweep: retired a stale has_child edge left by an untracked offline move"
+            ),
+            // The guard caught a race (the row's sync_seq moved — most
+            // likely a peer re-affirming or itself retiring it — or the
+            // row is already gone) since `plan_edge_write`'s snapshot —
+            // safe to leave alone: either it was already retired by
+            // whatever changed it, or it is no longer the stale edge this
+            // decision was made about.
+            Ok(WriteOutcome::NotApplied) => debug!(
+                parent = %parent_id,
+                child = %child_id,
+                stale_parent = %stale_edge.in_node,
+                "push sweep: stale has_child edge changed or vanished since the probe — delete guard declined, leaving it for next pass"
+            ),
+            Err(e) => warn!(
+                child = %child_id,
+                stale_parent = %stale_edge.in_node,
+                error = %e,
+                "push sweep: stale has_child edge delete errored — will retry next pass"
+            ),
         }
     }
     Ok(pushed)
@@ -397,5 +494,153 @@ mod tests {
         assert!(is_migratable_id("2026-06-05"));
         // Only an empty id is non-pushable (cloud PK is NOT NULL).
         assert!(!is_migratable_id(""));
+    }
+
+    /// Scripted PostgREST stand-in that delays every response by `delay` —
+    /// enough to make sequential vs. concurrent per-child processing produce a
+    /// measurable wall-clock difference. Method-only routing is enough for
+    /// this test's shape: GET (the `parent_edges` probe) always reports no
+    /// OTHER live cloud edge; anything else (the edge upsert) always lands.
+    /// One request per connection (`Connection: close`), mirroring
+    /// `nodespaced-pro`'s own `spawn_scripted_cloud` test helper.
+    async fn spawn_delayed_cloud(delay: std::time::Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let head_end = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    // Drain the declared body so the client never sees a reset
+                    // mid-request.
+                    while buf.len() < head_end + content_length {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let method = head
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+
+                    // Stand in for real network + server latency on EVERY
+                    // request, whichever child it belongs to.
+                    tokio::time::sleep(delay).await;
+
+                    let (status, body) = if method == "GET" {
+                        (200, "[]".to_string())
+                    } else {
+                        (201, String::new())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Regression for the sequential intra-parent probe this issue is about:
+    /// before this change, `push_children_edges` walked one child at a time,
+    /// so a parent with many children paid up to 2 sequential network
+    /// round-trips PER CHILD (the `parent_edges` probe, then the edge insert)
+    /// under the connect-heal backstop (`retire_stale_parents: true`).
+    ///
+    /// Proves the fix with a real wall-clock measurement against a mock cloud
+    /// that delays every response identically: if children were still
+    /// processed sequentially, total time would grow linearly with the
+    /// number of children (`CHILDREN * 2 * DELAY`); processed concurrently,
+    /// it stays close to ONE child's own probe-then-insert pair, regardless
+    /// of how many siblings it has.
+    #[tokio::test]
+    async fn push_children_edges_processes_children_concurrently_not_sequentially() {
+        use crate::push::postgrest::PostgrestConfig;
+        use nodespace_core::{InsertPosition, SqliteStore};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+
+        let parent = ns
+            .create_node(Node::new("text".into(), "parent".into(), json!({})))
+            .await
+            .unwrap();
+        const CHILDREN: usize = 6;
+        for i in 0..CHILDREN {
+            let child = ns
+                .create_node(Node::new("text".into(), format!("child {i}"), json!({})))
+                .await
+                .unwrap();
+            ns.create_parent_edge(&child, &parent, InsertPosition::End)
+                .await
+                .unwrap();
+        }
+
+        const DELAY: std::time::Duration = Duration::from_millis(100);
+        let base_url = spawn_delayed_cloud(DELAY).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        );
+
+        let start = Instant::now();
+        // `true`: exercise the connect-heal backstop's full probe-then-insert
+        // sequence per child — the path this issue is about.
+        let pushed = push_children_edges(&ns, &writer, "jwt", &parent, true)
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(pushed, CHILDREN, "every child's edge landed");
+
+        let sequential_upper_bound = DELAY * 2 * CHILDREN as u32;
+        assert!(
+            elapsed < sequential_upper_bound / 2,
+            "expected concurrent per-child processing (~{DELAY:?} × 2 total), \
+             took {elapsed:?} — sequential processing would take up to \
+             {sequential_upper_bound:?} for {CHILDREN} children"
+        );
     }
 }
