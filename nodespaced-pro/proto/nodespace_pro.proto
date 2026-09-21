@@ -123,7 +123,7 @@ service CloudSyncService {
   rpc SetTenantRole (SetTenantRoleRequest) returns (MembershipAck);
   rpc TransferOwnership (TransferOwnershipRequest) returns (MembershipAck);
 
-  // Tenant-admission "initiate" half (sync#479, cloud#157/PR#160). Any ACTIVE
+  // Tenant-admission "initiate" half. Any ACTIVE
   // tenant member (any role) may invite a new person by email. The invitee's
   // Supabase uid — the identity `initiate_admission` actually keys on, never
   // email (ADR-066) — is resolved first via a dedicated cloud-worker endpoint
@@ -403,7 +403,7 @@ message TransferOwnershipRequest {
   string person_id = 1;  // the person to make the new sole owner
 }
 
-// --- Tenant-admission initiate/approve (sync#479, cloud#157) -------
+// --- Tenant-admission initiate/approve -------
 message InitiateAdmissionRequest {
   string email = 1;  // invitee's email — resolved to a Supabase uid server-side
 }

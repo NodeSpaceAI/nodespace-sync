@@ -1,5 +1,4 @@
-//! Email → Supabase-uid resolution for the tenant-admission "initiate" flow
-//! (sync#479, cloud#157/PR#160).
+//! Email → Supabase-uid resolution for the tenant-admission "initiate" flow.
 //!
 //! `initiate_admission` is deliberately keyed on the invitee's stable Supabase
 //! auth uid, never on email (ADR-066: email on a `PersonNode` is a claim, not

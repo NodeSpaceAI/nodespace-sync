@@ -589,7 +589,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
-    /// Tenant-admission "initiate" half (sync#479, cloud#157/PR#160): any ACTIVE
+    /// Tenant-admission "initiate" half: any ACTIVE
     /// tenant member invites a new person by email. Two calls, in order:
     /// 1. Resolve the invitee's email to their stable Supabase uid via the
     ///    cloud-worker's `/admission/resolve-invitee` endpoint (service-role
@@ -2377,8 +2377,9 @@ mod tests {
     }
 
     /// One-shot HTTP mock: accepts a single connection, captures the request,
-    /// replies with the given status/body. Shared by the sync#479 tests below —
-    /// same raw-TCP-listener shape `set_tenant_role_forwards_person_and_role`
+    /// replies with the given status/body. Shared by the tenant-admission
+    /// initiate/approve tests below — same raw-TCP-listener shape
+    /// `set_tenant_role_forwards_person_and_role`
     /// uses, generalized so a test can stand up TWO independent mocks (worker +
     /// PostgREST) at once.
     async fn mock_http_once(
@@ -2405,7 +2406,7 @@ mod tests {
         (format!("http://{addr}"), req_rx)
     }
 
-    /// sync#479: InitiateAdmission is a two-call flow — resolve the invitee's
+    /// InitiateAdmission is a two-call flow — resolve the invitee's
     /// email to a uid via the cloud-worker, THEN call `initiate_admission` with
     /// that uid. This pins both legs: the worker request carries the active
     /// schema + email + caller JWT, and the PostgREST RPC carries the
