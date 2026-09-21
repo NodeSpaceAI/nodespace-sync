@@ -603,6 +603,17 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
     /// Requires a Worker-brokered session (the email resolution step needs a
     /// Worker URL to call): the dev/test `--auto-signin` password-grant path,
     /// which bypasses the Worker entirely, cannot use this RPC.
+    ///
+    /// The schema is resolved exactly ONCE, up front, and that same string is
+    /// threaded into BOTH the worker call and the `initiate_admission` RPC call
+    /// (via `membership_call_for_schema`, not `membership_call`) — not
+    /// re-resolved independently for each. `self.active_schema()` reflects
+    /// whatever `self.active` holds *right now*; if the RPC call re-resolved it
+    /// after the worker round-trip, a concurrent `ActivateDatabase`/`BindTenant`
+    /// landing in that window could switch it to a different tenant, and the
+    /// uid the worker just verified as an active member of tenant A would end up
+    /// creating a pending admission in tenant B instead — a cross-tenant leak,
+    /// not just a stale read. See `initiate_admission_pins_the_schema_across_the_two_network_calls`.
     async fn initiate_admission(
         &self,
         req: Request<InitiateAdmissionRequest>,
@@ -625,7 +636,9 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                  not available for this session",
             ));
         };
-        // Target the active tenant's schema (ADR-053), same as membership_call.
+        // Resolved ONCE — see the doc comment above. Every use of `schema` below
+        // must reuse this exact value; never call `self.active_schema()` again
+        // within this handler.
         let schema = self.active_schema().await;
 
         let http = reqwest::Client::builder()
@@ -636,7 +649,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let uid = resolve_invitee_uid(&http, &worker_url, &jwt, &schema, &email).await?;
 
         let body = self
-            .membership_call(
+            .membership_call_for_schema(
+                &schema,
                 "initiate_admission",
                 serde_json::json!({"p_invitee_uid": uid, "p_email": email}),
             )
@@ -1279,6 +1293,30 @@ impl CloudSyncSvc {
         rpc: &str,
         args: serde_json::Value,
     ) -> Result<String, Status> {
+        // Target the active tenant's schema (ADR-053): a membership operation after
+        // a database switch must hit the switched tenant, not the boot one.
+        let schema = self.active_schema().await;
+        self.membership_call_for_schema(&schema, rpc, args).await
+    }
+
+    /// [`Self::membership_call`]'s body, taking the target schema as an explicit
+    /// argument instead of resolving it internally. Every caller that ALSO makes
+    /// another awaited network call using the same schema (currently just
+    /// `initiate_admission`'s worker round-trip) must resolve the schema ONCE, up
+    /// front, and pass that same string to both calls — resolving it separately in
+    /// each (the bug `membership_call` alone used to reproduce here) leaves a
+    /// window in which a concurrent `ActivateDatabase`/`BindTenant` swaps
+    /// `self.active` between the two calls, so the second call could silently
+    /// target a DIFFERENT tenant than the one the first call was authorized
+    /// against — a cross-tenant leak, not just a stale read. `self.active_schema()`
+    /// re-resolves on every call and is NOT held across an await, so nothing else
+    /// pins it; the caller is what has to.
+    pub(super) async fn membership_call_for_schema(
+        &self,
+        schema: &str,
+        rpc: &str,
+        args: serde_json::Value,
+    ) -> Result<String, Status> {
         let jwt = self
             .token_store
             .current()
@@ -1289,14 +1327,11 @@ impl CloudSyncSvc {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| Status::internal(format!("http client: {e}")))?;
-        // Target the active tenant's schema (ADR-053): a membership operation after
-        // a database switch must hit the switched tenant, not the boot one.
-        let schema = self.active_schema().await;
         let (status, body) = nodespace_sync::pull::membership::call_membership_rpc(
             &http,
             &self.config.base_url,
             &self.config.anon_key,
-            &schema,
+            schema,
             &jwt,
             rpc,
             &args,
@@ -2454,6 +2489,110 @@ mod tests {
         assert!(
             rpc_req.contains("\"p_email\":\"invitee@example.com\""),
             "carries the email through as the display-only p_email; got:\n{rpc_req}"
+        );
+    }
+
+    /// Regression test for a schema TOCTOU: `initiate_admission` makes TWO
+    /// awaited network calls (the worker resolve-invitee round-trip, then the
+    /// `initiate_admission` PostgREST RPC). If each independently called
+    /// `self.active_schema()`, a concurrent `ActivateDatabase`/`BindTenant`
+    /// landing in the gap between them could swap the daemon's active tenant
+    /// mid-flight — the worker verifies the caller as an active member of
+    /// tenant A and resolves the invitee's uid, but the RPC call would then
+    /// target tenant B instead, creating a pending admission there with NO
+    /// re-check that the caller is even a member of B. This drives exactly that
+    /// interleaving (swap `svc.active` while the worker call is still in
+    /// flight, via a mock that blocks its response until told to proceed) and
+    /// asserts the RPC call still targets the ORIGINAL schema — proving it was
+    /// resolved once, up front, and threaded through
+    /// (`membership_call_for_schema`), not re-derived after the swap.
+    #[tokio::test]
+    async fn initiate_admission_pins_the_schema_across_the_two_network_calls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Worker mock: accept, signal the driver it's about to respond, then
+        // BLOCK until the driver says go — this opens the race window.
+        let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_addr = worker_listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = worker_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = accepted_tx.send(());
+                let _ = go_rx.await;
+                let body = r#"{"uid":"22222222-3333-4444-5555-666666666666"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (rpc_base, rpc_rx) = mock_http_once(
+            "200 OK",
+            serde_json::json!({
+                "outcome": "initiated",
+                "person_node_id": "person-new",
+                "status": "pending",
+            })
+            .to_string(),
+        )
+        .await;
+
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = rpc_base;
+        *svc.last_worker_url.lock().await = Some(format!("http://{worker_addr}"));
+        *svc.active.lock().await = Some(super::super::ActiveSession {
+            db_id: "db-original".into(),
+            schema: "tenant_original".into(),
+            cancel: None,
+        });
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        let init_fut = svc.initiate_admission(Request::new(InitiateAdmissionRequest {
+            email: "invitee@example.com".into(),
+        }));
+        let swap_fut = async {
+            accepted_rx.await.expect("worker mock accepted the request");
+            // A concurrent ActivateDatabase/BindTenant races into the window
+            // between the worker call and the RPC call — simulate its effect
+            // directly (activate() itself needs a fully registered database;
+            // this exercises the schema-read gap specifically).
+            *svc.active.lock().await = Some(super::super::ActiveSession {
+                db_id: "db-other".into(),
+                schema: "tenant_other".into(),
+                cancel: None,
+            });
+            let _ = go_tx.send(());
+        };
+        let (resp, ()) = tokio::join!(init_fut, swap_fut);
+        let resp = resp
+            .expect("initiate_admission succeeds despite the concurrent swap")
+            .into_inner();
+        assert_eq!(resp.outcome, "initiated");
+
+        let rpc_req = tokio::time::timeout(Duration::from_secs(5), rpc_rx)
+            .await
+            .expect("initiate_admission RPC never called")
+            .expect("rpc mock dropped the request");
+        let rpc_req_lower = rpc_req.to_ascii_lowercase();
+        assert!(
+            rpc_req_lower.contains("tenant_original"),
+            "the RPC must target the schema resolved BEFORE the concurrent swap; got:\n{rpc_req}"
+        );
+        assert!(
+            !rpc_req_lower.contains("tenant_other"),
+            "the RPC must NEVER pick up a tenant swapped in after the schema was resolved \
+             for this call; got:\n{rpc_req}"
         );
     }
 
