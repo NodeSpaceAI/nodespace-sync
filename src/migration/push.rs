@@ -250,6 +250,7 @@ pub async fn push_children_edges_limited(
                 .await
             }
         })
+        // Stream width only; the shared `limiter` permit above is the real in-flight bound.
         .buffer_unordered(PUSH_CONCURRENCY)
         .collect()
         .await;
