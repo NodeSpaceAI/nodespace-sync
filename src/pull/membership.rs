@@ -84,12 +84,9 @@ pub async fn fetch_accessible_collections(
         if chunk.is_empty() {
             continue;
         }
-        let in_list = chunk.join(",");
-        let url = format!(
-            "{base}/rest/v1/nodes?select=id&node_type=eq.collection&is_deleted=eq.false&id=in.({in_list})"
-        );
         let resp = http
-            .get(&url)
+            .get(format!("{base}/rest/v1/nodes"))
+            .query(&accessible_collections_query(chunk))
             .header("apikey", anon_key)
             .header("Authorization", format!("Bearer {jwt}"))
             .header("Accept-Profile", schema)
@@ -110,6 +107,17 @@ pub async fn fetch_accessible_collections(
         accessible.extend(rows.into_iter().map(|r| r.id));
     }
     Ok(accessible)
+}
+
+/// Query params for the accessible-collections probe. Passed through reqwest
+/// `.query()` so the quoted `in.(...)` value is percent-encoded.
+fn accessible_collections_query(chunk: &[String]) -> Vec<(&'static str, String)> {
+    vec![
+        ("select", "id".to_string()),
+        ("node_type", "eq.collection".to_string()),
+        ("is_deleted", "eq.false".to_string()),
+        ("id", crate::postgrest_filter::in_filter(chunk)),
+    ]
 }
 
 /// The node ids reachable under the given collections, via
@@ -558,6 +566,32 @@ mod tests {
     fn no_change_is_empty() {
         let d = diff_membership(&v(&["a", "b"]), &v(&["b", "a"]));
         assert!(d.is_empty(), "same set (any order) ⇒ no delta");
+    }
+
+    #[test]
+    fn accessible_query_quotes_and_encodes_special_ids() {
+        let chunk = v(&["a,b", r#"q"uote"#, "p(ar)en", r"back\slash"]);
+        let params = accessible_collections_query(&chunk);
+        assert_eq!(
+            params[3],
+            (
+                "id",
+                r#"in.("a,b","q\"uote","p(ar)en","back\\slash")"#.to_string()
+            )
+        );
+        // Through the real reqwest builder: the value must be percent-encoded, and
+        // decode back to exactly the quoted filter.
+        let req = reqwest::Client::new()
+            .get("http://h/rest/v1/nodes")
+            .query(&params)
+            .build()
+            .unwrap();
+        let url = req.url();
+        let raw = url.query().unwrap();
+        assert!(!raw.contains('"') && !raw.contains('\\') && !raw.contains(' '));
+        assert!(raw.contains("%22") && raw.contains("%5C") && raw.contains("%2C"));
+        let id = url.query_pairs().find(|(k, _)| k == "id").unwrap().1;
+        assert_eq!(id, params[3].1);
     }
 
     #[tokio::test]
