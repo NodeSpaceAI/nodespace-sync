@@ -29,7 +29,7 @@ use tokio_stream::wrappers::WatchStream;
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::DropGuard;
 use tonic::{Request, Response, Status};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::auth::{refresh_if_due, Pkce, RefreshConfig, RefreshOutcome, TokenEntry};
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
@@ -154,11 +154,15 @@ fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
     }
 }
 
+/// How long ListMembers waits for the advisory stakeholder gate before answering
+/// without it: the roster must not stall behind a slow gate call.
+const STAKEHOLDER_GATE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The outcome of `stakeholder_gate_allows_me` as `ListMembersResponse`'s
 /// optional flag. Anything but a JSON boolean — the function absent on a tenant
-/// that predates it (PostgREST `PGRST202`), a refusal, a transport failure, an
-/// unexpected body — is unknown (`None`), never `false`: a client hides controls
-/// only on a definite `false`, so an unknown must not read as one.
+/// that predates it (PostgREST `PGRST202`), a refusal, a transport failure, a
+/// timeout, an unexpected body — is unknown (`None`), never `false`: a client
+/// hides controls only on a definite `false`, so an unknown must not read as one.
 fn stakeholder_gate_outcome(gate: Result<String, Status>) -> Option<bool> {
     match gate {
         Ok(body) => match serde_json::from_str::<bool>(&body) {
@@ -168,9 +172,14 @@ fn stakeholder_gate_outcome(gate: Result<String, Status>) -> Option<bool> {
                 None
             }
         },
+        // A tenant schema not yet carrying the function: expected until rollout.
+        Err(status) if status.message().contains("PGRST202") => {
+            debug!("stakeholder_gate_allows_me not deployed on this tenant");
+            None
+        }
         Err(status) => {
-            info!(
-                "stakeholder_gate_allows_me unavailable ({:?}): {}",
+            warn!(
+                "stakeholder_gate_allows_me failed ({:?}): {}",
                 status.code(),
                 status.message()
             );
@@ -544,7 +553,14 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let args = serde_json::json!({"p_collection": r.collection_id});
         let (roster, gate) = tokio::join!(
             self.membership_call_for_schema(&schema, "list_members", args.clone()),
-            self.membership_call_for_schema(&schema, "stakeholder_gate_allows_me", args),
+            async {
+                tokio::time::timeout(
+                    STAKEHOLDER_GATE_TIMEOUT,
+                    self.membership_call_for_schema(&schema, "stakeholder_gate_allows_me", args),
+                )
+                .await
+                .unwrap_or_else(|_| Err(Status::deadline_exceeded("stakeholder gate timed out")))
+            },
         );
         let body = roster?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
@@ -1355,8 +1371,8 @@ impl CloudSyncSvc {
 
     /// [`Self::membership_call`]'s body, taking the target schema as an explicit
     /// argument instead of resolving it internally. Every caller that ALSO makes
-    /// another awaited network call using the same schema (currently just
-    /// `initiate_admission`'s worker round-trip) must resolve the schema ONCE, up
+    /// another awaited network call using the same schema (`initiate_admission`'s
+    /// worker round-trip, `list_members`' stakeholder gate) must resolve the schema ONCE, up
     /// front, and pass that same string to both calls — resolving it separately in
     /// each (the bug `membership_call` alone used to reproduce here) leaves a
     /// window in which a concurrent `ActivateDatabase`/`BindTenant` swaps
@@ -3994,7 +4010,10 @@ mod tests {
 
     /// A mock PostgREST serving one canned response per `/rpc/<name>` path, for
     /// handlers that make several calls. Each connection gets one response and is
-    /// closed; every request received is forwarded on the returned channel.
+    /// closed; every request received is forwarded on the returned channel. A
+    /// status line of `"hang"` accepts the request and never answers. Request
+    /// bodies are read up to Content-Length (reqwest's `.json()` always sets it;
+    /// a chunked body would be cut short).
     async fn mock_postgrest_routes(
         routes: Vec<(&'static str, &'static str, String)>,
     ) -> (String, mpsc::UnboundedReceiver<String>) {
@@ -4034,17 +4053,20 @@ mod tests {
                         }
                     }
                     let req = String::from_utf8_lossy(&buf).into_owned();
+                    let _ = req_tx.send(req.clone());
                     let (status_line, body) = routes
                         .iter()
                         .find(|(rpc, _, _)| req.starts_with(&format!("POST /rest/v1/rpc/{rpc} ")))
                         .map(|(_, st, b)| (*st, b.clone()))
                         .unwrap_or(("500 Internal Server Error", "{}".to_string()));
+                    if status_line == "hang" {
+                        std::future::pending::<()>().await;
+                    }
                     let resp = format!(
                         "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = req_tx.send(req);
                 });
             }
         });
@@ -4160,6 +4182,21 @@ mod tests {
         assert_eq!(res.unwrap().stakeholder_gate_allows_caller, None);
         let (res, _rx) = list_members_with_gate("200 OK", "null").await;
         assert_eq!(res.unwrap().stakeholder_gate_allows_caller, None);
+    }
+
+    /// A gate call that never answers must not hold the roster: past the gate
+    /// timeout ListMembers answers with the roster and an unknown flag.
+    #[tokio::test]
+    async fn list_members_hanging_gate_times_out_to_unknown() {
+        let started = std::time::Instant::now();
+        let (res, _rx) = list_members_with_gate("hang", "").await;
+        let res = res.expect("roster survives a hanging gate");
+        assert_eq!(res.stakeholder_gate_allows_caller, None);
+        assert_eq!(res.members.len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "waited for the HTTP timeout"
+        );
     }
 
     /// The roster's own failure still fails the call, whatever the gate says.
