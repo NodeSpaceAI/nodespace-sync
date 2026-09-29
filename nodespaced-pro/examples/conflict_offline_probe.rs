@@ -93,6 +93,9 @@ async fn main() -> Result<()> {
             cli.delete_node(DeleteNodeRequest {
                 node_id: id,
                 version: None,
+                dry_run: false,
+                expected_descendant_count: None,
+                expected_node_type: None,
             })
             .await
             .context("delete node")?;

@@ -776,10 +776,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             })
         };
 
-        // Post-import push-unsynced sweep. The bulk-import path notifies
-        // root-only (`bulk_create_hierarchy_root_notify`), so the live event-driven
-        // push never sees the child content nodes and they stay local-only. This
-        // independent task closes that gap: a connect-time heal pass plus a
+        // Post-import push-unsynced sweep. The bulk-import path
+        // (`NodeService::bulk_create_hierarchy_trusted`) used to notify root-only,
+        // so the live event-driven push never saw the child content nodes and they
+        // stayed local-only; core now emits one `NodeCreated` per inserted node.
+        // This independent task stays as the safety net for anything the live
+        // push missed (e.g. an import done while the socket was down): a
+        // connect-time heal pass plus a
         // debounced pass after each settled burst of local node-create events. It
         // pushes any cloud-missing node via the idempotent atomic node+member_of
         // insert, then the `has_child` edges. Independent and best-effort: every
@@ -988,10 +991,11 @@ fn is_local_node_create(env: &EventEnvelope) -> bool {
 /// Post-import "push unsynced" sweep state: the writer/node-service/
 /// sync-state/collection every pass needs, grouped so `run` and its helper don't
 /// thread five params by hand. The bulk-import path
-/// (`bulk_create_hierarchy_root_notify`) emits a `NodeCreated` event only for each
-/// document ROOT, not the child content nodes, while the Pro push is event-driven
-/// — so imported children never push and stay local-only (1477 created, ~129
-/// reached the tenant in the repro). This independent task closes the gap:
+/// (`NodeService::bulk_create_hierarchy_trusted`) once emitted a `NodeCreated`
+/// event only for each document ROOT, not the child content nodes, while the Pro
+/// push is event-driven — so imported children never pushed and stayed
+/// local-only (1477 created, ~129 reached the tenant in the repro). Core now emits
+/// one event per inserted node; this independent task remains the safety net:
 ///
 /// 1. a **connect-time heal** pass (catches imports done while the socket was down);
 /// 2. a **debounced pass after each settled burst** of local node-create events
@@ -2787,7 +2791,9 @@ mod tests {
 
         let requests = seen.lock().unwrap().clone();
         assert!(
-            !requests.iter().any(|(method, ..)| method == "PATCH"),
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PATCH" && path.contains(&format!("id=eq.{id}"))),
             "a never-synced local row must not be written over the cloud row: {requests:?}"
         );
         assert_eq!(
@@ -2925,7 +2931,9 @@ mod tests {
 
         let requests = seen.lock().unwrap().clone();
         assert!(
-            !requests.iter().any(|(method, ..)| method == "PATCH"),
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PATCH" && path.contains(&format!("id=eq.{id}"))),
             "no evidence of descent means no write — the peer's row must survive: {requests:?}"
         );
 
@@ -4435,7 +4443,9 @@ mod tests {
 
         let requests = seen.lock().unwrap().clone();
         assert!(
-            !requests.iter().any(|(method, ..)| method == "PATCH"),
+            !requests
+                .iter()
+                .any(|(method, path, _)| method == "PATCH" && path.contains(&format!("id=eq.{id}"))),
             "the newer remote edit stands — no local content is written over it: {requests:?}"
         );
         assert_eq!(

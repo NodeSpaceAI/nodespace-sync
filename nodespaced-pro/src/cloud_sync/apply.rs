@@ -1459,7 +1459,18 @@ async fn mark_possible_duplicate(ns: &Arc<NodeService>, id: &str, core: &nodespa
         // OTHER conflict is found deterministically rather than by scan order.
         match ns
             .store()
-            .find_conflicting_unique(&core.node_type, field, value, Some(id), *case_insensitive)
+            .find_conflicting_unique(
+                &core.node_type,
+                // Bucket = the type itself: `get_schema_node` above lists the
+                // type's own declared fields, whose values live under that type's
+                // namespace (only an `extends`-inherited field is bucketed under
+                // an ancestor).
+                &core.node_type,
+                field,
+                value,
+                Some(id),
+                *case_insensitive,
+            )
             .await
         {
             Ok(Some(_other)) => {
@@ -3940,8 +3951,8 @@ mod tests {
                 serde_json::from_value(serde_json::json!({
                     "id": id,
                     "node_type": "person",
-                    "content": name,
-                    "properties": { "person": { "name": name, "email": email } },
+                    "content": "",
+                    "properties": { "person": { "first_name": name, "email": email } },
                     "version": version,
                 }))
                 .unwrap(),
@@ -4014,8 +4025,8 @@ mod tests {
         ns.create_node(Node::new_with_id(
             "existing".into(),
             "person".into(),
-            "Alice".into(),
-            serde_json::json!({ "person": { "name": "Alice", "email": "a@x.com" } }),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Alice", "email": "a@x.com" } }),
         ))
         .await
         .unwrap();
@@ -4047,8 +4058,8 @@ mod tests {
         ns.create_node(Node::new_with_id(
             "existing".into(),
             "person".into(),
-            "Alice".into(),
-            serde_json::json!({ "person": { "name": "Alice", "email": "a@x.com" } }),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Alice", "email": "a@x.com" } }),
         ))
         .await
         .unwrap();
@@ -4093,16 +4104,16 @@ mod tests {
         ns.create_node(Node::new_with_id(
             "existing".into(),
             "person".into(),
-            "Alice".into(),
-            serde_json::json!({ "person": { "name": "Alice", "email": "a@x.com" } }),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Alice", "email": "a@x.com" } }),
         ))
         .await
         .unwrap();
         ns.create_node(Node::new_with_id(
             "incoming".into(),
             "person".into(),
-            "Alice (dup)".into(),
-            serde_json::json!({ "person": { "name": "Alice (dup)", "email": "a@x.com" } }),
+            String::new(),
+            serde_json::json!({ "person": { "first_name": "Alice (dup)", "email": "a@x.com" } }),
         ))
         .await
         .unwrap();
