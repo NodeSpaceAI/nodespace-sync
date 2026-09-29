@@ -554,12 +554,15 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let (roster, gate) = tokio::join!(
             self.membership_call_for_schema(&schema, "list_members", args.clone()),
             async {
-                tokio::time::timeout(
+                match tokio::time::timeout(
                     STAKEHOLDER_GATE_TIMEOUT,
                     self.membership_call_for_schema(&schema, "stakeholder_gate_allows_me", args),
                 )
                 .await
-                .unwrap_or_else(|_| Err(Status::deadline_exceeded("stakeholder gate timed out")))
+                {
+                    Ok(gate) => gate,
+                    Err(_) => Err(Status::deadline_exceeded("stakeholder gate timed out")),
+                }
             },
         );
         let body = roster?;
