@@ -14,7 +14,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::migration::push::{is_migratable_id, push_children_edges, push_node, NodePushOutcome};
+use std::collections::HashSet;
+
+use crate::migration::push::{
+    is_migratable_id, is_unclassified_ai_chat_rejection, push_children_edges_except, push_node,
+    NodePushOutcome,
+};
 use crate::migration::verify::{verify_counts, VerifyReport};
 use crate::push::postgrest::PostgrestWriter;
 
@@ -56,13 +61,20 @@ impl MigrationEvent {
             ),
         }
     }
-    fn pushed_nodes(pushed: usize, already: usize, rls_rejected: usize, total: usize) -> Self {
+    fn pushed_nodes(t: &NodeTally, total: usize) -> Self {
+        let NodeTally {
+            pushed,
+            already_present,
+            rls_rejected,
+            ref classification_refused,
+        } = *t;
         Self {
             phase: MigrationPhase::Stamping,
-            processed: (pushed + already) as i64,
+            processed: (pushed + already_present) as i64,
             total: total as i64,
             detail: format!(
-                "pushed {pushed} nodes ({already} already present, {rls_rejected} RLS-rejected)"
+                "pushed {pushed} nodes ({already_present} already present, {rls_rejected} RLS-rejected, {} ai-chats refused as unclassified)",
+                classification_refused.len()
             ),
         }
     }
@@ -142,16 +154,41 @@ pub struct MigrationReport {
     pub already_present: usize,
     /// Rejected by RLS — did NOT land. A real drop.
     pub rls_rejected: usize,
+    /// Ids of `ai-chat` nodes the cloud still refused (`23514`, not classified
+    /// into a restricted collection) after the retry pass — did NOT land. They
+    /// stay unsynced locally, so a later connect-heal sweep retries them; their
+    /// `has_child` edges were not pushed.
+    pub classification_refused: Vec<String>,
     pub edges_pushed: usize,
     pub verify: VerifyReport,
 }
 
 impl MigrationReport {
     /// A clean migration: every migratable node is present in cloud AND nothing
-    /// was RLS-dropped. (`non_migratable_skipped` is reported but not a failure —
-    /// those nodes are intentionally out of scope; see [`is_migratable_id`].)
+    /// was RLS-dropped or refused as an unclassified ai-chat.
+    /// (`non_migratable_skipped` is reported but not a failure — those nodes are
+    /// intentionally out of scope; see [`is_migratable_id`].)
     pub fn ok(&self) -> bool {
-        self.verify.ok() && self.rls_rejected == 0
+        self.verify.ok() && self.rls_rejected == 0 && self.classification_refused.is_empty()
+    }
+}
+
+/// Running per-outcome node counts for one migration's node pass.
+#[derive(Debug, Default)]
+struct NodeTally {
+    pushed: usize,
+    already_present: usize,
+    rls_rejected: usize,
+    classification_refused: Vec<String>,
+}
+
+impl NodeTally {
+    fn record(&mut self, outcome: NodePushOutcome) {
+        match outcome {
+            NodePushOutcome::Pushed => self.pushed += 1,
+            NodePushOutcome::AlreadyPresent => self.already_present += 1,
+            NodePushOutcome::RlsRejected => self.rls_rejected += 1,
+        }
     }
 }
 
@@ -215,42 +252,71 @@ impl MigrationPlan {
             .await;
 
         // --- Push every node (atomic node+member_of into the collection) ---
-        let mut pushed = 0;
-        let mut already_present = 0;
-        let mut rls_rejected = 0;
+        //
+        // An ai-chat the cloud refuses as unclassified (`23514`) is deferred, not
+        // fatal: the refusal is transient when the landing collection is still an
+        // open placeholder (seeded by an earlier node's FK-heal) because its own
+        // restricted row has not been pushed yet. Every other error stays fatal.
+        let mut tally = NodeTally::default();
+        let mut deferred = Vec::new();
         for node in &nodes {
             if cancel.is_cancelled() {
                 bail!("migration: cancelled mid-push");
             }
-            match push_node(writer, jwt, node, collection)
-                .await
-                .context("migration: push node")?
-            {
-                NodePushOutcome::Pushed => pushed += 1,
-                NodePushOutcome::AlreadyPresent => already_present += 1,
-                NodePushOutcome::RlsRejected => rls_rejected += 1,
+            match push_node(writer, jwt, node, collection).await {
+                Ok(outcome) => tally.record(outcome),
+                Err(e) if is_unclassified_ai_chat_rejection(node, &e) => {
+                    info!(node_id = %node.id, error = %e, "migration: ai-chat refused as unclassified — deferring to the retry pass");
+                    deferred.push(node);
+                }
+                Err(e) => return Err(e.context("migration: push node")),
+            }
+        }
+
+        // --- Retry deferred ai-chats once, after the full node pass ---
+        //
+        // The node pass is where the landing collection's own row is pushed,
+        // which replaces an open placeholder with the real restricted row. Once
+        // it has finished, nothing later in the migration changes a chat's
+        // classification, so a single retry here is both the earliest point one
+        // can succeed and the last one worth making. It runs before the edge pass
+        // so a chat that lands here still gets its has_child edges.
+        for node in deferred {
+            if cancel.is_cancelled() {
+                bail!("migration: cancelled mid-push");
+            }
+            match push_node(writer, jwt, node, collection).await {
+                Ok(outcome) => tally.record(outcome),
+                Err(e) if is_unclassified_ai_chat_rejection(node, &e) => {
+                    warn!(node_id = %node.id, %collection, error = %e, "migration: ai-chat still refused as unclassified after retry — NOT migrated, left unsynced for a later sweep");
+                    tally.classification_refused.push(node.id.clone());
+                }
+                Err(e) => return Err(e.context("migration: push node (retry)")),
             }
         }
         let _ = self
             .progress
-            .send(MigrationEvent::pushed_nodes(
-                pushed,
-                already_present,
-                rls_rejected,
-                local_total,
-            ))
+            .send(MigrationEvent::pushed_nodes(&tally, local_total))
             .await;
 
         // --- Push the has_child tree (after all nodes exist) ---
+        //
+        // A refused chat is not in cloud, so any has_child edge touching it would
+        // FK-fail on the missing endpoint and abort the edge pass: skip it as
+        // both parent and child.
+        let refused: HashSet<String> = tally.classification_refused.iter().cloned().collect();
         let mut edges_pushed = 0;
         for node in &nodes {
             if cancel.is_cancelled() {
                 bail!("migration: cancelled mid-edge-push");
             }
-            // `false`: a first-ever sync into a fresh tenant can never have a
-            // pre-existing has_child edge to retire, so skip the connect-heal
-            // sweep's stale-parent backstop and its extra per-child probe.
-            edges_pushed += push_children_edges(ns, writer, jwt, &node.id, false)
+            if refused.contains(&node.id) {
+                continue;
+            }
+            // No stale-parent backstop: a first-ever sync into a fresh tenant can
+            // never have a pre-existing has_child edge to retire, so skip the
+            // connect-heal sweep's extra per-child probe.
+            edges_pushed += push_children_edges_except(ns, writer, jwt, &node.id, &refused)
                 .await
                 .context("migration: push edges")?;
         }
@@ -268,12 +334,19 @@ impl MigrationPlan {
         let verify = verify_counts(local_total, cloud_present);
         let _ = self.progress.send(MigrationEvent::verifying(&verify)).await;
 
+        let NodeTally {
+            pushed,
+            already_present,
+            rls_rejected,
+            classification_refused,
+        } = tally;
         let report = MigrationReport {
             local_total,
             non_migratable_skipped,
             pushed,
             already_present,
             rls_rejected,
+            classification_refused,
             edges_pushed,
             verify,
         };
@@ -282,6 +355,7 @@ impl MigrationPlan {
                 local_total,
                 cloud_present,
                 rls_rejected,
+                classification_refused = ?report.classification_refused,
                 non_migratable_skipped,
                 delta = report.verify.delta(),
                 "migration: incomplete — some nodes did not land"
@@ -309,6 +383,7 @@ mod tests {
             pushed: local_total - rls_rejected,
             already_present: 0,
             rls_rejected,
+            classification_refused: Vec::new(),
             edges_pushed: 0,
             verify: verify_counts(local_total, cloud_present),
         }
@@ -321,7 +396,16 @@ mod tests {
             MigrationPhase::Scanning
         );
         assert_eq!(
-            MigrationEvent::pushed_nodes(3, 1, 1, 5).phase,
+            MigrationEvent::pushed_nodes(
+                &NodeTally {
+                    pushed: 3,
+                    already_present: 1,
+                    rls_rejected: 1,
+                    classification_refused: Vec::new(),
+                },
+                5
+            )
+            .phase,
             MigrationPhase::Stamping
         );
         assert_eq!(
@@ -405,6 +489,369 @@ mod tests {
         );
     }
 
+    const LANDING: &str = "ffffffff-0000-0000-0000-000000000001";
+    const CHAT: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+    const CHECK_BODY: &str =
+        r#"{"code":"23514","message":"ai-chat node must be a member_of a restricted collection"}"#;
+
+    /// How the mock cloud treats an `ai-chat` insert.
+    #[derive(Clone, Copy)]
+    enum ChatRule {
+        /// Refuse (`23514`) while the landing collection is not restricted — the
+        /// tenant schema's commit-time classification check.
+        RequireRestrictedLanding,
+        /// Always refuse: the chat can never be classified.
+        AlwaysRefuse,
+    }
+
+    /// Stateful PostgREST stand-in for the migration's node + edge pushes.
+    struct MockCloud {
+        chat_rule: ChatRule,
+        /// Node id whose RPC insert answers with this fixed `(status, body)`.
+        fail_node: Option<(String, u16, String)>,
+        landed: HashSet<String>,
+        landing_restricted: bool,
+        /// `(node_id, status)` for every `insert_node_with_member_of` call.
+        rpc_log: Vec<(String, u16)>,
+        /// `(in_node, out_node)` for every relationship upsert attempted.
+        edge_log: Vec<(String, String)>,
+    }
+
+    impl MockCloud {
+        fn new(chat_rule: ChatRule) -> Self {
+            Self {
+                chat_rule,
+                fail_node: None,
+                landed: HashSet::new(),
+                landing_restricted: false,
+                rpc_log: Vec::new(),
+                edge_log: Vec::new(),
+            }
+        }
+
+        fn restricted(node: &serde_json::Value) -> bool {
+            node["properties"]["collection"]["restrictedToMembers"] == serde_json::json!(true)
+        }
+
+        fn fk_body(missing: &str) -> String {
+            format!(
+                r#"{{"code":"23503","details":"Key (in_node)=({missing}) is not present in table \"nodes\".","message":"violates foreign key constraint \"relationships_in_node_fkey\""}}"#
+            )
+        }
+
+        fn rpc(&mut self, body: &serde_json::Value) -> (u16, String) {
+            let node = &body["p_node"];
+            let id = node["id"].as_str().unwrap_or_default().to_string();
+            let (status, resp) =
+                if let Some((_, st, b)) = self.fail_node.as_ref().filter(|(f, _, _)| *f == id) {
+                    (*st, b.clone())
+                } else if self.landed.contains(&id) {
+                    (
+                        409,
+                        r#"{"code":"23505","message":"duplicate key"}"#.to_string(),
+                    )
+                } else if id == LANDING {
+                    self.landing_restricted = Self::restricted(node);
+                    self.landed.insert(id.clone());
+                    (204, String::new())
+                } else if !self.landed.contains(LANDING) {
+                    (409, Self::fk_body(LANDING))
+                } else if node["node_type"] == "ai-chat"
+                    && match self.chat_rule {
+                        ChatRule::RequireRestrictedLanding => !self.landing_restricted,
+                        ChatRule::AlwaysRefuse => true,
+                    }
+                {
+                    (400, CHECK_BODY.to_string())
+                } else {
+                    self.landed.insert(id.clone());
+                    (204, String::new())
+                };
+            self.rpc_log.push((id, status));
+            (status, resp)
+        }
+
+        fn handle(&mut self, method: &str, target: &str, body: &str) -> (u16, String) {
+            let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let path = target.split('?').next().unwrap_or_default();
+            match (method, path) {
+                ("POST", "/rest/v1/rpc/insert_node_with_member_of") => self.rpc(&json),
+                // FK-heal seed of the landing collection: an OPEN placeholder.
+                ("POST", "/rest/v1/nodes") => {
+                    let id = json["id"].as_str().unwrap_or_default().to_string();
+                    if !self.landed.insert(id.clone()) {
+                        return (409, r#"{"code":"23505"}"#.to_string());
+                    }
+                    if id == LANDING {
+                        self.landing_restricted = Self::restricted(&json);
+                    }
+                    (201, String::new())
+                }
+                // Placeholder reconcile: the collection's real row replaces it.
+                ("PATCH", "/rest/v1/nodes") => {
+                    if target.contains(LANDING) {
+                        self.landing_restricted = Self::restricted(&json);
+                    }
+                    (200, r#"[{"version":2}]"#.to_string())
+                }
+                ("POST", "/rest/v1/relationships") => {
+                    let in_node = json["in_node"].as_str().unwrap_or_default().to_string();
+                    let out_node = json["out_node"].as_str().unwrap_or_default().to_string();
+                    self.edge_log.push((in_node.clone(), out_node.clone()));
+                    let missing = [&in_node, &out_node]
+                        .into_iter()
+                        .find(|n| !self.landed.contains(*n))
+                        .cloned();
+                    match missing {
+                        Some(missing) => (409, Self::fk_body(&missing)),
+                        None => (201, String::new()),
+                    }
+                }
+                // count_present: every landed id named in the `in.(…)` filter.
+                ("GET", "/rest/v1/nodes") => {
+                    let n = self.landed.iter().filter(|id| target.contains(*id)).count();
+                    (200, format!(r#"[{{"count":{n}}}]"#))
+                }
+                _ => (404, format!("unexpected {method} {target}")),
+            }
+        }
+    }
+
+    /// Serve `mock` over HTTP, one request per connection.
+    async fn spawn_mock_cloud(mock: std::sync::Arc<std::sync::Mutex<MockCloud>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mock = mock.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + content_length {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = request_line.next().unwrap_or("").to_string();
+                    let target = request_line.next().unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    let (status, resp_body) = mock.lock().unwrap().handle(&method, &target, &body);
+                    let resp = format!(
+                        "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len(),
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        ns: NodeService,
+        writer: PostgrestWriter,
+        mock: std::sync::Arc<std::sync::Mutex<MockCloud>>,
+    }
+
+    /// A local store holding an ai-chat created BEFORE its restricted landing
+    /// collection, so the migration pushes the chat first and the collection's
+    /// FK-heal seeds an open placeholder under it.
+    async fn harness(mock: MockCloud) -> Harness {
+        use crate::echo::EchoGuard;
+        use crate::push::postgrest::PostgrestConfig;
+        use nodespace_core::{Node, SqliteStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        ns.create_node(Node::new_with_id(
+            CHAT.into(),
+            "ai-chat".into(),
+            "Chat".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            LANDING.into(),
+            "collection".into(),
+            "My Workspace".into(),
+            serde_json::json!({ "collection": { "restrictedToMembers": true } }),
+        ))
+        .await
+        .unwrap();
+
+        let mock = Arc::new(std::sync::Mutex::new(mock));
+        let base_url = spawn_mock_cloud(mock.clone()).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        Harness {
+            _dir: dir,
+            ns,
+            writer,
+            mock,
+        }
+    }
+
+    async fn run_plan(h: &Harness) -> Result<MigrationReport> {
+        let (tx, _rx) = mpsc::channel(64);
+        MigrationPlan::new(
+            MigrationConfig {
+                collection: LANDING.into(),
+            },
+            tx,
+        )
+        .run(&h.ns, &h.writer, "jwt", &CancellationToken::new())
+        .await
+    }
+
+    fn chat_attempts(mock: &MockCloud) -> Vec<u16> {
+        mock.rpc_log
+            .iter()
+            .filter(|(id, _)| id == CHAT)
+            .map(|(_, st)| *st)
+            .collect()
+    }
+
+    /// The chat is pushed while its landing collection is still an open
+    /// placeholder and is refused (23514). The migration must defer it, not
+    /// abort, and land it once the collection's restricted row is in.
+    #[tokio::test]
+    async fn ai_chat_refused_before_its_restricted_collection_lands_on_retry() {
+        let h = harness(MockCloud::new(ChatRule::RequireRestrictedLanding)).await;
+
+        let report = run_plan(&h)
+            .await
+            .expect("a transient classification refusal must not abort the migration");
+
+        let mock = h.mock.lock().unwrap();
+        // The scenario really happened: first attempt refused, then the retry
+        // landed after the collection's own push restricted it.
+        assert_eq!(chat_attempts(&mock), vec![400, 204]);
+        assert!(mock.landing_restricted);
+        assert!(mock.landed.contains(CHAT), "chat landed in cloud");
+        assert!(report.classification_refused.is_empty());
+        assert!(report.ok(), "migration is clean: {report:?}");
+    }
+
+    /// The chat can never be classified. The migration still completes (edges
+    /// and verify run) and reports the chat as not migrated; no has_child edge
+    /// into the missing chat is attempted.
+    #[tokio::test]
+    async fn ai_chat_never_classifiable_is_reported_not_migrated_and_migration_completes() {
+        use nodespace_core::{InsertPosition, Node};
+
+        let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
+        // Give the chat a parent with a sibling, so the edge pass would touch it.
+        let parent =
+            h.ns.create_node(Node::new(
+                "text".into(),
+                "parent".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let sibling =
+            h.ns.create_node(Node::new(
+                "text".into(),
+                "sibling".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        h.ns.create_parent_edge(CHAT, &parent, InsertPosition::End)
+            .await
+            .unwrap();
+        h.ns.create_parent_edge(&sibling, &parent, InsertPosition::End)
+            .await
+            .unwrap();
+
+        let report = run_plan(&h)
+            .await
+            .expect("a persistent classification refusal must not abort the migration");
+
+        let mock = h.mock.lock().unwrap();
+        assert_eq!(
+            chat_attempts(&mock),
+            vec![400, 400],
+            "refused, retried once, refused again"
+        );
+        assert!(!mock.landed.contains(CHAT));
+        assert_eq!(report.classification_refused, vec![CHAT.to_string()]);
+        assert!(!report.ok(), "a refused chat is a reported drop");
+        assert!(
+            !mock.edge_log.iter().any(|(i, o)| i == CHAT || o == CHAT),
+            "no edge touching the missing chat is pushed: {:?}",
+            mock.edge_log
+        );
+        assert!(
+            mock.edge_log.contains(&(parent.clone(), sibling.clone())),
+            "the rest of the edge pass still ran"
+        );
+        assert!(report.edges_pushed >= 1);
+    }
+
+    /// Anything other than an ai-chat's 23514 stays fatal, exactly as before:
+    /// a different SQLSTATE on the chat, and a 23514 on a non-chat node.
+    #[tokio::test]
+    async fn other_push_errors_stay_fatal() {
+        let other = r#"{"code":"22P02","message":"invalid input syntax"}"#;
+        let mut mock = MockCloud::new(ChatRule::RequireRestrictedLanding);
+        mock.fail_node = Some((CHAT.into(), 400, other.into()));
+        let h = harness(mock).await;
+        let err = run_plan(&h)
+            .await
+            .expect_err("a non-23514 chat push error must abort");
+        assert!(format!("{err:#}").contains("22P02"), "{err:#}");
+        assert_eq!(chat_attempts(&h.mock.lock().unwrap()), vec![400]);
+
+        let mut mock = MockCloud::new(ChatRule::RequireRestrictedLanding);
+        mock.fail_node = Some((LANDING.into(), 400, CHECK_BODY.into()));
+        let h = harness(mock).await;
+        let err = run_plan(&h)
+            .await
+            .expect_err("a 23514 on a non-chat node must abort");
+        assert!(format!("{err:#}").contains("23514"), "{err:#}");
+    }
+
     #[test]
     fn report_ok_requires_all_present_and_no_rls_drop() {
         // All present, nothing dropped → ok, Done.
@@ -415,6 +862,12 @@ mod tests {
         // An RLS drop leaves a node absent in cloud → not ok.
         let dropped = report(5, 1, 4);
         assert!(!dropped.ok());
+
+        // An ai-chat refused as unclassified did not land → not ok, even if the
+        // counts alone would pass.
+        let mut refused = report(5, 0, 5);
+        refused.classification_refused = vec!["chat".into()];
+        assert!(!refused.ok());
 
         // non_migratable_skipped alone is reported but NOT a failure.
         let mut skipped_only = report(5, 0, 5);

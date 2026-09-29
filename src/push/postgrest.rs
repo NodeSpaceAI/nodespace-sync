@@ -200,6 +200,13 @@ pub fn classify_insert(status: u16, body: &str, written_version: i64) -> Result<
         }
         .into());
     }
+    if is_check_violation(status, body) {
+        return Err(CheckViolation {
+            status,
+            body: body.to_string(),
+        }
+        .into());
+    }
     bail!("PostgREST INSERT failed: HTTP {status}: {body}")
 }
 
@@ -247,6 +254,38 @@ pub fn is_fk_violation(status: u16, body: &str) -> bool {
 #[derive(Debug, thiserror::Error)]
 #[error("PostgREST write violated a foreign key: HTTP {status}: {body}")]
 pub struct FkViolation {
+    pub status: u16,
+    pub body: String,
+}
+
+/// SQLSTATE PostgreSQL raises when a write violates a CHECK constraint — or when
+/// a trigger raises `check_violation` itself, as the tenant schema's commit-time
+/// ai-chat classification trigger does for a chat committed without a
+/// `member_of` edge into a live restricted collection.
+pub const SQLSTATE_CHECK_VIOLATION: &str = "23514";
+
+/// Does the response indicate a CHECK violation (`23514`)? PostgREST reports it
+/// as a client error (HTTP 400) with the SQLSTATE in the JSON `code`. Matched on
+/// the parsed `code` field only — never on the SQLSTATE appearing somewhere in
+/// the message text — so an unrelated error that merely mentions the digits is
+/// not mistaken for one.
+pub fn is_check_violation(status: u16, body: &str) -> bool {
+    if !(400..500).contains(&status) {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|c| c == SQLSTATE_CHECK_VIOLATION)
+}
+
+/// A CHECK violation (`23514`) on a cloud INSERT, carried as a typed error so a
+/// caller can recognize it by `anyhow` downcast instead of string-matching. The
+/// message is identical to the untyped INSERT failure it replaces, so anything
+/// that logs or inspects the text sees no change.
+#[derive(Debug, thiserror::Error)]
+#[error("PostgREST INSERT failed: HTTP {status}: {body}")]
+pub struct CheckViolation {
     pub status: u16,
     pub body: String,
 }
@@ -1517,6 +1556,46 @@ mod tests {
         assert!(!is_fk_violation(200, "{}"));
         assert!(!is_fk_violation(403, FK_BODY)); // right SQLSTATE, wrong status
         assert!(!is_fk_violation(409, "not json"));
+    }
+
+    /// The tenant schema's commit-time ai-chat classification rejection, as
+    /// PostgREST reports it.
+    const CHECK_BODY: &str = r#"{"code":"23514","details":null,"hint":null,"message":"ai-chat node must be a member_of a restricted collection"}"#;
+
+    #[test]
+    fn detects_check_violation_only_on_parsed_23514_code() {
+        assert!(is_check_violation(400, CHECK_BODY));
+        // Other SQLSTATEs, success, a server error, and non-JSON bodies are not.
+        assert!(!is_check_violation(409, FK_BODY));
+        assert!(!is_check_violation(
+            400,
+            r#"{"code":"22P02","message":"bad"}"#
+        ));
+        assert!(!is_check_violation(200, CHECK_BODY));
+        assert!(!is_check_violation(500, CHECK_BODY));
+        // The digits appearing in a message are not the SQLSTATE.
+        assert!(!is_check_violation(
+            400,
+            r#"{"code":"P0001","message":"row 23514 rejected"}"#
+        ));
+        assert!(!is_check_violation(400, "23514"));
+    }
+
+    /// A 23514 surfaces as a typed, downcastable [`CheckViolation`] whose text is
+    /// unchanged from the untyped INSERT failure it replaces.
+    #[test]
+    fn check_violation_surfaces_as_typed_error_with_unchanged_text() {
+        let err = classify_insert(400, CHECK_BODY, 1).unwrap_err();
+        let check = err
+            .downcast_ref::<CheckViolation>()
+            .expect("insert path carries the typed CheckViolation");
+        assert_eq!(check.status, 400);
+        assert_eq!(
+            err.to_string(),
+            format!("PostgREST INSERT failed: HTTP 400: {CHECK_BODY}")
+        );
+        let err = classify_insert(400, r#"{"code":"22P02"}"#, 1).unwrap_err();
+        assert!(err.downcast_ref::<CheckViolation>().is_none());
     }
 
     /// An FK violation classifies as a typed [`FkViolation`] (downcastable) so
