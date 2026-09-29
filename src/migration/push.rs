@@ -123,7 +123,10 @@ pub async fn push_node(
 /// pushed into the placeholder is refused until the collection's real
 /// (restricted) row replaces it. Only this exact pairing — an `ai-chat` node and
 /// the typed [`CheckViolation`] the writer raises for a parsed `23514` code — is
-/// recognized; a 23514 on any other node type, or any other error, is not.
+/// recognized; a 23514 on any other node type, or any other error, is not. Any
+/// CHECK violation on an ai-chat insert counts, not only the classification
+/// trigger's; a different one is still reported as a refused (not migrated)
+/// chat, never silently dropped.
 pub fn is_unclassified_ai_chat_rejection(node: &Node, err: &anyhow::Error) -> bool {
     node.node_type == AI_CHAT_NODE_TYPE && err.downcast_ref::<CheckViolation>().is_some()
 }

@@ -288,7 +288,7 @@ impl MigrationPlan {
             match push_node(writer, jwt, node, collection).await {
                 Ok(outcome) => tally.record(outcome),
                 Err(e) if is_unclassified_ai_chat_rejection(node, &e) => {
-                    warn!(node_id = %node.id, %collection, error = %e, "migration: ai-chat still refused as unclassified after retry — NOT migrated, left unsynced for a later sweep");
+                    warn!(node_id = %node.id, %collection, error = %e, "migration: ai-chat still refused as unclassified after retry — NOT migrated, left unsynced for a later sweep (likely cause: the landing collection is not restricted in cloud)");
                     tally.classification_refused.push(node.id.clone());
                 }
                 Err(e) => return Err(e.context("migration: push node (retry)")),
@@ -511,6 +511,9 @@ mod tests {
         fail_node: Option<(String, u16, String)>,
         landed: HashSet<String>,
         landing_restricted: bool,
+        /// Version the cloud's landing-collection row holds (the FK-heal seed
+        /// writes 1); the placeholder PATCH only lands at this version (OCC).
+        landing_version: i64,
         /// `(node_id, status)` for every `insert_node_with_member_of` call.
         rpc_log: Vec<(String, u16)>,
         /// `(in_node, out_node)` for every relationship upsert attempted.
@@ -524,6 +527,7 @@ mod tests {
                 fail_node: None,
                 landed: HashSet::new(),
                 landing_restricted: false,
+                landing_version: 0,
                 rpc_log: Vec::new(),
                 edge_log: Vec::new(),
             }
@@ -552,6 +556,7 @@ mod tests {
                     )
                 } else if id == LANDING {
                     self.landing_restricted = Self::restricted(node);
+                    self.landing_version = node["version"].as_i64().unwrap_or(1);
                     self.landed.insert(id.clone());
                     (204, String::new())
                 } else if !self.landed.contains(LANDING) {
@@ -584,15 +589,21 @@ mod tests {
                     }
                     if id == LANDING {
                         self.landing_restricted = Self::restricted(&json);
+                        self.landing_version = json["version"].as_i64().unwrap_or(1);
                     }
                     (201, String::new())
                 }
-                // Placeholder reconcile: the collection's real row replaces it.
+                // Placeholder reconcile: the collection's real row replaces it, but
+                // only when the OCC `version=eq.N` filter matches the cloud row.
                 ("PATCH", "/rest/v1/nodes") => {
-                    if target.contains(LANDING) {
-                        self.landing_restricted = Self::restricted(&json);
+                    let occ = format!("version=eq.{}", self.landing_version);
+                    if !target.contains(LANDING) || !target.contains(&occ) {
+                        return (200, "[]".to_string());
                     }
-                    (200, r#"[{"version":2}]"#.to_string())
+                    self.landing_restricted = Self::restricted(&json);
+                    self.landing_version =
+                        json["version"].as_i64().unwrap_or(self.landing_version + 1);
+                    (200, format!(r#"[{{"version":{}}}]"#, self.landing_version))
                 }
                 ("POST", "/rest/v1/relationships") => {
                     let in_node = json["in_node"].as_str().unwrap_or_default().to_string();
@@ -803,6 +814,18 @@ mod tests {
         h.ns.create_parent_edge(&sibling, &parent, InsertPosition::End)
             .await
             .unwrap();
+        // ...and a child, so the chat is also a parent in the edge pass.
+        let child =
+            h.ns.create_node(Node::new(
+                "text".into(),
+                "child".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        h.ns.create_parent_edge(&child, CHAT, InsertPosition::End)
+            .await
+            .unwrap();
 
         let report = run_plan(&h)
             .await
@@ -827,6 +850,37 @@ mod tests {
             "the rest of the edge pass still ran"
         );
         assert!(report.edges_pushed >= 1);
+    }
+
+    /// The realistic persistent case: the landing collection was edited locally
+    /// before its first sync, so the placeholder reconcile's OCC update misses and
+    /// the cloud row stays the open placeholder. The chat is refused on both
+    /// attempts and reported; the migration still completes.
+    #[tokio::test]
+    async fn ai_chat_reported_when_placeholder_reconcile_occ_misses() {
+        use nodespace_core::models::NodeUpdate;
+
+        let h = harness(MockCloud::new(ChatRule::RequireRestrictedLanding)).await;
+        let landing = h.ns.get_node(LANDING).await.unwrap().unwrap();
+        let edited =
+            h.ns.update_node(
+                LANDING,
+                landing.version,
+                NodeUpdate::new().with_content("My Workspace (renamed)".to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(edited.version > 1, "local landing collection is past v1");
+
+        let report = run_plan(&h)
+            .await
+            .expect("a persistent classification refusal must not abort the migration");
+
+        let mock = h.mock.lock().unwrap();
+        assert!(!mock.landing_restricted, "placeholder reconcile OCC-missed");
+        assert_eq!(chat_attempts(&mock), vec![400, 400]);
+        assert_eq!(report.classification_refused, vec![CHAT.to_string()]);
+        assert!(!report.ok());
     }
 
     /// Anything other than an ai-chat's 23514 stays fatal, exactly as before:
