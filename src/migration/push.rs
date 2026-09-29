@@ -173,8 +173,8 @@ pub async fn push_children_edges(
     // matter which child's network round-trip happens to land first. That
     // makes it safe to fan the children out with the same bounded concurrency
     // the OUTER loop across DIFFERENT parents already uses
-    // (`buffer_unordered(PUSH_CONCURRENCY)` in nodespaced-pro's orchestrator,
-    // the same shared `crate::push::PUSH_CONCURRENCY`) —
+    // (`buffer_unordered(PUSH_CONCURRENCY)` in nodespaced-pro's orchestrator —
+    // the same shared constant) —
     // closing the gap where a parent with many children paid up to 3
     // sequential round-trips (probe, insert, conditional delete) PER CHILD.
     //
