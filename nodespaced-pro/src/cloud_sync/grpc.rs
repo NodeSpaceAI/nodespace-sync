@@ -1309,7 +1309,8 @@ impl CloudSyncSvc {
     /// `42501`→PERMISSION_DENIED (gate rejection — NOT a retryable fault),
     /// `23514`→FAILED_PRECONDITION (last-admin protection),
     /// `22023`→INVALID_ARGUMENT (bad permission / invalid-or-expired code / no such
-    /// request), `P0002`→NOT_FOUND (no such tenant identity); anything else → INTERNAL. On success returns the raw body.
+    /// request), `P0002`→NOT_FOUND (no such tenant identity); anything else →
+    /// INTERNAL. On success returns the raw body.
     pub(super) async fn membership_call(
         &self,
         rpc: &str,
