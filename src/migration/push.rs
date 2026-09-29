@@ -18,15 +18,7 @@ use crate::push::postgrest::{
     InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION,
 };
 use crate::push::supabase::{edge_id, local_parent_edge_wins};
-
-/// Bounded concurrency for the per-child edge work (probe, insert, optional
-/// delete) within one [`push_children_edges`] call. Mirrors the value of
-/// `PUSH_CONCURRENCY` in `nodespaced-pro`'s orchestrator, which fans the OUTER
-/// loop across DIFFERENT parents out the same way — but that constant is
-/// private to a crate that DEPENDS ON this one (`nodespaced-pro` →
-/// `nodespace-sync`), not the reverse, so it can't be imported directly here.
-/// Keep the two values in sync if either changes.
-const CHILD_EDGE_CONCURRENCY: usize = 24;
+use crate::push::PUSH_CONCURRENCY;
 
 /// Whether a local node id can be migrated to the cloud `nodes` table.
 ///
@@ -157,7 +149,7 @@ pub async fn push_node(
 /// some OTHER child's parent, not on a periodic full-tree pass, so there is no
 /// guaranteed later pass to clean up a duplicate it created).
 ///
-/// Children are processed with bounded concurrency (`CHILD_EDGE_CONCURRENCY`),
+/// Children are processed with bounded concurrency (`PUSH_CONCURRENCY`),
 /// not sequentially — see the comment inside this function for why each
 /// child's decide-then-write sequence is safe to run alongside its siblings'.
 pub async fn push_children_edges(
@@ -181,7 +173,8 @@ pub async fn push_children_edges(
     // matter which child's network round-trip happens to land first. That
     // makes it safe to fan the children out with the same bounded concurrency
     // the OUTER loop across DIFFERENT parents already uses
-    // (`buffer_unordered(PUSH_CONCURRENCY)` in nodespaced-pro's orchestrator) —
+    // (`buffer_unordered(PUSH_CONCURRENCY)` in nodespaced-pro's orchestrator,
+    // the same shared `crate::push::PUSH_CONCURRENCY`) —
     // closing the gap where a parent with many children paid up to 3
     // sequential round-trips (probe, insert, conditional delete) PER CHILD.
     //
@@ -195,7 +188,7 @@ pub async fn push_children_edges(
     // the Core→Pro migration path (`retire_stale_parents: false`) relies on to
     // abort the whole migration via `.context(...)?`. The one difference
     // concurrency introduces: sequentially, an error stopped every LATER child
-    // from ever being attempted; concurrently, up to `CHILD_EDGE_CONCURRENCY`
+    // from ever being attempted; concurrently, up to `PUSH_CONCURRENCY`
     // children may already be in flight by the time one child's error is
     // noticed. Every write here is idempotent (deterministic edge id,
     // `sync_seq`-guarded delete), so a retried pass after the error surfaces
@@ -229,7 +222,7 @@ pub async fn push_children_edges(
                 .await
             }
         })
-        .buffer_unordered(CHILD_EDGE_CONCURRENCY)
+        .buffer_unordered(PUSH_CONCURRENCY)
         .collect()
         .await;
 

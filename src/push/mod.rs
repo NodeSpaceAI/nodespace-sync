@@ -17,6 +17,17 @@
 pub mod postgrest;
 pub mod supabase;
 
+/// Max in-flight push RPCs during the unsynced sweep. Each node/edge push is an
+/// independent, network-bound PostgREST round-trip (~one each), so overlapping them
+/// turns a sequential few-per-second crawl (which made a large initial sync take
+/// hours) into ~this many× the throughput. Kept moderate so a burst can't exhaust
+/// the shared connection / hit rate limits.
+///
+/// Single source of truth: used by the orchestrator's outer fan-out across
+/// parents and by [`crate::migration::push`]'s per-child edge fan-out, so the
+/// nested concurrency is tuned in one place.
+pub const PUSH_CONCURRENCY: usize = 24;
+
 pub use postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter, WriteOutcome};
 pub use supabase::{PushNode, SupabasePushConsumer};
 
