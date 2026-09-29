@@ -219,6 +219,42 @@ pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
 const MEMBER_OF_ID_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x6d65_6d62_6572_5f6f_665f_6e73_5f76_3501);
 
+/// A collection membership tier (ADR-037 §3), carried in a person `member_of`
+/// edge's `properties.permission`. Exactly the values the tenant schema accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberPermission {
+    ReadOnly,
+    Modify,
+    Admin,
+}
+
+impl MemberPermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "readOnly",
+            Self::Modify => "modify",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// The tier a local `member_of` edge's properties carry: `None` when there is
+    /// no `permission` key (a content membership). Any other value — JSON `null`
+    /// included — is an error, not `None`: pushed without its tier the edge would
+    /// land at the cloud default `modify`, so an unreadable tier must stop the
+    /// push instead.
+    pub fn from_edge_properties(properties: &Value) -> Result<Option<Self>> {
+        let Some(raw) = properties.get("permission") else {
+            return Ok(None);
+        };
+        match raw.as_str() {
+            Some("readOnly") => Ok(Some(Self::ReadOnly)),
+            Some("modify") => Ok(Some(Self::Modify)),
+            Some("admin") => Ok(Some(Self::Admin)),
+            _ => bail!("unknown member_of permission {raw}; expected admin|modify|readOnly"),
+        }
+    }
+}
+
 /// Does the response indicate a unique / primary-key violation (`23505`)?
 /// PostgREST surfaces it as HTTP 409 with the SQLSTATE in the JSON `code`.
 pub fn is_unique_violation(status: u16, body: &str) -> bool {
@@ -636,7 +672,10 @@ impl PostgrestWriter {
         node_id: &str,
         collection_id: &str,
     ) -> Result<WriteOutcome> {
-        match self.ensure_member_of(jwt, node_id, collection_id).await {
+        match self
+            .ensure_member_of(jwt, node_id, collection_id, None)
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             Err(e) => match e.downcast_ref::<FkViolation>() {
                 Some(fk) if fk_violation_names_collection(&fk.body, collection_id) => {
@@ -645,7 +684,8 @@ impl PostgrestWriter {
                         "membership edge FK-failed on a missing collection row — seeding it and retrying once"
                     );
                     self.ensure_collection_node(jwt, collection_id).await?;
-                    self.ensure_member_of(jwt, node_id, collection_id).await
+                    self.ensure_member_of(jwt, node_id, collection_id, None)
+                        .await
                 }
                 _ => Err(e),
             },
@@ -696,24 +736,46 @@ impl PostgrestWriter {
     /// edge classifier treats as success). Needed when a node already exists in
     /// cloud without its membership edge — otherwise its children's has_child
     /// edges RLS-reject.
+    ///
+    /// `permission` is the tier a PERSON membership carries (`None` for content).
+    /// It is sent as `properties.permission`, because a row without it reads as
+    /// the cloud default `modify` — a `readOnly` grant would otherwise land one
+    /// tier too high. A permission-bearing edge is written create-only
+    /// (`ignore-duplicates`): memberships are changed server-side through the
+    /// membership RPCs, so a stale local copy must never overwrite the tier the
+    /// cloud holds. The flip side: a local-only edit of an existing membership's
+    /// tier is not propagated — tier changes must go through those RPCs.
+    ///
+    /// Sending a tier grants nothing the cloud would not: the `relationships`
+    /// RLS (`can_modify_membership`: admin-only on a restricted collection;
+    /// `not_self_elevation`: no self modify/admin unless already admin) and the
+    /// `enforce_open_admin_grant` trigger (admin on an open collection is
+    /// creator-only) gate every row. An RLS refusal comes back `NotApplied`; the
+    /// trigger's refusal is a `check_violation` and comes back as an error.
     pub async fn ensure_member_of(
         &self,
         jwt: &str,
         node_id: &str,
         collection_id: &str,
+        permission: Option<MemberPermission>,
     ) -> Result<WriteOutcome> {
         let id = uuid::Uuid::new_v5(
             &MEMBER_OF_ID_NAMESPACE,
             format!("{collection_id}:{node_id}:member_of").as_bytes(),
         )
         .to_string();
-        let edge = serde_json::json!({
+        let mut edge = serde_json::json!({
             "id": id,
             "in_node": collection_id,
             "out_node": node_id,
             "relationship_type": "member_of",
         });
-        self.insert_relationship(jwt, &edge).await
+        let Some(permission) = permission else {
+            return self.insert_relationship(jwt, &edge).await;
+        };
+        edge["properties"] = serde_json::json!({ "permission": permission.as_str() });
+        self.post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
+            .await
     }
 
     /// UPSERT a relationship edge (`has_child` / `member_of`). `42501` →
@@ -726,6 +788,18 @@ impl PostgrestWriter {
     /// `merge-duplicates` turns the conflict into an UPDATE so the new order
     /// lands. INSERT of a brand-new edge is unaffected.
     pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
+        self.post_relationship(jwt, edge, "return=minimal, resolution=merge-duplicates")
+            .await
+    }
+
+    /// POST one edge to `relationships` with the given `Prefer` (its conflict
+    /// resolution) and classify the response.
+    async fn post_relationship(
+        &self,
+        jwt: &str,
+        edge: &Value,
+        prefer: &str,
+    ) -> Result<WriteOutcome> {
         let resp = self
             .auth(
                 self.http
@@ -733,14 +807,14 @@ impl PostgrestWriter {
                 jwt,
             )
             .header("Content-Profile", &self.config.schema)
-            .header("Prefer", "return=minimal, resolution=merge-duplicates")
+            .header("Prefer", prefer)
             .json(edge)
             .send()
             .await
-            .context("UPSERT relationships request")?;
+            .context("POST relationships request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
-        // merge-duplicates updates on PK conflict; a stray 23505 is still idempotent.
+        // A stray 23505 is still idempotent under either resolution.
         classify_edge_insert(status, &body)
     }
 
@@ -1207,7 +1281,35 @@ fn require_id(node: &Value) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use serde_json::json;
+
+    /// Every tier the tenant schema accepts maps to itself; no key is no tier;
+    /// anything else is refused rather than read as "no tier".
+    #[test]
+    fn member_permission_reads_exactly_the_cloud_tiers() {
+        for (raw, tier) in [
+            ("readOnly", MemberPermission::ReadOnly),
+            ("modify", MemberPermission::Modify),
+            ("admin", MemberPermission::Admin),
+        ] {
+            let got = MemberPermission::from_edge_properties(&json!({ "permission": raw }))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, tier);
+            assert_eq!(got.as_str(), raw);
+        }
+        assert_eq!(
+            MemberPermission::from_edge_properties(&json!({ "order": 1.0 })).unwrap(),
+            None
+        );
+        for bad in [json!(null), json!("Admin"), json!("owner"), json!(1)] {
+            assert!(
+                MemberPermission::from_edge_properties(&json!({ "permission": bad })).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn require_id_rejects_missing_or_empty() {

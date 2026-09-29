@@ -1978,7 +1978,11 @@ impl PushSweepContext {
                         let writer = writer.clone();
                         let jwt = jwt_owned.clone();
                         async move {
-                            let r = writer.ensure_member_of(&jwt, &member, &collection).await;
+                            // Content/sub-collection memberships only (the
+                            // query excludes persons), so there is no tier.
+                            let r = writer
+                                .ensure_member_of(&jwt, &member, &collection, None)
+                                .await;
                             (member, collection, r)
                         }
                     })

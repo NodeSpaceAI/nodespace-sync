@@ -49,10 +49,39 @@ pub(crate) mod test_server {
     /// (`Connection: close`), so the client reconnects per call — no keep-alive
     /// parsing needed.
     pub async fn spawn(script: Arc<Script>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let (base, seen, _requests) = spawn_recording(script).await;
+        (base, seen)
+    }
+
+    /// One request as the server received it: the raw head (request line plus
+    /// headers) and the body.
+    #[derive(Debug, Clone)]
+    pub struct Recorded {
+        pub head: String,
+        pub body: String,
+    }
+
+    impl Recorded {
+        /// The value of header `name` (case-insensitive), if sent.
+        pub fn header(&self, name: &str) -> Option<&str> {
+            self.head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+            })
+        }
+    }
+
+    /// [`spawn`], additionally returning every request's head and body in the
+    /// order served, for tests that assert on what was sent.
+    pub async fn spawn_recording(
+        script: Arc<Script>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<Recorded>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_srv = seen.clone();
+        let requests: Arc<Mutex<Vec<Recorded>>> = Arc::new(Mutex::new(Vec::new()));
+        let requests_srv = requests.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -60,6 +89,7 @@ pub(crate) mod test_server {
                 };
                 let script = script.clone();
                 let seen = seen_srv.clone();
+                let requests = requests_srv.clone();
                 tokio::spawn(async move {
                     // Read the head, then drain the Content-Length body so the
                     // client never sees a reset mid-request.
@@ -96,6 +126,11 @@ pub(crate) mod test_server {
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("")
                         .to_string();
+                    let body_end = buf.len().min(header_end + content_length);
+                    requests.lock().expect("requests lock").push(Recorded {
+                        head: head.clone(),
+                        body: String::from_utf8_lossy(&buf[header_end..body_end]).to_string(),
+                    });
                     let nth = {
                         let mut s = seen.lock().expect("seen lock");
                         s.push(path.clone());
@@ -111,7 +146,7 @@ pub(crate) mod test_server {
                 });
             }
         });
-        (format!("http://{addr}"), seen)
+        (format!("http://{addr}"), seen, requests)
     }
 
     fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {

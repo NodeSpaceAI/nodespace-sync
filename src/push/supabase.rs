@@ -31,7 +31,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use serde_json::{json, Value};
@@ -45,7 +45,8 @@ use tracing::{debug, error, info, warn};
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{
-    FkViolation, InsertNodeOutcome, PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
+    FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome, COL_IN_NODE,
+    COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -1496,12 +1497,16 @@ where
         // the SAME deterministic id the atomic path uses, so re-pushing the primary
         // membership is a benign idempotent no-op while each secondary membership
         // lands as its own row. Core emits `from_id` = member, `to_id` = collection.
+        // A person membership carries its tier (`permission`), which must reach
+        // the cloud with the edge; an unreadable tier stops the push.
         if rel.relationship_type == "member_of" {
             let member = strip_thing(&rel.from_id);
             let collection = strip_thing(&rel.to_id);
+            let permission = MemberPermission::from_edge_properties(&rel.properties)
+                .with_context(|| format!("member_of edge {} not pushed", rel.id))?;
             return match self
                 .writer
-                .ensure_member_of(&self.token(), member, collection)
+                .ensure_member_of(&self.token(), member, collection, permission)
                 .await
             {
                 Ok(WriteOutcome::Applied { .. }) => {
@@ -2187,6 +2192,100 @@ mod tests {
             vec!["/rest/v1/relationships".to_string()],
             "a member_of event now pushes its edge (previously it was dropped)",
         );
+    }
+
+    /// A person `member_of` edge carries its tier in `permission`. The push must
+    /// send that tier (projected alone — `order` is local-only), because a row
+    /// without it reads as the cloud default `modify`: a `readOnly` grant would
+    /// land one tier too high. It must also be create-only (`ignore-duplicates`),
+    /// so a stale local copy of a membership never overwrites the tier the cloud
+    /// holds — memberships are changed server-side (`set_member` and friends).
+    #[tokio::test]
+    async fn person_member_of_event_pushes_its_permission_create_only() {
+        use crate::push::test_server;
+
+        for tier in ["readOnly", "admin"] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/relationships" => (201, String::new()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let fetch = move |_id: String| -> GateFut { Box::pin(async move { Ok(None) }) };
+            let consumer = test_consumer(&base, fetch);
+
+            let mut ev = rel("m1", "node:person-bob", "node:coll-team", "member_of");
+            ev.properties = json!({ "permission": tier, "order": 1.5 });
+            consumer.handle_rel_upsert(ev, None).await.unwrap();
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "exactly one edge POST: {requests:?}");
+            let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
+            assert_eq!(body["in_node"], "coll-team");
+            assert_eq!(body["out_node"], "person-bob");
+            assert_eq!(
+                body["properties"],
+                json!({ "permission": tier }),
+                "the tier is carried, and only the tier"
+            );
+            let prefer = requests[0].header("Prefer").unwrap_or_default();
+            assert!(
+                prefer.contains("resolution=ignore-duplicates"),
+                "a permission-bearing edge is create-only, never an overwrite: {prefer}"
+            );
+        }
+    }
+
+    /// A tier the cloud does not know must not be pushed at all: sent verbatim it
+    /// violates nothing the client can see, and dropped it lands as `modify`.
+    #[tokio::test]
+    async fn person_member_of_event_with_unknown_permission_is_not_pushed() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> =
+            Arc::new(|_, path| (500, format!("unexpected request: {path}")));
+        let (base, seen) = test_server::spawn(script).await;
+        let fetch = move |_id: String| -> GateFut { Box::pin(async move { Ok(None) }) };
+        let consumer = test_consumer(&base, fetch);
+
+        for bad in [json!("owner"), json!(""), json!(true)] {
+            let mut ev = rel("m1", "node:person-bob", "node:coll-team", "member_of");
+            ev.properties = json!({ "permission": bad });
+            assert!(
+                consumer.handle_rel_upsert(ev, None).await.is_err(),
+                "permission {bad} must be refused"
+            );
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "nothing reaches the cloud for an unknown tier"
+        );
+    }
+
+    /// A content membership has no tier: its push is unchanged — no `properties`
+    /// (the local `order` never leaves the device) and the idempotent
+    /// `merge-duplicates` upsert.
+    #[tokio::test]
+    async fn content_member_of_event_pushes_no_properties() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let fetch = move |_id: String| -> GateFut { Box::pin(async move { Ok(None) }) };
+        let consumer = test_consumer(&base, fetch);
+
+        let mut ev = rel("m1", "node:doc-1", "node:coll-team", "member_of");
+        ev.properties = json!({ "order": 2.0 });
+        consumer.handle_rel_upsert(ev, None).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
+        assert!(body.get("properties").is_none(), "no properties: {body}");
+        let prefer = requests[0].header("Prefer").unwrap_or_default();
+        assert!(prefer.contains("resolution=merge-duplicates"), "{prefer}");
     }
 
     /// When the FK-named endpoint can't be resolved locally (fetch → None), the
