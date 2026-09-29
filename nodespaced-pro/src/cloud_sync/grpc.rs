@@ -154,6 +154,31 @@ fn tenant_member_from_row(m: &serde_json::Value) -> TenantMember {
     }
 }
 
+/// The outcome of `stakeholder_gate_allows_me` as `ListMembersResponse`'s
+/// optional flag. Anything but a JSON boolean — the function absent on a tenant
+/// that predates it (PostgREST `PGRST202`), a refusal, a transport failure, an
+/// unexpected body — is unknown (`None`), never `false`: a client hides controls
+/// only on a definite `false`, so an unknown must not read as one.
+fn stakeholder_gate_outcome(gate: Result<String, Status>) -> Option<bool> {
+    match gate {
+        Ok(body) => match serde_json::from_str::<bool>(&body) {
+            Ok(flag) => Some(flag),
+            Err(e) => {
+                warn!("stakeholder_gate_allows_me: unexpected body {body:?}: {e}");
+                None
+            }
+        },
+        Err(status) => {
+            info!(
+                "stakeholder_gate_allows_me unavailable ({:?}): {}",
+                status.code(),
+                status.message()
+            );
+            None
+        }
+    }
+}
+
 /// Pull a string field from a PostgREST JSON row, defaulting to "" when the key
 /// is absent or null (mirrors the inline pattern in `list_members`; shared by the
 /// `list_invites` / `list_requests` row mappers, S2).
@@ -513,12 +538,15 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         req: Request<ListMembersRequest>,
     ) -> Result<Response<ListMembersResponse>, Status> {
         let r = req.into_inner();
-        let body = self
-            .membership_call(
-                "list_members",
-                serde_json::json!({"p_collection": r.collection_id}),
-            )
-            .await?;
+        // Resolve the tenant once so the roster and the stakeholder gate are read
+        // from the same tenant even if the active database switches in between.
+        let schema = self.active_schema().await;
+        let args = serde_json::json!({"p_collection": r.collection_id});
+        let (roster, gate) = tokio::join!(
+            self.membership_call_for_schema(&schema, "list_members", args.clone()),
+            self.membership_call_for_schema(&schema, "stakeholder_gate_allows_me", args),
+        );
+        let body = roster?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
             .map_err(|e| Status::internal(format!("decode list_members: {e}")))?;
         let members = rows
@@ -536,7 +564,10 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                     .to_string(),
             })
             .collect();
-        Ok(Response::new(ListMembersResponse { members }))
+        Ok(Response::new(ListMembersResponse {
+            members,
+            stakeholder_gate_allows_caller: stakeholder_gate_outcome(gate),
+        }))
     }
 
     async fn list_tenant_members(
@@ -3959,5 +3990,205 @@ mod tests {
         // cache whose entry could be handed to a second database after an evict/reopen.
         let a_again = factory("db-alpha");
         assert!(!Arc::ptr_eq(&a, &a_again));
+    }
+
+    /// A mock PostgREST serving one canned response per `/rpc/<name>` path, for
+    /// handlers that make several calls. Each connection gets one response and is
+    /// closed; every request received is forwarded on the returned channel.
+    async fn mock_postgrest_routes(
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = mpsc::unbounded_channel::<String>();
+        let routes = Arc::new(routes);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let routes = Arc::clone(&routes);
+                let req_tx = req_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // Read the head, then the body up to Content-Length.
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(head_end) = text.find("\r\n\r\n") {
+                            let len = text[..head_end]
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= head_end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    let (status_line, body) = routes
+                        .iter()
+                        .find(|(rpc, _, _)| req.starts_with(&format!("POST /rest/v1/rpc/{rpc} ")))
+                        .map(|(_, st, b)| (*st, b.clone()))
+                        .unwrap_or(("500 Internal Server Error", "{}".to_string()));
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = req_tx.send(req);
+                });
+            }
+        });
+        (format!("http://{addr}"), req_rx)
+    }
+
+    /// Run ListMembers for `coll-1` against a mock serving `list_members` (a
+    /// one-admin roster) and the given `stakeholder_gate_allows_me` response.
+    async fn list_members_with_gate(
+        gate_status: &'static str,
+        gate_body: &str,
+    ) -> (
+        Result<ListMembersResponse, Status>,
+        mpsc::UnboundedReceiver<String>,
+    ) {
+        let roster = serde_json::json!([
+            {"person_node_id": "person-a", "permission": "admin"}
+        ])
+        .to_string();
+        let (base, rx) = mock_postgrest_routes(vec![
+            ("list_members", "200 OK", roster),
+            (
+                "stakeholder_gate_allows_me",
+                gate_status,
+                gate_body.to_string(),
+            ),
+        ])
+        .await;
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = base;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let res = svc
+            .list_members(Request::new(ListMembersRequest {
+                collection_id: "coll-1".into(),
+            }))
+            .await
+            .map(Response::into_inner);
+        (res, rx)
+    }
+
+    #[tokio::test]
+    async fn list_members_reports_stakeholder_gate_allows() {
+        let (res, mut rx) = list_members_with_gate("200 OK", "true").await;
+        let res = res.expect("list_members succeeds");
+        assert_eq!(res.stakeholder_gate_allows_caller, Some(true));
+        assert_eq!(res.members.len(), 1);
+        assert_eq!(res.members[0].person_id, "person-a");
+        assert_eq!(res.members[0].permission, "admin");
+
+        // Both RPCs were called, for the same collection and the same tenant.
+        let mut reqs = vec![rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+        reqs.sort();
+        assert!(
+            reqs[0].starts_with("POST /rest/v1/rpc/list_members "),
+            "{}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1].starts_with("POST /rest/v1/rpc/stakeholder_gate_allows_me "),
+            "{}",
+            reqs[1]
+        );
+        for req in &reqs {
+            assert!(req.contains("\"p_collection\":\"coll-1\""), "{req}");
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("accept-profile: tenant_demo"),
+                "{req}"
+            );
+            assert!(req.contains("Bearer jwt-abc"), "{req}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_members_reports_stakeholder_gate_refuses() {
+        let (res, _rx) = list_members_with_gate("200 OK", "false").await;
+        assert_eq!(res.unwrap().stakeholder_gate_allows_caller, Some(false));
+    }
+
+    /// A tenant whose schema predates the gate function: PostgREST answers PGRST202
+    /// (function not found). The roster still comes back and the flag is unknown,
+    /// not false, so a client doesn't hide controls the caller may still use.
+    #[tokio::test]
+    async fn list_members_gate_absent_is_unknown_not_false() {
+        let body = serde_json::json!({
+            "code": "PGRST202",
+            "message": "Could not find the function tenant_demo.stakeholder_gate_allows_me(p_collection) in the schema cache",
+            "details": null,
+            "hint": null
+        })
+        .to_string();
+        let (res, _rx) = list_members_with_gate("404 Not Found", &body).await;
+        let res = res.expect("roster survives a missing gate function");
+        assert_eq!(res.stakeholder_gate_allows_caller, None);
+        assert_eq!(res.members.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_members_gate_error_or_odd_body_is_unknown() {
+        let (res, _rx) = list_members_with_gate("500 Internal Server Error", "{}").await;
+        assert_eq!(res.unwrap().stakeholder_gate_allows_caller, None);
+        let (res, _rx) = list_members_with_gate(
+            "403 Forbidden",
+            &serde_json::json!({"code": "42501", "message": "permission denied"}).to_string(),
+        )
+        .await;
+        assert_eq!(res.unwrap().stakeholder_gate_allows_caller, None);
+        let (res, _rx) = list_members_with_gate("200 OK", "null").await;
+        assert_eq!(res.unwrap().stakeholder_gate_allows_caller, None);
+    }
+
+    /// The roster's own failure still fails the call, whatever the gate says.
+    #[tokio::test]
+    async fn list_members_roster_refusal_still_errors() {
+        let (base, _rx) = mock_postgrest_routes(vec![
+            (
+                "list_members",
+                "403 Forbidden",
+                serde_json::json!({"code": "42501", "message": "nope"}).to_string(),
+            ),
+            ("stakeholder_gate_allows_me", "200 OK", "true".to_string()),
+        ])
+        .await;
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = base;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let err = svc
+            .list_members(Request::new(ListMembersRequest {
+                collection_id: "coll-1".into(),
+            }))
+            .await
+            .expect_err("roster refusal surfaces");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 }
