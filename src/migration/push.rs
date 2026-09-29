@@ -8,15 +8,19 @@
 //! orchestration and progress live in [`super::plan`]; this module holds the
 //! per-item write helpers so they stay small and reusable.
 
+use std::collections::HashSet;
+
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
+use nodespace_core::models::AI_CHAT_NODE_TYPE;
 use nodespace_core::{Node, NodeService};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::push::postgrest::{
-    InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION,
+    CheckViolation, InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome,
+    SQLSTATE_UNIQUE_VIOLATION,
 };
 use crate::push::supabase::{edge_id, local_parent_edge_wins};
 use crate::push::PUSH_CONCURRENCY;
@@ -109,6 +113,24 @@ pub async fn push_node(
     }
 }
 
+/// Did [`push_node`] fail because the cloud refused to commit an `ai-chat` that
+/// is not classified into a restricted collection?
+///
+/// The tenant schema rejects, at commit, any `ai-chat` without a `member_of`
+/// edge into a live restricted collection, raising `check_violation` (`23514`).
+/// A migration can hit that transiently: a node pushed before the landing
+/// collection's own row seeds that collection as an open placeholder, and a chat
+/// pushed into the placeholder is refused until the collection's real
+/// (restricted) row replaces it. Only this exact pairing — an `ai-chat` node and
+/// the typed [`CheckViolation`] the writer raises for a parsed `23514` code — is
+/// recognized; a 23514 on any other node type, or any other error, is not. Any
+/// CHECK violation on an ai-chat insert counts, not only the classification
+/// trigger's; a different one is still reported as a refused (not migrated)
+/// chat, never silently dropped.
+pub fn is_unclassified_ai_chat_rejection(node: &Node, err: &anyhow::Error) -> bool {
+    node.node_type == AI_CHAT_NODE_TYPE && err.downcast_ref::<CheckViolation>().is_some()
+}
+
 /// Push the `has_child` edges from `parent_id` to each of its local children,
 /// using the deterministic [`edge_id`] so re-runs are idempotent
 /// (`insert_relationship` treats a `23505` as success). Returns the number of
@@ -181,6 +203,42 @@ pub async fn push_children_edges_limited(
     retire_stale_parents: bool,
     limiter: &Semaphore,
 ) -> Result<usize> {
+    push_children_edges_skipping(
+        ns,
+        writer,
+        jwt,
+        parent_id,
+        retire_stale_parents,
+        limiter,
+        &HashSet::new(),
+    )
+    .await
+}
+
+/// [`push_children_edges`] for the migration, leaving out every child in
+/// `absent_children`: nodes the migration knows never reached the cloud, whose
+/// `has_child` edge would only FK-fail on the missing endpoint and abort the
+/// whole edge pass. No stale-parent backstop (see `retire_stale_parents`).
+pub async fn push_children_edges_except(
+    ns: &NodeService,
+    writer: &PostgrestWriter,
+    jwt: &str,
+    parent_id: &str,
+    absent_children: &HashSet<String>,
+) -> Result<usize> {
+    let limiter = Semaphore::new(PUSH_CONCURRENCY);
+    push_children_edges_skipping(ns, writer, jwt, parent_id, false, &limiter, absent_children).await
+}
+
+async fn push_children_edges_skipping(
+    ns: &NodeService,
+    writer: &PostgrestWriter,
+    jwt: &str,
+    parent_id: &str,
+    retire_stale_parents: bool,
+    limiter: &Semaphore,
+    skip_children: &HashSet<String>,
+) -> Result<usize> {
     let children = ns
         .get_children(parent_id)
         .await
@@ -220,9 +278,14 @@ pub async fn push_children_edges_limited(
     // carries no borrowed lifetimes (avoids a higher-ranked-lifetime
     // inference failure — same reason nodespaced-pro's orchestrator does the
     // same before its own `buffer_unordered` passes).
+    //
+    // `position` is taken over the FULL sibling list before any skipped child is
+    // filtered out, so the surviving siblings keep the order values they would
+    // have had anyway.
     let owned: Vec<(usize, String)> = children
         .iter()
         .enumerate()
+        .filter(|(_, child)| !skip_children.contains(&child.id))
         .map(|(position, child)| (position, child.id.clone()))
         .collect();
     let outcomes: Vec<Result<usize>> = stream::iter(owned)

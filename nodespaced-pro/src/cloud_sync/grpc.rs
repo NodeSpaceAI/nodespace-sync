@@ -358,10 +358,12 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 }
                 Ok(r) => Err(anyhow!(
                     "migration incomplete: {} of {} migrated nodes present in cloud \
-                     ({} RLS-rejected, {} non-UUID skipped)",
+                     ({} RLS-rejected, {} ai-chats refused as unclassified, \
+                     {} non-UUID skipped)",
                     r.verify.cloud_present,
                     r.verify.local_total,
                     r.rls_rejected,
+                    r.classification_refused.len(),
                     r.non_migratable_skipped
                 )),
                 Err(e) => Err(e),
