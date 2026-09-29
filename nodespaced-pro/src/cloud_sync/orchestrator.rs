@@ -28,6 +28,7 @@ use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOut
 use nodespace_sync::push::supabase::{
     local_parent_edge_wins, repush_parent_move, LocalParent, ParentMoveOutcome, PushNode,
 };
+use nodespace_sync::push::PUSH_CONCURRENCY;
 use nodespace_sync::state::SyncStateManager;
 use nodespace_sync::{SupabaseSyncConfig, SupabaseSyncService, SyncStatus};
 use tokio::sync::{broadcast, watch, Mutex, Notify};
@@ -43,13 +44,6 @@ use super::grpc::sync_status_to_pb;
 use super::identity::{ensure_identity_bound, jwt_email};
 use super::reconnect::{redeem_pending_invites, run_catch_up_cycle};
 use super::{OrchestratorHandles, ProConfig, SYNC_TABLES};
-
-/// Max in-flight push RPCs during the unsynced sweep. Each node/edge push is an
-/// independent, network-bound PostgREST round-trip (~one each), so overlapping them
-/// turns a sequential few-per-second crawl (which made a large initial sync take
-/// hours) into ~this many× the throughput. Kept moderate so a burst can't exhaust
-/// the shared connection / hit rate limits.
-const PUSH_CONCURRENCY: usize = 24;
 
 /// Nodes/parents processed per concurrent page. Bounds the in-flight future set and
 /// gives a cancellation checkpoint between pages on a large sweep.
