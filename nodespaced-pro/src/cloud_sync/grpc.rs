@@ -45,11 +45,11 @@ use crate::pb::{
     ListJoinableCollectionsRequest, ListJoinableCollectionsResponse, ListMembersRequest,
     ListMembersResponse, ListRequestsRequest, ListRequestsResponse, ListTenantMembersRequest,
     ListTenantMembersResponse, ListTenantMembershipsRequest, ListTenantMembershipsResponse, Member,
-    MembershipAck, MigrationProgressEvent, MigrationRequest, RemoveMemberRequest,
-    RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest, SetMemberRequest,
-    SetTenantRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember,
-    TenantMembershipInfo, TransferOwnershipRequest, TriggerSyncRequest, TriggerSyncResponse,
-    WatchSyncStatusRequest,
+    MembershipAck, MigrationProgressEvent, MigrationRequest, RemoveFromTenantRequest,
+    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
+    SetMemberRequest, SetTenantRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
+    TenantMember, TenantMembershipInfo, TransferOwnershipRequest, TriggerSyncRequest,
+    TriggerSyncResponse, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -684,6 +684,26 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
+    /// Tenant removal: an active tenant admin declines a pending admission or
+    /// removes a member, via the cloud `remove_from_tenant` RPC. Named for the
+    /// cloud RPC (not "DeclineAdmission") because it is not pending-only. Thin
+    /// JWT-forwarding call — the cloud enforces the admin gate, the
+    /// owner-is-not-removable rule and target existence (`P0002` → NOT_FOUND).
+    async fn remove_from_tenant(
+        &self,
+        req: Request<RemoveFromTenantRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        self.membership_call(
+            "remove_from_tenant",
+            serde_json::json!({"p_person": r.person_id}),
+        )
+        .await?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
     async fn list_joinable_collections(
         &self,
         _req: Request<ListJoinableCollectionsRequest>,
@@ -1289,7 +1309,8 @@ impl CloudSyncSvc {
     /// `42501`→PERMISSION_DENIED (gate rejection — NOT a retryable fault),
     /// `23514`→FAILED_PRECONDITION (last-admin protection),
     /// `22023`→INVALID_ARGUMENT (bad permission / invalid-or-expired code / no such
-    /// request); anything else → INTERNAL. On success returns the raw body.
+    /// request), `P0002`→NOT_FOUND (no such tenant identity); anything else →
+    /// INTERNAL. On success returns the raw body.
     pub(super) async fn membership_call(
         &self,
         rpc: &str,
@@ -1355,6 +1376,7 @@ impl CloudSyncSvc {
             "42501" => Status::permission_denied(msg),
             "23514" => Status::failed_precondition(msg),
             "22023" => Status::invalid_argument(msg),
+            "P0002" => Status::not_found(msg),
             _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
         })
     }
@@ -2714,6 +2736,103 @@ mod tests {
             .await
             .expect_err("a non-admin caller must be refused");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    /// RemoveFromTenant forwards to the cloud `remove_from_tenant` RPC with the
+    /// target person id — the cloud enforces the admin gate; the daemon only
+    /// forwards.
+    #[tokio::test]
+    async fn remove_from_tenant_forwards_person_id() {
+        let (base, req_rx) = mock_http_once("200 OK", "null".to_string()).await;
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = base;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+
+        svc.remove_from_tenant(Request::new(RemoveFromTenantRequest {
+            person_id: "person-pending".into(),
+        }))
+        .await
+        .expect("remove_from_tenant succeeds against the mock");
+
+        let req = tokio::time::timeout(Duration::from_secs(5), req_rx)
+            .await
+            .expect("remove_from_tenant never called out")
+            .expect("mock dropped the request");
+        assert!(
+            req.starts_with("POST /rest/v1/rpc/remove_from_tenant"),
+            "{req}"
+        );
+        assert!(
+            req.contains("\"p_person\":\"person-pending\""),
+            "forwards p_person; got:\n{req}"
+        );
+    }
+
+    /// Drive `remove_from_tenant` against a mock PostgREST error and return the
+    /// resulting gRPC code.
+    async fn remove_from_tenant_error_code(
+        http_status: &'static str,
+        sqlstate: &str,
+    ) -> tonic::Code {
+        let (base, _rx) = mock_http_once(
+            http_status,
+            serde_json::json!({"code": sqlstate, "message": "cloud said no"}).to_string(),
+        )
+        .await;
+        let (mut svc, _dir) = make_test_svc().await;
+        svc.config.base_url = base;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        svc.remove_from_tenant(Request::new(RemoveFromTenantRequest {
+            person_id: "person-x".into(),
+        }))
+        .await
+        .expect_err("cloud error must surface")
+        .code()
+    }
+
+    /// 42501 covers both a non-admin caller and an attempt to remove the owner
+    /// — either way a gate rejection, PermissionDenied.
+    #[tokio::test]
+    async fn remove_from_tenant_maps_permission_denied() {
+        assert_eq!(
+            remove_from_tenant_error_code("403 Forbidden", "42501").await,
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    /// P0002 (no tenant identity for that person) is NotFound, not Internal —
+    /// e.g. a stale card row for someone already purged.
+    #[tokio::test]
+    async fn remove_from_tenant_maps_missing_identity_to_not_found() {
+        assert_eq!(
+            remove_from_tenant_error_code("404 Not Found", "P0002").await,
+            tonic::Code::NotFound
+        );
+    }
+
+    /// Not signed in must fail Unauthenticated before any network call.
+    #[tokio::test]
+    async fn remove_from_tenant_requires_sign_in() {
+        let (svc, _dir) = make_test_svc().await;
+        let err = svc
+            .remove_from_tenant(Request::new(RemoveFromTenantRequest {
+                person_id: "person-x".into(),
+            }))
+            .await
+            .expect_err("no session");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
     /// S6: SignOut drops the in-memory token, wipes the persisted refresh
