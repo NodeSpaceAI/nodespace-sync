@@ -55,8 +55,8 @@ use nodespace_core::services::{
 // so Pro stays in lock-step with the community daemon and `DbManagerLayer` can
 // route requests that name a specific database.
 use nodespace_daemon::{
-    build_base_router, build_shared_services, nodespace_dir, BaseServices, DatabaseManager,
-    DatabaseServiceImpl, DbManagerLayer,
+    build_base_router, build_shared_services, incompatible_database, nodespace_dir, BaseServices,
+    DatabaseManager, DatabaseServiceImpl, DbManagerLayer,
 };
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -431,6 +431,13 @@ fn bind_uds_owner_only(sock: &std::path::Path) -> Result<UnixListener> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // A refusal to open an incompatible database exits 0 (launchd's
+    // `KeepAlive{SuccessfulExit:false}` does not respawn it); every other startup
+    // failure keeps its non-zero status.
+    incompatible_database::stop_cleanly_on_incompatible_database(run().await)
+}
+
+async fn run() -> Result<()> {
     // surrealdb (ring) + reqwest (aws-lc-rs) + tokio-tungstenite (ring) all link
     // rustls 0.23, leaving its process-level CryptoProvider ambiguous — Supabase
     // TLS (Realtime + PostgREST) would panic on first use. Install one first.
@@ -528,7 +535,19 @@ async fn main() -> Result<()> {
     let default_id = manager
         .ensure_default_registered("Default".to_string(), db_path.clone())
         .await?;
-    let bundle = manager.get_or_open(&default_id).await?;
+    // On a table-shape mismatch (a database created by a different version) this
+    // records the incompatible-database marker and returns the refusal, which
+    // `main` turns into a clean exit 0 so launchd does not respawn-loop.
+    // `is_pro` is explicit: this crate links `nodespace-daemon` without its `pro`
+    // feature, so the helper cannot infer the variant.
+    let marker = incompatible_database::marker_path(true)?;
+    let bundle = incompatible_database::open_default_or_record_refusal(
+        &manager,
+        &default_id,
+        &db_path,
+        &marker,
+    )
+    .await?;
     // Reap idle non-default databases so a switched-away database stops consuming
     // compute (ADR-053: per-database compute scoping).
     manager.spawn_idle_reaper();

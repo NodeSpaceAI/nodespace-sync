@@ -691,8 +691,8 @@ mod tests {
         let cloud = Node::new_with_id(
             "person-michael".into(),
             "person".into(),
-            "Michael".into(),
-            serde_json::json!({ "person": { "auth_status": "bound" } }),
+            String::new(),
+            serde_json::json!({ "person": { "auth_status": "bound", "first_name": "Michael" } }),
         );
         let seed_local = ns.get_node("local-random-uuid").await.unwrap().unwrap();
 
