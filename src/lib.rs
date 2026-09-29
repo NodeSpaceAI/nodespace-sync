@@ -19,6 +19,7 @@ pub mod echo;
 pub mod error;
 pub mod local_only;
 pub mod migration;
+mod postgrest_filter;
 pub mod pull;
 pub mod push;
 pub mod state;

@@ -211,9 +211,8 @@ const ID_CHUNK: usize = 100;
 /// to [`NODE_SELECT`]. No `sync_seq` filter and no order — every id is a PK, so the
 /// result is at most one row per id in any order.
 fn ids_in_query(chunk: &[String]) -> Vec<(String, String)> {
-    let in_list = chunk.join(",");
     vec![
-        ("id".to_string(), format!("in.({in_list})")),
+        ("id".to_string(), crate::postgrest_filter::in_filter(chunk)),
         ("select".to_string(), NODE_SELECT.to_string()),
     ]
 }
@@ -439,10 +438,21 @@ mod tests {
     #[test]
     fn ids_in_query_builds_in_filter_and_projection() {
         let q = ids_in_query(&["a".into(), "2026-06-08".into(), "c".into()]);
-        assert_eq!(q[0], ("id".into(), "in.(a,2026-06-08,c)".into()));
+        assert_eq!(q[0], ("id".into(), r#"in.("a","2026-06-08","c")"#.into()));
         // Same explicit projection as the cursor replay — never `*`.
         assert_eq!(q[1], ("select".into(), NODE_SELECT.into()));
         assert!(!q[1].1.contains('*'));
+    }
+
+    #[test]
+    fn ids_in_query_quotes_and_escapes_special_chars() {
+        let q = ids_in_query(&[
+            "a,b".into(),
+            r#"q"uote"#.into(),
+            "p(ar)en".into(),
+            r"back\slash".into(),
+        ]);
+        assert_eq!(q[0].1, r#"in.("a,b","q\"uote","p(ar)en","back\\slash")"#);
     }
 
     #[test]
