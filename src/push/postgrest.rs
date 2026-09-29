@@ -1170,10 +1170,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn ids(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
     #[test]
     fn require_id_rejects_missing_or_empty() {
         assert_eq!(require_id(&json!({"id": "abc", "x": 1})).unwrap(), "abc");
