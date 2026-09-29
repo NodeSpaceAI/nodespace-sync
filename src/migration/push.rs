@@ -12,6 +12,7 @@ use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
 use nodespace_core::{Node, NodeService};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::push::postgrest::{
@@ -159,6 +160,27 @@ pub async fn push_children_edges(
     parent_id: &str,
     retire_stale_parents: bool,
 ) -> Result<usize> {
+    let limiter = Semaphore::new(PUSH_CONCURRENCY);
+    push_children_edges_limited(ns, writer, jwt, parent_id, retire_stale_parents, &limiter).await
+}
+
+/// [`push_children_edges`] with the per-child in-flight bound supplied by the
+/// caller. Each child's decide-then-write sequence holds one `limiter` permit for
+/// its whole duration, so sharing ONE semaphore across concurrent calls (the
+/// orchestrator's per-parent fan-out) bounds the TOTAL in-flight edge work — a
+/// child issues one request at a time, so permits equal in-flight requests —
+/// instead of letting the parent-level and child-level fan-outs multiply.
+///
+/// The permit is taken inside each child's future and never held by the parent's
+/// future, so nesting under an outer `buffer_unordered` cannot deadlock.
+pub async fn push_children_edges_limited(
+    ns: &NodeService,
+    writer: &PostgrestWriter,
+    jwt: &str,
+    parent_id: &str,
+    retire_stale_parents: bool,
+    limiter: &Semaphore,
+) -> Result<usize> {
     let children = ns
         .get_children(parent_id)
         .await
@@ -210,6 +232,12 @@ pub async fn push_children_edges(
             let jwt = jwt.to_string();
             let parent_id = parent_id.to_string();
             async move {
+                // Held until this child's probe/insert/delete sequence finishes.
+                // The semaphore is never closed, so acquire cannot fail.
+                let _permit = limiter
+                    .acquire()
+                    .await
+                    .expect("edge-push limiter is never closed");
                 push_one_child_edge(
                     &ns,
                     &writer,
@@ -497,6 +525,25 @@ mod tests {
     /// One request per connection (`Connection: close`), mirroring
     /// `nodespaced-pro`'s own `spawn_scripted_cloud` test helper.
     async fn spawn_delayed_cloud(delay: std::time::Duration) -> String {
+        spawn_tracked_cloud(delay, Default::default()).await
+    }
+
+    /// In-flight request counter for [`spawn_tracked_cloud`]: `peak` is the high
+    /// water mark of simultaneously open requests.
+    #[derive(Default)]
+    struct InFlight {
+        current: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    /// [`spawn_delayed_cloud`] that also records the peak number of requests
+    /// being served at once (a request is in flight from arrival through its
+    /// delayed response).
+    async fn spawn_tracked_cloud(
+        delay: std::time::Duration,
+        in_flight: std::sync::Arc<InFlight>,
+    ) -> String {
+        use std::sync::atomic::Ordering::SeqCst;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -506,6 +553,7 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
+                let in_flight = in_flight.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 1024];
@@ -546,7 +594,10 @@ mod tests {
 
                     // Stand in for real network + server latency on EVERY
                     // request, whichever child it belongs to.
+                    let now = in_flight.current.fetch_add(1, SeqCst) + 1;
+                    in_flight.peak.fetch_max(now, SeqCst);
                     tokio::time::sleep(delay).await;
+                    in_flight.current.fetch_sub(1, SeqCst);
 
                     let (status, body) = if method == "GET" {
                         (200, "[]".to_string())
@@ -635,5 +686,86 @@ mod tests {
              took {elapsed:?} — sequential processing would take up to \
              {sequential_upper_bound:?} for {CHILDREN} children"
         );
+    }
+
+    /// Regression for the nested fan-out: the orchestrator fans PARENTS out
+    /// concurrently and each parent fans its CHILDREN out, so without a shared
+    /// bound the in-flight requests multiply. Drives that composition (many
+    /// parents at once, every one calling `push_children_edges_limited` with the
+    /// SAME semaphore) against a mock cloud that records its peak concurrent
+    /// requests, and asserts the peak never exceeds the shared limit.
+    #[tokio::test]
+    async fn shared_limiter_bounds_total_in_flight_across_concurrent_parents() {
+        use crate::push::postgrest::PostgrestConfig;
+        use nodespace_core::{InsertPosition, SqliteStore};
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const PARENTS: usize = 6;
+        const CHILDREN_PER_PARENT: usize = 4;
+        const LIMIT: usize = 3;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+
+        let mut parents = Vec::new();
+        for p in 0..PARENTS {
+            let parent = ns
+                .create_node(Node::new("text".into(), format!("parent {p}"), json!({})))
+                .await
+                .unwrap();
+            for c in 0..CHILDREN_PER_PARENT {
+                let child = ns
+                    .create_node(Node::new(
+                        "text".into(),
+                        format!("child {p}/{c}"),
+                        json!({}),
+                    ))
+                    .await
+                    .unwrap();
+                ns.create_parent_edge(&child, &parent, InsertPosition::End)
+                    .await
+                    .unwrap();
+            }
+            parents.push(parent);
+        }
+
+        let in_flight = Arc::new(InFlight::default());
+        let base_url = spawn_tracked_cloud(Duration::from_millis(50), in_flight.clone()).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        );
+
+        let limiter = Semaphore::new(LIMIT);
+        // Every parent in flight at once, like the orchestrator's outer
+        // `buffer_unordered(PUSH_CONCURRENCY)`.
+        let results: Vec<Result<usize>> = stream::iter(parents.iter())
+            .map(|parent| push_children_edges_limited(&ns, &writer, "jwt", parent, true, &limiter))
+            .buffer_unordered(PARENTS)
+            .collect()
+            .await;
+
+        let pushed: usize = results.into_iter().map(|r| r.unwrap()).sum();
+        assert_eq!(pushed, PARENTS * CHILDREN_PER_PARENT, "every edge landed");
+
+        let peak = in_flight.peak.load(SeqCst);
+        assert!(
+            peak <= LIMIT,
+            "peak in-flight requests {peak} exceeded the shared limit {LIMIT}"
+        );
+        // Guards the assertion above against passing vacuously (e.g. a
+        // sequential regression): the limit must actually have been reached.
+        assert_eq!(peak, LIMIT, "expected the shared limit to be saturated");
     }
 }

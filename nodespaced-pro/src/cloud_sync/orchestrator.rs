@@ -18,7 +18,7 @@ use nodespace_sync::conflict::{
 };
 use nodespace_sync::echo::{cloud_version_for_echo, EchoGuard};
 use nodespace_sync::migration::push::{
-    is_migratable_id, node_row, push_children_edges, push_node, NodePushOutcome,
+    is_migratable_id, node_row, push_children_edges_limited, push_node, NodePushOutcome,
 };
 use nodespace_sync::pull::membership::{
     fetch_my_tenant_memberships, terminal_state_for, TerminalState,
@@ -1468,8 +1468,12 @@ impl PushSweepContext {
         }
         let edge_parents: Vec<String> = edge_parents.into_iter().collect();
         let mut edges = 0;
-        // Same bounded-concurrency treatment as the node push above — one parent's
-        // `has_child` edges per RPC, parents pushed concurrently.
+        // Same bounded-concurrency treatment as the node push above — parents
+        // pushed concurrently. Each parent also fans its children out, so ONE
+        // semaphore is shared across every parent (all pages) to bound the TOTAL
+        // in-flight edge requests at `PUSH_CONCURRENCY` instead of letting the two
+        // levels multiply.
+        let edge_limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(PUSH_CONCURRENCY));
         for page in edge_parents.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
                 return Ok(());
@@ -1477,18 +1481,23 @@ impl PushSweepContext {
             let ns = self.node_service.clone();
             let writer = self.writer.clone();
             let jwt_owned = jwt.to_string();
+            let limiter = edge_limiter.clone();
             let results: Vec<(String, anyhow::Result<usize>)> =
                 futures::stream::iter(page.iter().cloned())
                     .map(move |parent| {
                         let ns = ns.clone();
                         let writer = writer.clone();
                         let jwt = jwt_owned.clone();
+                        let limiter = limiter.clone();
                         async move {
                             // `true`: an offline move with no accompanying edit
                             // never enters `unsynced`/reconcile, so this pass is
                             // the only backstop that ever retires its stale cloud
                             // parent edge.
-                            let r = push_children_edges(&ns, &writer, &jwt, &parent, true).await;
+                            let r = push_children_edges_limited(
+                                &ns, &writer, &jwt, &parent, true, &limiter,
+                            )
+                            .await;
                             (parent, r)
                         }
                     })
@@ -2312,6 +2321,7 @@ impl AutoSignin {
 mod tests {
     use super::*;
     use crate::auth::{ReauthReason, RefreshGate, TokenStore};
+    use nodespace_sync::migration::push::push_children_edges;
     use nodespace_sync::state::SyncStateManager;
     use std::time::Instant;
 
