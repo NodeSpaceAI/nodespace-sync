@@ -1,0 +1,1332 @@
+syntax = "proto3";
+
+package nodespace;
+
+// NodeService exposes the core knowledge graph operations over gRPC.
+//
+// Field shapes mirror packages/core/src/ops/node_ops.rs:
+//   - node_id: string UUID (e.g. "550e8400-e29b-41d4-a716-446655440000")
+//   - node_type: string enum (e.g. "text", "task", "date", "header", "code-block")
+//   - content: string (plain text or markdown content of the node)
+//   - properties: JSON-encoded string (arbitrary key-value metadata); see NodeData.properties
+//   - version: int64 optimistic concurrency control counter
+//   - lifecycle_status: string enum ("active", "archived")
+service NodeService {
+  // Report the running daemon's own version so the frontend can detect a stale
+  // detached daemon (a previous install still bound to the socket) and relaunch
+  // a matching build. Reads the daemon binary's compiled `CARGO_PKG_VERSION`.
+  rpc GetDaemonVersion(GetDaemonVersionRequest) returns (GetDaemonVersionResponse);
+
+  // Report the running daemon's own process memory usage. Must be answered
+  // from inside the daemon process: a caller cannot read another process's
+  // RSS portably, and the daemon is the process whose footprint the
+  // `nodespace diagnostics` report is about.
+  rpc GetDaemonMemory(GetDaemonMemoryRequest) returns (GetDaemonMemoryResponse);
+
+  // Core CRUD
+  rpc CreateNode(CreateNodeRequest) returns (NodeResponse);
+  rpc GetNode(GetNodeRequest) returns (NodeResponse);
+  rpc UpdateNode(UpdateNodeRequest) returns (NodeResponse);
+  rpc DeleteNode(DeleteNodeRequest) returns (DeleteNodeResponse);
+  // Explicitly discard a seeded node's user-modified config and/or guidance
+  // aspect, restoring it to the currently-compiled template (ADR-072). The
+  // only path allowed to override `_seed.config_modified` /
+  // `_seed.guidance_modified` — normal reconciliation on daemon startup
+  // never does this. `dry_run` returns the before-state summary without
+  // changing anything, for a CLI confirmation prompt.
+  rpc ResetSeedNode(ResetSeedNodeRequest) returns (ResetSeedNodeResponse);
+  rpc GetChildren(GetChildrenRequest) returns (NodeListResponse);
+  rpc GetChildrenTree(GetChildrenTreeRequest) returns (NodeTreeResponse);
+  rpc SearchNodes(SearchRequest) returns (NodeListResponse);
+  rpc QueryNodesSimple(QueryNodesSimpleRequest) returns (NodeListResponse);
+  // Count nodes matching the same filter shape as QueryNodesSimple, without
+  // paying to transfer the matching records. `limit`/`offset` on the request
+  // are ignored — meaningless for a scalar count. Use this instead of
+  // QueryNodesSimple + counting the response when only a total is needed
+  // (e.g. `nodespace diagnostics`'s node count).
+  rpc CountNodes(QueryNodesSimpleRequest) returns (CountNodesResponse);
+  // Suggest-don't-block uniqueness check (ADR-065): return the existing node
+  // whose `field` matches `value` for `node_type`, or an empty NodeResponse
+  // (empty node_id, no node_data) when the field isn't flagged unique, the value
+  // is empty, or there is no conflict. Never rejects — callers use it to offer an
+  // adopt-existing suggestion.
+  rpc FindDuplicate(FindDuplicateRequest) returns (NodeResponse);
+  rpc MentionAutocomplete(MentionAutocompleteRequest) returns (NodeListResponse);
+
+  // Hierarchy mutations
+  rpc MoveNode(MoveNodeRequest) returns (NodeResponse);
+  rpc ReorderNode(ReorderNodeRequest) returns (ReorderNodeResponse);
+  rpc MoveChildrenToParent(MoveChildrenToParentRequest) returns (MoveChildrenToParentResponse);
+
+  // Mentions
+  rpc CreateMention(CreateMentionRequest) returns (MentionResponse);
+  rpc DeleteMention(DeleteMentionRequest) returns (MentionResponse);
+  rpc GetOutgoingMentions(MentionTargetRequest) returns (MentionIdsResponse);
+  rpc GetIncomingMentions(MentionTargetRequest) returns (MentionIdsResponse);
+  rpc GetMentioningRoots(MentionTargetRequest) returns (NodeReferenceListResponse);
+
+  // Type-specific updates
+  rpc UpdateTaskNode(UpdateTaskNodeRequest) returns (NodeResponse);
+  // Typed core-field updates for person, project and query (the same
+  // tri-state semantics as UpdateTaskNode). The daemon writes them through the
+  // generic update pipeline; the response carries the stored node.
+  rpc UpdatePersonNode(UpdatePersonNodeRequest) returns (NodeResponse);
+  rpc UpdateProjectNode(UpdateProjectNodeRequest) returns (NodeResponse);
+  rpc UpdateQueryNode(UpdateQueryNodeRequest) returns (NodeResponse);
+
+  // Local identity (ADR-037): the seeded local-user PersonNode.
+  // GetLocalPerson resolves it via the has_role owner edge to the
+  // DatabaseSettingsNode singleton (falling back to the first person node on
+  // a database that predates that edge); the response's `node` is unset only
+  // when no person node exists at all. SetLocalPersonIdentity writes into
+  // that SAME node — never a newly created one.
+  rpc GetLocalPerson(Empty) returns (OptionalNodeResponse);
+  rpc SetLocalPersonIdentity(SetLocalPersonIdentityRequest) returns (NodeResponse);
+
+  // Roots
+  rpc GetRoots(GetRootsRequest) returns (NodeListResponse);
+  // Count root nodes without listing them. Use instead of GetRoots + counting
+  // the response when only a total is needed (e.g. `nodespace diagnostics`'s
+  // root count).
+  rpc CountRoots(Empty) returns (CountNodesResponse);
+
+  // Markdown export
+  rpc ExportMarkdown(ExportMarkdownRequest) returns (ExportMarkdownResponse);
+
+  // Batch operations (OCC-aware)
+  rpc GetNodesBatch(GetNodesBatchRequest) returns (GetNodesBatchResponse);
+  rpc UpdateNodesBatch(UpdateNodesBatchRequest) returns (UpdateNodesBatchResponse);
+
+  // Schemas
+  rpc GetAllSchemas(GetAllSchemasRequest) returns (NodeListResponse);
+  rpc GetSchemaDefinition(GetSchemaDefinitionRequest) returns (NodeResponse);
+  rpc CreateSchema(SchemaParamsRequest) returns (SchemaResultResponse);
+  rpc UpdateSchema(SchemaParamsRequest) returns (SchemaResultResponse);
+
+  // Methodologies
+  //
+  // Install a first-party work-tracking playbook (schemas, vocabulary
+  // extensions, Plays and guidance skills) in one call. One RPC rather than
+  // the caller driving CreateSchema/UpdateSchema/CreateNode itself, because
+  // the steps are ordered and a collision on any id has to re-key every later
+  // reference to it — logic that belongs beside the playbook, not duplicated
+  // into each client.
+  rpc ListMethodologies(ListMethodologiesRequest) returns (ListMethodologiesResponse);
+  rpc InstallMethodology(InstallMethodologyRequest) returns (InstallMethodologyResponse);
+
+  // Structured queries
+  rpc ExecuteQuery(ExecuteQueryRequest) returns (NodeListResponse);
+  // Count nodes matching the same filter shape as ExecuteQuery, without
+  // paying to transfer the matching records — the ExecuteQuery counterpart to
+  // CountNodes/QueryNodesSimple. `sorting_json`/`limit` on the request are
+  // ignored: ordering cannot change a count, and a limit would cap the very
+  // total this is asked for. Use this instead of ExecuteQuery + counting the
+  // response when only a total is needed (e.g. the query editor's preview),
+  // which otherwise saturates at the response's row cap.
+  rpc CountQuery(ExecuteQueryRequest) returns (CountNodesResponse);
+
+  // Playbook: get-workflow-state is the one Play lifecycle operation that
+  // needs purpose-built evaluation (it runs the engine's condition logic out
+  // of band from a live trigger) rather than reducing to a generic verb —
+  // list/logs/enable/disable reduce to ExecuteQuery/UpdateNode, so they gain
+  // no RPC of their own.
+  rpc GetWorkflowState(GetWorkflowStateRequest) returns (GetWorkflowStateResponse);
+
+  // Typed relationships (distinct from mentions)
+  rpc CreateRelationship(CreateRelationshipRequest) returns (CreateRelationshipResponse);
+  // Remove a typed relationship edge. Idempotent; rejects removing the last edge
+  // of a `required` relationship.
+  rpc DeleteRelationship(DeleteRelationshipRequest) returns (DeleteRelationshipResponse);
+  // Replace the edge attributes on an existing typed relationship edge (edit its
+  // `edge_fields` values).
+  rpc UpdateRelationshipProperties(UpdateRelationshipPropertiesRequest) returns (UpdateRelationshipPropertiesResponse);
+  rpc GetRelatedNodes(GetRelatedNodesRequest) returns (GetRelatedNodesResponse);
+  // Relationship viewer: list a node's schema-declared typed
+  // relationships, grouped by name across BOTH directions, with edge properties.
+  rpc GetNodeRelationships(GetNodeRelationshipsRequest) returns (GetNodeRelationshipsResponse);
+
+  // Collections
+  rpc GetAllCollections(GetAllCollectionsRequest) returns (CollectionListResponse);
+  rpc GetCollectionMembers(CollectionMembersRequest) returns (NodeListResponse);
+  rpc GetCollectionMembersRecursive(CollectionMembersRequest) returns (NodeListResponse);
+  rpc GetNodeCollections(NodeCollectionsRequest) returns (CollectionIdsResponse);
+  rpc AddNodeToCollection(AddNodeToCollectionRequest) returns (Empty);
+  rpc AddNodeToCollectionByPath(AddNodeToCollectionByPathRequest) returns (CollectionIdResponse);
+  rpc RemoveNodeFromCollection(RemoveNodeFromCollectionRequest) returns (Empty);
+  rpc FindCollectionByPath(FindCollectionByPathRequest) returns (OptionalNodeResponse);
+  rpc GetCollectionByName(GetCollectionByNameRequest) returns (OptionalNodeResponse);
+  rpc CreateCollection(CreateCollectionRequest) returns (CollectionIdResponse);
+  rpc RenameCollection(RenameCollectionRequest) returns (NodeResponse);
+  rpc DeleteCollection(DeleteCollectionRequest) returns (Empty);
+
+  // Conflict journal (ADR-068): a local-only, resolvable record of a
+  // convergence conflict, replacing the `_possible_duplicate` boolean.
+  rpc ListConflicts(ListConflictsRequest) returns (ConflictListResponse);
+  rpc ConflictsForNode(ConflictsForNodeRequest) returns (ConflictListResponse);
+  rpc GetConflict(GetConflictRequest) returns (OptionalConflictResponse);
+  rpc ResolveConflict(ResolveConflictRequest) returns (ConflictResponse);
+  // User-initiated only (ADR-068 §5.2) — never called automatically at any
+  // confidence level. See NodeService::merge_nodes's doc comment.
+  rpc MergeNodes(MergeNodesRequest) returns (MergeNodesResponse);
+  // Read-only: where MergeNodes would leave the survivor in the tree, or the
+  // FAILED_PRECONDITION tree-invariant refusal it would return.
+  rpc PreviewMerge(PreviewMergeRequest) returns (PreviewMergeResponse);
+
+  // Streaming
+  rpc WatchNodes(WatchRequest) returns (stream NodeEvent);
+}
+
+// ---------------------------------------------------------------------------
+// Shared node representation
+// ---------------------------------------------------------------------------
+
+// NodeData is the canonical wire representation of a node.
+// Hierarchy (parent_id) and collection membership (collection_id) are
+// relationship-derived; query via GetChildren / GetNodeCollections.
+message NodeData {
+  string id = 1;
+  string node_type = 2;
+  string content = 3;
+  reserved 4, 10;
+  reserved "parent_id", "collection_id";
+  // properties is a JSON-encoded object matching the serde_json::Value shape
+  // used by the ops layer. We encode as a string rather than google.protobuf.Struct
+  // to avoid the well-known-types dependency and because schema validation
+  // happens server-side before the value reaches the wire.
+  string properties = 5;
+  int64 version = 6;
+  string lifecycle_status = 7; // "active" | "archived"
+  string created_at = 8;       // RFC 3339 timestamp
+  string modified_at = 9;      // RFC 3339 timestamp
+  // Aggregated markdown for this node's subtree (root content plus every
+  // descendant, rendered depth-first as markdown, no inline node IDs). Only
+  // populated when the request that produced this NodeData opted in (e.g.
+  // SearchRequest.include_markdown); empty on every other read path.
+  string markdown = 11;
+  // Server-computed display title (NodeService::compute_title), mirroring
+  // the `Node.title` field it is dropped from without this. `optional` (not
+  // plain `string`) because presence is meaningful: unset means this node
+  // type never gets a title (e.g. `date`/`schema`), while present-but-empty
+  // ("") is a legitimate value — a title_template whose referenced fields are
+  // all still empty. A plain `string` cannot distinguish those two cases.
+  optional string title = 12;
+}
+
+// ---------------------------------------------------------------------------
+// CreateNode
+// ---------------------------------------------------------------------------
+
+message CreateNodeRequest {
+  string node_type = 1;
+  string content = 2;
+  // unset = root node (no parent); prost generates Option<String>.
+  optional string parent_id = 3;
+  string properties = 4;       // JSON-encoded, may be empty string or "{}"
+  // Collection paths to add the new node to, e.g. "hr:policy". Repeated: a
+  // node may join several collections in one create. Missing path segments
+  // are created. Mutually exclusive with `collection_ids`.
+  repeated string collections = 5;
+  // unset = default "active"; present = explicit lifecycle status.
+  optional string lifecycle_status = 6;
+  // unset = server generates a new ID; present = caller-supplied UUID.
+  // Used by the Tauri desktop client so the frontend can track a node
+  // locally before persistence completes.
+  optional string id = 7;
+  // Explicit insertion position. Unset (no variant set) = End (append).
+  //
+  // The `beginning` and `end` fields use bool for the variant payload because
+  // proto3 oneof does not support empty-message unit variants inline. The
+  // bool value itself is meaningless — setting `beginning: true` or
+  // `beginning: false` both select the Beginning variant. Callers should
+  // always send `true` for clarity. A future version may migrate to a
+  // dedicated enum field; until then this shape is internal-only.
+  oneof position {
+    bool beginning = 8;    // insert before all existing children
+    bool end = 9;          // insert after all existing children (default when unset)
+    string after = 10;     // insert after this sibling ID
+  }
+  // Collection IDs to add the new node to. Repeated. The ID-based counterpart
+  // of `collections`; the two are mutually exclusive on one request.
+  repeated string collection_ids = 11;
+}
+
+message NodeResponse {
+  string node_id = 1;
+  string node_type = 2;
+  reserved 3, 4;
+  reserved "parent_id", "collection_id";
+  NodeData node_data = 5;
+  // Set by CreateNode and MoveNode when the write placed the node under a
+  // parent; unset for a root node and on every other RPC. The caller's own
+  // relationship events are echo-suppressed, so this is how the client that
+  // made the write learns the store's order keys.
+  ChildPlacement placement = 6;
+}
+
+// Where a hierarchy write placed a node's has_child edge.
+message ChildPlacement {
+  string parent_id = 1;
+  // The store's order key for the written edge.
+  double order = 2;
+  // Every other child of `parent_id` whose order key a re-spread rewrote, with
+  // its new key. Empty unless the parent's order gap collapsed.
+  repeated SiblingOrder respread = 3;
+}
+
+message SiblingOrder {
+  string node_id = 1;
+  double order = 2;
+}
+
+// ---------------------------------------------------------------------------
+// GetNode
+// ---------------------------------------------------------------------------
+
+message GetNodeRequest {
+  string node_id = 1;
+}
+
+message FindDuplicateRequest {
+  string node_type = 1;
+  string field = 2;
+  string value = 3;
+  // The caller's own node id, excluded from the match so a node whose
+  // in-progress edit hasn't landed yet as the ONLY holder of `value` doesn't
+  // spuriously match itself once it has. Unset = no exclusion.
+  optional string exclude_id = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Conflict journal (ADR-068)
+// ---------------------------------------------------------------------------
+
+// A single conflict record. `detail` and `resolution` are JSON-encoded
+// strings (kind-specific evidence / resolution shape — see
+// conflict-journal-and-resolution.md §2.4/§2.5), mirroring how NodeData
+// encodes `properties`. `resolution`/`resolved_at` are unset on an open record.
+message ConflictRecord {
+  string id = 1;
+  string kind = 2;               // "unique_field_collision" | "collection_name_collision" | "superseded_edit" | "duplicate_reactive_create"
+  repeated string node_ids = 3;  // participants, sorted
+  string detail = 4;             // JSON-encoded, kind-specific evidence
+  string status = 5;             // "open" | "resolved" | "dismissed"
+  string detected_at = 6;
+  optional string detected_by = 7;
+  int64 occurrences = 8;
+  string last_seen_at = 9;
+  optional string resolved_at = 10;
+  optional string resolution = 11; // JSON-encoded Resolution, when resolved/dismissed
+}
+
+message ListConflictsRequest {
+  // Unset = every status. One of "open" | "resolved" | "dismissed".
+  optional string status = 1;
+  // Unset = every kind.
+  optional string kind = 2;
+  // 0 = no limit.
+  int32 limit = 3;
+}
+
+message ConflictsForNodeRequest {
+  string node_id = 1;
+}
+
+message ConflictListResponse {
+  repeated ConflictRecord conflicts = 1;
+}
+
+message GetConflictRequest {
+  string conflict_id = 1;
+}
+
+message OptionalConflictResponse {
+  optional ConflictRecord conflict = 1;
+}
+
+message ResolveConflictRequest {
+  string conflict_id = 1;
+  // JSON-encoded Resolution (see nodespace_core::models::conflict::Resolution's
+  // serde form — `{"action": "dismiss"}`, `{"action": "adopt_existing", "adopted": "<id>"}`, etc.).
+  string resolution = 2;
+}
+
+message ConflictResponse {
+  ConflictRecord conflict = 1;
+}
+
+message MergeNodesRequest {
+  string survivor_id = 1;
+  string loser_id = 2;
+  // The open conflict record this merge resolves, if any. When set, the
+  // record is closed as `resolved` with a `Resolution::Merge` in the SAME
+  // transaction as the merge itself.
+  optional string conflict_id = 3;
+}
+
+message MergeNodesResponse {
+  string survivor_id = 1;
+  string loser_id = 2;
+  uint32 properties_merged = 3;
+  uint32 edges_repointed = 4;
+  uint32 edges_dropped = 5;
+}
+
+message PreviewMergeRequest {
+  string survivor_id = 1;
+  string loser_id = 2;
+}
+
+// Parents ignore an edge between the survivor and the loser; unset = a root.
+message PreviewMergeResponse {
+  optional string survivor_parent_id = 1;
+  optional string loser_parent_id = 2;
+  // The survivor's parent after the merge.
+  optional string resulting_parent_id = 3;
+}
+
+// GetNode returns NodeResponse (node_id + node_data populated).
+
+// ---------------------------------------------------------------------------
+// UpdateNode
+// ---------------------------------------------------------------------------
+
+message UpdateNodeRequest {
+  string node_id = 1;
+  // version unset = auto-fetch current version; matches UpdateNodeInput
+  // in the ops layer. prost generates Option<i64>.
+  optional int64 version = 2;
+  // unset = no change; "" is not a legitimate node_type.
+  optional string node_type = 3;
+  // content and properties use optional so callers can distinguish
+  // "no change" (field absent) from "clear the value" (field present, empty/"{}")
+  optional string content = 4;       // unset = no change; "" is a legitimate value (clear content)
+  optional string properties = 5;    // unset = no change; "{}" is a legitimate value (clear props)
+  // Collection paths to add the node to. Repeated: a node may join several
+  // collections in one update. Missing path segments are created. Mutually
+  // exclusive with `add_to_collection_ids`.
+  repeated string add_to_collections = 6;
+  // Collection IDs to remove the node from. Repeated. IDs, not paths: removal
+  // detaches an existing `member_of` edge, so there is no path to resolve and
+  // a path passed here would match no edge. Named `..._ids` for that reason —
+  // `add_to_collections` above takes PATHS, and an identical suffix on the two
+  // would make a path here look correct while silently removing nothing.
+  repeated string remove_from_collection_ids = 7;
+  // unset = no change; "" is not a legitimate lifecycle_status.
+  optional string lifecycle_status = 8;
+  // Collection IDs to add the node to. Repeated. The ID-based counterpart of
+  // `add_to_collections`; the two are mutually exclusive on one request.
+  repeated string add_to_collection_ids = 9;
+}
+
+// UpdateNode returns NodeResponse.
+
+// ---------------------------------------------------------------------------
+// DeleteNode
+// ---------------------------------------------------------------------------
+
+message DeleteNodeRequest {
+  string node_id = 1;
+  // version unset = auto-fetch (matches ops-layer behaviour).
+  // optional int64 maps to Option<i64> in prost.
+  optional int64 version = 2;
+  // Report what the delete would remove (title, version, nested count)
+  // without removing anything. The CLI's first step (ADR-080).
+  bool dry_run = 3;
+  // The nested-node count the caller was shown. When set, `version` must be
+  // set too, and the delete runs only if both still match — the CLI's
+  // confirmed second step (ADR-080).
+  optional uint64 expected_descendant_count = 4;
+  // Refuse the delete unless the node is of this type. `schema delete`
+  // sets it to `schema`, so it cannot be used to remove an ordinary node
+  // (and its subtree) without the two-step preview.
+  optional string expected_node_type = 5;
+}
+
+message DeleteNodeResponse {
+  string node_id = 1;
+  bool existed = 2;
+  uint64 deleted_count = 3;
+  // Filled by a dry run or a confirmed delete of a node that existed: what
+  // the delete would remove, or did.
+  string title = 4;
+  string node_type = 5;
+  int64 version = 6;
+  uint64 descendant_count = 7;
+}
+
+// ---------------------------------------------------------------------------
+// ResetSeedNode
+// ---------------------------------------------------------------------------
+
+message ResetSeedNodeRequest {
+  // The seeded node's node_type ("skill", "prompt", "tool", ...).
+  string node_type = 1;
+  // The seeded node's `_seed.key` — the template's stable title.
+  string seed_key = 2;
+  bool reset_config = 3;
+  bool reset_guidance = 4;
+  // When true, report what would be reset without changing anything.
+  bool dry_run = 5;
+}
+
+message ResetSeedNodeResponse {
+  // False when no node with this node_type + seed_key exists — every other
+  // field is meaningless in that case.
+  bool found = 1;
+  // Whether config/guidance were (or, under dry_run, would be) reset.
+  // False when that aspect was not requested, OR the node has no content for
+  // it today (e.g. a guidance reset on a node with no children).
+  bool config_reset = 2;
+  bool guidance_reset = 3;
+  // Short before-state summary for a CLI confirmation prompt — e.g. current
+  // description/tool_whitelist for config, child count and a content preview
+  // for guidance. Empty string when that aspect was not requested.
+  string config_summary = 4;
+  string guidance_summary = 5;
+}
+
+// ---------------------------------------------------------------------------
+// GetChildren
+// ---------------------------------------------------------------------------
+
+message GetChildrenRequest {
+  string node_id = 1;
+}
+
+message GetRootsRequest {
+  // limit/offset are pushed into SQLite (LIMIT/OFFSET) for efficiency.
+  // 0 = server default page size; the server also clamps any explicit value
+  // to its own maximum, so this can never be used to pull an unbounded
+  // number of roots in one response. Callers that only need a count (not
+  // the records) should use CountRoots instead.
+  uint32 limit = 1;
+  uint32 offset = 2;
+}
+
+message NodeListResponse {
+  repeated NodeData nodes = 1;
+  int32 count = 2;
+  // Echoes the collection filter from the request (response-level metadata).
+  // Empty string when the request was not filtered by collection.
+  // Distinct from the per-node NodeData.collection_id fields that were removed:
+  // this is a single filter-echo on the response envelope, not per-node membership data.
+  string collection_id = 3;
+}
+
+// ---------------------------------------------------------------------------
+// SearchNodes (query / semantic)
+// ---------------------------------------------------------------------------
+
+// SearchRequest exposes a subset of SearchSemanticInput from
+// packages/core/src/ops/search_ops.rs (`filters` carries property_filters).
+// Fields not yet exposed (will be added when consumers need them):
+// exclude_collections, include_archived, scope, include_edges, graph_boost.
+message SearchRequest {
+  string query = 1;
+  // node_types filters results to any of the specified node types.
+  // Empty list = all types. Matches the repeated-string shape of
+  // SearchSemanticInput.node_type ([]string on the ops layer).
+  repeated string node_types = 2;
+  // unset = no collection filter; present = collection path filter.
+  optional string collection = 3;
+  // unset = no collection filter; present = collection ID filter (alternative to path).
+  optional string collection_id = 4;
+  int32 limit = 5;            // 0 = use server default (20)
+  int32 offset = 6;
+  float threshold = 7;        // semantic similarity threshold; 0.0 = use default (0.7)
+  bool semantic = 8;          // true = semantic search, false = structured query
+  // JSON-encoded array of {field, operator, value} filter objects; empty = no filters
+  string filters = 9;
+  // Number of top-ranked results (by rank order) to attach aggregated
+  // subtree markdown to, via NodeData.markdown — lets a caller answer from
+  // the result set itself instead of a follow-up GetChildren/ExportMarkdown
+  // per hit. 0 (default) = no results get markdown, matching prior
+  // behavior. Clamped server-side to 5 regardless of the value sent, so
+  // output size stays bounded even at a large --limit.
+  int32 include_markdown = 10;
+}
+
+// SearchNodes returns NodeListResponse.
+
+// ---------------------------------------------------------------------------
+// WatchNodes — server-streaming change events
+// ---------------------------------------------------------------------------
+
+message WatchRequest {
+  // Filter which nodes to watch. Empty string = watch all nodes.
+  string node_type = 1;
+  // Watch only descendants of this node (empty = global watch)
+  string root_id = 2;
+}
+
+message NodeEvent {
+  oneof event {
+    NodeData created = 1;
+    NodeData updated = 2;
+    NodeDeleted deleted = 3;
+    // Relationship events, so hierarchy changes made by another writer
+    // (another window, the CLI, an agent, a writer inside the daemon) reach
+    // the frontend's structureTree — without these, a node created by another
+    // writer arrives but never attaches to its parent's children list and
+    // the outliner can't render it. The desktop watcher forwards them as the
+    // `relationship:*` Tauri events.
+    RelationshipPayload relationship_created = 4;
+    RelationshipPayload relationship_updated = 5;
+    RelationshipDeletedPayload relationship_deleted = 6;
+  }
+  // ADR-053: the registered database this event came from, so a client watching
+  // a specific database can attribute events when the daemon serves several.
+  // Empty when the serving impl was not opened through the registry (a
+  // single-database host, or a test that constructs the service directly).
+  string database_id = 7;
+}
+
+message NodeDeleted {
+  string node_id = 1;
+  // node_type lets consumers apply type-aware logic (e.g. structural cleanup
+  // for schema/collection deletions) without fetching the already-deleted
+  // node. Carries the same value as DomainEvent::NodeDeleted::node_type from
+  // the core event channel.
+  string node_type = 2;
+}
+
+// Mirrors nodespace_core::db::events::RelationshipEvent. `properties`
+// is JSON-encoded as a string (same shape as `NodeData.properties`)
+// so the proto stays stable across additions to the underlying
+// serde_json::Value payload.
+message RelationshipPayload {
+  string id = 1;
+  string from_id = 2;
+  string to_id = 3;
+  string relationship_type = 4;
+  string properties = 5; // JSON
+}
+
+message RelationshipDeletedPayload {
+  string id = 1;
+  string from_id = 2;
+  string to_id = 3;
+  string relationship_type = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Shared envelopes
+// ---------------------------------------------------------------------------
+
+// Empty acknowledgment for RPCs that return Result<(), _> in the ops layer.
+message Empty {}
+
+// Optional NodeResponse for find/get-by-name style RPCs that legitimately
+// return None when the entity does not exist. node unset = None.
+message OptionalNodeResponse {
+  optional NodeResponse node = 1;
+}
+
+// ---------------------------------------------------------------------------
+// GetChildrenTree — full recursive subtree
+// ---------------------------------------------------------------------------
+
+message GetChildrenTreeRequest {
+  string node_id = 1;
+}
+
+// Wrapper that carries the recursive tree as JSON, mirroring the existing
+// NodeService::get_children_tree() return type (serde_json::Value with a
+// nested children array). Kept as JSON because the tree structure is
+// schema-flexible and the frontend already consumes this shape.
+message NodeTreeResponse {
+  // JSON-encoded tree: { id, nodeType, content, properties, children: [...] }
+  string tree_json = 1;
+}
+
+// ---------------------------------------------------------------------------
+// QueryNodesSimple — flexible filter queries
+// ---------------------------------------------------------------------------
+
+// Mirrors packages/core/src/models/node.rs NodeQuery::order_by. Determines
+// both the SQL `ORDER BY` applied before `limit`/`offset` slice the result
+// and, therefore, whether repeated paged calls (same filter, advancing
+// `offset`) tile the full matching set exactly once each rather than
+// skipping or repeating rows at page boundaries.
+enum NodeSortOrder {
+  // The server applies its own deterministic default (created ascending) —
+  // NOT "unordered". QueryNodesSimple always sorts before paging; there is
+  // no way to get SQLite's undefined table-scan order back over this RPC.
+  NODE_SORT_ORDER_UNSPECIFIED = 0;
+  NODE_SORT_ORDER_CREATED_ASC = 1;
+  NODE_SORT_ORDER_CREATED_DESC = 2;
+  NODE_SORT_ORDER_MODIFIED_ASC = 3;
+  NODE_SORT_ORDER_MODIFIED_DESC = 4;
+  NODE_SORT_ORDER_CONTENT_ASC = 5;
+  NODE_SORT_ORDER_CONTENT_DESC = 6;
+  NODE_SORT_ORDER_NODE_TYPE_ASC = 7;
+  NODE_SORT_ORDER_NODE_TYPE_DESC = 8;
+}
+
+// Mirrors packages/core/src/models/node.rs NodeQuery. All fields optional;
+// query selection is priority-based as documented in NodeService::query_nodes_simple.
+message QueryNodesSimpleRequest {
+  optional string id = 1;
+  optional string mentioned_by = 2;
+  optional string content_contains = 3;
+  optional string title_contains = 4;
+  optional string node_type = 5;
+  // limit/offset use 0 as the "unset" sentinel (matches the Rust Option<usize>
+  // None case where the store layer applies its own default). The server
+  // also clamps any explicit value to its own maximum, so this can never be
+  // used to pull an unbounded number of records in one response — bound the
+  // request with repeated limit/offset pages, not a single very large limit.
+  uint32 limit = 6;
+  uint32 offset = 7;
+  // See NodeSortOrder. Only meaningful for QueryNodesSimple (ignored by
+  // CountNodes, which shares this request shape but returns no rows to
+  // order).
+  NodeSortOrder order_by = 8;
+}
+
+message CountNodesResponse {
+  int64 count = 1;
+}
+
+// ---------------------------------------------------------------------------
+// ExecuteQuery — structured property queries with comparison operators
+// ---------------------------------------------------------------------------
+
+// Mirrors packages/core/src/ops/query_ops.rs ExecuteQueryInput. `filters`
+// and `sorting` are JSON-encoded (Vec<AgentFilterItem> / Vec<AgentSortItem>)
+// rather than modeled as proto messages, for the same reason as
+// SchemaParamsRequest: the shape is defined once via serde in the ops
+// layer, and filter items already carry a free-form `value` (serde_json::Value)
+// that has no natural proto representation without a oneof-per-scalar-type.
+message ExecuteQueryRequest {
+  // Target node type ("task", "text", etc.) or "*" for all types.
+  string target_type = 1;
+  // JSON-encoded array of filter conditions (AgentFilterItem[]); "[]" or
+  // unset = no filters.
+  optional string filters_json = 2;
+  // JSON-encoded array of sort configs (AgentSortItem[]); unset = unsorted.
+  optional string sorting_json = 3;
+  // Max results to return. 0 = server default (50).
+  uint32 limit = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Typed relationships (distinct from mentions — see rel_ops.rs)
+// ---------------------------------------------------------------------------
+
+message GetDaemonVersionRequest {}
+
+message GetDaemonVersionResponse {
+  // The daemon binary's semver (its compiled CARGO_PKG_VERSION).
+  string version = 1;
+  // The serving process's own executable path, for the app's product check;
+  // empty from daemons built before this field existed.
+  string executable_path = 2;
+}
+
+message GetDaemonMemoryRequest {}
+
+message GetDaemonMemoryResponse {
+  // Resident set size of the daemon process, in bytes.
+  //
+  // Optional rather than a plain uint64 so "the platform would not tell us"
+  // stays distinguishable from a real reading. A process can never actually
+  // occupy 0 bytes of RSS, so an unset field is the only honest way to say
+  // the figure is unknown — the CLI renders it as "unknown", never as 0.
+  optional uint64 rss_bytes = 1;
+}
+
+message CreateRelationshipRequest {
+  string source_id = 1;
+  string relationship_name = 2;
+  string target_id = 3;
+  // JSON-encoded edge properties; unset = "{}".
+  optional string edge_data_json = 4;
+}
+
+// The edge as stored, not as requested: a create through an `in`
+// declaration's name comes back on the forward name with its endpoints
+// swapped — the same orientation `replaced` uses.
+message CreateRelationshipResponse {
+  string source_id = 1;
+  string relationship_name = 2;
+  string target_id = 3;
+  // Edges evicted to honor a `cardinality: one` / `reverse_cardinality: one`
+  // end — the create replaces rather than rejects. Empty for a plain create.
+  repeated RelationshipEdge replaced = 4;
+}
+
+message RelationshipEdge {
+  string source_id = 1;
+  string relationship_name = 2;
+  string target_id = 3;
+}
+
+message DeleteRelationshipRequest {
+  string source_id = 1;
+  string relationship_name = 2;
+  string target_id = 3;
+}
+
+message DeleteRelationshipResponse {}
+
+message UpdateRelationshipPropertiesRequest {
+  string source_id = 1;
+  string relationship_name = 2;
+  string target_id = 3;
+  // JSON-encoded edge properties; replaces the edge's stored properties wholesale.
+  string properties_json = 4;
+}
+
+message UpdateRelationshipPropertiesResponse {}
+
+message GetRelatedNodesRequest {
+  string node_id = 1;
+  string relationship_name = 2;
+  // "out" (forward) or "in" (reverse).
+  string direction = 3;
+}
+
+message GetRelatedNodesResponse {
+  string node_id = 1;
+  string relationship_name = 2;
+  string direction = 3;
+  // JSON-encoded array of related node payloads (rel_ops::GetRelatedOutput.related_nodes).
+  string related_nodes_json = 4;
+  int32 count = 5;
+}
+
+message GetNodeRelationshipsRequest {
+  string node_id = 1;
+}
+
+message GetNodeRelationshipsResponse {
+  // JSON-encoded rel_ops::NodeRelationshipsOutput: the node's typed
+  // relationships grouped by (name, direction), each group carrying its related
+  // nodes and their edge properties. A single JSON blob keeps the wire simple
+  // and lets the aggregate shape evolve without a proto change (matching
+  // GetRelatedNodesResponse.related_nodes_json).
+  string relationships_json = 1;
+}
+
+// ---------------------------------------------------------------------------
+// MentionAutocomplete
+// ---------------------------------------------------------------------------
+
+message MentionAutocompleteRequest {
+  string query = 1;
+  // 0 = use server default (10)
+  uint32 limit = 2;
+}
+
+// ---------------------------------------------------------------------------
+// MoveNode / ReorderNode
+// ---------------------------------------------------------------------------
+
+message MoveNodeRequest {
+  string node_id = 1;
+  int64 version = 2;
+  // unset = move to root (None on the ops layer); present = new parent ID.
+  // The daemon normalizes "" to None so both encode "root" for legacy callers.
+  optional string new_parent_id = 3;
+  // Explicit insertion position. Unset (no variant set) = End.
+  // See CreateNodeRequest.position for encoding notes on the bool variants.
+  oneof position {
+    bool beginning = 4;
+    bool end = 5;
+    string after = 6;
+  }
+}
+
+message ReorderNodeRequest {
+  string node_id = 1;
+  int64 version = 2;
+  // Explicit insertion position. Unset (no variant set) = End.
+  // See CreateNodeRequest.position for encoding notes on the bool variants.
+  oneof position {
+    bool beginning = 3;
+    bool end = 4;
+    string after = 5;
+  }
+}
+
+// reorder_node returns () in the ops layer; we return Empty.
+message ReorderNodeResponse {}
+
+// ---------------------------------------------------------------------------
+// MoveChildrenToParent
+// ---------------------------------------------------------------------------
+
+// Atomically re-parents an ordered set of existing children to a new parent
+// in a single transaction. Used by the split-node operation to transfer
+// children without N round-trips and without partial-transfer risk.
+message MoveChildrenToParentRequest {
+  // The freshly-created split node that will become the new parent.
+  string new_parent_id = 1;
+  // Ordered children to re-parent; sibling order is preserved in array order.
+  repeated ChildMove children = 2;
+}
+
+// Per-child OCC token: version must match the daemon's current version.
+message ChildMove {
+  string node_id = 1;
+  int64 version = 2;
+}
+
+// Returns the updated children with new versions, and the order key the store
+// gave each one's new edge (the caller's own relationship events are
+// echo-suppressed, so this is how it learns them).
+message MoveChildrenToParentResponse {
+  repeated NodeData children = 1;
+  repeated SiblingOrder orders = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Mentions
+// ---------------------------------------------------------------------------
+
+message CreateMentionRequest {
+  string mentioning_node_id = 1;
+  string mentioned_node_id = 2;
+}
+
+message DeleteMentionRequest {
+  string mentioning_node_id = 1;
+  string mentioned_node_id = 2;
+}
+
+// Acknowledgement for mention create/delete. The ops layer returns () today,
+// but the dedicated message lets us evolve the response shape later without
+// a wire break (e.g. adding a relationship_id).
+message MentionResponse {
+  string mentioning_node_id = 1;
+  string mentioned_node_id = 2;
+}
+
+// Shared request for get_outgoing_mentions / get_incoming_mentions / get_mentioning_roots.
+message MentionTargetRequest {
+  string node_id = 1;
+}
+
+message MentionIdsResponse {
+  repeated string node_ids = 1;
+}
+
+// NodeReference mirrors packages/core/src/models NodeReference: a small
+// {id, title, node_type} struct returned by get_mentioning_containers().
+// Title is optional in the Rust type.
+message NodeReference {
+  string id = 1;
+  optional string title = 2;
+  string node_type = 3;
+}
+
+message NodeReferenceListResponse {
+  repeated NodeReference references = 1;
+}
+
+// ---------------------------------------------------------------------------
+// UpdateTaskNode
+// ---------------------------------------------------------------------------
+
+// TaskNodeUpdate values use a tri-state encoding to match the
+// Option<Option<T>> pattern in packages/core/src/models/task_node.rs:
+//   - field unset                  → no change (outer None)
+//   - field present, clear=true    → clear the value (Some(None))
+//   - field present, clear=false,
+//     value populated              → set the value (Some(Some(T)))
+// We use one wrapper message per optional-clearable field.
+message OptionalStringClear {
+  // true = clear the value (write None on the server)
+  bool clear = 1;
+  // value used only when clear=false
+  string value = 2;
+}
+
+message OptionalTimestampClear {
+  // true = clear the timestamp (write None on the server)
+  bool clear = 1;
+  // RFC 3339 timestamp; used only when clear=false
+  string value = 2;
+}
+
+// status uses a plain optional string because TaskStatus has no "clear" path
+// in TaskNodeUpdate (the field type is Option<TaskStatus>, not
+// Option<Option<TaskStatus>>).
+message UpdateTaskNodeRequest {
+  string node_id = 1;
+  int64 version = 2;
+  optional string status = 3;            // TaskStatus serialized as string
+  optional OptionalStringClear priority = 4;
+  optional OptionalTimestampClear due_date = 5;
+  reserved 6;
+  reserved "assignee";
+  optional OptionalTimestampClear started_at = 7;
+  optional OptionalTimestampClear completed_at = 8;
+  // Generic content/properties updates also accepted; mirrors the
+  // catch-all fields on the Rust TaskNodeUpdate when it falls back to a
+  // NodeUpdate for content changes.
+  optional string content = 9;
+  // JSON-encoded properties patch; unset = no change.
+  optional string properties = 10;
+}
+
+// ---------------------------------------------------------------------------
+// UpdatePersonNode / UpdateProjectNode / UpdateQueryNode
+// ---------------------------------------------------------------------------
+
+// Unset = no change; OptionalStringClear.clear = clear the field.
+message UpdatePersonNodeRequest {
+  string node_id = 1;
+  int64 version = 2;
+  optional OptionalStringClear first_name = 3;
+  optional OptionalStringClear last_name = 4;
+  optional OptionalStringClear email = 5;
+}
+
+// status has no clear path (the project schema requires it).
+message UpdateProjectNodeRequest {
+  string node_id = 1;
+  int64 version = 2;
+  optional string status = 3;
+  optional OptionalStringClear priority = 4;
+  optional OptionalTimestampClear start_date = 5;
+  optional OptionalTimestampClear end_date = 6;
+}
+
+// A saved query's fields are mostly structured JSON (filters, sorting,
+// view_config), so the update travels as the JSON-encoded QueryNodeUpdate
+// (camelCase keys) rather than as per-field wrappers: an absent key is no
+// change, `null` clears, a value sets. The daemon decodes it with serde, the
+// same decoder the Tauri command and the service use.
+message UpdateQueryNodeRequest {
+  string node_id = 1;
+  int64 version = 2;
+  string update_json = 3;
+}
+
+// All fields are written together (whole-value replace, not a patch); pass
+// the current value for a field the caller doesn't mean to change. An empty
+// string clears that field.
+message SetLocalPersonIdentityRequest {
+  string first_name = 1;
+  string last_name = 2;
+  string email = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Schemas
+// ---------------------------------------------------------------------------
+
+message GetAllSchemasRequest {}
+
+message GetSchemaDefinitionRequest {
+  // ID of the schema node (e.g. "task", "person").
+  string schema_id = 1;
+}
+
+// Schema read RPCs reuse NodeResponse / NodeListResponse: SchemaNode is a
+// strongly-typed view onto a node with node_type="schema". The Tauri proxy
+// reconstructs SchemaNode from the returned NodeData by calling
+// SchemaNode::from_node().
+
+// CreateSchema / UpdateSchema pass through JSON params/result verbatim.
+// Field/relationship shapes (SchemaField, SchemaRelationship, FieldRename,
+// AdditionalConstraints, title_template, etc.) are defined once in
+// packages/core/src/schema/mod.rs (CreateSchemaParams / UpdateSchemaParams)
+// and deserialized there via serde — mirroring them as proto messages would
+// duplicate that surface and drift. This is the same JSON-passthrough shape
+// the in-process local-agent tool call (handle_create_schema /
+// handle_update_schema) already uses.
+message SchemaParamsRequest {
+  // JSON-encoded CreateSchemaParams or UpdateSchemaParams (see
+  // packages/core/src/schema/mod.rs for the field shape).
+  string params_json = 1;
+}
+
+message ListMethodologiesRequest {}
+
+message ListMethodologiesResponse {
+  repeated Methodology methodologies = 1;
+}
+
+// A playbook on offer, for a picker to render. Carries no steps: a client
+// chooses by id and the daemon executes, so the step sequence never crosses
+// the wire and cannot be edited in flight.
+message Methodology {
+  string id = 1;           // stable key, e.g. "linear"
+  string name = 2;         // display name, e.g. "Linear-style"
+  string description = 3;  // one paragraph on what installing it sets up
+}
+
+message InstallMethodologyRequest {
+  // Which playbook to install, by `Methodology.id`. An unknown id is
+  // NOT_FOUND rather than a silent no-op.
+  string methodology_id = 1;
+}
+
+message InstallMethodologyResponse {
+  // JSON-encoded InstallReport: per-step label and outcome, plus `success`.
+  //
+  // A step whose id was taken reports `suffixed` with both the requested and
+  // created ids, which the caller is expected to surface — installation
+  // re-keys rather than adopting or overwriting, and that must never be
+  // silent.
+  //
+  // A failed step is reported in here, not on the Status channel: the
+  // install is partial by then, and the report says how far it got. A
+  // Status would discard exactly that.
+  string report_json = 1;
+}
+
+message SchemaResultResponse {
+  // JSON-encoded result value (schema_id, fields, relationships, warnings)
+  // on success; error responses use the gRPC Status channel instead of this
+  // field, mirroring every other RPC in this service.
+  string result_json = 1;
+}
+
+message GetWorkflowStateRequest {
+  // ID of the node to evaluate active Play rules against.
+  string node_id = 1;
+}
+
+message GetWorkflowStateResponse {
+  // JSON-encoded nodespace_core::playbook::WorkflowState — node_id,
+  // node_type, scope (always ["local"] today, per ADR-073), a
+  // fired_state_note explaining that no fired-execution history is tracked,
+  // and each candidate rule's per-condition state
+  // (satisfied/not_yet_met/unresolvable/unknown). Error responses use the gRPC Status channel, not this field.
+  string result_json = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Collections
+// ---------------------------------------------------------------------------
+
+message GetAllCollectionsRequest {}
+
+// CollectionInfo is the wire shape of collections.rs::CollectionInfo: a
+// node plus member count and parent collection IDs. Kept as a dedicated
+// message rather than encoding into properties so the structured count
+// and parent_collection_ids stay first-class.
+message CollectionInfo {
+  NodeData node = 1;
+  uint32 member_count = 2;
+  repeated string parent_collection_ids = 3;
+}
+
+message CollectionListResponse {
+  repeated CollectionInfo collections = 1;
+}
+
+message CollectionMembersRequest {
+  string collection_id = 1;
+}
+
+message NodeCollectionsRequest {
+  string node_id = 1;
+}
+
+message CollectionIdsResponse {
+  repeated string collection_ids = 1;
+}
+
+message AddNodeToCollectionRequest {
+  string node_id = 1;
+  string collection_id = 2;
+}
+
+message AddNodeToCollectionByPathRequest {
+  string node_id = 1;
+  // Path like "hr:policy:vacation"
+  string collection_path = 2;
+}
+
+message RemoveNodeFromCollectionRequest {
+  string node_id = 1;
+  string collection_id = 2;
+}
+
+message FindCollectionByPathRequest {
+  string collection_path = 1;
+}
+
+message GetCollectionByNameRequest {
+  string name = 1;
+}
+
+// Returns the leaf collection ID after add_to_collection_by_path resolves
+// (or create_collection succeeds).
+message CollectionIdResponse {
+  string collection_id = 1;
+}
+
+message CreateCollectionRequest {
+  string name = 1;
+  // Optional description stored under properties.description.
+  // Empty string = no description.
+  string description = 2;
+}
+
+message RenameCollectionRequest {
+  string collection_id = 1;
+  int64 version = 2;
+  string new_name = 3;
+}
+
+message DeleteCollectionRequest {
+  string collection_id = 1;
+  int64 version = 2;
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// ExportMarkdown
+// ---------------------------------------------------------------------------
+
+message ExportMarkdownRequest {
+  string node_id = 1;
+  // Whether to include children recursively (default: true when unset).
+  // Use optional so callers can distinguish "use default" from "false".
+  optional bool include_children = 2;
+  // Maximum recursion depth; 0 = use server default (20).
+  uint32 max_depth = 3;
+  // When true, embed HTML comments with node IDs and versions in the output.
+  // Default true when unset — useful for AI agents that need OCC tokens.
+  optional bool include_node_ids = 4;
+}
+
+message ExportMarkdownResponse {
+  // The rendered markdown string.
+  string markdown = 1;
+  // Number of nodes included in the export.
+  uint32 node_count = 2;
+}
+
+// ---------------------------------------------------------------------------
+// GetNodesBatch / UpdateNodesBatch
+// ---------------------------------------------------------------------------
+
+message GetNodesBatchRequest {
+  repeated string node_ids = 1;
+}
+
+message GetNodesBatchResponse {
+  repeated NodeData nodes = 1;
+  // IDs that were not found (missing or deleted).
+  repeated string not_found = 2;
+  int32 count = 3;
+}
+
+// A single update within a batch request.
+message BatchUpdateItem {
+  string node_id = 1;
+  // version unset = auto-fetch (bypasses OCC; see UpdateNodeRequest.version).
+  optional int64 version = 2;
+  optional string content = 3;
+  optional string node_type = 4;
+  // JSON-encoded properties patch; unset = no change.
+  optional string properties = 5;
+}
+
+message BatchUpdateFailure {
+  string node_id = 1;
+  string error = 2;
+}
+
+message UpdateNodesBatchRequest {
+  repeated BatchUpdateItem updates = 1;
+}
+
+message UpdateNodesBatchResponse {
+  // IDs that were successfully updated.
+  repeated string updated = 1;
+  repeated BatchUpdateFailure failed = 2;
+  int32 count = 3;
+}
+
+// ---------------------------------------------------------------------------
+// EmbeddingsService — semantic search and embedding management
+// ---------------------------------------------------------------------------
+
+service EmbeddingsService {
+  rpc GetEmbeddingStatus(GetEmbeddingStatusRequest)     returns (EmbeddingStatusResponse);
+  rpc SearchSemantic(SearchSemanticRequest)             returns (SearchSemanticResponse);
+  rpc RegenerateEmbedding(RegenerateEmbeddingRequest)   returns (RegenerateEmbeddingResponse);
+  rpc QueueEmbedding(QueueEmbeddingRequest)             returns (QueueEmbeddingResponse);
+  rpc TriggerBatchEmbed(TriggerBatchEmbedRequest)       returns (TriggerBatchEmbedResponse);
+  rpc GetStaleCount(GetStaleCountRequest)               returns (GetStaleCountResponse);
+  rpc BatchQueueEmbeddings(BatchQueueEmbeddingsRequest) returns (BatchQueueEmbeddingsResponse);
+}
+
+// ---------------------------------------------------------------------------
+// EmbeddingsService messages
+// ---------------------------------------------------------------------------
+
+message GetEmbeddingStatusRequest {}
+
+message EmbeddingStatusResponse {
+  bool available = 1;        // true when NLP engine loaded and ready
+  int32 stale_count = 2;     // number of root nodes awaiting (re-)embedding
+}
+
+message SearchSemanticRequest {
+  string query = 1;
+  // unset = use server default (0.7). Optional rather than a bare float so a
+  // caller asking for 0.0 (admit every match) is distinguishable from one that
+  // left the threshold alone — a bare float collapses both to the default,
+  // leaving no way to widen the floor from the wire.
+  optional float threshold = 2;
+  int32 limit = 3;           // 0 = use server default (20)
+  // Search the title/content keyword index alongside embeddings and merge both
+  // into one ranked list. Human-facing search (the desktop search box) sets
+  // this so exact-title matches on non-embeddable types (task/date/person —
+  // ADR-029) resolve at all; the agent/CLI paths leave it false for
+  // meaning-based retrieval only.
+  bool include_title_matches = 4;
+  // Node-type scope for the search, as parsed by ops::search_semantic:
+  // "knowledge" (default), "conversations", "everything". Human-facing search
+  // sends "everything" so a task or person node is reachable by title.
+  optional string scope = 5;
+}
+
+message SearchSemanticResponse {
+  repeated NodeData nodes = 1;
+}
+
+message RegenerateEmbeddingRequest {
+  string node_id = 1;
+}
+
+message RegenerateEmbeddingResponse {}
+
+message QueueEmbeddingRequest {
+  string node_id = 1;
+}
+
+message QueueEmbeddingResponse {}
+
+message TriggerBatchEmbedRequest {}
+
+message TriggerBatchEmbedResponse {}
+
+message GetStaleCountRequest {}
+
+message GetStaleCountResponse {
+  int32 count = 1;
+}
+
+message BatchQueueEmbeddingsRequest {
+  repeated string node_ids = 1;
+}
+
+message BatchEmbeddingFailure {
+  string node_id = 1;
+  string error = 2;
+}
+
+message BatchQueueEmbeddingsResponse {
+  int32 success_count = 1;
+  repeated BatchEmbeddingFailure failures = 2;
+}

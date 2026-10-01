@@ -1,0 +1,578 @@
+diff --git a/packages/core/src/db/schema.rs b/packages/core/src/db/schema.rs
+index a52a4674..1ce8e020 100644
+--- a/packages/core/src/db/schema.rs
++++ b/packages/core/src/db/schema.rs
+@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS node (
+     title            TEXT,
+     lifecycle_status TEXT    NOT NULL DEFAULT 'active',
+     version          INTEGER NOT NULL DEFAULT 1,
++    -- Legacy column: never written and its value never read. Kept so the shape
++    -- check accepts databases an earlier build created.
+     sync_seq         INTEGER,
+     created_at       TEXT    NOT NULL,
+     modified_at      TEXT    NOT NULL
+@@ -122,9 +124,9 @@ CREATE TABLE IF NOT EXISTS embedding (
+     stale        INTEGER NOT NULL DEFAULT 1,
+     error_count  INTEGER NOT NULL DEFAULT 0,
+     last_error   TEXT,
+-    -- 'local' = generated on this device, 'remote' = pulled from another device
+-    -- via cloud sync. The cloud-push sweep reads only 'local' rows, so a pulled
+-    -- vector never gets re-pushed (no cross-device re-push loop).
++    -- Legacy provenance column: every write stores the default and nothing reads
++    -- it. Kept because create_schema's shape check compares column names, so
++    -- dropping it would refuse every database an earlier build created.
+     origin       TEXT    NOT NULL DEFAULT 'local',
+     created_at   TEXT    NOT NULL,
+     modified_at  TEXT    NOT NULL
+@@ -133,11 +135,6 @@ CREATE TABLE IF NOT EXISTS embedding (
+ CREATE INDEX IF NOT EXISTS idx_emb_node      ON embedding (node_id);
+ CREATE INDEX IF NOT EXISTS idx_emb_stale_mod ON embedding (stale, modified_at);
+ CREATE UNIQUE INDEX IF NOT EXISTS idx_emb_unique ON embedding (node_id, model_name, chunk_index);
+--- `SqliteStore::embeddings_modified_since` does an `origin = 'local' AND
+--- modified_at >= ?` range scan ORDER BY modified_at, node_id, chunk_index.
+--- Leading on `origin` (equality) then `modified_at` (range) makes the recurring
+--- cloud-push sweep an index range scan that also covers the ORDER BY.
+-CREATE INDEX IF NOT EXISTS idx_emb_modified ON embedding (origin, modified_at, node_id, chunk_index);
+ 
+ -- Local-only conflict journal (ADR-068): a durable, resolvable record of a
+ -- convergence conflict. `conflict` holds one row per detected conflict, keyed
+diff --git a/packages/core/src/db/sqlite_store/embeddings.rs b/packages/core/src/db/sqlite_store/embeddings.rs
+index bbd957e2..68f59440 100644
+--- a/packages/core/src/db/sqlite_store/embeddings.rs
++++ b/packages/core/src/db/sqlite_store/embeddings.rs
+@@ -2,36 +2,14 @@
+ use super::*;
+ 
+ impl SqliteStore {
+-    /// Replace a node's embeddings with locally-generated vectors (`origin =
+-    /// 'local'`). This is what the embedding generation path uses; the cloud-push
+-    /// sweep reads only `'local'` rows.
++    /// Replace a node's embeddings wholesale with the given vectors, atomically
++    /// across `embedding` and the `vec_embeddings` vec0 mirror. Empty
++    /// `embeddings` is a no-op (use `delete_embeddings` to clear). This is what
++    /// the embedding generation path uses.
+     pub async fn upsert_embeddings(
+         &self,
+         node_id: &str,
+         embeddings: Vec<crate::models::NewEmbedding>,
+-    ) -> Result<()> {
+-        self.upsert_embeddings_with_origin(node_id, embeddings, "local")
+-            .await
+-    }
+-
+-    /// Replace a node's embeddings with vectors PULLED from another device
+-    /// (`origin = 'remote'`). Identical to `upsert_embeddings` except
+-    /// for the provenance tag, which keeps the push sweep from re-pushing a vector
+-    /// this device merely received (no cross-device re-push loop).
+-    pub async fn apply_remote_embeddings(
+-        &self,
+-        node_id: &str,
+-        embeddings: Vec<crate::models::NewEmbedding>,
+-    ) -> Result<()> {
+-        self.upsert_embeddings_with_origin(node_id, embeddings, "remote")
+-            .await
+-    }
+-
+-    async fn upsert_embeddings_with_origin(
+-        &self,
+-        node_id: &str,
+-        embeddings: Vec<crate::models::NewEmbedding>,
+-        origin: &str,
+     ) -> Result<()> {
+         if embeddings.is_empty() {
+             return Ok(());
+@@ -85,7 +63,6 @@ impl SqliteStore {
+                     libsql::Value::Integer(emb.total_chunks as i64),
+                     libsql::Value::Text(emb.content_hash),
+                     libsql::Value::Integer(emb.token_count as i64),
+-                    libsql::Value::Text(origin.to_string()),
+                     libsql::Value::Text(now.clone()),
+                     libsql::Value::Text(now.clone()),
+                 ];
+@@ -96,13 +73,13 @@ impl SqliteStore {
+ 
+         // Batch into multi-row INSERTs, chunked so each statement's bound
+         // parameter count stays under SQLite's compiled SQLITE_MAX_VARIABLE_NUMBER (32766).
+-        const EMBEDDING_CHUNK: usize = 60; // 14 params/row
++        const EMBEDDING_CHUNK: usize = 60; // 13 params/row
+         for chunk in rows.chunks(EMBEDDING_CHUNK) {
+             let placeholders: Vec<String> = (0..chunk.len())
+                 .map(|i| {
+-                    let base = i * 14;
++                    let base = i * 13;
+                     format!(
+-                        "(?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, 0, 0, NULL, ?{}, ?{}, ?{})",
++                        "(?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, ?{}, 0, 0, NULL, ?{}, ?{})",
+                         base + 1,
+                         base + 2,
+                         base + 3,
+@@ -115,13 +92,12 @@ impl SqliteStore {
+                         base + 10,
+                         base + 11,
+                         base + 12,
+-                        base + 13,
+-                        base + 14
++                        base + 13
+                     )
+                 })
+                 .collect();
+             let sql = format!(
+-                "INSERT INTO embedding (id, node_id, vector, dimension, model_name, chunk_index, chunk_start, chunk_end, total_chunks, content_hash, token_count, stale, error_count, last_error, origin, created_at, modified_at) VALUES {}",
++                "INSERT INTO embedding (id, node_id, vector, dimension, model_name, chunk_index, chunk_start, chunk_end, total_chunks, content_hash, token_count, stale, error_count, last_error, created_at, modified_at) VALUES {}",
+                 placeholders.join(", ")
+             );
+             let params: Vec<libsql::Value> = chunk.iter().flat_map(|(_, _, p)| p.clone()).collect();
+@@ -165,7 +141,7 @@ impl SqliteStore {
+ 
+     /// Decode a stored embedding row into the `Embedding` model. Vectors are
+     /// persisted by `upsert_embeddings` as a little-endian f32 blob; decode it
+-    /// back to `Vec<f32>`. Column order must match the SELECTs below.
++    /// back to `Vec<f32>`. Column order must match the SELECT below.
+     fn row_to_embedding(row: &libsql::Row) -> Result<crate::models::Embedding> {
+         let id: String = row.get(0)?;
+         let node: String = row.get(1)?;
+@@ -215,9 +191,8 @@ impl SqliteStore {
+         })
+     }
+ 
+-    /// Read all locally-stored embedding records for a node (one per chunk),
+-    /// ordered by chunk index. Used by the Pro daemon's cloud push to
+-    /// mirror a node's vectors into Supabase pgvector.
++    /// Read all stored embedding records for a node (one per chunk), ordered by
++    /// chunk index.
+     pub async fn get_embeddings(&self, node_id: &str) -> Result<Vec<crate::models::Embedding>> {
+         let mut rows = self
+             .read()
+@@ -239,47 +214,6 @@ impl SqliteStore {
+         Ok(out)
+     }
+ 
+-    /// Read **locally-generated** (`origin = 'local'`) embedding records modified
+-    /// at or after `since`, across all nodes, ordered by `modified_at`. Drives the
+-    /// Pro daemon's cloud-push sweep: the daemon keeps a cursor over
+-    /// `modified_at` and pushes newly (re)computed vectors. Stale rows are
+-    /// included — the caller decides whether to skip them.
+-    ///
+-    /// The `origin = 'local'` filter excludes vectors PULLED from
+-    /// other devices, so a received vector is never re-pushed — without it, a
+-    /// pull's `modified_at = now` would re-arm this sweep and bounce the vector
+-    /// back to cloud, amplifying writes and (on heterogeneous devices) looping.
+-    ///
+-    /// INVARIANT: assumes every writer stores `modified_at` as a UTC rfc3339
+-    /// string (`Utc::now().to_rfc3339()`, as `upsert_embeddings` does). The cursor
+-    /// compares lexicographically, which equals chronological order ONLY for that
+-    /// fixed `+00:00`-offset form; a `Z`-suffixed or non-UTC timestamp would break
+-    /// ordering and make the sweep skip rows. Served by `idx_emb_modified`.
+-    pub async fn embeddings_modified_since(
+-        &self,
+-        since: DateTime<Utc>,
+-    ) -> Result<Vec<crate::models::Embedding>> {
+-        let mut rows = self
+-            .read()
+-            .await?
+-            .query(
+-                "SELECT id, node_id, vector, dimension, model_name, chunk_index, chunk_start, \
+-                 chunk_end, total_chunks, content_hash, token_count, stale, error_count, \
+-                 last_error, created_at, modified_at \
+-                 FROM embedding WHERE origin = 'local' AND modified_at >= ?1 \
+-                 ORDER BY modified_at, node_id, chunk_index",
+-                libsql::params![since.to_rfc3339()],
+-            )
+-            .await
+-            .context("Failed to query embeddings modified since")?;
+-
+-        let mut out = Vec::new();
+-        while let Some(row) = rows.next().await? {
+-            out.push(Self::row_to_embedding(&row)?);
+-        }
+-        Ok(out)
+-    }
+-
+     pub async fn mark_root_embedding_stale(&self, node_id: &str) -> Result<()> {
+         let now = Utc::now().to_rfc3339();
+         let db = self.write().await;
+diff --git a/packages/core/src/db/sqlite_store/mod.rs b/packages/core/src/db/sqlite_store/mod.rs
+index f87c03af..963c75e8 100644
+--- a/packages/core/src/db/sqlite_store/mod.rs
++++ b/packages/core/src/db/sqlite_store/mod.rs
+@@ -2049,9 +2049,9 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn test_get_embeddings_roundtrip_and_modified_since() -> Result<()> {
+-        // read-API: vectors must round-trip out of the le-f32 blob, both
+-        // chunks come back in order, and the modified-since cursor filters.
++    async fn test_get_embeddings_roundtrip() -> Result<()> {
++        // read-API: vectors must round-trip out of the le-f32 blob and both
++        // chunks come back in order.
+         let (store, _tmp) = create_test_store().await?;
+         let node = store
+             .create_node(
+@@ -2065,6 +2065,8 @@ mod tests {
+         e0.total_chunks = 2;
+         let mut e1 = unit_embedding(&node.id, 5);
+         e1.chunk_index = 1;
++        e1.chunk_start = 100;
++        e1.chunk_end = 200;
+         e1.total_chunks = 2;
+         store.upsert_embeddings(&node.id, vec![e0, e1]).await?;
+ 
+@@ -2078,59 +2080,34 @@ mod tests {
+         assert_eq!(got[1].chunk_index, 1);
+         assert_eq!(got[1].vector[5], 1.0, "axis-5 unit vector round-trips");
+ 
+-        // Cursor: epoch returns everything (local-origin), a far-future cursor none.
+-        let epoch = DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+-        assert_eq!(store.embeddings_modified_since(epoch).await?.len(), 2);
+-        let future = Utc::now() + chrono::Duration::days(1);
+-        assert!(store.embeddings_modified_since(future).await?.is_empty());
+-
+-        // Provenance: a node's REMOTE (pulled) embedding must NOT show
+-        // up in the push sweep, so a received vector is never re-pushed.
+-        let other = store
+-            .create_node(
+-                Node::new("text".to_string(), "remote node".to_string(), json!({})),
+-                None,
+-                None,
+-            )
+-            .await?;
+-        store
+-            .apply_remote_embeddings(&other.id, vec![unit_embedding(&other.id, 7)])
+-            .await?;
+-        // get_embeddings still returns it locally (it IS stored)...
+-        assert_eq!(store.get_embeddings(&other.id).await?.len(), 1);
+-        // ...but the push sweep only sees the 2 local-origin chunks, not the remote one.
+-        assert_eq!(
+-            store.embeddings_modified_since(epoch).await?.len(),
+-            2,
+-            "remote-origin embeddings are excluded from the push sweep"
+-        );
+-
+-        // The recurring sweep must ride idx_emb_modified, not full-scan + filesort
+-        // (review concern): assert the query plan uses the index and the
+-        // ORDER BY is index-covered.
+-        let mut plan = store
++        // Every bound column lands where the insert's positional params put it.
++        // The values are distinct per column so a transposed pair cannot pass.
++        assert_eq!(got[0].dimension, 768);
++        assert_eq!(got[0].model_name, "test-model");
++        assert_eq!(got[0].chunk_start, 0);
++        assert_eq!(got[0].chunk_end, Some(100));
++        assert_eq!(got[0].total_chunks, 2);
++        assert_eq!(got[0].content_hash.as_deref(), Some("hash-0"));
++        assert_eq!(got[0].token_count, Some(10));
++        assert_eq!(got[1].chunk_start, 100);
++        assert_eq!(got[1].chunk_end, Some(200));
++        assert_eq!(got[1].content_hash.as_deref(), Some("hash-5"));
++
++        // The legacy `origin` column is not in the insert list, so a new row
++        // takes the column default.
++        let mut rows = store
+             .read()
+             .await?
+             .query(
+-                "EXPLAIN QUERY PLAN SELECT id FROM embedding WHERE origin = 'local' AND modified_at >= ?1 \
+-                 ORDER BY modified_at, node_id, chunk_index",
+-                libsql::params!["1970-01-01T00:00:00+00:00".to_string()],
++                "SELECT origin FROM embedding WHERE node_id = ?1",
++                libsql::params![node.id.clone()],
+             )
+             .await?;
+-        let mut detail = String::new();
+-        while let Some(row) = plan.next().await? {
+-            let d: String = row.get(3)?; // EXPLAIN QUERY PLAN: (id, parent, notused, detail)
+-            detail.push_str(&d);
+-            detail.push(' ');
++        let mut origins = Vec::new();
++        while let Some(row) = rows.next().await? {
++            origins.push(row.get::<String>(0)?);
+         }
+-        assert!(
+-            detail.contains("idx_emb_modified"),
+-            "sweep must use idx_emb_modified; plan was: {detail}"
+-        );
+-        assert!(
+-            !detail.to_uppercase().contains("TEMP B-TREE"),
+-            "ORDER BY must be index-covered (no filesort); plan was: {detail}"
+-        );
++        assert_eq!(origins, vec!["local", "local"], "new rows store 'local'");
+ 
+         // A node with no embeddings reads back empty (not an error).
+         let other = store
+diff --git a/packages/core/src/services/node_service/embedding.rs b/packages/core/src/services/node_service/embedding.rs
+index 82825205..2ef7bec1 100644
+--- a/packages/core/src/services/node_service/embedding.rs
++++ b/packages/core/src/services/node_service/embedding.rs
+@@ -3,82 +3,6 @@
+ use super::*;
+ 
+ impl NodeService {
+-    /// Read all locally-stored embedding records for a node (one per chunk).
+-    ///
+-    /// Read-only and **independent of the `nlp` feature**: it queries the
+-    /// persisted `embedding` table, which exists whether or not embedding
+-    /// *generation* (llama-cpp) is compiled in. The Pro daemon uses this to
+-    /// mirror a node's vectors into Supabase pgvector.
+-    pub async fn get_embeddings(
+-        &self,
+-        node_id: &str,
+-    ) -> Result<Vec<crate::models::Embedding>, NodeServiceError> {
+-        self.store.get_embeddings(node_id).await.map_err(|e| {
+-            NodeServiceError::query_failed(format!("Failed to read embeddings: {}", e))
+-        })
+-    }
+-
+-    /// Read embedding records modified at or after `since`, across all nodes,
+-    /// ordered by `modified_at`. Drives the Pro daemon's cloud-push sweep:
+-    /// it advances a cursor over `modified_at` and pushes newly (re)computed
+-    /// vectors. Also independent of the `nlp` feature.
+-    pub async fn embeddings_modified_since(
+-        &self,
+-        since: chrono::DateTime<chrono::Utc>,
+-    ) -> Result<Vec<crate::models::Embedding>, NodeServiceError> {
+-        self.store
+-            .embeddings_modified_since(since)
+-            .await
+-            .map_err(|e| {
+-                NodeServiceError::query_failed(format!(
+-                    "Failed to read embeddings since cursor: {}",
+-                    e
+-                ))
+-            })
+-    }
+-
+-    /// Replace a node's embeddings with locally-generated vectors (`origin =
+-    /// 'local'`, wholesale). **Independent of the `nlp` feature** (it's a plain
+-    /// store write). Empty `embeddings` is a no-op (use [`Self::delete_embeddings`]
+-    /// to clear).
+-    pub async fn upsert_embeddings(
+-        &self,
+-        node_id: &str,
+-        embeddings: Vec<crate::models::NewEmbedding>,
+-    ) -> Result<(), NodeServiceError> {
+-        self.store
+-            .upsert_embeddings(node_id, embeddings)
+-            .await
+-            .map_err(|e| {
+-                NodeServiceError::query_failed(format!("Failed to upsert embeddings: {}", e))
+-            })
+-    }
+-
+-    /// Apply embeddings PULLED from another device (`origin = 'remote'`).
+-    /// The Pro daemon's cloud pull uses this instead of
+-    /// [`Self::upsert_embeddings`] so the push sweep won't re-push a vector this
+-    /// device merely received. Also independent of the `nlp` feature.
+-    pub async fn apply_remote_embeddings(
+-        &self,
+-        node_id: &str,
+-        embeddings: Vec<crate::models::NewEmbedding>,
+-    ) -> Result<(), NodeServiceError> {
+-        self.store
+-            .apply_remote_embeddings(node_id, embeddings)
+-            .await
+-            .map_err(|e| {
+-                NodeServiceError::query_failed(format!("Failed to apply remote embeddings: {}", e))
+-            })
+-    }
+-
+-    /// Delete all of a node's embeddings. Used by the Pro daemon's cloud pull to
+-    /// apply a remote embeddings delete. Also independent of the `nlp` feature.
+-    pub async fn delete_embeddings(&self, node_id: &str) -> Result<(), NodeServiceError> {
+-        self.store.delete_embeddings(node_id).await.map_err(|e| {
+-            NodeServiceError::query_failed(format!("Failed to delete embeddings: {}", e))
+-        })
+-    }
+-
+     /// Set the embedding waker for event-driven processing.
+     ///
+     /// Silently ignored if called more than once. Works on `Arc<NodeService>`
+@@ -385,18 +309,20 @@ mod former_embedding_root_tests {
+ 
+     async fn embed_fresh(svc: &NodeService, ids: &[&str]) {
+         for id in ids {
+-            svc.upsert_embeddings(
+-                id,
+-                vec![NewEmbedding::single_chunk(*id, vec![0.5; 768], "h", 1, 1)],
+-            )
+-            .await
+-            .unwrap();
++            svc.store()
++                .upsert_embeddings(
++                    id,
++                    vec![NewEmbedding::single_chunk(*id, vec![0.5; 768], "h", 1, 1)],
++                )
++                .await
++                .unwrap();
+             assert!(!is_stale(svc, id).await, "{id} must start fresh");
+         }
+     }
+ 
+     async fn is_stale(svc: &NodeService, id: &str) -> bool {
+-        svc.get_embeddings(id)
++        svc.store()
++            .get_embeddings(id)
+             .await
+             .unwrap()
+             .iter()
+@@ -522,7 +448,7 @@ mod former_embedding_root_tests {
+ 
+         assert!(result.is_err());
+         assert!(!is_stale(&svc, ROOT_A).await, "nothing committed");
+-        assert!(svc.get_embeddings(LINE).await.unwrap().is_empty());
++        assert!(svc.store().get_embeddings(LINE).await.unwrap().is_empty());
+     }
+ 
+     #[tokio::test]
+@@ -545,7 +471,7 @@ mod former_embedding_root_tests {
+         assert!(!is_stale(&svc, ROOT_B).await, "an uninvolved tree");
+         for id in [LINE, SIBLING] {
+             assert!(
+-                svc.get_embeddings(id).await.unwrap().is_empty(),
++                svc.store().get_embeddings(id).await.unwrap().is_empty(),
+                 "{id} is a child and is never queued"
+             );
+         }
+diff --git a/packages/core/src/services/node_service/mod.rs b/packages/core/src/services/node_service/mod.rs
+index 210e7dae..b8a5288d 100644
+--- a/packages/core/src/services/node_service/mod.rs
++++ b/packages/core/src/services/node_service/mod.rs
+@@ -4009,7 +4009,8 @@ mod tests {
+         let kept = |id: &'static str| {
+             let svc = &svc;
+             async move {
+-                svc.get_embeddings(id)
++                svc.store()
++                    .get_embeddings(id)
+                     .await
+                     .unwrap()
+                     .iter()
+@@ -4889,33 +4890,6 @@ mod tests {
+         assert_eq!(retrieved.id, "2025-01-03");
+     }
+ 
+-    #[tokio::test]
+-    async fn test_embedding_write_wrappers_upsert_read_delete() {
+-        // Pull-apply path: the non-nlp NodeService write wrappers must
+-        // round-trip a received vector into the local store and clear it.
+-        let (service, _temp) = create_test_service().await;
+-        let id = service
+-            .create_node(Node::new(
+-                "text".to_string(),
+-                "vec node".to_string(),
+-                json!({}),
+-            ))
+-            .await
+-            .unwrap();
+-
+-        let mut vector = vec![0.0f32; 768];
+-        vector[3] = 1.0;
+-        let emb = crate::models::NewEmbedding::single_chunk(id.clone(), vector, "hash-3", 10, 4);
+-        service.upsert_embeddings(&id, vec![emb]).await.unwrap();
+-
+-        let got = service.get_embeddings(&id).await.unwrap();
+-        assert_eq!(got.len(), 1);
+-        assert_eq!(got[0].vector[3], 1.0, "applied vector round-trips");
+-
+-        service.delete_embeddings(&id).await.unwrap();
+-        assert!(service.get_embeddings(&id).await.unwrap().is_empty());
+-    }
+-
+     #[tokio::test]
+     async fn test_get_virtual_date_node_as_parent() {
+         let (service, _temp) = create_test_service().await;
+diff --git a/packages/core/tests/it/schema_test.rs b/packages/core/tests/it/schema_test.rs
+index 6d21779f..6cfa7495 100644
+--- a/packages/core/tests/it/schema_test.rs
++++ b/packages/core/tests/it/schema_test.rs
+@@ -41,8 +41,9 @@ async fn columns_of(conn: &libsql::Connection, table: &str) -> Vec<String> {
+ }
+ 
+ /// The bootstrap must produce every table the store depends on — including the
+-/// ones that arrived late in the old migration ladder (`embedding.origin`, the
+-/// conflict journal), which a naive collapse would silently drop.
++/// conflict journal that arrived late in the old migration ladder, which a naive
++/// collapse would silently drop — and keep the unused legacy columns
++/// (`embedding.origin`, `node.sync_seq`) that databases from earlier builds carry.
+ #[tokio::test]
+ async fn fresh_database_gets_the_complete_current_schema() {
+     let temp_dir = tempfile::TempDir::new().unwrap();
+@@ -66,10 +67,21 @@ async fn fresh_database_gets_the_complete_current_schema() {
+         );
+     }
+ 
+-    assert!(columns_of(&conn, "embedding")
+-        .await
+-        .iter()
+-        .any(|c| c == "origin"));
++    assert!(
++        columns_of(&conn, "embedding")
++            .await
++            .iter()
++            .any(|c| c == "origin"),
++        "embedding.origin is kept so databases created by earlier builds pass the shape check"
++    );
++
++    assert!(
++        columns_of(&conn, "node")
++            .await
++            .iter()
++            .any(|c| c == "sync_seq"),
++        "node.sync_seq is kept so databases created by earlier builds pass the shape check"
++    );
+ 
+     assert!(
+         columns_of(&conn, "relationship")
+@@ -98,7 +110,6 @@ async fn fresh_database_gets_the_complete_current_schema() {
+         "idx_emb_node",
+         "idx_emb_stale_mod",
+         "idx_emb_unique",
+-        "idx_emb_modified",
+         "idx_conflict_status",
+         "idx_conflict_participant_node",
+     ] {
+@@ -121,28 +132,30 @@ async fn fresh_database_gets_the_complete_current_schema() {
+     }
+ }
+ 
+-/// `idx_emb_modified` must lead on `origin`, so the cloud-push sweep's
+-/// `origin = 'local' AND modified_at >= ?` stays an index range scan. The old
+-/// ladder built this index twice (v001, then rebuilt in v002); the bootstrap
+-/// must land on the v002 shape, not the v001 one.
++/// A database created by an earlier build still carries `idx_emb_modified`,
++/// an index the current DDL no longer creates. Opening it must succeed and
++/// leave the index alone.
+ #[tokio::test]
+-async fn embedding_modified_index_leads_on_origin() {
++async fn a_database_that_still_has_idx_emb_modified_opens() {
+     let temp_dir = tempfile::TempDir::new().unwrap();
+-    let conn = open_raw(&temp_dir.path().join("index.db")).await;
++    let conn = open_raw(&temp_dir.path().join("legacy-index.db")).await;
+ 
+     schema::create_schema(&conn).await.expect("create schema");
++    conn.execute(
++        "CREATE INDEX idx_emb_modified ON embedding (origin, modified_at, node_id, chunk_index)",
++        (),
++    )
++    .await
++    .expect("create the legacy index by hand");
+ 
+-    let mut rows = conn
+-        .query(
+-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_emb_modified'",
+-            (),
+-        )
++    schema::create_schema(&conn)
+         .await
+-        .unwrap();
+-    let sql: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
++        .expect("a database with the legacy index must still pass create_schema");
++
++    let indexes = names_of(&conn, "index").await;
+     assert!(
+-        sql.contains("(origin, modified_at, node_id, chunk_index)"),
+-        "idx_emb_modified must lead on origin: {sql}"
++        indexes.iter().any(|i| i == "idx_emb_modified"),
++        "create_schema leaves the legacy index in place; got {indexes:?}"
+     );
+ }
+ 

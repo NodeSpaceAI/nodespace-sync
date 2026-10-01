@@ -163,6 +163,10 @@ This repo carries **only** a root `CLAUDE.md` and a root `README.md` for documen
 - ❌ No GitHub issue/ticket numbers in `CLAUDE.md`, `README.md`, or any code comment. Describe the thing directly; reference decisions by ADR number/title, not by ticket.
 - ✅ New architecture, specs, runbooks, and decisions go into `nodespace-docs` — add or edit a page there and link to it from here.
 - `.claude/` tooling (skills, commands, settings) is not documentation and stays in this repo.
+- `reference/core-pro/` is the one exception: a verbatim copy of core's Pro code, with its own
+  `README.md` and `INDEX.md`, kept for the Pro rebuild (ADR-081 step 1). It is not built, tested,
+  linted or formatted (the cargo workspace `exclude`s it and `bunfig.toml` keeps `bun test` out).
+  Do not edit or "fix" files in it; delete the directory once the Pro rebuild no longer needs it.
 
 ## Development Standards
 
@@ -474,6 +478,7 @@ nodespace-sync/
 │   └── state/                    # Sync state persistence (cursors, version maps)
 ├── tests/                        # Integration tests
 ├── scripts/                      # Bun/TypeScript tooling (test gate, core-rev bump, hooks)
+├── reference/core-pro/           # Verbatim copy of core's Pro code for the Pro rebuild; never built
 ├── .githooks/                    # Tracked git hooks — pre-push test gate
 ├── Cargo.toml                    # Dependencies (includes nodespace-core git dep)
 ├── CLAUDE.md                     # This file

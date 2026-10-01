@@ -1,0 +1,403 @@
+diff --git a/.claude/skills/run-app/SKILL.md b/.claude/skills/run-app/SKILL.md
+index 682e2bc4..fdb87ba8 100644
+--- a/.claude/skills/run-app/SKILL.md
++++ b/.claude/skills/run-app/SKILL.md
+@@ -15,9 +15,15 @@ a visual change, a layout, an interaction.
+ The daemon defaults to `~/.nodespace/database/nodespace.db` — the user's actual
+ notes. Two traps, both of which have bitten before:
+ 
+-1. **`nodespaced --help` does not print help.** It ignores unknown flags and
+-   **starts a daemon against the real database**. Do not probe the binary with
+-   `--help` / `--version`. Read `packages/daemon/src/lib.rs` instead.
++1. **A bare `nodespaced` starts a daemon against the real database.**
++   `nodespaced --help` does not print help. A binary built from a current
++   checkout refuses any argument other than `--tray` and `--version` with a
++   one-line error and exit status 2 before anything starts, but an older one
++   (the installed `/usr/local/bin` or Homebrew daemon, or a stale
++   `target/debug/nodespaced` that step 1 reuses) ignores unknown flags and
++   starts serving. Do not probe a binary you did not just build. The flags are
++   constants in `packages/daemon/src/main.rs`; the environment variables it
++   honours are resolved in `packages/daemon/src/lib.rs`.
+ 2. **`NODESPACED_DB_PATH` alone is not isolation.** The source says so directly
+    (`resolve_db_path` doc comment): setting it while inheriting the real home
+    "would seed the real `~/.nodespace/databases.toml` with a throwaway path
+diff --git a/packages/daemon/Cargo.toml b/packages/daemon/Cargo.toml
+index 1e533367..7e1fda62 100644
+--- a/packages/daemon/Cargo.toml
++++ b/packages/daemon/Cargo.toml
+@@ -62,12 +62,6 @@ windows-sys = { version = "0.61", features = [
+     "Win32_System_Threading",
+ ] }
+ 
+-[features]
+-# Build the Pro edition binary. Compile with `--features pro` to set edition() to "pro".
+-# Without this flag the binary reports edition "community" and the Pro guard in
+-# the postinstall script will not treat it as a protected installation.
+-pro = []
+-
+ [dev-dependencies]
+ tempfile = "3.0"
+ # Integration tests need PtySession::launch_for_test to spawn shell utilities
+diff --git a/packages/daemon/src/main.rs b/packages/daemon/src/main.rs
+index 1024db98..a4928469 100644
+--- a/packages/daemon/src/main.rs
++++ b/packages/daemon/src/main.rs
+@@ -98,7 +98,7 @@ async fn open_default_database(
+     let default_id = manager
+         .ensure_default_registered("Default".to_string(), db_path.to_path_buf())
+         .await?;
+-    let marker = incompatible_database::marker_path(is_pro_build())?;
++    let marker = incompatible_database::marker_path(false)?;
+     let bundle = incompatible_database::open_default_or_record_refusal(
+         &manager,
+         &default_id,
+@@ -114,13 +114,6 @@ async fn open_default_database(
+     Ok((manager, bundle))
+ }
+ 
+-/// True when this daemon was built as the Pro edition. The sibling
+-/// `nodespace-sync` repo compiles `nodespaced-pro` with `--features pro`; a
+-/// community build leaves it off. Same discriminator `edition()` reports.
+-fn is_pro_build() -> bool {
+-    cfg!(feature = "pro")
+-}
+-
+ /// The socket this daemon binds.
+ ///
+ /// `NODESPACED_SOCKET` overrides it, but the fallback must resolve to the same
+@@ -133,7 +126,7 @@ fn socket_path() -> std::path::PathBuf {
+     if let Ok(p) = std::env::var(nodespace_proto::socket::SOCKET_ENV_VAR) {
+         return std::path::PathBuf::from(p);
+     }
+-    default_socket_path_for(cfg!(debug_assertions), is_pro_build())
++    default_socket_path_for(cfg!(debug_assertions), false)
+ }
+ 
+ /// The socket [`socket_path`] falls back to when `NODESPACED_SOCKET` is absent,
+@@ -436,17 +429,24 @@ fn create_owner_only_pipe(
+ const SHUTDOWN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
+ 
+ fn main() -> Result<()> {
+-    // Early-exit flags — handled before tracing/runtime init so the installer
+-    // postinstall script can query these without spinning up the full daemon.
+-    let args: Vec<String> = std::env::args().collect();
+-    if args.iter().any(|a| a == "--edition") {
+-        println!("{}", edition());
+-        return Ok(());
+-    }
+-    if args.iter().any(|a| a == "--version") {
++    // Argument handling happens before tracing and the runtime start, so
++    // neither `--version` (the Homebrew formula's `test` runs it) nor a flag
++    // this daemon does not know ever spins up the full daemon or binds the
++    // socket. `args_os` keeps a non-UTF-8 argument on the same
++    // reject-with-status-2 path instead of panicking inside `args`.
++    let args: Vec<String> = std::env::args_os()
++        .map(|a| a.to_string_lossy().into_owned())
++        .collect();
++    if args.iter().any(|a| a == VERSION_FLAG) {
+         println!("{}", env!("CARGO_PKG_VERSION"));
+         return Ok(());
+     }
++    if let Some(arg) = first_unrecognized_arg(&args) {
++        eprintln!(
++            "nodespaced: unrecognized argument '{arg}' (supported: {TRAY_FLAG}, {VERSION_FLAG})"
++        );
++        std::process::exit(UNRECOGNIZED_ARG_EXIT_CODE);
++    }
+ 
+     tracing_subscriber::fmt()
+         .with_env_filter(
+@@ -1133,6 +1133,31 @@ mod watch_for_shutdown_signal_tests {
+ /// `daemon_setup.rs`; the two crates share no dependency, so keep them in step.
+ const TRAY_FLAG: &str = "--tray";
+ 
++/// Command-line flag that prints the package version and exits. `main`
++/// answers it before [`first_unrecognized_arg`] runs, so it is not part of
++/// [`ACCEPTED_ARGS`].
++const VERSION_FLAG: &str = "--version";
++
++/// Every argument the daemon acts on once [`VERSION_FLAG`] has been handled.
++const ACCEPTED_ARGS: &[&str] = &[TRAY_FLAG];
++
++/// Exit status for an argument the daemon does not recognise. Matches the
++/// usage-error status the standard command-line tools use.
++const UNRECOGNIZED_ARG_EXIT_CODE: i32 = 2;
++
++/// The first argument after argv[0] that is not in [`ACCEPTED_ARGS`].
++///
++/// Anything unknown is refused rather than ignored, because the fallback for
++/// an unknown argument would be to start a full daemon. A caller that runs
++/// `nodespaced <some-flag>` inside a `$(...)`, expecting a one-line answer,
++/// would then hang on a server that never exits.
++fn first_unrecognized_arg(args: &[String]) -> Option<&str> {
++    args.iter()
++        .skip(1)
++        .map(String::as_str)
++        .find(|arg| !ACCEPTED_ARGS.contains(arg))
++}
++
+ /// Whether `main` should hand the main thread to `tray::run`'s
+ /// `tao`/`NSApplication` event loop instead of taking the plain async
+ /// [`serve_headless`] path.
+@@ -1161,7 +1186,7 @@ fn tray_mode(args: &[String]) -> bool {
+ mod tray_mode_tests {
+     use super::*;
+ 
+-    fn argv(extra: &[&str]) -> Vec<String> {
++    pub(super) fn argv(extra: &[&str]) -> Vec<String> {
+         std::iter::once("nodespaced")
+             .chain(extra.iter().copied())
+             .map(String::from)
+@@ -1179,12 +1204,58 @@ mod tray_mode_tests {
+     }
+ }
+ 
+-/// Returns the build edition: "pro" when compiled with `--features pro`, otherwise "community".
+-fn edition() -> &'static str {
+-    if is_pro_build() {
+-        "pro"
+-    } else {
+-        "community"
++#[cfg(test)]
++mod unrecognized_arg_tests {
++    use super::tray_mode_tests::argv;
++    use super::*;
++
++    /// A flag an earlier release answered and this one refuses. Built from
++    /// fragments so this file's own text does not contain it: the boundary
++    /// ratchet counts occurrences of the literal, and a test that guards
++    /// against the flag must not add one.
++    const RETIRED_EDITION_FLAG: &str = concat!("--", "edition");
++
++    #[test]
++    fn bare_launch_has_nothing_unrecognized() {
++        assert_eq!(first_unrecognized_arg(&argv(&[])), None);
++    }
++
++    #[test]
++    fn tray_flag_is_recognized() {
++        assert_eq!(first_unrecognized_arg(&argv(&[TRAY_FLAG])), None);
++    }
++
++    #[test]
++    fn argv0_is_never_judged() {
++        let only_program_name = vec!["--not-an-argument".to_string()];
++        assert_eq!(first_unrecognized_arg(&only_program_name), None);
++    }
++
++    #[test]
++    fn unknown_flags_are_reported() {
++        for flag in ["--help", "--no-such-flag", "-h", "stray-positional"] {
++            assert_eq!(first_unrecognized_arg(&argv(&[flag])), Some(flag));
++        }
++    }
++
++    #[test]
++    fn the_retired_flag_is_reported_alone_and_beside_a_valid_one() {
++        assert_eq!(
++            first_unrecognized_arg(&argv(&[RETIRED_EDITION_FLAG])),
++            Some(RETIRED_EDITION_FLAG)
++        );
++        assert_eq!(
++            first_unrecognized_arg(&argv(&[TRAY_FLAG, RETIRED_EDITION_FLAG])),
++            Some(RETIRED_EDITION_FLAG)
++        );
++    }
++
++    #[test]
++    fn the_first_of_several_unknown_arguments_is_reported() {
++        assert_eq!(
++            first_unrecognized_arg(&argv(&[TRAY_FLAG, "--first", "--second"])),
++            Some("--first")
++        );
+     }
+ }
+ 
+@@ -2050,7 +2121,7 @@ mod socket_fallback_variant_tests {
+         std::env::remove_var("NODESPACED_SOCKET");
+         assert_eq!(
+             super::socket_path(),
+-            super::default_socket_path_for(cfg!(debug_assertions), super::is_pro_build()),
++            super::default_socket_path_for(cfg!(debug_assertions), false),
+             "with no override, socket_path must be exactly this build's scoped default"
+         );
+ 
+diff --git a/packages/daemon/src/tray.rs b/packages/daemon/src/tray.rs
+index aa363107..e20a339e 100644
+--- a/packages/daemon/src/tray.rs
++++ b/packages/daemon/src/tray.rs
+@@ -45,16 +45,16 @@ pub const INITIAL_DATABASE_ENV: &str = "NODESPACE_INITIAL_DATABASE";
+ 
+ /// This build variant's UI pid-file path, mirroring `nodespace-app`'s
+ /// `daemon_setup::write_own_ui_pid_file` -- both sides derive the identical
+-/// path from their own build-variant flags (debug/release x community/Pro)
+-/// rather than one copying the other's answer, exactly like the daemon
+-/// socket path each side already derives independently. `None` when the
+-/// home directory can't be resolved, same as every other home-relative path
+-/// in this crate.
++/// path from their own build flags rather than one copying the other's
++/// answer, exactly like the daemon socket path each side already derives
++/// independently. This side's only flag is the build flavour, debug or
++/// release. `None` when the home directory can't be resolved, same as every
++/// other home-relative path in this crate.
+ fn ui_pid_path() -> Option<PathBuf> {
+     let home = dirs::home_dir()?;
+     Some(home.join(nodespace_proto::socket::ui_pid_relative(
+         cfg!(debug_assertions),
+-        cfg!(feature = "pro"),
++        false,
+     )))
+ }
+ 
+diff --git a/packages/daemon/tests/it/main.rs b/packages/daemon/tests/it/main.rs
+index 74ae9f66..eeecc9e6 100644
+--- a/packages/daemon/tests/it/main.rs
++++ b/packages/daemon/tests/it/main.rs
+@@ -19,3 +19,4 @@ mod per_db_compute;
+ mod per_db_subtree_gate;
+ mod scenario6_update_node_properties;
+ mod sigterm_during_model_load;
++mod unrecognized_flag;
+diff --git a/packages/daemon/tests/it/unrecognized_flag.rs b/packages/daemon/tests/it/unrecognized_flag.rs
+new file mode 100644
+index 00000000..a3ef1bf6
+--- /dev/null
++++ b/packages/daemon/tests/it/unrecognized_flag.rs
+@@ -0,0 +1,137 @@
++//! A daemon started with an argument it does not know refuses it and exits
++//! with status 2, instead of falling through to a full server.
++//!
++//! The motivating caller runs `nodespaced <flag>` as root inside `$(...)` to
++//! read a one-line answer. If the daemon treated an unknown flag as "start
++//! serving", that command substitution would never return. So the property is
++//! not just the exit status: it is that the process ends promptly, prints
++//! nothing on stdout for a caller to capture, and never binds its socket.
++
++#![cfg(unix)]
++
++use std::fs::File;
++use std::path::Path;
++use std::process::{Command, Stdio};
++use std::time::{Duration, Instant};
++
++/// A flag an earlier release answered and this one refuses. Built from
++/// fragments so this file's own text does not contain the literal: the
++/// boundary ratchet counts occurrences of it, and a test that guards against
++/// the flag must not add one.
++const RETIRED_EDITION_FLAG: &str = concat!("--", "edition");
++
++/// How long the daemon may take to exit. Refusing an argument takes
++/// milliseconds; this only needs to sit well below "never".
++const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
++
++struct Outcome {
++    status: std::process::ExitStatus,
++    stdout: String,
++    stderr: String,
++}
++
++/// Runs `nodespaced <args>` against an isolated home and returns how it ended.
++///
++/// stdout and stderr go to files rather than pipes: a regression that lets the
++/// daemon start serving would otherwise fill a pipe nobody is draining and
++/// wedge the child before the timeout below can kill it.
++fn run_nodespaced(home: &Path, args: &[&str]) -> Outcome {
++    let stdout_path = home.join("stdout.txt");
++    let stderr_path = home.join("stderr.txt");
++
++    let mut child = Command::new(env!("CARGO_BIN_EXE_nodespaced"))
++        .args(args)
++        .env("HOME", home)
++        .env("NODESPACE_HOME", home)
++        .env("NODESPACED_SOCKET", home.join("d.sock"))
++        .env("NODESPACED_DB_PATH", home.join("nodespace.db"))
++        .env("RUST_LOG", "warn")
++        .stdin(Stdio::null())
++        .stdout(File::create(&stdout_path).expect("create stdout file"))
++        .stderr(File::create(&stderr_path).expect("create stderr file"))
++        .spawn()
++        .expect("spawn nodespaced");
++
++    let deadline = Instant::now() + EXIT_TIMEOUT;
++    let status = loop {
++        if let Some(status) = child.try_wait().expect("poll daemon") {
++            break status;
++        }
++        if Instant::now() >= deadline {
++            let _ = child.kill();
++            let _ = child.wait();
++            panic!("nodespaced {args:?} still running {EXIT_TIMEOUT:?} after launch");
++        }
++        std::thread::sleep(Duration::from_millis(20));
++    };
++
++    Outcome {
++        status,
++        stdout: std::fs::read_to_string(&stdout_path).expect("read stdout"),
++        stderr: std::fs::read_to_string(&stderr_path).expect("read stderr"),
++    }
++}
++
++fn assert_refused(arg: &str) {
++    let home = tempfile::tempdir().expect("create daemon home");
++    let outcome = run_nodespaced(home.path(), &[arg]);
++
++    assert_eq!(
++        outcome.status.code(),
++        Some(2),
++        "`nodespaced {arg}` must exit with status 2, got {}; stderr: {}",
++        outcome.status,
++        outcome.stderr
++    );
++    assert_eq!(
++        outcome.stdout, "",
++        "a refused argument must print nothing a caller could capture"
++    );
++    assert!(
++        outcome.stderr.contains(arg),
++        "the refusal must name the argument; stderr: {}",
++        outcome.stderr
++    );
++    assert!(
++        outcome.stderr.contains("--tray") && outcome.stderr.contains("--version"),
++        "the refusal must list the supported arguments; stderr: {}",
++        outcome.stderr
++    );
++    assert!(
++        !home.path().join("d.sock").exists(),
++        "a refused argument must not bind the daemon socket"
++    );
++}
++
++#[test]
++fn the_retired_flag_is_refused_with_status_2() {
++    assert_refused(RETIRED_EDITION_FLAG);
++}
++
++#[test]
++fn help_is_refused_with_status_2() {
++    assert_refused("--help");
++}
++
++#[test]
++fn an_arbitrary_unknown_flag_is_refused_with_status_2() {
++    assert_refused("--no-such-flag");
++}
++
++#[test]
++fn version_prints_the_package_version_and_exits_zero() {
++    let home = tempfile::tempdir().expect("create daemon home");
++    let outcome = run_nodespaced(home.path(), &["--version"]);
++
++    assert!(
++        outcome.status.success(),
++        "`nodespaced --version` exited with {}; stderr: {}",
++        outcome.status,
++        outcome.stderr
++    );
++    assert_eq!(outcome.stdout.trim_end(), env!("CARGO_PKG_VERSION"));
++    assert!(
++        !home.path().join("d.sock").exists(),
++        "`--version` must not bind the daemon socket"
++    );
++}
