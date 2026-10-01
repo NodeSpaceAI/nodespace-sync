@@ -1,6 +1,6 @@
 # Index of core's Pro code in this copy
 
-Every file here is byte-identical to nodespace-core at commit
+Every file under `packages/` and `scripts/` here is byte-identical to nodespace-core at commit
 `a7d2f93d37c9e27eb2a9d05d6eae25c8bff86ad5` (see [`README.md`](README.md)), so every line number
 below is core's line number at that commit.
 
@@ -57,7 +57,7 @@ Desktop-app paths are relative to `packages/desktop-app/`, as in ADR-081. "Diff"
 | Account, admission and synced-database settings | `account-settings.svelte` (with the "NodeSpace Pro" card), `workspace-members-card.svelte`, `add-synced-database-dialog.svelte` (whole files); the sync parts of `database-settings.svelte` (section 3, and diff `969f93f0`); the Account-section gating, which now lives in `settings-categories.ts` and `settings-pane.svelte` rather than `settings-sidebar.svelte` (section 3) |
 | Pro residue in shared files | `app-shell.svelte`, `database.svelte.ts`, `debug-channel.ts` (section 3); the bound-tenant root of `collections.svelte.ts` (diff `25ae1eee`); the `sync:*` listeners of `tauri-sync-listener.ts` (diff `9595c100`) |
 | Free-user guardrail suite | `src/tests/free-user-guardrail.test.ts` (whole file) |
-| Pro-only agent guidance | `packages/skill/references/shared-workspaces.md` (whole file); the "Shared Workspaces (Multi-User)" section of `packages/skill/SKILL.md` (section 3) |
+| Pro-only agent guidance | `packages/skill/references/shared-workspaces.md` (whole file); the "Shared Workspaces (Multi-User)" section of `packages/skill/SKILL.md`; the embedding of that file into every local-agent session in `packages/agent/src/agent_catalog/context_assembly.rs` (section 3) |
 
 ### B2. Sync and ACL concepts in core's data model
 
@@ -534,6 +534,12 @@ Agent-facing NodeSpace skill document; one section points agents at the Pro shar
 - `packages/skill/SKILL.md:38-38` pointer to `references/shared-workspaces.md` (A) — instructs reading it before the first write to a shared collection (inside the section above)
 - No other line in SKILL.md mentions NodeSpace Pro, shared workspaces, or `references/shared-workspaces.md`.
 
+#### `packages/agent/src/agent_catalog/context_assembly.rs`
+Builds the files a local-agent session starts with. It embeds the Pro guidance file and writes it into every session, which core's ratchet does not detect because only one comment line in it says "Pro".
+- `packages/agent/src/agent_catalog/context_assembly.rs:36-45` `const SKILL_SHARED_WORKSPACES` (A) — `include_str!` of `packages/skill/references/shared-workspaces.md`, with its doc comment
+- `packages/agent/src/agent_catalog/context_assembly.rs:418-422` `tokio::fs::write(references.join("shared-workspaces.md"), ...)` in `async fn write_skill_md` (A) — writes the embedded guidance into each session's `references/`
+- `packages/agent/src/agent_catalog/context_assembly.rs:792-795` `mod tests::fn embedded_shared_workspaces_matches_source_file` (A) — checks that the embed resolves to the guidance file
+
 ## 4. Pro code removed from core before this revision
 
 ADR-081 audited core at `af8ddb6138e879230178930507569693bad13734`. Between that revision and this
@@ -564,17 +570,25 @@ Moved rather than removed, so the code is in this copy at its new place:
 - Pro command registration moved into `run(extensions, context)` in `app-lib/src/lib.rs` (core
   commit `d767ef366bdc1114a0eb07900c87a0e52e7536b3`).
 
+Pro wording removed before this revision. These commits changed comments, descriptions or names in files that are copied here, with no change in behaviour, so the copy carries the new wording. The old text is the only in-code explanation of how Pro used these items; read it with `git -C <core checkout> show <commit>^:<path>`:
+
+- `d0345f3d85184ccf1142bdf561927430aa2f0868` (`packages/core/src/models/core_schemas.rs`): the `restrictedToMembers` comment said the Pro RLS layer reads `properties->>'restrictedToMembers'` to gate access, and that the `member_of` edge `permission` (`admin` / `modify` / `readOnly`) is a free-form edge property the RLS reads directly.
+- `3b3e86920e2f83c502be14737d588d19087a8f51` (`packages/core/src/playbook/core_plays.rs`): the AI-chat privacy Play's description said disabling it "makes every future chat visible to the whole tenant by default".
+- `0e0f79a6b7bb9ef1964aafa2431322e1b1a02f78` (`core_schemas.rs`, `sqlite_store/embedding_roots.rs`, `node_service/mod.rs`): the access walk was documented as matching the cloud walk (`user_can_access_node`, the `restrictedToMembers = 'true'` text comparison), and the local PersonNode as bound to a Supabase identity on Pro upgrade and holding tenant roles.
+- `e850e9c5f54596311edc78efb95a5585c83345b8` (`node_service/mod.rs`, `database_manager.rs`, `node_service.proto`): the subtree access gate was documented as injected by `nodespaced-pro` once the Pro tenant connection is established, and an empty database id in `node_service.proto` as the Pro daemon's single unregistered database.
+- `cb778ae4ac3d5b71f7622c5a45b0f29b34fa955c` (`db/schema.rs`, `node_service/mod.rs`, `database.svelte.ts`): batch writes and `RelationshipCreated` events were documented as feeding the cloud-sync push consumer and `nodespaced-pro`'s cold-pull and reconnect apply path.
+- `ea4bfd8683fb4814066f3875c1bd4dfe50152cb7` (`node_service/mod.rs`): the replicated-apply origin constant was `SYNC_SERVICE_CLIENT_ID`; it has a neutral name now, with the same value.
+
 ## 5. Files with Pro-marker hits that are not copied
 
 Core's own ratchet, `scripts/check-pro-boundary.ts --list <marker>` at this revision, reports hits in
-93 files. 73 are copied (sections 2 and 3). The other 20 are listed here with their hit lines: each
+93 files. 74 are copied (sections 2 and 3). The other 19 are listed here with their hit lines: each
 hit is a comment that only mentions Pro, sync or tenants, or belongs to C (the Labs flag and the
-README). None holds Pro code. The last group lists files that mention ADR-081 B2 identifiers the
+README). None holds Pro code. The last two groups list files that core's ratchet does not count: files that name the Pro guidance file, and files that mention ADR-081 B2 identifiers the
 ratchet does not count.
 
 Comment and doc mentions only:
 
-- `packages/agent/src/agent_catalog/context_assembly.rs:40-40` — doc comment naming a synced NodeSpace Pro collection
 - `packages/core/src/behaviors/mod.rs:2322-2322` — doc comment: DatabaseSettingsNode "carries the tenant role" (its Pro fields left in diff `0dd37c81`)
 - `packages/core/tests/it/playbook_engine_integration_test.rs:397-397`, `443-443` — comments naming the Pro daemon's catch-up path
 - `packages/core/tests/it/playbook_invariant_integration_test.rs:421-421` — comment naming nodespace-sync's apply path
@@ -587,7 +601,6 @@ Comment and doc mentions only:
 - `packages/desktop-app/src/tests/stores/conflicts.test.ts:4-6` — doc: the conflict journal is not Pro-gated
 - `packages/desktop-app/src/tests/stores/daemon-reconnect-retry.test.ts:103-103` — comment naming the Pro-sync variant machine
 - `packages/desktop-app/src/tests/services/shared-node-store-pin-guard.test.ts:50-56`, `114-114`, `187-187` — core's pin-guard test lists `pro-sync-variant.svelte.ts` as a file it exempts
-- `packages/desktop-app/src/tests/components/navigation-sidebar-nav-items.test.ts:34-35` — fixture sets `boundTenantSchema` / `boundTenantCollection` to `null`
 - `packages/skill/references/cli.md:598-598` — `--socket` reference: with no flag the CLI auto-discovers a running dev or Pro daemon's socket
 
 C, the Labs flag and the README (not part of step 1):
@@ -598,8 +611,15 @@ C, the Labs flag and the README (not part of step 1):
 - `packages/desktop-app/src/tests/components/settings/settings-sidebar-labs-gating.test.ts:17-17` (C) — same
 - `README.md:47-49` (C) — the "Pro tier" section of core's README
 
+Files that name the Pro guidance file `references/shared-workspaces.md` (the ratchet does not count them):
+
+- `packages/skill/src/installer.ts:48-52` (A) — `PRE_RECORD_REFERENCES` lists `references/shared-workspaces.md` among the skill files the installer records
+- `packages/skill/src/tests/installer.test.ts` lines 54, 824, 950 (A) — installer tests that expect, check or plant `references/shared-workspaces.md`
+- `scripts/publish-skill-repo.test.ts` lines 31, 181-185 (A) — the published skill must contain `references/shared-workspaces.md`, and SKILL.md must link it by that path
+
 Files that mention B2 identifiers the ratchet does not count:
 
+- `packages/desktop-app/src/tests/components/navigation-sidebar-nav-items.test.ts:34-35` (B2) — fixture sets `boundTenantSchema` / `boundTenantCollection` to `null`
 - `packages/core/src/db/sqlite_store/mod.rs:666-666` (B2) — the row reader skips column 7, `sync_seq`
 - `packages/core/src/db/sqlite_store/mod.rs:2096-2110` (B2) — test: new embedding rows store `origin = 'local'`
 - `packages/core/tests/it/schema_test.rs:46-83` (B2) — the schema shape check keeps `embedding.origin` and `node.sync_seq` for older databases

@@ -13,7 +13,7 @@ code goes in the Pro rebuild, which uses this copy as a guide.
 |---|---|
 | Repository | [NodeSpaceAI/nodespace-core](https://github.com/NodeSpaceAI/nodespace-core) |
 | Commit | [`a7d2f93d37c9e27eb2a9d05d6eae25c8bff86ad5`](https://github.com/NodeSpaceAI/nodespace-core/tree/a7d2f93d37c9e27eb2a9d05d6eae25c8bff86ad5) (`main`, 2026-10-01 13:42:40 +0530, "Let an app crate supply its update source through AppExtensions") |
-| Method | `git archive` of that commit; every file is byte-identical to core at that commit |
+| Method | `git archive` of that commit; every file under `packages/` and `scripts/` is byte-identical to core at that commit |
 
 Paths under this directory are core's repository paths. For example,
 `packages/desktop-app/app-lib/src/commands/pro_sync.rs` here is core's file of the same path at
