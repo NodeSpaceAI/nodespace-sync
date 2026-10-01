@@ -1,0 +1,587 @@
+//! Conflict-journal operations for NodeService (ADR-068): deterministic
+//! conflict identity, the thin `NodeService`-level wrappers over
+//! `SqliteStore`'s conflict-journal methods, and the `UniqueFieldCollision`
+//! detection hook wired into create/update (see `crud.rs`).
+
+use super::*;
+use crate::models::conflict::{ConflictKind, ConflictRecord, ConflictStatus, Resolution};
+
+/// The outcome of a [`NodeService::merge_nodes`] call — what actually
+/// happened, for the caller (Conflicts view) to report to the user.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeOutcome {
+    pub survivor_id: String,
+    pub loser_id: String,
+    pub properties_merged: u32,
+    pub edges_repointed: u32,
+    pub edges_dropped: u32,
+}
+
+/// Where a [`NodeService::merge_nodes`] call would leave the survivor in the
+/// tree — see [`NodeService::preview_merge`]. Parents ignore an edge between
+/// the two nodes themselves; `None` means a root.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergePreview {
+    /// The survivor's parent before the merge.
+    pub survivor_parent_id: Option<String>,
+    /// The loser's parent before the merge. When it differs from
+    /// `resulting_parent_id`, the loser's place in the outline is dropped.
+    pub loser_parent_id: Option<String>,
+    /// The survivor's parent after the merge.
+    pub resulting_parent_id: Option<String>,
+}
+
+/// Stable namespace for deterministic conflict ids (UUIDv5). A fixed,
+/// arbitrary UUID — do NOT change it: existing open/resolved/dismissed
+/// records are keyed by ids derived from it, and changing it would silently
+/// orphan every record ever written (re-detection would mint a new id and
+/// never find the old row, including any dismissal). Distinct from
+/// `collection_service::COLLECTION_ID_NAMESPACE` — the two id spaces must
+/// never collide.
+const CONFLICT_ID_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x2c6f1a9d_5b3e_4c8f_91d2_7a4e6f0b3c8du128);
+
+/// Deterministic conflict id from `kind`, the sorted participant set, and a
+/// kind-specific `discriminator` (conflict-journal-and-resolution.md §2.3):
+///
+/// | Kind                       | Discriminator                  |
+/// |-----------------------------|--------------------------------|
+/// | `UniqueFieldCollision`       | `"{node_type}.{field}"`       |
+/// | `CollectionNameCollision`    | the case-folded collection name |
+/// | `SupersededEdit`             | the superseding write's `modified_at` |
+///
+/// Sorting `node_ids` before hashing is what makes the id **symmetric**:
+/// whichever of the two colliding nodes is "new" and whichever is
+/// "pre-existing" is an accident of arrival order (device A converges before
+/// device B, or vice versa) and must not produce two different ids for what
+/// is structurally the same conflict. Determinism plus that symmetry is also
+/// what makes re-detection **idempotent** — the same collision observed again
+/// hashes to the same id, so `record_conflict`'s upsert bumps `occurrences`
+/// on the existing row instead of inserting a duplicate — and what lets a
+/// **dismissed** conflict recognize its own re-detection instead of being
+/// silently re-raised (the exact defect `_possible_duplicate` had: it was
+/// content-compared per ADR-026/ADR-060's echo-suppression finding that
+/// identity must come from structure, never from comparing values).
+pub fn deterministic_conflict_id(
+    kind: ConflictKind,
+    node_ids: &[String],
+    discriminator: &str,
+) -> String {
+    let mut sorted: Vec<String> = node_ids.to_vec();
+    sorted.sort();
+    let seed = format!("{kind}|{}|{discriminator}", sorted.join(","));
+    uuid::Uuid::new_v5(&CONFLICT_ID_NAMESPACE, seed.as_bytes()).to_string()
+}
+
+impl NodeService {
+    /// List conflict records, optionally filtered by status/kind.
+    pub async fn list_conflicts(
+        &self,
+        status: Option<ConflictStatus>,
+        kind: Option<ConflictKind>,
+        limit: Option<u32>,
+    ) -> Result<Vec<ConflictRecord>, NodeServiceError> {
+        self.store
+            .list_conflicts(status, kind, limit)
+            .await
+            .map_err(NodeServiceError::from_store)
+    }
+
+    /// Every open-or-otherwise conflict record naming `node_id` as a
+    /// participant. Backing the inline "is this node in a conflict"
+    /// indicator — a derived read of the journal, never a stored property
+    /// (conflict-journal-and-resolution.md §6.3).
+    pub async fn conflicts_for_node(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<ConflictRecord>, NodeServiceError> {
+        self.store
+            .conflicts_for_node(node_id)
+            .await
+            .map_err(NodeServiceError::from_store)
+    }
+
+    /// Read a single conflict record by id, if it exists.
+    pub async fn get_conflict(
+        &self,
+        conflict_id: &str,
+    ) -> Result<Option<ConflictRecord>, NodeServiceError> {
+        self.store
+            .get_conflict(conflict_id)
+            .await
+            .map_err(NodeServiceError::from_store)
+    }
+
+    /// Apply a resolution to an existing conflict record.
+    pub async fn resolve_conflict(
+        &self,
+        conflict_id: &str,
+        resolution: Resolution,
+    ) -> Result<ConflictRecord, NodeServiceError> {
+        self.store
+            .resolve_conflict(conflict_id, resolution)
+            .await
+            .map_err(NodeServiceError::from_store)
+    }
+
+    /// Scan `node_id`'s unique-flagged, string-valued schema fields for a
+    /// conflicting active node of the same type and, for each collision
+    /// found, journal a `UniqueFieldCollision` conflict record naming both.
+    ///
+    /// This is the real caller `mark_possible_duplicates` never had: it is
+    /// wired into `create_node`/`update_node` (see `crud.rs`) as a **post-commit,
+    /// best-effort, error-swallowing** step — the write it follows has
+    /// already succeeded and must never be undone or blocked by a
+    /// journal-write failure (ADR-065 §4, unchanged). Callers must log and
+    /// swallow any `Err` this returns rather than propagate it.
+    ///
+    /// Generic across node types by construction: walks whatever fields the
+    /// type's schema flags `unique`/`unique_case_insensitive`, exactly as
+    /// `mark_possible_duplicates` did — so an extension type with its own
+    /// `unique` field gets conflict-journal detection with zero schema
+    /// participation, no code change required.
+    pub(crate) async fn detect_unique_field_collisions(
+        &self,
+        node_id: &str,
+    ) -> Result<(), NodeServiceError> {
+        let Some(node) = self.get_node(node_id).await? else {
+            return Ok(());
+        };
+
+        // Resolved via `resolve_field_owners` rather than a direct
+        // `get_schema_node(node.node_type)` lookup: the latter returns only
+        // the type's own directly-declared fields, not the ADR-078
+        // `extends`-chain-merged set. A `unique`/`unique_case_insensitive`
+        // field declared only on an ancestor schema and inherited (not
+        // redeclared) by a subtype was therefore invisible here, so a real
+        // duplicate value on an inherited unique field never got journaled
+        // as a `UniqueFieldCollision` conflict. Same fix pattern as
+        // `workflow_state.rs`, `validation.rs`, `graph_resolver.rs`'s
+        // `is_declared_many_relationship`, and `rel_ops.rs`'s
+        // `resolve_relationship_name`/`get_node_relationships`. When
+        // `node.node_type` has no schema at all, `resolve_field_owners`
+        // returns an empty field set — same "nothing to journal" outcome
+        // the old direct lookup produced for a missing schema.
+        let (fields, owners, _chain) = self.resolve_field_owners(&node.node_type).await?;
+
+        let unique_fields = fields
+            .iter()
+            .filter(|f| f.unique.unwrap_or(false) || f.unique_case_insensitive.unwrap_or(false));
+
+        for field in unique_fields {
+            // An inherited field's value is stored under its *owning*
+            // ancestor schema's bucket (`bucket_properties_by_owner`, ADR-078),
+            // not under `node.node_type`'s own bucket — the two coincide only
+            // for a directly-declared (non-inherited) field. `owners` (from
+            // the same `resolve_field_owners` call above) is exactly the
+            // field-name -> owning-schema-id map that write path used to
+            // bucket this value, so it's reused here to read it back from the
+            // right place. Falls back to `node.node_type` for the (common,
+            // unextended) case where a field owns itself.
+            let bucket = owners
+                .get(&field.name)
+                .map(String::as_str)
+                .unwrap_or(node.node_type.as_str());
+            let Some(value) = node
+                .properties
+                .get(bucket)
+                .and_then(|p| p.get(&field.name))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                continue;
+            }
+
+            let case_insensitive = field.unique_case_insensitive.unwrap_or(false);
+            let conflicting_id = self
+                .store
+                .find_conflicting_unique(
+                    &node.node_type,
+                    bucket,
+                    &field.name,
+                    value,
+                    Some(&node.id),
+                    case_insensitive,
+                )
+                .await
+                .map_err(NodeServiceError::from_store)?;
+
+            let Some(conflicting_id) = conflicting_id else {
+                continue;
+            };
+
+            let discriminator = format!("{}.{}", node.node_type, field.name);
+            let node_ids = vec![node.id.clone(), conflicting_id.clone()];
+            let id = deterministic_conflict_id(
+                ConflictKind::UniqueFieldCollision,
+                &node_ids,
+                &discriminator,
+            );
+            let detail = serde_json::json!({
+                "node_type": node.node_type,
+                "field": field.name,
+                "value": value,
+                "case_insensitive": case_insensitive,
+            });
+
+            self.store
+                .record_conflict(
+                    &id,
+                    ConflictKind::UniqueFieldCollision,
+                    &node_ids,
+                    detail,
+                    self.client_id.as_deref(),
+                )
+                .await
+                .map_err(NodeServiceError::from_store)?;
+        }
+
+        Ok(())
+    }
+
+    /// Merge `loser` into `survivor` (conflict-journal-and-resolution.md
+    /// §5.2, ADR-068): property union onto the survivor (survivor wins ties,
+    /// the loser's overwritten values are snapshotted into
+    /// `resolution.superseded`), every relationship edge touching the loser
+    /// re-pointed to the survivor, and the loser archived (see
+    /// `SqliteStore::merge_nodes_in_tx`'s doc comment for why `archived`
+    /// rather than a literal "deleted" tombstone). If `conflict_id` is given,
+    /// the record is closed as `resolved` with a `Resolution::Merge` in the
+    /// SAME transaction.
+    ///
+    /// **User-initiated only** — this method performs the merge unconditionally
+    /// whenever called; it is the caller's responsibility (the Conflicts view)
+    /// to gate this behind an explicit user action. Nothing in this crate
+    /// calls it automatically, at any confidence: two nodes sharing a value is
+    /// evidence, not proof (ADR-065 §5 — email is a claim, not an identity
+    /// key), and an auto-merge on a false positive would silently destroy a
+    /// distinct node's data and re-point its edges onto the wrong survivor.
+    pub async fn merge_nodes(
+        &self,
+        survivor_id: &str,
+        loser_id: &str,
+        conflict_id: Option<&str>,
+    ) -> Result<MergeOutcome, NodeServiceError> {
+        let survivor_id = survivor_id.to_string();
+        let loser_id = loser_id.to_string();
+        let conflict_id = conflict_id.map(|s| s.to_string());
+
+        let survivor_id_for_tx = survivor_id.clone();
+        let loser_id_for_tx = loser_id.clone();
+        let service_for_tx = self.clone();
+
+        let (properties_merged, edges_repointed, edges_dropped) = self
+            .with_transaction(move |ns_tx| {
+                let survivor_id = survivor_id_for_tx.clone();
+                let loser_id = loser_id_for_tx.clone();
+                let conflict_id = conflict_id.clone();
+                let service = service_for_tx.clone();
+                Box::pin(async move {
+                    // Read before the merge re-points it: afterwards the loser
+                    // has no parent.
+                    let loser_parent =
+                        crate::db::SqliteStore::get_parent_id_in_tx(ns_tx.store_tx(), &loser_id)
+                            .await
+                            .map_err(NodeServiceError::from_store)?;
+                    let (properties_merged, superseded, repointed_edges, edges_dropped) =
+                        crate::db::SqliteStore::merge_nodes_in_tx(
+                            ns_tx.store_tx(),
+                            &survivor_id,
+                            &loser_id,
+                        )
+                        .await
+                        .map_err(NodeServiceError::from_store)?;
+
+                    // The store-level repoint above is schema-blind (see its
+                    // doc comment) — close any cardinality-one violation it
+                    // may have just produced, in the same transaction, before
+                    // anything else reads the survivor's edge set.
+                    let evicted_for_cardinality = service
+                        .enforce_cardinality_after_merge_in_tx(
+                            ns_tx,
+                            &survivor_id,
+                            &repointed_edges,
+                        )
+                        .await?;
+                    let edges_repointed =
+                        (repointed_edges.len() as u32).saturating_sub(evicted_for_cardinality);
+                    let edges_dropped = edges_dropped + evicted_for_cardinality;
+
+                    // Re-pointing can hand a root survivor the loser's parent
+                    // edge, changing whether it is a root, so its title
+                    // follows. The loser's parent is passed as the former
+                    // parent: the tree it heads lost the loser's text. When
+                    // the merge dropped the loser's parent edge, that tree is
+                    // queued only through this. When the edge was re-pointed
+                    // instead, both resolve to the same root and it is
+                    // queued once.
+                    let survivor_is_root =
+                        crate::db::SqliteStore::get_parent_id_in_tx(ns_tx.store_tx(), &survivor_id)
+                            .await
+                            .map_err(NodeServiceError::from_store)?
+                            .is_none();
+                    service
+                        .refresh_for_rootness_in_tx(
+                            ns_tx,
+                            &survivor_id,
+                            survivor_is_root,
+                            loser_parent.as_deref(),
+                        )
+                        .await?;
+
+                    if let Some(conflict_id) = conflict_id {
+                        let resolution = crate::models::Resolution::Merge {
+                            survivor: survivor_id.clone(),
+                            loser: loser_id.clone(),
+                            superseded,
+                            edges_repointed,
+                            edges_dropped,
+                        };
+                        crate::db::SqliteStore::resolve_conflict_in_tx(
+                            ns_tx.store_tx(),
+                            &conflict_id,
+                            &resolution,
+                        )
+                        .await
+                        .map_err(NodeServiceError::from_store)?;
+                    }
+
+                    Ok((properties_merged, edges_repointed, edges_dropped))
+                })
+            })
+            .await?;
+
+        Ok(MergeOutcome {
+            survivor_id,
+            loser_id,
+            properties_merged,
+            edges_repointed,
+            edges_dropped,
+        })
+    }
+
+    /// What [`Self::merge_nodes`] would do to the tree, without doing it: the
+    /// survivor's parent afterward, or the `TreeInvariantViolation` the merge
+    /// would be refused with. Lets the Conflicts view say where the merged
+    /// node will live, and why a merge cannot happen, before the user
+    /// confirms. Writes nothing, but runs under the write guard on purpose:
+    /// parents, ancestry and memberships are read from one snapshot, exactly
+    /// as the merge reads them.
+    pub async fn preview_merge(
+        &self,
+        survivor_id: &str,
+        loser_id: &str,
+    ) -> Result<MergePreview, NodeServiceError> {
+        let survivor_id = survivor_id.to_string();
+        let loser_id = loser_id.to_string();
+        let plan = self
+            .with_transaction(move |ns_tx| {
+                Box::pin(async move {
+                    crate::db::SqliteStore::preview_merge_in_tx(
+                        ns_tx.store_tx(),
+                        &survivor_id,
+                        &loser_id,
+                    )
+                    .await
+                    .map_err(NodeServiceError::from_store)
+                })
+            })
+            .await?;
+
+        Ok(MergePreview {
+            resulting_parent_id: plan.resulting_parent().map(str::to_string),
+            survivor_parent_id: plan.survivor_parent,
+            loser_parent_id: plan.loser_parent,
+        })
+    }
+
+    /// Reconciliation sweep (conflict-journal-and-resolution.md §5.4): close
+    /// every OPEN conflict record whose participant(s) are gone (hard-deleted)
+    /// or no longer collide (renamed, merged elsewhere). Not required for S1-S3
+    /// correctness — a stale open record for a departed node is a stale row,
+    /// not a wrong one — but required before the Conflicts view is fully
+    /// trustworthy, and the backstop for the accepted TOCTOU gap in the
+    /// pre-write-check/post-write-mark detection pattern (§4): a full re-scan
+    /// re-runs each kind's predicate and closes anything the inline check
+    /// alone would have missed.
+    ///
+    /// Best-effort per record: one record's re-check failing (e.g. a
+    /// transient store error) is logged and skipped, not propagated — a sweep
+    /// is a background maintenance pass, not a user-facing operation whose
+    /// failure should abort the rest of the pass.
+    ///
+    /// Returns the number of records closed.
+    pub async fn reconcile_conflicts(&self) -> Result<u32, NodeServiceError> {
+        let open = self
+            .store
+            .list_conflicts(Some(ConflictStatus::Open), None, None)
+            .await
+            .map_err(NodeServiceError::from_store)?;
+
+        let mut closed = 0u32;
+        for record in open {
+            match self.reconcile_one(&record).await {
+                Ok(true) => closed += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        conflict_id = %record.id,
+                        error = %e,
+                        "reconciliation sweep: failed to re-check conflict record, skipping"
+                    );
+                }
+            }
+        }
+        Ok(closed)
+    }
+
+    /// Re-check one open record; close it (resolved, no user action) if a
+    /// participant is gone or the kind's predicate no longer finds a
+    /// collision. Returns whether it was closed.
+    async fn reconcile_one(&self, record: &ConflictRecord) -> Result<bool, NodeServiceError> {
+        // A hard-deleted participant closes the record unconditionally,
+        // regardless of kind — there is nothing left to re-collide.
+        for node_id in &record.node_ids {
+            if self.get_node(node_id).await?.is_none() {
+                self.close_stale(&record.id, "participant_deleted").await?;
+                return Ok(true);
+            }
+        }
+
+        let still_conflicts = match record.kind {
+            ConflictKind::UniqueFieldCollision => {
+                self.unique_field_collision_still_holds(record).await?
+            }
+            ConflictKind::CollectionNameCollision => {
+                self.collection_name_collision_still_holds(record).await?
+            }
+            // No detection yet for these kinds (S1-S3 scope); nothing to
+            // re-check, so never auto-close one.
+            ConflictKind::SupersededEdit | ConflictKind::DuplicateReactiveCreate => true,
+        };
+
+        if !still_conflicts {
+            self.close_stale(&record.id, "no_longer_conflicting")
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn close_stale(&self, conflict_id: &str, reason: &str) -> Result<(), NodeServiceError> {
+        self.store
+            .resolve_conflict(
+                conflict_id,
+                Resolution::SelfResolved {
+                    reason: reason.to_string(),
+                },
+            )
+            .await
+            .map_err(NodeServiceError::from_store)?;
+        Ok(())
+    }
+
+    async fn unique_field_collision_still_holds(
+        &self,
+        record: &ConflictRecord,
+    ) -> Result<bool, NodeServiceError> {
+        let (Some(node_type), Some(field), Some(_original_value)) = (
+            record.detail.get("node_type").and_then(|v| v.as_str()),
+            record.detail.get("field").and_then(|v| v.as_str()),
+            record.detail.get("value").and_then(|v| v.as_str()),
+        ) else {
+            return Ok(true); // malformed detail — leave it for a human, don't guess
+        };
+        let case_insensitive = record
+            .detail
+            .get("case_insensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        // Resolved via `resolve_field_owners` (ADR-078 extends-chain-merged
+        // set) rather than a direct own-schema-only lookup, mirroring
+        // `detect_unique_field_collisions`: `field` may be inherited from an
+        // ancestor schema, in which case its value is bucketed under that
+        // ancestor's schema id, not under `node_type`'s own bucket
+        // (`bucket_properties_by_owner`). Both participants share the same
+        // `node_type` (a prerequisite for `detect_unique_field_collisions` to
+        // have matched them as conflicting in the first place), so the owning
+        // bucket for `field` is resolved once, outside the loop below, rather
+        // than per participant.
+        let bucket = self
+            .resolve_field_owners(node_type)
+            .await?
+            .1
+            .get(field)
+            .map(String::as_str)
+            .unwrap_or(node_type)
+            .to_string();
+
+        // Re-derive from each participant's OWN CURRENT value, not the value
+        // recorded at detection time — a participant may have since changed
+        // it (as this exact scenario exercises: Bob edits his email away
+        // from Alice's). Checking a stale `detail.value` from an arbitrary
+        // participant's exclusion perspective is wrong in both directions:
+        // excluding the participant who MOVED AWAY still finds the OTHER
+        // participant's still-correct value and reports a false collision.
+        for node_id in &record.node_ids {
+            let Some(node) = self.get_node(node_id).await? else {
+                continue; // already handled by the hard-delete check in reconcile_one
+            };
+            let Some(current_value) = node
+                .properties
+                .get(&bucket)
+                .and_then(|p| p.get(field))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if current_value.trim().is_empty() {
+                continue;
+            }
+
+            let conflicting = self
+                .store
+                .find_conflicting_unique(
+                    node_type,
+                    &bucket,
+                    field,
+                    current_value,
+                    Some(node_id),
+                    case_insensitive,
+                )
+                .await
+                .map_err(NodeServiceError::from_store)?;
+            if conflicting.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn collection_name_collision_still_holds(
+        &self,
+        record: &ConflictRecord,
+    ) -> Result<bool, NodeServiceError> {
+        let Some(name) = record.detail.get("name").and_then(|v| v.as_str()) else {
+            return Ok(true);
+        };
+        let Some(subject_id) = record.node_ids.first() else {
+            return Ok(true);
+        };
+        let existing = self
+            .store
+            .get_collection_by_name(name)
+            .await
+            .map_err(NodeServiceError::from_store)?;
+        Ok(match existing {
+            // A different active collection still holds the name -> still colliding.
+            Some(node) => &node.id != subject_id,
+            None => false,
+        })
+    }
+}

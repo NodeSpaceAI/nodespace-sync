@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "externalBin": [
+      "binaries/nodespaced",
+      "binaries/nodespace",
+      "binaries/nodespaced-pro"
+    ],
+    "resources": [
+      "resources/models/**/*",
+      "binaries/nodespaced-pro-*",
+      "binaries/nodespace-*"
+    ]
+  }
+}

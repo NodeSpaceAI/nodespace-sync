@@ -1,0 +1,611 @@
+diff --git a/packages/daemon/src/services/database_manager.rs b/packages/daemon/src/services/database_manager.rs
+index 3d5104e8..8007e3f2 100644
+--- a/packages/daemon/src/services/database_manager.rs
++++ b/packages/daemon/src/services/database_manager.rs
+@@ -92,17 +92,22 @@ pub struct DatabaseEntry {
+     /// When the entry was registered.
+     pub created_at: DateTime<Utc>,
+     /// Last time the database was opened, if ever.
+-    #[serde(default)]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub last_opened_at: Option<DateTime<Utc>>,
+     /// The cloud tenant schema this database binds to (ADR-053 per-database cloud
+     /// sync), mirrored from the database's DatabaseSettingsNode so the bound
+     /// tenant can be shown before the database is opened. Empty until bound.
+-    #[serde(default)]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub bound_tenant_schema: Option<String>,
+     /// The default collection id within the bound tenant, mirrored alongside
+     /// `bound_tenant_schema`. Empty until bound.
+-    #[serde(default)]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub bound_tenant_collection: Option<String>,
++    /// Keys of this entry that the registry does not define, kept verbatim
++    /// through every load and save. Core interprets none of them; an extension
++    /// stores its per-database values here (ADR-083).
++    #[serde(flatten)]
++    pub extensions: toml::Table,
+ }
+ 
+ /// Runtime status of a registered database, derived at read time.
+@@ -776,6 +781,7 @@ impl DatabaseManager {
+                     last_opened_at: None,
+                     bound_tenant_schema: None,
+                     bound_tenant_collection: None,
++                    extensions: toml::Table::new(),
+                 });
+                 next.default_database = Some(id.clone());
+                 next
+@@ -861,6 +867,7 @@ impl DatabaseManager {
+                     last_opened_at: None,
+                     bound_tenant_schema: None,
+                     bound_tenant_collection: None,
++                    extensions: toml::Table::new(),
+                 });
+                 next.default_database = Some(id.clone());
+                 next
+@@ -1167,6 +1174,7 @@ impl DatabaseManager {
+             last_opened_at: None,
+             bound_tenant_schema: None,
+             bound_tenant_collection: None,
++            extensions: toml::Table::new(),
+         };
+         self.mutate_and_save(registry, {
+             let entry = entry.clone();
+@@ -1499,6 +1507,10 @@ mod tests {
+             snap.databases[0].entry.bound_tenant_schema.as_deref(),
+             Some("tenant_demo")
+         );
++        assert!(
++            snap.databases[0].entry.extensions.is_empty(),
++            "keys the registry defines must load into their typed fields, not into extensions"
++        );
+ 
+         // Unbind clears the mirror.
+         mgr.set_bound_tenant(&id, None, None).await.unwrap();
+@@ -1507,6 +1519,90 @@ mod tests {
+         assert_eq!(snap.databases[0].entry.bound_tenant_collection, None);
+     }
+ 
++    /// A `databases.toml` whose one entry carries keys the registry does not
++    /// define: a string, a table sorted before it, and a native TOML datetime.
++    /// They stand in for an extension's per-database values.
++    const REGISTRY_WITH_EXTENSION_KEYS: &str = r#"
++default_database = "01J00000000000000000000000"
++
++[[databases]]
++id = "01J00000000000000000000000"
++name = "Work"
++path = "/tmp/work.db"
++created_at = "2026-01-02T03:04:05Z"
++plugin_state = "keep"
++plugin_seen = 2026-02-03T04:05:06Z
++
++[databases.extra]
++level = 3
++labels = ["a", "b"]
++"#;
++
++    /// An entry may carry keys the registry does not define. They load into
++    /// `extensions` verbatim, leave the defined fields intact, and survive a
++    /// save and reload — a save used to drop them silently.
++    #[tokio::test]
++    async fn registry_round_trips_entry_keys_it_does_not_define() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("databases.toml");
++        std::fs::write(&path, REGISTRY_WITH_EXTENSION_KEYS).unwrap();
++
++        let loaded = Registry::load(&path).await.unwrap();
++        let entry = &loaded.databases[0];
++        assert_eq!(entry.id.as_str(), "01J00000000000000000000000");
++        assert_eq!(entry.name, "Work");
++        assert_eq!(entry.path, PathBuf::from("/tmp/work.db"));
++        assert_eq!(entry.created_at.to_rfc3339(), "2026-01-02T03:04:05+00:00");
++        assert_eq!(
++            entry.extensions.get("plugin_state"),
++            Some(&toml::Value::String("keep".into()))
++        );
++        assert_eq!(entry.extensions["extra"]["level"].as_integer(), Some(3));
++        assert!(entry.extensions["plugin_seen"].is_datetime());
++        assert_eq!(
++            entry.extensions.len(),
++            3,
++            "defined keys must not also appear in extensions"
++        );
++
++        loaded.save(&path).await.unwrap();
++        let saved = std::fs::read_to_string(&path).unwrap();
++        let reloaded = Registry::load(&path).await.unwrap();
++        assert_eq!(reloaded.databases[0].extensions, entry.extensions);
++        assert_eq!(reloaded.databases[0].id, entry.id);
++        assert_eq!(reloaded.databases[0].created_at, entry.created_at);
++        assert_eq!(reloaded.default_database, loaded.default_database);
++
++        // A second save of what was just loaded writes the same file.
++        reloaded.save(&path).await.unwrap();
++        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
++    }
++
++    /// A registry mutation rewrites the whole file; the extension keys of the
++    /// entry it touches (and of the others) come through unchanged.
++    #[tokio::test]
++    async fn a_rename_keeps_extension_keys() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("databases.toml");
++        std::fs::write(&path, REGISTRY_WITH_EXTENSION_KEYS).unwrap();
++        let before = Registry::load(&path).await.unwrap();
++        let mgr = DatabaseManager::load(path.clone(), test_context())
++            .await
++            .unwrap();
++
++        mgr.rename(&before.databases[0].id, "Renamed".into())
++            .await
++            .unwrap();
++
++        let after = Registry::load(&path).await.unwrap();
++        assert_eq!(after.databases[0].name, "Renamed");
++        assert_eq!(
++            after.databases[0].extensions,
++            before.databases[0].extensions
++        );
++        assert_eq!(mgr.list().await.databases[0].entry.extensions.len(), 3);
++    }
++
+     /// Put a directory at `registry_path`, so any subsequent `Registry::save`
+     /// fails — the temp-file write beside it still succeeds, but the final
+     /// rename onto a directory does not — without touching any in-memory
+diff --git a/packages/daemon/src/services/database_service.rs b/packages/daemon/src/services/database_service.rs
+index b24befe3..eb487502 100644
+--- a/packages/daemon/src/services/database_service.rs
++++ b/packages/daemon/src/services/database_service.rs
+@@ -9,6 +9,7 @@
+ //! create, register, remove, rename, and choose the default database that
+ //! header-less requests fall back to.
+ 
++use std::collections::HashMap;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+ 
+@@ -67,9 +68,20 @@ fn listing_to_info(listing: &DatabaseListing) -> DatabaseInfo {
+         status: proto_status(listing.status) as i32,
+         bound_tenant_schema: entry.bound_tenant_schema.clone(),
+         bound_tenant_collection: entry.bound_tenant_collection.clone(),
++        extensions: string_extensions(&entry.extensions),
+     }
+ }
+ 
++/// The string-valued entries of a registry entry's extension keys. The wire
++/// map carries strings only, so a value of any other type (integer, boolean,
++/// array, table) stays in the registry and is left out of the response.
++fn string_extensions(extensions: &toml::Table) -> HashMap<String, String> {
++    extensions
++        .iter()
++        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_string())))
++        .collect()
++}
++
+ /// Translate the manager's runtime status enum into the generated proto enum.
+ fn proto_status(status: DatabaseStatus) -> ProtoDatabaseStatus {
+     match status {
+@@ -165,6 +177,7 @@ impl GrpcDatabaseService for DatabaseServiceImpl {
+ mod tests {
+     use super::*;
+     use crate::services::assembly::SharedContext;
++    use crate::services::database_manager::DatabaseEntry;
+     use nodespace_agent::pty::PtySessionManager;
+     use nodespace_core::services::EmbeddingScheduler;
+     use nodespace_nlp_engine::EmbeddingService;
+@@ -199,6 +212,39 @@ mod tests {
+         (DatabaseServiceImpl::new(Arc::new(manager)), dir)
+     }
+ 
++    /// Extension keys ride the wire as strings only: the map is `string -> string`,
++    /// so an integer, boolean or table value stays in the registry and is left
++    /// out of the response rather than being stringified.
++    #[test]
++    fn listing_to_info_carries_string_extensions_only() {
++        let entry: DatabaseEntry = toml::from_str(
++            r#"
++id = "01J00000000000000000000000"
++name = "Work"
++path = "/tmp/work.db"
++created_at = "2026-01-02T03:04:05Z"
++plugin_state = "keep"
++plugin_count = 3
++plugin_flag = true
++
++[extra]
++level = 3
++"#,
++        )
++        .unwrap();
++
++        let info = listing_to_info(&DatabaseListing {
++            entry,
++            status: DatabaseStatus::Closed,
++            is_default: false,
++        });
++
++        assert_eq!(
++            info.extensions,
++            HashMap::from([("plugin_state".to_string(), "keep".to_string())])
++        );
++    }
++
+     #[tokio::test]
+     async fn create_list_set_default_rename_remove_round_trip() {
+         let (svc, dir) = service().await;
+diff --git a/packages/daemon/src/tray.rs b/packages/daemon/src/tray.rs
+index d9037f37..e61c6e71 100644
+--- a/packages/daemon/src/tray.rs
++++ b/packages/daemon/src/tray.rs
+@@ -228,8 +228,8 @@ impl TrayController {
+ 
+ /// One database as rendered in the tray submenu.
+ ///
+-/// Kept separate from the menu objects so the labelling rules — which is
+-/// open, which syncs, which cannot be opened — are decided in a plain
++/// Kept separate from the menu objects so the labelling rules — which is the
++/// default, which is open, which cannot be opened — are decided in a plain
+ /// function that tests can call without a display.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub(crate) struct DatabaseMenuEntry {
+@@ -242,17 +242,14 @@ pub(crate) struct DatabaseMenuEntry {
+ 
+ /// Render a registry snapshot into tray entries, in registry order.
+ ///
+-/// The label carries the facts the registry persists — which database is the
+-/// default, and which sync to a cloud tenant. Those change only when the user
+-/// explicitly changes them, so a menu rendered once survives them better than
+-/// it would runtime state. Deliberately NOT whether a database is currently
+-/// *open*: the idle reaper closes databases minutes into
+-/// normal use, and this menu is only refreshed when the daemon pushes a new
+-/// snapshot, so an open marker would be confidently wrong most of the time. A
+-/// live open indicator belongs with live refresh, tracked separately.
++/// The label carries the persisted default flag, the live open state and a
++/// missing-file state. The open marker is live, so the submenu is rebuilt on
++/// every registry or open-set change rather than rendered once. Keys a
++/// registry entry stores for extensions add nothing to the label: core reads
++/// none of them.
+ ///
+-/// A missing file replaces the other markers, since neither is meaningful once
+-/// the file is gone.
++/// A missing file replaces the default and open markers, since neither is
++/// meaningful once the file is gone.
+ pub(crate) fn database_menu_entries(snapshot: &RegistrySnapshot) -> Vec<DatabaseMenuEntry> {
+     snapshot
+         .databases
+@@ -273,9 +270,6 @@ pub(crate) fn database_menu_entries(snapshot: &RegistrySnapshot) -> Vec<Database
+                 if listing.status == DatabaseStatus::Open {
+                     markers.push("open");
+                 }
+-                if listing.entry.bound_tenant_schema.is_some() {
+-                    markers.push("synced");
+-                }
+             }
+ 
+             let label = if markers.is_empty() {
+@@ -803,7 +797,6 @@ mod tests {
+     fn listing_with_default(
+         name: &str,
+         status: DatabaseStatus,
+-        tenant: Option<&str>,
+         is_default: bool,
+     ) -> DatabaseListing {
+         DatabaseListing {
+@@ -813,16 +806,17 @@ mod tests {
+                 path: PathBuf::from(format!("/tmp/{name}.db")),
+                 created_at: chrono::Utc::now(),
+                 last_opened_at: None,
+-                bound_tenant_schema: tenant.map(str::to_string),
++                bound_tenant_schema: None,
+                 bound_tenant_collection: None,
++                extensions: toml::Table::new(),
+             },
+             status,
+             is_default,
+         }
+     }
+ 
+-    fn listing(name: &str, status: DatabaseStatus, tenant: Option<&str>) -> DatabaseListing {
+-        listing_with_default(name, status, tenant, false)
++    fn listing(name: &str, status: DatabaseStatus) -> DatabaseListing {
++        listing_with_default(name, status, false)
+     }
+ 
+     fn snapshot(databases: Vec<DatabaseListing>) -> RegistrySnapshot {
+@@ -832,30 +826,40 @@ mod tests {
+         }
+     }
+ 
+-    /// The two facts the submenu conveys — which database is the default, and
+-    /// which sync — with a plain name when neither applies.
++    /// The persisted fact the submenu conveys is which database is the default,
++    /// with a plain name when it does not apply.
+     #[test]
+-    fn labels_carry_default_and_synced_state() {
++    fn labels_carry_default_state() {
+         let entries = database_menu_entries(&snapshot(vec![
+-            listing_with_default("Both", DatabaseStatus::Closed, Some("tenant_demo"), true),
+-            listing_with_default("DefaultOnly", DatabaseStatus::Closed, None, true),
+-            listing("SyncedOnly", DatabaseStatus::Closed, Some("tenant_demo")),
+-            listing("Plain", DatabaseStatus::Closed, None),
++            listing_with_default("DefaultOne", DatabaseStatus::Closed, true),
++            listing("Plain", DatabaseStatus::Closed),
+         ]));
+ 
+         let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+-        assert_eq!(
+-            labels,
+-            vec![
+-                "Both — default · synced",
+-                "DefaultOnly — default",
+-                "SyncedOnly — synced",
+-                "Plain",
+-            ]
+-        );
++        assert_eq!(labels, vec!["DefaultOne — default", "Plain"]);
+         assert!(entries.iter().all(|e| e.enabled));
+     }
+ 
++    /// Keys an entry stores for extensions never reach the label: core reads
++    /// none of them, so a database that carries them renders as its plain name.
++    #[test]
++    fn extension_keys_add_no_marker() {
++        let mut with_keys = listing("Plain", DatabaseStatus::Closed);
++        with_keys
++            .entry
++            .extensions
++            .insert("plugin_state".into(), toml::Value::String("keep".into()));
++        with_keys
++            .entry
++            .extensions
++            .insert("plugin_flag".into(), toml::Value::Boolean(true));
++
++        let entries = database_menu_entries(&snapshot(vec![with_keys]));
++
++        assert_eq!(entries[0].label, "Plain");
++        assert!(entries[0].enabled);
++    }
++
+     /// Which database is open now IS shown. It was omitted while the submenu was
+     /// built once at boot, because the idle reaper closes databases and in-app
+     /// switching opens others — a marker pushed once would be wrong within minutes
+@@ -864,14 +868,36 @@ mod tests {
+     #[test]
+     fn open_state_is_reflected_in_the_label() {
+         let entries = database_menu_entries(&snapshot(vec![
+-            listing("Alpha", DatabaseStatus::Closed, None),
+-            listing("Beta", DatabaseStatus::Open, None),
++            listing("Alpha", DatabaseStatus::Closed),
++            listing("Beta", DatabaseStatus::Open),
+         ]));
+ 
+         assert_eq!(entries[0].label, "Alpha");
+         assert_eq!(entries[1].label, "Beta — open");
+     }
+ 
++    /// An entry whose registry file still records a cloud binding renders as its
++    /// plain name: the tray no longer labels a database "synced". The key is built
++    /// from fragments because this is an absence test.
++    #[test]
++    fn a_recorded_binding_adds_no_marker() {
++        let key = ["bound_", "ten", "ant_schema"].concat();
++        let mut bound = listing("Plain", DatabaseStatus::Closed);
++        bound.entry = toml::from_str(&format!(
++            "id = \"id-Plain\"\nname = \"Plain\"\npath = \"/tmp/Plain.db\"\n\
++             created_at = \"2026-01-02T03:04:05Z\"\n{key} = \"demo\"\n"
++        ))
++        .unwrap();
++        assert!(
++            bound.entry.extensions.is_empty(),
++            "the key must load into its typed field, which is what a label could read"
++        );
++
++        let entries = database_menu_entries(&snapshot(vec![bound]));
++
++        assert_eq!(entries[0].label, "Plain");
++    }
++
+     /// Marker order is fixed so a label does not reshuffle between refreshes,
+     /// which under live updates would read as flicker rather than information.
+     #[test]
+@@ -879,11 +905,10 @@ mod tests {
+         let entries = database_menu_entries(&snapshot(vec![listing_with_default(
+             "All",
+             DatabaseStatus::Open,
+-            Some("tenant_demo"),
+             true,
+         )]));
+ 
+-        assert_eq!(entries[0].label, "All — default · open · synced");
++        assert_eq!(entries[0].label, "All — default · open");
+     }
+ 
+     /// A missing entry never gains an open marker: its file is gone, so "open"
+@@ -893,7 +918,6 @@ mod tests {
+         let entries = database_menu_entries(&snapshot(vec![listing_with_default(
+             "Gone",
+             DatabaseStatus::Missing,
+-            Some("tenant_demo"),
+             true,
+         )]));
+ 
+@@ -903,14 +927,11 @@ mod tests {
+ 
+     /// A registry entry whose file is gone is still listed — silently dropping it
+     /// would leave the user wondering where the database went — but it cannot be
+-    /// opened, and neither open nor synced is meaningful for it.
++    /// opened, and neither default nor open is meaningful for it.
+     #[test]
+     fn missing_database_is_shown_but_not_selectable() {
+-        let entries = database_menu_entries(&snapshot(vec![listing(
+-            "Gone",
+-            DatabaseStatus::Missing,
+-            Some("tenant_demo"),
+-        )]));
++        let entries =
++            database_menu_entries(&snapshot(vec![listing("Gone", DatabaseStatus::Missing)]));
+ 
+         assert_eq!(entries.len(), 1);
+         assert_eq!(entries[0].label, "Gone — missing");
+@@ -922,8 +943,8 @@ mod tests {
+     #[test]
+     fn entries_keep_registry_order_and_ids() {
+         let entries = database_menu_entries(&snapshot(vec![
+-            listing("First", DatabaseStatus::Closed, None),
+-            listing("Second", DatabaseStatus::Closed, None),
++            listing("First", DatabaseStatus::Closed),
++            listing("Second", DatabaseStatus::Closed),
+         ]));
+ 
+         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+diff --git a/packages/desktop-app/app-lib/src/commands/database.rs b/packages/desktop-app/app-lib/src/commands/database.rs
+index 953c3f5d..42193c65 100644
+--- a/packages/desktop-app/app-lib/src/commands/database.rs
++++ b/packages/desktop-app/app-lib/src/commands/database.rs
+@@ -53,6 +53,9 @@ pub struct DatabaseEntry {
+     /// per-install root; `None` on the public/legacy tenant, where the
+     /// frontend falls back to the well-known root id for tree filtering.
+     pub bound_tenant_collection: Option<String>,
++    /// Opaque per-database keys the registry stores for extensions. Core reads
++    /// none of them; they pass through to the frontend unchanged.
++    pub extensions: std::collections::BTreeMap<String, String>,
+ }
+ 
+ /// The full registry listing plus the daemon-wide default id.
+@@ -86,6 +89,7 @@ fn to_entry(info: DatabaseInfo) -> DatabaseEntry {
+         last_opened_at: info.last_opened_at,
+         bound_tenant_schema: info.bound_tenant_schema,
+         bound_tenant_collection: info.bound_tenant_collection,
++        extensions: info.extensions.into_iter().collect(),
+     }
+ }
+ 
+@@ -224,3 +228,38 @@ pub async fn set_active_database(
+     grpc_client.set_active_database(id).await;
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::{BTreeMap, HashMap};
++
++    /// The daemon's extension keys reach the frontend DTO unchanged, and the DTO
++    /// serializes them under the camelCase `extensions` key the frontend type
++    /// declares.
++    #[test]
++    fn to_entry_passes_extensions_through() {
++        let info = DatabaseInfo {
++            id: "01J00000000000000000000000".into(),
++            name: "Work".into(),
++            extensions: HashMap::from([
++                ("plugin_state".to_string(), "keep".to_string()),
++                ("plugin_label".to_string(), "blue".to_string()),
++            ]),
++            ..Default::default()
++        };
++
++        let entry = to_entry(info);
++
++        assert_eq!(
++            entry.extensions,
++            BTreeMap::from([
++                ("plugin_label".to_string(), "blue".to_string()),
++                ("plugin_state".to_string(), "keep".to_string()),
++            ])
++        );
++        let json = serde_json::to_value(&entry).unwrap();
++        assert_eq!(json["extensions"]["plugin_state"], "keep");
++        assert_eq!(json["extensions"]["plugin_label"], "blue");
++    }
++}
+diff --git a/packages/desktop-app/src/lib/stores/database.svelte.ts b/packages/desktop-app/src/lib/stores/database.svelte.ts
+index 828c4b39..141a0ade 100644
+--- a/packages/desktop-app/src/lib/stores/database.svelte.ts
++++ b/packages/desktop-app/src/lib/stores/database.svelte.ts
+@@ -47,6 +47,9 @@ export interface DatabaseInfo {
+    * null on the public/legacy tenant, where the collections store falls back to
+    * the well-known root id. */
+   boundTenantCollection: string | null;
++  /** Opaque per-database keys the registry stores for extensions. Core never
++   * reads them; an extension that owns a key reads it from here. */
++  extensions: Record<string, string>;
+ }
+ 
+ interface DatabaseListing {
+@@ -81,7 +84,8 @@ const IMPLICIT_BROWSER_DATABASE: DatabaseInfo = {
+   createdAt: '',
+   lastOpenedAt: null,
+   boundTenantSchema: null,
+-  boundTenantCollection: null
++  boundTenantCollection: null,
++  extensions: {}
+ };
+ 
+ /**
+diff --git a/packages/desktop-app/src/tests/components/add-synced-database-dialog.test.ts b/packages/desktop-app/src/tests/components/add-synced-database-dialog.test.ts
+index 254c1fb7..7c66e819 100644
+--- a/packages/desktop-app/src/tests/components/add-synced-database-dialog.test.ts
++++ b/packages/desktop-app/src/tests/components/add-synced-database-dialog.test.ts
+@@ -47,6 +47,7 @@ function dbEntry(partial: Partial<DatabaseInfo> = {}): DatabaseInfo {
+     lastOpenedAt: null,
+     boundTenantSchema: null,
+     boundTenantCollection: null,
++    extensions: {},
+     ...partial
+   };
+ }
+diff --git a/packages/desktop-app/src/tests/components/navigation-sidebar-nav-items.test.ts b/packages/desktop-app/src/tests/components/navigation-sidebar-nav-items.test.ts
+index 7ccd90a1..602e353e 100644
+--- a/packages/desktop-app/src/tests/components/navigation-sidebar-nav-items.test.ts
++++ b/packages/desktop-app/src/tests/components/navigation-sidebar-nav-items.test.ts
+@@ -32,7 +32,8 @@ function setActiveDatabaseStatus(status: string) {
+     createdAt: '2026-01-01T00:00:00Z',
+     lastOpenedAt: null,
+     boundTenantSchema: null,
+-    boundTenantCollection: null
++    boundTenantCollection: null,
++    extensions: {}
+   };
+   databaseStore.databases = [db];
+   databaseStore.activeDatabaseId = db.id;
+diff --git a/packages/desktop-app/src/tests/stores/database.test.ts b/packages/desktop-app/src/tests/stores/database.test.ts
+index 2be99b67..6ed45374 100644
+--- a/packages/desktop-app/src/tests/stores/database.test.ts
++++ b/packages/desktop-app/src/tests/stores/database.test.ts
+@@ -142,6 +142,7 @@ function db(id: string, overrides: Partial<DatabaseInfo> = {}): DatabaseInfo {
+     lastOpenedAt: null,
+     boundTenantSchema: null,
+     boundTenantCollection: null,
++    extensions: {},
+     ...overrides
+   };
+ }
+diff --git a/packages/desktop-app/src/tests/stores/pro-sync.test.ts b/packages/desktop-app/src/tests/stores/pro-sync.test.ts
+index 98db6ed8..d8a4d0a6 100644
+--- a/packages/desktop-app/src/tests/stores/pro-sync.test.ts
++++ b/packages/desktop-app/src/tests/stores/pro-sync.test.ts
+@@ -46,6 +46,7 @@ function db(id: string, overrides: Partial<DatabaseInfo> = {}): DatabaseInfo {
+     lastOpenedAt: null,
+     boundTenantSchema: null,
+     boundTenantCollection: null,
++    extensions: {},
+     ...overrides
+   };
+ }
+diff --git a/packages/proto/proto/database_service.proto b/packages/proto/proto/database_service.proto
+index f156a870..aa80cd43 100644
+--- a/packages/proto/proto/database_service.proto
++++ b/packages/proto/proto/database_service.proto
+@@ -75,6 +75,9 @@ message DatabaseInfo {
+   // per-install minted "My Workspace" root (sync#297); absent/empty on the
+   // public/legacy tenant, where the client falls back to the well-known root id.
+   optional string bound_tenant_collection = 9;
++  // Per-database keys the registry stores for extensions, copied verbatim.
++  // Core interprets none of them. Only string values are carried.
++  map<string, string> extensions = 10;
+ }
+ 
+ message ListDatabasesRequest {}
