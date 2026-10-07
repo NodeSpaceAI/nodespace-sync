@@ -84,6 +84,11 @@ for bin in "$NODESPACED_SYNC_BIN" "$NODESPACE_CLI_BIN"; do
     [ -s "$bin" ] || { echo "error: binary not found: $bin — run build-sync-dmg.sh (UNIVERSAL=$UNIVERSAL) first" >&2; exit 1; }
 done
 
+# The sidecar path is shared with core's own daemon (same name), so make sure the
+# staged binary really is the Sync build and not a leftover core one.
+STAGED_PRODUCT="$("$NODESPACED_SYNC_BIN" --edition 2>/dev/null || true)"
+[ "$STAGED_PRODUCT" = "sync" ] || { echo "error: $NODESPACED_SYNC_BIN reports product '${STAGED_PRODUCT:-none}', expected 'sync' (a stale core daemon?) — run build-sync-dmg.sh first" >&2; exit 1; }
+
 # ── Anon key (publishable) for the plist — same fetch as build-sync-dmg.sh ───────
 SYNC_ANON_KEY="${SYNC_ANON_KEY:-}"
 if [ -z "$SYNC_ANON_KEY" ]; then

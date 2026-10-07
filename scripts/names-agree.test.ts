@@ -53,4 +53,20 @@ describe('the three names agree', () => {
     expect(postinstallDaemon).toBe(manifestBin);
     expect(pkgDaemon).toBe(manifestBin);
   });
+
+  test('no script, workflow or example refers to the old suffixed binary name', () => {
+    const files = Bun.spawnSync(['git', 'ls-files', 'scripts', '.github', 'nodespaced-sync/examples'], { cwd: ROOT })
+      .stdout.toString()
+      .split('\n')
+      .filter((f) => f && !f.endsWith('.ts')); // .ts files name the crate directory, not a binary
+    const offenders: string[] = [];
+    for (const f of files) {
+      read(f).split('\n').forEach((line, i) => {
+        // crate/package flags and paths (-p nodespaced-sync, nodespaced-sync/...) are fine
+        const stripped = line.replace(/-p nodespaced-sync/g, '').replace(/nodespaced-sync\//g, '').replace(/"nodespaced-sync"/g, '');
+        if (/nodespaced-sync/.test(stripped)) offenders.push(`${f}:${i + 1}: ${line.trim()}`);
+      });
+    }
+    expect(offenders).toEqual([]);
+  });
 });
