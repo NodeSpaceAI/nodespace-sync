@@ -1,6 +1,6 @@
 //! NodeSpace Sync Service
 //!
-//! Private crate implementing the cloud sync protocol for NodeSpace Pro.
+//! Private crate implementing the cloud sync protocol for NodeSpace Sync.
 //! Bridges local embedded SurrealDB with SurrealDB Cloud via domain events
 //! and LIVE SELECT subscriptions.
 //!

@@ -1,7 +1,7 @@
-//! T16 — Core→Pro initial bulk push (live proof).
+//! T16 — Core→Sync initial bulk push (live proof).
 //!
 //! Proves the migration: seed nodes in a **fresh local store** (as if a community
-//! user is upgrading to Pro), run [`MigrationPlan`], and assert every local node
+//! user is upgrading to NodeSpace Sync), run [`MigrationPlan`], and assert every local node
 //! lands in Supabase (collection-bound, via the atomic `insert_node_with_member_of`
 //! RPC) with the `has_child` tree, the phase stream is monotonic
 //! (Scanning→Stamping→Verifying→Done), and the count check passes.

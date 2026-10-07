@@ -1,6 +1,6 @@
-# Build + publish a signed, notarized NodeSpace **Pro** installer to GitHub
+# Build + publish a signed, notarized NodeSpace **Sync** installer to GitHub
 # Releases (#210), mirroring nodespace-core's release.yml. Produces a per-tenant
-# macOS .pkg (GUI + nodespace CLI + nodespaced-pro daemon + launchd service) plus
+# macOS .pkg (GUI + nodespace CLI + nodespaced-sync daemon + launchd service) plus
 # the universal .zip, and uploads them to the release.
 #
 # Required ORG-level secrets (shared with nodespace-core — provision at the org so
@@ -13,10 +13,10 @@
 #   CORE_REPO_PAT         — repo-read token to check out the private nodespace-core
 #
 # Without the APPLE_* secrets the build still runs and produces an UNSIGNED .pkg
-# (build-pro-pkg.sh degrades gracefully) — signing/notarization turn on the moment
+# (build-sync-pkg.sh degrades gracefully) — signing/notarization turn on the moment
 # the org secrets are present.
 
-name: Release Pro installer
+name: Release Sync installer
 
 on:
   release:
@@ -37,12 +37,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-pro-${{ github.event.inputs.tenant || github.ref }}
+  group: release-sync-${{ github.event.inputs.tenant || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-pro-pkg-macos:
-    name: Build Pro .pkg (universal macOS)
+  build-sync-pkg-macos:
+    name: Build Sync .pkg (universal macOS)
     runs-on: macos-14 # Apple Silicon — cross-compiles x86_64 for the universal build
     timeout-minutes: 90
     env:
@@ -89,8 +89,8 @@ jobs:
             ~/.cargo/git
             ns/sync/target
             ns/core/target
-          key: release-pro-${{ runner.os }}-${{ hashFiles('ns/sync/Cargo.lock', 'ns/core/Cargo.lock') }}
-          restore-keys: release-pro-${{ runner.os }}-
+          key: release-sync-${{ runner.os }}-${{ hashFiles('ns/sync/Cargo.lock', 'ns/core/Cargo.lock') }}
+          restore-keys: release-sync-${{ runner.os }}-
 
       - name: Install bun
         # SHA-pinned (= v2 as of 2026-06-29) — same secret-exposure reasoning.
@@ -155,20 +155,20 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: \
             -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-      - name: Build Pro app (universal)
+      - name: Build Sync app (universal)
         env:
           NODESPACE_ROOT: ${{ github.workspace }}/ns
-          PRO_SCHEMA: ${{ steps.cfg.outputs.schema }}
-          PRO_COLLECTION: c0000000-0000-0000-0000-000000000001
+          SYNC_SCHEMA: ${{ steps.cfg.outputs.schema }}
+          SYNC_COLLECTION: c0000000-0000-0000-0000-000000000001
           BUILD_LABEL: ${{ steps.cfg.outputs.label }}
           UNIVERSAL: "1"
-        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-pro-dmg.sh"
+        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-sync-dmg.sh"
 
-      - name: Build Pro .pkg installer
+      - name: Build Sync .pkg installer
         env:
           NODESPACE_ROOT: ${{ github.workspace }}/ns
-          PRO_SCHEMA: ${{ steps.cfg.outputs.schema }}
-          PRO_COLLECTION: c0000000-0000-0000-0000-000000000001
+          SYNC_SCHEMA: ${{ steps.cfg.outputs.schema }}
+          SYNC_COLLECTION: c0000000-0000-0000-0000-000000000001
           BUILD_LABEL: ${{ steps.cfg.outputs.label }}
           UNIVERSAL: "1"
           # Signing is conditional in the script: with no APPLE_* identity it
@@ -178,7 +178,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-pro-pkg.sh"
+        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-sync-pkg.sh"
 
       - name: Upload installer artifacts (workflow_dispatch)
         # always() so a notarization failure still uploads the Developer-ID-signed
@@ -188,7 +188,7 @@ jobs:
         if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: NodeSpace-Pro-${{ steps.cfg.outputs.label }}
+          name: NodeSpace-Sync-${{ steps.cfg.outputs.label }}
           path: |
             ns/sync/target/pkg-output/*.pkg
             ns/NodeSpace-${{ steps.cfg.outputs.label }}.zip
@@ -206,8 +206,8 @@ jobs:
           gh release upload "${{ github.event.release.tag_name }}" "$PKG" "$ZIP" --clobber \
             --repo "${{ github.repository }}"
 
-  build-pro-msi-windows:
-    name: Build Pro .msi (Windows x64)
+  build-sync-msi-windows:
+    name: Build Sync .msi (Windows x64)
     # Disabled for now: the Windows build is broken (core#1452 —
     # tokio::net::UnixListener unresolved on Windows) and was failing the whole
     # release run, which blocked shipping the fully-working macOS .pkg. macOS is
@@ -258,8 +258,8 @@ jobs:
             ~/.cargo/git
             ns/sync/target
             ns/core/target
-          key: release-pro-win-${{ runner.os }}-${{ hashFiles('ns/sync/Cargo.lock', 'ns/core/Cargo.lock') }}
-          restore-keys: release-pro-win-${{ runner.os }}-
+          key: release-sync-win-${{ runner.os }}-${{ hashFiles('ns/sync/Cargo.lock', 'ns/core/Cargo.lock') }}
+          restore-keys: release-sync-win-${{ runner.os }}-
 
       - name: Install bun
         # SHA-pinned (= v2 as of 2026-06-29).
@@ -300,16 +300,16 @@ jobs:
           TRIPLE=x86_64-pc-windows-msvc
           BIN_DIR="ns/core/packages/desktop-app/src-tauri/binaries"
           mkdir -p "$BIN_DIR"
-          # Pro daemon (sync) + community daemon + CLI stub (core) — all three
+          # Sync daemon + community daemon + CLI stub (core) — all three
           # satisfy tauri.pro.conf.json externalBin for this triple. The CLI is a
           # stub on Windows until Named-Pipe transport lands (nodespace-core#1452).
-          ( cd ns/sync && cargo build --release -p nodespaced-pro --bin nodespaced-pro --target "$TRIPLE" )
-          cp "ns/sync/target/$TRIPLE/release/nodespaced-pro.exe" "$BIN_DIR/nodespaced-pro-$TRIPLE.exe"
+          ( cd ns/sync && cargo build --release -p nodespaced-sync --bin nodespaced-sync --target "$TRIPLE" )
+          cp "ns/sync/target/$TRIPLE/release/nodespaced-sync.exe" "$BIN_DIR/nodespaced-sync-$TRIPLE.exe"
           ( cd ns/core && cargo build --release -p nodespace-daemon -p nodespace-cli --target "$TRIPLE" )
           cp "ns/core/target/$TRIPLE/release/nodespaced.exe" "$BIN_DIR/nodespaced-$TRIPLE.exe"
           cp "ns/core/target/$TRIPLE/release/nodespace.exe"  "$BIN_DIR/nodespace-$TRIPLE.exe"
 
-      - name: Build Pro app (.msi + .exe)
+      - name: Build Sync app (.msi + .exe)
         shell: bash
         env:
           NODESPACE_PRO_SUPABASE_URL: https://vorydxpabgkmikbhwdse.supabase.co
@@ -332,7 +332,7 @@ jobs:
           shopt -s nullglob
           for f in "$BUNDLE"/msi/*.msi "$BUNDLE"/nsis/*.exe; do
             ext="${f##*.}"
-            cp "$f" "$OUT/NodeSpace-Pro_${LABEL}_x64.${ext}"
+            cp "$f" "$OUT/NodeSpace-Sync_${LABEL}_x64.${ext}"
           done
           ls -la "$OUT"
           [ -n "$(ls -A "$OUT" 2>/dev/null)" ] || { echo "::error::no Windows installers produced"; exit 1; }
@@ -341,7 +341,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: NodeSpace-Pro-${{ steps.cfg.outputs.label }}-windows
+          name: NodeSpace-Sync-${{ steps.cfg.outputs.label }}-windows
           path: ns/out/*
           if-no-files-found: error
           retention-days: 7
@@ -358,7 +358,7 @@ jobs:
   notify-failure:
     name: Notify on release-build failure
     runs-on: ubuntu-22.04
-    needs: [build-pro-pkg-macos]
+    needs: [build-sync-pkg-macos]
     if: failure()
     steps:
       - name: Post a GitHub issue on failure
@@ -368,6 +368,6 @@ jobs:
           RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           TAG="${{ github.event.release.tag_name || github.ref_name }}"
           gh issue create --repo "${{ github.repository }}" \
-            --title "Pro release build failed: ${TAG}" \
-            --body "Pro installer build failed. Tag/ref: ${TAG}. Run: ${RUN_URL}. Triggered by: ${{ github.event_name }}." \
+            --title "Sync release build failed: ${TAG}" \
+            --body "Sync installer build failed. Tag/ref: ${TAG}. Run: ${RUN_URL}. Triggered by: ${{ github.event_name }}." \
             --label "foundation"

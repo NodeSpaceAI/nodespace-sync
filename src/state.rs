@@ -434,7 +434,7 @@ impl SyncStateManager {
 
     /// Full snapshot of every recorded edge-id → endpoints mapping, for
     /// seeding an in-memory cache (see `EdgeCache::persistent` in
-    /// `nodespaced-pro`).
+    /// `nodespaced-sync`).
     pub fn edge_endpoints_snapshot(&self) -> HashMap<String, (String, String)> {
         self.edge_endpoints.clone()
     }

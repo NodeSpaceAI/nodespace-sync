@@ -81,7 +81,7 @@ where
     /// token from this receiver for both realtime (`with_token_source` → leave+
     /// re-join on each change) and push, and does **not** create its own bus or
     /// spawn the in-service refresh loop — the caller's auth owner publishes
-    /// rotations. This is how the Pro daemon keeps a session alive until logout
+    /// rotations. This is how the Sync daemon keeps a session alive until logout
     /// without two owners racing the rotating refresh token. `None` keeps
     /// the original behavior: an internal bus seeded from `realtime.jwt`, refreshed
     /// in-service from `session` if it carries a refresh token.
@@ -184,7 +184,7 @@ where
 
         // Shared token bus: pull and push both read the current access token from
         // it, so they are always one identity and a refresh rotates both at once.
-        // Either the CALLER drives the bus (the Pro daemon owns refresh) or
+        // Either the CALLER drives the bus (the Sync daemon owns refresh) or
         // we own an internal one seeded from the seed JWT and refreshed in-service
         // from `session`. When the caller drives it, no in-service refresh runs.
         let (token_rx, internal_token_tx) = match external_token_rx {

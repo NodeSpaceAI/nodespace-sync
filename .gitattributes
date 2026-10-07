@@ -1,4 +1,4 @@
-# reference/ is a verbatim copy of core's Pro code kept for the Pro rebuild
+# reference/ is a verbatim copy of core's former sync code kept for the sync rebuild
 # (ADR-081 step 1). Mark it vendored so it stays out of language statistics and
 # code-search ranking; it is not part of any build.
 reference/** linguist-vendored

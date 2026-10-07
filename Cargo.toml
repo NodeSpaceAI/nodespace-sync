@@ -1,7 +1,7 @@
 [workspace]
-members = ["nodespaced-pro"]
+members = ["nodespaced-sync"]
 # `nodespace-sync` itself is the workspace root package below.
-# `reference/` holds a verbatim, non-building copy of core's Pro code (ADR-081
+# `reference/` holds a verbatim, non-building copy of core's former sync code (ADR-081
 # step 1), including a copied crate manifest. It is never a workspace member.
 exclude = ["reference"]
 
@@ -12,7 +12,7 @@ edition = "2021"
 description = "NodeSpace cloud sync service — bridges the local NodeSpace database with Supabase Cloud"
 publish = false
 
-# Pro binary is `nodespaced-pro` per ADR-031 — a daemon binary
+# Sync binary is `nodespaced-sync` per ADR-031 — a daemon binary
 # composing `nodespace-daemon` (upstream) with `CloudSyncService`.
 
 [features]

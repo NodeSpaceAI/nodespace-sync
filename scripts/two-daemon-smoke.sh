@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Two-daemon propagation smoke on Supabase (M3, headless precursor to the
-# two-window UI demo). Launches two real `nodespaced-pro` daemons — two devices of
+# two-window UI demo). Launches two real `nodespaced-sync` daemons — two devices of
 # the same Supabase user sharing the collection — and asserts an edit on A
 # round-trips to B through Supabase (Realtime + PostgREST).
 #
 # Auth is headless: mint an owner JWT via the admin generate_link -> verify flow
-# and inject it with NODESPACED_PRO_ACCESS_TOKEN (no password needed). Secrets stay
+# and inject it with NODESPACED_SYNC_ACCESS_TOKEN (no password needed). Secrets stay
 # in shell vars; only progress + the smoke PASS/FAIL print.
 #
 #   bash scripts/two-daemon-smoke.sh
@@ -14,7 +14,7 @@ set -uo pipefail
 SYNC=/Users/mayanktomar/nodespace/sync
 REF=vorydxpabgkmikbhwdse; URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-BIN="$SYNC/target/debug/nodespaced-pro"
+BIN="$SYNC/target/debug/nodespaced-sync"
 SMOKE="$SYNC/target/debug/examples/propagation_smoke"
 
 cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a
@@ -30,15 +30,15 @@ JWT=$(curl -s -X POST "$URL/auth/v1/verify" -H "apikey: $ANON" -H "Content-Type:
 echo "✓ minted owner JWT"
 
 # --- launch two daemons (two devices, same user, shared collection) ---
-rm -rf /tmp/nspro-a /tmp/nspro-b /tmp/daemon-a.log /tmp/daemon-b.log
-export NODESPACED_PRO_SUPABASE_URL="$URL" NODESPACED_PRO_ANON_KEY="$ANON" \
-       NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLL" \
-       NODESPACED_PRO_ACCESS_TOKEN="$JWT" RUST_LOG=warn
+rm -rf /tmp/nssync-a /tmp/nssync-b /tmp/daemon-a.log /tmp/daemon-b.log
+export NODESPACED_SYNC_SUPABASE_URL="$URL" NODESPACED_SYNC_ANON_KEY="$ANON" \
+       NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLL" \
+       NODESPACED_SYNC_ACCESS_TOKEN="$JWT" RUST_LOG=warn
 
-NODESPACED_ADDR='[::1]:50071' NODESPACED_DB_PATH=/tmp/nspro-a/db \
+NODESPACED_ADDR='[::1]:50071' NODESPACED_DB_PATH=/tmp/nssync-a/db \
   "$BIN" --user-id smoke-a --auto-signin >/tmp/daemon-a.log 2>&1 &
 PID_A=$!
-NODESPACED_ADDR='[::1]:50072' NODESPACED_DB_PATH=/tmp/nspro-b/db \
+NODESPACED_ADDR='[::1]:50072' NODESPACED_DB_PATH=/tmp/nssync-b/db \
   "$BIN" --user-id smoke-b --auto-signin >/tmp/daemon-b.log 2>&1 &
 PID_B=$!
 echo "✓ launched daemons A($PID_A) B($PID_B); waiting to bind..."

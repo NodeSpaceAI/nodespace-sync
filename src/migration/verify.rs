@@ -1,4 +1,4 @@
-//! Post-push verification for the Core→Pro migration (T16).
+//! Post-push verification for the Core→Sync migration (T16).
 //!
 //! The old verifier confirmed every local row carried the right `access_tags`.
 //! Under ADR-036 there is no stamping — the migration pushes nodes to cloud — so

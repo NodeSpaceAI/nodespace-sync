@@ -12,7 +12,7 @@
 //! - **push** ([`strip_for_push`]): drop localOnly properties before a node's row
 //!   is serialized for the cloud, so they never leave the device. Called from the
 //!   single shared row builder ([`crate::migration::push::node_row`]), which backs
-//!   the live push, the connect-heal sweep, and the Core→Pro migration alike.
+//!   the live push, the connect-heal sweep, and the Core→Sync migration alike.
 //! - **pull** ([`reconcile_for_pull`]): drop any localOnly property that arrives
 //!   from the cloud (a peer that pushed it anyway cannot inject a machine-bound
 //!   value), and carry the LOCAL node's own localOnly values forward so a pull of

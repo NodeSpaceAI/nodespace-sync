@@ -1,11 +1,11 @@
 #!/usr/bin/env bun
 /**
- * NodeSpace Pro — bump the pinned nodespace-core git revision.
+ * NodeSpace Sync — bump the pinned nodespace-core git revision.
  *
  * The sync crate depends on nodespace-core (and its sibling crates
  * nodespace-daemon / nodespace-agent / nodespace-nlp-engine) by an EXACT git
  * revision, pinned in five places across two manifests: Cargo.toml and
- * nodespaced-pro/Cargo.toml. Bumping them by hand is an error-prone find-and-
+ * nodespaced-sync/Cargo.toml. Bumping them by hand is an error-prone find-and-
  * replace ritual — miss one line and the workspace silently builds two copies of
  * core at different revisions. This script advances all five pins atomically and
  * refreshes the (tracked) lockfile so the transitive graph is captured.
@@ -28,7 +28,7 @@ const CORE_GIT = 'https://github.com/NodeSpaceAI/nodespace-core.git';
 const REPO_ROOT = dirname(import.meta.dir);
 const MANIFESTS = [
   join(REPO_ROOT, 'Cargo.toml'),
-  join(REPO_ROOT, 'nodespaced-pro', 'Cargo.toml'),
+  join(REPO_ROOT, 'nodespaced-sync', 'Cargo.toml'),
 ];
 
 const args = process.argv.slice(2);

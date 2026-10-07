@@ -22,7 +22,7 @@
 
 ## Project Overview
 
-NodeSpace Sync is a **private Rust crate** that implements the cloud sync service for NodeSpace Pro. It is part of an open-core model where `nodespace-core` (public, FSL) provides the full local-first desktop app, and this repo adds the proprietary sync layer.
+NodeSpace Sync is a **private Rust crate** that implements NodeSpace Sync, the cloud synchronization service for NodeSpace. It is part of an open-core model where `nodespace-core` (public, FSL) provides the full local-first desktop app, and this repo adds the proprietary sync layer.
 
 ### Architecture (ADR-031: Daemon-Client)
 
@@ -75,7 +75,7 @@ nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", re
 
 The HTTPS form works anonymously (no SSH auth needed in CI); pin an exact `rev` (not a
 moving tag) so builds are reproducible. The core crates are pinned in five places across two
-manifests — `Cargo.toml` and `nodespaced-pro/Cargo.toml` (`nodespace-core`,
+manifests — `Cargo.toml` and `nodespaced-sync/Cargo.toml` (`nodespace-core`,
 `nodespace-daemon`, `nodespace-agent`, `nodespace-nlp-engine`) — so never hand-edit the hash.
 
 **Bumping the core pin is a single command:**
@@ -163,10 +163,10 @@ This repo carries **only** a root `CLAUDE.md` and a root `README.md` for documen
 - ❌ No GitHub issue/ticket numbers in `CLAUDE.md`, `README.md`, or any code comment. Describe the thing directly; reference decisions by ADR number/title, not by ticket.
 - ✅ New architecture, specs, runbooks, and decisions go into `nodespace-docs` — add or edit a page there and link to it from here.
 - `.claude/` tooling (skills, commands, settings) is not documentation and stays in this repo.
-- `reference/core-pro/` is the one exception: a verbatim copy of core's Pro code, with its own
-  `README.md` and `INDEX.md`, kept for the Pro rebuild (ADR-081 step 1). It is not built, tested,
+- `reference/core-sync-origin/` is the one exception: a verbatim copy of core's former sync code, with its own
+  `README.md` and `INDEX.md`, kept for the sync rebuild (ADR-081 step 1). It is not built, tested,
   linted or formatted (the cargo workspace `exclude`s it and `bunfig.toml` keeps `bun test` out).
-  Do not edit or "fix" files in it; delete the directory once the Pro rebuild no longer needs it.
+  Do not edit or "fix" files in it; delete the directory once the sync rebuild no longer needs it.
 
 ## Development Standards
 
@@ -180,7 +180,7 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 - Use `Bun.$` / `Bun.spawn` for any shell-out from a tooling script.
 - A `.sh` file is acceptable **only** where shell is genuinely required — e.g. a
   signing/packaging pipeline that drives platform tools, or a check that must run without Bun
-  present. The release/packaging scripts (`build-pro-dmg.sh`, `build-pro-pkg.sh`) and the
+  present. The release/packaging scripts (`build-sync-dmg.sh`, `build-sync-pkg.sh`) and the
   device/demo/conflict check scripts stay as shell for that reason.
 - `package.json` carries no runtime JS dependencies — only dev-only tooling typings. Do not
   turn this into a JavaScript project.
@@ -474,11 +474,11 @@ nodespace-sync/
 │   ├── echo/                     # Echo prevention (origin tagging + version cache)
 │   ├── conflict/                 # Conflict detection and LWW resolution
 │   ├── reconnect/                # 5-phase reconnect flow
-│   ├── migration/                # Core → Pro migration (membership stamping)
+│   ├── migration/                # Core→Sync migration (membership stamping)
 │   └── state/                    # Sync state persistence (cursors, version maps)
 ├── tests/                        # Integration tests
 ├── scripts/                      # Bun/TypeScript tooling (test gate, core-rev bump, hooks)
-├── reference/core-pro/           # Verbatim copy of core's Pro code for the Pro rebuild; never built
+├── reference/core-sync-origin/           # Verbatim copy of core's former sync code for the sync rebuild; never built
 ├── .githooks/                    # Tracked git hooks — pre-push test gate
 ├── Cargo.toml                    # Dependencies (includes nodespace-core git dep)
 ├── CLAUDE.md                     # This file

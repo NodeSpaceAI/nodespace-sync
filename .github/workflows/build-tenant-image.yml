@@ -1,7 +1,7 @@
 # Build + publish a per-tenant NodeSpace app image to GHCR (#217).
 #
-# Automates the previously-manual `scripts/build-pro-dmg.sh` + hand `oras push`:
-# builds the UNIVERSAL Pro app for the chosen tenant and pushes it to
+# Automates the previously-manual `scripts/build-sync-dmg.sh` + hand `oras push`:
+# builds the UNIVERSAL Sync app for the chosen tenant and pushes it to
 # `ghcr.io/nodespaceai/nodespace-app:<tenant>`. The existing
 # `Install-NodeSpace-<tenant>.command` installers pull `:<tenant>` by tag, so a
 # same-tag re-push auto-updates installs — no installer change needed.
@@ -106,15 +106,15 @@ jobs:
           printf 'SUPABASE_ACCESS_TOKEN=%s\n' '${{ secrets.SUPABASE_ACCESS_TOKEN }}' \
             > "$GITHUB_WORKSPACE/ns/.env"
 
-      - name: Build universal Pro app for the tenant
+      - name: Build universal Sync app for the tenant
         env:
           NODESPACE_ROOT: ${{ github.workspace }}/ns
-          PRO_SCHEMA: ${{ steps.cfg.outputs.schema }}
+          SYNC_SCHEMA: ${{ steps.cfg.outputs.schema }}
           # Each tenant schema seeds its own default collection under this same id.
-          PRO_COLLECTION: c0000000-0000-0000-0000-000000000001
+          SYNC_COLLECTION: c0000000-0000-0000-0000-000000000001
           BUILD_LABEL: ${{ steps.cfg.outputs.label }}
           UNIVERSAL: "1"
-        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-pro-dmg.sh"
+        run: bash "$GITHUB_WORKSPACE/ns/sync/scripts/build-sync-dmg.sh"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
