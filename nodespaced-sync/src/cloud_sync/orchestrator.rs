@@ -104,11 +104,11 @@ pub fn spawn_orchestrator(
     // exclusion that burst fills the push consumer's bounded buffer and evicts
     // concurrent local writes (`Lagged`). The excluded-origin config is a shared
     // `Arc<RwLock<_>>` behind every clone of the service, so setting it through
-    // this clone takes effect for the channel `node_service.subscribe_for_push()`
+    // this clone takes effect for the channel `node_service.subscribe_to_events_excluding_origin()`
     // reads from below.
     {
         let mut origin_config = (*node_service).clone();
-        origin_config.set_push_excluded_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
+        origin_config.set_excluded_event_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
     }
 
     let echo = Arc::new(EchoGuard::new());
@@ -321,7 +321,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // cold-pull re-apply flood (all tagged `sync-service`) never occupies its
         // buffer and evicts concurrent local writes. The excluded origin is
         // configured on this service in `spawn_orchestrator`.
-        let domain_events = node_service.subscribe_for_push();
+        let domain_events = node_service.subscribe_to_events_excluding_origin();
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
         // The pre-connect window is a pull gap like any other, so open one before the
         // sync service exists.
@@ -389,7 +389,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // they are the minimum identity surface membership RPCs need
         // (accept_invite 403s without a bound identity), not user graph
         // content. Recorded on the consent-bypass issue.
-        let sync_enabled_seed = match node_service.get_sync_enabled().await {
+        let sync_enabled_seed = match crate::sync_settings::get_sync_enabled(&node_service).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "orchestrator: reading sync_enabled failed — gating live push until EnableSync");
@@ -410,7 +410,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // swallowed with the gate still closed. One authoritative
                 // re-read makes the gate current with everything before this
                 // point; from here on, bumps drive it.
-                let enabled = node_service.get_sync_enabled().await.unwrap_or(false);
+                let enabled = crate::sync_settings::get_sync_enabled(&node_service)
+                    .await
+                    .unwrap_or(false);
                 let _ = push_gate_tx.send(enabled);
                 loop {
                     tokio::select! {
@@ -420,7 +422,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                                 return;
                             }
                             let enabled =
-                                node_service.get_sync_enabled().await.unwrap_or(false);
+                                crate::sync_settings::get_sync_enabled(&node_service).await.unwrap_or(false);
                             let _ = push_gate_tx.send(enabled);
                         }
                     }
@@ -589,7 +591,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // session is authenticated and the identity is bound, and here — not per
         // sign-in path — because every path (PKCE, auto-signin, resume) spawns this
         // orchestrator. Sign-out reverts it to "local" (see `do_sign_out`).
-        if let Err(e) = node_service.set_auth_status("connected").await {
+        if let Err(e) = crate::sync_settings::set_auth_status(&node_service, "connected").await {
             warn!(error = %e, "orchestrator: reflecting auth_status=connected failed");
         }
 
@@ -1193,9 +1195,7 @@ impl PushSweepContext {
         // the session exists but consent does not — refuse the full-graph sweep rather
         // than route a fresh install's entire graph into the shared public tenant
         // (ADR-037 open RLS).
-        if !self
-            .node_service
-            .get_sync_enabled()
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
             .await
             .map_err(|e| anyhow!(e.to_string()))?
         {
@@ -1926,9 +1926,7 @@ impl PushSweepContext {
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         // Same consent gate as the node sweep — never upload this graph unopted-in.
-        if !self
-            .node_service
-            .get_sync_enabled()
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
             .await
             .map_err(|e| anyhow!(e.to_string()))?
         {
@@ -1938,7 +1936,7 @@ impl PushSweepContext {
         let edges = self
             .node_service
             .store()
-            .get_multi_membership_edges()
+            .member_of_edges(2, &["person"])
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
 
@@ -2499,7 +2497,9 @@ mod tests {
         );
 
         // Opt in → the sweep now reaches the cloud (the stand-in accepts the connection).
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
         for _ in 0..100 {
             if connected.load(Ordering::SeqCst) {
@@ -2645,7 +2645,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let id = ns
             .create_node(Node::new(
                 "text".into(),
@@ -3097,7 +3099,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         // This device still believes the node sits under the parent it synced it at;
         // the peer has since moved it, which never touched the cloud `nodes` row.
@@ -3214,7 +3218,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         // The cloud still holds the parent this device synced the node under; this
         // device moved it and edited it while offline, and no peer touched it.
@@ -3372,7 +3378,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let cloud_parent = ns
             .create_node(text("the parent the cloud holds"))
@@ -3548,7 +3556,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let cloud_parent = ns
             .create_node(text("the parent the cloud holds"))
@@ -3707,12 +3717,17 @@ mod tests {
             "pass 2: push_children_edges retires the stale edge using its own \
              parent_edges evidence: {requests2:?}"
         );
-        // Exactly one DELETE this pass — there is no SECOND, redundant delete
-        // attempt from `repush_parent_move` re-running, which the old "a later
-        // pass retries the delete" framing would have implied.
+        // Exactly one DELETE of the stale edge this pass — there is no SECOND,
+        // redundant delete attempt from `repush_parent_move` re-running, which the
+        // old "a later pass retries the delete" framing would have implied. Counted
+        // per edge: the store now seeds the core schema nodes at construction, so
+        // the sweep also pushes those, and their edge traffic is not this test's
+        // concern.
         let delete_count = requests2
             .iter()
-            .filter(|(method, _, _)| method == "DELETE")
+            .filter(|(method, path, _)| {
+                method == "DELETE" && path.contains(&format!("id=eq.{stale_edge}"))
+            })
             .count();
         assert_eq!(
             delete_count, 1,
@@ -3757,7 +3772,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         // Synced state before B goes offline: X lives under P1.
@@ -3886,7 +3903,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         // Synced state before B goes offline: X lives under P1, P2 is unrelated.
@@ -4045,7 +4064,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns.create_node(text("P1")).await.unwrap();
@@ -4173,7 +4194,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns
@@ -4315,7 +4338,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns.create_node(text("P1")).await.unwrap();
@@ -4513,7 +4538,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let old_parent = ns
             .create_node(text("parent the cloud still knows"))
@@ -4718,7 +4745,9 @@ mod tests {
         );
 
         // Enabled: the sweep enumerates the multi-membership edges and pushes them.
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         ctx.push_unsynced_memberships_once("jwt", &cancel)
             .await
             .unwrap();
@@ -4805,7 +4834,9 @@ mod tests {
 
         // Opt in, then kick: the sweep should now reach the stand-in cloud without
         // waiting for a new local create or the debounce window.
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
         for _ in 0..200 {
             if connected.load(Ordering::SeqCst) {
@@ -5082,5 +5113,72 @@ mod tests {
             !svc_cancel.is_cancelled(),
             "no sign-out fired — svc_cancel must stay untouched"
         );
+    }
+
+    /// The push sweep uploads the ordinary nodes of a bound, consented database and
+    /// nothing of the settings node or its `has_role` edge: no request names either,
+    /// whatever its state. The control is that the sweep did push the other nodes.
+    #[tokio::test]
+    async fn the_push_sweep_never_uploads_the_settings_node_or_its_edge() {
+        use nodespace_core::{Node, SqliteStore};
+        use nodespace_sync::device_local::SETTINGS_NODE_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = Arc::new(
+            NodeService::new_with_extensions(
+                &mut store,
+                crate::sync_settings::daemon_extensions().data(),
+            )
+            .await
+            .unwrap(),
+        );
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_test", "collection-a")
+            .await
+            .unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let ordinary = ns
+            .create_node(Node::new(
+                "text".into(),
+                "an ordinary node".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let owner = ns.get_local_person().await.unwrap().expect("an owner").id;
+
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (204, String::new())
+            }
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(_, _, body)| body.contains(&ordinary)),
+            "the sweep pushed the ordinary node: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(_, _, body)| body.contains(&owner)),
+            "the sweep pushed the owner's person node: {requests:?}"
+        );
+        for (method, path, body) in &requests {
+            assert!(
+                !path.contains(SETTINGS_NODE_ID)
+                    && !body.contains(SETTINGS_NODE_ID)
+                    && !body.contains("has_role"),
+                "a request named the settings node or its edge: {method} {path} {body}"
+            );
+        }
     }
 }

@@ -12,7 +12,6 @@ use std::collections::HashSet;
 
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
-use nodespace_core::models::AI_CHAT_NODE_TYPE;
 use nodespace_core::{Node, NodeService};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
@@ -31,10 +30,12 @@ use crate::push::PUSH_CONCURRENCY;
 /// is migratable: date pages (`YYYY-MM-DD`), core-schema slugs (`ai-chat`), and
 /// UUIDs all round-trip natively. The old UUID-only gate stranded every date
 /// page's daily notes on Core→Sync upgrade — exactly the content makes
-/// representable in cloud — so it's removed. An empty id is the only non-pushable
-/// case (the cloud PK is `NOT NULL` and the daemon always supplies the real id).
+/// representable in cloud — so it's removed. An empty id is non-pushable (the
+/// cloud PK is `NOT NULL` and the daemon always supplies the real id), and so is
+/// the settings singleton: it is per-device state and never leaves the device
+/// (ADR-083 §2; see [`crate::device_local`]).
 pub fn is_migratable_id(id: &str) -> bool {
-    !id.is_empty()
+    !id.is_empty() && !crate::device_local::is_settings_node(id)
 }
 
 /// The cloud `nodes` row for a local node — identical shape to the live push
@@ -113,6 +114,15 @@ pub async fn push_node(
     }
 }
 
+/// The concrete AI-chat node types. `ai-chat` itself is an abstract base that is
+/// never instantiated; a chat is an `ai-chat-native` or an `ai-chat-pty` node.
+const AI_CHAT_TYPES: [&str; 2] = ["ai-chat-native", "ai-chat-pty"];
+
+/// Is `node_type` a concrete AI-chat type?
+fn is_ai_chat_type(node_type: &str) -> bool {
+    AI_CHAT_TYPES.contains(&node_type)
+}
+
 /// Did [`push_node`] fail because the cloud refused to commit an `ai-chat` that
 /// is not classified into a restricted collection?
 ///
@@ -128,7 +138,7 @@ pub async fn push_node(
 /// trigger's; a different one is still reported as a refused (not migrated)
 /// chat, never silently dropped.
 pub fn is_unclassified_ai_chat_rejection(node: &Node, err: &anyhow::Error) -> bool {
-    node.node_type == AI_CHAT_NODE_TYPE && err.downcast_ref::<CheckViolation>().is_some()
+    is_ai_chat_type(&node.node_type) && err.downcast_ref::<CheckViolation>().is_some()
 }
 
 /// Push the `has_child` edges from `parent_id` to each of its local children,
@@ -577,8 +587,46 @@ mod tests {
         // the daily-notes backfill gap is closed.
         assert!(is_migratable_id("ai-chat"));
         assert!(is_migratable_id("2026-06-05"));
-        // Only an empty id is non-pushable (cloud PK is NOT NULL).
+        // An empty id is non-pushable (cloud PK is NOT NULL).
         assert!(!is_migratable_id(""));
+        assert!(
+            !is_migratable_id(crate::device_local::SETTINGS_NODE_ID),
+            "the settings node stays on the device"
+        );
+    }
+
+    /// The classification rejection is recognised on both concrete chat types
+    /// (`ai-chat` itself is abstract and never stored) and only on a typed
+    /// check violation.
+    #[test]
+    fn unclassified_rejection_matches_the_concrete_chat_types() {
+        use crate::push::postgrest::CheckViolation;
+        use serde_json::json;
+
+        let violation = || {
+            anyhow::Error::new(CheckViolation {
+                status: 400,
+                body: "ai-chat node must be a member_of a restricted collection".to_string(),
+            })
+        };
+        let node = |node_type: &str| Node::new(node_type.to_string(), String::new(), json!({}));
+
+        assert!(is_unclassified_ai_chat_rejection(
+            &node("ai-chat-native"),
+            &violation()
+        ));
+        assert!(is_unclassified_ai_chat_rejection(
+            &node("ai-chat-pty"),
+            &violation()
+        ));
+        assert!(!is_unclassified_ai_chat_rejection(
+            &node("text"),
+            &violation()
+        ));
+        assert!(!is_unclassified_ai_chat_rejection(
+            &node("ai-chat-native"),
+            &anyhow::anyhow!("a transport error")
+        ));
     }
 
     /// Scripted PostgREST stand-in that delays every response by `delay` —

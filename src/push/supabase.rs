@@ -229,6 +229,31 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
     }
 }
 
+/// Does this domain event concern the settings node or its `has_role` edge?
+/// Those never leave the device (ADR-083 §2), so no push handler sees them.
+fn touches_device_local_state(event: &DomainEvent) -> bool {
+    use crate::device_local::{is_device_local_edge, is_settings_node};
+    match event {
+        DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
+            is_settings_node(strip_thing(node_id))
+        }
+        DomainEvent::NodeDeleted { id, .. } => is_settings_node(strip_thing(id)),
+        DomainEvent::RelationshipCreated { relationship }
+        | DomainEvent::RelationshipUpdated { relationship } => is_device_local_edge(
+            strip_thing(&relationship.from_id),
+            strip_thing(&relationship.to_id),
+            &relationship.relationship_type,
+        ),
+        DomainEvent::RelationshipDeleted {
+            from_id,
+            to_id,
+            relationship_type,
+            ..
+        } => is_device_local_edge(strip_thing(from_id), strip_thing(to_id), relationship_type),
+        DomainEvent::BackgroundImportFailed { .. } => false,
+    }
+}
+
 /// Core normalises node ids to the SurrealDB Thing form `node:<uuid>`; the cloud
 /// `relationships` columns are bare `UUID`. Strip the table prefix.
 fn strip_thing(thing: &str) -> &str {
@@ -964,6 +989,11 @@ where
     }
 
     async fn handle_event(&self, envelope: EventEnvelope) -> Result<()> {
+        // The settings node and its `has_role` edge stay on the device (ADR-083 §2).
+        if touches_device_local_state(&envelope.event) {
+            debug!("supabase push skip: the settings node and its edges stay on the device");
+            return Ok(());
+        }
         let source = envelope.metadata.source_client_id.clone();
         match envelope.event {
             DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
@@ -1901,6 +1931,165 @@ mod tests {
         assert!(
             connected.load(Ordering::SeqCst),
             "after EnableSync the live consumer pushes again"
+        );
+
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    fn env_of(event: DomainEvent) -> EventEnvelope {
+        use nodespace_core::EventMetadata;
+        EventEnvelope {
+            event,
+            metadata: EventMetadata {
+                source_client_id: None,
+                playbook_context: None,
+            },
+        }
+    }
+
+    /// Every kind of domain event on the settings node or its `has_role` edge is
+    /// device-local; the same kinds on ordinary nodes and edges are not.
+    #[test]
+    fn device_local_events_are_recognised() {
+        use crate::device_local::SETTINGS_NODE_ID;
+        let settings = SETTINGS_NODE_ID;
+        let created = |id: &str| DomainEvent::NodeCreated {
+            node_id: id.into(),
+            node_type: "text".into(),
+        };
+        let deleted = |id: &str| DomainEvent::NodeDeleted {
+            id: id.into(),
+            node_type: "text".into(),
+        };
+        let rel_deleted = |from: &str, to: &str, ty: &str| DomainEvent::RelationshipDeleted {
+            id: "r".into(),
+            from_id: from.into(),
+            to_id: to.into(),
+            relationship_type: ty.into(),
+        };
+
+        assert!(touches_device_local_state(&created(settings)));
+        assert!(touches_device_local_state(&created(&format!(
+            "node:{settings}"
+        ))));
+        assert!(touches_device_local_state(&DomainEvent::NodeUpdated {
+            node_id: settings.into(),
+            node_type: "text".into(),
+            node: nodespace_core::Node::new("text".into(), String::new(), json!({})),
+            changed_properties: Vec::new(),
+        }));
+        assert!(touches_device_local_state(&deleted(settings)));
+        assert!(touches_device_local_state(
+            &DomainEvent::RelationshipCreated {
+                relationship: rel("r", "person-1", settings, "has_role"),
+            }
+        ));
+        assert!(touches_device_local_state(&rel_deleted(
+            "person-1", settings, "has_role"
+        )));
+        assert!(touches_device_local_state(
+            &DomainEvent::RelationshipUpdated {
+                relationship: rel("r", "person-1", "c1", "has_role"),
+            }
+        ));
+        assert!(touches_device_local_state(&rel_deleted(
+            settings,
+            "c1",
+            "member_of"
+        )));
+
+        assert!(!touches_device_local_state(&created("n1")));
+        assert!(!touches_device_local_state(&deleted("n1")));
+        assert!(!touches_device_local_state(
+            &DomainEvent::RelationshipCreated {
+                relationship: rel("r", "p1", "c1", "has_child"),
+            }
+        ));
+        assert!(!touches_device_local_state(&rel_deleted(
+            "p1",
+            "c1",
+            "member_of"
+        )));
+    }
+
+    /// The live consumer publishes nothing for the settings node or its edges, even
+    /// with sync consented, and still publishes the next ordinary event: the
+    /// silence is the exclusion's, not a stalled consumer's.
+    #[tokio::test]
+    async fn the_live_consumer_never_pushes_the_settings_node_or_its_edges() {
+        use crate::device_local::SETTINGS_NODE_ID;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let (event_tx, event_rx) = broadcast::channel::<EventEnvelope>(16);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(
+                format!("http://{addr}"),
+                "anon",
+                "tenant_test",
+            ),
+            Arc::new(EchoGuard::new()),
+        );
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: event_rx,
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
+            writer,
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: gate_fetch as fn(String) -> GateFut,
+            cancel: cancel.clone(),
+            sync_state: None,
+        });
+        let handle = tokio::spawn(consumer.run());
+
+        event_tx.send(env_upsert(SETTINGS_NODE_ID)).unwrap();
+        event_tx.send(env_delete(SETTINGS_NODE_ID)).unwrap();
+        event_tx
+            .send(env_of(DomainEvent::RelationshipCreated {
+                relationship: rel("r1", "person-1", SETTINGS_NODE_ID, "has_role"),
+            }))
+            .unwrap();
+        event_tx
+            .send(env_of(DomainEvent::RelationshipDeleted {
+                id: "r1".into(),
+                from_id: "person-1".into(),
+                to_id: SETTINGS_NODE_ID.into(),
+                relationship_type: "has_role".into(),
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            0,
+            "no bytes leave the device for the settings node or its edges"
+        );
+
+        event_tx.send(env_upsert("n-ordinary")).unwrap();
+        for _ in 0..200 {
+            if connections.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            connections.load(Ordering::SeqCst) > 0,
+            "an ordinary node is still pushed"
         );
 
         cancel.cancel();

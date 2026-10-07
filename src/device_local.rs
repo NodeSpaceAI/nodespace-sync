@@ -1,0 +1,48 @@
+//! The settings node and its edges stay on the device (ADR-083 §2).
+//!
+//! The `database-settings` singleton holds per-device state: the Sync
+//! subtype's `sync_enabled`, `auth_status` and bound tenant live on it, and the
+//! owner `has_role` edge from the local person points at it. None of it may
+//! reach the cloud, and nothing the cloud sends may overwrite it or delete it.
+//! Every push and pull path asks this module, so the rule has one definition.
+
+/// The fixed id of the settings singleton every database seeds. It differs from
+/// the id of the `database-settings` schema.
+pub const SETTINGS_NODE_ID: &str = "database-settings-singleton";
+
+/// The relationship type of the owner edge from the local person to the
+/// settings singleton.
+pub const HAS_ROLE: &str = "has_role";
+
+/// Is `id` the settings singleton?
+pub fn is_settings_node(id: &str) -> bool {
+    id == SETTINGS_NODE_ID
+}
+
+/// Does an edge belong on the device only? True for a `has_role` edge, and for
+/// any edge with the settings singleton at either end.
+pub fn is_device_local_edge(from_id: &str, to_id: &str, relationship_type: &str) -> bool {
+    relationship_type == HAS_ROLE || is_settings_node(from_id) || is_settings_node(to_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_singleton_is_the_settings_node() {
+        assert!(is_settings_node("database-settings-singleton"));
+        assert!(!is_settings_node("database-settings"));
+        assert!(!is_settings_node(""));
+        assert!(!is_settings_node("c0000000-0000-0000-0000-000000000001"));
+    }
+
+    #[test]
+    fn an_edge_is_device_local_by_type_or_by_endpoint() {
+        assert!(is_device_local_edge("p1", "c1", "has_role"));
+        assert!(is_device_local_edge("p1", SETTINGS_NODE_ID, "has_child"));
+        assert!(is_device_local_edge(SETTINGS_NODE_ID, "c1", "member_of"));
+        assert!(!is_device_local_edge("p1", "c1", "has_child"));
+        assert!(!is_device_local_edge("p1", "c1", "member_of"));
+    }
+}

@@ -40,7 +40,7 @@ fn local_only_fields() -> &'static HashMap<String, HashSet<String>> {
                 .map(|f| f.name.clone())
                 .collect();
             if !names.is_empty() {
-                m.insert(schema.id.clone(), names);
+                m.insert(schema.envelope.id.clone(), names);
             }
         }
         m
@@ -113,31 +113,27 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // ai-chat is the current localOnly-bearing type: capture:session_id +
-    // capture:transcript are localOnly; capture:summary is not.
+    // ai-chat-pty is a localOnly-bearing type: session_id + transcript are
+    // localOnly; the other keys used below are not.
 
     #[test]
     fn push_strips_localonly_keeps_synced() {
         let mut props = json!({
-            "capture:session_id": "sess-abc",
-            "capture:transcript": "raw scrollback",
-            "capture:summary": "a summary",
+            "session_id": "sess-abc",
+            "transcript": "raw scrollback",
+            "summary": "a summary",
             "provider": "native",
         });
-        strip_for_push("ai-chat", &mut props);
+        strip_for_push("ai-chat-pty", &mut props);
         assert!(
-            props.get("capture:session_id").is_none(),
+            props.get("session_id").is_none(),
             "session_id must be stripped"
         );
         assert!(
-            props.get("capture:transcript").is_none(),
+            props.get("transcript").is_none(),
             "transcript must be stripped"
         );
-        assert_eq!(
-            props["capture:summary"],
-            json!("a summary"),
-            "summary must survive"
-        );
+        assert_eq!(props["summary"], json!("a summary"), "summary must survive");
         assert_eq!(
             props["provider"],
             json!("native"),
@@ -157,15 +153,15 @@ mod tests {
     fn pull_drops_foreign_localonly() {
         // A peer pushed a localOnly value anyway; a fresh local node has none.
         let mut incoming = json!({
-            "capture:transcript": "someone else's transcript",
-            "capture:summary": "shared summary",
+            "transcript": "someone else's transcript",
+            "summary": "shared summary",
         });
-        reconcile_for_pull("ai-chat", &mut incoming, None);
+        reconcile_for_pull("ai-chat-pty", &mut incoming, None);
         assert!(
-            incoming.get("capture:transcript").is_none(),
+            incoming.get("transcript").is_none(),
             "foreign localOnly dropped"
         );
-        assert_eq!(incoming["capture:summary"], json!("shared summary"));
+        assert_eq!(incoming["summary"], json!("shared summary"));
     }
 
     #[test]
@@ -173,18 +169,18 @@ mod tests {
         // Local node owns a transcript; an incoming edit to a synced field must
         // not clobber it (the incoming carries no transcript, as push strips it).
         let existing = json!({
-            "capture:transcript": "MY local transcript",
-            "capture:summary": "old summary",
+            "transcript": "MY local transcript",
+            "summary": "old summary",
         });
-        let mut incoming = json!({ "capture:summary": "new summary" });
-        reconcile_for_pull("ai-chat", &mut incoming, Some(&existing));
+        let mut incoming = json!({ "summary": "new summary" });
+        reconcile_for_pull("ai-chat-pty", &mut incoming, Some(&existing));
         assert_eq!(
-            incoming["capture:transcript"],
+            incoming["transcript"],
             json!("MY local transcript"),
             "local localOnly preserved"
         );
         assert_eq!(
-            incoming["capture:summary"],
+            incoming["summary"],
             json!("new summary"),
             "synced field takes the pulled value"
         );
@@ -192,11 +188,11 @@ mod tests {
 
     #[test]
     fn pull_local_wins_over_foreign_localonly() {
-        let existing = json!({ "capture:transcript": "MINE" });
-        let mut incoming = json!({ "capture:transcript": "THEIRS" });
-        reconcile_for_pull("ai-chat", &mut incoming, Some(&existing));
+        let existing = json!({ "transcript": "MINE" });
+        let mut incoming = json!({ "transcript": "THEIRS" });
+        reconcile_for_pull("ai-chat-pty", &mut incoming, Some(&existing));
         assert_eq!(
-            incoming["capture:transcript"],
+            incoming["transcript"],
             json!("MINE"),
             "local value wins over a foreign one"
         );
