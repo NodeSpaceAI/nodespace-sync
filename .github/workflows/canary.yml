@@ -1,0 +1,131 @@
+# Nightly core canary: tells us early whether the NEXT core revision would break Sync.
+#
+# Core makes no compatibility promise about its extension points (ADR-082 section 8), so a
+# core change reaches Sync only when Sync moves its pin. This job moves the pin WITHOUT
+# committing (scripts/canary.ts drives scripts/bump-core-rev.ts), runs the checks that
+# exist today (cargo check of the workspace, the mirrored-workarounds check) and fails the
+# job with a report of what moved and what broke. See the header of scripts/canary.ts.
+#
+# Cost (ADR-047 limits hosted CI): ONE Linux job per night, a bounded timeout, caches for
+# the cargo registry and build output, and a concurrency group so runs never overlap. No
+# bundling, signing or notarization (those need macOS and stay in release.yml).
+#
+# Required secret: CORE_REPO_PAT (repo-read token for the private nodespace-core), the same
+# secret release.yml and build-tenant-image.yml use. It is only ever passed through `env:`
+# and masked; nothing here prints it.
+#
+# Scheduled workflows run only from the default branch, and GitHub disables a schedule after
+# 60 days without repository activity. The first run after merge is a manual dispatch:
+#   gh workflow run canary.yml --repo NodeSpaceAI/nodespace-sync [-f core_ref=<rev|tag|branch>]
+
+name: Core canary
+
+on:
+  schedule:
+    - cron: "30 2 * * *" # 02:30 UTC nightly
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: Core revision, tag or branch to test (default is the tip of core main)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Sync against the next core
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      # Cargo must use the git CLI so the credentials configured below apply to the
+      # private core dependency.
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      # ASSUMPTION (unverified on a hosted runner; adjust here when a run shows a gap):
+      # build-essential + cmake + clang (llama.cpp / C++ build scripts), libclang-dev
+      # (bindgen), pkg-config + libssl-dev, protobuf-compiler (tonic/prost build scripts),
+      # libdbus-1-dev (the keyring crate's Linux backend). The app project later adds the
+      # Tauri libraries (libwebkit2gtk-4.1-dev, libsoup-3.0-dev, libayatana-appindicator3-dev).
+      APT_PACKAGES: >-
+        build-essential cmake clang libclang-dev pkg-config libssl-dev
+        protobuf-compiler libdbus-1-dev
+    steps:
+      - name: Check out sync
+        uses: actions/checkout@v4
+        with:
+          # Do not leave checkout's own github.com auth header behind: the core credential
+          # below uses the same git config key.
+          persist-credentials: false
+
+      - name: Let git read the private core repo
+        env:
+          CORE_REPO_PAT: ${{ secrets.CORE_REPO_PAT }}
+        run: |
+          set +x
+          if [ -z "$CORE_REPO_PAT" ]; then
+            echo "::error::secret CORE_REPO_PAT is not available to this run"
+            exit 1
+          fi
+          header="$(printf 'x-access-token:%s' "$CORE_REPO_PAT" | base64 | tr -d '\n')"
+          echo "::add-mask::$header"
+          # Scoped to this job's environment only; picked up by git and by cargo's git CLI.
+          {
+            echo "GIT_CONFIG_COUNT=1"
+            echo "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader"
+            echo "GIT_CONFIG_VALUE_0=AUTHORIZATION: basic $header"
+          } >> "$GITHUB_ENV"
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+
+      - name: Install Rust
+        # Same SHA-pinned toolchain action the release workflows use (stable).
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+
+      - name: Install bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+
+      - name: Restore cargo cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          # Unique key per run so the latest build output is saved; restore-keys picks the
+          # newest earlier one. Old entries are evicted by GitHub's size limit.
+          key: canary-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: canary-${{ runner.os }}-
+
+      - name: Run the canary
+        env:
+          # Passed through env, never interpolated into the script text.
+          CORE_REF: ${{ inputs.core_ref }}
+        run: |
+          if [ -n "$CORE_REF" ]; then
+            bun run scripts/canary.ts --core-ref "$CORE_REF"
+          else
+            bun run scripts/canary.ts
+          fi
+
+      - name: Save cargo cache
+        # Also after a failed canary: a failing run still compiled most of the graph.
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: canary-${{ runner.os }}-${{ github.run_id }}
