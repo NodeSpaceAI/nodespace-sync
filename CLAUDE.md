@@ -100,6 +100,8 @@ The sync service consumes core's public APIs directly — no shared trait contra
 - `NodeService` — for writing pulled changes to local DB
 - Node models — for reading/writing node data
 
+**Keep this surface minimal.** Push complexity into the sync crate. Sync should only import `EventEnvelope`, `CancellationToken`, `AppServices`, and node models from core.
+
 ### Sync state on the settings node (ADR-083)
 
 The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_settings.rs`):
@@ -113,8 +115,6 @@ The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_s
 - The registry mirror of the binding uses the `sync_bound_tenant_*` extension keys.
 - The settings node and its `has_role` edge never leave the device: `nodespace_sync::device_local`
   defines the rule, and every push and pull path asks it.
-
-**Keep this surface minimal.** Push complexity into the sync crate. Sync should only import `EventEnvelope`, `CancellationToken`, `AppServices`, and node models from core.
 
 ## Getting Started as an Agent
 

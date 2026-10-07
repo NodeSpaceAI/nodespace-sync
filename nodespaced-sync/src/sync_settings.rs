@@ -177,9 +177,9 @@ fn required_extensions_with_sync(node: &Node) -> Vec<Value> {
 /// the write does not name keep their values. A database that is already
 /// bound, or that another extension marked, keeps its `required_extensions`
 /// entries and gains `sync`.
-async fn write_fields(
+async fn write_fields_once(
     ns: &Arc<NodeService>,
-    fields: Vec<(&str, Value)>,
+    fields: &[(&str, Value)],
 ) -> Result<(), NodeServiceError> {
     let node = ns.get_node(SETTINGS_NODE_ID).await?.ok_or_else(|| {
         failure(
@@ -201,7 +201,7 @@ async fn write_fields(
         NodeUpdate::new().with_node_type(SYNC_SETTINGS_TYPE.to_string())
     };
     for (name, value) in fields {
-        properties.insert(name.to_string(), value);
+        properties.insert((*name).to_string(), value.clone());
     }
     ns.update_node(
         &node.id,
@@ -210,6 +210,29 @@ async fn write_fields(
     )
     .await?;
     Ok(())
+}
+
+/// How many times a write re-reads the singleton after losing an optimistic
+/// version check to a concurrent writer.
+const WRITE_ATTEMPTS: usize = 4;
+
+/// [`write_fields_once`], re-read and retried when a concurrent writer moved the
+/// singleton's version between the read and the write. Several daemon paths write
+/// it right after sign-in (auth status, consent, binding), and each write names
+/// only its own fields, so re-applying it on the fresh node is safe.
+async fn write_fields(
+    ns: &Arc<NodeService>,
+    fields: Vec<(&str, Value)>,
+) -> Result<(), NodeServiceError> {
+    let mut attempt = 1;
+    loop {
+        match write_fields_once(ns, &fields).await {
+            Err(NodeServiceError::VersionConflict { .. }) if attempt < WRITE_ATTEMPTS => {
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The value of `field` in the Sync bucket of the settings node, or `None` when
@@ -584,6 +607,39 @@ mod tests {
         ensure_schema(&ns).await.unwrap();
         ensure_schema(&ns).await.unwrap();
         assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_some());
+    }
+
+    /// Concurrent first writes, which race for the plain node's version, all land:
+    /// the loser re-reads and re-applies its own fields.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_writes_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+
+        let writers = [
+            tokio::spawn({
+                let ns = ns.clone();
+                async move { set_sync_enabled(&ns, true).await }
+            }),
+            tokio::spawn({
+                let ns = ns.clone();
+                async move { set_auth_status(&ns, AUTH_CONNECTED).await }
+            }),
+            tokio::spawn({
+                let ns = ns.clone();
+                async move { set_bound_tenant(&ns, "tenant_c", "collection-c").await }
+            }),
+        ];
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+
+        assert!(get_sync_enabled(&ns).await.unwrap());
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_CONNECTED);
+        assert_eq!(
+            get_bound_tenant(&ns).await.unwrap(),
+            Some(("tenant_c".to_string(), "collection-c".to_string()))
+        );
     }
 
     /// The registry mirror: set, read back from the entry's extension keys, and
