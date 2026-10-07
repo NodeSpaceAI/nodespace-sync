@@ -2080,13 +2080,19 @@ async fn run_in_session_token_refresh(
     token_tx: watch::Sender<String>,
     cancel: CancellationToken,
 ) {
+    // Set after a transient failure whose wait was already served, so the next
+    // pass retries straight away instead of also sleeping the (30s-floored)
+    // expiry schedule on top of a `Retry-After`.
+    let mut retry_now = false;
     loop {
         // Sleep until shortly before the current token expires.
         let sleep_dur = match handles.current_token().await {
+            Some(_) if retry_now => Duration::ZERO,
             Some(entry) => in_session_refresh_delay(entry.expires_at, Utc::now()),
             // No token: logged out / cleared — the outer loop owns re-auth.
             None => return,
         };
+        retry_now = false;
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = tokio::time::sleep(sleep_dur) => {}
@@ -2146,6 +2152,7 @@ async fn run_in_session_token_refresh(
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(wait) => {}
                 }
+                retry_now = true;
             }
         }
     }
