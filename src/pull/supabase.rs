@@ -135,6 +135,26 @@ pub enum RemoteApply {
 }
 
 impl RemoteApply {
+    /// Does this change touch the settings node or its `has_role` edge? Those stay
+    /// on the device (ADR-083 §2): a pull neither writes nor deletes them, whatever
+    /// the cloud sends. An id-only edge delete names no endpoint, so it never
+    /// matches; it resolves through the apply-side cache of applied edges, which
+    /// never holds a device-local one.
+    pub fn touches_device_local_state(&self) -> bool {
+        match self {
+            RemoteApply::NodeUpsert { node } => crate::device_local::is_settings_node(&node.id),
+            RemoteApply::NodeDelete { id } => crate::device_local::is_settings_node(id),
+            RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
+                crate::device_local::is_device_local_edge(
+                    &rel.in_node,
+                    &rel.out_node,
+                    &rel.relationship_type,
+                )
+            }
+            RemoteApply::RelDeleteById { .. } => false,
+        }
+    }
+
     /// Bare node/edge id this change targets (for logging + echo keying).
     pub fn id(&self) -> &str {
         match self {

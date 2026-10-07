@@ -312,3 +312,310 @@ pub fn registry_binding_entries(
 pub fn registry_bound_schema(extensions: &BTreeMap<String, String>) -> Option<&str> {
     extensions.get(REGISTRY_SCHEMA_KEY).map(String::as_str)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodespace_core::SqliteStore;
+    use nodespace_daemon::{DatabaseManager, DatabaseRequiresExtensions, SharedContext};
+    use std::path::{Path, PathBuf};
+
+    /// The daemon's shared context with no model, no environment and no network:
+    /// what `build_shared_services` yields when no model file exists, built by
+    /// hand so a test reads neither the user's home nor the model path.
+    fn hermetic_context(extensions: DaemonExtensions) -> SharedContext {
+        let (_tx, model) = tokio::sync::watch::channel(None);
+        SharedContext {
+            pty_manager: Arc::new(nodespace_agent::pty::PtySessionManager::new()),
+            model,
+            has_model: false,
+            model_load_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scheduler: Arc::new(nodespace_core::services::EmbeddingScheduler::new()),
+            subtree_gate_factory: Arc::new(std::sync::OnceLock::new()),
+            local_agent: nodespace_daemon::SharedLocalAgent::new(),
+            extensions,
+        }
+    }
+
+    async fn manager_in(dir: &Path, extensions: DaemonExtensions) -> DatabaseManager {
+        DatabaseManager::load(dir.join("databases.toml"), hermetic_context(extensions))
+            .await
+            .unwrap()
+    }
+
+    /// A node service over a fresh database file, with this build's behaviours.
+    async fn node_service(path: PathBuf) -> Arc<NodeService> {
+        let mut store = Arc::new(SqliteStore::new(path).await.unwrap());
+        Arc::new(
+            NodeService::new_with_extensions(&mut store, daemon_extensions().data())
+                .await
+                .unwrap(),
+        )
+    }
+
+    async fn settings(ns: &NodeService) -> Node {
+        ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap()
+    }
+
+    /// A closed database file whose settings node requires `ids`, marked through
+    /// the core library the way an extension marks one.
+    async fn database_requiring(dir: &Path, name: &str, ids: &[&str]) -> PathBuf {
+        let path = dir.join(format!("{name}.sqlite"));
+        {
+            let mut store = Arc::new(SqliteStore::new(path.clone()).await.unwrap());
+            let ns = NodeService::new(&mut store).await.unwrap();
+            let node = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
+            ns.update_node(
+                &node.id,
+                node.version,
+                NodeUpdate::new().with_properties(json!({ "required_extensions": ids })),
+            )
+            .await
+            .unwrap();
+        }
+        path
+    }
+
+    /// The ids a database open was refused for, or `None` when it opened.
+    async fn refused_for(manager: &DatabaseManager, path: PathBuf) -> Option<Vec<String>> {
+        let id = manager.register(path).await.unwrap().id;
+        match manager.get_or_open(&id).await {
+            Ok(_) => None,
+            Err(err) => Some(
+                DatabaseRequiresExtensions::find_in(&err)
+                    .unwrap_or_else(|| panic!("a required-extensions refusal, got {err:#}"))
+                    .unsupported
+                    .clone(),
+            ),
+        }
+    }
+
+    #[test]
+    fn the_extensions_this_build_declares_are_valid() {
+        let extensions = daemon_extensions();
+        assert_eq!(extensions.check(), Ok(()));
+        assert_eq!(extensions.supported_extensions(), [SYNC_EXTENSION_ID]);
+        assert!(extensions
+            .data()
+            .behavior_registry()
+            .unwrap()
+            .get(SYNC_SETTINGS_TYPE)
+            .is_some());
+    }
+
+    /// A database that lists `sync` opens in a daemon that declares it, and the
+    /// same database is refused, for `sync` alone, by one that does not.
+    #[tokio::test]
+    async fn a_database_requiring_sync_opens_only_where_sync_is_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = database_requiring(dir.path(), "marked", &[SYNC_EXTENSION_ID]).await;
+        let mixed = database_requiring(dir.path(), "mixed", &[SYNC_EXTENSION_ID, "other"]).await;
+
+        let sync_dir = tempfile::tempdir().unwrap();
+        let with_sync = manager_in(sync_dir.path(), daemon_extensions()).await;
+        assert_eq!(refused_for(&with_sync, marked.clone()).await, None);
+        assert_eq!(
+            refused_for(&with_sync, mixed).await,
+            Some(vec!["other".to_string()]),
+            "an id the daemon does not declare is still refused, alone"
+        );
+
+        let core_dir = tempfile::tempdir().unwrap();
+        let without = manager_in(core_dir.path(), DaemonExtensions::none()).await;
+        assert_eq!(
+            refused_for(&without, marked).await,
+            Some(vec![SYNC_EXTENSION_ID.to_string()])
+        );
+    }
+
+    /// The daemon starts on a scratch home with no model and no network, opens a
+    /// database through its manager, and the settings subtype round-trips: every
+    /// field reads back, survives a close and reopen, and marks the database so a
+    /// daemon without `sync` refuses it.
+    #[tokio::test]
+    async fn the_settings_subtype_round_trips_through_a_daemon_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scratch.sqlite");
+        let manager = manager_in(dir.path(), daemon_extensions()).await;
+        let id = manager
+            .create("Scratch".into(), Some(path.clone()))
+            .await
+            .unwrap()
+            .id;
+        let ns = manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+
+        // Unbound and untouched: the defaults, on the plain core type.
+        assert!(!get_sync_enabled(&ns).await.unwrap());
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_LOCAL);
+        assert_eq!(get_bound_tenant(&ns).await.unwrap(), None);
+        assert_eq!(settings(&ns).await.node_type, BASE_SETTINGS_TYPE);
+
+        set_bound_tenant(&ns, "tenant_a", "collection-a")
+            .await
+            .unwrap();
+        set_sync_enabled(&ns, true).await.unwrap();
+        set_auth_status(&ns, AUTH_CONNECTED).await.unwrap();
+
+        let node = settings(&ns).await;
+        assert_eq!(node.node_type, SYNC_SETTINGS_TYPE);
+        assert_eq!(
+            node.properties[SYNC_SETTINGS_TYPE],
+            json!({
+                "sync_enabled": true,
+                "auth_status": "connected",
+                "bound_tenant_schema": "tenant_a",
+                "bound_tenant_collection": "collection-a",
+            })
+        );
+        assert_eq!(
+            node.properties[BASE_SETTINGS_TYPE]["required_extensions"],
+            json!([SYNC_EXTENSION_ID])
+        );
+        assert!(get_sync_enabled(&ns).await.unwrap());
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_CONNECTED);
+        assert_eq!(
+            get_bound_tenant(&ns).await.unwrap(),
+            Some(("tenant_a".to_string(), "collection-a".to_string()))
+        );
+
+        // A write names only its own fields: the others keep their values.
+        set_sync_enabled(&ns, false).await.unwrap();
+        assert_eq!(
+            get_bound_tenant(&ns).await.unwrap(),
+            Some(("tenant_a".to_string(), "collection-a".to_string()))
+        );
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_CONNECTED);
+
+        // Close, reopen on a new manager: the state is in the file.
+        drop(ns);
+        manager.shutdown_all().await;
+        drop(manager);
+        let reopened = self::manager_in(dir.path(), daemon_extensions()).await;
+        let reopened_id = reopened.register(path.clone()).await.unwrap().id;
+        let ns = reopened
+            .get_or_open(&reopened_id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        assert!(!get_sync_enabled(&ns).await.unwrap());
+        assert_eq!(get_auth_status(&ns).await.unwrap(), AUTH_CONNECTED);
+        assert_eq!(
+            get_bound_tenant(&ns).await.unwrap(),
+            Some(("tenant_a".to_string(), "collection-a".to_string()))
+        );
+        drop(ns);
+        reopened.shutdown_all().await;
+        drop(reopened);
+
+        // The file now says it needs `sync`: a daemon without it refuses it.
+        let core_dir = tempfile::tempdir().unwrap();
+        let without = manager_in(core_dir.path(), DaemonExtensions::none()).await;
+        assert_eq!(
+            refused_for(&without, path).await,
+            Some(vec![SYNC_EXTENSION_ID.to_string()])
+        );
+    }
+
+    /// The subtype's behaviour refuses a value outside its vocabulary, and the
+    /// refused write leaves the node as it was.
+    #[tokio::test]
+    async fn the_subtype_behaviour_refuses_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        set_sync_enabled(&ns, true).await.unwrap();
+        let before = settings(&ns).await;
+
+        let bad_status = set_auth_status(&ns, "bound").await.unwrap_err();
+        assert!(
+            bad_status.to_string().contains("auth_status"),
+            "{bad_status}"
+        );
+        let bad_flag = write_fields(&ns, vec![("sync_enabled", json!("yes"))])
+            .await
+            .unwrap_err();
+        assert!(bad_flag.to_string().contains("sync_enabled"), "{bad_flag}");
+        let bad_tenant = write_fields(&ns, vec![("bound_tenant_schema", json!(7))])
+            .await
+            .unwrap_err();
+        assert!(
+            bad_tenant.to_string().contains("bound_tenant_schema"),
+            "{bad_tenant}"
+        );
+
+        let after = settings(&ns).await;
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.properties, before.properties);
+
+        // A null clears a field instead of failing validation.
+        write_fields(&ns, vec![("bound_tenant_schema", Value::Null)])
+            .await
+            .unwrap();
+        assert_eq!(get_bound_tenant(&ns).await.unwrap(), None);
+    }
+
+    /// The first Sync write retypes a database another extension already marked:
+    /// that entry stays, and `sync` joins it.
+    #[tokio::test]
+    async fn the_first_write_keeps_the_entries_already_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_requiring(dir.path(), "marked", &["other"]).await;
+        let ns = node_service(path).await;
+
+        set_sync_enabled(&ns, true).await.unwrap();
+
+        assert_eq!(
+            settings(&ns).await.properties[BASE_SETTINGS_TYPE]["required_extensions"],
+            json!(["other", SYNC_EXTENSION_ID])
+        );
+    }
+
+    /// Creating the subtype's schema twice is the same as creating it once.
+    #[tokio::test]
+    async fn the_schema_is_created_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db")).await;
+        assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_none());
+        ensure_schema(&ns).await.unwrap();
+        ensure_schema(&ns).await.unwrap();
+        assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_some());
+    }
+
+    /// The registry mirror: set, read back from the entry's extension keys, and
+    /// removed again with `None`.
+    #[tokio::test]
+    async fn the_registry_mirror_sets_and_clears_the_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mirrored.sqlite");
+        let manager = manager_in(dir.path(), daemon_extensions()).await;
+        let id = manager
+            .create("Mirrored".into(), Some(path))
+            .await
+            .unwrap()
+            .id;
+        let entry = || async { manager.list().await.databases.remove(0).entry };
+
+        assert_eq!(registry_bound_schema(&entry().await.extensions), None);
+        manager
+            .set_extensions(
+                &id,
+                &registry_binding_entries(Some("tenant_m".into()), Some("c-m".into())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            registry_bound_schema(&entry().await.extensions),
+            Some("tenant_m")
+        );
+        manager
+            .set_extensions(&id, &registry_binding_entries(None, None))
+            .await
+            .unwrap();
+        assert!(entry().await.extensions.is_empty());
+    }
+}

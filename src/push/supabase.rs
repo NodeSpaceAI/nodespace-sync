@@ -229,6 +229,31 @@ fn pushable_edge_row(rel: &RelationshipEvent) -> Option<Value> {
     }
 }
 
+/// Does this domain event concern the settings node or its `has_role` edge?
+/// Those never leave the device (ADR-083 §2), so no push handler sees them.
+fn touches_device_local_state(event: &DomainEvent) -> bool {
+    use crate::device_local::{is_device_local_edge, is_settings_node};
+    match event {
+        DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
+            is_settings_node(strip_thing(node_id))
+        }
+        DomainEvent::NodeDeleted { id, .. } => is_settings_node(strip_thing(id)),
+        DomainEvent::RelationshipCreated { relationship }
+        | DomainEvent::RelationshipUpdated { relationship } => is_device_local_edge(
+            strip_thing(&relationship.from_id),
+            strip_thing(&relationship.to_id),
+            &relationship.relationship_type,
+        ),
+        DomainEvent::RelationshipDeleted {
+            from_id,
+            to_id,
+            relationship_type,
+            ..
+        } => is_device_local_edge(strip_thing(from_id), strip_thing(to_id), relationship_type),
+        DomainEvent::BackgroundImportFailed { .. } => false,
+    }
+}
+
 /// Core normalises node ids to the SurrealDB Thing form `node:<uuid>`; the cloud
 /// `relationships` columns are bare `UUID`. Strip the table prefix.
 fn strip_thing(thing: &str) -> &str {
@@ -964,6 +989,11 @@ where
     }
 
     async fn handle_event(&self, envelope: EventEnvelope) -> Result<()> {
+        // The settings node and its `has_role` edge stay on the device (ADR-083 §2).
+        if touches_device_local_state(&envelope.event) {
+            debug!("supabase push skip: the settings node and its edges stay on the device");
+            return Ok(());
+        }
         let source = envelope.metadata.source_client_id.clone();
         match envelope.event {
             DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {

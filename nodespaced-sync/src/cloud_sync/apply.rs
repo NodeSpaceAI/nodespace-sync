@@ -461,6 +461,13 @@ pub async fn apply_change(
     order_cache: &OrderCache,
     change: RemoteApply,
 ) -> Result<Applied, ()> {
+    // The settings node and its `has_role` edge stay on the device (ADR-083 §2): a
+    // pull never writes or deletes them. The change is settled without effect, so a
+    // cursor may advance past it.
+    if change.touches_device_local_state() {
+        debug!(id = %change.id(), "apply: skipped, the settings node and its edges stay on the device");
+        return Ok(Applied::no_node(true));
+    }
     let mut local_version = None;
     // Only a node upsert whose content the local row now holds sets this — see
     // `Applied::converged`.
@@ -753,6 +760,11 @@ pub async fn apply_cold_rel_sweep_batched(
     // (member, collection, sync_seq): the seq lets a deferred edge cap the cursor.
     let mut member_of: Vec<(String, String, Option<u64>)> = Vec::new();
     let mut rest: Vec<&RemoteApply> = Vec::new();
+    // An edge on the settings node is skipped by `apply_change`; the per-row path
+    // is where that rule lives.
+    if rel_applies.iter().any(|c| c.touches_device_local_state()) {
+        return ColdRelSweep::FellBack;
+    }
     for change in rel_applies {
         match change {
             RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
@@ -1747,10 +1759,11 @@ pub async fn apply_node_upserts_batched(
     page: &[RemoteApply],
 ) -> PageApplyOutcome {
     // The reconnect node replay only ever produces NodeUpserts; anything else takes
-    // the safe per-row path for the whole page.
+    // the safe per-row path for the whole page. So does a page carrying the settings
+    // node, which `apply_change` skips.
     if page
         .iter()
-        .any(|c| !matches!(c, RemoteApply::NodeUpsert { .. }))
+        .any(|c| !matches!(c, RemoteApply::NodeUpsert { .. }) || c.touches_device_local_state())
     {
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
@@ -2238,7 +2251,10 @@ mod tests {
             assert!(st.release_freezes(freezes).floor_cleared);
         }
 
-        apply.apply(live_upsert("C", 1, 203)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000c00010", 1, 203))
+            .await
+            .unwrap();
         assert_eq!(
             apply.sync_state.lock().await.last_sync_cursor(),
             Some(203),
@@ -4410,12 +4426,14 @@ mod tests {
             &ns,
             &pending_edges,
             &order_cache,
-            person_upsert("blank", "Carol", "", 1),
+            person_upsert("00000000-0000-4000-8000-000000c00011", "Carol", "", 1),
         )
         .await
         .unwrap();
         assert!(
-            marker_of(&ns, "blank").await.is_none(),
+            marker_of(&ns, "00000000-0000-4000-8000-000000c00011")
+                .await
+                .is_none(),
             "an empty unique value is never marked"
         );
     }
