@@ -16,6 +16,18 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+/// A non-success answer to a refresh grant, kept typed so the caller can tell a
+/// dead refresh token (`400`/`401`) from "slow down" (`429`, with `Retry-After`)
+/// or an outage (`5xx`) without parsing the message.
+#[derive(Debug, thiserror::Error)]
+#[error("supabase auth: refresh failed ({status}): {body}")]
+pub struct RefreshRejected {
+    pub status: reqwest::StatusCode,
+    /// Raw `Retry-After` header value, if the server sent one.
+    pub retry_after: Option<String>,
+    pub body: String,
+}
+
 /// A successful Supabase Auth token response (the fields the sync paths use).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SupabaseSession {
@@ -99,9 +111,19 @@ pub async fn refresh_session(
         .await
         .context("supabase auth: refresh request")?;
     let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        bail!("supabase auth: refresh failed ({status}): {body}");
+        return Err(RefreshRejected {
+            status,
+            retry_after,
+            body,
+        }
+        .into());
     }
     serde_json::from_str(&body).context("supabase auth: decode refresh response")
 }

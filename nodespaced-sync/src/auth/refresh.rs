@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::state::{AuthState, ReauthReason};
 use crate::auth::token::{TokenEntry, TokenStore};
+use nodespace_sync::error::SyncErrorCategory;
 
 /// Where a refresh grant is redeemed. Two auth modes reach the same
 /// `TokenStore`-as-source-of-truth refresh path through different HTTP legs:
@@ -119,6 +120,33 @@ pub enum RefreshOutcome {
 #[derive(Debug, Default)]
 pub struct RefreshGate {
     next_retry_at: Option<chrono::DateTime<Utc>>,
+}
+
+impl RefreshGate {
+    /// When the next refresh attempt is allowed, if a transient failure
+    /// (throttle, outage, transport error) is being waited out. The in-session
+    /// refresh loop sleeps until this instant so a `Retry-After` is honoured.
+    pub fn retry_at(&self) -> Option<chrono::DateTime<Utc>> {
+        self.next_retry_at
+    }
+}
+
+/// Fallback wait after a transient refresh failure that names no delay.
+const DEFAULT_TRANSIENT_BACKOFF: Duration = Duration::seconds(30);
+/// Smallest wait honoured from a `Retry-After` (a `0` must not become a spin).
+const MIN_RETRY_AFTER: Duration = Duration::seconds(1);
+/// Largest wait honoured from a `Retry-After`. The Worker's window is 60s; a
+/// larger value is a misconfigured or hostile intermediary, and the access
+/// token (about an hour) outlives a few minutes of waiting, so cap it.
+const MAX_RETRY_AFTER: Duration = Duration::minutes(5);
+
+/// Parse a `Retry-After` header value. Only the delta-seconds form is
+/// understood (what the Worker sends); an HTTP-date or garbage yields `None`
+/// so the caller falls back to its default backoff. Clamped to
+/// `[MIN_RETRY_AFTER, MAX_RETRY_AFTER]`.
+fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let secs: i64 = raw.trim().parse().ok()?;
+    Some(Duration::seconds(secs.max(0)).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER))
 }
 
 /// Proactive refresh. No-op if the current token has more than
@@ -253,30 +281,112 @@ async fn do_refresh(
             guard.next_retry_at = None;
             Ok(RefreshOutcome::ReauthRequired)
         }
-        Err(RefreshError::Network(e)) => {
-            warn!(error = %e, "refresh: transient failure — keeping current token");
-            // Don't clear the store on a transient error — caller
-            // can decide to retry. Signal Unavailable; debounce
-            // future attempts via the gate so a flapping Worker
-            // doesn't get a round-trip per call.
-            let retry_at = Utc::now() + Duration::seconds(30);
+        Err(RefreshError::Transient {
+            error,
+            category,
+            retry_after,
+        }) => {
+            warn!(
+                error = %error,
+                category = ?category,
+                retry_after_secs = retry_after.map(|d| d.num_seconds()),
+                "refresh: transient failure — keeping current token"
+            );
+            // Don't clear the store on a transient error (a throttle or an
+            // outage says nothing about the token) — caller can decide to
+            // retry. Signal Unavailable, never ReauthRequired; debounce future
+            // attempts via the gate so a flapping or throttling Worker doesn't
+            // get a round-trip per call. A `Retry-After` sets the wait.
+            let retry_at = Utc::now() + retry_after.unwrap_or(DEFAULT_TRANSIENT_BACKOFF);
             guard.next_retry_at = Some(retry_at);
             let _ = state_tx.send(AuthState::AuthUnavailable {
-                reason: format!("Worker /token transient failure: {e}"),
+                reason: format!("Worker /token transient failure ({category:?}): {error}"),
                 retry_at,
             });
-            Err(anyhow!("refresh transient failure: {e}"))
+            Err(anyhow!("refresh transient failure: {error}"))
         }
     }
 }
 
 #[derive(Debug)]
 enum RefreshError {
-    /// Worker rejected the refresh token (401, 400, etc.) — user
-    /// must re-auth.
+    /// The server says this credential is bad (see [`classify_status`]) —
+    /// user must re-auth.
     Reauth(String),
-    /// Transport or 5xx — likely transient.
-    Network(anyhow::Error),
+    /// Nothing is known to be wrong with the token: transport failure, a
+    /// throttle (429), a timeout (408) or an outage (5xx). Keep the session and
+    /// retry; `retry_after` is the server-stated delay (already clamped) when
+    /// it sent one, otherwise the default backoff applies.
+    Transient {
+        error: anyhow::Error,
+        category: SyncErrorCategory,
+        retry_after: Option<Duration>,
+    },
+}
+
+impl RefreshError {
+    fn transport(error: anyhow::Error) -> Self {
+        Self::Transient {
+            error,
+            category: SyncErrorCategory::Network,
+            retry_after: None,
+        }
+    }
+}
+
+/// What an HTTP status on a refresh grant means for the session.
+#[derive(Debug, PartialEq, Eq)]
+enum StatusVerdict {
+    /// The refresh token (or the account behind it) is rejected: clear and
+    /// require sign-in.
+    Reauth,
+    /// Keep the session and retry later, classified for logging.
+    Transient(SyncErrorCategory),
+}
+
+/// The refresh-error taxonomy for a non-success status. Only statuses that
+/// say "this credential is bad" end the session; anything that says "slow
+/// down" or "try later", and anything that is not about the credential, keeps
+/// it.
+///
+/// - `400`, `401`: invalid or revoked grant (GoTrue answers `400
+///   invalid_grant`, the Worker `401`). Reauth.
+/// - `403`: the account is refused (banned or removed). Reauth.
+/// - `422`: GoTrue's "this request cannot be processed" for a bad token. Reauth.
+/// - `429`: throttled; the Worker shares one per-address limit between code
+///   exchange and refresh, so people behind one address hit it with a valid
+///   token. Transient (`RateLimit`).
+/// - `408`: request timeout. Transient (`Timeout`).
+/// - `5xx`: outage. Transient (`CloudOutage`).
+/// - every other status (404/405 from a mis-pointed URL, 3xx, 413, ...): says
+///   nothing about the token, so keeping the session and retrying with backoff
+///   is the safe side; signing someone out over a deployment or proxy fault is
+///   not recoverable by them. Transient (`Network`).
+fn classify_status(status: reqwest::StatusCode) -> StatusVerdict {
+    match status.as_u16() {
+        400 | 401 | 403 | 422 => StatusVerdict::Reauth,
+        429 => StatusVerdict::Transient(SyncErrorCategory::RateLimit),
+        408 => StatusVerdict::Transient(SyncErrorCategory::Timeout),
+        500..=599 => StatusVerdict::Transient(SyncErrorCategory::CloudOutage),
+        _ => StatusVerdict::Transient(SyncErrorCategory::Network),
+    }
+}
+
+/// Turn a non-success status (plus optional raw `Retry-After` and body) into a
+/// [`RefreshError`] per [`classify_status`].
+fn error_for_status(
+    status: reqwest::StatusCode,
+    retry_after: Option<&str>,
+    body: &str,
+) -> RefreshError {
+    match classify_status(status) {
+        StatusVerdict::Reauth => RefreshError::Reauth(format!("{status}: {body}")),
+        StatusVerdict::Transient(category) => RefreshError::Transient {
+            error: anyhow!("token endpoint returned {status}: {body}"),
+            category,
+            retry_after: retry_after.and_then(parse_retry_after),
+        },
+    }
 }
 
 #[derive(Deserialize)]
@@ -328,7 +438,7 @@ async fn exchange_via_worker(
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .map_err(|e| RefreshError::Network(anyhow!(e)))?;
+        .map_err(|e| RefreshError::transport(anyhow!(e)))?;
     let resp = client
         .post(&url)
         .json(&serde_json::json!({
@@ -337,26 +447,25 @@ async fn exchange_via_worker(
         }))
         .send()
         .await
-        .map_err(|e| RefreshError::Network(anyhow!(e).context("POST /token (refresh)")))?;
+        .map_err(|e| RefreshError::transport(anyhow!(e).context("POST /token (refresh)")))?;
 
     let status = resp.status();
-    if status.is_client_error() {
-        // 4xx — Worker says the refresh token is no good. Strong
-        // signal we need re-auth, not retry.
-        let body = resp.text().await.unwrap_or_default();
-        return Err(RefreshError::Reauth(format!("{status}: {body}")));
-    }
     if !status.is_success() {
+        // Not every 4xx means "the token is dead": 429 is the Worker's
+        // per-address throttle. See `classify_status`.
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let body = resp.text().await.unwrap_or_default();
-        return Err(RefreshError::Network(anyhow!(
-            "Worker returned {status}: {body}"
-        )));
+        return Err(error_for_status(status, retry_after.as_deref(), &body));
     }
 
     let parsed: RefreshResponse = resp
         .json()
         .await
-        .map_err(|e| RefreshError::Network(anyhow!(e).context("decode /token response")))?;
+        .map_err(|e| RefreshError::transport(anyhow!(e).context("decode /token response")))?;
 
     // Reject expires_in shorter than the proactive threshold. With
     // a tiny lifetime (say 30s) and a 180s threshold, every
@@ -382,7 +491,7 @@ async fn exchange_via_supabase(
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .map_err(|e| RefreshError::Network(anyhow!(e)))?;
+        .map_err(|e| RefreshError::transport(anyhow!(e)))?;
     match nodespace_sync::auth::supabase::refresh_session(
         &client,
         base_url,
@@ -404,18 +513,14 @@ async fn exchange_via_supabase(
 }
 
 /// Map a [`nodespace_sync::auth::supabase::refresh_session`] failure onto the
-/// refresh-error taxonomy. GoTrue answers a dead/expired/already-rotated refresh
-/// token with a 4xx — terminal, so the user must re-auth (this is the "works once
-/// then wedges" case a stale refresh token causes); a 5xx or transport error is
-/// transient, so the current token is kept for a retry. `refresh_session` folds the
-/// HTTP status into its (in-repo, stable) error string `refresh failed ({status})`,
-/// so branch on that.
+/// refresh-error taxonomy ([`classify_status`], the same table as the Worker
+/// path): a typed non-success answer is classified by its status and
+/// `Retry-After`; anything else (transport error, undecodable body) is
+/// transient, so the current token is kept for a retry.
 fn classify_supabase_refresh_error(err: anyhow::Error) -> RefreshError {
-    let chain = format!("{err:#}");
-    if chain.contains("refresh failed (4") {
-        RefreshError::Reauth(chain)
-    } else {
-        RefreshError::Network(err)
+    match err.downcast_ref::<nodespace_sync::auth::supabase::RefreshRejected>() {
+        Some(r) => error_for_status(r.status, r.retry_after.as_deref(), &r.body),
+        None => RefreshError::transport(err),
     }
 }
 
@@ -619,6 +724,20 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_token_server_with_headers(status_line, "", body).await
+    }
+
+    /// As [`spawn_token_server`], plus `extra_headers` (each line ending in
+    /// `\r\n`, e.g. `"Retry-After: 60\r\n"`) in every response.
+    async fn spawn_token_server_with_headers(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: &'static [u8],
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -684,7 +803,7 @@ mod tests {
 
                     let response = format!(
                         "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                         {extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = sock.write_all(response.as_bytes()).await;
@@ -1244,6 +1363,316 @@ mod tests {
         );
         assert!(matches!(*tx.borrow(), AuthState::AuthUnavailable { .. }));
 
+        server_handle.abort();
+    }
+
+    // ---- throttle / transient handling (a 429 must never sign anyone out) ----
+
+    fn due_token() -> TokenEntry {
+        TokenEntry {
+            access_token: "jwt".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Utc::now() + Duration::seconds(60),
+        }
+    }
+
+    /// Run one refresh against `status_line`/`headers`/`body` and return
+    /// (result, store, state receiver, gate lock, request counter, server handle).
+    async fn refresh_against(
+        status_line: &'static str,
+        headers: &'static str,
+        body: &'static [u8],
+    ) -> (
+        Result<RefreshOutcome>,
+        TokenStore,
+        Vec<AuthState>,
+        Arc<Mutex<RefreshGate>>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        String,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (worker_url, counter, server_handle) =
+            spawn_token_server_with_headers(status_line, headers, body).await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, mut rx) = channels();
+        // Record every state the machine passes through.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_w = seen.clone();
+        let watcher = tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                seen_w.lock().unwrap().push(rx.borrow().clone());
+            }
+        });
+        let config = RefreshConfig::worker(worker_url.clone());
+        let result = refresh_if_due(&tokens, &lock, &tx, &config).await;
+        drop(tx);
+        let _ = watcher.await;
+        let states = seen.lock().unwrap().clone();
+        (
+            result,
+            tokens,
+            states,
+            lock,
+            counter,
+            worker_url,
+            server_handle,
+        )
+    }
+
+    fn never_reauth(states: &[AuthState]) {
+        assert!(
+            !states
+                .iter()
+                .any(|s| matches!(s, AuthState::ReauthRequired { .. })),
+            "a transient failure must never emit ReauthRequired: {states:?}"
+        );
+    }
+
+    /// 429 with `Retry-After: 60`: the token and session survive, the state is
+    /// AuthUnavailable (not ReauthRequired), the retry is scheduled ~60s out, an
+    /// immediate second attempt does not hit the network, and once the stated
+    /// delay has passed the refresh goes out again (and succeeds).
+    #[tokio::test]
+    async fn throttled_429_with_retry_after_keeps_session_and_retries_after_delay() {
+        use std::sync::atomic::Ordering;
+        let (result, tokens, states, lock, counter, worker_url, server_handle) = refresh_against(
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            b"{\"error\":\"rate_limited\"}",
+        )
+        .await;
+
+        let err = result.expect_err("a throttle is a transient Err, not a clean outcome");
+        assert!(format!("{err}").contains("transient"));
+        assert_eq!(
+            tokens.current().await.expect("token kept").access_token,
+            "jwt"
+        );
+        never_reauth(&states);
+        let Some(AuthState::AuthUnavailable { retry_at, .. }) = states.last().cloned() else {
+            panic!("expected AuthUnavailable, got {states:?}");
+        };
+        let wait = (retry_at - Utc::now()).num_seconds();
+        assert!(
+            (55..=60).contains(&wait),
+            "retry scheduled per Retry-After (60s), got {wait}s"
+        );
+        assert_eq!(lock.lock().await.retry_at(), Some(retry_at));
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        // Within the window: debounced, no second request.
+        let (tx2, _rx2) = watch::channel(AuthState::Authenticated);
+        let config = RefreshConfig::worker(worker_url);
+        let err = refresh_if_due(&tokens, &lock, &tx2, &config)
+            .await
+            .expect_err("debounced inside the Retry-After window");
+        assert!(format!("{err}").contains("debounced"));
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "no request while waiting"
+        );
+
+        // After the stated delay: the refresh is attempted again.
+        lock.lock().await.next_retry_at = Some(Utc::now() - Duration::seconds(1));
+        let _ = refresh_if_due(&tokens, &lock, &tx2, &config).await;
+        assert_eq!(counter.load(Ordering::SeqCst), 2, "retried after the delay");
+        assert!(tokens.current().await.is_some());
+
+        server_handle.abort();
+    }
+
+    /// 429 without `Retry-After` (or with an unusable one): keep the session and
+    /// fall back to the default 30s backoff.
+    #[tokio::test]
+    async fn throttled_429_without_retry_after_falls_back_to_default_backoff() {
+        for headers in [
+            "",
+            "Retry-After: soon\r\n",
+            "Retry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n",
+        ] {
+            let (result, tokens, states, _lock, _counter, _url, server_handle) =
+                refresh_against("429 Too Many Requests", headers, b"{}").await;
+            result.expect_err("transient");
+            assert!(tokens.current().await.is_some(), "token kept ({headers:?})");
+            never_reauth(&states);
+            let Some(AuthState::AuthUnavailable { retry_at, .. }) = states.last().cloned() else {
+                panic!("expected AuthUnavailable, got {states:?}");
+            };
+            let wait = (retry_at - Utc::now()).num_seconds();
+            assert!((25..=30).contains(&wait), "default backoff, got {wait}s");
+            server_handle.abort();
+        }
+    }
+
+    /// A hostile or misconfigured `Retry-After` is capped (and 0 is floored).
+    #[tokio::test]
+    async fn retry_after_is_capped_and_floored() {
+        let (_r, _t, states, _l, _c, _u, h) =
+            refresh_against("429 Too Many Requests", "Retry-After: 999999\r\n", b"{}").await;
+        let Some(AuthState::AuthUnavailable { retry_at, .. }) = states.last().cloned() else {
+            panic!("expected AuthUnavailable");
+        };
+        let wait = (retry_at - Utc::now()).num_seconds();
+        assert!((295..=300).contains(&wait), "capped at 5 min, got {wait}s");
+        h.abort();
+
+        assert_eq!(parse_retry_after("0"), Some(Duration::seconds(1)));
+        assert_eq!(parse_retry_after(" 60 "), Some(Duration::seconds(60)));
+        assert_eq!(parse_retry_after("-5"), Some(Duration::seconds(1)));
+        assert_eq!(parse_retry_after("abc"), None);
+    }
+
+    /// 5xx and 408 are transient too: token kept, no re-auth state.
+    #[tokio::test]
+    async fn worker_5xx_and_408_keep_the_session() {
+        for status_line in [
+            "500 Internal Server Error",
+            "502 Bad Gateway",
+            "503 Service Unavailable",
+            "408 Request Timeout",
+        ] {
+            let (result, tokens, states, lock, counter, _u, h) =
+                refresh_against(status_line, "", b"{}").await;
+            result.expect_err(status_line);
+            assert!(
+                tokens.current().await.is_some(),
+                "{status_line}: token kept"
+            );
+            never_reauth(&states);
+            assert!(matches!(
+                states.last(),
+                Some(AuthState::AuthUnavailable { .. })
+            ));
+            assert!(
+                lock.lock().await.retry_at().is_some(),
+                "{status_line}: gated"
+            );
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+            h.abort();
+        }
+    }
+
+    /// A transport failure (nothing listening) is transient: token kept.
+    #[tokio::test]
+    async fn worker_network_failure_keeps_the_session() {
+        // Bind then drop to get a port nothing listens on.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let config = RefreshConfig::worker(format!("http://127.0.0.1:{port}"));
+        let err = refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect_err("connection refused is a transient Err");
+        assert!(format!("{err}").contains("transient"));
+        assert!(tokens.current().await.is_some());
+        assert!(matches!(*tx.borrow(), AuthState::AuthUnavailable { .. }));
+    }
+
+    /// A genuinely dead token (400 / 401 / 403 / 422) still clears the token and
+    /// requires sign-in.
+    #[tokio::test]
+    async fn worker_dead_token_statuses_clear_and_require_sign_in() {
+        for status_line in [
+            "401 Unauthorized",
+            "400 Bad Request",
+            "403 Forbidden",
+            "422 Unprocessable Entity",
+        ] {
+            let (result, tokens, states, _l, _c, _u, h) =
+                refresh_against(status_line, "", b"{\"error\":\"invalid_grant\"}").await;
+            assert_eq!(
+                result.expect("graceful"),
+                RefreshOutcome::ReauthRequired,
+                "{status_line}"
+            );
+            assert!(tokens.current().await.is_none(), "{status_line}: cleared");
+            assert!(
+                states
+                    .iter()
+                    .any(|s| matches!(s, AuthState::ReauthRequired { .. })),
+                "{status_line}: re-auth required"
+            );
+            h.abort();
+        }
+    }
+
+    /// Statuses that say nothing about the credential (misrouted URL, proxy
+    /// refusals) keep the session.
+    #[tokio::test]
+    async fn worker_non_credential_4xx_keep_the_session() {
+        for status_line in [
+            "404 Not Found",
+            "405 Method Not Allowed",
+            "413 Payload Too Large",
+        ] {
+            let (result, tokens, states, _l, _c, _u, h) =
+                refresh_against(status_line, "", b"{}").await;
+            result.expect_err(status_line);
+            assert!(
+                tokens.current().await.is_some(),
+                "{status_line}: token kept"
+            );
+            never_reauth(&states);
+            h.abort();
+        }
+    }
+
+    #[test]
+    fn status_table_and_categories() {
+        use reqwest::StatusCode as S;
+        for s in [400u16, 401, 403, 422] {
+            assert_eq!(
+                classify_status(S::from_u16(s).unwrap()),
+                StatusVerdict::Reauth
+            );
+        }
+        assert_eq!(
+            classify_status(S::TOO_MANY_REQUESTS),
+            StatusVerdict::Transient(SyncErrorCategory::RateLimit)
+        );
+        assert_eq!(
+            classify_status(S::REQUEST_TIMEOUT),
+            StatusVerdict::Transient(SyncErrorCategory::Timeout)
+        );
+        assert_eq!(
+            classify_status(S::BAD_GATEWAY),
+            StatusVerdict::Transient(SyncErrorCategory::CloudOutage)
+        );
+        assert_eq!(
+            classify_status(S::NOT_FOUND),
+            StatusVerdict::Transient(SyncErrorCategory::Network)
+        );
+    }
+
+    /// The GoTrue (`--auto-signin`) backend shares the table: 429 keeps the
+    /// token and honours Retry-After.
+    #[tokio::test]
+    async fn supabase_backend_429_keeps_token_and_honours_retry_after() {
+        let (base_url, _counter, server_handle) = spawn_token_server_with_headers(
+            "429 Too Many Requests",
+            "Retry-After: 45\r\n",
+            b"{\"msg\":\"rate limit\"}",
+        )
+        .await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let config = RefreshConfig::supabase(base_url, "anon-key");
+        refresh_if_due(&tokens, &lock, &tx, &config)
+            .await
+            .expect_err("transient");
+        assert!(tokens.current().await.is_some());
+        let AuthState::AuthUnavailable { retry_at, .. } = tx.borrow().clone() else {
+            panic!("expected AuthUnavailable, got {:?}", *tx.borrow());
+        };
+        let wait = (retry_at - Utc::now()).num_seconds();
+        assert!((40..=45).contains(&wait), "got {wait}s");
         server_handle.abort();
     }
 }

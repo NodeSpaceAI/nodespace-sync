@@ -2047,6 +2047,8 @@ const WAKE_BEFORE_EXPIRY: ChronoDuration = ChronoDuration::minutes(2);
 const IN_SESSION_MIN_SLEEP: Duration = Duration::from_secs(30);
 /// Back-off after a transient/debounced refresh failure before retrying.
 const IN_SESSION_ERR_RETRY: Duration = Duration::from_secs(30);
+/// Ceiling on a gate-directed wait (matches the refresh `Retry-After` cap).
+const IN_SESSION_ERR_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// How long to sleep before the next refresh, given the token's wall-clock expiry.
 /// Pure so the schedule is unit-testable: `expires_at − WAKE_BEFORE_EXPIRY − now`,
@@ -2056,6 +2058,20 @@ fn in_session_refresh_delay(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Du
         .to_std()
         .unwrap_or(IN_SESSION_MIN_SLEEP)
         .max(IN_SESSION_MIN_SLEEP)
+}
+
+/// How long to wait after a transient/debounced refresh failure: until the
+/// refresh gate's `retry_at` (a throttled Worker's `Retry-After`), never less
+/// than a second and never more than [`IN_SESSION_ERR_RETRY_MAX`]; the fixed
+/// [`IN_SESSION_ERR_RETRY`] when the gate records none. Pure for testing.
+fn in_session_error_retry_delay(retry_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Duration {
+    match retry_at {
+        Some(t) => (t - now)
+            .to_std()
+            .unwrap_or(Duration::ZERO)
+            .clamp(Duration::from_secs(1), IN_SESSION_ERR_RETRY_MAX),
+        None => IN_SESSION_ERR_RETRY,
+    }
 }
 
 async fn run_in_session_token_refresh(
@@ -2121,10 +2137,14 @@ async fn run_in_session_token_refresh(
                 return;
             }
             Err(_) => {
-                // Transient / debounced — back off briefly and retry.
+                // Transient / debounced. Wait out the gate's retry-at, which
+                // carries a throttled Worker's `Retry-After`; fall back to the
+                // fixed backoff when no delay is recorded.
+                let retry_at = handles.refresh_lock.lock().await.retry_at();
+                let wait = in_session_error_retry_delay(retry_at, Utc::now());
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(IN_SESSION_ERR_RETRY) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
         }
@@ -4898,6 +4918,31 @@ mod tests {
         assert_eq!(
             in_session_refresh_delay(ts("2026-06-16T10:01:00+00:00"), now),
             IN_SESSION_MIN_SLEEP
+        );
+    }
+
+    #[test]
+    fn in_session_error_retry_delay_follows_the_gate_within_bounds() {
+        let now = ts("2026-06-16T10:00:00+00:00");
+        // No recorded delay: the fixed fallback.
+        assert_eq!(
+            in_session_error_retry_delay(None, now),
+            IN_SESSION_ERR_RETRY
+        );
+        // A Retry-After of 60s recorded on the gate: wait exactly that.
+        assert_eq!(
+            in_session_error_retry_delay(Some(now + ChronoDuration::seconds(60)), now),
+            Duration::from_secs(60)
+        );
+        // Already past (or now): floored at one second, never a spin.
+        assert_eq!(
+            in_session_error_retry_delay(Some(now - ChronoDuration::seconds(5)), now),
+            Duration::from_secs(1)
+        );
+        // Absurdly far: capped.
+        assert_eq!(
+            in_session_error_retry_delay(Some(now + ChronoDuration::hours(5)), now),
+            IN_SESSION_ERR_RETRY_MAX
         );
     }
 
