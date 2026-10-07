@@ -523,6 +523,66 @@ mod tests {
         }
     }
 
+    fn change(table: &str, kind: &str, record: Value, old: Value) -> RemoteApply {
+        let mut c = node_change(kind, record, old);
+        c.table = table.into();
+        map_change(&c).unwrap().unwrap()
+    }
+
+    /// A change on the settings node, or on a `has_role` edge or an edge with the
+    /// settings node at an end, is device-local, however it arrives: an upsert, a
+    /// tombstone, a delete. The same shapes on ordinary rows are not.
+    #[test]
+    fn device_local_changes_are_recognised() {
+        use crate::device_local::SETTINGS_NODE_ID;
+        let node_row = |id: &str| json!({ "id": id, "node_type": "text", "version": 1 });
+        let edge_row = |a: &str, b: &str, ty: &str| json!({ "id": "e1", "in_node": a, "out_node": b, "relationship_type": ty });
+
+        let settings_upsert = change("nodes", "UPDATE", node_row(SETTINGS_NODE_ID), Value::Null);
+        assert!(settings_upsert.touches_device_local_state());
+        let tombstone = change(
+            "nodes",
+            "UPDATE",
+            json!({ "id": SETTINGS_NODE_ID, "node_type": "text", "version": 2, "is_deleted": true }),
+            Value::Null,
+        );
+        assert!(tombstone.touches_device_local_state());
+        let hard_delete = change(
+            "nodes",
+            "DELETE",
+            Value::Null,
+            json!({ "id": SETTINGS_NODE_ID }),
+        );
+        assert!(hard_delete.touches_device_local_state());
+        for (a, b, ty) in [
+            ("person-1", SETTINGS_NODE_ID, "has_role"),
+            ("person-1", "c1", "has_role"),
+            (SETTINGS_NODE_ID, "c1", "member_of"),
+            ("p1", SETTINGS_NODE_ID, "has_child"),
+        ] {
+            let up = change("relationships", "INSERT", edge_row(a, b, ty), Value::Null);
+            assert!(up.touches_device_local_state(), "{a} {b} {ty}");
+            let del = change("relationships", "DELETE", Value::Null, edge_row(a, b, ty));
+            assert!(del.touches_device_local_state(), "{a} {b} {ty}");
+        }
+
+        assert!(
+            !change("nodes", "UPDATE", node_row("n1"), Value::Null).touches_device_local_state()
+        );
+        assert!(
+            !change("nodes", "DELETE", Value::Null, json!({ "id": "n1" }))
+                .touches_device_local_state()
+        );
+        assert!(!change(
+            "relationships",
+            "INSERT",
+            edge_row("p1", "c1", "has_child"),
+            Value::Null
+        )
+        .touches_device_local_state());
+        assert!(!RemoteApply::RelDeleteById { id: "e1".into() }.touches_device_local_state());
+    }
+
     #[test]
     fn parses_node_record_into_core_node() {
         let rec = json!({

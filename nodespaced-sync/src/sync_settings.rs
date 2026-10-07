@@ -575,9 +575,9 @@ mod tests {
         );
     }
 
-    /// Creating the subtype's schema twice is the same as creating it once.
+    /// The subtype's schema is created, and creating it again is harmless.
     #[tokio::test]
-    async fn the_schema_is_created_once() {
+    async fn the_schema_is_created_and_creating_it_again_is_harmless() {
         let dir = tempfile::tempdir().unwrap();
         let ns = node_service(dir.path().join("db")).await;
         assert!(ns.get_node(SYNC_SETTINGS_TYPE).await.unwrap().is_none());

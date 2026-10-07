@@ -5114,4 +5114,71 @@ mod tests {
             "no sign-out fired — svc_cancel must stay untouched"
         );
     }
+
+    /// The push sweep uploads the ordinary nodes of a bound, consented database and
+    /// nothing of the settings node or its `has_role` edge: no request names either,
+    /// whatever its state. The control is that the sweep did push the other nodes.
+    #[tokio::test]
+    async fn the_push_sweep_never_uploads_the_settings_node_or_its_edge() {
+        use nodespace_core::{Node, SqliteStore};
+        use nodespace_sync::device_local::SETTINGS_NODE_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = Arc::new(
+            NodeService::new_with_extensions(
+                &mut store,
+                crate::sync_settings::daemon_extensions().data(),
+            )
+            .await
+            .unwrap(),
+        );
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_test", "collection-a")
+            .await
+            .unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let ordinary = ns
+            .create_node(Node::new(
+                "text".into(),
+                "an ordinary node".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let owner = ns.get_local_person().await.unwrap().expect("an owner").id;
+
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (204, String::new())
+            }
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(_, _, body)| body.contains(&ordinary)),
+            "the sweep pushed the ordinary node: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(_, _, body)| body.contains(&owner)),
+            "the sweep pushed the owner's person node: {requests:?}"
+        );
+        for (method, path, body) in &requests {
+            assert!(
+                !path.contains(SETTINGS_NODE_ID)
+                    && !body.contains(SETTINGS_NODE_ID)
+                    && !body.contains("has_role"),
+                "a request named the settings node or its edge: {method} {path} {body}"
+            );
+        }
+    }
 }

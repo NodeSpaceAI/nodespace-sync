@@ -4565,4 +4565,207 @@ mod tests {
             "the later duplicate is flagged as a possible duplicate"
         );
     }
+
+    // ---- the settings node stays on the device (ADR-083 section 2) ----------
+
+    /// A node service whose settings node Sync has retyped and bound, with the
+    /// Sync behaviours registered, as the daemon opens a database.
+    async fn bound_settings_ns() -> (Arc<NodeService>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = Arc::new(
+            NodeService::new_with_extensions(
+                &mut store,
+                crate::sync_settings::daemon_extensions().data(),
+            )
+            .await
+            .unwrap()
+            .with_client("sync-service"),
+        );
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_a", "collection-a")
+            .await
+            .unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        (ns, dir)
+    }
+
+    fn rel_change(in_node: &str, out_node: &str, relationship_type: &str) -> RemoteApply {
+        RemoteApply::RelUpsert {
+            rel: Box::new(rel_row(in_node, out_node, relationship_type)),
+        }
+    }
+
+    fn rel_row(
+        in_node: &str,
+        out_node: &str,
+        relationship_type: &str,
+    ) -> nodespace_sync::pull::supabase::SupabaseRelationship {
+        serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-4000-8000-0000000d0001",
+            "in_node": in_node,
+            "out_node": out_node,
+            "relationship_type": relationship_type,
+            "properties": { "order": 1.0 },
+            "sync_seq": 7,
+        }))
+        .unwrap()
+    }
+
+    /// What the cloud could send for the settings node, each of which would change
+    /// or remove it if applied: a newer upsert that retypes it and flips its
+    /// state, a tombstone, and a hard delete.
+    fn changes_to_the_settings_node(newer_than: i64) -> Vec<RemoteApply> {
+        let id = nodespace_sync::device_local::SETTINGS_NODE_ID;
+        let row = |extra: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "id": id,
+                "node_type": "database-settings",
+                "content": "",
+                "properties": { "database-settings": { "required_extensions": [] } },
+                "version": newer_than + 10,
+                "modified_at": "2999-01-01T00:00:00+00:00",
+                "sync_seq": 7,
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            RemoteApply::NodeUpsert {
+                node: Box::new(serde_json::from_value(row).unwrap()),
+            }
+        };
+        vec![
+            row(serde_json::json!({})),
+            row(serde_json::json!({ "is_deleted": true })),
+            RemoteApply::NodeDelete { id: id.to_string() },
+        ]
+    }
+
+    /// A pull never writes or deletes the settings node, however the change
+    /// arrives: its type, version and every Sync field stay as the device has them.
+    #[tokio::test]
+    async fn a_pull_never_writes_or_deletes_the_settings_node() {
+        use nodespace_sync::device_local::SETTINGS_NODE_ID;
+        let (ns, _dir) = bound_settings_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let before = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
+
+        for change in changes_to_the_settings_node(before.version) {
+            let applied = apply_change(&ns, &pe, &oc, change.clone()).await.unwrap();
+            assert!(
+                applied.durable,
+                "a skipped change settles, so a cursor may pass it"
+            );
+            assert_eq!(applied.local_version, None);
+            assert!(!applied.converged);
+
+            let after = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
+            assert_eq!(after.node_type, before.node_type, "{change:?}");
+            assert_eq!(after.version, before.version, "{change:?}");
+            assert_eq!(after.properties, before.properties, "{change:?}");
+        }
+        assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+    }
+
+    /// The batched replay paths skip the settings node too, and still apply the
+    /// ordinary rows around it.
+    #[tokio::test]
+    async fn a_batched_replay_skips_the_settings_node_and_applies_the_rest() {
+        use nodespace_sync::device_local::SETTINGS_NODE_ID;
+        let (ns, _dir) = bound_settings_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let before = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
+        let ordinary = "00000000-0000-4000-8000-0000000d0002";
+
+        let mut page = changes_to_the_settings_node(before.version);
+        page.truncate(1);
+        page.push(upsert(
+            ordinary,
+            1,
+            "an ordinary row",
+            "2026-07-20T10:00:00+00:00",
+            8,
+        ));
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+
+        assert!(!out.halted);
+        assert_eq!(
+            ns.get_node(ordinary).await.unwrap().unwrap().content,
+            "an ordinary row"
+        );
+        let after = ns.get_node(SETTINGS_NODE_ID).await.unwrap().unwrap();
+        assert_eq!(after.node_type, before.node_type);
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.properties, before.properties);
+    }
+
+    /// A pull neither adds an edge on the settings node nor removes the owner's
+    /// `has_role` edge, and a cold relationship sweep carrying one is handed to the
+    /// per-row path that holds the rule.
+    #[tokio::test]
+    async fn a_pull_never_adds_or_removes_an_edge_on_the_settings_node() {
+        use nodespace_sync::device_local::SETTINGS_NODE_ID;
+        let (ns, _dir) = bound_settings_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let owner = ns.get_local_person().await.unwrap().expect("an owner").id;
+        let parent = "00000000-0000-4000-8000-0000000d0003";
+        ns.create_node(Node::new_with_id(
+            parent.into(),
+            "text".into(),
+            "a parent".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        // The owner edge is deleted by the cloud, and a parent edge onto the
+        // settings node is added: both are ignored.
+        let delete_owner = RemoteApply::RelDelete {
+            rel: Box::new(rel_row(&owner, SETTINGS_NODE_ID, "has_role")),
+        };
+        apply_change(&ns, &pe, &oc, delete_owner.clone())
+            .await
+            .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            rel_change(parent, SETTINGS_NODE_ID, "has_child"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ns.get_local_person().await.unwrap().map(|p| p.id),
+            Some(owner),
+            "the owner edge survives"
+        );
+        assert!(
+            ns.store()
+                .get_relationship_record(parent, SETTINGS_NODE_ID, "has_child")
+                .await
+                .unwrap()
+                .is_none(),
+            "no edge is added on the settings node"
+        );
+
+        let sweep = apply_cold_rel_sweep_batched(
+            &ns,
+            &pe,
+            &oc,
+            &[rel_change(parent, SETTINGS_NODE_ID, "has_child")],
+        )
+        .await;
+        assert!(matches!(sweep, ColdRelSweep::FellBack));
+        assert!(ns
+            .store()
+            .get_relationship_record(parent, SETTINGS_NODE_ID, "has_child")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }
