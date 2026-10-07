@@ -12,7 +12,6 @@ use std::collections::HashSet;
 
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
-use nodespace_core::models::AI_CHAT_NODE_TYPE;
 use nodespace_core::{Node, NodeService};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
@@ -113,6 +112,15 @@ pub async fn push_node(
     }
 }
 
+/// The concrete AI-chat node types. `ai-chat` itself is an abstract base that is
+/// never instantiated; a chat is an `ai-chat-native` or an `ai-chat-pty` node.
+const AI_CHAT_TYPES: [&str; 2] = ["ai-chat-native", "ai-chat-pty"];
+
+/// Is `node_type` a concrete AI-chat type?
+fn is_ai_chat_type(node_type: &str) -> bool {
+    AI_CHAT_TYPES.contains(&node_type)
+}
+
 /// Did [`push_node`] fail because the cloud refused to commit an `ai-chat` that
 /// is not classified into a restricted collection?
 ///
@@ -128,7 +136,7 @@ pub async fn push_node(
 /// trigger's; a different one is still reported as a refused (not migrated)
 /// chat, never silently dropped.
 pub fn is_unclassified_ai_chat_rejection(node: &Node, err: &anyhow::Error) -> bool {
-    node.node_type == AI_CHAT_NODE_TYPE && err.downcast_ref::<CheckViolation>().is_some()
+    is_ai_chat_type(&node.node_type) && err.downcast_ref::<CheckViolation>().is_some()
 }
 
 /// Push the `has_child` edges from `parent_id` to each of its local children,
