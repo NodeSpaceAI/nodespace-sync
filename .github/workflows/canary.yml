@@ -76,6 +76,10 @@ jobs:
 
       - name: Install bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          # Pinned: without it setup-bun reads "1.0.0" from package.json and installs a bun that
+          # lacks the shell .cwd() used by scripts/bump-core-rev.ts.
+          bun-version: "1.4.2"
 
       - name: Pick the weekly cache key
         id: week
