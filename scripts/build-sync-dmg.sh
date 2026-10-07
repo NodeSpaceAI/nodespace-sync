@@ -147,8 +147,8 @@ echo "▶ tauri build (NodeSpace Sync build — config + baked Supabase URL/anon
 # The final bundle_dmg.sh step can exit non-zero (only the optional .dmg styling —
 # the .app is complete); we verify the artifacts below rather than abort.
 ( cd "$APP" \
-    && NODESPACE_PRO_SUPABASE_URL="$PRO_SUPABASE_URL" \
-       NODESPACE_PRO_ANON_KEY="$PRO_ANON_KEY" \
+    && NODESPACE_PRO_SUPABASE_URL="$SYNC_SUPABASE_URL" \
+       NODESPACE_PRO_ANON_KEY="$SYNC_ANON_KEY" \
        bunx tauri build ${TAURI_TARGET[@]+"${TAURI_TARGET[@]}"} --config src-tauri/tauri.pro.conf.json ) || true
 
 # ── 3. Report ──────────────────────────────────────────────────────────────────

@@ -76,7 +76,7 @@ use cloud_sync::{AutoSignin, CloudSyncSvc, SyncConfig};
 use pb::cloud_sync_service_server::CloudSyncServiceServer;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "nodespaced-sync", about = "NodeSpace Sync-tier daemon")]
+#[command(name = "nodespaced-sync", about = "NodeSpace Sync daemon")]
 struct Args {
     /// Unix Domain Socket path. Honors `NODESPACED_SOCKET` env var.
     /// Defaults to `~/.nodespace/daemon-<user_id>.sock` so the
