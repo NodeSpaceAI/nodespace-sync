@@ -248,7 +248,7 @@ async fn migrate_legacy_binding(node_service: &Arc<NodeService>, schema: &str) -
                 format!("remove legacy member {} from shared-open collection", m.id)
             })?;
     }
-    crate::sync_settings::set_bound_tenant(&node_service, schema, &new_id)
+    crate::sync_settings::set_bound_tenant(node_service, schema, &new_id)
         .await
         .context("rebind legacy-open binding to restricted collection")?;
     info!(
