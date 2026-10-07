@@ -100,6 +100,20 @@ The sync service consumes core's public APIs directly — no shared trait contra
 - `NodeService` — for writing pulled changes to local DB
 - Node models — for reading/writing node data
 
+### Sync state on the settings node (ADR-083)
+
+The daemon composes core through `DaemonExtensions` (`nodespaced-sync/src/sync_settings.rs`):
+
+- It declares `sync` as a supported extension, so a database whose settings node lists `sync` in
+  `required_extensions` opens, and a daemon without it refuses that database.
+- It registers `sync-database-settings`, a subtype of `database-settings`, with its own behaviour.
+  `sync_enabled`, `auth_status`, `bound_tenant_schema` and `bound_tenant_collection` live on the
+  settings singleton as that subtype. The first Sync write retypes the singleton and adds `sync` to
+  `required_extensions`; a database Sync has not written to reads as unbound, sync off, `local`.
+- The registry mirror of the binding uses the `sync_bound_tenant_*` extension keys.
+- The settings node and its `has_role` edge never leave the device: `nodespace_sync::device_local`
+  defines the rule, and every push and pull path asks it.
+
 **Keep this surface minimal.** Push complexity into the sync crate. Sync should only import `EventEnvelope`, `CancellationToken`, `AppServices`, and node models from core.
 
 ## Getting Started as an Agent
