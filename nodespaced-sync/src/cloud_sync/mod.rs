@@ -72,18 +72,18 @@ pub struct SyncConfig {
     /// User identity tag (`<id>` → `<id>@local` dev email + per-user paths).
     pub user_id: String,
     /// Supabase Auth email for the `--auto-signin` password grant (dev/test).
-    /// Always empty in release builds, where the auto sign-in is compiled out.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    /// Debug builds only: the field does not exist in release.
+    #[cfg(debug_assertions)]
     pub email: String,
-    /// Supabase Auth password for `--auto-signin` (dev/test). Always empty in
-    /// release builds.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    /// Supabase Auth password for `--auto-signin` (dev/test). Debug
+    /// builds only.
+    #[cfg(debug_assertions)]
     pub password: String,
     /// Pre-acquired access-token JWT (dev/test). When non-empty, `--auto-signin`
     /// uses it directly instead of the password grant — lets a headless harness
     /// (two-daemon smoke / UI demo) mint JWTs via the admin flow and inject them
-    /// without storing passwords. Always empty in release builds.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    /// without storing passwords. Debug builds only.
+    #[cfg(debug_assertions)]
     pub access_token: String,
 }
 

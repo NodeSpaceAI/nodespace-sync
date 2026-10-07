@@ -180,22 +180,15 @@ fn auto_signin_requested(args: &Args) -> bool {
 
 /// The `(email, password, access_token)` the `--auto-signin` boot path signs in
 /// with. Secrets are env-only (no CLI argv: `ps`-visible to other local users).
-/// In release builds this returns empty strings WITHOUT touching the environment,
-/// so no secret is ever read there for this purpose.
+/// Debug builds only: in release there is no such function, no `SyncConfig`
+/// field to hold the values, and so no environment read of these secrets.
+#[cfg(debug_assertions)]
 fn auto_signin_credentials(args: &Args) -> (String, String, String) {
-    #[cfg(debug_assertions)]
-    {
-        (
-            args.email.clone(),
-            std::env::var("NODESPACED_SYNC_PASSWORD").unwrap_or_default(),
-            std::env::var("NODESPACED_SYNC_ACCESS_TOKEN").unwrap_or_default(),
-        )
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = args;
-        (String::new(), String::new(), String::new())
-    }
+    (
+        args.email.clone(),
+        std::env::var("NODESPACED_SYNC_PASSWORD").unwrap_or_default(),
+        std::env::var("NODESPACED_SYNC_ACCESS_TOKEN").unwrap_or_default(),
+    )
 }
 
 /// Resolved through `nodespace_daemon::nodespace_dir()` (not a raw `$HOME` read) so
@@ -752,6 +745,7 @@ async fn run() -> Result<()> {
     }
 
     // --- Sync services -----------------------------------------------
+    #[cfg(debug_assertions)]
     let (email, password, access_token) = auto_signin_credentials(&args);
     let sync_config = SyncConfig {
         base_url: args.supabase_url.clone(),
@@ -759,8 +753,11 @@ async fn run() -> Result<()> {
         schema,
         collection,
         user_id: args.user_id.clone(),
+        #[cfg(debug_assertions)]
         email,
+        #[cfg(debug_assertions)]
         password,
+        #[cfg(debug_assertions)]
         access_token,
     };
     // Base directory for this daemon's own local sync-service state (per-database
@@ -1452,24 +1449,18 @@ mod tests {
         }
     }
 
-    // No secret may be read from the environment for the auto sign-in in a release
-    // build, and the NODESPACED_SYNC_AUTO_SIGNIN route must not enable it either.
-    // The variables are unique to this test run; it is the only reader in the
-    // process that matters (`Args` and the helper are the only consumers).
+    // The NODESPACED_SYNC_AUTO_SIGNIN route must not enable the auto sign-in in a
+    // release build either. (The credential reads, `auto_signin_credentials` and
+    // the `SyncConfig` fields they fill, do not exist in release, which the
+    // compiler enforces.) The variable is restored afterwards.
     #[cfg(not(debug_assertions))]
     #[test]
-    fn auto_signin_ignores_the_environment_in_release_builds() {
+    fn auto_signin_env_route_is_ignored_in_release_builds() {
         std::env::set_var("NODESPACED_SYNC_AUTO_SIGNIN", "true");
-        std::env::set_var("NODESPACED_SYNC_PASSWORD", "release-test-secret");
-        std::env::set_var("NODESPACED_SYNC_ACCESS_TOKEN", "release-test-jwt");
-        std::env::set_var("NODESPACED_SYNC_EMAIL", "env@example.com");
-        let parsed = Args::try_parse_from(["nodespaced-sync"]).expect("no flags parse");
+        let parsed = Args::try_parse_from(["nodespaced-sync"]);
+        std::env::remove_var("NODESPACED_SYNC_AUTO_SIGNIN");
+        let parsed = parsed.expect("no flags parse");
         assert!(!auto_signin_requested(&parsed));
-        assert_eq!(
-            auto_signin_credentials(&parsed),
-            (String::new(), String::new(), String::new()),
-            "release builds must not read the credential environment"
-        );
     }
 
     // The bind must leave the socket at 0o600 whatever the ambient umask would

@@ -1546,8 +1546,11 @@ mod tests {
             schema: "tenant_demo".into(),
             collection: "c0000000-0000-0000-0000-000000000001".into(),
             user_id: "alice".into(),
+            #[cfg(debug_assertions)]
             email: "alice@example.com".into(),
+            #[cfg(debug_assertions)]
             password: "pw".into(),
+            #[cfg(debug_assertions)]
             access_token: String::new(),
         }
     }
