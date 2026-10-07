@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "bump:core-rev": "bun run scripts/bump-core-rev.ts",
+    "canary": "bun run scripts/canary.ts",
     "hooks:install": "bun run scripts/install-git-hooks.ts",
     "prepare": "bun run scripts/install-git-hooks.ts"
   },

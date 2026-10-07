@@ -199,6 +199,19 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 - `package.json` carries no runtime JS dependencies — only dev-only tooling typings. Do not
   turn this into a JavaScript project.
 
+### Core Canary and Mirrored Workarounds
+
+A scheduled job (`.github/workflows/canary.yml`, `bun run canary` locally) moves the core pin
+without committing and runs the checks, so a core change that would break Sync is seen the night
+it lands, not when we next bump. Every workaround in this repo that **mirrors core code** (a
+copied test, a name removed from core's configuration) carries a comment directly above it naming
+the core file it mirrors, and has one entry in `canary/mirrors.json` (`workaround`, `mirrors`,
+`sha256`, `note`; the format is in the header of `scripts/canary.ts`). The canary hashes the
+mirrored file at the target core revision and fails, naming the entry, when it changed: a quiet
+core change that does not break the build would otherwise leave the copy stale. If either of the
+two known workarounds (the copied window-capability test, removing core's sidecar entry by name)
+bites twice, that is the signal for core to add a generic hook.
+
 ### Pre-Push Test Gate
 
 There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` — which runs
