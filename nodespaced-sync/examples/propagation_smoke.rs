@@ -5,7 +5,7 @@
 //! node on A and waits for it to appear on B (via the orchestrator's
 //! push → pull pipeline).
 //!
-//! Two real `nodespaced-sync` daemons sync through **Supabase** (Realtime +
+//! Two real `nodespaced` daemons sync through **Supabase** (Realtime +
 //! PostgREST) — the headless precursor to the two-window UI demo (M3/#75). Both
 //! sign in as the same Supabase user (two devices) sharing a collection; an edit
 //! on A round-trips to B through the cloud.
@@ -18,7 +18,7 @@
 //! # A: NODESPACED_ADDR='[::1]:50071' NODESPACED_DB_PATH=/tmp/nssync-a/db \
 //! #    NODESPACED_SYNC_SUPABASE_URL=… NODESPACED_SYNC_ANON_KEY=… \
 //! #    NODESPACED_SYNC_ACCESS_TOKEN=<jwt> \
-//! #    cargo run -p nodespaced-sync -- --user-id smoke-a --auto-signin &
+//! #    cargo run -p nodespaced-sync --bin nodespaced -- --user-id smoke-a --auto-signin &
 //! # B: same with :50072, /tmp/nssync-b/db, --user-id smoke-b &
 //! # then: cargo run -p nodespaced-sync --example propagation_smoke
 //! ```

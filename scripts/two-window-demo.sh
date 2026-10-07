@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Two-window NodeSpace Sync demo on Supabase (M3).
 #
-# Launches two `nodespaced-sync` daemons (two devices of the same Supabase user
+# Launches two `nodespaced` daemons (two devices of the same Supabase user
 # sharing the collection) and two NodeSpace desktop windows, each pointed at its
 # own daemon over UDS. An edit in window A appears in window B through Supabase.
 #
 # Prereqs:
-#   - sync:  cargo build -p nodespaced-sync --bin nodespaced-sync   (target/debug/nodespaced-sync)
+#   - sync:  cargo build -p nodespaced-sync --bin nodespaced   (target/debug/nodespaced)
 #   - core:  cd core/packages/desktop-app && bunx tauri build      (the NodeSpace.app bundle)
 #   - /Users/mayanktomar/nodespace/.env with SUPABASE_ACCESS_TOKEN
 #
@@ -17,7 +17,7 @@ SYNC=/Users/mayanktomar/nodespace/sync
 CORE=/Users/mayanktomar/nodespace/core
 REF=vorydxpabgkmikbhwdse; URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-DAEMON="$SYNC/target/debug/nodespaced-sync"
+DAEMON="$SYNC/target/debug/nodespaced"
 # The built app's inner binary (run directly so we can pass per-instance env).
 # tauri emits into the workspace target dir; CFBundleExecutable is `nodespace-app`.
 APP_BIN="$CORE/target/release/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-app"

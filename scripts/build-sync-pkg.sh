@@ -4,7 +4,7 @@
 # scripts/build-pkg.sh. Produces a flat package that installs:
 #
 #   /usr/local/bin/nodespace                       (CLI)
-#   /usr/local/bin/nodespaced-sync                  (Sync daemon)
+#   /usr/local/bin/nodespaced                       (Sync daemon, replaces core's)
 #   /Applications/NodeSpace.app                    (Sync GUI)
 #   /Library/LaunchAgents/com.nodespace.daemon.plist
 #
@@ -46,7 +46,10 @@ else
 fi
 
 TAURI_APP_PATH="${SYNC_APP:-$BUNDLE_BASE/macos/NodeSpace.app}"
-NODESPACED_SYNC_BIN="${SYNC_DAEMON_BIN:-$SIDE_DIR/nodespaced-sync-$BIN_TRIPLE}"
+# The ONE daemon name (no suffix); must equal the [[bin]] name in nodespaced-sync/Cargo.toml
+# and the plist/postinstall paths (scripts/names-agree.test.ts asserts this).
+DAEMON_BIN_NAME="nodespaced"
+NODESPACED_SYNC_BIN="${SYNC_DAEMON_BIN:-$SIDE_DIR/nodespaced-$BIN_TRIPLE}"
 NODESPACE_CLI_BIN="${SYNC_CLI_BIN:-$SIDE_DIR/nodespace-$BIN_TRIPLE}"
 
 # Deployment-wide Supabase endpoint (same source as build-sync-dmg.sh). Only the
@@ -104,7 +107,7 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     # apply --options runtime / --timestamp to that nested code — it left the
     # per-arch sidecars unsigned / hardened-runtime-less, so notarization returned
     # "Invalid" (e.g. "The binary is not signed", "does not have the hardened
-    # runtime enabled" on Resources/binaries/nodespaced-sync-*). Sign each nested
+    # runtime enabled" on Resources/binaries/nodespaced-*). Sign each nested
     # Mach-O explicitly first, then seal the bundle last WITHOUT --deep.
     while IFS= read -r nested; do
         if file "$nested" | grep -q 'Mach-O'; then
@@ -124,9 +127,9 @@ echo "==> Assembling payload"
 rm -rf "$BUILD_DIR"
 mkdir -p "$PAYLOAD_ROOT/usr/local/bin" "$PAYLOAD_ROOT/Applications" "$PAYLOAD_ROOT/Library/LaunchAgents"
 cp "$NODESPACE_CLI_BIN"  "$PAYLOAD_ROOT/usr/local/bin/nodespace"
-cp "$NODESPACED_SYNC_BIN" "$PAYLOAD_ROOT/usr/local/bin/nodespaced-sync"
+cp "$NODESPACED_SYNC_BIN" "$PAYLOAD_ROOT/usr/local/bin/$DAEMON_BIN_NAME"
 cp -R "$TAURI_APP_PATH"  "$PAYLOAD_ROOT/Applications/NodeSpace.app"
-chmod 755 "$PAYLOAD_ROOT/usr/local/bin/nodespace" "$PAYLOAD_ROOT/usr/local/bin/nodespaced-sync"
+chmod 755 "$PAYLOAD_ROOT/usr/local/bin/nodespace" "$PAYLOAD_ROOT/usr/local/bin/$DAEMON_BIN_NAME"
 
 # Substitute the tenant config into the LaunchAgent plist.
 sed -e "s|__NODESPACED_SYNC_SUPABASE_URL__|$SYNC_SUPABASE_URL|g" \

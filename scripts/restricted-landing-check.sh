@@ -11,13 +11,13 @@
 #   3. An EXPLICIT --collection is bound verbatim (dev smokes, private tenants, and
 #      the intentional shared-restricted workspace of sync#303 are never re-minted).
 #
-# Usage:  bash scripts/restricted-landing-check.sh [path-to-nodespaced-sync]
-#         (defaults to target/debug/nodespaced-sync)
+# Usage:  bash scripts/restricted-landing-check.sh [path-to-nodespaced]
+#         (defaults to target/debug/nodespaced)
 # ──────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
 SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${1:-$SYNC/target/debug/nodespaced-sync}"
+BIN="${1:-$SYNC/target/debug/nodespaced}"
 [ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-sync)"; exit 1; }
 
 LEGACY="c0000000-0000-0000-0000-000000000001"

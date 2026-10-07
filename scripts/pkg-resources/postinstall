@@ -3,37 +3,35 @@
 #
 # Payload layout (relative to the install location /):
 #   usr/local/bin/nodespace          (CLI)
-#   usr/local/bin/nodespaced-sync     (Sync daemon)
+#   usr/local/bin/nodespaced          (Sync daemon; the ONE daemon name, replaces core's)
 #   Applications/NodeSpace.app
 #   Library/LaunchAgents/com.nodespace.daemon.plist
 #
 # This script:
-#   1. Detects a community daemon already registered under the same launchd
-#      label and logs that the Sync daemon is taking it over (Sync-over-Community
-#      is an upgrade — no prompt; the inverse, Community-over-Sync, is guarded in
-#      the community installer via `nodespaced --edition`).
+#   1. Checks that the installed daemon reports the expected product (`sync`):
+#      the Sync daemon replaces core's at the same path, so a different answer
+#      means the wrong binary was packaged.
 #   2. Fixes ownership/permissions on the installed files.
-#   3. (Re)loads the launchd service pointing at nodespaced-sync for the user.
+#   3. (Re)loads the launchd service pointing at nodespaced for the user.
 
 set -euo pipefail
 
 INSTALL_PREFIX="/usr/local/bin"
 LAUNCHD_PLIST="/Library/LaunchAgents/com.nodespace.daemon.plist"
 LAUNCHD_LABEL="com.nodespace.daemon"
-COMMUNITY_DAEMON="${INSTALL_PREFIX}/nodespaced"
-SYNC_DAEMON="${INSTALL_PREFIX}/nodespaced-sync"
+SYNC_DAEMON="${INSTALL_PREFIX}/nodespaced"
+# Must equal the product the daemon reports (`--edition`) and the app's
+# NodeSpaceProduct value; scripts/names-agree.test.ts keeps the three in step.
+EXPECTED_PRODUCT="sync"
 
 # ---------------------------------------------------------------------------
-# Community → Sync takeover notice. If a community daemon is installed, the Sync
-# service replaces it under the shared label; log the swap so it is visible.
+# The payload replaced core's daemon at this path. Warn (do not abort the install)
+# if what is now there does not report the Sync product.
 # ---------------------------------------------------------------------------
-if [[ -x "${COMMUNITY_DAEMON}" ]]; then
-    EXISTING_EDITION="unknown"
-    if codesign --verify --quiet "${COMMUNITY_DAEMON}" 2>/dev/null; then
-        EXISTING_EDITION="$("${COMMUNITY_DAEMON}" --edition 2>/dev/null || echo "unknown")"
-    fi
-    if [[ "${EXISTING_EDITION}" == "community" ]]; then
-        echo "NodeSpace Sync: replacing the community daemon under launchd label ${LAUNCHD_LABEL}." >&2
+if [[ -x "${SYNC_DAEMON}" ]]; then
+    INSTALLED_PRODUCT="$("${SYNC_DAEMON}" --edition 2>/dev/null || echo "unknown")"
+    if [[ "${INSTALLED_PRODUCT}" != "${EXPECTED_PRODUCT}" ]]; then
+        echo "NodeSpace Sync: ${SYNC_DAEMON} reports product '${INSTALLED_PRODUCT}', expected '${EXPECTED_PRODUCT}'." >&2
     fi
 fi
 
@@ -60,7 +58,7 @@ chown root:wheel "${SYNC_DAEMON}" || true
 # ---------------------------------------------------------------------------
 # LaunchAgent: (re)load the Sync service for the installing (GUI) user. Boot out
 # any existing registration first — community or a prior Sync install — so the
-# new plist (pointing at nodespaced-sync) takes effect; only one daemon runs
+# new plist (pointing at nodespaced) takes effect; only one daemon runs
 # under the label, avoiding a SQLite-lock fight (ADR-031).
 # ---------------------------------------------------------------------------
 if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then

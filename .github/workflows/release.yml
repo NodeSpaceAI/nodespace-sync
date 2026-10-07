@@ -1,6 +1,6 @@
 # Build + publish a signed, notarized NodeSpace **Sync** installer to GitHub
 # Releases (#210), mirroring nodespace-core's release.yml. Produces a per-tenant
-# macOS .pkg (GUI + nodespace CLI + nodespaced-sync daemon + launchd service) plus
+# macOS .pkg (GUI + nodespace CLI + nodespaced (Sync) daemon + launchd service) plus
 # the universal .zip, and uploads them to the release.
 #
 # Required ORG-level secrets (shared with nodespace-core — provision at the org so
@@ -300,13 +300,12 @@ jobs:
           TRIPLE=x86_64-pc-windows-msvc
           BIN_DIR="ns/core/packages/desktop-app/src-tauri/binaries"
           mkdir -p "$BIN_DIR"
-          # Sync daemon + community daemon + CLI stub (core) — all three
-          # satisfy tauri.pro.conf.json externalBin for this triple. The CLI is a
+          # Sync daemon (the one `nodespaced`, replacing core's) + CLI stub (core) —
+          # both satisfy tauri.pro.conf.json externalBin for this triple. The CLI is a
           # stub on Windows until Named-Pipe transport lands (nodespace-core#1452).
-          ( cd ns/sync && cargo build --release -p nodespaced-sync --bin nodespaced-sync --target "$TRIPLE" )
-          cp "ns/sync/target/$TRIPLE/release/nodespaced-sync.exe" "$BIN_DIR/nodespaced-sync-$TRIPLE.exe"
-          ( cd ns/core && cargo build --release -p nodespace-daemon -p nodespace-cli --target "$TRIPLE" )
-          cp "ns/core/target/$TRIPLE/release/nodespaced.exe" "$BIN_DIR/nodespaced-$TRIPLE.exe"
+          ( cd ns/sync && cargo build --release -p nodespaced-sync --bin nodespaced --target "$TRIPLE" )
+          cp "ns/sync/target/$TRIPLE/release/nodespaced.exe" "$BIN_DIR/nodespaced-$TRIPLE.exe"
+          ( cd ns/core && cargo build --release -p nodespace-cli --target "$TRIPLE" )
           cp "ns/core/target/$TRIPLE/release/nodespace.exe"  "$BIN_DIR/nodespace-$TRIPLE.exe"
 
       - name: Build Sync app (.msi + .exe)

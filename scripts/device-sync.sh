@@ -27,7 +27,7 @@
 #   Everything lands in a DURABLE, timestamped per-run dir:
 #       ~/nodespace/logs/device-sync/<device>/<YYYYmmdd-HHMMSS>/
 #         ├── manifest.txt   device, config, git commits, binary versions, status
-#         ├── daemon.log      nodespaced-sync (RUST_LOG, default info)
+#         ├── daemon.log      nodespaced (RUST_LOG, default info)
 #         ├── app.log         the desktop app (gRPC connect, sign-in, sync)
 #         └── run.log         this script's own output + checkpoints
 #   `…/<device>/latest` symlinks the newest run. For deeper traces:
@@ -58,7 +58,7 @@ SUPABASE_URL="https://$REF.supabase.co"
 SCHEMA="tenant_demo"
 COLLECTION="c0000000-0000-0000-0000-000000000001"   # shared collection both devices join
 
-DAEMON="$SYNC/target/debug/nodespaced-sync"
+DAEMON="$SYNC/target/debug/nodespaced"
 APP_BIN="$CORE/target/release/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-app"
 
 # Device-unique identity so two devices (or this + the demo) never collide.
@@ -92,7 +92,7 @@ echo "✓ fetched publishable anon key"
 
 # ── Build (daemon always — incremental; app only when missing or REBUILD_APP=1) ─
 echo "▶ building daemon (cargo build -p nodespaced-sync)…"
-( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced-sync ) || exit 1
+( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced ) || exit 1
 if [ ! -x "$APP_BIN" ] || [ "${REBUILD_APP:-0}" = "1" ]; then
   echo "▶ building desktop app (bunx tauri build) — this takes a while…"
   # The final bundle_dmg.sh step exits non-zero (harmless — only the optional .dmg
@@ -124,7 +124,7 @@ RUST_LOG_LEVEL="${RUST_LOG:-info}"
 echo "✓ wrote manifest: $MANIFEST"
 
 # ── Clean this device's previous run (NOT the demo's paths) ────────────────────
-pkill -f "nodespaced-sync --user-id $USER_ID" 2>/dev/null
+pkill -f "nodespaced --user-id $USER_ID" 2>/dev/null
 rm -rf "/tmp/ns-$USER_ID" "$SOCK"
 # Fresh local app+daemon state so the device re-pulls cleanly from cloud (avoids
 # an empty DB booting with a stale sync cursor — the two-window-demo wipe fix).

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live concurrent-edit LWW round-trip.
 #
-# Two headless `nodespaced-sync` daemons (two devices of one Supabase user, shared
+# Two headless `nodespaced` daemons (two devices of one Supabase user, shared
 # collection). They create one shared node, then BOTH edit it; the `conflict_lww_check`
 # example asserts OCC + true Last-Writer-Wins converges both devices on the newer
 # writer's content (no orphan / duplicate / lost node).
@@ -18,7 +18,7 @@ ENV_FILE="${NS_ENV_FILE:-$SYNC/../.env}"
 REF="${NS_SUPABASE_REF:-vorydxpabgkmikbhwdse}"
 URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-BIN="$SYNC/target/debug/nodespaced-sync"
+BIN="$SYNC/target/debug/nodespaced"
 
 [ -f "$ENV_FILE" ] || { echo "missing env file: $ENV_FILE (set NS_ENV_FILE)"; exit 1; }
 set -a; . "$ENV_FILE"; set +a
@@ -33,7 +33,7 @@ JWT=$(curl -s -X POST "$URL/auth/v1/verify" -H "apikey: $ANON" -H "Content-Type:
 [ -n "$JWT" ] || { echo "JWT mint failed"; exit 1; }
 echo "✓ minted owner JWT"
 
-[ -x "$BIN" ] || { echo "▶ building nodespaced-sync…"; ( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced-sync ) || exit 1; }
+[ -x "$BIN" ] || { echo "▶ building nodespaced…"; ( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced ) || exit 1; }
 ( cd "$SYNC" && cargo build -q -p nodespaced-sync --example conflict_lww_check ) || exit 1
 
 rm -rf /tmp/cf-a /tmp/cf-b /tmp/ns-cf-a.sock /tmp/ns-cf-b.sock \

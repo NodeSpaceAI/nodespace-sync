@@ -21,13 +21,13 @@
 # writes auth_status=connected once the session binds), so it is exercised by
 # the live/device checklist, not here.
 #
-# Usage:  bash scripts/admin-flow-state-check.sh [path-to-nodespaced-sync]
-#         (defaults to target/debug/nodespaced-sync)
+# Usage:  bash scripts/admin-flow-state-check.sh [path-to-nodespaced]
+#         (defaults to target/debug/nodespaced)
 # ──────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
 SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${1:-$SYNC/target/debug/nodespaced-sync}"
+BIN="${1:-$SYNC/target/debug/nodespaced}"
 [ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-sync)"; exit 1; }
 command -v sqlite3 >/dev/null || { echo "✗ sqlite3 not found on PATH"; exit 1; }
 

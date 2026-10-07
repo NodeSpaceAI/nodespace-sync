@@ -1,6 +1,6 @@
 //! Verify the EXACT daemons the two open demo windows are attached to.
 //!
-//! `scripts/two-window-demo.sh` runs two `nodespaced-sync` daemons on UDS sockets
+//! `scripts/two-window-demo.sh` runs two `nodespaced` daemons on UDS sockets
 //! `/tmp/ns-demo-a.sock` / `/tmp/ns-demo-b.sock`, each backing one NodeSpace
 //! window. This client speaks gRPC over those same sockets (the wire the windows
 //! use) and asserts, against the LIVE demo:

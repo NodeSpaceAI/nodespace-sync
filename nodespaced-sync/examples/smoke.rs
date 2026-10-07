@@ -1,4 +1,4 @@
-//! End-to-end smoke for `nodespaced-sync`.
+//! End-to-end smoke for `nodespaced`.
 //!
 //! Connects to a running daemon on `--addr` (default `[::1]:50051`),
 //! exercises:
@@ -13,7 +13,7 @@
 //! Run with the daemon already up:
 //!
 //! ```
-//! cargo run -p nodespaced-sync --bin nodespaced-sync -- --addr '[::1]:50051' --db-path /tmp/nssync/db &
+//! cargo run -p nodespaced-sync --bin nodespaced -- --addr '[::1]:50051' --db-path /tmp/nssync/db &
 //! cargo run -p nodespaced-sync --example smoke
 //! ```
 
@@ -42,7 +42,7 @@ async fn main() -> Result<()> {
     } else {
         format!("http://{addr}")
     };
-    println!("nodespaced-sync smoke: connecting to {addr}");
+    println!("nodespaced smoke: connecting to {addr}");
 
     let channel = tonic::transport::Channel::from_shared(addr.clone())?
         .connect_timeout(Duration::from_secs(3))
@@ -109,6 +109,6 @@ async fn main() -> Result<()> {
         first.state, first.detail
     );
 
-    println!("\nALL OK — nodespaced-sync is serving both NodeService and CloudSyncService.");
+    println!("\nALL OK — nodespaced is serving both NodeService and CloudSyncService.");
     Ok(())
 }
