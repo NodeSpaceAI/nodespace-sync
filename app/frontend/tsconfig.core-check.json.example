@@ -1,0 +1,49 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@nodespace/extension-api": [
+        "./src/lib/extension-api"
+      ],
+      "@nodespace/extension-api/*": [
+        "./src/lib/extension-api/*"
+      ],
+      "@tauri-apps/api": [
+        "../../node_modules/@tauri-apps/api"
+      ],
+      "@tauri-apps/api/*": [
+        "../../node_modules/@tauri-apps/api/*"
+      ],
+      "svelte": [
+        "../../node_modules/svelte"
+      ],
+      "svelte/*": [
+        "../../node_modules/svelte/*"
+      ],
+      "vitest": [
+        "../../node_modules/vitest"
+      ],
+      "vitest/*": [
+        "../../node_modules/vitest/*"
+      ],
+      "@testing-library/svelte": [
+        "../../node_modules/@testing-library/svelte"
+      ],
+      "$lib": [
+        "./src/lib"
+      ],
+      "$lib/*": [
+        "./src/lib/*"
+      ],
+      "$app/types": [
+        "./.svelte-kit/types/index.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/vite-env.d.ts",
+    "src/app.d.ts",
+    "<SYNC_REPO>/app/frontend/**/*.ts",
+    "<SYNC_REPO>/app/frontend/**/*.svelte"
+  ]
+}

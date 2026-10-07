@@ -1,0 +1,32 @@
+[package]
+name = "nodespace-sync-app"
+version = "0.1.0"
+edition = "2021"
+description = "NodeSpace Sync desktop app: core's app library plus the Sync plugin and daemon profile"
+publish = false
+default-run = "nodespace-sync-app"
+
+[[bin]]
+name = "nodespace-sync-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+# The bundle-staging helper build.rs runs before tauri_build::build().
+nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "a1c0783b422e734921650a1c8284314fb31fcc2f" }
+
+[dependencies]
+nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "a1c0783b422e734921650a1c8284314fb31fcc2f" }
+tauri = { version = "2", features = [] }
+# Direct dependencies only for their permission files: core's window capability
+# (added by nodespace-app-lib's run) grants opener:default and dialog:default,
+# and tauri_build resolves it against this crate's direct dependencies only.
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+# The Sync plugin (its own crate, so its permission files reach the ACL).
+tauri-plugin-nodespace-sync = { path = "plugin" }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+serde_json = "1"
+toml = "0.8"

@@ -1,0 +1,15 @@
+[package]
+name = "tauri-plugin-nodespace-sync"
+version = "0.1.0"
+edition = "2021"
+description = "NodeSpace Sync Tauri plugin: the sync_* commands, invoked as plugin:nodespace-sync|<command>"
+publish = false
+# Tauri finds a plugin's permission files through this key: tauri_build in the
+# app crate reads the permissions of its DIRECT dependencies that declare it.
+links = "tauri-plugin-nodespace-sync"
+
+[dependencies]
+tauri = "2"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

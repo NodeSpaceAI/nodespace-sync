@@ -1,0 +1,16 @@
+{
+  "version": "0.1.0",
+  "bundle": {
+    "macOS": {
+      "infoPlist": "Info.sync.plist"
+    },
+    "externalBin": [
+      "binaries/nodespaced-sync"
+    ]
+  },
+  "x-overlay": {
+    "removeExternalBin": [
+      "binaries/nodespaced"
+    ]
+  }
+}
