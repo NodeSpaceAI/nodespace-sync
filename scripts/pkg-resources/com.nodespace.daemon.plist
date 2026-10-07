@@ -3,7 +3,7 @@
     "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Same label as the community daemon: a Pro .pkg replaces the
+    <!-- Same label as the community daemon: a Sync .pkg replaces the
          community service under this label rather than running a second daemon
          that would fight for the SQLite lock (ADR-031: one daemon owns the DB;
          the GUI + CLI connect to it over the socket). -->
@@ -12,20 +12,20 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/nodespaced-pro</string>
+        <string>/usr/local/bin/nodespaced-sync</string>
     </array>
 
-    <!-- Deployment-wide Supabase endpoint baked at build time (build-pro-pkg.sh
+    <!-- Deployment-wide Supabase endpoint baked at build time (build-sync-pkg.sh
          substitutes these placeholders). The anon key is the PUBLISHABLE key (safe
          to ship); the per-user JWT is NOT here — the daemon resumes its session from
          the macOS keychain. The tenant (schema + collection) is bound per database
          at runtime and is deliberately NOT baked here. -->
     <key>EnvironmentVariables</key>
     <dict>
-        <key>NODESPACED_PRO_SUPABASE_URL</key>
-        <string>__NODESPACED_PRO_SUPABASE_URL__</string>
-        <key>NODESPACED_PRO_ANON_KEY</key>
-        <string>__NODESPACED_PRO_ANON_KEY__</string>
+        <key>NODESPACED_SYNC_SUPABASE_URL</key>
+        <string>__NODESPACED_SYNC_SUPABASE_URL__</string>
+        <key>NODESPACED_SYNC_ANON_KEY</key>
+        <string>__NODESPACED_SYNC_ANON_KEY__</string>
     </dict>
 
     <!-- Restart the daemon automatically if it exits for any reason. -->
@@ -39,10 +39,10 @@
     <!-- Log to the standard macOS user log directory. launchd expands ~ for
          LaunchAgent plists. -->
     <key>StandardOutPath</key>
-    <string>~/Library/Logs/com.nodespace/nodespaced-pro.log</string>
+    <string>~/Library/Logs/com.nodespace/nodespaced-sync.log</string>
 
     <key>StandardErrorPath</key>
-    <string>~/Library/Logs/com.nodespace/nodespaced-pro.log</string>
+    <string>~/Library/Logs/com.nodespace/nodespaced-sync.log</string>
 
     <!-- Throttle rapid restart loops (e.g. crash on startup) to 10s. -->
     <key>ThrottleInterval</key>

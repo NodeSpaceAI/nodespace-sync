@@ -1,0 +1,88 @@
+[package]
+name = "nodespaced-sync"
+version = "0.1.0"
+edition = "2021"
+description = "NodeSpace Sync daemon: composes nodespace-daemon (community) with CloudSyncService"
+publish = false
+
+[[bin]]
+name = "nodespaced-sync"
+path = "src/main.rs"
+
+[dependencies]
+# Pull in core types directly, and the daemon crate for its gRPC
+# `NodeServiceImpl` so we don't duplicate the tonic ↔ core adapter.
+nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "680c35d8a57ab93126c12e886b50b4d8a73fbaa9" }
+nodespace-daemon = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "680c35d8a57ab93126c12e886b50b4d8a73fbaa9" }
+# Agent crate: PtySessionManager + GraphContextAssembler for the
+# AgentSessionService the Sync daemon must register, mirroring the community daemon.
+nodespace-agent = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "680c35d8a57ab93126c12e886b50b4d8a73fbaa9" }
+# NLP engine for embedding generation: the Sync daemon loads the model and
+# runs the EmbeddingProcessor, same as the community daemon. Pinned to the same
+# core rev so the embedding-service types line up.
+nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "680c35d8a57ab93126c12e886b50b4d8a73fbaa9" }
+
+# In-process sync orchestrator + auth primitives.
+nodespace-sync = { path = ".." }
+
+# gRPC + async.
+tonic = "0.12"
+prost = "0.13"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+futures = "0.3"
+
+# Errors + logging.
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI.
+clap = { version = "4", features = ["derive", "env"] }
+
+# Crypto/HTTP primitives for the from-scratch PKCE S256 client (src/auth/pkce.rs).
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Pin a rustls CryptoProvider: reqwest(aws-lc-rs) + tokio-tungstenite(ring, via
+# nodespace-sync) leave the process default ambiguous, so TLS panics on first use
+# unless one is installed in main().
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# OS keychain for the Sync session refresh token. The backend is selected
+# per-OS so the Sync daemon builds on every target the installers ship:
+# macOS Security framework, Windows Credential Manager, Linux Secret Service. The
+# `keyring::Entry` API is identical across backends, so keychain.rs is unchanged.
+
+[dev-dependencies]
+tempfile = "3"
+tower = "0.4"
+hyper-util = "0.1"
+# Raw connection to a test SQLite file, to construct a `has_child` edge directly
+# and bypass the service-layer ADR-059 §2 root-only-membership guard — simulating
+# stale/legacy data written before that invariant existed, for the
+# migrate_legacy_binding re-file-failure regression test (sync#476).
+libsql = { version = "0.6", default-features = false, features = ["core"] }
+
+[build-dependencies]
+tonic-build = "0.12"
+protoc-bin-vendored = "3"
+
+# Per-OS keychain backend (see the note by the keychain dependency above).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }

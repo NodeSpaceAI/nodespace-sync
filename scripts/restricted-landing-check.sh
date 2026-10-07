@@ -2,7 +2,7 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Headless check for the sync#297 per-install RESTRICTED landing collection.
 #
-# No live Supabase / OAuth needed. Boots the Pro daemon on fresh databases with
+# No live Supabase / OAuth needed. Boots the Sync daemon on fresh databases with
 # NO --collection (the production default — the desktop launcher injects none) and
 # asserts:
 #   1. Each fresh install MINTS its OWN collection — never the legacy shared-OPEN
@@ -11,14 +11,14 @@
 #   3. An EXPLICIT --collection is bound verbatim (dev smokes, private tenants, and
 #      the intentional shared-restricted workspace of sync#303 are never re-minted).
 #
-# Usage:  bash scripts/restricted-landing-check.sh [path-to-nodespaced-pro]
-#         (defaults to target/debug/nodespaced-pro)
+# Usage:  bash scripts/restricted-landing-check.sh [path-to-nodespaced-sync]
+#         (defaults to target/debug/nodespaced-sync)
 # ──────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
 SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${1:-$SYNC/target/debug/nodespaced-pro}"
-[ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-pro)"; exit 1; }
+BIN="${1:-$SYNC/target/debug/nodespaced-sync}"
+[ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-sync)"; exit 1; }
 
 LEGACY="c0000000-0000-0000-0000-000000000001"
 TMP="$(mktemp -d)"

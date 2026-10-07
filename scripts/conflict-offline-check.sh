@@ -18,7 +18,7 @@ ENV_FILE="${NS_ENV_FILE:-$SYNC/../.env}"
 REF="${NS_SUPABASE_REF:-vorydxpabgkmikbhwdse}"
 URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-BIN="$SYNC/target/debug/nodespaced-pro"
+BIN="$SYNC/target/debug/nodespaced-sync"
 DB_A=/tmp/co-a/db; DB_B=/tmp/co-b/db
 SOCK_A=/tmp/ns-co-a.sock; SOCK_B=/tmp/ns-co-b.sock
 
@@ -34,18 +34,18 @@ JWT=$(curl -s -X POST "$URL/auth/v1/verify" -H "apikey: $ANON" -H "Content-Type:
 [ -n "$JWT" ] || { echo "JWT mint failed"; exit 1; }
 echo "✓ minted owner JWT"
 
-( cd "$SYNC" && cargo build -q -p nodespaced-pro --bin nodespaced-pro --example conflict_offline_probe ) || exit 1
+( cd "$SYNC" && cargo build -q -p nodespaced-sync --bin nodespaced-sync --example conflict_offline_probe ) || exit 1
 
 rm -rf /tmp/co-a /tmp/co-b "$SOCK_A" "$SOCK_B" \
        "$HOME/.nodespace/sync-state-co-a.json" "$HOME/.nodespace/sync-state-co-b.json" \
        "$HOME/.nodespace/recovered-items-co-a.jsonl" "$HOME/.nodespace/recovered-items-co-b.jsonl"
-export NODESPACED_PRO_SUPABASE_URL="$URL" NODESPACED_PRO_ANON_KEY="$ANON" \
-       NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLL" \
-       NODESPACED_PRO_ACCESS_TOKEN="$JWT" RUST_LOG="warn"
+export NODESPACED_SYNC_SUPABASE_URL="$URL" NODESPACED_SYNC_ANON_KEY="$ANON" \
+       NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLL" \
+       NODESPACED_SYNC_ACCESS_TOKEN="$JWT" RUST_LOG="warn"
 
 start_a() { NODESPACED_SOCKET="$SOCK_A" NODESPACED_DB_PATH="$DB_A" "$BIN" --user-id co-a --auto-signin >/tmp/co-a.log 2>&1 & echo $!; }
 start_b() { NODESPACED_SOCKET="$SOCK_B" NODESPACED_DB_PATH="$DB_B" "$BIN" --user-id co-b --auto-signin >/tmp/co-b.log 2>&1 & echo $!; }
-probe()   { ( cd "$SYNC" && cargo run -q -p nodespaced-pro --example conflict_offline_probe ); }
+probe()   { ( cd "$SYNC" && cargo run -q -p nodespaced-sync --example conflict_offline_probe ); }
 
 PA=$(start_a); PB=$(start_b)
 cleanup() { kill "$PA" "$PB" 2>/dev/null; }

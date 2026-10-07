@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────────────
-# NodeSpace Pro — single-device launcher for a REAL two-device sync test.
+# NodeSpace Sync — single-device launcher for a REAL two-device sync test.
 #
 # Run this on EACH device (both with the repo + .env set up — see Prereqs). Each
 # device brings up its OWN daemon + desktop app, all pointed at the SAME Supabase
@@ -27,7 +27,7 @@
 #   Everything lands in a DURABLE, timestamped per-run dir:
 #       ~/nodespace/logs/device-sync/<device>/<YYYYmmdd-HHMMSS>/
 #         ├── manifest.txt   device, config, git commits, binary versions, status
-#         ├── daemon.log      nodespaced-pro (RUST_LOG, default info)
+#         ├── daemon.log      nodespaced-sync (RUST_LOG, default info)
 #         ├── app.log         the desktop app (gRPC connect, sign-in, sync)
 #         └── run.log         this script's own output + checkpoints
 #   `…/<device>/latest` symlinks the newest run. For deeper traces:
@@ -58,7 +58,7 @@ SUPABASE_URL="https://$REF.supabase.co"
 SCHEMA="tenant_demo"
 COLLECTION="c0000000-0000-0000-0000-000000000001"   # shared collection both devices join
 
-DAEMON="$SYNC/target/debug/nodespaced-pro"
+DAEMON="$SYNC/target/debug/nodespaced-sync"
 APP_BIN="$CORE/target/release/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-app"
 
 # Device-unique identity so two devices (or this + the demo) never collide.
@@ -91,8 +91,8 @@ ANON_KEY="$(curl -s "https://api.supabase.com/v1/projects/$REF/api-keys?reveal=t
 echo "✓ fetched publishable anon key"
 
 # ── Build (daemon always — incremental; app only when missing or REBUILD_APP=1) ─
-echo "▶ building daemon (cargo build -p nodespaced-pro)…"
-( cd "$SYNC" && cargo build -p nodespaced-pro --bin nodespaced-pro ) || exit 1
+echo "▶ building daemon (cargo build -p nodespaced-sync)…"
+( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced-sync ) || exit 1
 if [ ! -x "$APP_BIN" ] || [ "${REBUILD_APP:-0}" = "1" ]; then
   echo "▶ building desktop app (bunx tauri build) — this takes a while…"
   # The final bundle_dmg.sh step exits non-zero (harmless — only the optional .dmg
@@ -119,21 +119,21 @@ RUST_LOG_LEVEL="${RUST_LOG:-info}"
   echo "core_commit    : $(git -C "$CORE" rev-parse --short HEAD 2>/dev/null)  ($(git -C "$CORE" rev-parse --abbrev-ref HEAD 2>/dev/null))"
   echo "daemon_bin     : $DAEMON  (mtime $(stat -f '%Sm' "$DAEMON" 2>/dev/null || stat -c '%y' "$DAEMON" 2>/dev/null))"
   echo "app_bin        : $APP_BIN  (mtime $(stat -f '%Sm' "$APP_BIN" 2>/dev/null || stat -c '%y' "$APP_BIN" 2>/dev/null))"
-  echo "pro_healthz    : $(curl -s -o /dev/null -w '%{http_code}' --max-time 8 https://pro.nodespace.ai/healthz 2>/dev/null)"
+  echo "worker_healthz : $(curl -s -o /dev/null -w '%{http_code}' --max-time 8 https://pro.nodespace.ai/healthz 2>/dev/null)"
 } > "$MANIFEST"
 echo "✓ wrote manifest: $MANIFEST"
 
 # ── Clean this device's previous run (NOT the demo's paths) ────────────────────
-pkill -f "nodespaced-pro --user-id $USER_ID" 2>/dev/null
+pkill -f "nodespaced-sync --user-id $USER_ID" 2>/dev/null
 rm -rf "/tmp/ns-$USER_ID" "$SOCK"
 # Fresh local app+daemon state so the device re-pulls cleanly from cloud (avoids
 # an empty DB booting with a stale sync cursor — the two-window-demo wipe fix).
 rm -rf "$APP_DB" "$HOME/.nodespace/sync-state-$USER_ID.json"
-# By default also drop the persisted Pro session for a clean run. Set
+# By default also drop the persisted Sync session for a clean run. Set
 # KEEP_SESSION=1 to preserve it and exercise the resume-without-re-login path
 # across runs (the daemon refreshes the saved token at boot — no pill).
 if [ "${KEEP_SESSION:-0}" = "1" ]; then
-  echo "  KEEP_SESSION=1 — preserving persisted Pro session (resume path)"
+  echo "  KEEP_SESSION=1 — preserving persisted Sync session (resume path)"
 else
   rm -f "$HOME/.nodespace/session-$USER_ID.json"
 fi
@@ -141,8 +141,8 @@ fi
 # ── 1. Daemon — Supabase config, NO --auto-signin (waits for the real pill PKCE) ─
 echo "▶ starting daemon ($USER_ID)…"
 NODESPACED_SOCKET="$SOCK" NODESPACED_DB_PATH="$DB" \
-NODESPACED_PRO_SUPABASE_URL="$SUPABASE_URL" NODESPACED_PRO_ANON_KEY="$ANON_KEY" \
-NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLLECTION" \
+NODESPACED_SYNC_SUPABASE_URL="$SUPABASE_URL" NODESPACED_SYNC_ANON_KEY="$ANON_KEY" \
+NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLLECTION" \
 RUST_LOG="$RUST_LOG_LEVEL" \
   "$DAEMON" --user-id "$USER_ID" >"$DLOG" 2>&1 &
 PID_D=$!
@@ -158,7 +158,7 @@ PID_A=$!
 cat <<EOF
 
 ────────────────────────────────────────────────────────────────────────────────
-NodeSpace Pro is up on this device ($DEVICE).
+NodeSpace Sync is up on this device ($DEVICE).
 
   NEXT — sign in (do the SAME on the other device, SAME Supabase account):
     1. In the app, click the sync pill / "Sign in".

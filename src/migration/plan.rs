@@ -1,11 +1,11 @@
-//! Core→Pro migration orchestrator (T16) — scan local nodes → bulk-push them to
+//! Core→Sync migration orchestrator (T16) — scan local nodes → bulk-push them to
 //! Supabase → verify counts, emitting [`MigrationEvent`]s over an mpsc channel for
 //! the gRPC layer to forward.
 //!
 //! Replaces the old SurrealDB `access_tags` stamping: under ADR-036, Postgres RLS
 //! and `member_of` edges replace Stamped ACL, so the migration is a straight push
 //! of every local node into the owner's collection (the per-item helpers live in
-//! [`super::push`]). The plan owns no gRPC types; the nodespaced-pro handler maps
+//! [`super::push`]). The plan owns no gRPC types; the nodespaced-sync handler maps
 //! [`MigrationPhase`] onto the `MigrationProgressEvent::Phase` proto enum.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -24,7 +24,7 @@ use crate::migration::verify::{verify_counts, VerifyReport};
 use crate::push::postgrest::PostgrestWriter;
 
 /// Phases surfaced to the caller. Maps onto the
-/// `nodespace.pro.v1.MigrationProgressEvent.Phase` proto enum at the gRPC
+/// `nodespace.sync.v1.MigrationProgressEvent.Phase` proto enum at the gRPC
 /// boundary (the proto names are kept to avoid a cross-repo break with the
 /// frontend; `Stamping` is repurposed as the push phase, `Verifying` maps to the
 /// proto's `UPLOADING`).
@@ -221,7 +221,7 @@ impl MigrationPlan {
 
         // --- Scan: every migratable local node ---
         // `query_nodes` also returns symbolic-id scaffolding (config nodes, date
-        // pages) that the UUID-keyed cloud schema can't hold; skip those — the Pro
+        // pages) that the UUID-keyed cloud schema can't hold; skip those — the Sync
         // tenant provides its own scaffolding.
         let all = ns
             .query_nodes(NodeFilter::default())

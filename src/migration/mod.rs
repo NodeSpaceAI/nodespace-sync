@@ -1,6 +1,6 @@
-//! Core → Pro migration (T16).
+//! Core→Sync migration (T16).
 //!
-//! On upgrade from community (local-only SurrealDB) to Pro, the user's existing
+//! On upgrade from community (local-only SurrealDB) to NodeSpace Sync, the user's existing
 //! local nodes are **bulk-pushed** to Supabase so cloud sync starts from their
 //! real data. Under ADR-036, Postgres RLS + `member_of` edges replace the old
 //! Stamped-ACL `access_tags` model entirely, so the migration is no longer a
@@ -9,7 +9,7 @@
 //! then verifies the cloud count covers the local count.
 //!
 //! Triggered by the gRPC `InitiateMigration` RPC in
-//! `nodespaced-pro/src/cloud_sync.rs`, which instantiates a [`plan::MigrationPlan`]
+//! `nodespaced-sync/src/cloud_sync.rs`, which instantiates a [`plan::MigrationPlan`]
 //! and forwards its progress events onto the tonic stream.
 //!
 //! ## Phases

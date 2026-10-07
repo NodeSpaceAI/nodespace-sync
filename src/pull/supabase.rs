@@ -128,7 +128,7 @@ pub enum RemoteApply {
     /// REPLICA IDENTITY FULL is not reflected in the realtime DELETE payload, so
     /// `old_record` carries just `id`). The deterministic cloud edge id is resolved
     /// to its endpoints from the apply-side `has_child_edge_endpoints` table
-    /// (`nodespaced_pro::cloud_sync::apply::EdgeCache`), which is durable — an id
+    /// (`nodespaced_sync::cloud_sync::apply::EdgeCache`), which is durable — an id
     /// recorded by an earlier session still resolves after a daemon restart,
     /// unlike a purely in-memory, session-scoped cache.
     RelDeleteById { id: String },

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Structural-sync diagnostic. Two headless `nodespaced-pro`
+# Structural-sync diagnostic. Two headless `nodespaced-sync`
 # daemons (two devices of the same Supabase user, shared collection) + the
 # `structural_sync_check` example, which drives parent/child + ordering + reparent
 # + reorder + outdent on A and asserts the graph structure round-trips to B.
@@ -14,7 +14,7 @@ set -uo pipefail
 SYNC=/Users/mayanktomar/nodespace/sync
 REF=vorydxpabgkmikbhwdse; URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-BIN="$SYNC/target/debug/nodespaced-pro"
+BIN="$SYNC/target/debug/nodespaced-sync"
 
 cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a
 
@@ -29,15 +29,15 @@ JWT=$(curl -s -X POST "$URL/auth/v1/verify" -H "apikey: $ANON" -H "Content-Type:
 echo "✓ minted owner JWT"
 
 # --- build the daemon + example if missing ---
-[ -x "$BIN" ] || { echo "▶ building nodespaced-pro (debug)…"; ( cd "$SYNC" && cargo build -p nodespaced-pro --bin nodespaced-pro ) || exit 1; }
-( cd "$SYNC" && cargo build -p nodespaced-pro --example structural_sync_check ) || exit 1
+[ -x "$BIN" ] || { echo "▶ building nodespaced-sync (debug)…"; ( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced-sync ) || exit 1; }
+( cd "$SYNC" && cargo build -p nodespaced-sync --example structural_sync_check ) || exit 1
 
 # --- launch two daemons (two devices, same user, shared collection) ---
 rm -rf /tmp/nsss-a /tmp/nsss-b /tmp/nsss-a.log /tmp/nsss-b.log \
        "$HOME/.nodespace/sync-state-ss-a.json" "$HOME/.nodespace/sync-state-ss-b.json"
-export NODESPACED_PRO_SUPABASE_URL="$URL" NODESPACED_PRO_ANON_KEY="$ANON" \
-       NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLL" \
-       NODESPACED_PRO_ACCESS_TOKEN="$JWT" RUST_LOG=warn
+export NODESPACED_SYNC_SUPABASE_URL="$URL" NODESPACED_SYNC_ANON_KEY="$ANON" \
+       NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLL" \
+       NODESPACED_SYNC_ACCESS_TOKEN="$JWT" RUST_LOG=warn
 
 NODESPACED_ADDR='[::1]:50071' NODESPACED_DB_PATH=/tmp/nsss-a/db \
   "$BIN" --user-id ss-a --auto-signin >/tmp/nsss-a.log 2>&1 &
@@ -49,7 +49,7 @@ echo "✓ launched daemons A($PID_A) B($PID_B); waiting to bind..."
 sleep 5
 
 # --- run the structural diagnostic ---
-( cd "$SYNC" && cargo run -q -p nodespaced-pro --example structural_sync_check )
+( cd "$SYNC" && cargo run -q -p nodespaced-sync --example structural_sync_check )
 RC=$?
 
 kill "$PID_A" "$PID_B" 2>/dev/null

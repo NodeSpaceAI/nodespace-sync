@@ -1,8 +1,8 @@
-//! Bulk-push primitives for the Core→Pro migration (T16, epic
+//! Bulk-push primitives for the Core→Sync migration (T16, epic
 //! NodeSpaceAI).
 //!
 //! Replaces the old SurrealDB `access_tags` stamping: under ADR-036, Postgres RLS
-//! and `member_of` edges replace Stamped ACL, so migrating a community user to Pro
+//! and `member_of` edges replace Stamped ACL, so migrating a community user to NodeSpace Sync
 //! is just **pushing every local node into the owner's collection** via the atomic
 //! `insert_node_with_member_of` RPC, then pushing the `has_child` tree. The
 //! orchestration and progress live in [`super::plan`]; this module holds the
@@ -30,7 +30,7 @@ use crate::push::PUSH_CONCURRENCY;
 /// Now that `nodes.id` is `TEXT` (ADR-037), every node with a non-empty id
 /// is migratable: date pages (`YYYY-MM-DD`), core-schema slugs (`ai-chat`), and
 /// UUIDs all round-trip natively. The old UUID-only gate stranded every date
-/// page's daily notes on Core→Pro upgrade — exactly the content makes
+/// page's daily notes on Core→Sync upgrade — exactly the content makes
 /// representable in cloud — so it's removed. An empty id is the only non-pushable
 /// case (the cloud PK is `NOT NULL` and the daemon always supplies the real id).
 pub fn is_migratable_id(id: &str) -> bool {
@@ -47,7 +47,7 @@ pub fn is_migratable_id(id: &str) -> bool {
 pub fn node_row(node: &Node) -> Value {
     // Strip localOnly (machine-bound / content-risk) properties before the row
     // leaves this device (ADR-061 §6/§7). This is the single shared row builder
-    // for EVERY push path — live push, connect-heal sweep, and Core→Pro migration
+    // for EVERY push path — live push, connect-heal sweep, and Core→Sync migration
     // — so no path can leak them (e.g. a PTY capture's raw transcript / session id).
     let mut properties = node.properties.clone();
     crate::local_only::strip_for_push(&node.node_type, &mut properties);
@@ -157,7 +157,7 @@ pub fn is_unclassified_ai_chat_rejection(node: &Node, err: &anyhow::Error) -> bo
 /// `created_at`, not `modified_at` — the `relationships` table has no
 /// `modified_at` column at all. Pass `true` for the connect-heal sweep, where
 /// stale cloud edges are the whole point of this function existing. Pass
-/// `false` for the Core→Pro migration (`crate::migration::plan`): a first-ever
+/// `false` for the Core→Sync migration (`crate::migration::plan`): a first-ever
 /// sync into a fresh tenant can never have a pre-existing edge to retire, so the
 /// extra per-child probe would only slow down a bulk one-time push for no
 /// benefit.
@@ -253,7 +253,7 @@ async fn push_children_edges_skipping(
     // matter which child's network round-trip happens to land first. That
     // makes it safe to fan the children out with the same bounded concurrency
     // the OUTER loop across DIFFERENT parents already uses
-    // (`buffer_unordered(PUSH_CONCURRENCY)` in nodespaced-pro's orchestrator —
+    // (`buffer_unordered(PUSH_CONCURRENCY)` in nodespaced-sync's orchestrator —
     // the same shared constant) —
     // closing the gap where a parent with many children paid up to 3
     // sequential round-trips (probe, insert, conditional delete) PER CHILD.
@@ -265,7 +265,7 @@ async fn push_children_edges_skipping(
     //
     // A hard error from one child's edge insert still surfaces as THIS call's
     // `Err` — the same contract the pre-concurrency sequential loop had, which
-    // the Core→Pro migration path (`retire_stale_parents: false`) relies on to
+    // the Core→Sync migration path (`retire_stale_parents: false`) relies on to
     // abort the whole migration via `.context(...)?`. The one difference
     // concurrency introduces: sequentially, an error stopped every LATER child
     // from ever being attempted; concurrently, up to `PUSH_CONCURRENCY`
@@ -276,7 +276,7 @@ async fn push_children_edges_skipping(
     //
     // Materialise owned (position, id) pairs before streaming so the stream
     // carries no borrowed lifetimes (avoids a higher-ranked-lifetime
-    // inference failure — same reason nodespaced-pro's orchestrator does the
+    // inference failure — same reason nodespaced-sync's orchestrator does the
     // same before its own `buffer_unordered` passes).
     //
     // `position` is taken over the FULL sibling list before any skipped child is
@@ -587,7 +587,7 @@ mod tests {
     /// this test's shape: GET (the `parent_edges` probe) always reports no
     /// OTHER live cloud edge; anything else (the edge upsert) always lands.
     /// One request per connection (`Connection: close`), mirroring
-    /// `nodespaced-pro`'s own `spawn_scripted_cloud` test helper.
+    /// `nodespaced-sync`'s own `spawn_scripted_cloud` test helper.
     async fn spawn_delayed_cloud(delay: std::time::Duration) -> String {
         spawn_tracked_cloud(delay, Default::default()).await
     }

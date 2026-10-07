@@ -2,21 +2,21 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Headless check for ADR-053 per-database runtime tenant binding.
 #
-# No live Supabase / OAuth needed. Boots the Pro daemon twice against one local
+# No live Supabase / OAuth needed. Boots the Sync daemon twice against one local
 # database and asserts:
 #   1. First boot (unbound DB) SEEDS the binding from the --schema/--collection
 #      CLI config and resolves that tenant.
 #   2. Second boot with a DIFFERENT --schema does NOT re-seed and resolves the
 #      PERSISTED binding (a bound tenant wins over the CLI tenant).
 #
-# Usage:  bash scripts/tenant-binding-check.sh [path-to-nodespaced-pro]
-#         (defaults to target/debug/nodespaced-pro)
+# Usage:  bash scripts/tenant-binding-check.sh [path-to-nodespaced-sync]
+#         (defaults to target/debug/nodespaced-sync)
 # ──────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
 SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${1:-$SYNC/target/debug/nodespaced-pro}"
-[ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-pro)"; exit 1; }
+BIN="${1:-$SYNC/target/debug/nodespaced-sync}"
+[ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-sync)"; exit 1; }
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

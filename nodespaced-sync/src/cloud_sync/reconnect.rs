@@ -1,0 +1,1485 @@
+//! Reconnect catch-up: node/relationship replay from the sync cursor, pending
+//! invite redemption, and membership reconciliation. Together these implement
+//! phases 2-4 of the architecture doc's reconnect flow (re-authenticate →
+//! membership reconciliation → pull catch-up → push reconciliation sweep →
+//! resume real-time) — everything the orchestrator runs in the background
+//! right after a connection is (re-)established.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use nodespace_core::NodeService;
+use nodespace_sync::pull::membership::{
+    diff_membership, diff_membership_with_access, fetch_accessible_collections,
+    fetch_my_collections, fetch_reachable_node_ids, is_suspicious_wholesale_loss,
+    redeem_my_invites,
+};
+use nodespace_sync::pull::replay::{
+    replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
+};
+use nodespace_sync::pull::supabase::{synced_mark_version, RemoteApply};
+use nodespace_sync::state::SyncStateManager;
+use tokio::sync::{watch, Mutex};
+use tracing::{debug, error, info, warn};
+
+use super::SyncSubtreeAccessGate;
+
+/// Emit a catch-up progress count to the sync pill at most once per this many
+/// rows applied, so a large replay (tens of thousands of rows) advances the
+/// counter without formatting and sending a string per row.
+const PROGRESS_EMIT_EVERY: usize = 500;
+
+/// Node-apply page size: one `bulk_create`/`bulk_update` transaction per this many
+/// replay rows, instead of one autocommit write per row. Matches the fetch
+/// `PAGE_SIZE` so a fetched page maps to one apply transaction (and, later, one
+/// incremental cursor checkpoint). Large enough to amortise the per-transaction
+/// fsync across a 100k+ initial sync; small enough to bound the write-lock hold and
+/// peak memory of a single `INSERT … ` statement.
+const APPLY_PAGE_SIZE: usize = 1000;
+
+/// Format a count with thousands separators for the sync-progress pill
+/// (`24191` → `24,191`), so a large catch-up count stays readable without
+/// pulling in a formatting crate.
+fn with_commas(n: usize) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Identifies one reconnect catch-up cycle.
+///
+/// The orchestrator mints exactly one per cycle and threads it through both the
+/// cursor replay and the membership reconcile. `persist_reconnect_cursor` then
+/// checks that the withheld cursor advance and the reconcile's witness carry the
+/// SAME token — proof the two ran in the same cycle rather than a stale advance
+/// being released against a witness from an unrelated cycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CycleToken(u64);
+
+impl CycleToken {
+    /// Mint a fresh, process-unique cycle marker.
+    pub fn mint() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A completed reconnect replay whose cursor advance is WITHHELD until the
+/// membership reconcile has run this cycle.
+///
+/// [`run_reconnect_replay`] returns this instead of persisting the cursor itself;
+/// [`persist_reconnect_cursor`] consumes it together with the reconcile's
+/// [`ReconcileWitness`]. Its fields are private, so no module outside this one can
+/// forge a cursor advance — the only source is `run_reconnect_replay`.
+#[must_use = "the reconnect cursor is only persisted via persist_reconnect_cursor"]
+pub struct PendingCursorAdvance {
+    /// The node `sync_seq` the replay caught up to (monotonic; may equal the prior
+    /// cursor when the batch was empty but the live path advanced it in-memory).
+    applied_up_to: Option<u64>,
+    /// Whether the replay stopped on a failed row instead of reaching the end of its
+    /// window. The applied prefix is still durable (and worth persisting), but the
+    /// window is NOT closed: rows above `applied_up_to` were fetched and not applied.
+    /// A cycle that halted therefore must not release any cursor freeze — doing so
+    /// would let the next live change advance straight past the row it just failed
+    /// to apply, which is the very unreachability the freezes exist to prevent.
+    halted: bool,
+    /// The cycle this advance belongs to — must match the reconcile witness.
+    cycle: CycleToken,
+}
+
+/// Proof that the access-aware membership reconcile ran in a given cycle.
+///
+/// Constructed ONLY by [`reconcile_membership`] (private fields; a sibling module
+/// cannot build one) and REQUIRED by [`persist_reconnect_cursor`]. Because the
+/// reconnect cursor persist is unreachable without a witness, no future refactor
+/// can advance that cursor in a cycle that skipped the reconcile — and the reconcile
+/// is the only step that removes rows the upsert-only replay cannot: a node
+/// hard-deleted or access-revoked while offline never matches a `sync_seq > cursor`
+/// SELECT, so replay alone leaves the stale local copy behind.
+#[must_use = "pass this to persist_reconnect_cursor to release the withheld cursor advance"]
+pub struct ReconcileWitness {
+    /// The cycle the reconcile ran in — must match the pending advance.
+    cycle: CycleToken,
+}
+
+use super::apply::{
+    apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched,
+    cold_rel_cursor_advance, is_node_delete, reconcile_mentions_sweep, ColdRelSweep, EdgeCache,
+    OrderCache, PageApplyOutcome,
+};
+use super::SyncConfig;
+
+/// Persist the node `sync_seq` cursor mid-replay, after a page has DURABLY applied,
+/// so an interrupted large initial sync resumes from here instead of re-replaying the
+/// whole gap on the next reconnect.
+///
+/// This is a RESUME checkpoint, not the authoritative cycle release:
+/// [`persist_reconnect_cursor`] still gates the end-of-cycle advance on the
+/// membership [`ReconcileWitness`]. Checkpointing here does NOT weaken that invariant:
+/// the reconcile removes rows the upsert-only replay cannot (offline hard-delete /
+/// access revocation) and is FULL-SET (compares the local reachable set against
+/// `my_collection_ids`), NOT cursor-bounded — so a higher persisted cursor never
+/// changes what it removes. A crash between a checkpoint and the reconcile defers the
+/// reconcile to the next reconnect in EITHER design (withheld-only re-replays then
+/// reconciles; this resumes then reconciles) — the reconcile runs at the top of every
+/// cycle regardless, so stale-row cleanup is never skipped, only the re-replay work is
+/// saved. `set_sync_cursor` is monotonic, so a duplicate/out-of-order checkpoint can't
+/// rewind the cursor. A failed save is logged and ignored — the withheld end-of-cycle
+/// persist is the durable backstop.
+async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: u64) {
+    let mut st = sync_state.lock().await;
+    st.set_sync_cursor(seq);
+    if let Err(e) = st.save() {
+        warn!(error = %e, "reconnect replay: incremental cursor checkpoint save failed (continuing)");
+    }
+}
+
+/// One complete reconnect catch-up cycle: cursor replay → membership reconcile →
+/// the reconcile-gated cursor release → lifting the live-cursor freezes.
+///
+/// Run once at session start **and** on every realtime resubscription — a transport
+/// reconnect or a token-rotation rejoin. Both are invisible to `svc.run()` (the
+/// transport self-heals internally), and Realtime only ever delivers rows committed
+/// while a channel is subscribed, so each interruption leaves a window of cloud
+/// writes that nothing else will ever fetch. The same is true of the window before
+/// the FIRST join, and of a row whose live apply failed. Each of those holds the
+/// live node cursor down; this cycle is what replays them and releases the holds.
+///
+/// The freezes are captured BEFORE the replay reads the cursor or probes the cloud
+/// snapshot boundary, so anything that opens or re-arms a freeze while this cycle is
+/// running is not released by it — the cursor stays held until a cycle that started
+/// after it completes. A cycle whose replay HALTED on a failed row releases nothing
+/// at all: it never reached the end of its window.
+///
+/// Returns whether the cycle fully caught up (and therefore released its freezes).
+/// `false` asks the caller to retry — the cursor is held meanwhile, so a failure is
+/// slow, never lossy.
+pub async fn run_catch_up_cycle(
+    config: &SyncConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    progress_tx: &watch::Sender<String>,
+) -> bool {
+    let freezes = sync_state.lock().await.capture_freezes();
+    // The cursor advance the replay computes is WITHHELD (returned, not persisted)
+    // and released by persist_reconnect_cursor only once the access-aware membership
+    // reconcile has run in this SAME cycle — the reconcile is the only step that
+    // removes rows the upsert-only replay cannot (offline hard-delete / access
+    // revocation). The shared CycleToken makes that ordering compile-time required
+    // and runtime-checked, not an artifact of the call order here.
+    let cycle = CycleToken::mint();
+    let pending = run_reconnect_replay(config, jwt, ns, sync_state, cycle, progress_tx).await;
+    // Membership reconcile: catch collections gained/lost while offline (T9). A
+    // kicked user's collection drops out of my_collection_ids here → the lost path
+    // wipes its local subtree. Returns the witness that releases the withheld
+    // cursor advance.
+    let witness = reconcile_membership(config, jwt, ns, sync_state, cycle).await;
+    // Skipped only when the replay GET itself failed (no advance to persist).
+    let Some(pending) = pending else {
+        warn!("reconnect catch-up: replay failed — cursor held for the next attempt");
+        return false;
+    };
+    // Read before the advance is consumed: a halted replay still persists its applied
+    // prefix (that work is durable and worth keeping), but must not release anything.
+    let halted = pending.halted;
+    if let Err(e) = persist_reconnect_cursor(sync_state, pending, witness).await {
+        error!(error = %e, "reconnect catch-up: cursor persist guard tripped — cursor held for next reconnect");
+        return false;
+    }
+    if halted {
+        warn!(
+            "reconnect catch-up: replay halted on a failed row — every cursor freeze held for the next attempt"
+        );
+        return false;
+    }
+    // The replayed window is durable, so the live apply path may move the cursor
+    // again — each freeze only to the extent this cycle actually covered it. A gap or
+    // an apply failure that landed while this cycle ran carries a newer generation and
+    // deliberately still holds.
+    let released = sync_state.lock().await.release_freezes(freezes);
+    debug!(
+        ?freezes,
+        gap_released = released.gap_released,
+        floor_cleared = released.floor_cleared,
+        "reconnect catch-up: live-cursor freezes"
+    );
+    true
+}
+
+/// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
+/// `sync_seq > cursor` and apply it locally. Runs at the top of each orchestrator
+/// iteration so a freshly-(re)connected session closes the gap the down socket
+/// left. Idempotent — re-applying our own writes is a no-op via
+/// `apply_node_upsert`'s stale-version gate.
+///
+/// **The cursor advance is WITHHELD, not persisted here.** Advancing the cursor
+/// commits "caught up through this seq", but catch-up cannot see every removal
+/// (see [`replay_nodes_since`]): a node **hard**-deleted or access-revoked while
+/// offline never appears in a `sync_seq > cursor` SELECT — the row is gone, or RLS
+/// hides it — so the stale local copy is NOT removed by this replay. (A *soft*
+/// delete does come through, as a tombstone row inside the window.) Removing the
+/// rest is the membership reconcile's job. To make that dependency unbreakable,
+/// this returns the advance as a [`PendingCursorAdvance`] rather than persisting
+/// it; [`persist_reconnect_cursor`] releases it ONLY once
+/// [`reconcile_membership`] has run in the SAME cycle (its [`ReconcileWitness`] is
+/// required). Returns `None` when the replay GET itself failed — nothing to persist,
+/// same as before (the cursor is retried whole next reconnect).
+///
+/// The relationship-sweep cursor set within this call is flushed by the eventual
+/// `persist_reconnect_cursor` (or the reconcile's own save) — both share the one
+/// `sync_state`.
+/// The `(id, cloud_version)` pairs a replayed page may record as synced.
+///
+/// Two filters, for two different reasons:
+/// - `sync_seq <= applied_up_to` — a halted page marks only the prefix that
+///   actually ran. A page that halted before any row (`applied_up_to == None`)
+///   marks nothing.
+/// - not in `gate_declined` — the row's `sync_seq` IS covered by the watermark
+///   (nothing is owed to the cursor for it), but the stale/LWW gate refused its
+///   upsert, so the local row kept its own content and never held the cloud row's.
+///   Recording `last_synced_cloud_version` there asserts a descent this device
+///   cannot back, and the connect-heal sweep reads that assertion as permission to
+///   write local content over the cloud row.
+///
+/// Tombstones and edges are dropped by `synced_node` — a node being removed is not
+/// a node being synced.
+fn markable_nodes(page: &[RemoteApply], outcome: &PageApplyOutcome) -> Vec<(String, u64)> {
+    let Some(page_max) = outcome.applied_up_to else {
+        return Vec::new();
+    };
+    page.iter()
+        .filter(|c| c.sync_seq().is_some_and(|seq| seq <= page_max))
+        .filter(|c| !outcome.gate_declined.contains(c.id()))
+        .filter_map(|c| c.synced_node())
+        .collect()
+}
+
+pub async fn run_reconnect_replay(
+    config: &SyncConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    cycle: CycleToken,
+    progress_tx: &watch::Sender<String>,
+) -> Option<PendingCursorAdvance> {
+    let cursor = sync_state.lock().await.last_sync_cursor();
+    // Bound the replay client with the same 30s timeout as the other startup-sweep
+    // steps. Replay pages the full history and gates `sweep_done`, so an untimed
+    // `.send().await` that stalled would leave the pill frozen on "Syncing…".
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match replay_nodes_since(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+        cursor,
+    )
+    .await
+    {
+        Ok((applies, _batch_max)) => {
+            // Advance the cursor only to the highest *successfully-applied* seq.
+            // On the first failure, stop — that row (and everything after it) is
+            // replayed again on the next reconnect, never silently skipped.
+            let mut applied_up_to = cursor;
+            let mut halted = false;
+            // Buffer has_child edges that race ahead of their nodes within this
+            // replay batch; each NodeUpsert drains the now-applicable ones so a
+            // freshly-started daemon's children aren't left orphaned (see
+            // apply_change / drain_pending_edges).
+            let pending_edges = Arc::new(Mutex::new(Vec::new()));
+            // Persistent, not a throwaway `EdgeCache::default()` — a has_child
+            // edge id learned by an earlier replay/session still resolves a
+            // later `RelDeleteById`.
+            let order_cache: OrderCache =
+                Arc::new(Mutex::new(EdgeCache::persistent(sync_state).await));
+            let n = applies.len();
+            let mut applied_count = 0usize;
+            // Apply in pages — one `bulk_create`/`bulk_update` transaction per page,
+            // instead of one autocommit write (one fsync) per row. The per-row fsync
+            // is what dragged large (100k+) initial syncs; batching collapses a page's
+            // writes and reads into a couple of round-trips. Pages are ascending in
+            // `sync_seq`, so advancing the cursor to each fully-applied page's max
+            // stays monotonic; a page that halts mid-fallback advances only to its
+            // applied prefix and stops (the rest re-pulls next reconnect).
+            for page in applies.chunks(APPLY_PAGE_SIZE) {
+                let before = applied_up_to;
+                // Coalesce THIS page's domain events into a single flush, scoped to
+                // the page rather than the whole replay. `begin_batch_emit` buffers
+                // events (last-write-wins per node) until the guard drops, so the app
+                // renders the page as one burst; the batched apply writes through this
+                // guard and must not open its own (nesting is unsupported). The buffer
+                // is process-wide, so it also captures a concurrent FOREGROUND write's
+                // event — held across the whole tens-of-thousands-of-rows replay, a
+                // user's live edit would not render until sync finished. Scoping it to
+                // one page bounds that delay to a single page's apply, and it is
+                // dropped explicitly (before the inter-page yield) so those events —
+                // the page's and any captured foreground edit's — flush promptly.
+                let page_batch = ns.begin_batch_emit();
+                let outcome =
+                    apply_node_upserts_batched(ns, &pending_edges, &order_cache, page).await;
+                drop(page_batch);
+                if let Some(s) = outcome.applied_up_to {
+                    applied_up_to = Some(applied_up_to.map_or(s, |p| p.max(s)));
+                }
+                applied_count += outcome.applied_count;
+                // Record this page's converged nodes as synced, so the steady-state
+                // push sweep converges instead of re-uploading the whole tenant on
+                // every reconnect. One lock (and one batched version read) per page,
+                // not per node. `mark_synced` is monotonic — a later local edit still
+                // reads unsynced and is pushed, so this never suppresses a genuine
+                // local change.
+                let marked = markable_nodes(page, &outcome);
+                // A page of nothing but tombstones and declined rows marks nothing —
+                // skip the read and the lock rather than round-trip on an empty id set.
+                if !marked.is_empty() {
+                    let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
+                    let local_versions =
+                        ns.store().get_nodes_by_ids(&ids).await.unwrap_or_default();
+                    let mut st = sync_state.lock().await;
+                    for (id, cloud_v) in marked {
+                        // Absent locally (the row failed to write, or a later
+                        // page's tombstone removed it) ⇒ nothing converged ⇒
+                        // record nothing.
+                        if let Some(node) = local_versions.get(&id) {
+                            // The mark must be expressed in LOCAL version space
+                            // (`find_unsynced_nodes` compares it against local
+                            // versions), and the store lands a pulled row at
+                            // `existing.version + 1` — below the cloud version
+                            // whenever this page closed a multi-version cloud jump.
+                            // Marking the raw cloud number there would put the node
+                            // permanently beyond the sweep's reach.
+                            let local_v = node.version.max(0) as u64;
+                            st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
+                        }
+                    }
+                }
+                let _ = progress_tx.send(format!(
+                    "{}/{} nodes",
+                    with_commas(applied_count),
+                    with_commas(n)
+                ));
+                if outcome.halted {
+                    halted = true;
+                    break;
+                }
+                // Incremental resume checkpoint: persist the node cursor
+                // after each fully-applied page so an interrupted large initial sync
+                // resumes from here instead of restarting the whole replay. Only when
+                // the page advanced the watermark, to skip redundant saves. The
+                // end-of-cycle `persist_reconnect_cursor` remains the reconcile-gated
+                // authoritative release (monotonic, so it never rewinds this).
+                if applied_up_to != before {
+                    if let Some(s) = applied_up_to {
+                        checkpoint_node_cursor(sync_state, s).await;
+                    }
+                }
+                // Yield between page transactions so a foreground gRPC write waiting on
+                // the single shared DB connection is scheduled in the gap, instead of
+                // the replay immediately taking the connection for the next page. With
+                // the per-page event scope above, this keeps local-first writes
+                // responsive during a large catch-up rather than starved behind it.
+                tokio::task::yield_now().await;
+            }
+            // The node-replay events already flushed per page above, so the caught-up
+            // nodes render progressively — and promptly — rather than waiting on the
+            // (networked) relationship sweep below.
+            // Relationship reconciliation sweep (T10). The node replay above
+            // only restores node CONTENT via NodeUpsert — it never recreates the
+            // `has_child` EDGE. An edge dropped on the live Realtime channel is
+            // otherwise never re-pulled, leaving the child orphaned under its parent.
+            //
+            // Re-pull `relationships` with `sync_seq > last_rel_cursor` via a
+            // DEDICATED cursor — the node and relationship `sync_seq` sequences are
+            // independent, so the node cursor can't track edges. The node replay ran
+            // first, so the endpoints are already present and edges APPLY rather than
+            // buffer; `create_parent_edge` is idempotent. A fresh/wiped daemon has
+            // `rel_cursor = None` and re-pulls every edge (consistent because both
+            // cursors live in the one state file and are wiped together). This
+            // replaces the interim "sweep all edges from 0 every reconnect".
+            let rel_cursor = sync_state.lock().await.last_rel_cursor();
+            match replay_relationships_since(
+                &http,
+                &config.base_url,
+                &config.anon_key,
+                &config.schema,
+                jwt,
+                rel_cursor,
+            )
+            .await
+            {
+                Ok((rel_applies, rel_max)) => {
+                    let rn = rel_applies.len();
+                    // Cold-sweep fast path: on a from-scratch sweep
+                    // (`rel_cursor == None`) every parent is fresh, so the has_child
+                    // bulk applies in ONE transaction instead of one create_parent_edge
+                    // per edge (the dominant cost once the node apply is batched). Only
+                    // advance the cursor on FULL success; on any issue fall through to
+                    // the per-row loop, which is idempotent and keeps buffering /
+                    // repositioning / member_of exactly as before. The guard drops at
+                    // the end of this block, before the per-row branch opens its own.
+                    let sweep = if rel_cursor.is_none() {
+                        let _rel_batch = ns.begin_batch_emit();
+                        apply_cold_rel_sweep_batched(ns, &pending_edges, &order_cache, &rel_applies)
+                            .await
+                    } else {
+                        ColdRelSweep::FellBack
+                    };
+                    let batched = !matches!(sweep, ColdRelSweep::FellBack);
+                    if batched {
+                        // Applied → advance to the page max. Deferred → hold the cursor
+                        // just below the earliest member_of edge buffered to the in-memory
+                        // pending_edges, so a restart before it drains re-pulls it rather
+                        // than skipping it forever; the bulk-applied edges past that seq
+                        // re-apply idempotently on the re-pull.
+                        let advance = cold_rel_cursor_advance(&sweep, rel_max);
+                        if let Some(rc) = advance {
+                            sync_state.lock().await.set_rel_cursor(rc);
+                        }
+                        if rn > 0 {
+                            info!(
+                                edges = rn,
+                                rel_cursor = ?advance,
+                                batched = true,
+                                "reconnect replay: relationship reconciliation sweep"
+                            );
+                        }
+                    } else {
+                        // Advance the cursor only to the max sync_seq of the contiguous
+                        // edges that DURABLY applied. Edges arrive in sync_seq order; the
+                        // first that buffers (endpoint not landed) or fails opens a gap —
+                        // past it the cursor must not move, or those edges are never
+                        // re-pulled (a buffered edge that doesn't survive restart would be
+                        // lost). A re-pull of an already-applied edge is idempotent.
+                        let mut applied_through: Option<u64> = None;
+                        let mut gap = false;
+                        // Same render-coalescing for the edge sweep — one burst, not
+                        // one re-render per edge.
+                        let rel_batch = ns.begin_batch_emit();
+                        let mut rel_count = 0usize;
+                        for change in rel_applies {
+                            let seq =
+                                match &change {
+                                    nodespace_sync::pull::supabase::RemoteApply::RelUpsert {
+                                        rel,
+                                    } if rel.sync_seq >= 0 => Some(rel.sync_seq as u64),
+                                    _ => None,
+                                };
+                            match apply_change(ns, &pending_edges, &order_cache, change)
+                                .await
+                                .map(|a| a.durable)
+                            {
+                                Ok(true) if !gap => {
+                                    if let Some(s) = seq {
+                                        applied_through =
+                                            Some(applied_through.map_or(s, |m| m.max(s)));
+                                    }
+                                }
+                                Ok(true) => {} // applied, but after a gap — hold the cursor
+                                _ => gap = true, // buffered (Ok(false)) or failed (Err)
+                            }
+                            rel_count += 1;
+                            if rel_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
+                                let _ = progress_tx.send(format!(
+                                    "{}/{} links",
+                                    with_commas(rel_count),
+                                    with_commas(rn)
+                                ));
+                            }
+                        }
+                        drop(rel_batch); // flush the coalesced edge-apply burst
+                                         // No gap → safe to jump to the batch max (covers no-op RelUpserts
+                                         // that carry a seq but apply trivially); otherwise the low-water mark.
+                        let advance = if gap { applied_through } else { rel_max };
+                        if let Some(rc) = advance {
+                            sync_state.lock().await.set_rel_cursor(rc);
+                        }
+                        if rn > 0 {
+                            info!(
+                                edges = rn,
+                                rel_cursor = ?advance,
+                                had_gap = gap,
+                                "reconnect replay: relationship reconciliation sweep"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
+                }
+            }
+            // Mentions reconciliation sweep. The node replay reconciles each node's
+            // content-derived mentions as it lands, but a mention whose target has a
+            // higher sync_seq than its source is applied on a later page — so at
+            // source-apply time the target is absent and the mention is skipped,
+            // leaving a cold-pulled device with empty cross-references / backlinks.
+            // Now that every replayed endpoint is present, re-derive mentions for the
+            // batch so those skipped edges land. Coalesced into one render burst;
+            // idempotent, so an already-complete set is a cheap no-op.
+            {
+                let _mentions_batch = ns.begin_batch_emit();
+                reconcile_mentions_sweep(ns, &applies).await;
+            }
+            if n > 0 {
+                info!(replayed = n, halted_on_failure = halted, cursor = ?applied_up_to, "reconnect replay: applied missed changes");
+            }
+            // Withhold the advance for persist_reconnect_cursor to release once the
+            // membership reconcile has run this cycle. `set_sync_cursor` there stays
+            // monotonic, so it still flushes any higher value the live apply advanced
+            // in-memory while this batch was empty (the case a "save only on non-empty
+            // batch" guard would have dropped).
+            Some(PendingCursorAdvance {
+                applied_up_to,
+                halted,
+                cycle,
+            })
+        }
+        Err(e) => {
+            warn!(error = %e, "reconnect replay failed — continuing with live sync");
+            None
+        }
+    }
+}
+
+/// Persist the reconnect replay's withheld cursor advance — the ONLY place the
+/// reconnect node cursor is written to disk.
+///
+/// Gated two ways so the "reconcile before cursor persist" ordering is enforced
+/// rather than left to call order:
+///
+/// - **Structural (compile-time):** it cannot be called without a
+///   [`ReconcileWitness`], which only [`reconcile_membership`] produces. So the
+///   reconnect cursor can never advance in a cycle that skipped the reconcile — the
+///   one step that removes rows the upsert-only replay cannot.
+/// - **Same-cycle (runtime):** the pending advance and the witness must carry the
+///   SAME [`CycleToken`]. A mismatch means a stale advance was paired with an
+///   unrelated cycle's witness — a programming error, refused with a hard error +
+///   log rather than silently persisting a cursor whose cycle was never reconciled.
+///
+/// `set_sync_cursor` is monotonic, so this also flushes any higher value the live
+/// apply advanced in-memory and the relationship-sweep cursor set during the replay.
+pub async fn persist_reconnect_cursor(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    pending: PendingCursorAdvance,
+    witness: ReconcileWitness,
+) -> Result<()> {
+    if pending.cycle != witness.cycle {
+        error!(
+            pending_cycle = ?pending.cycle,
+            witness_cycle = ?witness.cycle,
+            "reconnect cursor persist refused: replay and membership reconcile are from different cycles — cursor NOT advanced"
+        );
+        bail!("reconnect cursor persist: replay/reconcile cycle mismatch");
+    }
+    let mut st = sync_state.lock().await;
+    if let Some(s) = pending.applied_up_to {
+        st.set_sync_cursor(s);
+    }
+    if let Err(e) = st.save() {
+        warn!(error = %e, "reconnect replay: cursor save failed");
+    }
+    Ok(())
+}
+
+/// Auto-redeem the user's pending email-bound invites at sign-in (M4).
+///
+/// Best-effort: a failure just means an emailed invite isn't live yet — the next
+/// reconnect retries. Runs after `ensure_identity_bound` (so `auth.email()` and the
+/// person resolve) and before `reconcile_membership` (which then replays the
+/// just-gained collections). Logs the gained collections so the subsequent replay
+/// is explainable.
+pub async fn redeem_pending_invites(config: &SyncConfig, jwt: &str) {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match redeem_my_invites(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+    )
+    .await
+    {
+        Ok(gained) if !gained.is_empty() => {
+            info!(collections = ?gained, "redeemed pending email invites")
+        }
+        Ok(_) => {}
+        Err(e) => debug!(error = %e, "redeem invites: skipped (transient / none)"),
+    }
+}
+
+/// Reconcile collection membership on reconnect (T9).
+///
+/// Realtime only streams post-join changes and cursor replay only ever *adds*
+/// rows (`sync_seq > cursor`), so a membership change during an outage is invisible
+/// to both: a **gained** collection's rows predate the cursor, and a **lost**
+/// collection's rows are simply hidden by RLS (never seen as deleted). This closes
+/// the gap by diffing the live `my_collection_ids()` set against the last-known set:
+///
+/// - **gained** → replay from cursor 0 so the now-visible pre-cursor rows land
+///   (idempotent: `apply_node_upsert`'s stale-version gate skips rows already
+///   current locally). Bounded by RLS to what the user may see.
+/// - **lost** → drop that collection's local content via its `has_child` subtree
+///   ([`drop_collection_subtree`]). NOTE: `member_of` edges are now replicated
+///   locally (so collections are browsable), but the lost-path drop still
+///   walks only `has_child` — dropping `member_of`-grouped members on collection
+///   loss is many-to-many (a node may belong to a still-accessible collection too)
+///   and is deferred to the membership-epic lost path.
+///
+/// Best-effort: a failed fetch leaves the known set untouched and is retried next
+/// reconnect. A collection is folded into / removed from the persisted set ONLY
+/// once its catch-up replay / subtree drop actually succeeded — a failure is
+/// retried next reconnect, never swallowed (the same silent-gap guard the cursor
+/// replay uses).
+///
+/// Returns a [`ReconcileWitness`] on EVERY path (including the fail-safe early
+/// returns — the reconcile still executed and made its decision this cycle). The
+/// witness is the token [`persist_reconnect_cursor`] requires to release the
+/// replay's withheld cursor advance, so the cursor cannot advance in a cycle where
+/// this function was never called.
+pub async fn reconcile_membership(
+    config: &SyncConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    cycle: CycleToken,
+) -> ReconcileWitness {
+    // Timeout-bounded so a hung RPC can't stall the reconnect indefinitely.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let current = match fetch_my_collections(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(error = %e, "membership reconcile: fetch failed — keeping known set");
+            return ReconcileWitness { cycle };
+        }
+    };
+
+    let known = sync_state.lock().await.known_collections().to_vec();
+
+    // Wholesale-loss guard: an empty `current` when we previously knew memberships
+    // is far more likely a transient bad-but-200 RPC than the user genuinely
+    // leaving every collection. Treat it as suspect — skip (no drops, no persist)
+    // and re-fetch next reconnect, rather than hard-deleting ALL local data on one
+    // successful-looking GET.
+    if is_suspicious_wholesale_loss(&known, &current) {
+        warn!(
+            known = known.len(),
+            "membership reconcile: my_collection_ids returned empty but memberships were known — treating as suspect, skipping"
+        );
+        return ReconcileWitness { cycle };
+    }
+
+    // Key the delta on ACCESSIBILITY (RLS truth), not raw membership. A
+    // sub-collection re-parented under a now-restricted ancestor the user isn't a
+    // member of loses access to its whole subtree, yet stays in `my_collection_ids`
+    // — so the membership-only diff never drops it and the cursor catch-up
+    // (upsert-only) never re-pulls the now-hidden rows. Probe which of the candidate
+    // collections (known ∪ current) are still RLS-visible and treat inaccessible-
+    // but-still-member collections as lost. The probe is fail-safe: on transport
+    // failure OR a suspicious wholesale invisibility (a transient RLS/JWT hiccup
+    // hiding everything), fall back to the membership-only diff so it can never
+    // mass-drop on a blip.
+    let candidate: Vec<String> = known
+        .iter()
+        .chain(current.iter())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let delta = match fetch_accessible_collections(
+        &http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+        &candidate,
+    )
+    .await
+    {
+        Ok(accessible) if !is_suspicious_wholesale_loss(&candidate, &accessible) => {
+            diff_membership_with_access(&known, &current, &accessible)
+        }
+        Ok(accessible) => {
+            warn!(
+                candidate = candidate.len(),
+                accessible = accessible.len(),
+                "membership reconcile: accessibility probe looks like a wholesale loss — suspect, using membership-only diff"
+            );
+            diff_membership(&known, &current)
+        }
+        Err(e) => {
+            warn!(error = %e, "membership reconcile: accessibility probe failed — using membership-only diff");
+            diff_membership(&known, &current)
+        }
+    };
+    if delta.is_empty() {
+        // Steady state: `known` already equals the accessible set.
+        return ReconcileWitness { cycle };
+    }
+    info!(gained = ?delta.gained, lost = ?delta.lost, "membership reconcile: applying delta");
+
+    // Build the next known set incrementally so only *successfully* reconciled
+    // collections are folded in / out; a failure leaves the set unchanged for that
+    // collection and is retried next reconnect.
+    let mut new_known: std::collections::BTreeSet<String> = known.iter().cloned().collect();
+
+    // Gained: catch up the newly-visible content for all gained collections. SCOPED
+    // — the `nodes` table has no collection column and access is
+    // reachability-based, so the daemon can't scope by a flat membership list; the
+    // cloud `collection_reachable_node_ids` RPC walks the gained collections'
+    // has_child/member_of subtree and returns a SUPERSET of the newly-visible ids, and
+    // `replay_nodes_by_ids` pulls just those instead of the entire RLS-visible set.
+    // RLS still filters the read (over-inclusion is harmless) and the stale-version
+    // gate makes re-applying already-current rows a no-op. Fail-safe: on ANY RPC/pull
+    // error OR an empty id set (e.g. the RPC isn't deployed on this tenant, or a
+    // membership race) fall back to the full from-0 re-pull, so a scoped miss can
+    // never silently skip just-gained content. Steady-state this fires once per real
+    // gain (the set is folded into `known` on success). The gained collections are
+    // marked known only if every row applied.
+    if !delta.gained.is_empty() {
+        let node_pull = match fetch_reachable_node_ids(
+            &http,
+            &config.base_url,
+            &config.anon_key,
+            &config.schema,
+            jwt,
+            &delta.gained,
+        )
+        .await
+        {
+            Ok(ids) if !ids.is_empty() => match replay_nodes_by_ids(
+                &http,
+                &config.base_url,
+                &config.anon_key,
+                &config.schema,
+                jwt,
+                &ids,
+            )
+            .await
+            {
+                Ok(applies) => {
+                    debug!(
+                        reachable_ids = ids.len(),
+                        pulled = applies.len(),
+                        "membership reconcile: scoped gained node pull"
+                    );
+                    Ok(applies)
+                }
+                Err(e) => {
+                    warn!(error = %e, "membership reconcile: scoped gained node pull failed — full from-0 re-pull");
+                    replay_nodes_since(
+                        &http,
+                        &config.base_url,
+                        &config.anon_key,
+                        &config.schema,
+                        jwt,
+                        Some(0),
+                    )
+                    .await
+                    .map(|(a, _)| a)
+                }
+            },
+            Ok(_) => {
+                debug!(
+                    "membership reconcile: reachability RPC returned no ids — full from-0 re-pull"
+                );
+                replay_nodes_since(
+                    &http,
+                    &config.base_url,
+                    &config.anon_key,
+                    &config.schema,
+                    jwt,
+                    Some(0),
+                )
+                .await
+                .map(|(a, _)| a)
+            }
+            Err(e) => {
+                warn!(error = %e, "membership reconcile: reachability RPC unavailable — full from-0 re-pull");
+                replay_nodes_since(
+                    &http,
+                    &config.base_url,
+                    &config.anon_key,
+                    &config.schema,
+                    jwt,
+                    Some(0),
+                )
+                .await
+                .map(|(a, _)| a)
+            }
+        };
+        match node_pull {
+            Ok(applies) => {
+                let n = applies.len();
+                let mut all_applied = true;
+                let mut skipped_deletes = 0usize;
+                let pending_edges = Arc::new(Mutex::new(Vec::new()));
+                // Persistent — see the analogous seeding in `run_reconnect_replay`.
+                let order_cache: OrderCache =
+                    Arc::new(Mutex::new(EdgeCache::persistent(sync_state).await));
+                // Coalesce the gained-collection catch-up into one render burst.
+                let gained_batch = ns.begin_batch_emit();
+                for change in &applies {
+                    // The from-0 gained replay must NOT apply deletes. The
+                    // tombstone branch of `apply_change` deletes the local node with
+                    // no version / membership gate (a delete always wins), so a
+                    // tombstone row surfaced by this RLS-wide re-pull can wipe a live
+                    // local node that is independently reachable via ANOTHER
+                    // collection. Deletes belong on the cursor/live path, which
+                    // carries the proper gating and per-collection scoping; the
+                    // gained replay is purely additive (we just gained access — pull
+                    // what's present), so drop tombstone upserts and hard deletes.
+                    if is_node_delete(change) {
+                        skipped_deletes += 1;
+                        continue;
+                    }
+                    if apply_change(ns, &pending_edges, &order_cache, change.clone())
+                        .await
+                        .is_err()
+                    {
+                        all_applied = false;
+                    }
+                }
+                drop(gained_batch); // flush the coalesced burst
+
+                // The NODE pull above restores node CONTENT but never the has_child /
+                // member_of EDGES. On an already-running daemon whose rel_cursor has
+                // advanced past the gained collection's pre-existing edges, neither this
+                // branch nor the reconnect sweep (which only pulls sync_seq > rel_cursor)
+                // would re-pull them, leaving the gained nodes orphaned under their
+                // parent until a live edit re-broadcasts an edge. Re-pull edges from 0:
+                // additive and idempotent (create_parent_edge), and the upsert-only
+                // sync_seq select can't carry a delete, so — unlike nodes — no tombstone
+                // gate is needed. Nodes were applied first, so endpoints exist and edges
+                // apply rather than buffer (reusing pending_edges / order_cache).
+                //
+                // Edges stay UNSCOPED (from 0) even though nodes are now scoped
+                //: edge rows carry no content (id + endpoints + type), so they
+                // are cheap to re-pull, and a from-0 sweep is the simplest way to
+                // guarantee every gained-subtree edge lands (an id-scoped edge filter
+                // would have to union in_node/out_node membership and risk missing a
+                // connecting edge). apply buffers any edge whose endpoints aren't local,
+                // and the endpoints of edges outside the gained subtree were pulled by
+                // prior sync — so a scoped node set plus a full edge sweep is consistent.
+                let mut rel_n = 0usize;
+                match replay_relationships_since(
+                    &http,
+                    &config.base_url,
+                    &config.anon_key,
+                    &config.schema,
+                    jwt,
+                    Some(0),
+                )
+                .await
+                {
+                    Ok((rel_applies, _)) => {
+                        rel_n = rel_applies.len();
+                        let rel_batch = ns.begin_batch_emit();
+                        for change in rel_applies {
+                            if apply_change(ns, &pending_edges, &order_cache, change)
+                                .await
+                                .is_err()
+                            {
+                                all_applied = false;
+                            }
+                        }
+                        drop(rel_batch);
+                    }
+                    Err(e) => {
+                        all_applied = false;
+                        warn!(error = %e, "membership reconcile: gained-collection edge replay failed — retrying next reconnect");
+                    }
+                }
+
+                // Re-derive content mentions for the gained batch now that its nodes
+                // (and edges) are present, so cross-references / backlinks among the
+                // newly-accessible documents appear rather than staying empty until a
+                // later edit. Content-derived analogue of the edge sweep above; one
+                // render burst, idempotent.
+                {
+                    let _mentions_batch = ns.begin_batch_emit();
+                    reconcile_mentions_sweep(ns, &applies).await;
+                }
+
+                if all_applied {
+                    for g in &delta.gained {
+                        new_known.insert(g.clone());
+                    }
+                    info!(
+                        replayed = n,
+                        edges = rel_n,
+                        skipped_deletes,
+                        gained = delta.gained.len(),
+                        "membership reconcile: caught up gained collections"
+                    );
+                } else {
+                    warn!("membership reconcile: some gained-collection rows failed to apply — retrying next reconnect");
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "membership reconcile: gained-collection replay failed — retrying next reconnect")
+            }
+        }
+    }
+
+    // Lost: drop each lost collection's local subtree; only forget it once the drop
+    // fully succeeded (a partial drop is retried next reconnect).
+    for collection in &delta.lost {
+        if drop_collection_subtree(ns, collection).await {
+            new_known.remove(collection);
+        } else {
+            warn!(collection = %collection, "membership reconcile: lost-collection drop incomplete — retrying next reconnect");
+        }
+    }
+
+    {
+        let mut st = sync_state.lock().await;
+        st.set_known_collections(new_known.into_iter().collect());
+        if let Err(e) = st.save() {
+            warn!(error = %e, "membership reconcile: known-collections save failed");
+        }
+    }
+
+    ReconcileWitness { cycle }
+}
+
+/// Delete a collection's local content: its `has_child` descendants (leaves first)
+/// then the collection node itself. A no-op for any id not present locally, so a
+/// collection that was never synced is harmless to "drop".
+///
+/// Uses the local `has_child` tree as the collection's footprint. `member_of`
+/// members (now replicated locally for browsing) are intentionally NOT
+/// dropped here: membership is many-to-many, so a member may also belong to a
+/// still-accessible collection — that drop is deferred to the membership-epic lost
+/// path. Caveat (has_child): a node reachable from two collections' trees
+/// would be removed with the first lost one; `has_child` is effectively a
+/// single-parent hierarchy, so that overlap is not expected in practice.
+///
+/// Returns `true` when the drop fully succeeded (including the vacuous "nothing
+/// local to drop" case), `false` if any delete errored — the caller keeps a
+/// partially-dropped collection in the known set so it is retried next reconnect.
+///
+/// Each delete runs under [`SyncSubtreeAccessGate::bypass_for_reconcile_wipe`] (sync#426):
+/// this function only ever runs on a collection membership diff has already classified as
+/// lost, so the Sync subtree access gate would otherwise deny every one of these deletes —
+/// the tenant answers exactly the refusal that access loss predicts — and this cleanup
+/// could never complete.
+async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
+    // Gather the subtree (parents before children) via iterative DFS, guarding
+    // against cycles, then delete in reverse so children go before their parents.
+    let mut stack = vec![collection_id.to_string()];
+    let mut order: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Ok(children) = ns.get_children(&id).await {
+            for c in children {
+                stack.push(c.id.clone());
+            }
+        }
+        order.push(id);
+    }
+
+    let mut dropped = 0usize;
+    let mut all_ok = true;
+    for id in order.iter().rev() {
+        if let Some(existing) = ns.get_node(id).await.ok().flatten() {
+            let version = existing.version;
+            let outcome =
+                SyncSubtreeAccessGate::bypass_for_reconcile_wipe(|| ns.delete_node(id, version))
+                    .await;
+            match outcome {
+                Ok(_) => dropped += 1,
+                Err(e) => {
+                    all_ok = false;
+                    warn!(node_id = %id, error = %e, "membership reconcile: drop failed");
+                }
+            }
+        }
+    }
+    if dropped > 0 {
+        info!(collection = %collection_id, dropped, "membership reconcile: dropped lost-collection subtree");
+    }
+    all_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodespace_core::{InsertPosition, Node, SqliteStore};
+
+    /// The progress counter groups digits so a large catch-up count stays
+    /// readable on the sync pill.
+    #[test]
+    fn with_commas_groups_thousands() {
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(42), "42");
+        assert_eq!(with_commas(999), "999");
+        assert_eq!(with_commas(1_000), "1,000");
+        assert_eq!(with_commas(24_191), "24,191");
+        assert_eq!(with_commas(1_234_567), "1,234,567");
+    }
+
+    fn replayed(id: &str, version: i64, sync_seq: i64) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "node_type": "text",
+                    "version": version,
+                    "sync_seq": sync_seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// The replay marks a page's converged nodes and NOTHING else.
+    ///
+    /// A row whose upsert the stale/LWW gate declined is still covered by the
+    /// page's caught-up watermark — the cursor owes it nothing — but the local row
+    /// kept its own content and never held the cloud row's. Recording it as synced
+    /// at the cloud version it just refused is what let a fresh install's
+    /// regenerated id look, to the connect-heal sweep, like a row that descends
+    /// from the peer's.
+    #[test]
+    fn markable_nodes_skips_the_rows_the_gate_declined() {
+        let page = vec![
+            replayed("applied", 4, 10),
+            replayed("declined", 1, 11),
+            replayed("also-applied", 9, 12),
+        ];
+        let outcome = PageApplyOutcome {
+            applied_up_to: Some(12),
+            applied_count: 3,
+            halted: false,
+            gate_declined: ["declined".to_string()].into_iter().collect(),
+        };
+        assert_eq!(
+            markable_nodes(&page, &outcome),
+            vec![("applied".to_string(), 4), ("also-applied".to_string(), 9)],
+            "the declined row is not recorded as synced at the version it refused"
+        );
+
+        // A halted page marks only its applied prefix, and a page that halted
+        // before any row marks nothing at all.
+        let halted_prefix = PageApplyOutcome {
+            applied_up_to: Some(10),
+            applied_count: 1,
+            halted: true,
+            gate_declined: Default::default(),
+        };
+        assert_eq!(
+            markable_nodes(&page, &halted_prefix),
+            vec![("applied".to_string(), 4)]
+        );
+        let halted_immediately = PageApplyOutcome {
+            applied_up_to: None,
+            applied_count: 0,
+            halted: true,
+            gate_declined: Default::default(),
+        };
+        assert!(markable_nodes(&page, &halted_immediately).is_empty());
+    }
+
+    /// The lost-collection drop removes the collection's whole `has_child` subtree
+    /// (collection + descendants) and reports success; a collection with nothing
+    /// local is a vacuous success (no-op), never an error.
+    #[tokio::test]
+    async fn drop_collection_subtree_removes_tree_and_reports_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        // collection → child → grandchild, linked by has_child edges.
+        let mk = |id: &str, content: &str| {
+            Node::new_with_id(
+                id.to_string(),
+                "text".to_string(),
+                content.to_string(),
+                serde_json::json!({}),
+            )
+        };
+        ns.create_node(mk("col", "collection")).await.unwrap();
+        ns.create_node(mk("child", "child")).await.unwrap();
+        ns.create_parent_edge("child", "col", InsertPosition::End)
+            .await
+            .unwrap();
+        ns.create_node(mk("grandchild", "grandchild"))
+            .await
+            .unwrap();
+        ns.create_parent_edge("grandchild", "child", InsertPosition::End)
+            .await
+            .unwrap();
+
+        assert!(
+            drop_collection_subtree(&ns, "col").await,
+            "drop of a fully-present subtree reports success"
+        );
+        for id in ["col", "child", "grandchild"] {
+            assert!(
+                ns.get_node(id).await.ok().flatten().is_none(),
+                "{id} should be removed"
+            );
+        }
+
+        // Dropping a collection with nothing local is a vacuous success.
+        assert!(drop_collection_subtree(&ns, "not-present").await);
+    }
+
+    /// sync#426: the gate that correctly denies a synced peer's own delete of a subtree it
+    /// cannot fully read must NOT also block the sync service's own reconcile-driven wipe of
+    /// a collection membership diff has already classified as lost — that wipe is exactly
+    /// what should happen once access is revoked. This wires up the REAL
+    /// `SyncSubtreeAccessGate` against a mock tenant armed with the RPC's own genuine refusal
+    /// (the answer the tenant truly gives once access is gone) for every node in the subtree:
+    /// the wipe must still fully succeed, and — because it never needs to ask — the mock must
+    /// never even receive a connection.
+    #[tokio::test]
+    async fn drop_collection_subtree_wipes_locally_even_when_the_tenant_still_denies_access() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        ns.set_subtree_access_gate(Arc::new(gate));
+
+        let mk = |id: &str, content: &str| {
+            Node::new_with_id(
+                id.to_string(),
+                "text".to_string(),
+                content.to_string(),
+                serde_json::json!({}),
+            )
+        };
+        ns.create_node(mk("col", "collection")).await.unwrap();
+        ns.create_node(mk("child", "child")).await.unwrap();
+        ns.create_parent_edge("child", "col", InsertPosition::End)
+            .await
+            .unwrap();
+        ns.create_node(mk("grandchild", "grandchild"))
+            .await
+            .unwrap();
+        ns.create_parent_edge("grandchild", "child", InsertPosition::End)
+            .await
+            .unwrap();
+
+        assert!(
+            drop_collection_subtree(&ns, "col").await,
+            "the reconcile wipe must succeed even though the tenant denies every node"
+        );
+        for id in ["col", "child", "grandchild"] {
+            assert!(
+                ns.get_node(id).await.ok().flatten().is_none(),
+                "{id} should be removed"
+            );
+        }
+        assert!(
+            req_rx.try_recv().is_err(),
+            "the reconcile wipe must never call the tenant at all"
+        );
+    }
+
+    /// The other half of the sync#426 fix: the SAME gate, asked about a node through an
+    /// ordinary (non-reconcile) delete, is still denied. Proves the bypass is scoped to
+    /// `drop_collection_subtree` and that sync#413's original protection is intact for every
+    /// other caller — including a user's own UI delete of a subtree they cannot fully read.
+    #[tokio::test]
+    async fn direct_delete_outside_reconcile_is_still_denied_by_the_same_gate() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        ns.set_subtree_access_gate(Arc::new(gate));
+
+        ns.create_node(Node::new_with_id(
+            "lonely".to_string(),
+            "text".to_string(),
+            "lonely".to_string(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let existing = ns.get_node("lonely").await.unwrap().unwrap();
+
+        let err = ns
+            .delete_node("lonely", existing.version)
+            .await
+            .expect_err("a delete outside the reconcile-wipe bypass must still be denied");
+        assert!(
+            matches!(
+                err,
+                nodespace_core::NodeServiceError::SubtreeAccessDenied { .. }
+            ),
+            "expected SubtreeAccessDenied, got {err:?}"
+        );
+        assert!(
+            ns.get_node("lonely").await.ok().flatten().is_some(),
+            "the node must survive a denied delete"
+        );
+    }
+
+    async fn state_with_cursor(start: u64) -> Arc<Mutex<SyncStateManager>> {
+        let dir = tempfile::tempdir().unwrap();
+        // Keep the tempdir alive for the manager's lifetime by leaking it — a test-only
+        // convenience so the returned handle owns nothing borrowed.
+        let path = dir.keep().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path).unwrap();
+        mgr.set_sync_cursor(start);
+        Arc::new(Mutex::new(mgr))
+    }
+
+    /// The ordering guard: releasing a replay's withheld cursor advance requires a
+    /// membership-reconcile witness FROM THE SAME CYCLE. A witness minted in another
+    /// cycle (standing in for a refactor that advanced the cursor without a same-cycle
+    /// reconcile) is refused — the call errors and the cursor does NOT move.
+    #[tokio::test]
+    async fn persist_reconnect_cursor_refuses_cross_cycle_and_holds_cursor() {
+        let sync_state = state_with_cursor(10).await;
+
+        // A replay caught up to seq 42 in one cycle, but the only witness we hold is
+        // from a DIFFERENT cycle.
+        let cycle_a = CycleToken::mint();
+        let cycle_b = CycleToken::mint();
+        assert_ne!(cycle_a, cycle_b, "mint yields distinct cycle tokens");
+        let pending = PendingCursorAdvance {
+            applied_up_to: Some(42),
+            halted: false,
+            cycle: cycle_a,
+        };
+        let stale_witness = ReconcileWitness { cycle: cycle_b };
+
+        let res = persist_reconnect_cursor(&sync_state, pending, stale_witness).await;
+        assert!(res.is_err(), "cross-cycle cursor persist must be refused");
+        assert_eq!(
+            sync_state.lock().await.last_sync_cursor(),
+            Some(10),
+            "cursor must NOT advance when the reconcile witness is from another cycle"
+        );
+    }
+
+    /// The normal path is behavior-unchanged: a same-cycle witness releases the
+    /// withheld advance and the cursor moves to the caught-up seq.
+    #[tokio::test]
+    async fn persist_reconnect_cursor_advances_with_same_cycle_witness() {
+        let sync_state = state_with_cursor(10).await;
+
+        let cycle = CycleToken::mint();
+        let pending = PendingCursorAdvance {
+            applied_up_to: Some(42),
+            halted: false,
+            cycle,
+        };
+        let witness = ReconcileWitness { cycle };
+
+        persist_reconnect_cursor(&sync_state, pending, witness)
+            .await
+            .expect("same-cycle persist succeeds");
+        assert_eq!(
+            sync_state.lock().await.last_sync_cursor(),
+            Some(42),
+            "same-cycle witness releases the withheld cursor advance"
+        );
+    }
+
+    /// A withheld advance with no new seq (empty replay batch) still persists cleanly
+    /// under a same-cycle witness — monotonic, so the cursor is held, and the save
+    /// flushes any value the live apply advanced in-memory (behavior preserved).
+    #[tokio::test]
+    async fn persist_reconnect_cursor_holds_cursor_when_no_new_seq() {
+        let sync_state = state_with_cursor(77).await;
+
+        let cycle = CycleToken::mint();
+        let pending = PendingCursorAdvance {
+            applied_up_to: None,
+            halted: false,
+            cycle,
+        };
+        persist_reconnect_cursor(&sync_state, pending, ReconcileWitness { cycle })
+            .await
+            .expect("empty-batch persist succeeds");
+        assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(77));
+    }
+
+    /// The incremental resume checkpoint durably persists the node cursor
+    /// mid-replay (survives a reload = a crash-resume point) and is monotonic — a
+    /// duplicate/out-of-order lower checkpoint can't rewind it.
+    #[tokio::test]
+    async fn checkpoint_node_cursor_persists_and_is_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let sync_state = Arc::new(Mutex::new(SyncStateManager::load(path.clone()).unwrap()));
+
+        // Mid-replay checkpoint → persisted to disk, so a crash resumes from here.
+        checkpoint_node_cursor(&sync_state, 100).await;
+        assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(100));
+        let reloaded = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(
+            reloaded.last_sync_cursor(),
+            Some(100),
+            "checkpoint survives reload — the resume point after a crash"
+        );
+
+        // A later, higher page advances it.
+        checkpoint_node_cursor(&sync_state, 250).await;
+        assert_eq!(sync_state.lock().await.last_sync_cursor(), Some(250));
+
+        // A stale/lower checkpoint must NOT rewind (set_sync_cursor is monotonic).
+        checkpoint_node_cursor(&sync_state, 50).await;
+        assert_eq!(
+            sync_state.lock().await.last_sync_cursor(),
+            Some(250),
+            "a lower checkpoint can't rewind the cursor"
+        );
+    }
+
+    /// Offline access-revocation, exercised below the HTTP fetch layer: the
+    /// upsert-only cursor replay can NEVER remove a row hidden by an access revocation
+    /// (it selects `sync_seq > cursor` and only upserts), so the membership reconcile
+    /// must drop it. This pins that removal end-to-end — from the access-aware diff
+    /// (the reconcile's classification) through the subtree drop against a real local
+    /// `NodeService` — which is exactly the work a future refactor that advanced the
+    /// cursor without reconciling would silently skip.
+    ///
+    /// Coverage note: the `my_collection_ids` / accessible-collections HTTP fetches and
+    /// the full orchestrator wiring are NOT exercised here (they need a live Supabase
+    /// tenant); those are covered by the `--ignored` live tests. This test pins the
+    /// local removal logic the guard protects.
+    #[tokio::test]
+    async fn offline_access_revocation_drops_stale_rows_on_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+
+        // Local state left by a prior online session: a collection subtree we still
+        // hold locally and still show as a member of.
+        let mk = |id: &str, content: &str| {
+            Node::new_with_id(
+                id.to_string(),
+                "text".to_string(),
+                content.to_string(),
+                serde_json::json!({}),
+            )
+        };
+        ns.create_node(mk("col", "collection")).await.unwrap();
+        ns.create_node(mk("child", "child")).await.unwrap();
+        ns.create_parent_edge("child", "col", InsertPosition::End)
+            .await
+            .unwrap();
+
+        // While offline, access was revoked: membership is unchanged (`my_collection_ids`
+        // still lists it) but RLS now hides it, so the accessibility probe returns empty.
+        let known = vec!["col".to_string()];
+        let current = vec!["col".to_string()];
+        let accessible: Vec<String> = vec![];
+
+        // The access-aware diff classifies it as lost even though raw membership is
+        // unchanged — the case the upsert-only replay is blind to.
+        let delta = diff_membership_with_access(&known, &current, &accessible);
+        assert_eq!(
+            delta.lost,
+            vec!["col".to_string()],
+            "revoked-access collection is classified lost"
+        );
+        assert!(delta.gained.is_empty());
+
+        // The reconcile's lost path drops the stale subtree the replay left behind.
+        for collection in &delta.lost {
+            assert!(
+                drop_collection_subtree(&ns, collection).await,
+                "lost-collection drop succeeds"
+            );
+        }
+        for id in ["col", "child"] {
+            assert!(
+                ns.get_node(id).await.ok().flatten().is_none(),
+                "{id} must be removed on access revocation"
+            );
+        }
+    }
+}

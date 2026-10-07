@@ -1,7 +1,7 @@
 # Bun configuration. Bun is used here only to run the TypeScript tooling in
 # scripts/; this file exists to keep `bun test` out of reference/.
 [test]
-# reference/ is a verbatim, non-building copy of core's Pro code (ADR-081
+# reference/ is a verbatim, non-building copy of core's former sync code (ADR-081
 # step 1). Its *.test.ts files are vitest suites for core's desktop app and
 # must never be discovered by `bun test`.
 pathIgnorePatterns = ["reference/**"]

@@ -1025,7 +1025,7 @@ impl PostgrestWriter {
     }
 
     /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
-    /// by the Core→Pro migration (T16) to verify the **migrated set** specifically
+    /// by the Core→Sync migration (T16) to verify the **migrated set** specifically
     /// landed — scoped to the pushed ids so unrelated pre-existing rows can't mask
     /// a dropped node (a plain `count(*)` would). Queries in batches (PostgREST
     /// `id=in.(…)` + `select=count`) to bound URL length.

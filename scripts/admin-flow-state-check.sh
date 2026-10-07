@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────────────
-# Headless check for the Pro admin/collaboration flow's daemon-driven state.
+# Headless check for the Sync admin/collaboration flow's daemon-driven state.
 #
-# The registry-driven Pro-sync UI (ADR-053) resolves its collaboration surface
+# The registry-driven Sync UI (ADR-053) resolves its collaboration surface
 # from two DatabaseSettingsNode fields on the active database:
 #   sync_enabled  → has the user opted this database into cloud sync
 #   auth_status   → "local" / "connected"
 # which drive the variant machine teaser → enable-prompt → sign-in → connected.
 #
-# No live Supabase / OAuth needed. Boots the real Pro daemon twice against fresh
+# No live Supabase / OAuth needed. Boots the real Sync daemon twice against fresh
 # databases and asserts the states that drive the first two reachable variants:
 #   1. Fresh install (no opt-in) seeds sync_enabled=false, auth_status=local
 #      → the UI resolves the ENABLE-PROMPT variant. The daemon serves
-#      CloudSyncService, so the frontend's Pro-discovery probe succeeds.
+#      CloudSyncService, so the frontend's Sync discovery probe succeeds.
 #   2. Opting in (the --auto-signin dev/test consent path, which mirrors the
 #      GUI consent modal's EnableSync) flips sync_enabled=true
 #      → the UI resolves the SIGN-IN variant.
@@ -21,14 +21,14 @@
 # writes auth_status=connected once the session binds), so it is exercised by
 # the live/device checklist, not here.
 #
-# Usage:  bash scripts/admin-flow-state-check.sh [path-to-nodespaced-pro]
-#         (defaults to target/debug/nodespaced-pro)
+# Usage:  bash scripts/admin-flow-state-check.sh [path-to-nodespaced-sync]
+#         (defaults to target/debug/nodespaced-sync)
 # ──────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
 SYNC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${1:-$SYNC/target/debug/nodespaced-pro}"
-[ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-pro)"; exit 1; }
+BIN="${1:-$SYNC/target/debug/nodespaced-sync}"
+[ -x "$BIN" ] || { echo "✗ daemon binary not found/executable: $BIN (build it first: cargo build -p nodespaced-sync)"; exit 1; }
 command -v sqlite3 >/dev/null || { echo "✗ sqlite3 not found on PATH"; exit 1; }
 
 TMP="$(mktemp -d)"
@@ -46,7 +46,7 @@ settings_field() { # $1 = field name
 # Boot the daemon until it logs the gRPC server (or dies), then stop it.
 #   $1 = extra CLI args   $2 = log file
 boot() {
-  RUST_LOG=info NODESPACED_PRO_EMAIL="check@example.com" NODESPACED_PRO_PASSWORD="x" \
+  RUST_LOG=info NODESPACED_SYNC_EMAIL="check@example.com" NODESPACED_SYNC_PASSWORD="x" \
     "$BIN" --db-path "$DB" --socket "$TMP/d$RANDOM.sock" --user-id afcheck \
     --schema tenant_public --collection "$COLL" \
     --supabase-url "http://127.0.0.1:9" --anon-key anon $1 > "$2" 2>&1 &
@@ -67,7 +67,7 @@ boot() {
 echo "▶ step 1 — fresh install, no opt-in (expect enable-prompt: sync_enabled=false, auth_status=local)"
 boot "" "$TMP/step1.log"
 grep -q "serving base community services + CloudSyncService" "$TMP/step1.log" \
-  || { echo "✗ daemon did not advertise CloudSyncService (Pro discovery would fail)"; cat "$TMP/step1.log"; exit 1; }
+  || { echo "✗ daemon did not advertise CloudSyncService (Sync discovery would fail)"; cat "$TMP/step1.log"; exit 1; }
 [ "$(settings_field sync_enabled)" = "0" ] \
   || { echo "✗ fresh install did not seed sync_enabled=false (got: $(settings_field sync_enabled))"; exit 1; }
 [ "$(settings_field auth_status)" = "local" ] \

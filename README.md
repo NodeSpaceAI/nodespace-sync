@@ -1,13 +1,13 @@
 # nodespace-sync
 
-The **private cloud-sync layer** for NodeSpace Pro. A Rust crate that runs inside the
+The **private cloud-sync layer** for NodeSpace Sync. A Rust crate that runs inside the
 `nodespaced` daemon and bridges the local NodeSpace database with **Supabase** (Postgres +
 Realtime + PostgREST): OAuth PKCE auth, a local→cloud push path (PostgREST), a cloud→local
 pull path (Supabase Realtime), echo prevention, OCC + LWW conflict resolution, and membership
 reconcile with local wipe on access loss.
 
 Part of an open-core model: `nodespace-core` (public, FSL) provides the full local-first
-desktop app; this repo adds the proprietary sync layer and ships the `nodespaced-pro` daemon
+desktop app; this repo adds the proprietary sync layer and ships the `nodespaced-sync` daemon
 binary. It depends on `nodespace-core` via a pinned git rev; the public repo has zero
 references to this one.
 
@@ -15,7 +15,7 @@ references to this one.
 
 ```bash
 bun install    # wires the pre-push test gate into this clone (once per clone)
-cargo build -p nodespaced-pro --bin nodespaced-pro
+cargo build -p nodespaced-sync --bin nodespaced-sync
 cargo test
 ```
 

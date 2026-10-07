@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Two-window NodeSpace Pro demo on Supabase (M3).
+# Two-window NodeSpace Sync demo on Supabase (M3).
 #
-# Launches two `nodespaced-pro` daemons (two devices of the same Supabase user
+# Launches two `nodespaced-sync` daemons (two devices of the same Supabase user
 # sharing the collection) and two NodeSpace desktop windows, each pointed at its
 # own daemon over UDS. An edit in window A appears in window B through Supabase.
 #
 # Prereqs:
-#   - sync:  cargo build -p nodespaced-pro --bin nodespaced-pro   (target/debug/nodespaced-pro)
+#   - sync:  cargo build -p nodespaced-sync --bin nodespaced-sync   (target/debug/nodespaced-sync)
 #   - core:  cd core/packages/desktop-app && bunx tauri build      (the NodeSpace.app bundle)
 #   - /Users/mayanktomar/nodespace/.env with SUPABASE_ACCESS_TOKEN
 #
@@ -17,13 +17,13 @@ SYNC=/Users/mayanktomar/nodespace/sync
 CORE=/Users/mayanktomar/nodespace/core
 REF=vorydxpabgkmikbhwdse; URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-DAEMON="$SYNC/target/debug/nodespaced-pro"
+DAEMON="$SYNC/target/debug/nodespaced-sync"
 # The built app's inner binary (run directly so we can pass per-instance env).
 # tauri emits into the workspace target dir; CFBundleExecutable is `nodespace-app`.
 APP_BIN="$CORE/target/release/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-app"
 SOCK_A=/tmp/ns-demo-a.sock; SOCK_B=/tmp/ns-demo-b.sock
 
-[ -x "$DAEMON" ] || { echo "missing daemon: $DAEMON (cargo build -p nodespaced-pro)"; exit 1; }
+[ -x "$DAEMON" ] || { echo "missing daemon: $DAEMON (cargo build -p nodespaced-sync)"; exit 1; }
 [ -x "$APP_BIN" ] || { echo "missing app: $APP_BIN (cd $CORE/packages/desktop-app && bunx tauri build)"; exit 1; }
 
 cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a
@@ -38,9 +38,9 @@ JWT=$(curl -s -X POST "$URL/auth/v1/verify" -H "apikey: $ANON" -H "Content-Type:
 [ -n "$JWT" ] || { echo "JWT mint failed"; exit 1; }
 echo "✓ minted owner JWT"
 
-export NODESPACED_PRO_SUPABASE_URL="$URL" NODESPACED_PRO_ANON_KEY="$ANON" \
-       NODESPACED_PRO_SCHEMA="$SCHEMA" NODESPACED_PRO_COLLECTION="$COLL" \
-       NODESPACED_PRO_ACCESS_TOKEN="$JWT" RUST_LOG=info
+export NODESPACED_SYNC_SUPABASE_URL="$URL" NODESPACED_SYNC_ANON_KEY="$ANON" \
+       NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLL" \
+       NODESPACED_SYNC_ACCESS_TOKEN="$JWT" RUST_LOG=info
 
 # Wipe the daemon DBs, the per-app DBs, AND the per-user sync-state cursors.
 # The cursor lives at ~/.nodespace/sync-state-<user>.json — OUTSIDE the daemon DB

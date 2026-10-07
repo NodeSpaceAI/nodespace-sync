@@ -39,5 +39,5 @@ async function run(label: string, cmd: () => Promise<unknown>) {
   }
 }
 
-// `--workspace` covers both the `nodespace-sync` root crate and `nodespaced-pro`.
+// `--workspace` covers both the `nodespace-sync` root crate and `nodespaced-sync`.
 await run("cargo test --workspace", () => $`cargo test --workspace`);
