@@ -8,10 +8,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context};
+use anyhow::anyhow;
+#[cfg(debug_assertions)]
+use anyhow::Context;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
+#[cfg(debug_assertions)]
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
@@ -2275,7 +2278,9 @@ pub async fn seed_resumed_session(
 
 /// Boot-time auto-signin path (dev/test). Signs in via the Supabase Auth password
 /// grant and starts the orchestrator without a browser. Used by the two-daemon
-/// smoke that can't open a browser.
+/// smoke that can't open a browser. Compiled out of release builds (a password
+/// sign-in must not ship), together with its `sign_in_password` call.
+#[cfg(debug_assertions)]
 pub struct AutoSignin {
     pub config: SyncConfig,
     pub node_service: Arc<NodeService>,
@@ -2288,6 +2293,7 @@ pub struct AutoSignin {
     pub handles: OrchestratorHandles,
 }
 
+#[cfg(debug_assertions)]
 impl AutoSignin {
     pub async fn run(self) -> anyhow::Result<()> {
         let _ = self.status_tx.send(SyncStatusEvent {
