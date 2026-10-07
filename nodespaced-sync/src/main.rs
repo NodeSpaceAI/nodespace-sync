@@ -193,7 +193,7 @@ fn is_legacy_shared_collection(collection: &str) -> bool {
 /// `auto_admin_on_restrict` trigger makes the signed-in user its sole admin
 /// (ADR-037), so every node pushed `member_of` it is private to that owner. Created
 /// locally first so the push sweep replicates the collection row itself.
-async fn mint_restricted_landing_collection(node_service: &NodeService) -> Result<String> {
+async fn mint_restricted_landing_collection(node_service: &Arc<NodeService>) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     node_service
         .create_node_with_parent(CreateNodeParams {
@@ -227,11 +227,11 @@ async fn mint_restricted_landing_collection(node_service: &NodeService) -> Resul
 /// whatever wasn't re-filed. Already-pushed CLOUD rows keep their legacy
 /// `member_of`; clearing that is a cloud-side operation outside this daemon's reach
 /// and is handled separately.
-async fn migrate_legacy_binding(node_service: &NodeService, schema: &str) -> Result<String> {
+async fn migrate_legacy_binding(node_service: &Arc<NodeService>, schema: &str) -> Result<String> {
     let new_id = mint_restricted_landing_collection(node_service).await?;
     let collections = CollectionService::new(node_service.store(), node_service);
     let members = collections
-        .get_collection_members(LEGACY_SHARED_COLLECTION)
+        .get_collection_members(LEGACY_SHARED_COLLECTION, true)
         .await
         .context("enumerate legacy shared-open collection members to re-file")?;
     for m in &members {
@@ -522,7 +522,10 @@ async fn run() -> Result<()> {
     // default as open and lets requests carrying an `x-ns-database-id` header
     // route to it once `DbManagerLayer` is installed below; the same cached
     // service set backs both header-less and default-id-named requests.
-    let (shared, _model_task) = build_shared_services()
+    // The daemon declares the `sync` extension and the `sync-database-settings`
+    // subtype (ADR-083 §2), so a database marked `required_extensions: ["sync"]`
+    // opens here and is refused by a daemon that does not declare it.
+    let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
         .await
         .context("build shared services")?;
     let manager = Arc::new(
@@ -539,9 +542,7 @@ async fn run() -> Result<()> {
     // On a table-shape mismatch (a database created by a different version) this
     // records the incompatible-database marker and returns the refusal, which
     // `main` turns into a clean exit 0 so launchd does not respawn-loop.
-    // `is_pro` is explicit: this crate links `nodespace-daemon` without its `pro`
-    // feature, so the helper cannot infer the variant.
-    let marker = incompatible_database::marker_path(true)?;
+    let marker = incompatible_database::marker_path()?;
     let bundle = incompatible_database::open_default_or_record_refusal(
         &manager,
         &default_id,
@@ -849,7 +850,6 @@ async fn run() -> Result<()> {
         node_service: bundle.node_service_grpc.clone(),
         agent_session: bundle.agent_session.clone(),
         import: bundle.import.clone(),
-        settings: shared.settings,
         local_agent: bundle.local_agent.clone(),
         embeddings: bundle.embeddings_service_grpc.clone(),
         database: DatabaseServiceImpl::new(manager.clone()),
@@ -978,7 +978,9 @@ mod tests {
     async fn schema_bound_elsewhere_excludes_self_and_detects_conflicts() {
         use nodespace_daemon::build_shared_services;
         let dir = tempfile::tempdir().unwrap();
-        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
+            .await
+            .unwrap();
         let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
             .await
             .unwrap();
@@ -1016,7 +1018,9 @@ mod tests {
     async fn removing_a_database_frees_its_tenant_for_rebind() {
         use nodespace_daemon::build_shared_services;
         let dir = tempfile::tempdir().unwrap();
-        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
+            .await
+            .unwrap();
         let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
             .await
             .unwrap();
@@ -1078,7 +1082,9 @@ mod tests {
     async fn fresh_installs_mint_distinct_restricted_collections() {
         use nodespace_daemon::build_shared_services;
         let dir = tempfile::tempdir().unwrap();
-        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
+            .await
+            .unwrap();
         let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
             .await
             .unwrap();
@@ -1147,7 +1153,9 @@ mod tests {
     async fn migrate_legacy_binding_fails_loud_and_keeps_legacy_binding_on_refile_failure() {
         use nodespace_daemon::build_shared_services;
         let dir = tempfile::tempdir().unwrap();
-        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
+            .await
+            .unwrap();
         let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
             .await
             .unwrap();
@@ -1272,7 +1280,7 @@ mod tests {
         // not stranded silently as "migrated"; it is still visibly a legacy member
         // for the next retry to find.
         let legacy_members = collections
-            .get_collection_members(LEGACY_SHARED_COLLECTION)
+            .get_collection_members(LEGACY_SHARED_COLLECTION, true)
             .await
             .unwrap();
         assert!(

@@ -841,11 +841,11 @@ impl CloudSyncSvc {
                 .await
             {
                 if let Ok(services) = self.manager.get_or_open(&id).await {
-                    if let Err(e) = services
-                        .node_service_grpc
-                        .node_service()
-                        .set_auth_status("local")
-                        .await
+                    if let Err(e) = crate::sync_settings::set_auth_status(
+                        &services.node_service_grpc.node_service(),
+                        crate::sync_settings::AUTH_LOCAL,
+                    )
+                    .await
                     {
                         warn!(error = %e, database = %session.db_id, "deactivate: reflecting auth_status=local failed");
                     }

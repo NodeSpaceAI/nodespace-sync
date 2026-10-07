@@ -104,11 +104,11 @@ pub fn spawn_orchestrator(
     // exclusion that burst fills the push consumer's bounded buffer and evicts
     // concurrent local writes (`Lagged`). The excluded-origin config is a shared
     // `Arc<RwLock<_>>` behind every clone of the service, so setting it through
-    // this clone takes effect for the channel `node_service.subscribe_for_push()`
+    // this clone takes effect for the channel `node_service.subscribe_to_events_excluding_origin()`
     // reads from below.
     {
         let mut origin_config = (*node_service).clone();
-        origin_config.set_push_excluded_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
+        origin_config.set_excluded_event_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
     }
 
     let echo = Arc::new(EchoGuard::new());
@@ -321,7 +321,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // cold-pull re-apply flood (all tagged `sync-service`) never occupies its
         // buffer and evicts concurrent local writes. The excluded origin is
         // configured on this service in `spawn_orchestrator`.
-        let domain_events = node_service.subscribe_for_push();
+        let domain_events = node_service.subscribe_to_events_excluding_origin();
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
         // The pre-connect window is a pull gap like any other, so open one before the
         // sync service exists.
@@ -1934,7 +1934,7 @@ impl PushSweepContext {
         let edges = self
             .node_service
             .store()
-            .get_multi_membership_edges()
+            .member_of_edges(2, &["person"])
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
 

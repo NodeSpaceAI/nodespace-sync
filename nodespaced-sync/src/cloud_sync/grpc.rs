@@ -1000,10 +1000,11 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // they have already signed in. Targets the ACTIVE database (ADR-053), so
         // enabling sync after a switch opts the switched database in, not the boot
         // one. Idempotent.
-        self.active_node_service()
+        let active = self
+            .active_node_service()
             .await
-            .map_err(|e| Status::internal(format!("resolve active database: {e}")))?
-            .set_sync_enabled(true)
+            .map_err(|e| Status::internal(format!("resolve active database: {e}")))?;
+        crate::sync_settings::set_sync_enabled(&active, true)
             .await
             .map_err(|e| Status::internal(format!("set sync_enabled: {e}")))?;
         // Kick the push sweep: because sign-in now precedes consent, the connection
@@ -1565,7 +1566,9 @@ mod tests {
         dir: &std::path::Path,
     ) -> (Arc<nodespace_daemon::DatabaseManager>, String) {
         use nodespace_daemon::{build_shared_services, DatabaseManager};
-        let (shared, _model_task) = build_shared_services().await.unwrap();
+        let (shared, _model_task) = build_shared_services(crate::sync_settings::daemon_extensions())
+            .await
+            .unwrap();
         let manager = Arc::new(
             DatabaseManager::load(dir.join("databases.toml"), shared.context)
                 .await
@@ -3658,10 +3661,7 @@ mod tests {
         // The active node service is the switched database's (its bound tenant is
         // tenant_other), not the boot one (which is unbound).
         assert_eq!(
-            svc.active_node_service()
-                .await
-                .unwrap()
-                .get_bound_tenant()
+            crate::sync_settings::get_bound_tenant(&svc.active_node_service().await.unwrap())
                 .await
                 .unwrap(),
             Some(("tenant_other".to_string(), "c-o".to_string()))

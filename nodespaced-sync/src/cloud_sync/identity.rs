@@ -227,7 +227,7 @@ fn apply_profile_fields(person_props: &mut serde_json::Map<String, serde_json::V
 /// (every person is already bound, or the DB has none) — the genuinely-new-user case
 /// that falls through to `create_person_from_profile`.
 pub async fn local_person_to_bind(ns: &Arc<NodeService>) -> Option<nodespace_core::Node> {
-    let people = ns.query_nodes_by_type("person", None).await.ok()?;
+    let people = ns.query_nodes_by_type("person", false).await.ok()?;
     people.into_iter().find(|n| {
         n.properties
             .get("person")
@@ -676,7 +676,7 @@ mod tests {
         // this test models the cross-device case precisely: a single local random seed
         // this device planted, plus the cloud-bound person the account actually maps
         // to. (The empty auto-seed adoption path is covered separately.)
-        for p in ns.query_nodes_by_type("person", None).await.unwrap() {
+        for p in ns.query_nodes_by_type("person", false).await.unwrap() {
             ns.delete_node(&p.id, p.version).await.unwrap();
         }
         // Local random seed (auth_status: "local") — what the app stamps once bind
@@ -821,7 +821,7 @@ mod tests {
                 .with_client("sync-service"),
         );
         let seed_ids: Vec<String> = ns
-            .query_nodes_by_type("person", None)
+            .query_nodes_by_type("person", false)
             .await
             .unwrap()
             .into_iter()
@@ -851,7 +851,7 @@ mod tests {
         let resolved = stamp_profile_onto_person(&ns, &seed, &jwt).await;
 
         // Single-person invariant: still exactly ONE person — the seed, now stamped.
-        let people = ns.query_nodes_by_type("person", None).await.unwrap();
+        let people = ns.query_nodes_by_type("person", false).await.unwrap();
         assert_eq!(
             people.len(),
             1,
@@ -904,7 +904,7 @@ mod tests {
                 .unwrap()
                 .with_client("sync-service"),
         );
-        for p in ns.query_nodes_by_type("person", None).await.unwrap() {
+        for p in ns.query_nodes_by_type("person", false).await.unwrap() {
             ns.delete_node(&p.id, p.version).await.unwrap();
         }
         assert!(
@@ -936,7 +936,7 @@ mod tests {
         );
         // Exactly one person, and it IS the one the bind step will pick up next.
         assert_eq!(
-            ns.query_nodes_by_type("person", None).await.unwrap().len(),
+            ns.query_nodes_by_type("person", false).await.unwrap().len(),
             1
         );
         assert_eq!(
@@ -1008,7 +1008,7 @@ mod tests {
         );
 
         // Exactly one person node remains — the seed, stamped.
-        let people = ns.query_nodes_by_type("person", None).await.unwrap();
+        let people = ns.query_nodes_by_type("person", false).await.unwrap();
         assert_eq!(
             people.len(),
             1,
