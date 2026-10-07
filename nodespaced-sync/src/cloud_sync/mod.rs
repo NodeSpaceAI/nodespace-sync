@@ -740,8 +740,7 @@ impl CloudSyncSvc {
             .await
             .with_context(|| format!("activate: open database {db_id}"))?;
         let ns = services.node_service_grpc.node_service();
-        let bound = ns
-            .get_bound_tenant()
+        let bound = crate::sync_settings::get_bound_tenant(&ns)
             .await
             .context("activate: read bound tenant")?;
         let target_schema = bound.as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
@@ -1018,7 +1017,9 @@ impl CloudSyncSvc {
         // database are always allowed.
         if !schema.is_empty() {
             if let Some(other) = self.manager.list().await.databases.into_iter().find(|l| {
-                l.entry.id != id && l.entry.bound_tenant_schema.as_deref() == Some(schema.as_str())
+                l.entry.id != id
+                    && crate::sync_settings::registry_bound_schema(&l.entry.extensions)
+                        == Some(schema.as_str())
             }) {
                 return Err(anyhow!(
                     "bind_tenant: tenant {schema:?} is already bound to database {} ({}); \
@@ -1039,7 +1040,7 @@ impl CloudSyncSvc {
 
         // Authoritative binding on the settings node, then the registry mirror. An
         // empty schema clears both (unbind).
-        ns.set_bound_tenant(&schema, &collection)
+        crate::sync_settings::set_bound_tenant(&ns, &schema, &collection)
             .await
             .with_context(|| format!("bind_tenant: write binding for {db_id}"))?;
         let (mirror_schema, mirror_collection) = if schema.is_empty() {
@@ -1048,7 +1049,10 @@ impl CloudSyncSvc {
             (Some(schema.clone()), Some(collection.clone()))
         };
         self.manager
-            .set_bound_tenant(&id, mirror_schema, mirror_collection)
+            .set_extensions(
+                &id,
+                &crate::sync_settings::registry_binding_entries(mirror_schema, mirror_collection),
+            )
             .await
             .with_context(|| format!("bind_tenant: mirror binding for {db_id}"))?;
         // A non-empty bind is an explicit user action to sync this database to this
@@ -1058,7 +1062,7 @@ impl CloudSyncSvc {
         // pull re-targets. The boot auto-seed deliberately does NOT enable sync, so
         // the fresh-install consent gate for the world-open public tenant is intact.
         if !schema.is_empty() {
-            ns.set_sync_enabled(true)
+            crate::sync_settings::set_sync_enabled(&ns, true)
                 .await
                 .with_context(|| format!("bind_tenant: enable sync for {db_id}"))?;
         }
@@ -1117,8 +1121,7 @@ impl CloudSyncSvc {
             .await
             .with_context(|| format!("interactive sign-in: open active database {db_id}"))?;
         let ns = services.node_service_grpc.node_service();
-        let bound = ns
-            .get_bound_tenant()
+        let bound = crate::sync_settings::get_bound_tenant(&ns)
             .await
             .with_context(|| format!("interactive sign-in: read bound tenant for {db_id}"))?;
         let Some((schema, collection)) = bound else {

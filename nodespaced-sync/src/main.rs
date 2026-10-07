@@ -66,6 +66,7 @@ use tracing::{error, info, warn};
 
 mod auth;
 mod cloud_sync;
+mod sync_settings;
 
 /// Generated proto types for `nodespace.sync.v1`.
 pub mod pb {
@@ -247,8 +248,7 @@ async fn migrate_legacy_binding(node_service: &NodeService, schema: &str) -> Res
                 format!("remove legacy member {} from shared-open collection", m.id)
             })?;
     }
-    node_service
-        .set_bound_tenant(schema, &new_id)
+    crate::sync_settings::set_bound_tenant(&node_service, schema, &new_id)
         .await
         .context("rebind legacy-open binding to restricted collection")?;
     info!(
@@ -265,7 +265,8 @@ async fn migrate_legacy_binding(node_service: &NodeService, schema: &str) -> Res
 /// type, which the daemon crate does not re-export.
 async fn schema_bound_elsewhere(manager: &DatabaseManager, exclude_id: &str, schema: &str) -> bool {
     manager.list().await.databases.iter().any(|l| {
-        l.entry.id.as_str() != exclude_id && l.entry.bound_tenant_schema.as_deref() == Some(schema)
+        l.entry.id.as_str() != exclude_id
+            && sync_settings::registry_bound_schema(&l.entry.extensions) == Some(schema)
     })
 }
 
@@ -572,7 +573,7 @@ async fn run() -> Result<()> {
     // runs read it back. The CLI/env tenant is a seed, not the runtime source — the
     // tenant resolved at sign-in takes its place once that lands. An empty tenant is
     // left unbound (no cloud sync target yet).
-    let bound_tenant = match node_service.get_bound_tenant().await {
+    let bound_tenant = match crate::sync_settings::get_bound_tenant(&node_service).await {
         Ok(bound) => bound,
         Err(e) => {
             warn!(error = %e, "failed to read bound cloud tenant; using CLI/env config");
@@ -632,7 +633,7 @@ async fn run() -> Result<()> {
             },
         };
         match landing {
-            Some(landing) => match node_service.set_bound_tenant(&args.schema, &landing).await {
+            Some(landing) => match crate::sync_settings::set_bound_tenant(&node_service, &args.schema, &landing).await {
                 Ok(()) => {
                     info!(
                         schema = %args.schema,
@@ -684,7 +685,13 @@ async fn run() -> Result<()> {
     // fields present, matching what the node considers bound — never a partial one.
     if !schema.is_empty() && !collection.is_empty() {
         if let Err(e) = manager
-            .set_bound_tenant(&default_id, Some(schema.clone()), Some(collection.clone()))
+            .set_extensions(
+                &default_id,
+                &sync_settings::registry_binding_entries(
+                    Some(schema.clone()),
+                    Some(collection.clone()),
+                ),
+            )
             .await
         {
             warn!(error = %e, "failed to mirror default tenant binding to registry");
@@ -785,7 +792,7 @@ async fn run() -> Result<()> {
         // local graph (defense in depth), so seeding it here keeps the headless smokes
         // working. `scripts/admin-flow-state-check.sh` asserts this opt-in flips
         // sync_enabled (the Sync UI's enable-prompt → sign-in variant advance).
-        if let Err(e) = node_service.set_sync_enabled(true).await {
+        if let Err(e) = crate::sync_settings::set_sync_enabled(&node_service, true).await {
             warn!(error = %e, "auto-signin: enabling sync failed");
         }
         let auto = AutoSignin {
@@ -984,7 +991,13 @@ mod tests {
             .await
             .unwrap();
         manager
-            .set_bound_tenant(&a.id, Some("tenant_demo".into()), Some("c".into()))
+            .set_extensions(
+                &a.id,
+                &sync_settings::registry_binding_entries(
+                    Some("tenant_demo".into()),
+                    Some("c".into()),
+                ),
+            )
             .await
             .unwrap();
 
@@ -1012,7 +1025,13 @@ mod tests {
             .await
             .unwrap();
         manager
-            .set_bound_tenant(&a.id, Some("tenant_demo".into()), Some("c".into()))
+            .set_extensions(
+                &a.id,
+                &sync_settings::registry_binding_entries(
+                    Some("tenant_demo".into()),
+                    Some("c".into()),
+                ),
+            )
             .await
             .unwrap();
 
@@ -1146,8 +1165,7 @@ mod tests {
 
         // Simulate a pre-sync#297 install still bound to the legacy shared-OPEN
         // collection.
-        node_service
-            .set_bound_tenant("tenant_demo", LEGACY_SHARED_COLLECTION)
+        crate::sync_settings::set_bound_tenant(&node_service, "tenant_demo", LEGACY_SHARED_COLLECTION)
             .await
             .unwrap();
 
@@ -1240,8 +1258,7 @@ mod tests {
         // NEXT boot's `is_legacy_shared_collection` gate fires again and retries —
         // rather than the migration having already flipped the binding and erased
         // all memory of the incomplete re-file.
-        let (_, bound_collection) = node_service
-            .get_bound_tenant()
+        let (_, bound_collection) = crate::sync_settings::get_bound_tenant(&node_service)
             .await
             .unwrap()
             .expect("tenant is still bound");

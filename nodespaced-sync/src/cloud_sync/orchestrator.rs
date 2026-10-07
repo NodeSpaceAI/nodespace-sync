@@ -389,7 +389,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // they are the minimum identity surface membership RPCs need
         // (accept_invite 403s without a bound identity), not user graph
         // content. Recorded on the consent-bypass issue.
-        let sync_enabled_seed = match node_service.get_sync_enabled().await {
+        let sync_enabled_seed = match crate::sync_settings::get_sync_enabled(&node_service).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "orchestrator: reading sync_enabled failed — gating live push until EnableSync");
@@ -410,7 +410,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // swallowed with the gate still closed. One authoritative
                 // re-read makes the gate current with everything before this
                 // point; from here on, bumps drive it.
-                let enabled = node_service.get_sync_enabled().await.unwrap_or(false);
+                let enabled = crate::sync_settings::get_sync_enabled(&node_service).await.unwrap_or(false);
                 let _ = push_gate_tx.send(enabled);
                 loop {
                     tokio::select! {
@@ -420,7 +420,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                                 return;
                             }
                             let enabled =
-                                node_service.get_sync_enabled().await.unwrap_or(false);
+                                crate::sync_settings::get_sync_enabled(&node_service).await.unwrap_or(false);
                             let _ = push_gate_tx.send(enabled);
                         }
                     }
@@ -589,7 +589,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // session is authenticated and the identity is bound, and here — not per
         // sign-in path — because every path (PKCE, auto-signin, resume) spawns this
         // orchestrator. Sign-out reverts it to "local" (see `do_sign_out`).
-        if let Err(e) = node_service.set_auth_status("connected").await {
+        if let Err(e) = crate::sync_settings::set_auth_status(&node_service, "connected").await {
             warn!(error = %e, "orchestrator: reflecting auth_status=connected failed");
         }
 
@@ -1193,9 +1193,7 @@ impl PushSweepContext {
         // the session exists but consent does not — refuse the full-graph sweep rather
         // than route a fresh install's entire graph into the shared public tenant
         // (ADR-037 open RLS).
-        if !self
-            .node_service
-            .get_sync_enabled()
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
             .await
             .map_err(|e| anyhow!(e.to_string()))?
         {
@@ -1926,9 +1924,7 @@ impl PushSweepContext {
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         // Same consent gate as the node sweep — never upload this graph unopted-in.
-        if !self
-            .node_service
-            .get_sync_enabled()
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
             .await
             .map_err(|e| anyhow!(e.to_string()))?
         {
@@ -2499,7 +2495,7 @@ mod tests {
         );
 
         // Opt in → the sweep now reaches the cloud (the stand-in accepts the connection).
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
         for _ in 0..100 {
             if connected.load(Ordering::SeqCst) {
@@ -2645,7 +2641,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let id = ns
             .create_node(Node::new(
                 "text".into(),
@@ -3097,7 +3093,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         // This device still believes the node sits under the parent it synced it at;
         // the peer has since moved it, which never touched the cloud `nodes` row.
@@ -3214,7 +3210,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         // The cloud still holds the parent this device synced the node under; this
         // device moved it and edited it while offline, and no peer touched it.
@@ -3372,7 +3368,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let cloud_parent = ns
             .create_node(text("the parent the cloud holds"))
@@ -3548,7 +3544,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let cloud_parent = ns
             .create_node(text("the parent the cloud holds"))
@@ -3757,7 +3753,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         // Synced state before B goes offline: X lives under P1.
@@ -3886,7 +3882,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         // Synced state before B goes offline: X lives under P1, P2 is unrelated.
@@ -4045,7 +4041,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns.create_node(text("P1")).await.unwrap();
@@ -4173,7 +4169,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns
@@ -4315,7 +4311,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns.create_node(text("P1")).await.unwrap();
@@ -4513,7 +4509,7 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let old_parent = ns
             .create_node(text("parent the cloud still knows"))
@@ -4718,7 +4714,7 @@ mod tests {
         );
 
         // Enabled: the sweep enumerates the multi-membership edges and pushes them.
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         ctx.push_unsynced_memberships_once("jwt", &cancel)
             .await
             .unwrap();
@@ -4805,7 +4801,7 @@ mod tests {
 
         // Opt in, then kick: the sweep should now reach the stand-in cloud without
         // waiting for a new local create or the debounce window.
-        ns.set_sync_enabled(true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
         enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
         for _ in 0..200 {
             if connected.load(Ordering::SeqCst) {
