@@ -238,7 +238,7 @@ export function parseLsRemote(output: string, ref: string): string | null {
     if (!sha || !name || !/^[0-9a-f]{40}$/.test(sha)) continue;
     if (name.endsWith('^{}')) peeled ??= sha;
     else if (name === ref || name === `refs/heads/${ref}` || name === `refs/tags/${ref}`) {
-      // A branch and a tag with the same name: prefer the branch (listed first by git).
+      // First exact match wins; an annotated tag's peeled commit (above) takes precedence.
       direct ??= sha;
     }
   }
@@ -399,7 +399,7 @@ export function mirrorsResult(findings: MirrorFinding[]): CheckResult {
     ok: bad.length === 0,
     lines:
       bad.length === 0
-        ? [`${findings.length} mirrored workaround${findings.length === 1 ? '' : 's'} checked, none stale`]
+        ? [`${findings.length} mirrored workaround${findings.length === 1 ? '' : 's'} checked, none stale${findings.length === 0 ? ' (the manifest is empty: no workaround is being checked yet)' : ''}`]
         : bad.map((f) => `${f.status.toUpperCase()}: ${f.entry}: ${f.detail}`),
   };
 }

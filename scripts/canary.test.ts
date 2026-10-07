@@ -172,7 +172,7 @@ describe('mirrored workarounds', () => {
   test('empty manifest is fine and says so', () => {
     const f = checkMirrors([], deps({}));
     expect(f).toEqual([]);
-    expect(mirrorsResult(f)).toMatchObject({ ok: true, lines: ['0 mirrored workarounds checked, none stale'] });
+    expect(mirrorsResult(f)).toMatchObject({ ok: true, lines: ['0 mirrored workarounds checked, none stale (the manifest is empty: no workaround is being checked yet)'] });
   });
   test('matching hash passes', () => {
     expect(checkMirrors([entry()], deps({ 'src/win.rs': CORE }))[0].status).toBe('ok');
