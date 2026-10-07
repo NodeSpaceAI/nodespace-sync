@@ -52,11 +52,13 @@ jobs:
       # ASSUMPTION (unverified on a hosted runner; adjust here when a run shows a gap):
       # build-essential + cmake + clang (llama.cpp / C++ build scripts), libclang-dev
       # (bindgen), pkg-config + libssl-dev, protobuf-compiler (tonic/prost build scripts),
-      # libdbus-1-dev (the keyring crate's Linux backend). The app project later adds the
-      # Tauri libraries (libwebkit2gtk-4.1-dev, libsoup-3.0-dev, libayatana-appindicator3-dev).
+      # libdbus-1-dev (the keyring crate's Linux backend). VERIFIED by the first hosted run:
+      # core's nodespace-daemon pulls tray-icon, which needs libgtk-3-dev and
+      # libayatana-appindicator3-dev (libxdo-dev for muda). The app project later adds
+      # libwebkit2gtk-4.1-dev and libsoup-3.0-dev.
       APT_PACKAGES: >-
         build-essential cmake clang libclang-dev pkg-config libssl-dev
-        protobuf-compiler libdbus-1-dev
+        protobuf-compiler libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
     steps:
       - name: Check out sync
         uses: actions/checkout@v4
