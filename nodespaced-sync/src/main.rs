@@ -34,10 +34,13 @@
 //!   against the cloud-worker, daemon exchanges code for JWT, then
 //!   spawns the `nodespace_sync::CloudSyncService` orchestrator on
 //!   the authenticated handle.
-//! - **`--auto-signin`** (dev/test only): the daemon signs in at boot via the
+//! - **`--auto-signin`** (debug builds only): the daemon signs in at boot via the
 //!   Supabase Auth password grant ([`nodespace_sync::auth::supabase::sign_in_password`])
 //!   and starts the orchestrator without a browser — used by the two-daemon
-//!   propagation smoke.
+//!   propagation smoke. It is compiled out of release builds, together with
+//!   `--email` and every environment read of its credentials
+//!   (`NODESPACED_SYNC_AUTO_SIGNIN`, `NODESPACED_SYNC_EMAIL`,
+//!   `NODESPACED_SYNC_PASSWORD`, `NODESPACED_SYNC_ACCESS_TOKEN`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,7 +65,9 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
-use tracing::{error, info, warn};
+#[cfg(debug_assertions)]
+use tracing::error;
+use tracing::{info, warn};
 
 mod auth;
 mod cloud_sync;
@@ -73,7 +78,9 @@ pub mod pb {
     tonic::include_proto!("nodespace.sync.v1");
 }
 
-use cloud_sync::{AutoSignin, CloudSyncSvc, SyncConfig};
+#[cfg(debug_assertions)]
+use cloud_sync::AutoSignin;
+use cloud_sync::{CloudSyncSvc, SyncConfig};
 use pb::cloud_sync_service_server::CloudSyncServiceServer;
 
 #[derive(Parser, Debug, Clone)]
@@ -125,17 +132,24 @@ struct Args {
     #[arg(long, env = "NODESPACED_SYNC_COLLECTION")]
     collection: Option<String>,
 
-    /// Supabase Auth email for `--auto-signin` (dev/test password grant).
+    /// Supabase Auth email for `--auto-signin` (dev/test password grant). Debug
+    /// builds only, like `--auto-signin` itself.
+    #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_SYNC_EMAIL", default_value = "")]
     email: String,
 
     // The `--auto-signin` password and pre-acquired access-token JWT are read
     // from the environment only (NODESPACED_SYNC_PASSWORD / NODESPACED_SYNC_ACCESS_TOKEN),
     // never as CLI flags: process argv is visible to other local users via `ps`,
-    // so a secret passed as `--password`/`--access-token` would leak. See where
-    // `SyncConfig` is built below.
+    // so a secret passed as `--password`/`--access-token` would leak. See
+    // `auto_signin_credentials`.
     /// Skip the PKCE flow and bring up the sync orchestrator at boot via the
-    /// Supabase password grant. Dev/test only.
+    /// Supabase password grant. DEV/TEST ONLY: a password in the environment is
+    /// readable by other processes of the same user, so this flag, `--email` and
+    /// the credential environment reads are compiled out of release builds
+    /// entirely; a release binary rejects the flag and never reads those
+    /// variables.
+    #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_SYNC_AUTO_SIGNIN", default_value_t = false)]
     auto_signin: bool,
 
@@ -148,6 +162,33 @@ struct Args {
     #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_ADDR")]
     grpc_addr: Option<String>,
+}
+
+/// Whether `--auto-signin` was requested. Always `false` in release builds,
+/// where the flag does not exist.
+fn auto_signin_requested(args: &Args) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        args.auto_signin
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = args;
+        false
+    }
+}
+
+/// The `(email, password, access_token)` the `--auto-signin` boot path signs in
+/// with. Secrets are env-only (no CLI argv: `ps`-visible to other local users).
+/// Debug builds only: in release there is no such function, no `SyncConfig`
+/// field to hold the values, and so no environment read of these secrets.
+#[cfg(debug_assertions)]
+fn auto_signin_credentials(args: &Args) -> (String, String, String) {
+    (
+        args.email.clone(),
+        std::env::var("NODESPACED_SYNC_PASSWORD").unwrap_or_default(),
+        std::env::var("NODESPACED_SYNC_ACCESS_TOKEN").unwrap_or_default(),
+    )
 }
 
 /// Resolved through `nodespace_daemon::nodespace_dir()` (not a raw `$HOME` read) so
@@ -509,7 +550,7 @@ async fn run() -> Result<()> {
         schema = %args.schema,
         user = %args.user_id,
         collection = ?args.collection,
-        auto_signin = args.auto_signin,
+        auto_signin = auto_signin_requested(&args),
         "nodespaced-sync: starting"
     );
 
@@ -704,16 +745,20 @@ async fn run() -> Result<()> {
     }
 
     // --- Sync services -----------------------------------------------
+    #[cfg(debug_assertions)]
+    let (email, password, access_token) = auto_signin_credentials(&args);
     let sync_config = SyncConfig {
         base_url: args.supabase_url.clone(),
         anon_key: args.anon_key.clone(),
         schema,
         collection,
         user_id: args.user_id.clone(),
-        email: args.email.clone(),
-        // Secrets are env-only (no CLI argv — `ps`-visible to other local users).
-        password: std::env::var("NODESPACED_SYNC_PASSWORD").unwrap_or_default(),
-        access_token: std::env::var("NODESPACED_SYNC_ACCESS_TOKEN").unwrap_or_default(),
+        #[cfg(debug_assertions)]
+        email,
+        #[cfg(debug_assertions)]
+        password,
+        #[cfg(debug_assertions)]
+        access_token,
     };
     // Base directory for this daemon's own local sync-service state (per-database
     // sync-state, the recovered-items log) — resolved through `nodespace_dir()`
@@ -789,30 +834,35 @@ async fn run() -> Result<()> {
     auth::session::purge_legacy_file(&sync_config.user_id);
 
     // --- Optional auto-signin (dev/test), else resume a persisted session ----
-    if args.auto_signin {
-        // `--auto-signin` is dev/test only and stands in for explicit operator consent
-        // to sync this database, so opt it in here. The GUI never takes this path — it
-        // flips `sync_enabled` via the first-sync consent modal's EnableSync at consent
-        // time, after sign-in. Without one of those the push sweep refuses to upload the
-        // local graph (defense in depth), so seeding it here keeps the headless smokes
-        // working. `scripts/admin-flow-state-check.sh` asserts this opt-in flips
-        // sync_enabled (the Sync UI's enable-prompt → sign-in variant advance).
-        if let Err(e) = crate::sync_settings::set_sync_enabled(&node_service, true).await {
-            warn!(error = %e, "auto-signin: enabling sync failed");
-        }
-        let auto = AutoSignin {
-            config: sync_config,
-            node_service: node_service.clone(),
-            status_tx: status_tx_for_auto,
-            registrar: cloud_sync.session_registrar(),
-            db_id: default_id.to_string(),
-            handles: cloud_sync.handles(),
-        };
-        tokio::spawn(async move {
-            if let Err(e) = auto.run().await {
-                error!(error = %e, "auto-signin failed");
+    if auto_signin_requested(&args) {
+        // Debug builds only: in release `auto_signin_requested` is always false and
+        // this block does not exist.
+        #[cfg(debug_assertions)]
+        {
+            // `--auto-signin` is dev/test only and stands in for explicit operator consent
+            // to sync this database, so opt it in here. The GUI never takes this path — it
+            // flips `sync_enabled` via the first-sync consent modal's EnableSync at consent
+            // time, after sign-in. Without one of those the push sweep refuses to upload the
+            // local graph (defense in depth), so seeding it here keeps the headless smokes
+            // working. `scripts/admin-flow-state-check.sh` asserts this opt-in flips
+            // sync_enabled (the Sync UI's enable-prompt → sign-in variant advance).
+            if let Err(e) = crate::sync_settings::set_sync_enabled(&node_service, true).await {
+                warn!(error = %e, "auto-signin: enabling sync failed");
             }
-        });
+            let auto = AutoSignin {
+                config: sync_config,
+                node_service: node_service.clone(),
+                status_tx: status_tx_for_auto,
+                registrar: cloud_sync.session_registrar(),
+                db_id: default_id.to_string(),
+                handles: cloud_sync.handles(),
+            };
+            tokio::spawn(async move {
+                if let Err(e) = auto.run().await {
+                    error!(error = %e, "auto-signin failed");
+                }
+            });
+        }
     } else if let Some(sess) = auth::session::load(
         &*cloud_sync.secret_stores().store_for(&sync_config.schema),
         &sync_config.user_id,
@@ -1366,6 +1416,51 @@ mod tests {
             parsed.is_err(),
             "release builds must reject --grpc-addr: TCP gRPC has no socket-permission boundary (ADR-052)"
         );
+    }
+
+    // The password sign-in (`--auto-signin`) is a dev/test stand-in that must not
+    // ship: a password in the environment is readable by other processes of the
+    // same user. Same cfg-split as the TCP flag above, so both profiles assert it.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn auto_signin_flags_are_accepted_in_debug_builds() {
+        let parsed = Args::try_parse_from([
+            "nodespaced-sync",
+            "--auto-signin",
+            "--email",
+            "dev@example.com",
+        ])
+        .expect("debug builds expose --auto-signin and --email for the smoke harness");
+        assert!(auto_signin_requested(&parsed));
+        assert_eq!(auto_signin_credentials(&parsed).0, "dev@example.com");
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn auto_signin_flags_are_rejected_in_release_builds() {
+        for flag in [["--auto-signin", ""], ["--email", "dev@example.com"]] {
+            let argv: Vec<&str> = std::iter::once("nodespaced-sync")
+                .chain(flag.into_iter().filter(|a| !a.is_empty()))
+                .collect();
+            assert!(
+                Args::try_parse_from(argv).is_err(),
+                "release builds must reject {flag:?}: no password sign-in ships (ADR-096)"
+            );
+        }
+    }
+
+    // The NODESPACED_SYNC_AUTO_SIGNIN route must not enable the auto sign-in in a
+    // release build either. (The credential reads, `auto_signin_credentials` and
+    // the `SyncConfig` fields they fill, do not exist in release, which the
+    // compiler enforces.) The variable is restored afterwards.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn auto_signin_env_route_is_ignored_in_release_builds() {
+        std::env::set_var("NODESPACED_SYNC_AUTO_SIGNIN", "true");
+        let parsed = Args::try_parse_from(["nodespaced-sync"]);
+        std::env::remove_var("NODESPACED_SYNC_AUTO_SIGNIN");
+        let parsed = parsed.expect("no flags parse");
+        assert!(!auto_signin_requested(&parsed));
     }
 
     // The bind must leave the socket at 0o600 whatever the ambient umask would

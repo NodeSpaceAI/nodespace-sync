@@ -30,7 +30,9 @@ mod orchestrator;
 mod reconnect;
 mod subtree_gate;
 
-pub use orchestrator::{seed_resumed_session, spawn_orchestrator, AutoSignin};
+#[cfg(debug_assertions)]
+pub use orchestrator::AutoSignin;
+pub use orchestrator::{seed_resumed_session, spawn_orchestrator};
 pub use subtree_gate::SyncSubtreeAccessGate;
 
 use std::path::{Path, PathBuf};
@@ -70,13 +72,18 @@ pub struct SyncConfig {
     /// User identity tag (`<id>` → `<id>@local` dev email + per-user paths).
     pub user_id: String,
     /// Supabase Auth email for the `--auto-signin` password grant (dev/test).
+    /// Debug builds only: the field does not exist in release.
+    #[cfg(debug_assertions)]
     pub email: String,
-    /// Supabase Auth password for `--auto-signin` (dev/test).
+    /// Supabase Auth password for `--auto-signin` (dev/test). Debug
+    /// builds only.
+    #[cfg(debug_assertions)]
     pub password: String,
     /// Pre-acquired access-token JWT (dev/test). When non-empty, `--auto-signin`
     /// uses it directly instead of the password grant — lets a headless harness
     /// (two-daemon smoke / UI demo) mint JWTs via the admin flow and inject them
-    /// without storing passwords.
+    /// without storing passwords. Debug builds only.
+    #[cfg(debug_assertions)]
     pub access_token: String,
 }
 
