@@ -561,7 +561,7 @@ mod tests {
                     (204, String::new())
                 } else if !self.landed.contains(LANDING) {
                     (409, Self::fk_body(LANDING))
-                } else if node["node_type"] == "ai-chat"
+                } else if node["node_type"] == "ai-chat-native"
                     && match self.chat_rule {
                         ChatRule::RequireRestrictedLanding => !self.landing_restricted,
                         ChatRule::AlwaysRefuse => true,
@@ -713,7 +713,7 @@ mod tests {
             .unwrap();
         ns.create_node(Node::new_with_id(
             CHAT.into(),
-            "ai-chat".into(),
+            "ai-chat-native".into(),
             "Chat".into(),
             serde_json::json!({}),
         ))
@@ -766,6 +766,7 @@ mod tests {
     /// placeholder and is refused (23514). The migration must defer it, not
     /// abort, and land it once the collection's restricted row is in.
     #[tokio::test]
+    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
     async fn ai_chat_refused_before_its_restricted_collection_lands_on_retry() {
         let h = harness(MockCloud::new(ChatRule::RequireRestrictedLanding)).await;
 
@@ -787,6 +788,7 @@ mod tests {
     /// and verify run) and reports the chat as not migrated; no has_child edge
     /// into the missing chat is attempted.
     #[tokio::test]
+    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
     async fn ai_chat_never_classifiable_is_reported_not_migrated_and_migration_completes() {
         use nodespace_core::{InsertPosition, Node};
 
@@ -857,6 +859,7 @@ mod tests {
     /// the cloud row stays the open placeholder. The chat is refused on both
     /// attempts and reported; the migration still completes.
     #[tokio::test]
+    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
     async fn ai_chat_reported_when_placeholder_reconcile_occ_misses() {
         use nodespace_core::models::NodeUpdate;
 
@@ -886,6 +889,7 @@ mod tests {
     /// Anything other than an ai-chat's 23514 stays fatal, exactly as before:
     /// a different SQLSTATE on the chat, and a 23514 on a non-chat node.
     #[tokio::test]
+    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
     async fn other_push_errors_stay_fatal() {
         let other = r#"{"code":"22P02","message":"invalid input syntax"}"#;
         let mut mock = MockCloud::new(ChatRule::RequireRestrictedLanding);

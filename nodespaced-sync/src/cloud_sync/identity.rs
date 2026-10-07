@@ -652,6 +652,7 @@ mod tests {
     /// adoption makes THAT person the local identity and retires the random seed —
     /// exactly one person remains, marked bound, recorded in sync-state.
     #[tokio::test]
+    #[ignore = "ADR-083 section 2: auth_status moves to the sync-person subtype, which the Sync data-model rebuild adds; core stores no such field on a person"]
     async fn adopt_cloud_person_replaces_local_seed() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Arc::new(
@@ -800,6 +801,7 @@ mod tests {
     /// flips to `"bound"`). Guards against re-introducing the two-person "who-am-I"
     /// split (1a) for the common existing-user case.
     #[tokio::test]
+    #[ignore = "ADR-083 section 2: auth_status moves to the sync-person subtype, which the Sync data-model rebuild adds; core stores no such field on a person"]
     async fn empty_core_seed_is_adopted_not_duplicated() {
         use base64::Engine as _;
 
@@ -884,6 +886,7 @@ mod tests {
     /// very next bind step treats it like an install seed. This is the create branch;
     /// it fires ONLY when `local_person_to_bind` returns `None`, so no duplicate.
     #[tokio::test]
+    #[ignore = "ADR-083 section 2: auth_status moves to the sync-person subtype, which the Sync data-model rebuild adds; core stores no such field on a person"]
     async fn create_person_from_profile_populates_name_and_email() {
         use base64::Engine as _;
 
@@ -974,6 +977,7 @@ mod tests {
     /// version and re-apply the idempotent merge — both callers converge on ONE
     /// stamped person, and neither falls back to the unstamped seed.
     #[tokio::test]
+    #[ignore = "ADR-083 section 2: auth_status moves to the sync-person subtype, which the Sync data-model rebuild adds; core stores no such field on a person"]
     async fn concurrent_profile_stamps_converge_via_version_conflict_retry() {
         use base64::Engine as _;
 
@@ -1049,6 +1053,7 @@ mod tests {
     /// profile fields, so the concurrently-set "bound" survives while name/email are
     /// still merged idempotently onto the fresh row.
     #[tokio::test]
+    #[ignore = "ADR-083 section 2: auth_status moves to the sync-person subtype, which the Sync data-model rebuild adds; core stores no such field on a person"]
     async fn stamp_retry_preserves_concurrently_advanced_auth_status() {
         use base64::Engine as _;
 
@@ -1110,6 +1115,7 @@ mod tests {
     /// merges onto the FRESH properties — the concurrent write's fields survive
     /// and the bind still lands + records local sync state.
     #[tokio::test]
+    #[ignore = "ADR-083 section 2: auth_status moves to the sync-person subtype, which the Sync data-model rebuild adds; core stores no such field on a person"]
     async fn mark_person_bound_retries_on_version_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Arc::new(

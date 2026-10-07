@@ -2038,9 +2038,17 @@ mod tests {
         apply.subscription_lost().await;
 
         // Re-subscribed: node Y's edit at seq 101 IS delivered, and applies.
-        apply.apply(live_upsert("00000000-0000-4000-8000-000000b00013", 1, 101)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000b00013", 1, 101))
+            .await
+            .unwrap();
         assert!(
-            apply.ns.get_node("00000000-0000-4000-8000-000000b00013").await.unwrap().is_some(),
+            apply
+                .ns
+                .get_node("00000000-0000-4000-8000-000000b00013")
+                .await
+                .unwrap()
+                .is_some(),
             "the live change still applies — only the watermark is held"
         );
         assert_eq!(
@@ -2063,7 +2071,10 @@ mod tests {
     async fn a_live_change_without_a_gap_still_advances_the_cursor() {
         let (apply, _dir) = daemon_apply(99).await;
 
-        apply.apply(live_upsert("00000000-0000-4000-8000-000000b00013", 1, 101)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000b00013", 1, 101))
+            .await
+            .unwrap();
         assert_eq!(
             apply.sync_state.lock().await.last_sync_cursor(),
             Some(101),
@@ -2078,7 +2089,10 @@ mod tests {
         let (apply, _dir) = daemon_apply(99).await;
 
         apply.subscription_lost().await;
-        apply.apply(live_upsert("00000000-0000-4000-8000-000000b00013", 1, 101)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000b00013", 1, 101))
+            .await
+            .unwrap();
         // Coverage is back — the half a snapshot replay cannot supply, and what makes
         // the release below sound.
         apply.subscribed().await;
@@ -2092,7 +2106,10 @@ mod tests {
             assert!(st.release_freezes(freezes).gap_released);
         }
 
-        apply.apply(live_upsert("Z", 1, 102)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000c00000", 1, 102))
+            .await
+            .unwrap();
         assert_eq!(
             apply.sync_state.lock().await.last_sync_cursor(),
             Some(102),
@@ -2146,10 +2163,18 @@ mod tests {
 
         // Node A's edit at seq 200 is delivered live, and its apply fails.
         let saved = break_local_store(&dir);
-        apply.apply(live_upsert("00000000-0000-4000-8000-000000b00014", 1, 200)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000b00014", 1, 200))
+            .await
+            .unwrap();
         repair_local_store(saved);
         assert!(
-            apply.ns.get_node("00000000-0000-4000-8000-000000b00014").await.unwrap().is_none(),
+            apply
+                .ns
+                .get_node("00000000-0000-4000-8000-000000b00014")
+                .await
+                .unwrap()
+                .is_none(),
             "the failed apply wrote nothing — A exists only in the cloud"
         );
         assert_eq!(
@@ -2159,9 +2184,17 @@ mod tests {
         );
 
         // Node B's edit at seq 202 is delivered next and applies fine.
-        apply.apply(live_upsert("00000000-0000-4000-8000-000000b00015", 1, 202)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000b00015", 1, 202))
+            .await
+            .unwrap();
         assert!(
-            apply.ns.get_node("00000000-0000-4000-8000-000000b00015").await.unwrap().is_some(),
+            apply
+                .ns
+                .get_node("00000000-0000-4000-8000-000000b00015")
+                .await
+                .unwrap()
+                .is_some(),
             "the later live change still applies — only the watermark is held"
         );
         assert_eq!(
@@ -2186,9 +2219,15 @@ mod tests {
         let (apply, dir) = daemon_apply(199).await;
 
         let saved = break_local_store(&dir);
-        apply.apply(live_upsert("00000000-0000-4000-8000-000000b00014", 1, 200)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000b00014", 1, 200))
+            .await
+            .unwrap();
         repair_local_store(saved);
-        apply.apply(live_upsert("00000000-0000-4000-8000-000000b00015", 1, 202)).await.unwrap();
+        apply
+            .apply(live_upsert("00000000-0000-4000-8000-000000b00015", 1, 202))
+            .await
+            .unwrap();
 
         // Stand in for the catch-up cycle: `sync_seq > 199` re-fetched A@200, it
         // applied this time, and the cycle releases exactly what it entered under.
@@ -2234,7 +2273,13 @@ mod tests {
     #[tokio::test]
     async fn apply_reports_landed_local_version_not_cloud_version() {
         let (apply, _dir) = daemon_apply(0).await;
-        seed_local(&apply.ns, "00000000-0000-4000-8000-000000b00004", "typed here", 1).await;
+        seed_local(
+            &apply.ns,
+            "00000000-0000-4000-8000-000000b00004",
+            "typed here",
+            1,
+        )
+        .await;
 
         let landed = apply
             .apply(upsert(
@@ -2248,7 +2293,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            apply.ns.get_node("00000000-0000-4000-8000-000000b00004").await.unwrap().unwrap().version,
+            apply
+                .ns
+                .get_node("00000000-0000-4000-8000-000000b00004")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
             2,
             "the store bumps the row to existing.version + 1, not to the cloud version"
         );
@@ -2259,14 +2310,19 @@ mod tests {
         );
         let st = apply.sync_state.lock().await;
         assert_eq!(
-            st.get_node_state("00000000-0000-4000-8000-000000b00004").unwrap().last_synced_cloud_version,
+            st.get_node_state("00000000-0000-4000-8000-000000b00004")
+                .unwrap()
+                .last_synced_cloud_version,
             2,
             "the sweep mark lives in local version space too"
         );
         // The user's next edit takes the row to 3 — the cloud version. The sweep must
         // still see it as unsynced, or a push that fails once is never retried.
         let local = HashMap::from([("00000000-0000-4000-8000-000000b00004".to_string(), 3u64)]);
-        assert_eq!(st.find_unsynced_nodes(&local), vec!["00000000-0000-4000-8000-000000b00004".to_string()]);
+        assert_eq!(
+            st.find_unsynced_nodes(&local),
+            vec!["00000000-0000-4000-8000-000000b00004".to_string()]
+        );
     }
 
     /// An upsert the stale/LWW gate skips wrote nothing, so it must report no echo
@@ -2277,7 +2333,13 @@ mod tests {
     async fn apply_reports_nothing_when_the_stale_gate_skips() {
         let (apply, _dir) = daemon_apply(0).await;
         // Local is strictly ahead of cloud: an edit made here that hasn't pushed yet.
-        seed_local(&apply.ns, "00000000-0000-4000-8000-000000b00004", "my unpushed edit", 5).await;
+        seed_local(
+            &apply.ns,
+            "00000000-0000-4000-8000-000000b00004",
+            "my unpushed edit",
+            5,
+        )
+        .await;
 
         let landed = apply
             .apply(upsert(
@@ -2295,7 +2357,13 @@ mod tests {
             "nothing was written, so nothing may be echoed"
         );
         assert_eq!(
-            apply.ns.get_node("00000000-0000-4000-8000-000000b00004").await.unwrap().unwrap().content,
+            apply
+                .ns
+                .get_node("00000000-0000-4000-8000-000000b00004")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
             "my unpushed edit",
             "the stale cloud row must not overwrite the newer local edit"
         );
@@ -2406,7 +2474,9 @@ mod tests {
         assert!(is_node_delete(&RemoteApply::NodeUpsert {
             node: node_json(true)
         }));
-        assert!(is_node_delete(&RemoteApply::NodeDelete { id: "00000000-0000-4000-8000-000000b00004".into() }));
+        assert!(is_node_delete(&RemoteApply::NodeDelete {
+            id: "00000000-0000-4000-8000-000000b00004".into()
+        }));
 
         // Live content → applied (not a delete).
         assert!(!is_node_delete(&RemoteApply::NodeUpsert {
@@ -2667,7 +2737,10 @@ mod tests {
             .unwrap();
             assert!(applied.durable, "the has_child upsert applies");
             assert_eq!(
-                ns.get_children("00000000-0000-4000-8000-000000b0000d").await.unwrap().len(),
+                ns.get_children("00000000-0000-4000-8000-000000b0000d")
+                    .await
+                    .unwrap()
+                    .len(),
                 1,
                 "the edge landed locally"
             );
@@ -2700,7 +2773,10 @@ mod tests {
         .unwrap();
 
         assert!(
-            ns.get_children("00000000-0000-4000-8000-000000b0000d").await.unwrap().is_empty(),
+            ns.get_children("00000000-0000-4000-8000-000000b0000d")
+                .await
+                .unwrap()
+                .is_empty(),
             "a RelDeleteById must detach the edge using ONLY the durably-persisted \
              mapping — a peer that restarted since pulling this edge must still \
              converge on an unparent/move-to-root"
@@ -2800,9 +2876,13 @@ mod tests {
         ))
         .await
         .unwrap();
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00005", "00000000-0000-4000-8000-000000b0000c", InsertPosition::End)
-            .await
-            .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00005",
+            "00000000-0000-4000-8000-000000b0000c",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
 
         // cloud: in_node = collection, out_node = member.
         let rel: Box<SupabaseRelationship> = Box::new(
@@ -2882,9 +2962,14 @@ mod tests {
         ))
         .await
         .unwrap();
-        ns.create_relationship("00000000-0000-4000-8000-000000b00002", "member_of", "00000000-0000-4000-8000-000000b00003", serde_json::json!({}))
-            .await
-            .expect("A member_of B is a valid first edge");
+        ns.create_relationship(
+            "00000000-0000-4000-8000-000000b00002",
+            "member_of",
+            "00000000-0000-4000-8000-000000b00003",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("A member_of B is a valid first edge");
 
         // cloud: the cycle-forming reverse edge B member_of A.
         let rel: Box<SupabaseRelationship> = Box::new(
@@ -2987,21 +3072,65 @@ mod tests {
         let pe = Arc::new(Mutex::new(Vec::new()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let page = vec![
-            upsert("00000000-0000-4000-8000-000000b00008", 1, "alpha", "2026-07-20T10:00:00+00:00", 10),
-            upsert("00000000-0000-4000-8000-000000b00009", 1, "bravo", "2026-07-20T10:00:00+00:00", 11),
-            upsert("00000000-0000-4000-8000-000000b0000a", 1, "charlie", "2026-07-20T10:00:00+00:00", 12),
+            upsert(
+                "00000000-0000-4000-8000-000000b00008",
+                1,
+                "alpha",
+                "2026-07-20T10:00:00+00:00",
+                10,
+            ),
+            upsert(
+                "00000000-0000-4000-8000-000000b00009",
+                1,
+                "bravo",
+                "2026-07-20T10:00:00+00:00",
+                11,
+            ),
+            upsert(
+                "00000000-0000-4000-8000-000000b0000a",
+                1,
+                "charlie",
+                "2026-07-20T10:00:00+00:00",
+                12,
+            ),
         ];
         let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
         assert!(!out.halted);
         assert_eq!(out.applied_count, 3);
         assert_eq!(out.applied_up_to, Some(12), "watermark = page max sync_seq");
-        assert_eq!(ns.get_node("00000000-0000-4000-8000-000000b00008").await.unwrap().unwrap().content, "alpha");
-        assert_eq!(ns.get_node("00000000-0000-4000-8000-000000b00009").await.unwrap().unwrap().content, "bravo");
-        assert_eq!(ns.get_node("00000000-0000-4000-8000-000000b0000a").await.unwrap().unwrap().content, "charlie");
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-000000b00008")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "alpha"
+        );
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-000000b00009")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "bravo"
+        );
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-000000b0000a")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "charlie"
+        );
         // Local-only title is derived (root node → strip_markdown(content)), matching
         // the per-row `create_node` path, so cold-pulled nodes stay title-searchable.
         assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b00008").await.unwrap().unwrap().title.as_deref(),
+            ns.get_node("00000000-0000-4000-8000-000000b00008")
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
             Some("alpha")
         );
     }
@@ -3034,9 +3163,21 @@ mod tests {
 
         let page = vec![
             // version 2 > local 1 → applies.
-            upsert("00000000-0000-4000-8000-000000b0000f", 2, "new", "2026-07-20T10:00:00+00:00", 30),
+            upsert(
+                "00000000-0000-4000-8000-000000b0000f",
+                2,
+                "new",
+                "2026-07-20T10:00:00+00:00",
+                30,
+            ),
             // version tie (1 == 1) with an ancient cloud modified_at → local newer → skip.
-            upsert("00000000-0000-4000-8000-000000b00017", 1, "clobber", "2000-01-01T00:00:00+00:00", 31),
+            upsert(
+                "00000000-0000-4000-8000-000000b00017",
+                1,
+                "clobber",
+                "2000-01-01T00:00:00+00:00",
+                31,
+            ),
         ];
         let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
         assert!(!out.halted);
@@ -3045,14 +3186,30 @@ mod tests {
             "applied + skipped both count as caught-up"
         );
         assert_eq!(out.applied_up_to, Some(31));
-        assert_eq!(ns.get_node("00000000-0000-4000-8000-000000b0000f").await.unwrap().unwrap().content, "new");
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-000000b0000f")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "new"
+        );
         // Root update re-derives the title from the new content (parity with update_node).
         assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b0000f").await.unwrap().unwrap().title.as_deref(),
+            ns.get_node("00000000-0000-4000-8000-000000b0000f")
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
             Some("new")
         );
         assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b00017").await.unwrap().unwrap().content,
+            ns.get_node("00000000-0000-4000-8000-000000b00017")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
             "local",
             "a local-newer node is not clobbered"
         );
@@ -3078,7 +3235,10 @@ mod tests {
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         for (id, content) in [
             ("00000000-0000-4000-8000-000000b0001a", "old"),
-            ("00000000-0000-4000-8000-000000b0000e", "unpushed local edit"),
+            (
+                "00000000-0000-4000-8000-000000b0000e",
+                "unpushed local edit",
+            ),
             ("00000000-0000-4000-8000-000000b00018", "our own write"),
         ] {
             ns.create_node(Node::new_with_id(
@@ -3091,7 +3251,11 @@ mod tests {
             .unwrap();
         }
         // Push "00000000-0000-4000-8000-000000b0000e" past the cloud version so its row is a stale re-delivery.
-        let current = ns.get_node("00000000-0000-4000-8000-000000b0000e").await.unwrap().unwrap();
+        let current = ns
+            .get_node("00000000-0000-4000-8000-000000b0000e")
+            .await
+            .unwrap()
+            .unwrap();
         ns.update_node(
             "00000000-0000-4000-8000-000000b0000e",
             current.version,
@@ -3102,17 +3266,37 @@ mod tests {
         )
         .await
         .unwrap();
-        let ahead = ns.get_node("00000000-0000-4000-8000-000000b0000e").await.unwrap().unwrap();
+        let ahead = ns
+            .get_node("00000000-0000-4000-8000-000000b0000e")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ahead.version, 2);
         // The echo row carries the local row's own version AND timestamp — the pair
         // the gate recognises as this device's write coming back.
-        let echo = ns.get_node("00000000-0000-4000-8000-000000b00018").await.unwrap().unwrap();
+        let echo = ns
+            .get_node("00000000-0000-4000-8000-000000b00018")
+            .await
+            .unwrap()
+            .unwrap();
 
         let page = vec![
             // Cloud ahead → applies.
-            upsert("00000000-0000-4000-8000-000000b0001a", 2, "new", "2026-07-20T10:00:00+00:00", 40),
+            upsert(
+                "00000000-0000-4000-8000-000000b0001a",
+                2,
+                "new",
+                "2026-07-20T10:00:00+00:00",
+                40,
+            ),
             // Local strictly ahead → declined; the local row keeps its own content.
-            upsert("00000000-0000-4000-8000-000000b0000e", 1, "clobber", "2000-01-01T00:00:00+00:00", 41),
+            upsert(
+                "00000000-0000-4000-8000-000000b0000e",
+                1,
+                "clobber",
+                "2000-01-01T00:00:00+00:00",
+                41,
+            ),
             // Version tie, identical modified_at → our own echo; converged.
             upsert(
                 "00000000-0000-4000-8000-000000b00018",
@@ -3136,7 +3320,11 @@ mod tests {
             "only the row whose upsert was refused is unmarkable"
         );
         assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b0000e").await.unwrap().unwrap().content,
+            ns.get_node("00000000-0000-4000-8000-000000b0000e")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
             "edited again while offline",
             "the declined row kept its own content — which is why marking it synced \
              at the cloud version would be a false claim"
@@ -3177,9 +3365,13 @@ mod tests {
                 .as_deref(),
             Some("orig")
         );
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00005", "00000000-0000-4000-8000-000000b0000c", InsertPosition::End)
-            .await
-            .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00005",
+            "00000000-0000-4000-8000-000000b0000c",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
 
         let page = vec![upsert(
             "00000000-0000-4000-8000-000000b00005",
@@ -3190,7 +3382,11 @@ mod tests {
         )];
         let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
         assert!(!out.halted);
-        let child = ns.get_node("00000000-0000-4000-8000-000000b00005").await.unwrap().unwrap();
+        let child = ns
+            .get_node("00000000-0000-4000-8000-000000b00005")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(child.content, "changed");
         assert_eq!(
             child.title, None,
@@ -3223,8 +3419,20 @@ mod tests {
         .unwrap();
 
         let page = vec![
-            upsert("fresh", 1, "brand new", "2026-07-20T10:00:00+00:00", 40),
-            upsert("00000000-0000-4000-8000-000000b0000f", 2, "updated", "2026-07-20T10:00:00+00:00", 41),
+            upsert(
+                "00000000-0000-4000-8000-000000c00001",
+                1,
+                "brand new",
+                "2026-07-20T10:00:00+00:00",
+                40,
+            ),
+            upsert(
+                "00000000-0000-4000-8000-000000b0000f",
+                2,
+                "updated",
+                "2026-07-20T10:00:00+00:00",
+                41,
+            ),
             tombstone("00000000-0000-4000-8000-000000b00019", 2, 42),
         ];
         let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
@@ -3232,12 +3440,26 @@ mod tests {
         assert_eq!(out.applied_count, 3);
         assert_eq!(out.applied_up_to, Some(42));
         assert_eq!(
-            ns.get_node("fresh").await.unwrap().unwrap().content,
+            ns.get_node("00000000-0000-4000-8000-000000c00001")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
             "brand new"
         );
-        assert_eq!(ns.get_node("00000000-0000-4000-8000-000000b0000f").await.unwrap().unwrap().content, "updated");
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-000000b0000f")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "updated"
+        );
         assert!(
-            ns.get_node("00000000-0000-4000-8000-000000b00019").await.unwrap().is_none(),
+            ns.get_node("00000000-0000-4000-8000-000000b00019")
+                .await
+                .unwrap()
+                .is_none(),
             "tombstone delete-wins removes the local node"
         );
     }
@@ -3251,7 +3473,13 @@ mod tests {
         let pe = Arc::new(Mutex::new(Vec::new()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
         let page = vec![
-            upsert("00000000-0000-4000-8000-000000b00008", 1, "alpha", "2026-07-20T10:00:00+00:00", 50),
+            upsert(
+                "00000000-0000-4000-8000-000000b00008",
+                1,
+                "alpha",
+                "2026-07-20T10:00:00+00:00",
+                50,
+            ),
             RemoteApply::NodeDelete {
                 id: "nonexistent".into(),
             },
@@ -3259,7 +3487,14 @@ mod tests {
         let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
         assert!(!out.halted);
         assert_eq!(out.applied_count, 2);
-        assert_eq!(ns.get_node("00000000-0000-4000-8000-000000b00008").await.unwrap().unwrap().content, "alpha");
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-000000b00008")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "alpha"
+        );
     }
 
     fn has_child_upsert(parent: &str, child: &str, order: Option<f64>, seq: i64) -> RemoteApply {
@@ -3289,7 +3524,12 @@ mod tests {
         let (ns, _dir) = test_ns().await;
         let pe = Arc::new(Mutex::new(Vec::new()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-        for id in ["00000000-0000-4000-8000-000000b0000b", "00000000-0000-4000-8000-000000b00008", "00000000-0000-4000-8000-000000b00009", "00000000-0000-4000-8000-000000b0000a"] {
+        for id in [
+            "00000000-0000-4000-8000-000000b0000b",
+            "00000000-0000-4000-8000-000000b00008",
+            "00000000-0000-4000-8000-000000b00009",
+            "00000000-0000-4000-8000-000000b0000a",
+        ] {
             ns.create_node(Node::new_with_id(
                 id.into(),
                 "text".into(),
@@ -3300,9 +3540,24 @@ mod tests {
             .unwrap();
         }
         let applies = vec![
-            has_child_upsert("00000000-0000-4000-8000-000000b0000b", "00000000-0000-4000-8000-000000b00008", Some(2.0), 10),
-            has_child_upsert("00000000-0000-4000-8000-000000b0000b", "00000000-0000-4000-8000-000000b00009", Some(1.0), 11),
-            has_child_upsert("00000000-0000-4000-8000-000000b0000b", "00000000-0000-4000-8000-000000b0000a", Some(3.0), 12),
+            has_child_upsert(
+                "00000000-0000-4000-8000-000000b0000b",
+                "00000000-0000-4000-8000-000000b00008",
+                Some(2.0),
+                10,
+            ),
+            has_child_upsert(
+                "00000000-0000-4000-8000-000000b0000b",
+                "00000000-0000-4000-8000-000000b00009",
+                Some(1.0),
+                11,
+            ),
+            has_child_upsert(
+                "00000000-0000-4000-8000-000000b0000b",
+                "00000000-0000-4000-8000-000000b0000a",
+                Some(3.0),
+                12,
+            ),
         ];
         let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
         assert_eq!(
@@ -3319,7 +3574,11 @@ mod tests {
             .collect();
         assert_eq!(
             kids,
-            vec!["00000000-0000-4000-8000-000000b00009", "00000000-0000-4000-8000-000000b00008", "00000000-0000-4000-8000-000000b0000a"],
+            vec![
+                "00000000-0000-4000-8000-000000b00009",
+                "00000000-0000-4000-8000-000000b00008",
+                "00000000-0000-4000-8000-000000b0000a"
+            ],
             "children sorted by the cloud order"
         );
     }
@@ -3331,7 +3590,10 @@ mod tests {
         let (ns, _dir) = test_ns().await;
         let pe = Arc::new(Mutex::new(Vec::new()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-        for id in ["00000000-0000-4000-8000-000000b0000b", "00000000-0000-4000-8000-000000b00008"] {
+        for id in [
+            "00000000-0000-4000-8000-000000b0000b",
+            "00000000-0000-4000-8000-000000b00008",
+        ] {
             ns.create_node(Node::new_with_id(
                 id.into(),
                 "text".into(),
@@ -3341,7 +3603,12 @@ mod tests {
             .await
             .unwrap();
         }
-        let applies = vec![has_child_upsert("00000000-0000-4000-8000-000000b0000b", "00000000-0000-4000-8000-000000b00008", None, 10)];
+        let applies = vec![has_child_upsert(
+            "00000000-0000-4000-8000-000000b0000b",
+            "00000000-0000-4000-8000-000000b00008",
+            None,
+            10,
+        )];
         let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
         assert_eq!(
             ok,
@@ -3440,7 +3707,18 @@ mod tests {
                 .unwrap(),
             ),
         };
-        let applies = vec![member_of("00000000-0000-4000-8000-000000b00012", "00000000-0000-4000-8000-000000b0001b", 5), member_of("00000000-0000-4000-8000-000000b00011", "00000000-0000-4000-8000-000000b0001c", 8)];
+        let applies = vec![
+            member_of(
+                "00000000-0000-4000-8000-000000b00012",
+                "00000000-0000-4000-8000-000000b0001b",
+                5,
+            ),
+            member_of(
+                "00000000-0000-4000-8000-000000b00011",
+                "00000000-0000-4000-8000-000000b0001c",
+                8,
+            ),
+        ];
 
         let ok = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
         assert_eq!(
@@ -3482,7 +3760,10 @@ mod tests {
         ids.sort();
         assert_eq!(
             ids,
-            vec!["00000000-0000-4000-8000-000000b00011".to_string(), "00000000-0000-4000-8000-000000b00012".to_string()],
+            vec![
+                "00000000-0000-4000-8000-000000b00011".to_string(),
+                "00000000-0000-4000-8000-000000b00012".to_string()
+            ],
             "the deferred edge is applied once its member lands"
         );
         assert!(
@@ -3538,8 +3819,16 @@ mod tests {
             ),
         };
         let applies = vec![
-            member_of("00000000-0000-4000-8000-000000b00012", "00000000-0000-4000-8000-000000b0001b", present_seq),
-            member_of("00000000-0000-4000-8000-000000b00011", "00000000-0000-4000-8000-000000b0001c", deferred_seq),
+            member_of(
+                "00000000-0000-4000-8000-000000b00012",
+                "00000000-0000-4000-8000-000000b0001b",
+                present_seq,
+            ),
+            member_of(
+                "00000000-0000-4000-8000-000000b00011",
+                "00000000-0000-4000-8000-000000b0001c",
+                deferred_seq,
+            ),
         ];
 
         let outcome = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &applies).await;
@@ -3598,9 +3887,13 @@ mod tests {
         .await
         .unwrap();
         // The child is filed under a parent → non-root → cannot hold a direct member_of.
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00005", "00000000-0000-4000-8000-000000b0000c", InsertPosition::End)
-            .await
-            .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00005",
+            "00000000-0000-4000-8000-000000b0000c",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
 
         // Simulate the buffered edge (as the cold sweep would have deferred it before
         // the child's parent edge landed).
@@ -3660,9 +3953,13 @@ mod tests {
         .await
         .unwrap();
         // The child is filed under a parent → non-root → cannot be a direct member.
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00005", "00000000-0000-4000-8000-000000b0000c", InsertPosition::End)
-            .await
-            .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00005",
+            "00000000-0000-4000-8000-000000b0000c",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
 
         let non_root = RemoteApply::RelUpsert {
             rel: Box::new(
@@ -3988,14 +4285,24 @@ mod tests {
             &ns,
             &pending_edges,
             &order_cache,
-            person_upsert("00000000-0000-4000-8000-000000b0001d", "Alice", "a@x.com", 1),
+            person_upsert(
+                "00000000-0000-4000-8000-000000b0001d",
+                "Alice",
+                "a@x.com",
+                1,
+            ),
         )
         .await;
         let second = apply_change(
             &ns,
             &pending_edges,
             &order_cache,
-            person_upsert("00000000-0000-4000-8000-000000b0001e", "Alice (dup)", "a@x.com", 1),
+            person_upsert(
+                "00000000-0000-4000-8000-000000b0001e",
+                "Alice (dup)",
+                "a@x.com",
+                1,
+            ),
         )
         .await;
 
@@ -4009,9 +4316,18 @@ mod tests {
             Ok(true),
             "the colliding duplicate ALSO applies + advances cursor — never rejected"
         );
-        assert!(ns.get_node("00000000-0000-4000-8000-000000b0001d").await.unwrap().is_some(), "first persists");
         assert!(
-            ns.get_node("00000000-0000-4000-8000-000000b0001e").await.unwrap().is_some(),
+            ns.get_node("00000000-0000-4000-8000-000000b0001d")
+                .await
+                .unwrap()
+                .is_some(),
+            "first persists"
+        );
+        assert!(
+            ns.get_node("00000000-0000-4000-8000-000000b0001e")
+                .await
+                .unwrap()
+                .is_some(),
             "the colliding duplicate persists too — both nodes present"
         );
     }
@@ -4039,7 +4355,12 @@ mod tests {
             &ns,
             &pending_edges,
             &order_cache,
-            person_upsert("00000000-0000-4000-8000-000000b00007", "Alice (dup)", "a@x.com", 1),
+            person_upsert(
+                "00000000-0000-4000-8000-000000b00007",
+                "Alice (dup)",
+                "a@x.com",
+                1,
+            ),
         )
         .await
         .unwrap();
@@ -4073,12 +4394,14 @@ mod tests {
             &ns,
             &pending_edges,
             &order_cache,
-            person_upsert("unique", "Bob", "b@x.com", 1),
+            person_upsert("00000000-0000-4000-8000-000000c00002", "Bob", "b@x.com", 1),
         )
         .await
         .unwrap();
         assert!(
-            marker_of(&ns, "unique").await.is_none(),
+            marker_of(&ns, "00000000-0000-4000-8000-000000c00002")
+                .await
+                .is_none(),
             "a non-colliding unique value is never marked"
         );
 
@@ -4123,15 +4446,32 @@ mod tests {
         .unwrap();
 
         // Capture the version BEFORE any marker is written.
-        let core = ns.get_node("00000000-0000-4000-8000-000000b00007").await.unwrap().unwrap();
+        let core = ns
+            .get_node("00000000-0000-4000-8000-000000b00007")
+            .await
+            .unwrap()
+            .unwrap();
         let version_before = core.version;
-        assert!(marker_of(&ns, "00000000-0000-4000-8000-000000b00007").await.is_none(), "not marked yet");
+        assert!(
+            marker_of(&ns, "00000000-0000-4000-8000-000000b00007")
+                .await
+                .is_none(),
+            "not marked yet"
+        );
 
         // Mark it — the flag is set but the version must be untouched.
         mark_possible_duplicate(&ns, "00000000-0000-4000-8000-000000b00007", &core).await;
-        assert_eq!(marker_of(&ns, "00000000-0000-4000-8000-000000b00007").await, Some(true), "flag is set");
         assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b00007").await.unwrap().unwrap().version,
+            marker_of(&ns, "00000000-0000-4000-8000-000000b00007").await,
+            Some(true),
+            "flag is set"
+        );
+        assert_eq!(
+            ns.get_node("00000000-0000-4000-8000-000000b00007")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
             version_before,
             "the marker write must NOT bump the node version"
         );
@@ -4144,7 +4484,11 @@ mod tests {
             "the flag is unchanged after a re-scan"
         );
         assert_eq!(
-            ns.get_node("00000000-0000-4000-8000-000000b00007").await.unwrap().unwrap().version,
+            ns.get_node("00000000-0000-4000-8000-000000b00007")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
             version_before,
             "an idempotent re-scan does not churn the node version"
         );
@@ -4159,8 +4503,18 @@ mod tests {
         let pe = Arc::new(Mutex::new(Vec::new()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
-        let mut first = person_upsert("00000000-0000-4000-8000-000000b0001d", "Alice", "a@x.com", 1);
-        let mut second = person_upsert("00000000-0000-4000-8000-000000b0001e", "Alice (dup)", "a@x.com", 1);
+        let mut first = person_upsert(
+            "00000000-0000-4000-8000-000000b0001d",
+            "Alice",
+            "a@x.com",
+            1,
+        );
+        let mut second = person_upsert(
+            "00000000-0000-4000-8000-000000b0001e",
+            "Alice (dup)",
+            "a@x.com",
+            1,
+        );
         // Give the page positive sync_seqs so it reports a caught-up watermark.
         if let RemoteApply::NodeUpsert { node } = &mut first {
             node.sync_seq = 10;
@@ -4172,9 +4526,18 @@ mod tests {
 
         let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
         assert!(!out.halted, "a uniqueness collision never halts the page");
-        assert!(ns.get_node("00000000-0000-4000-8000-000000b0001d").await.unwrap().is_some(), "first persists");
         assert!(
-            ns.get_node("00000000-0000-4000-8000-000000b0001e").await.unwrap().is_some(),
+            ns.get_node("00000000-0000-4000-8000-000000b0001d")
+                .await
+                .unwrap()
+                .is_some(),
+            "first persists"
+        );
+        assert!(
+            ns.get_node("00000000-0000-4000-8000-000000b0001e")
+                .await
+                .unwrap()
+                .is_some(),
             "the colliding duplicate persists too"
         );
         // p2 collides with the already-written p1, so it is flagged.

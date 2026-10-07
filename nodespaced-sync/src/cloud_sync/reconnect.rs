@@ -1082,11 +1082,16 @@ mod tests {
             applied_up_to: Some(12),
             applied_count: 3,
             halted: false,
-            gate_declined: ["00000000-0000-4000-8000-000000b00024".to_string()].into_iter().collect(),
+            gate_declined: ["00000000-0000-4000-8000-000000b00024".to_string()]
+                .into_iter()
+                .collect(),
         };
         assert_eq!(
             markable_nodes(&page, &outcome),
-            vec![("00000000-0000-4000-8000-000000b00023".to_string(), 4), ("00000000-0000-4000-8000-000000b00025".to_string(), 9)],
+            vec![
+                ("00000000-0000-4000-8000-000000b00023".to_string(), 4),
+                ("00000000-0000-4000-8000-000000b00025".to_string(), 9)
+            ],
             "the declined row is not recorded as synced at the version it refused"
         );
 
@@ -1140,23 +1145,45 @@ mod tests {
                 serde_json::json!({}),
             )
         };
-        ns.create_node(mk("00000000-0000-4000-8000-000000b0001f", "collection")).await.unwrap();
-        ns.create_node(mk("00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b00020")).await.unwrap();
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b0001f", InsertPosition::End)
+        ns.create_node(mk("00000000-0000-4000-8000-000000b0001f", "collection"))
             .await
             .unwrap();
-        ns.create_node(mk("00000000-0000-4000-8000-000000b00021", "00000000-0000-4000-8000-000000b00021"))
-            .await
-            .unwrap();
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00021", "00000000-0000-4000-8000-000000b00020", InsertPosition::End)
-            .await
-            .unwrap();
+        ns.create_node(mk(
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b00020",
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b0001f",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
+        ns.create_node(mk(
+            "00000000-0000-4000-8000-000000b00021",
+            "00000000-0000-4000-8000-000000b00021",
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00021",
+            "00000000-0000-4000-8000-000000b00020",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
 
         assert!(
             drop_collection_subtree(&ns, "00000000-0000-4000-8000-000000b0001f").await,
             "drop of a fully-present subtree reports success"
         );
-        for id in ["00000000-0000-4000-8000-000000b0001f", "00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b00021"] {
+        for id in [
+            "00000000-0000-4000-8000-000000b0001f",
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b00021",
+        ] {
             assert!(
                 ns.get_node(id).await.ok().flatten().is_none(),
                 "{id} should be removed"
@@ -1209,23 +1236,45 @@ mod tests {
                 serde_json::json!({}),
             )
         };
-        ns.create_node(mk("00000000-0000-4000-8000-000000b0001f", "collection")).await.unwrap();
-        ns.create_node(mk("00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b00020")).await.unwrap();
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b0001f", InsertPosition::End)
+        ns.create_node(mk("00000000-0000-4000-8000-000000b0001f", "collection"))
             .await
             .unwrap();
-        ns.create_node(mk("00000000-0000-4000-8000-000000b00021", "00000000-0000-4000-8000-000000b00021"))
-            .await
-            .unwrap();
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00021", "00000000-0000-4000-8000-000000b00020", InsertPosition::End)
-            .await
-            .unwrap();
+        ns.create_node(mk(
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b00020",
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b0001f",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
+        ns.create_node(mk(
+            "00000000-0000-4000-8000-000000b00021",
+            "00000000-0000-4000-8000-000000b00021",
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00021",
+            "00000000-0000-4000-8000-000000b00020",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
 
         assert!(
             drop_collection_subtree(&ns, "00000000-0000-4000-8000-000000b0001f").await,
             "the reconcile wipe must succeed even though the tenant denies every node"
         );
-        for id in ["00000000-0000-4000-8000-000000b0001f", "00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b00021"] {
+        for id in [
+            "00000000-0000-4000-8000-000000b0001f",
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b00021",
+        ] {
             assert!(
                 ns.get_node(id).await.ok().flatten().is_none(),
                 "{id} should be removed"
@@ -1275,7 +1324,11 @@ mod tests {
         ))
         .await
         .unwrap();
-        let existing = ns.get_node("00000000-0000-4000-8000-000000b00022").await.unwrap().unwrap();
+        let existing = ns
+            .get_node("00000000-0000-4000-8000-000000b00022")
+            .await
+            .unwrap()
+            .unwrap();
 
         let err = ns
             .delete_node("00000000-0000-4000-8000-000000b00022", existing.version)
@@ -1289,7 +1342,11 @@ mod tests {
             "expected SubtreeAccessDenied, got {err:?}"
         );
         assert!(
-            ns.get_node("00000000-0000-4000-8000-000000b00022").await.ok().flatten().is_some(),
+            ns.get_node("00000000-0000-4000-8000-000000b00022")
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
             "the node must survive a denied delete"
         );
     }
@@ -1447,11 +1504,22 @@ mod tests {
                 serde_json::json!({}),
             )
         };
-        ns.create_node(mk("00000000-0000-4000-8000-000000b0001f", "collection")).await.unwrap();
-        ns.create_node(mk("00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b00020")).await.unwrap();
-        ns.create_parent_edge("00000000-0000-4000-8000-000000b00020", "00000000-0000-4000-8000-000000b0001f", InsertPosition::End)
+        ns.create_node(mk("00000000-0000-4000-8000-000000b0001f", "collection"))
             .await
             .unwrap();
+        ns.create_node(mk(
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b00020",
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(
+            "00000000-0000-4000-8000-000000b00020",
+            "00000000-0000-4000-8000-000000b0001f",
+            InsertPosition::End,
+        )
+        .await
+        .unwrap();
 
         // While offline, access was revoked: membership is unchanged (`my_collection_ids`
         // still lists it) but RLS now hides it, so the accessibility probe returns empty.
@@ -1476,7 +1544,10 @@ mod tests {
                 "lost-collection drop succeeds"
             );
         }
-        for id in ["00000000-0000-4000-8000-000000b0001f", "00000000-0000-4000-8000-000000b00020"] {
+        for id in [
+            "00000000-0000-4000-8000-000000b0001f",
+            "00000000-0000-4000-8000-000000b00020",
+        ] {
             assert!(
                 ns.get_node(id).await.ok().flatten().is_none(),
                 "{id} must be removed on access revocation"

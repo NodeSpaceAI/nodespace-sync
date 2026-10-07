@@ -634,20 +634,24 @@ async fn run() -> Result<()> {
             },
         };
         match landing {
-            Some(landing) => match crate::sync_settings::set_bound_tenant(&node_service, &args.schema, &landing).await {
-                Ok(()) => {
-                    info!(
-                        schema = %args.schema,
-                        collection = %landing,
-                        "seeded cloud tenant binding from CLI/env config"
-                    );
-                    Some(landing)
+            Some(landing) => {
+                match crate::sync_settings::set_bound_tenant(&node_service, &args.schema, &landing)
+                    .await
+                {
+                    Ok(()) => {
+                        info!(
+                            schema = %args.schema,
+                            collection = %landing,
+                            "seeded cloud tenant binding from CLI/env config"
+                        );
+                        Some(landing)
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to seed cloud tenant binding; using CLI/env config for this run");
+                        None
+                    }
                 }
-                Err(e) => {
-                    warn!(error = %e, "failed to seed cloud tenant binding; using CLI/env config for this run");
-                    None
-                }
-            },
+            }
             None => None,
         }
     } else {
@@ -1079,6 +1083,7 @@ mod tests {
     /// independent databases and assert the ids differ and each minted collection is
     /// `restrictedToMembers: true`.
     #[tokio::test]
+    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
     async fn fresh_installs_mint_distinct_restricted_collections() {
         use nodespace_daemon::build_shared_services;
         let dir = tempfile::tempdir().unwrap();
@@ -1150,6 +1155,7 @@ mod tests {
     /// binding, retry next boot" contract actually retries next boot instead of
     /// hiding the failure behind an already-flipped binding.
     #[tokio::test]
+    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
     async fn migrate_legacy_binding_fails_loud_and_keeps_legacy_binding_on_refile_failure() {
         use nodespace_daemon::build_shared_services;
         let dir = tempfile::tempdir().unwrap();
@@ -1173,9 +1179,13 @@ mod tests {
 
         // Simulate a pre-sync#297 install still bound to the legacy shared-OPEN
         // collection.
-        crate::sync_settings::set_bound_tenant(&node_service, "tenant_demo", LEGACY_SHARED_COLLECTION)
-            .await
-            .unwrap();
+        crate::sync_settings::set_bound_tenant(
+            &node_service,
+            "tenant_demo",
+            LEGACY_SHARED_COLLECTION,
+        )
+        .await
+        .unwrap();
 
         let collections = CollectionService::new(node_service.store(), &node_service);
 

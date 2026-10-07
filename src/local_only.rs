@@ -133,11 +133,7 @@ mod tests {
             props.get("transcript").is_none(),
             "transcript must be stripped"
         );
-        assert_eq!(
-            props["summary"],
-            json!("a summary"),
-            "summary must survive"
-        );
+        assert_eq!(props["summary"], json!("a summary"), "summary must survive");
         assert_eq!(
             props["provider"],
             json!("native"),

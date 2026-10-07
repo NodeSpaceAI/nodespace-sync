@@ -595,6 +595,40 @@ mod tests {
         );
     }
 
+    /// The classification rejection is recognised on both concrete chat types
+    /// (`ai-chat` itself is abstract and never stored) and only on a typed
+    /// check violation.
+    #[test]
+    fn unclassified_rejection_matches_the_concrete_chat_types() {
+        use crate::push::postgrest::CheckViolation;
+        use serde_json::json;
+
+        let violation = || {
+            anyhow::Error::new(CheckViolation {
+                status: 400,
+                body: "ai-chat node must be a member_of a restricted collection".to_string(),
+            })
+        };
+        let node = |node_type: &str| Node::new(node_type.to_string(), String::new(), json!({}));
+
+        assert!(is_unclassified_ai_chat_rejection(
+            &node("ai-chat-native"),
+            &violation()
+        ));
+        assert!(is_unclassified_ai_chat_rejection(
+            &node("ai-chat-pty"),
+            &violation()
+        ));
+        assert!(!is_unclassified_ai_chat_rejection(
+            &node("text"),
+            &violation()
+        ));
+        assert!(!is_unclassified_ai_chat_rejection(
+            &node("ai-chat-native"),
+            &anyhow::anyhow!("a transport error")
+        ));
+    }
+
     /// Scripted PostgREST stand-in that delays every response by `delay` —
     /// enough to make sequential vs. concurrent per-child processing produce a
     /// measurable wall-clock difference. Method-only routing is enough for

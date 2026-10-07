@@ -410,7 +410,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 // swallowed with the gate still closed. One authoritative
                 // re-read makes the gate current with everything before this
                 // point; from here on, bumps drive it.
-                let enabled = crate::sync_settings::get_sync_enabled(&node_service).await.unwrap_or(false);
+                let enabled = crate::sync_settings::get_sync_enabled(&node_service)
+                    .await
+                    .unwrap_or(false);
                 let _ = push_gate_tx.send(enabled);
                 loop {
                     tokio::select! {
@@ -2495,7 +2497,9 @@ mod tests {
         );
 
         // Opt in → the sweep now reaches the cloud (the stand-in accepts the connection).
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
         for _ in 0..100 {
             if connected.load(Ordering::SeqCst) {
@@ -2641,7 +2645,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let id = ns
             .create_node(Node::new(
                 "text".into(),
@@ -3093,7 +3099,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         // This device still believes the node sits under the parent it synced it at;
         // the peer has since moved it, which never touched the cloud `nodes` row.
@@ -3210,7 +3218,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         // The cloud still holds the parent this device synced the node under; this
         // device moved it and edited it while offline, and no peer touched it.
@@ -3368,7 +3378,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let cloud_parent = ns
             .create_node(text("the parent the cloud holds"))
@@ -3544,7 +3556,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let cloud_parent = ns
             .create_node(text("the parent the cloud holds"))
@@ -3703,12 +3717,17 @@ mod tests {
             "pass 2: push_children_edges retires the stale edge using its own \
              parent_edges evidence: {requests2:?}"
         );
-        // Exactly one DELETE this pass — there is no SECOND, redundant delete
-        // attempt from `repush_parent_move` re-running, which the old "a later
-        // pass retries the delete" framing would have implied.
+        // Exactly one DELETE of the stale edge this pass — there is no SECOND,
+        // redundant delete attempt from `repush_parent_move` re-running, which the
+        // old "a later pass retries the delete" framing would have implied. Counted
+        // per edge: the store now seeds the core schema nodes at construction, so
+        // the sweep also pushes those, and their edge traffic is not this test's
+        // concern.
         let delete_count = requests2
             .iter()
-            .filter(|(method, _, _)| method == "DELETE")
+            .filter(|(method, path, _)| {
+                method == "DELETE" && path.contains(&format!("id=eq.{stale_edge}"))
+            })
             .count();
         assert_eq!(
             delete_count, 1,
@@ -3753,7 +3772,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         // Synced state before B goes offline: X lives under P1.
@@ -3882,7 +3903,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         // Synced state before B goes offline: X lives under P1, P2 is unrelated.
@@ -4041,7 +4064,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns.create_node(text("P1")).await.unwrap();
@@ -4169,7 +4194,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns
@@ -4311,7 +4338,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
 
         let p1 = ns.create_node(text("P1")).await.unwrap();
@@ -4509,7 +4538,9 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
         let old_parent = ns
             .create_node(text("parent the cloud still knows"))
@@ -4714,7 +4745,9 @@ mod tests {
         );
 
         // Enabled: the sweep enumerates the multi-membership edges and pushes them.
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         ctx.push_unsynced_memberships_once("jwt", &cancel)
             .await
             .unwrap();
@@ -4801,7 +4834,9 @@ mod tests {
 
         // Opt in, then kick: the sweep should now reach the stand-in cloud without
         // waiting for a new local create or the debounce window.
-        crate::sync_settings::set_sync_enabled(&ns, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
         for _ in 0..200 {
             if connected.load(Ordering::SeqCst) {

@@ -1566,9 +1566,10 @@ mod tests {
         dir: &std::path::Path,
     ) -> (Arc<nodespace_daemon::DatabaseManager>, String) {
         use nodespace_daemon::{build_shared_services, DatabaseManager};
-        let (shared, _model_task) = build_shared_services(crate::sync_settings::daemon_extensions())
-            .await
-            .unwrap();
+        let (shared, _model_task) =
+            build_shared_services(crate::sync_settings::daemon_extensions())
+                .await
+                .unwrap();
         let manager = Arc::new(
             DatabaseManager::load(dir.join("databases.toml"), shared.context)
                 .await
@@ -1828,12 +1829,9 @@ mod tests {
         assert!(synced);
         assert_eq!(schema, "tenant_unmirrored");
         assert!(
-            svc.manager
-                .list()
-                .await
-                .databases
-                .iter()
-                .all(|l| crate::sync_settings::registry_bound_schema(&l.entry.extensions).is_none()),
+            svc.manager.list().await.databases.iter().all(|l| {
+                crate::sync_settings::registry_bound_schema(&l.entry.extensions).is_none()
+            }),
             "precondition: no registry entry names this tenant"
         );
 
@@ -1887,12 +1885,16 @@ mod tests {
             .unwrap()
             .node_service_grpc
             .node_service();
-        crate::sync_settings::set_auth_status(&switched_ns, "connected").await.unwrap();
+        crate::sync_settings::set_auth_status(&switched_ns, "connected")
+            .await
+            .unwrap();
 
         svc.do_sign_out().await;
 
         assert_eq!(
-            crate::sync_settings::get_auth_status(&switched_ns).await.unwrap(),
+            crate::sync_settings::get_auth_status(&switched_ns)
+                .await
+                .unwrap(),
             "local",
             "sign-out left the ACTIVE database showing connected — the Sync UI keeps \
              the Collaboration surface unlocked for a session that no longer exists"
@@ -1965,12 +1967,9 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            svc.manager
-                .list()
-                .await
-                .databases
-                .iter()
-                .all(|l| crate::sync_settings::registry_bound_schema(&l.entry.extensions).is_none()),
+            svc.manager.list().await.databases.iter().all(|l| {
+                crate::sync_settings::registry_bound_schema(&l.entry.extensions).is_none()
+            }),
             "precondition: the registry no longer names tenant_b"
         );
 
@@ -2923,9 +2922,13 @@ mod tests {
 
         // A connected session has advanced the DatabaseSettingsNode auth_status; sign-out
         // must revert it so the Sync UI drops back to the sign-in variant.
-        crate::sync_settings::set_auth_status(&svc.node_service, "connected").await.unwrap();
+        crate::sync_settings::set_auth_status(&svc.node_service, "connected")
+            .await
+            .unwrap();
         assert_eq!(
-            crate::sync_settings::get_auth_status(&svc.node_service).await.unwrap(),
+            crate::sync_settings::get_auth_status(&svc.node_service)
+                .await
+                .unwrap(),
             "connected"
         );
 
@@ -2958,7 +2961,9 @@ mod tests {
         assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
         assert_eq!(svc.status_rx.borrow().detail, "signed out");
         assert_eq!(
-            crate::sync_settings::get_auth_status(&svc.node_service).await.unwrap(),
+            crate::sync_settings::get_auth_status(&svc.node_service)
+                .await
+                .unwrap(),
             "local",
             "auth_status reverted → Sync UI returns to the sign-in variant"
         );
@@ -3114,7 +3119,9 @@ mod tests {
     async fn migration_success_kicks_the_push_sweep() {
         let (mut svc, _dir) = make_test_svc().await;
         svc.config.base_url = spawn_success_cloud().await;
-        crate::sync_settings::set_sync_enabled(&svc.node_service, true).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
+            .await
+            .unwrap();
         svc.token_store
             .set(TokenEntry {
                 access_token: "jwt".into(),
@@ -3241,7 +3248,10 @@ mod tests {
             .node_service_grpc
             .node_service();
         assert!(
-            crate::sync_settings::get_bound_tenant(&ns).await.unwrap().is_none(),
+            crate::sync_settings::get_bound_tenant(&ns)
+                .await
+                .unwrap()
+                .is_none(),
             "precondition: freshly-created database is unbound"
         );
 
@@ -3324,7 +3334,10 @@ mod tests {
             .unwrap()
             .node_service_grpc
             .node_service();
-        assert!(crate::sync_settings::get_bound_tenant(&ns).await.unwrap().is_none());
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
         let snap = svc.manager.list().await;
         let listing = snap
             .databases
@@ -3377,7 +3390,10 @@ mod tests {
             .node_service_grpc
             .node_service();
         assert!(
-            crate::sync_settings::get_bound_tenant(&b_ns).await.unwrap().is_none(),
+            crate::sync_settings::get_bound_tenant(&b_ns)
+                .await
+                .unwrap()
+                .is_none(),
             "a rejected bind leaves B unbound"
         );
 
@@ -3697,7 +3713,9 @@ mod tests {
             .unwrap()
             .node_service_grpc
             .node_service();
-        crate::sync_settings::set_bound_tenant(&ns, "tenant_demo", "c-demo").await.unwrap();
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_demo", "c-demo")
+            .await
+            .unwrap();
         let (synced, schema) = svc.activate(db_id.clone()).await.unwrap();
         assert!(
             synced,
