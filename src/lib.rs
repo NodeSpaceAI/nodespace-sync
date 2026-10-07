@@ -15,6 +15,7 @@
 
 pub mod auth;
 pub mod conflict;
+pub mod device_local;
 pub mod echo;
 pub mod error;
 pub mod local_only;

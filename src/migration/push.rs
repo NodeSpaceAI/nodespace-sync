@@ -30,10 +30,12 @@ use crate::push::PUSH_CONCURRENCY;
 /// is migratable: date pages (`YYYY-MM-DD`), core-schema slugs (`ai-chat`), and
 /// UUIDs all round-trip natively. The old UUID-only gate stranded every date
 /// page's daily notes on Core→Sync upgrade — exactly the content makes
-/// representable in cloud — so it's removed. An empty id is the only non-pushable
-/// case (the cloud PK is `NOT NULL` and the daemon always supplies the real id).
+/// representable in cloud — so it's removed. An empty id is non-pushable (the
+/// cloud PK is `NOT NULL` and the daemon always supplies the real id), and so is
+/// the settings singleton: it is per-device state and never leaves the device
+/// (ADR-083 §2; see [`crate::device_local`]).
 pub fn is_migratable_id(id: &str) -> bool {
-    !id.is_empty()
+    !id.is_empty() && !crate::device_local::is_settings_node(id)
 }
 
 /// The cloud `nodes` row for a local node — identical shape to the live push
@@ -585,8 +587,12 @@ mod tests {
         // the daily-notes backfill gap is closed.
         assert!(is_migratable_id("ai-chat"));
         assert!(is_migratable_id("2026-06-05"));
-        // Only an empty id is non-pushable (cloud PK is NOT NULL).
+        // An empty id is non-pushable (cloud PK is NOT NULL).
         assert!(!is_migratable_id(""));
+        assert!(
+            !is_migratable_id(crate::device_local::SETTINGS_NODE_ID),
+            "the settings node stays on the device"
+        );
     }
 
     /// Scripted PostgREST stand-in that delays every response by `delay` —
