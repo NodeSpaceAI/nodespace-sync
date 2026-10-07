@@ -249,6 +249,9 @@ pub async fn set_sync_enabled(
 }
 
 /// Read the auth status, `local` or `connected`. `local` until Sync writes it.
+/// The app reads the status from the settings node itself; the daemon only
+/// writes it, so this reader serves the tests.
+#[cfg(test)]
 pub async fn get_auth_status(ns: &NodeService) -> Result<String, NodeServiceError> {
     Ok(read_field(ns, "auth_status")
         .await?
@@ -310,9 +313,4 @@ pub fn registry_binding_entries(
 /// The tenant schema the registry mirrors, from a database entry's extension keys.
 pub fn registry_bound_schema(extensions: &BTreeMap<String, String>) -> Option<&str> {
     extensions.get(REGISTRY_SCHEMA_KEY).map(String::as_str)
-}
-
-/// The tenant collection the registry mirrors, from a database entry's extension keys.
-pub fn registry_bound_collection(extensions: &BTreeMap<String, String>) -> Option<&str> {
-    extensions.get(REGISTRY_COLLECTION_KEY).map(String::as_str)
 }
