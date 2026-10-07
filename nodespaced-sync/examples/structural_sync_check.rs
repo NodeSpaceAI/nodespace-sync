@@ -6,7 +6,7 @@
 //! It is the repro for the user's "press Tab to make a node a child doesn't sync"
 //! report and the regression gate for the full-graph sync epic (#162).
 //!
-//! Shape mirrors `propagation_smoke` — two `nodespaced-sync` daemons already
+//! Shape mirrors `propagation_smoke` — two `nodespaced` daemons already
 //! running with `--auto-signin` against a shared cloud collection (driven by
 //! `scripts/structural-sync-check.sh`). All structure hangs off a fresh per-run
 //! **date page** (the proven-RLS-safe parent: its `member_of` edge lets child

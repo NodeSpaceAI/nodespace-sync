@@ -1,4 +1,4 @@
-//! `nodespaced-sync` — NodeSpace Sync daemon binary.
+//! `nodespaced` — NodeSpace Sync daemon binary.
 //!
 //! ## Composition
 //!
@@ -84,7 +84,7 @@ use cloud_sync::{CloudSyncSvc, SyncConfig};
 use pb::cloud_sync_service_server::CloudSyncServiceServer;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "nodespaced-sync", about = "NodeSpace Sync daemon")]
+#[command(name = "nodespaced", about = "NodeSpace Sync daemon")]
 struct Args {
     /// Unix Domain Socket path. Honors `NODESPACED_SOCKET` env var.
     /// Defaults to `~/.nodespace/daemon-<user_id>.sock` so the
@@ -479,6 +479,11 @@ async fn main() -> Result<()> {
     incompatible_database::stop_cleanly_on_incompatible_database(run().await)
 }
 
+/// The product this binary is: what `--edition` prints, and the value the app's
+/// `NodeSpaceProduct` key and the installer's comparison must carry.
+/// `scripts/names-agree.test.ts` reads this constant.
+const PRODUCT: &str = "sync";
+
 async fn run() -> Result<()> {
     // surrealdb (ring) + reqwest (aws-lc-rs) + tokio-tungstenite (ring) all link
     // rustls 0.23, leaving its process-level CryptoProvider ambiguous — Supabase
@@ -494,13 +499,13 @@ async fn run() -> Result<()> {
 
     // Early-exit flags handled before clap parsing (which requires the normal
     // runtime args) so the installer postinstall can query the binary cheaply
-    // without spinning up the daemon. nodespaced-sync is always the NodeSpace Sync build;
+    // without spinning up the daemon. nodespaced here is always the NodeSpace Sync build;
     // the community `nodespaced` returns "community" from the same flag, which is
     // how a Community .pkg's postinstall detects (and warns before overwriting) a
     // Sync install — and vice-versa.
     let raw_args: Vec<String> = std::env::args().collect();
     if raw_args.iter().any(|a| a == "--edition") {
-        println!("sync");
+        println!("{PRODUCT}");
         return Ok(());
     }
     if raw_args.iter().any(|a| a == "--version") {
@@ -551,7 +556,7 @@ async fn run() -> Result<()> {
         user = %args.user_id,
         collection = ?args.collection,
         auto_signin = auto_signin_requested(&args),
-        "nodespaced-sync: starting"
+        "nodespaced: starting"
     );
 
     // --- Shared + per-database services (ADR-053) -------------------
@@ -965,7 +970,7 @@ async fn run() -> Result<()> {
     // `UnixListener::bind` would succeed, then we'd unlink its
     // socket out from under it.
 
-    info!("nodespaced-sync: shutdown complete");
+    info!("nodespaced: shutdown complete");
     Ok(())
 }
 
@@ -1393,6 +1398,16 @@ mod tests {
         );
     }
 
+    // The binary is the ONE daemon name, `nodespaced`: the CLI name clap shows must be
+    // the name Cargo builds (`[[bin]] name`), and the product must be `sync`.
+    #[test]
+    fn cli_name_matches_the_built_binary_name() {
+        use clap::CommandFactory;
+        assert_eq!(Args::command().get_name(), env!("CARGO_BIN_NAME"));
+        assert_eq!(env!("CARGO_BIN_NAME"), "nodespaced");
+        assert_eq!(PRODUCT, "sync");
+    }
+
     // The TCP dev surface must exist only in debug builds. These two tests are
     // cfg-split so the invariant is asserted in BOTH profiles: `cargo test`
     // proves the flag is available for the smoke harness; `cargo test --release`
@@ -1400,7 +1415,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn grpc_addr_flag_is_accepted_in_debug_builds() {
-        let parsed = Args::try_parse_from(["nodespaced-sync", "--grpc-addr", "[::1]:50071"]);
+        let parsed = Args::try_parse_from(["nodespaced", "--grpc-addr", "[::1]:50071"]);
         assert!(
             parsed.is_ok(),
             "debug builds expose --grpc-addr for the two-daemon smoke harness"
@@ -1411,7 +1426,7 @@ mod tests {
     #[cfg(not(debug_assertions))]
     #[test]
     fn grpc_addr_flag_is_rejected_in_release_builds() {
-        let parsed = Args::try_parse_from(["nodespaced-sync", "--grpc-addr", "[::1]:50071"]);
+        let parsed = Args::try_parse_from(["nodespaced", "--grpc-addr", "[::1]:50071"]);
         assert!(
             parsed.is_err(),
             "release builds must reject --grpc-addr: TCP gRPC has no socket-permission boundary (ADR-052)"
@@ -1553,13 +1568,13 @@ mod tests {
     fn registry_path_is_shared_for_default_user_per_user_otherwise() {
         // The default user shares the standard registry so the desktop app and
         // community CLI see the same databases.
-        let default = Args::parse_from(["nodespaced-sync", "--user-id", "default"]);
+        let default = Args::parse_from(["nodespaced", "--user-id", "default"]);
         assert!(resolve_registry_path(&default)
             .unwrap()
             .ends_with("databases.toml"));
         // A non-default user (two-daemon dev harness) gets its own registry so the
         // two daemons don't race on one shared default.
-        let smoke = Args::parse_from(["nodespaced-sync", "--user-id", "smoke-a"]);
+        let smoke = Args::parse_from(["nodespaced", "--user-id", "smoke-a"]);
         assert!(resolve_registry_path(&smoke)
             .unwrap()
             .ends_with("databases-smoke-a.toml"));
@@ -1609,7 +1624,7 @@ mod tests {
         std::env::remove_var("NODESPACED_DB_PATH");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
-        let args = Args::parse_from(["nodespaced-sync"]);
+        let args = Args::parse_from(["nodespaced"]);
 
         assert_eq!(
             resolve_db_path(&args).unwrap(),
@@ -1628,7 +1643,7 @@ mod tests {
         let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
-        let args = Args::parse_from(["nodespaced-sync", "--db-path", "/tmp/explicit-db-path"]);
+        let args = Args::parse_from(["nodespaced", "--db-path", "/tmp/explicit-db-path"]);
 
         assert_eq!(
             resolve_db_path(&args).unwrap(),
@@ -1647,7 +1662,7 @@ mod tests {
         std::env::remove_var("NODESPACED_SOCKET");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
-        let args = Args::parse_from(["nodespaced-sync"]);
+        let args = Args::parse_from(["nodespaced"]);
 
         assert_eq!(
             resolve_socket_path(&args).unwrap(),
@@ -1665,7 +1680,7 @@ mod tests {
         let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
-        let args = Args::parse_from(["nodespaced-sync", "--socket", "/tmp/explicit.sock"]);
+        let args = Args::parse_from(["nodespaced", "--socket", "/tmp/explicit.sock"]);
 
         assert_eq!(
             resolve_socket_path(&args).unwrap(),
@@ -1681,7 +1696,7 @@ mod tests {
         let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
-        let args = Args::parse_from(["nodespaced-sync", "--user-id", "../escape"]);
+        let args = Args::parse_from(["nodespaced", "--user-id", "../escape"]);
 
         assert!(resolve_socket_path(&args).is_err());
     }
@@ -1695,7 +1710,7 @@ mod tests {
         let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
-        let args = Args::parse_from(["nodespaced-sync", "--user-id", "alice"]);
+        let args = Args::parse_from(["nodespaced", "--user-id", "alice"]);
 
         assert_eq!(
             resolve_registry_path(&args).unwrap(),
@@ -1714,7 +1729,7 @@ mod tests {
         let _restore_home = EnvVarRestore::snapshot("NODESPACE_HOME");
         std::env::set_var("NODESPACE_HOME", "/tmp/nodespaced-sync-test-nodespace-home");
 
-        let args = Args::parse_from(["nodespaced-sync", "--user-id", "../escape"]);
+        let args = Args::parse_from(["nodespaced", "--user-id", "../escape"]);
 
         assert!(resolve_registry_path(&args).is_err());
     }

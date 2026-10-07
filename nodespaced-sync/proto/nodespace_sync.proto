@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-// NodeSpace Sync gRPC services exposed by `nodespaced-sync`. The community
+// NodeSpace Sync gRPC services exposed by `nodespaced`. The community
 // `nodespaced` binary has no knowledge of this package — the Tauri
 // frontend discovers NodeSpace Sync by probing for one of these RPCs at startup
 // (absence => community tier).

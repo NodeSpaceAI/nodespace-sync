@@ -17,16 +17,17 @@
 # correct one is used per machine — no lipo of the daemons needed.
 #
 # What it does:
-#   1. Builds the Sync daemon `nodespaced-sync` (release) and stages it as the
-#      app's sidecar `binaries/nodespaced-sync-<triple>`. In host mode the community
-#      `nodespaced`/`nodespace` sidecars must already be present for this arch; in
-#      UNIVERSAL mode it also cross-builds those (from core) for both arches, since
+#   1. Builds the Sync daemon `nodespaced` (release; there is ONE daemon name and
+#      the Sync binary replaces core's) and stages it as the app's sidecar
+#      `binaries/nodespaced-<triple>`. In host mode the `nodespace` CLI sidecar must
+#      already be present for this arch; in UNIVERSAL mode it also cross-builds the
+#      CLI (from core) for both arches, since
 #      `tauri build --target universal-apple-darwin` requires non-empty externalBin
 #      sidecars for BOTH triples.
 #   2. Bakes the Supabase cloud config into the app via NODESPACE_PRO_* env vars
 #      (the anon key is the project's PUBLISHABLE key — safe to ship) and runs
 #      `tauri build` with the Sync config override, so the app installs + launches
-#      `nodespaced-sync` (not the community `nodespaced`) pointed at pro.nodespace.ai.
+#      the Sync `nodespaced` pointed at pro.nodespace.ai.
 #   3. Prints the resulting .dmg path + the Gatekeeper note.
 #
 # Prereqs: repo at ~/nodespace/{sync,core} (or set NODESPACE_ROOT), ~/nodespace/.env
@@ -91,42 +92,42 @@ echo "✓ fetched publishable anon key"
 # ── 1. Build the daemons + stage them as sidecars ──────────────────────────────
 mkdir -p "$SIDE_DIR"
 if [ "$UNIVERSAL" = 1 ]; then
-  # Cross-build all three daemons for BOTH arches and stage per-triple. The
-  # community nodespaced/nodespace come from core; nodespaced-sync from sync. All
-  # link llama.cpp, so CMAKE_OSX_ARCHITECTURES drives the per-arch C/C++ build.
+  # Cross-build the daemon and the CLI for BOTH arches and stage per-triple. The
+  # nodespace CLI comes from core; nodespaced (the Sync daemon, replacing core's)
+  # from sync. Both link llama.cpp, so CMAKE_OSX_ARCHITECTURES drives the per-arch
+  # C/C++ build.
   for T in "${TARGETS[@]}"; do
     OSX="$(osx_arch_for "$T")"
-    echo "▶ [$T] building nodespaced-sync (sync) + nodespaced/nodespace (core)…"
+    echo "▶ [$T] building nodespaced (sync) + nodespace (core)…"
     ( cd "$SYNC" && CMAKE_OSX_ARCHITECTURES="$OSX" \
-        cargo build --release -p nodespaced-sync --bin nodespaced-sync --target "$T" ) || exit 1
+        cargo build --release -p nodespaced-sync --bin nodespaced --target "$T" ) || exit 1
     ( cd "$CORE" && CMAKE_OSX_ARCHITECTURES="$OSX" \
-        cargo build --release -p nodespace-daemon -p nodespace-cli --target "$T" ) || exit 1
-    cp -f "$SYNC/target/$T/release/nodespaced-sync" "$SIDE_DIR/nodespaced-sync-$T"
-    cp -f "$CORE/target/$T/release/nodespaced"     "$SIDE_DIR/nodespaced-$T"
-    cp -f "$CORE/target/$T/release/nodespace"      "$SIDE_DIR/nodespace-$T"
-    chmod +x "$SIDE_DIR/nodespaced-sync-$T" "$SIDE_DIR/nodespaced-$T" "$SIDE_DIR/nodespace-$T"
-    echo "✓ [$T] staged nodespaced-sync / nodespaced / nodespace"
+        cargo build --release -p nodespace-cli --target "$T" ) || exit 1
+    cp -f "$SYNC/target/$T/release/nodespaced" "$SIDE_DIR/nodespaced-$T"
+    cp -f "$CORE/target/$T/release/nodespace"  "$SIDE_DIR/nodespace-$T"
+    chmod +x "$SIDE_DIR/nodespaced-$T" "$SIDE_DIR/nodespace-$T"
+    echo "✓ [$T] staged nodespaced (Sync) / nodespace"
   done
   # `tauri build --target universal-apple-darwin` resolves externalBin sidecars by
   # the `universal-apple-darwin` triple, so each needs a single lipo'd fat binary.
   # (The per-arch copies above are what the RUNTIME resolves, by slice triple, from
   # Resources/binaries — these universal ones only satisfy the bundler.)
-  for n in nodespaced-sync nodespaced nodespace; do
+  for n in nodespaced nodespace; do
     lipo -create "$SIDE_DIR/$n-aarch64-apple-darwin" "$SIDE_DIR/$n-x86_64-apple-darwin" \
       -output "$SIDE_DIR/$n-universal-apple-darwin" || exit 1
     chmod +x "$SIDE_DIR/$n-universal-apple-darwin"
   done
   echo "✓ lipo'd universal sidecars for externalBin"
 else
-  echo "▶ building nodespaced-sync (release)…"
-  ( cd "$SYNC" && cargo build --release -p nodespaced-sync --bin nodespaced-sync ) || exit 1
-  cp -f "$SYNC/target/release/nodespaced-sync" "$SIDE_DIR/nodespaced-sync-$TRIPLE"
-  chmod +x "$SIDE_DIR/nodespaced-sync-$TRIPLE"
-  echo "✓ staged $SIDE_DIR/nodespaced-sync-$TRIPLE"
-  # The community nodespaced/nodespace sidecars must exist for this arch (they ship
-  # prebuilt for arm64). Fail clearly if they're missing/empty (e.g. on an Intel host
-  # where the committed x86_64 stubs are 0-byte — use UNIVERSAL=1 to build them).
-  for s in nodespaced nodespace; do
+  echo "▶ building nodespaced (release)…"
+  ( cd "$SYNC" && cargo build --release -p nodespaced-sync --bin nodespaced ) || exit 1
+  cp -f "$SYNC/target/release/nodespaced" "$SIDE_DIR/nodespaced-$TRIPLE"
+  chmod +x "$SIDE_DIR/nodespaced-$TRIPLE"
+  echo "✓ staged $SIDE_DIR/nodespaced-$TRIPLE"
+  # The nodespace CLI sidecar must exist for this arch (it ships prebuilt for
+  # arm64). Fail clearly if it is missing/empty (e.g. on an Intel host where the
+  # committed x86_64 stubs are 0-byte — use UNIVERSAL=1 to build it).
+  for s in nodespace; do
     f="$SIDE_DIR/$s-$TRIPLE"
     [ -s "$f" ] || { echo "missing/empty sidecar $f — build it for $TRIPLE first (UNIVERSAL=1 for a universal build)"; exit 1; }
   done
@@ -163,7 +164,7 @@ RES_BIN="$APP_OUT/Contents/Resources/binaries"
 # The runtime resolves its sidecar by the running slice's triple, so verify the Sync
 # daemon + CLI are present for EVERY arch this build targets.
 for T in "${TARGETS[@]}"; do
-  for b in "nodespaced-sync-$T" "nodespace-$T"; do
+  for b in "nodespaced-$T" "nodespace-$T"; do
     [ -s "$RES_BIN/$b" ] || {
       echo "✗ daemon sidecar missing from bundle: Contents/Resources/binaries/$b"
       echo "  (the app extracts from here — check bundle.resources in tauri.pro.conf.json)"
@@ -212,7 +213,7 @@ receiving Mac, once, after unzipping into /Applications, before first launch:
     xattr -dr com.apple.quarantine "/Applications/NodeSpace.app"
 
 then open normally. (Friction-free distribution → Apple Developer ID sign+notarize.)
-Sign in via the pill; the app launches the bundled nodespaced-sync pointed at
+Sign in via the pill; the app launches the bundled nodespaced pointed at
 $SYNC_SUPABASE_URL, and the session persists across restarts.
 ────────────────────────────────────────────────────────────────────────────────
 EOF

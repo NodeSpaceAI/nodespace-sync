@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Structural-sync diagnostic. Two headless `nodespaced-sync`
+# Structural-sync diagnostic. Two headless `nodespaced`
 # daemons (two devices of the same Supabase user, shared collection) + the
 # `structural_sync_check` example, which drives parent/child + ordering + reparent
 # + reorder + outdent on A and asserts the graph structure round-trips to B.
@@ -14,7 +14,7 @@ set -uo pipefail
 SYNC=/Users/mayanktomar/nodespace/sync
 REF=vorydxpabgkmikbhwdse; URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-BIN="$SYNC/target/debug/nodespaced-sync"
+BIN="$SYNC/target/debug/nodespaced"
 
 cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a
 
@@ -29,7 +29,7 @@ JWT=$(curl -s -X POST "$URL/auth/v1/verify" -H "apikey: $ANON" -H "Content-Type:
 echo "✓ minted owner JWT"
 
 # --- build the daemon + example if missing ---
-[ -x "$BIN" ] || { echo "▶ building nodespaced-sync (debug)…"; ( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced-sync ) || exit 1; }
+[ -x "$BIN" ] || { echo "▶ building nodespaced (debug)…"; ( cd "$SYNC" && cargo build -p nodespaced-sync --bin nodespaced ) || exit 1; }
 ( cd "$SYNC" && cargo build -p nodespaced-sync --example structural_sync_check ) || exit 1
 
 # --- launch two daemons (two devices, same user, shared collection) ---

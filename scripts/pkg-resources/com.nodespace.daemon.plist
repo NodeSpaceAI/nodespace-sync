@@ -12,7 +12,7 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/nodespaced-sync</string>
+        <string>/usr/local/bin/nodespaced</string>
     </array>
 
     <!-- Deployment-wide Supabase endpoint baked at build time (build-sync-pkg.sh
@@ -39,10 +39,10 @@
     <!-- Log to the standard macOS user log directory. launchd expands ~ for
          LaunchAgent plists. -->
     <key>StandardOutPath</key>
-    <string>~/Library/Logs/com.nodespace/nodespaced-sync.log</string>
+    <string>~/Library/Logs/com.nodespace/nodespaced.log</string>
 
     <key>StandardErrorPath</key>
-    <string>~/Library/Logs/com.nodespace/nodespaced-sync.log</string>
+    <string>~/Library/Logs/com.nodespace/nodespaced.log</string>
 
     <!-- Throttle rapid restart loops (e.g. crash on startup) to 10s. -->
     <key>ThrottleInterval</key>

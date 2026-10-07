@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Two-daemon propagation smoke on Supabase (M3, headless precursor to the
-# two-window UI demo). Launches two real `nodespaced-sync` daemons — two devices of
+# two-window UI demo). Launches two real `nodespaced` daemons — two devices of
 # the same Supabase user sharing the collection — and asserts an edit on A
 # round-trips to B through Supabase (Realtime + PostgREST).
 #
@@ -14,7 +14,7 @@ set -uo pipefail
 SYNC=/Users/mayanktomar/nodespace/sync
 REF=vorydxpabgkmikbhwdse; URL="https://$REF.supabase.co"
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-BIN="$SYNC/target/debug/nodespaced-sync"
+BIN="$SYNC/target/debug/nodespaced"
 SMOKE="$SYNC/target/debug/examples/propagation_smoke"
 
 cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a

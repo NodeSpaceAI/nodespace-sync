@@ -6,7 +6,9 @@ description = "NodeSpace Sync daemon: composes nodespace-daemon (community) with
 publish = false
 
 [[bin]]
-name = "nodespaced-sync"
+# The ONE daemon name, no suffix: the Sync binary replaces core's (ADR-084). The
+# crate and directory keep the `nodespaced-sync` name.
+name = "nodespaced"
 path = "src/main.rs"
 
 [dependencies]

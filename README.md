@@ -7,7 +7,7 @@ pull path (Supabase Realtime), echo prevention, OCC + LWW conflict resolution, a
 reconcile with local wipe on access loss.
 
 Part of an open-core model: `nodespace-core` (public, FSL) provides the full local-first
-desktop app; this repo adds the proprietary sync layer and ships the `nodespaced-sync` daemon
+desktop app; this repo adds the proprietary sync layer and ships the `nodespaced` daemon (crate `nodespaced-sync`)
 binary. It depends on `nodespace-core` via a pinned git rev; the public repo has zero
 references to this one.
 
@@ -15,7 +15,7 @@ references to this one.
 
 ```bash
 bun install    # wires the pre-push test gate into this clone (once per clone)
-cargo build -p nodespaced-sync --bin nodespaced-sync
+cargo build -p nodespaced-sync --bin nodespaced
 cargo test
 ```
 
