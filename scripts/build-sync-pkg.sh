@@ -59,7 +59,7 @@ REF="vorydxpabgkmikbhwdse"
 SYNC_SUPABASE_URL="https://$REF.supabase.co"
 LABEL="${BUILD_LABEL:-sync}"
 
-# Version from nodespaced-sync's crate.
+# Version from the daemon crate's manifest.
 PKG_VERSION="${PKG_VERSION:-$(grep '^version' "$SYNC/nodespaced-sync/Cargo.toml" | head -1 | sed 's/.*"\(.*\)".*/\1/')}"
 
 BUILD_DIR="$SYNC/target/pkg-build"
