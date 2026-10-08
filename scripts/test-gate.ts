@@ -3,7 +3,8 @@
 /**
  * Local pre-push test gate (mirrors nodespace-core's ADR-047 gate).
  *
- * Runs the Rust test suite before code leaves the machine. This repo has NO CI
+ * Runs the Rust test suite before code leaves the machine (the app crate only when core's
+ * frontend checkout `.core/` is present; see test-gate-plan.ts). This repo has NO CI
  * runner for tests — this hook is the only gate. Sync defects live in
  * reconnect/replay/convergence paths where a regression doesn't crash, it
  * quietly drops, duplicates, or fails to converge a write, so "we'd notice
@@ -26,6 +27,7 @@
  */
 
 import { $ } from "bun";
+import { missingPrerequisites, planGate } from "./test-gate-plan";
 
 async function run(label: string, cmd: () => Promise<unknown>) {
   console.log(`\n▶ ${label}`);
@@ -39,5 +41,9 @@ async function run(label: string, cmd: () => Promise<unknown>) {
   }
 }
 
-// `--workspace` covers both the `nodespace-sync` root crate and `nodespaced-sync`.
-await run("cargo test --workspace", () => $`cargo test --workspace`);
+// `--workspace` covers the `nodespaced-sync` daemon, the app crate and the app plugin. The app
+// crate needs core's built frontend in `.core/` to compile (see test-gate-plan.ts); without it
+// it is excluded, loudly, and the canary covers it.
+const plan = planGate(missingPrerequisites(new URL("..", import.meta.url).pathname));
+if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);
+await run(`cargo ${plan.args.join(" ")}`, () => $`cargo ${plan.args}`);
