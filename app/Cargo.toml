@@ -1,0 +1,38 @@
+[package]
+name = "nodespace-sync-app"
+# The Sync release version: scripts/gen-sync-tauri-conf.ts writes it into the generated
+# tauri.conf.json, so this is the one place it is set.
+version = "0.1.0"
+edition = "2021"
+description = "NodeSpace Sync desktop app: core's app library plus the Sync plugin and daemon profile"
+publish = false
+default-run = "nodespace-sync-app"
+
+[[bin]]
+name = "nodespace-sync-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+# The bundle-staging helpers build.rs runs before tauri_build::build().
+nodespace-app-build = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "4f29efea3cd84df3628a1daae4707dddb16a0e1f" }
+
+[dependencies]
+# Core's desktop-app library: `run`, `AppExtensions`, the window capability. One core
+# revision for every core dependency in this repo (scripts/bump-core-rev.ts moves them together).
+nodespace-app-lib = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "4f29efea3cd84df3628a1daae4707dddb16a0e1f" }
+tauri = { version = "2", features = [] }
+# Direct dependencies only for their permission files: core's window capability (added by
+# nodespace-app-lib's `run`) grants opener:default and dialog:default, and tauri_build
+# resolves it against this crate's direct dependencies only. The test in
+# src/window_capability_tests.rs fails when this list falls behind core's capability.
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+# The Sync plugin (its own crate, so its permission files reach the ACL).
+tauri-plugin-nodespace-sync = { path = "plugin" }
+
+[dev-dependencies]
+# tauri::test::MockRuntime, to build this crate's real context and ACL in the tests.
+tauri = { version = "2", features = ["test"] }
+serde_json = "1"
+toml = "0.8"

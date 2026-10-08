@@ -19,6 +19,29 @@ cargo build -p nodespaced-sync --bin nodespaced
 cargo test
 ```
 
+## The desktop app
+
+`app/` is the NodeSpace Sync desktop app, assembled from core's extension points
+([ADR-082](../nodespace-docs/decisions/082-core-extension-points-for-the-pro-app.md), the
+[extension points guide](../nodespace-docs/architecture/extension-points.md)). The Rust app crate
+(`app/`) and the Sync Tauri plugin (`app/plugin/`, crate `tauri-plugin-nodespace-sync`) depend on
+core's `nodespace-app-lib` and `nodespace-app-build` at the pinned core revision. Core's frontend is
+built from a pinned core checkout at `.core/` with the Sync frontend (`app/frontend/`) injected through
+`NODESPACE_EXTENSIONS`. The bundle's one daemon is this repo's `nodespaced`, supplied at core's
+`binaries/nodespaced` sidecar path; core's CLI and skill installer are fetched from core's release.
+
+```bash
+git clone https://github.com/NodeSpaceAI/nodespace-core.git .core
+git -C .core checkout "$(grep -m1 -o 'rev = "[0-9a-f]*"' Cargo.toml | cut -d'"' -f2)"
+CORE_RELEASE=v0.3.4 bun run build:app   # unsigned debug .app under target/debug/bundle/macos/
+```
+
+`bun run build:app` only compiles and bundles; it never launches the app or the daemon. The CLI and
+skill installer come from the release named by `CORE_RELEASE` while the pin is not at a release tag
+(local builds only). `app/tauri.conf.json` and `app/Info.sync.plist` are generated (core's config plus
+`app/tauri.overlay.json`): `bun run gen:tauri-conf` after a core bump. The nightly canary
+(`bun run canary`, see `CLAUDE.md`) runs these checks against the next core revision.
+
 ## Documentation
 
 This repo carries only this `README.md` and `CLAUDE.md`. All architecture, decisions, and

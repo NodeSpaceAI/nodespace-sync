@@ -1,0 +1,6 @@
+{
+  "identifier": "sync-window",
+  "description": "The Sync plugin's permissions for the main window. Core's own capability, core-window, is added by core at startup and never names the Sync plugin.",
+  "windows": ["main"],
+  "permissions": ["nodespace-sync:default"]
+}

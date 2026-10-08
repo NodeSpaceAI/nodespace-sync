@@ -9,9 +9,9 @@
  * and locally as `bun run canary`.
  *
  * What it does
- *   1. Records the current core pin (all five rev entries in two manifests).
+ *   1. Records the current core pin (all seven rev entries in three manifests).
  *   2. Picks the target: the tip of core's `main`, or `--core-ref <rev|tag|branch>`.
- *   3. Moves all five pins to it WITHOUT committing, through scripts/bump-core-rev.ts
+ *   3. Moves all seven pins to it WITHOUT committing, through scripts/bump-core-rev.ts
  *      (which also re-resolves Cargo.lock). The canary never commits or pushes; in CI
  *      the checkout is thrown away, locally pass `--restore` to undo the edit.
  *   4. Runs the checks (see CHECKS below), each one independent of the others.
@@ -27,24 +27,34 @@
  *   bun run canary --core-dir ~/nodespace/core   # read core history/files from a local
  *                                                #   clone instead of fetching them
  *
- * CHECKS today (the daemon-only part)
- *   - `cargo check --workspace --all-targets`
- *   - the mirrored-workarounds check (below)
+ * CHECKS, in the order they run (each is independent: one failing does not stop the others)
+ *   - `core lock alignment` (APP_PREPARE; it edits Cargo.lock, so it runs before every compile):
+ *     check out core at the new pin into <repo>/.core, align the Tauri-family and tonic
+ *     versions in Cargo.lock to core's lockfile (`scripts/check-core-lock-alignment.ts --fix`,
+ *     the same step `bump:core-rev` runs) and fail if they cannot be aligned;
+ *   - `cargo check --workspace --all-targets` (the daemon, the app crate and the plugin);
+ *   - the APP_CHECKS below;
+ *   - the mirrored-workarounds check (below).
  *
- * EXTENSION POINT: the app checks plug in here once the app project exists. Add an
- * entry to APP_CHECKS (a `Check`) for each of the following, in this order. The design
- * and the working commands are on the app-assembly spike branch (`origin/spike/*-sync-app-assembly`;
- * `app/`, `scripts/check-core-lock-alignment.ts`, `scripts/gen-sync-tauri-conf.ts`,
- * `scripts/check-sync-frontend-imports.ts`) and its findings comment:
- *   a. pin and lock alignment: after the pin move, align the Tauri-family crates to
- *      core's lockfile, then fail if their versions differ from core's;
- *   b. regenerate the Tauri configuration at the new core rev and diff it against the
- *      committed one (core's config plus the Sync overlay);
- *   c. the app crates' tests (the window-capability contract against the new capability);
- *   d. build core's frontend with the Sync extension, then `svelte-check` (essential: it
- *      caught a type mismatch that the build and the unit tests both missed), the Sync
- *      frontend tests under core's vitest, and the import-boundary check.
- * No bundling, signing or notarization in the canary.
+ * APP_CHECKS (the Sync app, against the core at the new pin; no bundling, signing or
+ * notarization, those stay in the installer pipeline)
+ *   - `tauri config`: regenerate app/tauri.conf.json and app/Info.sync.plist from core's
+ *     config at the new pin and diff them with the committed ones
+ *     (`scripts/gen-sync-tauri-conf.ts --check`);
+ *   - `app crate tests`: `cargo test` of the app crate and the plugin (the window-capability
+ *     contract against the new core capability, the plugin against its fake daemon);
+ *   - `frontend build`: core's frontend built with the Sync extension injected through
+ *     NODESPACE_EXTENSIONS;
+ *   - `svelte-check`: the Sync frontend type-checked inside core's project
+ *     (`scripts/svelte-check-sync-frontend.ts`; essential: it catches a component whose props
+ *     no longer match the contribution type, which the build and the unit tests both accept);
+ *   - `sync frontend tests`: the Sync vitest files, run by core's vitest in core's environment;
+ *   - `frontend import boundary`: the Sync frontend imports only the extension API,
+ *     `@tauri-apps/api` and `svelte` (`scripts/check-sync-frontend-imports.ts`).
+ *
+ * Needs, besides the daemon's: bun, a way to clone core (CORE_REPO_PAT in the hosted job; any
+ * git credentials locally, or `--core-dir <clone>` to clone from a local copy), and on Linux
+ * the Tauri system libraries (libwebkit2gtk-4.1-dev, libsoup-3.0-dev, see the workflow).
  *
  * MIRRORED WORKAROUNDS (the convention; also in CLAUDE.md under Development Standards)
  *   Every workaround in this repo that MIRRORS core code carries a comment directly above
@@ -64,9 +74,9 @@
  *   After reviewing the core change and updating the copy, refresh the hash with
  *   `bun run canary --hash <core-path> [--core-ref ...] [--lines a-b]`. A missing core
  *   file, or a workaround location that no longer exists here, is also a failure.
- *   If either of the two known workarounds (a copied window-capability test, removing
- *   core's own sidecar entry by name) bites twice, that is the signal for core to add a
- *   generic hook.
+ *   The two registered today: the app's copy of core's window-capability test
+ *   (app/src/window_capability_tests.rs) and the app build script's sidecar staging loop
+ *   (app/build.rs). If either bites twice, that is the signal for core to add a generic hook.
  *
  * Everything below the `main` guard is pure or dependency-injected so
  * scripts/canary.test.ts can test it without cargo, the network or a core checkout.
@@ -76,11 +86,12 @@ import { createHash } from 'crypto';
 import { appendFileSync, existsSync, mkdtempSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { violations as importViolations } from './check-sync-frontend-imports';
 
 export const CORE_GIT = 'https://github.com/NodeSpaceAI/nodespace-core.git';
-export const EXPECTED_PINS = 5;
+export const EXPECTED_PINS = 7;
 export const DEFAULT_MAX_ERRORS = 20;
-export const MANIFEST_FILES = ['Cargo.toml', 'nodespaced-sync/Cargo.toml'];
+export const MANIFEST_FILES = ['Cargo.toml', 'nodespaced-sync/Cargo.toml', 'app/Cargo.toml'];
 export const MIRRORS_FILE = 'canary/mirrors.json';
 
 // ─── Types ───────────────────────────────────────────────────────────────────────────
@@ -453,6 +464,12 @@ export interface Ctx {
   newRev: string;
   /** Reads a file of core at `newRev` (null when absent). */
   readCore: (path: string) => string | null;
+  /**
+   * A checkout of core at `newRev` in <root>/.core, made on first use (the commands the app
+   * checks run need a working tree, not just file reads) and shared by every check.
+   * Resolves to its path.
+   */
+  coreCheckout: () => Promise<string>;
 }
 
 export interface Check {
@@ -467,6 +484,8 @@ export interface Deps {
   bump: (root: string, rev: string) => Promise<void>;
   /** Makes core's `oldRev..newRev` history and files readable; returns the readers. */
   openCore: (opts: Options, oldRev: string, newRev: string) => Promise<CoreReader>;
+  /** Puts <root>/.core at `rev` (cloning it if needed) and installs its dependencies. */
+  ensureCore: (root: string, rev: string, opts: Options) => Promise<string>;
   checks: Check[];
   restore: (root: string) => Promise<void>;
 }
@@ -494,7 +513,7 @@ export async function runCanary(
   let commitTotal: number | undefined;
   try {
     if (newRev !== oldRev) await deps.bump(root, newRev);
-    // The bump must have moved ALL five pins, or the workspace would build two cores.
+    // The bump must have moved ALL seven pins, or the workspace would build two cores.
     const after = currentPin(extractPins(MANIFEST_FILES.map(read)));
     if (after !== newRev) throw new Error(`pins are at ${after} after the bump, expected ${newRev}`);
 
@@ -504,7 +523,14 @@ export async function runCanary(
       commits = l.commits;
       commitTotal = l.total;
     }
-    const ctx: Ctx = { root, opts, newRev, readCore: core.readFile };
+    let checkout: Promise<string> | undefined;
+    const ctx: Ctx = {
+      root,
+      opts,
+      newRev,
+      readCore: core.readFile,
+      coreCheckout: () => (checkout ??= deps.ensureCore(root, newRev, opts)),
+    };
     for (const c of deps.checks) {
       try {
         results.push(await c.run(ctx));
@@ -575,7 +601,7 @@ async function openCore(opts: Options, oldRev: string, newRev: string): Promise<
 }
 
 async function restore(root: string): Promise<void> {
-  await sh(['git', 'checkout', '--', 'Cargo.toml', 'nodespaced-sync/Cargo.toml', 'Cargo.lock'], root);
+  await sh(['git', 'checkout', '--', ...MANIFEST_FILES, 'Cargo.lock'], root);
 }
 
 export const cargoCheck: Check = {
@@ -606,10 +632,134 @@ export const mirrorsCheck: Check = {
   },
 };
 
-/** The app checks plug in here once the app project exists (see the header). */
-export const APP_CHECKS: Check[] = [];
+// ─── The app checks ──────────────────────────────────────────────────────────────────
 
-export const CHECKS: Check[] = [cargoCheck, ...APP_CHECKS, mirrorsCheck];
+export const lastLines = (text: string, n: number): string[] => text.trim().split('\n').slice(-n);
+
+/** Failed tests, and compiler errors, out of `cargo test` output (stdout and stderr together). */
+export function summarizeCargoTest(output: string, max: number): string[] {
+  const out: string[] = [];
+  const failed = [...output.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map((m) => m[1]);
+  if (failed.length) out.push(`${failed.length} failed test${failed.length === 1 ? '' : 's'}`, ...failed.slice(0, max).map((f) => `  ${f}`));
+  const compile = [...output.matchAll(/^error(\[E\d+\])?: .+$/gm)].map((m) => m[0]).filter((l) => !/^error: (could not compile|test failed|aborting)/.test(l));
+  if (compile.length) out.push(`${compile.length} compiler error${compile.length === 1 ? '' : 's'}`, ...compile.slice(0, max).map((c) => `  ${c}`));
+  if (out.length === 0) out.push('cargo test failed with no failed test or compiler error (resolution or build script?)', ...lastLines(output, 20));
+  return out;
+}
+
+/** The ERROR lines of `svelte-check --output machine` (the default), one per diagnostic. */
+export function summarizeSvelteCheck(output: string, max: number): string[] {
+  const errors = [...output.matchAll(/^\d+ ERROR "([^"]+)" (\d+:\d+) "(.*)"$/gm)].map((m) => `${m[1]} ${m[2]}: ${m[3]}`);
+  if (errors.length === 0) return ['svelte-check failed with no ERROR lines', ...lastLines(output, 20)];
+  return [`${errors.length} type error${errors.length === 1 ? '' : 's'}`, ...errors.slice(0, max), ...(errors.length > max ? [`... and ${errors.length - max} more (raise --max-errors)`] : [])];
+}
+
+async function ensureCoreCheckout(root: string, rev: string, opts: Options): Promise<string> {
+  const dir = join(root, '.core');
+  const git = async (...args: string[]) => {
+    const r = await sh(['git', '-C', dir, ...args], root);
+    if (r.code !== 0) throw new Error(`git ${args.join(' ')} failed in .core: ${r.stderr.trim().split('\n').slice(-5).join(' | ')}`);
+  };
+  if (!existsSync(join(dir, '.git'))) {
+    // Clone from the local clone when one is given, else from core (blobless: history, and
+    // the blobs of the one tree that is checked out).
+    const source = opts.coreDir ?? CORE_GIT;
+    const c = await sh(['git', 'clone', '-q', '--no-checkout', ...(opts.coreDir ? [] : ['--filter=blob:none']), source, dir], root);
+    if (c.code !== 0) throw new Error(`could not clone core into .core: ${c.stderr.trim().split('\n').slice(-5).join(' | ')}`);
+  }
+  const have = await sh(['git', '-C', dir, 'cat-file', '-e', `${rev}^{commit}`], root);
+  if (have.code !== 0) await git('fetch', '-q', opts.coreDir ?? CORE_GIT, rev);
+  await git('checkout', '-q', '--detach', rev);
+  const install = await sh(['bun', 'install', '--frozen-lockfile'], dir);
+  if (install.code !== 0) throw new Error(`bun install in .core failed:\n${lastLines(install.stdout + install.stderr, 15).join('\n')}`);
+  return dir;
+}
+
+/** A scratch home so a test that touches NODESPACE_HOME never reaches a real one. */
+function isolatedTestEnv(): Record<string, string> {
+  const home = mkdtempSync(join(tmpdir(), 'canary-home-'));
+  return { NODESPACE_HOME: home, NODESPACED_MODEL_PATH: join(home, 'no-model.gguf') };
+}
+
+const outcome = (name: string, ok: boolean, lines: string[]): CheckResult => ({ name, ok, lines });
+
+/** Aligns the Tauri family and tonic in Cargo.lock to core's, as `bump:core-rev` does. */
+export const lockAlignmentCheck: Check = {
+  name: 'core lock alignment',
+  run: async (ctx) => {
+    const core = await ctx.coreCheckout();
+    const r = await sh(['bun', 'scripts/check-core-lock-alignment.ts', core, '--fix'], ctx.root);
+    const ok = r.code === 0;
+    return outcome(lockAlignmentCheck.name, ok, ok ? lastLines(r.stdout, 1) : lastLines(r.stderr || r.stdout, 25));
+  },
+};
+
+export const tauriConfigCheck: Check = {
+  name: 'tauri config',
+  run: async (ctx) => {
+    await ctx.coreCheckout();
+    const r = await sh(['bun', 'scripts/gen-sync-tauri-conf.ts', '--check'], ctx.root);
+    return outcome(tauriConfigCheck.name, r.code === 0, lastLines(r.code === 0 ? r.stdout : r.stderr || r.stdout, 30));
+  },
+};
+
+export const appTestsCheck: Check = {
+  name: 'app crate tests',
+  run: async (ctx) => {
+    const r = await sh(['cargo', 'test', '-p', 'tauri-plugin-nodespace-sync', '-p', 'nodespace-sync-app'], ctx.root, isolatedTestEnv());
+    return outcome(appTestsCheck.name, r.code === 0, r.code === 0 ? ['passed'] : summarizeCargoTest(r.stdout + r.stderr, ctx.opts.maxErrors));
+  },
+};
+
+async function desktopApp(ctx: Ctx): Promise<string> {
+  return join(await ctx.coreCheckout(), 'packages/desktop-app');
+}
+
+const extensionsEnv = (ctx: Ctx) => ({ NODESPACE_EXTENSIONS: join(ctx.root, 'app/frontend/index.ts') });
+
+export const frontendBuildCheck: Check = {
+  name: 'frontend build',
+  run: async (ctx) => {
+    const r = await sh(['bun', 'run', 'build'], await desktopApp(ctx), extensionsEnv(ctx));
+    return outcome(frontendBuildCheck.name, r.code === 0, r.code === 0 ? ['built'] : lastLines(r.stdout + r.stderr, 30));
+  },
+};
+
+export const svelteCheck: Check = {
+  name: 'svelte-check',
+  run: async (ctx) => {
+    await desktopApp(ctx);
+    const r = await sh(['bun', 'scripts/svelte-check-sync-frontend.ts'], ctx.root);
+    return outcome(svelteCheck.name, r.code === 0, r.code === 0 ? ['no type errors'] : summarizeSvelteCheck(r.stdout + r.stderr, ctx.opts.maxErrors));
+  },
+};
+
+export const syncFrontendTestsCheck: Check = {
+  name: 'sync frontend tests',
+  run: async (ctx) => {
+    // Core's vitest picks the Sync test files up through NODESPACE_EXTENSIONS; the filter is
+    // the Sync directory's absolute path, so only those run.
+    const r = await sh(['bunx', 'vitest', 'run', join(ctx.root, 'app/frontend')], await desktopApp(ctx), extensionsEnv(ctx));
+    const out = r.stdout + r.stderr;
+    return outcome(syncFrontendTestsCheck.name, r.code === 0, r.code === 0 ? lastLines(out.match(/^\s*Tests\s.*$/m)?.[0] ?? 'passed', 1) : lastLines(out, 30));
+  },
+};
+
+export const importBoundaryCheck: Check = {
+  name: 'frontend import boundary',
+  run: async (ctx) => {
+    const bad = importViolations(join(ctx.root, 'app/frontend'));
+    return outcome(importBoundaryCheck.name, bad.length === 0, bad.length === 0 ? ['only the extension API, @tauri-apps/api and svelte'] : bad);
+  },
+};
+
+/** Runs before every compile: it edits Cargo.lock. */
+export const APP_PREPARE: Check[] = [lockAlignmentCheck];
+
+/** The app checks, after the workspace compiles. See the header. */
+export const APP_CHECKS: Check[] = [tauriConfigCheck, appTestsCheck, frontendBuildCheck, svelteCheck, syncFrontendTestsCheck, importBoundaryCheck];
+
+export const CHECKS: Check[] = [...APP_PREPARE, cargoCheck, ...APP_CHECKS, mirrorsCheck];
 
 // ─── Entry point ─────────────────────────────────────────────────────────────────────
 
@@ -649,6 +799,7 @@ if (import.meta.main) {
       resolveRef,
       bump,
       openCore,
+      ensureCore: ensureCoreCheckout,
       checks: CHECKS,
       restore,
     });

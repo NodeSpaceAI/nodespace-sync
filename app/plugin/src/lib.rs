@@ -1,0 +1,46 @@
+//! The NodeSpace Sync Tauri plugin (ADR-082 section 4.3).
+//!
+//! Its commands are invoked from the frontend as `plugin:nodespace-sync|<command>` and need a
+//! permission granted by a capability the app crate owns (`app/capabilities/sync-window.json`);
+//! core's capabilities never name them. They wrap the Sync daemon's `CloudSyncService` calls on
+//! core's shared gRPC channel; the plugin never dials the daemon socket itself.
+//!
+//! The commands today are the status read, the status subscription and sign-out. Sign-in is not
+//! a command here: the browser sign-in flow (ADR-096) adds its own. People management, bind and
+//! the workspace commands arrive with their own features.
+//!
+//! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
+//! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs
+//! when core rebuilds that channel.
+
+mod commands;
+mod link;
+
+pub mod pb {
+    //! The daemon's `nodespace.sync.v1` messages and `CloudSyncService`, generated from the
+    //! daemon's own proto file.
+    tonic::include_proto!("nodespace.sync.v1");
+}
+
+pub use commands::{SyncStatus, STATUS_EVENT};
+pub use link::{channel_rebuilt, connect, ChannelFuture};
+
+use tauri::plugin::{Builder, TauriPlugin};
+use tauri::Runtime;
+
+/// The plugin's name: the `plugin:<name>|` prefix of its commands and the prefix of its
+/// permission identifiers.
+pub const PLUGIN_NAME: &str = "nodespace-sync";
+
+pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    Builder::new(PLUGIN_NAME)
+        .invoke_handler(tauri::generate_handler![
+            commands::current_status,
+            commands::subscribe_status,
+            commands::sign_out,
+        ])
+        .build()
+}
+
+#[cfg(test)]
+mod tests;

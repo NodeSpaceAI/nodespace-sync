@@ -1,0 +1,76 @@
+#!/bin/bash
+# Builds the NodeSpace Sync app bundle for local use: UNSIGNED, UNNOTARIZED, a debug build by
+# default. COMPILES AND BUNDLES ONLY: nothing here launches the app or the daemon, and nothing
+# touches /Applications, ~/Library/LaunchAgents or ~/.nodespace. (Signing and notarization
+# belong to the installer pipeline: build-sync-pkg.sh.)
+#
+#   bun run build:app                       # debug .app under target/debug/bundle/macos/
+#   PROFILE=release bun run build:app       # a release-profile bundle (needs the staged model)
+#   CORE_RELEASE=v0.3.4 bun run build:app   # take the CLI and skill installer from that core
+#                                           #   release when the pin is not at a release tag
+#
+# The assembly (ADR-082 section 1): this repo's app crate depends on core's app library by
+# git revision; core's frontend is built in the pinned core checkout <repo>/.core with the Sync
+# frontend injected through NODESPACE_EXTENSIONS; the Sync daemon is staged as core's
+# `binaries/nodespaced` sidecar; core's CLI and skill installer are fetched from core's
+# release. Needs: bun, rustc/cargo, and a clone of nodespace-core checked out at the revision
+# in Cargo.toml at <repo>/.core:
+#
+#   git clone https://github.com/NodeSpaceAI/nodespace-core.git .core
+#   git -C .core checkout "$(grep -m1 -o 'rev = "[0-9a-f]*"' Cargo.toml | cut -d'"' -f2)"
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CORE="$REPO/.core"
+PROFILE="${PROFILE:-debug}"
+case "$PROFILE" in
+  debug) CARGO_PROFILE_FLAG=""; TAURI_PROFILE_FLAG="--debug" ;;
+  release) CARGO_PROFILE_FLAG="--release"; TAURI_PROFILE_FLAG="" ;;
+  *) echo "PROFILE must be debug or release, got '$PROFILE'" >&2; exit 2 ;;
+esac
+TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+step() { printf '\n==> %s\n' "$1"; }
+
+[ -d "$CORE/.git" ] || { echo "error: $CORE is not a core checkout; see the header of this script" >&2; exit 1; }
+
+step "checks: the pin, the generated config, the lockfile, the frontend imports"
+# Refuses a core checkout that is not at the pin, and a committed config that is not what
+# core's config at the pin generates (regenerate with: bun scripts/gen-sync-tauri-conf.ts).
+bun "$REPO/scripts/gen-sync-tauri-conf.ts" --check
+bun "$REPO/scripts/check-core-lock-alignment.ts"
+bun "$REPO/scripts/check-sync-frontend-imports.ts"
+
+step "core's frontend, with the Sync extension"
+[ -d "$CORE/node_modules" ] || (cd "$CORE" && bun install --frozen-lockfile)
+(cd "$CORE/packages/desktop-app" && NODESPACE_EXTENSIONS="$REPO/app/frontend/index.ts" bun run build)
+
+step "core's CLI and skill installer, from core's release"
+FETCH_ARGS=()
+[ -n "${CORE_RELEASE:-}" ] && FETCH_ARGS+=(--release "$CORE_RELEASE")
+bun "$REPO/scripts/fetch-core-artifacts.ts" ${FETCH_ARGS[@]+"${FETCH_ARGS[@]}"}
+
+step "the Sync daemon, staged as core's nodespaced sidecar"
+(cd "$REPO" && cargo build $CARGO_PROFILE_FLAG -p nodespaced-sync --bin nodespaced)
+mkdir -p "$REPO/app/binaries"
+cp "$REPO/target/$PROFILE/nodespaced" "$REPO/app/binaries/nodespaced-$TRIPLE"
+chmod +x "$REPO/app/binaries/nodespaced-$TRIPLE"
+
+# The embedding model is not staged by this script (a release build stages it from the model
+# store). The bundler fails on core's `resources/models/**/*` entry when nothing matches it, and
+# the debug build's own drop of unstaged entries does not reach the bundler, so a local build
+# with no model stages one marker file. It is not a model: the app finds no model and the
+# bundle is for inspection only.
+MODELS="$REPO/app/resources/models"
+mkdir -p "$MODELS"
+if [ -z "$(find "$MODELS" -type f -print -quit)" ]; then
+  echo "no embedding model staged: this local build has none" > "$MODELS/NO-MODEL-STAGED.txt"
+fi
+
+step "the .app bundle ($PROFILE)"
+# The Tauri CLI comes from core's node_modules, so it is the version core's lock was built with.
+(cd "$REPO/app" && "$CORE/node_modules/.bin/tauri" build $TAURI_PROFILE_FLAG --bundles app)
+
+APP="$REPO/target/$PROFILE/bundle/macos/NodeSpace.app"
+echo
+echo "bundle: $APP"
+[ -d "$APP" ] && du -sh "$APP" && ls "$APP/Contents/MacOS"

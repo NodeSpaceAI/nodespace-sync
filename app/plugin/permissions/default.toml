@@ -1,0 +1,3 @@
+[default]
+description = "The permissions the NodeSpace Sync window needs: read the sync status, subscribe to its changes, sign out."
+permissions = ["allow-current-status", "allow-subscribe-status", "allow-sign-out"]

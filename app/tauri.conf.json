@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NodeSpace",
+  "version": "0.1.0",
+  "identifier": "com.nodespace.desktop",
+  "build": {
+    "beforeDevCommand": "bunx vite dev --port 1422",
+    "devUrl": "http://localhost:1422",
+    "beforeBuildCommand": "",
+    "frontendDist": "../.core/packages/desktop-app/build"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "title": "NodeSpace AI",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 600,
+        "resizable": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: https://asset.localhost data:; connect-src 'self' ipc: http://ipc.localhost; font-src 'self' data:; object-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "macOS": {
+      "minimumSystemVersion": "14.0",
+      "infoPlist": "Info.sync.plist"
+    },
+    "icon": [
+      "../.core/packages/desktop-app/src-tauri/icons/32x32.png",
+      "../.core/packages/desktop-app/src-tauri/icons/128x128.png",
+      "../.core/packages/desktop-app/src-tauri/icons/128x128@2x.png",
+      "../.core/packages/desktop-app/src-tauri/icons/icon.icns",
+      "../.core/packages/desktop-app/src-tauri/icons/icon.ico"
+    ],
+    "resources": [
+      "resources/models/**/*",
+      "resources/skill/**/*"
+    ],
+    "externalBin": [
+      "binaries/nodespaced",
+      "binaries/nodespace",
+      "binaries/nodespace-skill-installer"
+    ]
+  }
+}

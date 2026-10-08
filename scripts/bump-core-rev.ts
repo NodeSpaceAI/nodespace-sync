@@ -2,13 +2,20 @@
 /**
  * NodeSpace Sync — bump the pinned nodespace-core git revision.
  *
- * The sync crate depends on nodespace-core (and its sibling crates
- * nodespace-daemon / nodespace-agent / nodespace-nlp-engine) by an EXACT git
- * revision, pinned in five places across two manifests: Cargo.toml and
- * nodespaced-sync/Cargo.toml. Bumping them by hand is an error-prone find-and-
- * replace ritual — miss one line and the workspace silently builds two copies of
- * core at different revisions. This script advances all five pins atomically and
- * refreshes the (tracked) lockfile so the transitive graph is captured.
+ * The sync crates depend on nodespace-core (and its sibling crates
+ * nodespace-daemon / nodespace-agent / nodespace-nlp-engine / nodespace-app-lib /
+ * nodespace-app-build) by an EXACT git revision, pinned in seven places across three
+ * manifests: Cargo.toml, nodespaced-sync/Cargo.toml and app/Cargo.toml. Bumping them by
+ * hand is an error-prone find-and-replace ritual — miss one line and the workspace silently
+ * builds two copies of core at different revisions. This script advances all seven pins
+ * atomically and refreshes the (tracked) lockfile so the transitive graph is captured.
+ *
+ * The app needs two more steps that depend on a checkout of core AT THE NEW PIN (<repo>/.core;
+ * see scripts/build-sync-app.sh). When that checkout exists the script moves it to the new rev
+ * and runs them; when it does not, it prints them:
+ *   - align the Tauri-family and tonic versions in Cargo.lock to core's
+ *     (scripts/check-core-lock-alignment.ts --fix),
+ *   - regenerate app/tauri.conf.json and app/Info.sync.plist (scripts/gen-sync-tauri-conf.ts).
  *
  * Usage:
  *   bun run bump:core-rev                 # bump to the current tip of core's main
@@ -21,7 +28,7 @@
  */
 
 import { $ } from 'bun';
-import { readFileSync, writeFileSync, renameSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, renameSync } from 'fs';
 import { dirname, join } from 'path';
 
 const CORE_GIT = 'https://github.com/NodeSpaceAI/nodespace-core.git';
@@ -29,14 +36,16 @@ const REPO_ROOT = dirname(import.meta.dir);
 const MANIFESTS = [
   join(REPO_ROOT, 'Cargo.toml'),
   join(REPO_ROOT, 'nodespaced-sync', 'Cargo.toml'),
+  join(REPO_ROOT, 'app', 'Cargo.toml'),
 ];
+const CORE_CHECKOUT = join(REPO_ROOT, '.core');
 
 const args = process.argv.slice(2);
 
 if (args.includes('--help') || args.includes('-h')) {
   console.log(
     [
-      'Bump the pinned nodespace-core git revision across all five pins.',
+      'Bump the pinned nodespace-core git revision across all seven pins.',
       '',
       'Usage:',
       '  bun run bump:core-rev              bump to the current tip of core\'s main',
@@ -93,13 +102,33 @@ for (const manifest of MANIFESTS) {
 
 // Refresh the tracked lockfile so the transitive graph matches the new pins.
 console.log('Updating lockfile ...');
-await $`cargo update -p nodespace-core -p nodespace-daemon -p nodespace-agent -p nodespace-nlp-engine`.cwd(
+await $`cargo update -p nodespace-core -p nodespace-daemon -p nodespace-agent -p nodespace-nlp-engine -p nodespace-app-lib -p nodespace-app-build`.cwd(
   REPO_ROOT,
 );
+
+// The app's generated files and lock alignment need core at the new pin.
+const appSteps = [
+  'bun scripts/check-core-lock-alignment.ts --fix',
+  'bun scripts/gen-sync-tauri-conf.ts',
+];
+if (existsSync(join(CORE_CHECKOUT, '.git'))) {
+  console.log('Moving .core to the new pin ...');
+  await $`git -C ${CORE_CHECKOUT} fetch -q origin ${newRev}`;
+  await $`git -C ${CORE_CHECKOUT} checkout -q --detach ${newRev}`;
+  for (const step of appSteps) {
+    console.log(`+ ${step}`);
+    await $`bun ${step.split(' ').slice(1)}`.cwd(REPO_ROOT);
+  }
+} else {
+  console.log();
+  console.log('No core checkout at .core. To finish the app part of the bump, clone core there,');
+  console.log(`check out ${newRev}, and run:`);
+  for (const step of appSteps) console.log(`  ${step}`);
+}
 
 console.log();
 console.log('Bumped core pin:');
 console.log(`  ${oldRev} -> ${newRev}`);
 console.log(
-  "Review 'git diff', run 'cargo test', then commit the manifests and Cargo.lock.",
+  "Review 'git diff', run 'cargo test', then commit the manifests, Cargo.lock and the generated app files.",
 );
