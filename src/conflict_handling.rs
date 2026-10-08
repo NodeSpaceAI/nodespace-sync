@@ -298,6 +298,13 @@ impl ConflictHandling {
         } else if self.journal.record(&edit).is_err() {
             return Resolution::JournalFailed;
         }
+        let drop_group = format!("drop:{node_id}");
+        if action == LocalAction::DropLocal {
+            self.journal.protect(
+                &drop_group,
+                journaled.keys().cloned().chain([node_id.clone()]),
+            );
+        }
         let outcome = match action {
             LocalAction::ReplaceWithCloud => {
                 self.local.replace_with_cloud(&node_id, at_version).await
@@ -308,17 +315,13 @@ impl ConflictHandling {
                     .await
             }
         };
-        // A drop that did not complete (a node changed mid-delete, a failed delete,
-        // nothing there) may have deleted some of the journaled nodes already, so
-        // their records are the only copy until a retry finishes: keep them through
-        // journal rotation. A completed drop releases them.
-        if action == LocalAction::DropLocal {
-            if matches!(outcome, Ok(true)) {
-                self.journal.release(&node_id);
-            } else {
-                self.journal
-                    .protect(&node_id, journaled.keys().cloned().chain([node_id.clone()]));
-            }
+        // A drop that does not complete may have deleted some of the journaled
+        // nodes already, so their records are the only copy until a retry finishes.
+        // That protection must exist BEFORE the first delete (rotation can happen
+        // between two deletes), so it is taken above and only a completed drop lifts
+        // it.
+        if action == LocalAction::DropLocal && matches!(outcome, Ok(true)) {
+            self.journal.release(&drop_group);
         }
         match outcome {
             Ok(true) => {}
@@ -361,6 +364,9 @@ pub(crate) mod test_support {
         pub preview_calls: Mutex<usize>,
         /// What `drop_local` answers (a held drop answers `false`).
         pub drop_completes: AtomicBool,
+        /// A journal that `drop_local` writes unrelated records into before it
+        /// answers (rotation happening in the middle of a drop).
+        pub rotate_during_drop: Mutex<Option<Arc<ConflictJournal>>>,
         /// The journaled set each `drop_local` was handed.
         pub dropped_with: Mutex<Vec<Journaled>>,
     }
@@ -377,6 +383,7 @@ pub(crate) mod test_support {
                 never_settles: AtomicBool::new(false),
                 preview_calls: Mutex::new(0),
                 drop_completes: AtomicBool::new(true),
+                rotate_during_drop: Mutex::new(None),
                 dropped_with: Mutex::new(Vec::new()),
             })
         }
@@ -437,6 +444,15 @@ pub(crate) mod test_support {
             Box::pin(async move {
                 self.versions.lock().unwrap().push(at_version);
                 self.dropped_with.lock().unwrap().push(journaled.clone());
+                if let Some(j) = self.rotate_during_drop.lock().unwrap().clone() {
+                    for i in 0..5 {
+                        j.record(&SupersededEdit::new(
+                            format!("mid{i}"),
+                            crate::conflict_journal::ConflictCause::Occ,
+                        ))
+                        .unwrap();
+                    }
+                }
                 self.calls
                     .lock()
                     .unwrap()
@@ -824,5 +840,31 @@ mod tests {
         }
         let ids: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
         assert!(!ids.contains(&"c0".to_string()), "released: {ids:?}");
+    }
+
+    /// Journal rotation in the MIDDLE of a drop (between two deletes) must not drop
+    /// the records of nodes the drop has already deleted: the protection exists
+    /// before the first delete, not after the drop returns.
+    #[tokio::test]
+    async fn rotation_during_a_drop_does_not_evict_its_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            1,
+            crate::conflict_journal::notice_channel(),
+        ));
+        let local = test_support::FakeLocal::new(true);
+        *local.lost.lock().unwrap() = vec![lost("c0", "child text", 1)];
+        *local.rotate_during_drop.lock().unwrap() = Some(journal.clone());
+        let h = ConflictHandling::new(journal.clone(), local.clone());
+
+        h.resolve(
+            SupersededEdit::new("root", ConflictCause::Rls),
+            LocalAction::DropLocal,
+        )
+        .await;
+
+        let ids: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+        assert!(ids.contains(&"c0".to_string()), "{ids:?}");
     }
 }

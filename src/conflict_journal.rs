@@ -297,12 +297,16 @@ impl ConflictJournal {
 
     /// Keep the records of `node_ids` through rotation until [`Self::release`] of the
     /// same `group` (a held operation: some of these nodes are already deleted
-    /// locally, so the journal holds their only copy). Re-protecting a group
-    /// replaces its set.
+    /// locally, so the journal holds their only copy). Protecting a group again ADDS
+    /// to it: a retry enumerates only the nodes that are still there, so replacing
+    /// the set would unprotect the ones the first attempt already deleted. Only
+    /// `release` shrinks a group.
     pub fn protect(&self, group: &str, node_ids: impl IntoIterator<Item = String>) {
-        let ids: HashSet<String> = node_ids.into_iter().collect();
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
-        b.protected.retain(|(g, _)| g != group);
+        let mut ids: HashSet<String> = node_ids.into_iter().collect();
+        if let Some(pos) = b.protected.iter().position(|(g, _)| g == group) {
+            ids.extend(b.protected.remove(pos).1);
+        }
         b.protected.push((group.to_string(), ids));
         while b.protected.iter().map(|(_, i)| i.len()).sum::<usize>() > MAX_PROTECTED_IDS
             && b.protected.len() > 1
@@ -382,11 +386,11 @@ impl ConflictJournal {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut carried: Vec<String> = Vec::new();
         if std::fs::metadata(&self.path).is_ok_and(|m| m.len() >= self.max_bytes) {
             // The generation about to be replaced: say what goes, keep what an open
             // operation still needs.
             let mut total = 0usize;
+            let mut carried: Vec<String> = Vec::new();
             if let Ok(old) = std::fs::read_to_string(self.rotated_path()) {
                 let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
                 for l in old.lines().filter(|l| !l.trim().is_empty()) {
@@ -397,6 +401,19 @@ impl ConflictJournal {
                         }
                     }
                 }
+            }
+            // Carried records are made durable in the CURRENT file first; the rename
+            // below then moves them into `.1` together with it. Only after that is
+            // the old `.1` replaced, so a failed write here leaves it intact.
+            if !carried.is_empty() {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?;
+                for l in &carried {
+                    f.write_all(format!("{l}\n").as_bytes())?;
+                }
+                flush_to_disk(&f)?;
             }
             let dropped = total - carried.len();
             if dropped > 0 {
@@ -417,11 +434,6 @@ impl ConflictJournal {
             .create(true)
             .append(true)
             .open(&self.path)?;
-        // Records an open held operation still needs go first into the new
-        // generation (one write per record, flushed with the rest below).
-        for l in &carried {
-            file.write_all(format!("{l}\n").as_bytes())?;
-        }
         // One write per record so a crash cannot leave half a line followed by a
         // good one.
         file.write_all(format!("{line}\n").as_bytes())?;
@@ -738,5 +750,47 @@ mod tests {
         let b = j.book.lock().unwrap();
         assert!(!b.is_protected("o0"), "the oldest group was released");
         assert!(b.is_protected("n0"));
+    }
+
+    /// Protecting a group again ADDS to it: a retry only knows the nodes still
+    /// there, and must not unprotect the ones the first attempt already deleted.
+    #[test]
+    fn protecting_a_group_again_keeps_the_earlier_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record(&edit("deleted-by-attempt-1", ConflictCause::Rls))
+            .unwrap();
+        j.protect("op", ["deleted-by-attempt-1".to_string()]);
+        j.protect("op", ["still-there".to_string()]);
+        for i in 0..5 {
+            j.record(&edit(&format!("other{i}"), ConflictCause::Occ))
+                .unwrap();
+        }
+        let ids: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
+        assert!(ids.contains(&"deleted-by-attempt-1".to_string()), "{ids:?}");
+    }
+
+    /// A carry that cannot be written must leave the old generation untouched (the
+    /// protected records are the only copy): the append fails instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_carry_keeps_the_old_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record(&edit("held", ConflictCause::Rls)).unwrap();
+        j.record(&edit("x", ConflictCause::Occ)).unwrap(); // held now in .1
+        j.protect("op", ["held".to_string()]);
+        let cur = dir.path().join("j.jsonl");
+        std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Root may write regardless of mode; only assert where the mode is enforced.
+        if std::fs::OpenOptions::new().append(true).open(&cur).is_ok() {
+            return;
+        }
+        assert!(j.record(&edit("y", ConflictCause::Occ)).is_err());
+        let old = std::fs::read_to_string(j.rotated_path()).unwrap();
+        assert!(old.contains("held"), "the old generation is intact");
+        std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

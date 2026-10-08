@@ -391,13 +391,13 @@ where
     None
 }
 
-/// A tombstone cascade that did not complete after journaling may have deleted some
-/// of the journaled nodes (they were removed one by one), so their records are the
-/// only copy until a retry finishes: keep them through journal rotation.
+/// A tombstone cascade removes the journaled nodes one by one, so once it starts the
+/// journal holds their only copy until it completes: keep them through journal
+/// rotation. Taken BEFORE the first delete; [`release_tombstone`] lifts it.
 fn protect_held_tombstone(root_id: &str, journaled: &Journaled) {
     if let Some(j) = current_journal() {
         j.protect(
-            root_id,
+            &format!("tombstone:{root_id}"),
             journaled.keys().cloned().chain([root_id.to_string()]),
         );
     }
@@ -406,7 +406,7 @@ fn protect_held_tombstone(root_id: &str, journaled: &Journaled) {
 /// The tombstone completed: its records may rotate out like any other.
 fn release_tombstone(root_id: &str) {
     if let Some(j) = current_journal() {
-        j.release(root_id);
+        j.release(&format!("tombstone:{root_id}"));
     }
 }
 
@@ -763,6 +763,7 @@ pub async fn apply_change(
                         error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
                         return Err(());
                     };
+                    protect_held_tombstone(&node.id, &journaled);
                     // Delete node by node, re-checking each against the journal right
                     // before it goes: a cascade would also remove a descendant edited
                     // after the last verification (the access-gate round trip alone
@@ -777,7 +778,6 @@ pub async fn apply_change(
                     .await
                         != super::reconnect::JournaledDrop::Dropped
                     {
-                        protect_held_tombstone(&node.id, &journaled);
                         error!(node_id = %node.id, "apply: tombstone not applied — the subtree changed or a delete failed; retried on the next replay");
                         return Err(());
                     }
@@ -2374,10 +2374,10 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         };
+        protect_held_tombstone(&id, &journaled);
         if super::reconnect::drop_journaled_subtree(ns, &id, &journaled, Some(version), false).await
             != super::reconnect::JournaledDrop::Dropped
         {
-            protect_held_tombstone(&id, &journaled);
             error!(node_id = %id, "batched apply: tombstone not applied — the subtree changed or a delete failed");
             halted = true;
             break;
