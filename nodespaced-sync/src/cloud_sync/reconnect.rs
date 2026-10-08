@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use nodespace_core::NodeService;
+use nodespace_sync::chat_policy::ChatGate;
 use nodespace_sync::pull::membership::{
     diff_membership, diff_membership_with_access, fetch_accessible_collections,
     fetch_my_collections, fetch_reachable_node_ids, is_suspicious_wholesale_loss,
@@ -319,8 +320,11 @@ pub async fn run_reconnect_replay(
             // Persistent, not a throwaway `EdgeCache::default()` — a has_child
             // edge id learned by an earlier replay/session still resolves a
             // later `RelDeleteById`.
-            let order_cache: OrderCache =
-                Arc::new(Mutex::new(EdgeCache::persistent(sync_state).await));
+            let order_cache: OrderCache = Arc::new(Mutex::new(
+                EdgeCache::persistent(sync_state)
+                    .await
+                    .with_chat_gate(chat_gate_for(ns, sync_state).await),
+            ));
             let n = applies.len();
             let mut applied_count = 0usize;
             // Apply in pages — one `bulk_create`/`bulk_update` transaction per page,
@@ -827,8 +831,11 @@ pub async fn reconcile_membership(
                 let mut skipped_deletes = 0usize;
                 let pending_edges = Arc::new(Mutex::new(Vec::new()));
                 // Persistent — see the analogous seeding in `run_reconnect_replay`.
-                let order_cache: OrderCache =
-                    Arc::new(Mutex::new(EdgeCache::persistent(sync_state).await));
+                let order_cache: OrderCache = Arc::new(Mutex::new(
+                    EdgeCache::persistent(sync_state)
+                        .await
+                        .with_chat_gate(chat_gate_for(ns, sync_state).await),
+                ));
                 // Coalesce the gained-collection catch-up into one render burst.
                 let gained_batch = ns.begin_batch_emit();
                 for change in &applies {
@@ -955,6 +962,16 @@ pub async fn reconcile_membership(
     ReconcileWitness { cycle }
 }
 
+/// The AI-chat gate of the database `ns` serves, over its Sync state's setting. Each
+/// replay builds its own: the setting is shared through the state, the ids a replay
+/// has seen to be chats are not.
+async fn chat_gate_for(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> ChatGate {
+    ChatGate::new(sync_state.lock().await.chat_sync_setting(), ns.clone())
+}
+
 /// Delete a collection's local content: its `has_child` descendants (leaves first)
 /// then the collection node itself. A no-op for any id not present locally, so a
 /// collection that was never synced is harmless to "drop".
@@ -977,6 +994,12 @@ pub async fn reconcile_membership(
 /// the tenant answers exactly the refusal that access loss predicts — and this cleanup
 /// could never complete.
 pub(super) async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
+    // A local AI chat filed under the collection leaves it first: the wipe removes what
+    // came from the workspace, and a chat exists only on this device (ADR-085 §3).
+    if !super::apply::move_chats_to_root(ns, collection_id).await {
+        warn!(collection = %collection_id, "membership reconcile: an AI chat could not be moved out of the lost collection — keeping its subtree");
+        return false;
+    }
     let order = subtree_delete_order(ns, collection_id).await;
     let mut dropped = 0usize;
     let mut all_ok = true;
@@ -1209,6 +1232,73 @@ mod tests {
             gate_declined: Default::default(),
         };
         assert!(markable_nodes(&page, &halted_immediately).is_empty());
+    }
+
+    /// A lost collection's wipe removes what came from the workspace and never a
+    /// local-only AI chat: a chat filed inside the collection is moved to the root
+    /// first, its message with it (ADR-085 §3).
+    #[tokio::test]
+    async fn drop_collection_subtree_keeps_a_chat_filed_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let place = |id: &str, ty: &str, parent: Option<&str>| nodespace_core::CreateNodeParams {
+            id: Some(id.to_string()),
+            node_type: ty.to_string(),
+            content: "x".to_string(),
+            parent_id: parent.map(str::to_string),
+            position: nodespace_core::InsertPositionOwned::End,
+            properties: if ty == "ai-chat-native" {
+                serde_json::json!({ "agent": "nodespace" })
+            } else {
+                serde_json::json!({})
+            },
+            lifecycle_status: None,
+        };
+        let coll = "00000000-0000-4000-8000-000000c0001f";
+        let note = "00000000-0000-4000-8000-000000c00020";
+        let chat = "00000000-0000-4000-8000-000000c00021";
+        let msg = "00000000-0000-4000-8000-000000c00022";
+        ns.create_node_with_parent(place(coll, "text", None))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(place(note, "text", Some(coll)))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(place(chat, "ai-chat-native", Some(coll)))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(place(msg, "ai-chat-message", Some(chat)))
+            .await
+            .unwrap();
+
+        assert!(drop_collection_subtree(&ns, coll).await);
+
+        assert!(ns.get_node(coll).await.unwrap().is_none());
+        assert!(
+            ns.get_node(note).await.unwrap().is_none(),
+            "workspace content is dropped"
+        );
+        assert!(
+            ns.get_node(chat).await.unwrap().is_some(),
+            "the local-only chat stays"
+        );
+        assert!(
+            ns.get_node(msg).await.unwrap().is_some(),
+            "with its message"
+        );
+        assert!(ns.get_parent(chat).await.unwrap().is_none(), "as a root");
     }
 
     /// The lost-collection drop removes the collection's whole `has_child` subtree

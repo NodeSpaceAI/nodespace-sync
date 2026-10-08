@@ -12,6 +12,7 @@ use anyhow::anyhow;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
+use nodespace_sync::chat_policy::{ChatGate, Subject};
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
 };
@@ -357,6 +358,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // configured on this service in `spawn_orchestrator`.
         let domain_events = node_service.subscribe_to_events_excluding_origin();
         let fetch = build_fetch(node_service.clone(), config.collection.clone());
+        // The AI-chat gate of this database (ADR-085): off until the person turns chat
+        // sync on, and read from the Sync-owned state, never from core. Every request the
+        // push paths send and every change the pull paths apply passes it.
+        let chat_gate = ChatGate::new(
+            handles.sync_state.lock().await.chat_sync_setting(),
+            node_service.clone(),
+        );
         // The pre-connect window is a pull gap like any other, so open one before the
         // sync service exists.
         //
@@ -392,7 +400,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Persistent — not `EdgeCache::default()` — so a has_child edge id
         // learned in a PRIOR process still resolves a `RelDeleteById` after a
         // daemon restart.
-        let order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&handles.sync_state).await));
+        let order_cache = Arc::new(Mutex::new(
+            EdgeCache::persistent(&handles.sync_state)
+                .await
+                .with_chat_gate(chat_gate.clone()),
+        ));
         let apply = DaemonApply {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
@@ -502,6 +514,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             sync_state: Some(handles.sync_state.clone()),
             conflicts: Some(conflicts.clone()),
             rls_rejection: Some(rls_rejection.clone()),
+            chat_gate: chat_gate.clone(),
         });
 
         // Tracks whether the background startup catch-up (below) has finished. The
@@ -829,7 +842,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     config.schema.clone(),
                 ),
                 echo.clone(),
-            );
+            )
+            .with_chat_gate(chat_gate.clone());
             let sweep_ctx = PushSweepContext {
                 writer,
                 node_service: node_service.clone(),
@@ -841,6 +855,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 swept_memberships: Default::default(),
                 settled_at_local_version: Default::default(),
                 conflicts: Some(conflicts.clone()),
+                chat_gate: chat_gate.clone(),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -1080,6 +1095,10 @@ struct PushSweepContext {
     /// Journal + local resolver for a node the database refuses to INSERT (RLS).
     /// `None` (tests) keeps the old leave-it-unsynced behaviour.
     conflicts: Option<ConflictHandling>,
+    /// The AI-chat gate the sweeps filter their candidates with (ADR-085 §3). It is the
+    /// same gate the writer holds in production; the writer refuses a chat regardless,
+    /// and this keeps a chat out of the retry and bookkeeping before it gets there.
+    chat_gate: ChatGate,
 }
 
 /// What the sweep decided about a node the cloud already held.
@@ -1258,6 +1277,7 @@ impl PushSweepContext {
         let built_in = super::bind::built_in_node_ids(&self.node_service, &all).await?;
         let mut local_versions: HashMap<String, u64> = HashMap::new();
         let mut by_id: HashMap<String, nodespace_core::Node> = HashMap::new();
+        let gate = &self.chat_gate;
         for n in all {
             if !super::bind::is_pushable(&n.id, seed.as_deref()) || built_in.contains(&n.id) {
                 continue;
@@ -1271,6 +1291,20 @@ impl PushSweepContext {
             .lock()
             .await
             .find_unsynced_nodes(&local_versions);
+        // Hold back AI chats and whatever sits under one (ADR-085 §3), judged for the
+        // unsynced candidates only so the ancestry walk is not repeated for the whole
+        // snapshot. The writer refuses these too; filtering here keeps them out of the
+        // retry, poison and conflict bookkeeping.
+        if !gate.allows_chats() {
+            let mut permitted = Vec::with_capacity(unsynced.len());
+            for id in unsynced {
+                match by_id.get(&id) {
+                    Some(node) if !gate.permits_node(node).await => {}
+                    _ => permitted.push(id),
+                }
+            }
+            unsynced = permitted;
+        }
         // Drop ids already known to be permanently rejected this session so the
         // sweep converges instead of re-pushing the same ~10k rejected nodes on
         // every reconnect (which starves foreground writes on the shared DB
@@ -2014,7 +2048,7 @@ impl PushSweepContext {
             .map_err(|e| anyhow!(e.to_string()))?;
 
         // Keep only edges not yet swept this session, with cloud-holdable endpoints.
-        let to_push: Vec<(String, String)> = {
+        let candidates: Vec<(String, String)> = {
             let swept = self.swept_memberships.lock().await;
             edges
                 .into_iter()
@@ -2025,6 +2059,21 @@ impl PushSweepContext {
                 })
                 .collect()
         };
+        // A membership edge of an AI chat (or of something under one) stays on the
+        // device while chat sync is off (ADR-085 §3): its existence would leak the chat's.
+        let mut to_push: Vec<(String, String)> = Vec::with_capacity(candidates.len());
+        for (member, collection) in candidates {
+            if self
+                .chat_gate
+                .permits(Subject::Edge {
+                    from: &member,
+                    to: &collection,
+                })
+                .await
+            {
+                to_push.push((member, collection));
+            }
+        }
         if to_push.is_empty() {
             return Ok(());
         }
@@ -2567,6 +2616,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            chat_gate: ChatGate::by_type_only(),
         };
         let cancel = CancellationToken::new();
 
@@ -2801,6 +2851,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            chat_gate: ChatGate::by_type_only(),
         };
         (ctx, sync_state)
     }
@@ -3182,6 +3233,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            chat_gate: ChatGate::by_type_only(),
         };
 
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
@@ -5009,6 +5061,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            chat_gate: ChatGate::by_type_only(),
         };
         let cancel = CancellationToken::new();
 
@@ -5038,6 +5091,305 @@ mod tests {
             connected.load(Ordering::SeqCst),
             "once opted in, the membership sweep pushes the secondary membership"
         );
+    }
+
+    // ── AI chats in the sweeps (ADR-085 §3) ───────────────────────────────────────
+
+    const CHAT_ID: &str = "cccccccc-0000-0000-0000-000000000001";
+    const CHAT_MSG: &str = "cccccccc-0000-0000-0000-000000000002";
+    const CHAT_NOTE: &str = "cccccccc-0000-0000-0000-000000000003";
+    const ORDINARY_PAGE: &str = "bbbbbbbb-0000-0000-0000-000000000001";
+    const ORDINARY_NOTE: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+
+    /// A local store with sync opted in, an ordinary page holding a note, and a native
+    /// chat (filed under the page) holding a message and a note.
+    async fn local_graph_with_a_chat(dir: &std::path::Path) -> Arc<NodeService> {
+        use nodespace_core::{CreateNodeParams, InsertPositionOwned, SqliteStore};
+
+        let mut store = Arc::new(
+            SqliteStore::new(dir.join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        for (id, ty, content, parent) in [
+            (ORDINARY_PAGE, "text", "A page", None),
+            (
+                ORDINARY_NOTE,
+                "text",
+                "an ordinary note",
+                Some(ORDINARY_PAGE),
+            ),
+            (
+                CHAT_ID,
+                "ai-chat-native",
+                "Private plans",
+                Some(ORDINARY_PAGE),
+            ),
+            (
+                CHAT_MSG,
+                "ai-chat-message",
+                "a private message",
+                Some(CHAT_ID),
+            ),
+            (CHAT_NOTE, "text", "filed under the chat", Some(CHAT_ID)),
+        ] {
+            ns.create_node_with_parent(CreateNodeParams {
+                id: Some(id.to_string()),
+                node_type: ty.to_string(),
+                content: content.to_string(),
+                parent_id: parent.map(str::to_string),
+                position: InsertPositionOwned::End,
+                properties: if ty == "ai-chat-native" {
+                    serde_json::json!({ "agent": "nodespace" })
+                } else {
+                    serde_json::json!({})
+                },
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        }
+        ns
+    }
+
+    fn accepting_cloud() -> Arc<CloudScript> {
+        Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (201, String::new())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        })
+    }
+
+    fn mentions_a_chat(requests: &[SeenRequest]) -> Vec<String> {
+        requests
+            .iter()
+            .filter(|(_, path, body)| {
+                [
+                    CHAT_ID,
+                    CHAT_MSG,
+                    CHAT_NOTE,
+                    "Private plans",
+                    "private message",
+                ]
+                .iter()
+                .any(|needle| path.contains(needle) || body.contains(needle))
+            })
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect()
+    }
+
+    /// A gate over a fresh setting cell for `ns`, switched on or left off.
+    fn gate_for(ns: &Arc<NodeService>, on: bool) -> ChatGate {
+        let setting = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(on));
+        ChatGate::new(setting, ns.clone())
+    }
+
+    /// Run the connect-heal sweep over the chat graph with the sweep's own gate and the
+    /// writer's gate set independently, so each layer can be shown to hold alone.
+    async fn sweep_with_gates(
+        sweep_gate_on: bool,
+        writer_gate_on: bool,
+    ) -> (Vec<SeenRequest>, Arc<Mutex<SyncStateManager>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = local_graph_with_a_chat(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(accepting_cloud()).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.writer = ctx
+            .writer
+            .clone()
+            .with_chat_gate(gate_for(&ns, writer_gate_on));
+        ctx.chat_gate = gate_for(&ns, sweep_gate_on);
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        // The temp dir (and the store in it) must outlive the sweep, not the asserts.
+        drop(dir);
+        (requests, sync_state)
+    }
+
+    /// The connect-heal sweep (the first-sync path: every node is unsynced) sends the
+    /// ordinary graph and not one request that names a chat, its message, a note filed
+    /// under it, or an edge touching any of them.
+    #[tokio::test]
+    async fn the_sweep_never_sends_a_chat_or_anything_under_it() {
+        let (requests, sync_state) = sweep_with_gates(false, false).await;
+        assert_eq!(
+            mentions_a_chat(&requests),
+            Vec::<String>::new(),
+            "nothing about a chat reaches the cloud"
+        );
+        assert!(
+            requests.iter().any(|(_, _, b)| b.contains(ORDINARY_NOTE)),
+            "the ordinary graph is still swept: {requests:?}"
+        );
+        let st = sync_state.lock().await;
+        for held_back in [CHAT_ID, CHAT_NOTE] {
+            assert!(
+                st.get_node_state(held_back).is_none(),
+                "{held_back} is never marked synced"
+            );
+        }
+    }
+
+    /// Each layer holds on its own. The sweep's candidate filter owns the node inserts:
+    /// with a permissive writer no chat is offered for insert. The writer's gate owns
+    /// every request: with a permissive sweep filter nothing about a chat is sent at
+    /// all. (The has_child edge pass filters with the writer's gate, which is the
+    /// permissive one in the first case, so edges are asserted in the second only.)
+    /// Only removing both would leak.
+    #[tokio::test]
+    async fn the_sweeps_filter_and_the_writers_gate_each_hold_alone() {
+        let inserts = |requests: &[SeenRequest]| -> Vec<SeenRequest> {
+            requests
+                .iter()
+                .filter(|(_, p, _)| p.starts_with("/rest/v1/rpc/insert_node_with_member_of"))
+                .cloned()
+                .collect()
+        };
+
+        let (requests, _state) = sweep_with_gates(false, true).await;
+        assert_eq!(
+            mentions_a_chat(&inserts(&requests)),
+            Vec::<String>::new(),
+            "the sweep's filter alone keeps every chat node out of the inserts"
+        );
+        assert!(
+            requests.iter().any(|(_, _, b)| b.contains(ORDINARY_NOTE)),
+            "the ordinary graph is still swept"
+        );
+
+        let (requests, _state) = sweep_with_gates(true, false).await;
+        assert_eq!(
+            mentions_a_chat(&requests),
+            Vec::<String>::new(),
+            "the writer's gate alone keeps the chat off the wire"
+        );
+        assert!(
+            requests.iter().any(|(_, _, b)| b.contains(ORDINARY_NOTE)),
+            "the ordinary graph is still swept"
+        );
+
+        // With both open the chat does go (so the assertions above are not vacuous).
+        let (requests, _state) = sweep_with_gates(true, true).await;
+        assert!(
+            requests.iter().any(|(_, _, b)| b.contains(CHAT_ID)),
+            "both layers open: the chat is swept: {requests:?}"
+        );
+    }
+
+    /// The stored setting, not a test knob, is what turns chat sync on: the database's
+    /// state cell drives the gate the sweep reads.
+    #[tokio::test]
+    async fn the_sweep_sends_a_chat_once_the_stored_setting_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = local_graph_with_a_chat(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(accepting_cloud()).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let gate = ChatGate::new(sync_state.lock().await.chat_sync_setting(), ns.clone());
+        ctx.writer = ctx.writer.clone().with_chat_gate(gate.clone());
+        ctx.chat_gate = gate;
+        sync_state.lock().await.set_sync_ai_chats(true);
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(_, _, b)| b.contains(CHAT_ID)),
+            "the chat is swept when the person turned chat sync on: {requests:?}"
+        );
+    }
+
+    /// A secondary collection membership of a chat is not swept: its existence would
+    /// leak the chat's. The same membership of an ordinary note is. Each layer alone.
+    #[tokio::test]
+    async fn the_membership_sweep_skips_a_chats_memberships() {
+        for (sweep_on, writer_on) in [(false, false), (false, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = local_graph_with_a_chat(dir.path()).await;
+            // Two plain collections stand in (the store does not type-check the target).
+            let coll_a = ns
+                .create_node(nodespace_core::Node::new(
+                    "text".into(),
+                    "A".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            let coll_b = ns
+                .create_node(nodespace_core::Node::new(
+                    "text".into(),
+                    "B".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            // Membership is for roots only: a root chat and a root note.
+            let root_chat = "cccccccc-0000-0000-0000-0000000000a1";
+            let root_note = "bbbbbbbb-0000-0000-0000-0000000000a2";
+            ns.create_node(nodespace_core::Node::new_with_id(
+                root_chat.into(),
+                "ai-chat-native".into(),
+                "Root chat".into(),
+                serde_json::json!({ "agent": "nodespace" }),
+            ))
+            .await
+            .unwrap();
+            ns.create_node(nodespace_core::Node::new_with_id(
+                root_note.into(),
+                "text".into(),
+                "Root note".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            for member in [root_chat, root_note] {
+                for coll in [&coll_a, &coll_b] {
+                    ns.store()
+                        .add_to_collection(member, coll, &serde_json::json!({}))
+                        .await
+                        .unwrap();
+                }
+            }
+            let (base, seen) = spawn_scripted_cloud(accepting_cloud()).await;
+            let (mut ctx, _sync_state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            ctx.writer = ctx.writer.clone().with_chat_gate(gate_for(&ns, writer_on));
+            ctx.chat_gate = gate_for(&ns, sweep_on);
+
+            ctx.push_unsynced_memberships_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+
+            let requests = seen.lock().unwrap().clone();
+            assert!(
+                requests
+                    .iter()
+                    .all(|(_, p, b)| !p.contains(root_chat) && !b.contains(root_chat)),
+                "sweep gate on={sweep_on}, writer gate on={writer_on}: no membership edge of a chat is sent: {requests:?}"
+            );
+            assert!(
+                requests.iter().any(|(_, _, b)| b.contains(root_note)),
+                "an ordinary note's membership is still swept: {requests:?}"
+            );
+        }
     }
 
     /// Enable-sync kick: opting into sync on an already-live connection (the
@@ -5091,6 +5443,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            chat_gate: ChatGate::by_type_only(),
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());

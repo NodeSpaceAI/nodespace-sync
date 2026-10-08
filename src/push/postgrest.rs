@@ -34,6 +34,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tracing::{debug, warn};
 
+use crate::chat_policy::{ChatGate, Subject};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 
 /// SQLSTATE PostgreSQL raises when an INSERT violates an RLS `WITH CHECK` policy.
@@ -409,7 +410,31 @@ pub struct PostgrestWriter {
     http: reqwest::Client,
     config: PostgrestConfig,
     echo: Arc<EchoGuard>,
+    /// The AI-chat policy every request passes before it is sent (ADR-085 §3). A
+    /// writer starts with a gate that judges by node type alone; the daemon attaches
+    /// the database's own gate with [`Self::with_chat_gate`].
+    chat_gate: ChatGate,
 }
+
+/// A request was not sent because it names an AI chat (or something under one) while
+/// chat sync is off. Carries the id only, never content. Callers filter chats out
+/// before they reach the writer; this error is the backstop that holds when one did not.
+#[derive(Debug)]
+pub struct ChatWithheld {
+    pub id: String,
+}
+
+impl std::fmt::Display for ChatWithheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "request withheld: {} is an AI chat or under one, and chat sync is off",
+            self.id
+        )
+    }
+}
+
+impl std::error::Error for ChatWithheld {}
 
 impl PostgrestWriter {
     pub fn new(config: PostgrestConfig, echo: Arc<EchoGuard>) -> Self {
@@ -418,7 +443,52 @@ impl PostgrestWriter {
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("reqwest client builds with rustls (compile-time backend)");
-        Self { http, config, echo }
+        Self {
+            http,
+            config,
+            echo,
+            chat_gate: ChatGate::by_type_only(),
+        }
+    }
+
+    /// Attach the database's chat gate (its setting and local store). Every
+    /// production writer is built with one.
+    pub fn with_chat_gate(mut self, gate: ChatGate) -> Self {
+        self.chat_gate = gate;
+        self
+    }
+
+    /// The gate this writer consults, for the callers that filter before they write.
+    pub fn chat_gate(&self) -> &ChatGate {
+        &self.chat_gate
+    }
+
+    /// Refuse a request that names a chat. `what` is the id reported in the error.
+    async fn permit(&self, subject: Subject<'_>, what: &str) -> Result<()> {
+        if self.chat_gate.permits(subject).await {
+            Ok(())
+        } else {
+            Err(anyhow::Error::new(ChatWithheld {
+                id: what.to_string(),
+            }))
+        }
+    }
+
+    /// Gate for a request carrying a node row (its `id` and `node_type`).
+    async fn permit_node_row(&self, row: &Value) -> Result<()> {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+        let node_type = row.get("node_type").and_then(Value::as_str);
+        self.permit(Subject::Node { id, node_type }, id).await
+    }
+
+    /// Gate for a request that names one id.
+    async fn permit_id(&self, id: &str) -> Result<()> {
+        self.permit(Subject::Id(id), id).await
+    }
+
+    /// Gate for a request that names an edge by its endpoints.
+    async fn permit_edge(&self, from: &str, to: &str) -> Result<()> {
+        self.permit(Subject::Edge { from, to }, from).await
     }
 
     fn auth(&self, req: reqwest::RequestBuilder, jwt: &str) -> reqwest::RequestBuilder {
@@ -435,6 +505,7 @@ impl PostgrestWriter {
     /// pull stream as a foreign change, so we refuse it rather than risk that.
     pub async fn insert_node(&self, jwt: &str, node: &Value, version: i64) -> Result<WriteOutcome> {
         let id = require_id(node)?;
+        self.permit_node_row(node).await?;
         let resp = self
             .auth(
                 self.http.post(table_url(&self.config.base_url, "nodes")),
@@ -470,6 +541,14 @@ impl PostgrestWriter {
         expected_version: i64,
         new_version: i64,
     ) -> Result<WriteOutcome> {
+        self.permit(
+            Subject::Node {
+                id,
+                node_type: patch.get("node_type").and_then(Value::as_str),
+            },
+            id,
+        )
+        .await?;
         let mut body_obj = patch.clone();
         if let Some(map) = body_obj.as_object_mut() {
             map.insert("version".to_string(), serde_json::json!(new_version));
@@ -506,6 +585,7 @@ impl PostgrestWriter {
     /// as a cloud write would be indistinguishable from the content write already
     /// recorded at that version (see `EchoGuard::record_cloud_delete`).
     pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
+        self.permit_id(id).await?;
         // Delete-wins via SOFT delete (ADR-042): set the tombstone instead
         // of removing the row, so the delete replicates through Realtime AND the
         // upsert-only reconnect catch-up (a hard DELETE is invisible to a
@@ -559,6 +639,7 @@ impl PostgrestWriter {
     ) -> Result<InsertNodeOutcome> {
         let collection_id = super::landing_collection(Some(collection_id));
         let id = require_id(node)?;
+        self.permit_node_row(node).await?;
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
         let (mut status, mut body) = self.call_insert_node_with_member_of(jwt, &args).await?;
         if is_fk_violation(status, &body) && fk_violation_names_collection(&body, collection_id) {
@@ -778,6 +859,7 @@ impl PostgrestWriter {
         collection_id: &str,
         permission: Option<MemberPermission>,
     ) -> Result<WriteOutcome> {
+        self.permit_edge(node_id, collection_id).await?;
         let id = uuid::Uuid::new_v5(
             &MEMBER_OF_ID_NAMESPACE,
             format!("{collection_id}:{node_id}:member_of").as_bytes(),
@@ -807,6 +889,15 @@ impl PostgrestWriter {
     /// `merge-duplicates` turns the conflict into an UPDATE so the new order
     /// lands. INSERT of a brand-new edge is unaffected.
     pub async fn insert_relationship(&self, jwt: &str, edge: &Value) -> Result<WriteOutcome> {
+        self.permit_edge(
+            edge.get("in_node")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            edge.get("out_node")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .await?;
         self.post_relationship(jwt, edge, "return=minimal, resolution=merge-duplicates")
             .await
     }
@@ -837,8 +928,17 @@ impl PostgrestWriter {
         classify_edge_insert(status, &body)
     }
 
-    /// DELETE a relationship edge by id. Zero affected rows → `NotApplied`.
-    pub async fn delete_relationship(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
+    /// DELETE a relationship edge by id. Zero affected rows → `NotApplied`. The
+    /// endpoints are named so the chat gate can judge the edge: the id alone is a
+    /// one-way hash of them.
+    pub async fn delete_relationship(
+        &self,
+        jwt: &str,
+        id: &str,
+        in_node: &str,
+        out_node: &str,
+    ) -> Result<WriteOutcome> {
+        self.permit_edge(in_node, out_node).await?;
         let resp = self
             .auth(
                 self.http
@@ -889,8 +989,11 @@ impl PostgrestWriter {
         &self,
         jwt: &str,
         id: &str,
+        in_node: &str,
+        out_node: &str,
         expected_sync_seq: i64,
     ) -> Result<WriteOutcome> {
+        self.permit_edge(in_node, out_node).await?;
         let resp = self
             .auth(
                 self.http
@@ -960,6 +1063,7 @@ impl PostgrestWriter {
     /// reads the newer edge rather than an arbitrary one — the caller sees the
     /// edge most likely to still be correct, not a coin flip between the two.
     pub async fn probe_node(&self, jwt: &str, id: &str) -> Result<Option<CloudNodeProbe>> {
+        self.permit_id(id).await?;
         let resp = self
             .auth(
                 self.http.get(table_url(&self.config.base_url, "nodes")),
@@ -1017,6 +1121,7 @@ impl PostgrestWriter {
     /// [`PostgrestWriter::delete_relationship_if_sync_seq`] against a peer
     /// re-affirming it in the window between this read and that write.
     pub async fn parent_edges(&self, jwt: &str, child_id: &str) -> Result<Vec<ParentEdge>> {
+        self.permit_id(child_id).await?;
         let resp = self
             .auth(
                 self.http
@@ -1049,6 +1154,11 @@ impl PostgrestWriter {
     /// a dropped node (a plain `count(*)` would). Queries in batches (PostgREST
     /// `id=in.(…)` + `select=count`) to bound URL length.
     pub async fn count_present(&self, jwt: &str, ids: &[String]) -> Result<usize> {
+        // The caller passes the ids it migrated, so a chat is not in the list; a
+        // list that does name one is refused whole rather than partly asked about.
+        for id in ids {
+            self.permit_id(id).await?;
+        }
         const BATCH: usize = 100;
         let mut found = 0usize;
         for chunk in ids.chunks(BATCH) {
@@ -2254,5 +2364,186 @@ mod tests {
         // Delete as owner → Applied.
         let o = writer.delete_node(&owner, &id).await.unwrap();
         assert!(matches!(o, WriteOutcome::Applied { .. }), "delete: {o:?}");
+    }
+
+    // ── The AI-chat gate (ADR-085 §3) ─────────────────────────────────────────────
+
+    /// A writer over a recording stand-in cloud and the requests it will have seen.
+    async fn recording_writer(
+        gate: ChatGate,
+    ) -> (
+        PostgrestWriter,
+        Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_chat_gate(gate);
+        (writer, requests)
+    }
+
+    fn chat_row() -> Value {
+        json!({ "id": "chat-1", "node_type": "ai-chat-native", "content": "Private", "version": 1 })
+    }
+
+    fn is_withheld(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<ChatWithheld>().is_some()
+    }
+
+    /// EVERY writer method that names a chat refuses before a request is made: the
+    /// writer is the one place all push paths pass, so a path added later cannot skip
+    /// the policy. Each method, one by one, against a stand-in cloud that records.
+    #[tokio::test]
+    async fn every_writer_method_refuses_a_chat_before_any_request() {
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let chat = chat_row();
+        let msg =
+            json!({ "id": "msg-1", "node_type": "ai-chat-message", "content": "hi", "version": 1 });
+
+        let e = writer.insert_node("jwt", &chat, 1).await.unwrap_err();
+        assert!(is_withheld(&e), "insert_node: {e:#}");
+        let e = writer
+            .update_node("jwt", "chat-1", &chat, 1, 2)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "update_node: {e:#}");
+        let e = writer
+            .insert_node_with_member_of("jwt", &chat, "c-1", 1)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "insert_node_with_member_of: {e:#}");
+        let e = writer
+            .insert_node_with_member_of("jwt", &msg, "c-1", 1)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "a message: {e:#}");
+        let e = writer.delete_node("jwt", "chat-1").await.unwrap_err();
+        assert!(is_withheld(&e), "delete_node: {e:#}");
+        let e = writer
+            .ensure_member_of("jwt", "chat-1", "c-1", None)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "ensure_member_of: {e:#}");
+        let edge = json!({ "id": "e", "in_node": "page-1", "out_node": "chat-1", "relationship_type": "has_child", "properties": {} });
+        let e = writer.insert_relationship("jwt", &edge).await.unwrap_err();
+        assert!(is_withheld(&e), "insert_relationship: {e:#}");
+        let e = writer
+            .delete_relationship("jwt", "e", "page-1", "chat-1")
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "delete_relationship: {e:#}");
+        let e = writer
+            .delete_relationship_if_sync_seq("jwt", "e", "chat-1", "msg-1", 3)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "delete_relationship_if_sync_seq: {e:#}");
+        let e = writer.probe_node("jwt", "chat-1").await.unwrap_err();
+        assert!(is_withheld(&e), "probe_node: {e:#}");
+        let e = writer.parent_edges("jwt", "chat-1").await.unwrap_err();
+        assert!(is_withheld(&e), "parent_edges: {e:#}");
+        let e = writer
+            .count_present("jwt", &["n-1".to_string(), "chat-1".to_string()])
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "count_present: {e:#}");
+
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "no request reached the cloud: {:?}",
+            requests.lock().unwrap()
+        );
+    }
+
+    /// With chat sync on the same chat is sent, and its machine-bound properties are
+    /// still stripped by the schema's `local_only` flag (the row builder), not by name.
+    #[tokio::test]
+    async fn with_chat_sync_on_a_chat_is_sent() {
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        let (writer, requests) =
+            recording_writer(ChatGate::by_type_only().with_setting(setting)).await;
+        let _ = writer
+            .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
+            .await;
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "the chat reached the cloud"
+        );
+    }
+
+    /// An ordinary node and edge are untouched by the gate.
+    #[tokio::test]
+    async fn an_ordinary_node_and_edge_are_sent() {
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let note = json!({ "id": "n-1", "node_type": "text", "content": "hello", "version": 1 });
+        let _ = writer
+            .insert_node_with_member_of("jwt", &note, "c-1", 1)
+            .await;
+        let edge = json!({ "id": "e", "in_node": "n-1", "out_node": "n-2", "relationship_type": "has_child", "properties": {} });
+        let _ = writer.insert_relationship("jwt", &edge).await;
+        assert!(requests.lock().unwrap().len() >= 2);
+    }
+
+    /// A mention edge from a note to a chat would reveal the chat's existence; it is
+    /// refused like any edge with a chat at an end. (Core refuses to create one, and
+    /// the push never builds one; the writer holds the line regardless.) The note's
+    /// own row, which only quotes the chat's id in its text, is sent whole.
+    #[tokio::test]
+    async fn a_mention_edge_to_a_chat_is_refused_and_the_note_is_sent() {
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        // The chat was seen locally (as the gate sees any chat the first time it appears).
+        writer.chat_gate().note_chat("chat-1");
+        let mention = json!({
+            "id": "m-1", "in_node": "n-1", "out_node": "chat-1",
+            "relationship_type": "mentions", "properties": {}
+        });
+        let e = writer
+            .insert_relationship("jwt", &mention)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "{e:#}");
+        assert!(requests.lock().unwrap().is_empty());
+        let note = json!({
+            "id": "n-1", "node_type": "text", "version": 1,
+            "content": "see nodespace://chat-1", "properties": {}
+        });
+        let _ = writer
+            .insert_node_with_member_of("jwt", &note, "c-1", 1)
+            .await;
+        assert_eq!(requests.lock().unwrap().len(), 1, "the note itself is sent");
+    }
+
+    /// Source-level guard: every public method of the writer that sends a request
+    /// begins by naming its subject to the chat gate. A method added later without
+    /// that call fails here, so the "every push path" claim cannot silently erode.
+    #[test]
+    fn every_public_writer_method_consults_the_chat_gate() {
+        let src = include_str!("postgrest.rs");
+        let impl_start = src
+            .find("impl PostgrestWriter {")
+            .expect("the writer impl block");
+        let impl_src = &src[impl_start..];
+        let impl_end = impl_src.find("\n}\n").expect("end of the impl block");
+        let impl_src = &impl_src[..impl_end];
+        let mut methods = 0;
+        for chunk in impl_src.split("\n    pub async fn ").skip(1) {
+            let name = chunk.split(['(', '<']).next().unwrap_or_default();
+            // The body ends at the next method of the block, so a chunk is one method.
+            let body = chunk.split("\n    async fn ").next().unwrap_or(chunk);
+            methods += 1;
+            assert!(
+                body.contains("self.permit"),
+                "PostgrestWriter::{name} sends a request without consulting the chat gate"
+            );
+        }
+        assert!(
+            methods >= 11,
+            "the guard saw {methods} methods; the parse is off"
+        );
     }
 }

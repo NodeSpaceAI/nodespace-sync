@@ -135,6 +135,22 @@ await step("10b", "M edits O's node in the open default collection (a member edi
   return `cloud v${(await cloudNode(oNode)).version}; O sees M's edit`;
 });
 
+await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an AI chat with a message and a note filed under it: none of the three reaches the cloud, while an ordinary note made at the same time does", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const chat = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "private chat of M", properties: JSON.stringify({ agent: "e2e" }) });
+  const msg = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-message", content: "a private message", parentId: chat.nodeId });
+  const under = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "private note filed under the chat", parentId: chat.nodeId });
+  const control = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "control note made beside the chat" });
+  await until("control note in the cloud", async () => cloudNode(control.nodeId), 25000);
+  await sleep(8000); // longer than a push round trip: a stalled push would not prove the policy
+  const ids = [chat.nodeId, msg.nodeId, under.nodeId];
+  const rows = await q(`select id, node_type from ${SCHEMA}.nodes where id = any($1)`, [ids]);
+  const edges = await q(`select in_node, out_node from ${SCHEMA}.relationships where in_node = any($1) or out_node = any($1)`, [ids]);
+  const leaked = await q(`select id from ${SCHEMA}.nodes where content like '%private%chat%' or content like '%private message%'`);
+  if (rows.length || edges.length || leaked.length) throw new Error(`a chat reached the cloud: nodes=${JSON.stringify(rows)} edges=${JSON.stringify(edges)} by content=${JSON.stringify(leaked)}`);
+  return `chat ${chat.nodeId.slice(0, 8)}, its message and the note under it stayed on M's device; the control note ${control.nodeId.slice(0, 8)} reached the cloud`;
+});
+
 const shared = async (label: string) => { // a fresh open node made by O and pulled by M, so each conflict starts settled
   await sleep(5000);
   const n = await dO.client.call("node", "CreateNode", { nodeType: "text", content: `${label} (base)` });

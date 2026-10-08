@@ -32,6 +32,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context};
 use nodespace_core::{Node, NodeFilter, NodeService};
 use nodespace_daemon::DatabaseManager;
+use nodespace_sync::chat_policy::ChatGate;
 use nodespace_sync::migration::push::is_migratable_id;
 use nodespace_sync::pull::membership::{fetch_my_tenant_memberships, TenantMembership};
 use nodespace_sync::state::SyncStateManager;
@@ -233,7 +234,7 @@ pub(crate) async fn built_in_node_ids(
 /// push sweep would send (the person's own content, not core's built-in items), so
 /// the number the person confirms is the number pushed.
 pub(crate) async fn count_nodes_to_share(
-    ns: &NodeService,
+    ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) -> anyhow::Result<u64> {
     let all = ns
@@ -241,13 +242,25 @@ pub(crate) async fn count_nodes_to_share(
         .await
         .map_err(|e| anyhow!("read local nodes: {e}"))?;
     let built_in = built_in_node_ids(ns, &all).await?;
-    let st = sync_state.lock().await;
-    let seed = st.local_seed_person_id().map(str::to_string);
-    let local_versions = all
+    let (seed, gate) = {
+        let st = sync_state.lock().await;
+        (
+            st.local_seed_person_id().map(str::to_string),
+            ChatGate::new(st.chat_sync_setting(), ns.clone()),
+        )
+    };
+    let mut local_versions = std::collections::HashMap::new();
+    for n in all
         .iter()
         .filter(|n| is_pushable(&n.id, seed.as_deref()) && !built_in.contains(&n.id))
-        .map(|n| (n.id.clone(), n.version.max(0) as u64))
-        .collect();
+    {
+        // AI chats stay on the device while chat sync is off, so the person is not
+        // told they will be shared (ADR-085 §3). The sweep applies the same predicate.
+        if gate.permits_node(n).await {
+            local_versions.insert(n.id.clone(), n.version.max(0) as u64);
+        }
+    }
+    let st = sync_state.lock().await;
     Ok(st.find_unsynced_nodes(&local_versions).len() as u64)
 }
 
@@ -780,6 +793,67 @@ mod tests {
         let version = ns.get_node(&a).await.unwrap().unwrap().version.max(0) as u64;
         state.lock().await.mark_synced(&a, version);
         assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), 1);
+    }
+
+    /// The number the person confirms is what the sweep would send: an AI chat, its
+    /// messages and a note filed under it are not counted, because they are not shared
+    /// (ADR-085 §3). Turning chat sync on counts them.
+    #[tokio::test]
+    async fn the_count_leaves_out_chats_and_what_is_under_them() {
+        use nodespace_core::{CreateNodeParams, InsertPositionOwned};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let base = count_nodes_to_share(&ns, &state).await.unwrap();
+
+        let mk = |id: &str, ty: &str, parent: Option<&str>| CreateNodeParams {
+            id: Some(id.to_string()),
+            node_type: ty.to_string(),
+            content: "x".to_string(),
+            parent_id: parent.map(str::to_string),
+            position: InsertPositionOwned::End,
+            properties: if ty == "ai-chat-native" {
+                json!({ "agent": "nodespace" })
+            } else {
+                json!({})
+            },
+            lifecycle_status: None,
+        };
+        let chat = "cccccccc-0000-0000-0000-000000000001";
+        ns.create_node_with_parent(mk(chat, "ai-chat-native", None))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(mk(
+            "cccccccc-0000-0000-0000-000000000002",
+            "ai-chat-message",
+            Some(chat),
+        ))
+        .await
+        .unwrap();
+        ns.create_node_with_parent(mk(
+            "cccccccc-0000-0000-0000-000000000003",
+            "text",
+            Some(chat),
+        ))
+        .await
+        .unwrap();
+        ns.create_node_with_parent(mk("bbbbbbbb-0000-0000-0000-000000000001", "text", None))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            count_nodes_to_share(&ns, &state).await.unwrap(),
+            base + 1,
+            "only the ordinary note is shared"
+        );
+        state.lock().await.set_sync_ai_chats(true);
+        assert!(
+            count_nodes_to_share(&ns, &state).await.unwrap() >= base + 3,
+            "with chat sync on the chat and the note under it are shared too"
+        );
     }
 
     #[tokio::test]
