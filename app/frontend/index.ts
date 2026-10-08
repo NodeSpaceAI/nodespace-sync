@@ -10,13 +10,28 @@ export const SYNC_EXTENSION_ID = 'nodespace-sync';
 
 const syncExtension: NodespaceExtension = {
   id: SYNC_EXTENSION_ID,
-  // The placeholder surface: one settings section the real Sync screens (sign-in, workspace,
-  // people) replace and extend as their features land.
+  // The account surface: a settings section with the account card, the same card in core's
+  // `collaboration.entry` slot (where core shows its sync entry), and a first-launch prompt.
+  // The workspace-state screens and the People section are separate contributions.
   settingsSections: [
     {
       id: 'sync',
       label: 'Sync',
       load: () => import('./sync-settings-section.svelte')
+    }
+  ],
+  replaceableSlots: [
+    {
+      id: 'account',
+      slot: 'collaboration.entry',
+      load: () => import('./account-card.svelte')
+    }
+  ],
+  chrome: [
+    {
+      id: 'first-launch-prompt',
+      slot: 'app-shell-modal',
+      load: () => import('./first-launch-prompt.svelte')
     }
   ]
 };

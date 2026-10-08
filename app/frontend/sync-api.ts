@@ -1,0 +1,31 @@
+// The Sync plugin as the frontend calls it: `plugin:nodespace-sync|<command>` and the
+// `sync:status` event (app/plugin). The commands are documented in app/plugin/src/lib.rs. Nothing
+// here runs at import time; every call is made from a component or a lifecycle hook.
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type { SyncStatus, Workspace } from './account';
+
+const PLUGIN = 'plugin:nodespace-sync';
+/** The event the plugin's status subscription emits (`STATUS_EVENT` in the plugin). */
+export const STATUS_EVENT = 'sync:status';
+
+/** A failed plugin command arrives as a string; anything else is stringified. */
+export function failureText(error: unknown): string {
+  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error);
+}
+
+export const currentStatus = () => invoke<SyncStatus | null>(`${PLUGIN}|current_status`);
+/** Idempotent: starts the plugin's forwarder of daemon status changes as `sync:status` events. */
+export const subscribeStatus = () => invoke<void>(`${PLUGIN}|subscribe_status`);
+/** Starts the browser sign-in. Resolves with the attempt id once the daemon started it. */
+export const signIn = () => invoke<string>(`${PLUGIN}|sign_in`);
+export const signOut = () => invoke<void>(`${PLUGIN}|sign_out`);
+/** Unbinds the active database from its workspace, then signs out; the database stays. */
+export const signOutAndUnbind = () => invoke<void>(`${PLUGIN}|sign_out_and_unbind`);
+/** The person's workspaces from the daemon's discovery. */
+export const listWorkspaces = () => invoke<Workspace[]>(`${PLUGIN}|list_workspaces`);
+
+/** Calls `handler` with every status the daemon reports; resolves to the unsubscribe function. */
+export function onStatus(handler: (status: SyncStatus) => void): Promise<UnlistenFn> {
+  return listen<SyncStatus>(STATUS_EVENT, (event) => handler(event.payload));
+}

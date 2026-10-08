@@ -141,7 +141,13 @@ fn the_sync_commands_are_granted_to_the_main_window_only() {
     let main = window(&app, "main");
     let other = window(&app, "other");
 
-    for command in ["current_status", "subscribe_status", "sign_out"] {
+    for command in [
+        "current_status",
+        "subscribe_status",
+        "sign_in",
+        "sign_out",
+        "sign_out_and_unbind",
+    ] {
         let name = format!("plugin:nodespace-sync|{command}");
         let reached = invoke(&main, &name).expect_err("no daemon link: the command's own error");
         assert!(
