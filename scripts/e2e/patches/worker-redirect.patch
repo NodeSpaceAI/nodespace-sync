@@ -1,0 +1,24 @@
+diff --git a/cloud-worker/src/signin.rs b/cloud-worker/src/signin.rs
+index 76c9138..4b25508 100644
+--- a/cloud-worker/src/signin.rs
++++ b/cloud-worker/src/signin.rs
+@@ -579,7 +579,8 @@ pub(crate) async fn authorize_provider(
+         .expiration_ttl(ATTEMPT_TTL_SECS)
+         .execute()
+         .await?;
+-    let mut resp = Response::redirect_with_status(start.location, 302)?;
++    let mut resp = Response::empty()?.with_status(302); // E2E RIG LOCAL PATCH (not committed)
++    resp.headers_mut().set("Location", start.location.as_str())?;
+     resp.headers_mut().set("Cache-Control", "no-store")?;
+     Ok(resp)
+ }
+@@ -817,7 +818,8 @@ async fn deliver_code(
+         .expiration_ttl(c.code_ttl_secs.max(workspace::KV_MIN_TTL_SECS))
+         .execute()
+         .await?;
+-    let mut resp = Response::redirect_with_status(minted.location, 302)?;
++    let mut resp = Response::empty()?.with_status(302); // E2E RIG LOCAL PATCH (not committed)
++    resp.headers_mut().set("Location", minted.location.as_str())?;
+     let h = resp.headers_mut();
+     h.set("Cache-Control", "no-store")?;
+     h.append("Set-Cookie", &attempt::clear_cookie_header())?;
