@@ -846,7 +846,7 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// disables the bookkeeping (tests / a session without a state handle).
     sync_state: Option<Arc<Mutex<SyncStateManager>>>,
     /// Suppresses the immediate re-push of a node that just lost LWW and was moved
-    /// to Recovered Items, so a conflict resolution can't feed itself into a churn
+    /// to the conflict journal, so a conflict resolution can't feed itself into a churn
     /// loop under a re-pull storm.
     lost_lww_debounce: LostLwwDebounce,
     /// Journal + local resolver for a write that lost (ADR-026, ADR-096 §7). `None`
@@ -919,7 +919,7 @@ where
     /// sweep treats this node as already synced. Delegates to [`record_pushed`].
     async fn mark_pushed(&self, node_id: &str, cloud_version: i64) {
         // A confirmed push means this node converged with the cloud — drop any
-        // Recovered-Items debounce so a following edit isn't needlessly held.
+        // lost-conflict debounce so a following edit isn't needlessly held.
         self.lost_lww_debounce.clear(node_id).await;
         record_pushed(&self.sync_state, node_id, cloud_version).await;
     }
@@ -2956,7 +2956,7 @@ mod tests {
         }
 
         // Same divergence but the cloud edit is newer → cloud wins; the local edit
-        // is preserved in Recovered Items rather than clobbering the remote.
+        // is journaled as the loser rather than clobbering the remote.
         let local_old = conflict_info("n1", 2, ts(1000), false, None);
         let cloud_new = conflict_info("n1", 3, ts(2000), false, None);
         assert!(matches!(
@@ -3134,7 +3134,7 @@ mod tests {
         assert!(!guard.is_local_echo("n1", 5));
     }
 
-    /// The debounce that breaks the Recovered-Items churn loop: a just-lost node is
+    /// The debounce that breaks the lost-conflict churn loop: a just-lost node is
     /// suppressed, an unrelated node is not, a converged push clears it, and an
     /// elapsed window never permanently blocks a legitimate later edit.
     #[tokio::test]
@@ -3156,7 +3156,7 @@ mod tests {
         );
 
         // A zero window models an entry whose debounce has elapsed: the node is
-        // released, so a genuine later Recovered-Items edit is never permanently held.
+        // released, so a genuine later edit is never permanently held.
         let expired = LostLwwDebounce::new(Duration::ZERO);
         expired.note_loss("loser").await;
         assert!(
@@ -3166,15 +3166,15 @@ mod tests {
     }
 
     /// End-to-end on the push path: a node whose OCC-missed UPDATE loses LWW
-    /// (cloud row strictly newer) is moved to Recovered Items, and its immediate
+    /// (cloud row strictly newer) is journaled and replaced, and its immediate
     /// re-push is then suppressed — so the resolution can't re-conflict and feed the
     /// churn loop. An unrelated node still pushes in the same pass.
     #[tokio::test]
-    async fn lost_lww_move_to_recovered_items_suppresses_immediate_repush() {
+    async fn lost_lww_suppresses_immediate_repush() {
         use crate::push::test_server;
 
         // Cloud holds a strictly-newer edit, so the OCC-missed UPDATE resolves to a
-        // lost LWW → move-to-Recovered-Items.
+        // lost LWW → journaled and replaced.
         let probe =
             r#"[{"version":5,"modified_at":"2026-07-17T13:20:12+00:00","is_deleted":false}]"#;
         let script: Arc<test_server::Script> = Arc::new(move |_nth, path: &str| {

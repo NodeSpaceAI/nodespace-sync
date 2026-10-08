@@ -1535,6 +1535,7 @@ mod tests {
             "InitiateOAuth",
             "InitiateMigration",
             "WatchSyncStatus",
+            "WatchConflicts",
             "TriggerSync",
             "SignOut",
             "EnableSync",

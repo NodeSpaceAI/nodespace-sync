@@ -18,7 +18,7 @@ pub enum SyncErrorCategory {
     Auth,
     /// OCC version mismatch, RLS rejection — requires resolution logic
     Conflict,
-    /// Node deleted in cloud, schema violation — skip, notify, Recovered Items
+    /// Node deleted in cloud, schema violation — skip, notify, conflict journal
     Permanent,
     /// Cloud unreachable, 5xx — extended backoff with health checks
     CloudOutage,

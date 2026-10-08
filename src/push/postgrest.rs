@@ -1135,7 +1135,7 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         .context("probe row missing version")?;
     // Fall back to the epoch (oldest) on a missing/unparseable timestamp, so
     // an unreadable cloud time degrades to local-wins rather than surprising
-    // the user by routing their edit to Recovered Items.
+    // the user by journaling their edit.
     let modified_at = row
         .get("modified_at")
         .and_then(Value::as_str)
@@ -1482,7 +1482,7 @@ mod tests {
     #[test]
     fn probe_response_unparseable_timestamp_falls_back_to_epoch() {
         // A missing/garbled `modified_at` degrades to the epoch (local-wins) rather
-        // than routing the edit to Recovered Items.
+        // than journaling the edit.
         let body = json!([{
             "version": 2,
             "modified_at": "not-a-timestamp",
