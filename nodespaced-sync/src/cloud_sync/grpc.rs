@@ -772,6 +772,13 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<EnableSyncRequest>,
     ) -> Result<Response<EnableSyncResponse>, Status> {
+        // A first sync that is waiting for its confirmation is confirmed through
+        // ConfirmFirstSync only: this must not bypass the prompt.
+        if self.first_sync.is_pending().await {
+            return Err(Status::failed_precondition(
+                "a first sync is waiting for confirmation; use ConfirmFirstSync",
+            ));
+        }
         // Opt-in to cloud sync for the active database: flip the DatabaseSettingsNode
         // `sync_enabled` flag to true — the writer the Sync UI's consent variant
         // needs. The first-sync consent modal calls this once the user opts in, after
@@ -892,6 +899,9 @@ impl CloudSyncSvc {
         match result {
             BindResult::Failed { outcome, text } => {
                 self.first_sync.clear().await;
+                self.session_registrar()
+                    .begin_local_only(db_id.clone())
+                    .await;
                 Ok(Response::new(BindTenantResponse {
                     outcome: outcome.to_pb() as i32,
                     message: text.to_string(),
@@ -1015,6 +1025,13 @@ impl SigninTask {
         }
     }
 
+    /// The database is unbound again: end any live session on it and drop a parked
+    /// first sync, so nothing keeps syncing to a workspace it is no longer bound to.
+    async fn stop_session_after_failed_bind(&self) {
+        self.first_sync.clear().await;
+        self.registrar.begin_local_only(self.db_id.clone()).await;
+    }
+
     /// Bind the workspace the token response names, keep the session and ask for
     /// the first-sync confirmation. Returns the bound workspace.
     ///
@@ -1111,6 +1128,7 @@ impl SigninTask {
         match bind_workspace(&ctx, &outcome.jwt, &workspace, None).await {
             Ok(BindResult::Bound(_)) => {}
             Ok(BindResult::Failed { text, .. }) => {
+                self.stop_session_after_failed_bind().await;
                 return Err(refuse(&self.status_tx, text.to_string()));
             }
             Err(e) => {
@@ -5126,6 +5144,96 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(svc.sync_state.lock().await.bound_person_id().is_none());
+    }
+
+    /// A database confirmed for one workspace and later bound to another is asked
+    /// again: unbinding forgets the consent.
+    #[tokio::test]
+    async fn a_database_unbound_and_bound_elsewhere_is_asked_again() {
+        let (svc, _dir, _pg) = rpc_svc(
+            &[
+                entry_row("tenant_acme", "Acme", "person-a"),
+                entry_row("tenant_beta", "Beta", "person-b"),
+            ],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
+            .await
+            .unwrap();
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+            .await
+            .unwrap();
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_beta", ""))
+            .await
+            .unwrap();
+        assert!(svc.first_sync.is_pending().await, "asked again for beta");
+        assert_eq!(
+            svc.status_rx.borrow().state,
+            PbState::AwaitingFirstSyncConfirmation as i32
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// EnableSync cannot be used to skip a waiting confirmation.
+    #[tokio::test]
+    async fn enable_sync_is_refused_while_a_first_sync_waits() {
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        let err = CloudSyncServiceGrpc::enable_sync(&svc, Request::new(EnableSyncRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        svc.deactivate_locked().await;
+    }
+
+    /// A refused re-bind ends the live session on that database too.
+    #[tokio::test]
+    async fn a_refused_rebind_ends_the_live_session() {
+        let (svc, _dir, pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        let active = svc.active.lock().await;
+        assert!(
+            active.as_ref().is_none_or(|a| a.cancel.is_none()),
+            "no session is left running"
+        );
+    }
+
+    /// Discovery rows with an unknown source are not bound.
+    #[tokio::test]
+    async fn an_unknown_discovery_source_is_not_bound() {
+        let mut row = entry_row("tenant_acme", "Acme", "person-a");
+        row["source"] = serde_json::json!("mystery");
+        let (svc, _dir, pg) = rpc_svc(&[row], MEMBER_BOUND).await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap_err();
+        assert!(pg.rpc_calls("bind_identity").is_empty());
     }
 
     #[tokio::test]

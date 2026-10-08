@@ -250,7 +250,7 @@ impl MembershipStatus {
         }
     }
 
-    /// The terminal sync state this status maps to, if any (sync#371):
+    /// The terminal sync state this status maps to, if any (see `TerminalState`):
     /// `removed → Evicted`, `suspended → SubscriptionExpired`. `active` / an unknown
     /// value are **not** terminal (return `None`) — the session keeps
     /// running / reconnecting.
@@ -432,7 +432,7 @@ pub fn select_tenant(memberships: &[TenantMembership]) -> TenantSelection {
 }
 
 /// The terminal sync state for the daemon's bound tenant, given the caller's
-/// memberships (sync#371). `None` when the tenant is active, unknown, or
+/// memberships (see `TerminalState`). `None` when the tenant is active, unknown, or
 /// **not present** in the list. Absence is deliberately NON-terminal: a benign RPC
 /// shape mismatch (e.g. the row is keyed by an id the daemon can't match against
 /// its schema name) must never false-evict a user; only an explicit

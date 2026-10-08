@@ -166,7 +166,6 @@ impl FirstSyncGate {
     }
 
     /// Is a first sync waiting for confirmation?
-    #[cfg(test)]
     pub async fn is_pending(&self) -> bool {
         self.pending.lock().await.is_some()
     }

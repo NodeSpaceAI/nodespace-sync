@@ -307,6 +307,9 @@ async fn plan(
             owner_version: Some(local.version),
         });
     }
+    if !matches!(row.source.as_deref(), Some("entry" | "bound")) {
+        bail!("discovery returned an unknown source for this workspace");
+    }
     // A member, or a later device of anyone: the workspace's own person node.
     let person = row
         .person_node_id
@@ -363,6 +366,17 @@ pub(crate) async fn bind_workspace(
     let plan = plan(ctx, row, person_hint).await?;
     let uid = jwt_subject(jwt).ok_or_else(|| anyhow!("the session token carries no user id"))?;
 
+    // A database that was not bound to this workspace has not confirmed its first
+    // sync here, whatever an earlier binding recorded.
+    let already_here = matches!(
+        crate::sync_settings::get_bound_tenant(ctx.ns).await,
+        Ok(Some((bound, _))) if bound == workspace
+    );
+    if !already_here {
+        crate::sync_settings::set_sync_enabled(ctx.ns, false)
+            .await
+            .map_err(|e| anyhow!("reset sync consent: {e}"))?;
+    }
     // The local bind: the named workspace, no landing collection, no consent.
     super::write_tenant_binding(ctx.manager, ctx.db_id, workspace, "", false)
         .await
@@ -396,16 +410,21 @@ pub(crate) async fn bind_workspace(
 
     // Success: record the sync-person and the connected state. The person id lives
     // in the daemon's sync state (the `sync-person` subtype does not exist yet).
-    {
+    let saved = {
         let mut st = ctx.sync_state.lock().await;
         st.set_bound_person_id(&plan.person, &uid);
         st.set_bind_record(&plan.workspace_name, plan.local_seed.as_deref());
-        if let Some(version) = plan.owner_version {
+        if let (Some(version), Outcome::Bound) = (plan.owner_version, result.outcome) {
             // `bind_identity` created the owner's person in the workspace at this
             // version, so the sweep has nothing to send for it.
             st.mark_synced(&plan.person, version.max(0) as u64);
         }
-        st.save().context("persist the bind record")?;
+        st.save()
+    };
+    if let Err(e) = saved {
+        // Without the record the member's seeded person would not stay protected.
+        roll_back(ctx).await;
+        return Err(anyhow!("persist the bind record: {e}"));
     }
     if let Err(e) =
         crate::sync_settings::set_auth_status(ctx.ns, crate::sync_settings::AUTH_CONNECTED).await

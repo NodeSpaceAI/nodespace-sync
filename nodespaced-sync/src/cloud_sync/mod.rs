@@ -801,6 +801,12 @@ pub(crate) async fn write_tenant_binding(
         .node_service_grpc
         .node_service();
 
+    if schema.is_empty() {
+        // An unbound database has confirmed nothing.
+        crate::sync_settings::set_sync_enabled(&ns, false)
+            .await
+            .with_context(|| format!("bind_tenant: reset sync consent for {db_id}"))?;
+    }
     crate::sync_settings::set_bound_tenant(&ns, schema, collection)
         .await
         .with_context(|| format!("bind_tenant: write binding for {db_id}"))?;
