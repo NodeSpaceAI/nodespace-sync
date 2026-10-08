@@ -1,4 +1,5 @@
 #[path = "src/service_config.rs"]
+// build.rs uses only `resolve` and the variable names.
 #[allow(dead_code)]
 mod service_config;
 
@@ -64,7 +65,9 @@ fn check_service_config() {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let get = |var: &str| env::var(var).ok();
-    let release = env::var("PROFILE").is_ok_and(|p| p == "release");
+    // The same switch main.rs and the daemon use (`cfg!(debug_assertions)`), so the build-time check
+    // and the runtime profile cannot disagree about what a release build is.
+    let release = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
     if let Err(problems) = service_config::resolve(
         get(vars[0]).as_deref(),
         get(vars[1]).as_deref(),
@@ -72,7 +75,7 @@ fn check_service_config() {
         release,
     ) {
         panic!(
-            "invalid Sync service configuration (set via scripts/build-sync-app.sh SYNC_SUPABASE_URL, SYNC_ANON_KEY, SYNC_HOST):\n  {}",
+            "invalid Sync service configuration (set the NODESPACED_SYNC_* environment variables; scripts/build-sync-app.sh exports them from SYNC_SUPABASE_URL, SYNC_ANON_KEY and SYNC_HOST for a release build):\n  {}",
             problems.join("\n  ")
         );
     }

@@ -43,7 +43,10 @@ fn is_bare_host(host: &str) -> bool {
         None => (host, None),
     };
     if let Some(p) = port {
-        if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u32>().map_or(true, |n| n > 65535)
+        {
             return false;
         }
     }
@@ -247,6 +250,7 @@ mod tests {
 
     #[test]
     fn the_host_is_a_bare_host_never_a_url() {
+        assert!(release(Some(URL), Some(KEY), Some("sync.nodespace.ai:65535")).is_ok());
         for bad in [
             "https://sync.nodespace.ai",
             "sync.nodespace.ai/x",
@@ -255,6 +259,7 @@ mod tests {
             "sync nodespace.ai",
             "-bad.example",
             "sync.nodespace.ai:123456",
+            "sync.nodespace.ai:65536",
             "host:port",
         ] {
             assert!(release(Some(URL), Some(KEY), Some(bad)).is_err(), "{bad}");
