@@ -84,6 +84,8 @@ fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 #[cfg(test)]
 mod sync_plugin_tests;
 #[cfg(test)]
+mod update_check_tests;
+#[cfg(test)]
 mod window_capability_tests;
 
 #[cfg(test)]

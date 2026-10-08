@@ -36,3 +36,5 @@ tauri-plugin-nodespace-sync = { path = "plugin" }
 tauri = { version = "2", features = ["test"] }
 serde_json = "1"
 toml = "0.8"
+# The update-check tests drive core's check against a local HTTP endpoint (src/update_check_tests.rs).
+tokio = { version = "1", features = ["macros", "rt", "time"] }

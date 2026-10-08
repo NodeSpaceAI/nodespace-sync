@@ -222,6 +222,14 @@ in short:
   pin plus `app/tauri.overlay.json` (`bun run gen:tauri-conf`; it refuses a core checkout that is not at
   the pin). Identifier `com.nodespace.desktop`; the bundle's `NodeSpaceProduct` is `sync`. Core's
   `binaries/nodespaced` sidecar entry is kept: the Sync daemon is staged at that path.
+- **Update check.** The check, the semver comparison and the banner are core's
+  (`nodespace_app_lib::update_check`); the app supplies only `update_source()` in `app/src/main.rs`:
+  `GET https://sync.nodespace.ai/sync/latest-version` and a Download link to the page
+  `https://sync.nodespace.ai/`. The running version compared is the Sync release version
+  (`app/Cargo.toml`, stamped into `tauri.conf.json`), not `NodeSpaceCoreVersion`. Every failure
+  (offline, a non-2xx such as the Worker's 503 `sync_version_unconfigured`, a blank or malformed
+  version) means no banner. There is no auto-update and no other update source in the bundle;
+  `app/src/update_check_tests.rs` and `scripts/update-source.test.ts` hold this.
 - **Core artifacts.** The CLI and the skill installer are fetched from core's release
   (`bun run fetch:core-artifacts`, checksum-verified), never built from source here.
 - **Lockfile.** `Cargo.lock` must resolve the same Tauri-family and tonic versions as core's lock at the
