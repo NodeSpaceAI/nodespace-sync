@@ -217,6 +217,66 @@ pub(super) fn record_superseded_edit(edit: SupersededEdit) -> bool {
     }
 }
 
+/// Does a node carry anything a person typed? Content, or any property value that
+/// is not an empty container / empty string / null (a task's status, a date, a
+/// person field live ONLY in properties, and are lost just the same).
+pub(super) fn has_user_data(content: &str, properties: &serde_json::Value) -> bool {
+    fn props_have_data(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.is_empty(),
+            serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::Object(m) => m.values().any(props_have_data),
+            _ => true,
+        }
+    }
+    !content.is_empty() || props_have_data(properties)
+}
+
+/// Every local descendant of `root_id` (`has_child`), parents before children,
+/// EXCLUDING the root. `Err` when a level cannot be read: callers must then not
+/// delete, because they cannot say what they would destroy.
+pub(super) async fn collect_subtree(
+    ns: &Arc<NodeService>,
+    root_id: &str,
+) -> Result<Vec<nodespace_core::Node>, NodeServiceError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::from([root_id.to_string()]);
+    let mut queue = std::collections::VecDeque::from([root_id.to_string()]);
+    while let Some(id) = queue.pop_front() {
+        for child in ns.get_children(&id).await? {
+            if seen.insert(child.id.clone()) {
+                queue.push_back(child.id.clone());
+                out.push(child);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Journal each descendant of `root_id` that carries data, BEFORE the subtree is
+/// deleted. `false` when a descendant could not be read or journaled: the caller
+/// must then keep the whole subtree.
+async fn journal_descendants(ns: &Arc<NodeService>, root_id: &str, cause: ConflictCause) -> bool {
+    let Ok(descendants) = collect_subtree(ns, root_id).await else {
+        return false;
+    };
+    for d in descendants
+        .iter()
+        .filter(|d| has_user_data(&d.content, &d.properties))
+    {
+        let edit = SupersededEdit::new(d.id.clone(), cause).losing(
+            Some(d.content.clone()),
+            Some(d.properties.clone()),
+            Some(d.modified_at),
+        );
+        if !record_superseded_edit(edit) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The journal record for a local node that is about to be overwritten or deleted by
 /// a winning cloud row.
 pub(super) fn superseded_local_edit(
@@ -495,13 +555,17 @@ pub async fn apply_change(
             // not).
             if node.is_deleted {
                 if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
-                    if !existing.content.is_empty()
+                    // The tombstone cascades over the local subtree, including children
+                    // the cloud never tombstoned: journal the node AND each descendant
+                    // that carries data before anything is deleted.
+                    if (has_user_data(&existing.content, &existing.properties)
                         && !record_superseded_edit(superseded_local_edit(
                             &existing,
                             ConflictCause::DeleteWins,
                             node.version,
                             node.modified_at,
-                        ))
+                        )))
+                        || !journal_descendants(ns, &node.id, ConflictCause::DeleteWins).await
                     {
                         // Not journaled: keep the node, retry on the next replay.
                         error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
@@ -1274,7 +1338,7 @@ pub async fn apply_node_upsert(
     core: &nodespace_core::Node,
     cloud_version: i64,
 ) -> Result<UpsertApplied, NodeServiceError> {
-    apply_node_upsert_inner(ns, id, core, cloud_version, false).await
+    apply_node_upsert_inner(ns, id, core, cloud_version, false, None).await
 }
 
 /// [`apply_node_upsert`] without the stale/LWW gate: the cloud row replaces the
@@ -1282,13 +1346,20 @@ pub async fn apply_node_upsert(
 /// cloud's favour (a lost last-write-wins, or a write the database refused), where
 /// the gate's "local is ahead, keep it" answer is exactly the divergence being
 /// repaired. The caller journals the loser first; no snapshot is taken here.
+///
+/// `at_version` is the local version the caller journaled. The local row is
+/// re-read right here, immediately before the write (whose own optimistic check then
+/// pins the version it read), so an edit typed after that snapshot — during a
+/// network fetch, say — is detected and the row is left alone
+/// ([`UpsertApplied::LocalRetained`]) instead of being overwritten unrecorded.
 pub async fn apply_node_upsert_forced(
     ns: &Arc<NodeService>,
     id: &str,
     core: &nodespace_core::Node,
     cloud_version: i64,
+    at_version: Option<i64>,
 ) -> Result<UpsertApplied, NodeServiceError> {
-    apply_node_upsert_inner(ns, id, core, cloud_version, true).await
+    apply_node_upsert_inner(ns, id, core, cloud_version, true, at_version).await
 }
 
 async fn apply_node_upsert_inner(
@@ -1297,6 +1368,7 @@ async fn apply_node_upsert_inner(
     core: &nodespace_core::Node,
     cloud_version: i64,
     force: bool,
+    at_version: Option<i64>,
 ) -> Result<UpsertApplied, NodeServiceError> {
     // The local version the write below lands on. Assigned on every branch that
     // reaches the end; the two gate-skip branches return before that.
@@ -1343,6 +1415,10 @@ async fn apply_node_upsert_inner(
             // cloud edit land at the same version, the old `>=` gate skipped forever
             // and B stayed stranded on its losing content. A locally-NEWER edit on a
             // tie is still skipped here so the push-side LWW can defend/rebase it.
+            if force && at_version.is_some_and(|at| existing.version > at) {
+                debug!(node_id = %id, local = existing.version, snapshot = ?at_version, "forced apply: the local row moved past the journaled snapshot — leaving it");
+                return Ok(UpsertApplied::LocalRetained);
+            }
             let gate = if force || is_virtual_date {
                 // A virtual date row (content == id) is "row absent" for the gate,
                 // or the date page would never be written and any has_child onto it
@@ -1857,7 +1933,7 @@ pub async fn apply_node_upserts_batched(
             // Tombstone delete-wins: remove the local node if present (snapshot a
             // non-empty superseded edit first). Mirrors the per-row tombstone branch.
             if let Some(ex) = existing.get(&id) {
-                let snap = (!ex.content.is_empty()).then(|| {
+                let snap = has_user_data(&ex.content, &ex.properties).then(|| {
                     superseded_local_edit(
                         ex,
                         ConflictCause::DeleteWins,
@@ -1995,12 +2071,11 @@ pub async fn apply_node_upserts_batched(
     //    caller's guard; `delete_node` emits a single event through the shared guard.
     let mut halted = false;
     for (id, version, snap) in deletes {
-        if let Some(edit) = snap {
-            if !record_superseded_edit(edit) {
-                error!(node_id = %id, "batched apply: tombstone not applied — the superseded edit could not be journaled");
-                halted = true;
-                break;
-            }
+        let root_unjournaled = snap.is_some_and(|edit| !record_superseded_edit(edit));
+        if root_unjournaled || !journal_descendants(ns, &id, ConflictCause::DeleteWins).await {
+            error!(node_id = %id, "batched apply: tombstone not applied — the superseded edit could not be journaled");
+            halted = true;
+            break;
         }
         if let Err(e) = ns.delete_node(&id, version).await {
             error!(node_id = %id, error = %e, "batched apply: tombstone delete failed");
@@ -4892,7 +4967,14 @@ mod tests {
         let journal = test_journal(dir.path());
         let pe = Arc::new(Mutex::new(Vec::new()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-        local_text(&ns, JID, "").await;
+        ns.create_node(Node::new_with_id(
+            JID.into(),
+            "text".into(),
+            String::new(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
 
         with_task_journal(journal.clone(), async {
             apply_change(&ns, &pe, &oc, tombstone(JID, 4, 10))
@@ -5026,7 +5108,7 @@ mod tests {
         assert_eq!(ahead.content, "mine, edited again");
 
         let outcome = with_task_journal(journal.clone(), async {
-            apply_node_upsert_forced(&ns, JID, &core, core.version)
+            apply_node_upsert_forced(&ns, JID, &core, core.version, None)
                 .await
                 .unwrap()
         })
@@ -5060,7 +5142,7 @@ mod tests {
         let core = node.to_core_node();
 
         with_task_journal(journal.clone(), async {
-            apply_node_upsert_forced(&ns, JID, &core, core.version)
+            apply_node_upsert_forced(&ns, JID, &core, core.version, None)
                 .await
                 .unwrap();
         })
@@ -5095,6 +5177,133 @@ mod tests {
         assert_eq!(
             ns.get_node(JID).await.unwrap().unwrap().content,
             "my unsent edit"
+        );
+    }
+
+    async fn tree(ns: &Arc<NodeService>) -> (String, String, String) {
+        let ids = (
+            JID.to_string(),
+            "00000000-0000-4000-8000-0000000000e2".to_string(),
+            "00000000-0000-4000-8000-0000000000e3".to_string(),
+        );
+        local_text(ns, &ids.0, "root text").await;
+        // Child: content; grandchild: properties ONLY (empty content).
+        ns.create_node(Node::new_with_id(
+            ids.1.clone(),
+            "text".into(),
+            "child text".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            ids.2.clone(),
+            "text".into(),
+            String::new(),
+            serde_json::json!({"custom:status": "done"}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(&ids.1, &ids.0, InsertPosition::End)
+            .await
+            .unwrap();
+        ns.create_parent_edge(&ids.2, &ids.1, InsertPosition::End)
+            .await
+            .unwrap();
+        ids
+    }
+
+    /// A tombstone cascades over the local subtree, including children the cloud never
+    /// tombstoned: every node with content OR properties is journaled, a
+    /// properties-only node included.
+    #[tokio::test]
+    async fn tombstone_journals_the_whole_cascaded_subtree() {
+        for batched in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, child, grandchild) = tree(&ns).await;
+
+            with_task_journal(journal.clone(), async {
+                if batched {
+                    let page = vec![tombstone(&root, 4, 10)];
+                    apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+                } else {
+                    apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+
+            let ids: std::collections::HashSet<_> =
+                journal.read_all().into_iter().map(|e| e.node_id).collect();
+            assert_eq!(
+                ids,
+                [root, child, grandchild].into_iter().collect(),
+                "batched={batched}"
+            );
+        }
+    }
+
+    /// A failure while journaling a DESCENDANT holds the whole cascade back.
+    #[tokio::test]
+    async fn tombstone_is_held_back_when_a_descendant_cannot_be_journaled() {
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (root, child, grandchild) = tree(&ns).await;
+        // The second append (the first descendant) cannot rotate onto a non-empty `.1`.
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            1,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        std::fs::create_dir_all(journal.rotated_path().join("keep")).unwrap();
+
+        let applied = with_task_journal(journal, async {
+            apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10)).await
+        })
+        .await;
+
+        assert!(applied.is_err());
+        for id in [&root, &child, &grandchild] {
+            assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+        }
+    }
+
+    /// The forced apply refuses when the row moved past the snapshot version.
+    #[tokio::test]
+    async fn forced_upsert_refuses_a_row_past_the_snapshot_version() {
+        let (ns, _dir) = test_ns().await;
+        local_text(&ns, JID, "mine").await;
+        let v = ns.get_node(JID).await.unwrap().unwrap().version;
+        ns.update_node(
+            JID,
+            v,
+            NodeUpdate {
+                content: Some("typed after the snapshot".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let RemoteApply::NodeUpsert { node } =
+            upsert(JID, 9, "cloud", "2099-01-01T00:00:00+00:00", 12)
+        else {
+            unreachable!()
+        };
+        let core = node.to_core_node();
+
+        let out = apply_node_upsert_forced(&ns, JID, &core, core.version, Some(v))
+            .await
+            .unwrap();
+
+        assert_eq!(out, UpsertApplied::LocalRetained);
+        assert_eq!(
+            ns.get_node(JID).await.unwrap().unwrap().content,
+            "typed after the snapshot"
         );
     }
 }

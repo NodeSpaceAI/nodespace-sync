@@ -95,7 +95,7 @@ Analyze the diff using this prioritized framework:
 - Error taxonomy matches `cloud-sync-error-handling.md` (transient vs. permanent, retry strategies).
 - Network failures handled gracefully (sync pauses, app continues).
 - Auth failures trigger re-login flow, not silent retry loops.
-- RLS rejections (403) move changes to Recovered Items with user notification.
+- A write refused by row-level security replaces the local node with the cloud version (an INSERT drops it), is recorded in the local conflict journal with cause `rls`, and notifies the user.
 
 ### 5. Async Rust & Performance (High Priority)
 - No blocking calls in async contexts (use `tokio::task::spawn_blocking` if needed).

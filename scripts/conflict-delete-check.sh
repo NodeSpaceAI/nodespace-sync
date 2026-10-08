@@ -50,7 +50,7 @@ echo "✓ minted owner JWT"
 
 rm -rf /tmp/cd-a /tmp/cd-b "$SOCK_A" "$SOCK_B" \
        "$HOME/.nodespace/sync-state-cd-a.json" "$HOME/.nodespace/sync-state-cd-b.json" \
-       "$HOME/.nodespace/recovered-items-cd-a.jsonl" "$HOME/.nodespace/recovered-items-cd-b.jsonl"
+       "$HOME/.nodespace/conflict-journal-cd-a.jsonl" "$HOME/.nodespace/conflict-journal-cd-b.jsonl"
 export NODESPACED_SYNC_SUPABASE_URL="$URL" NODESPACED_SYNC_ANON_KEY="$ANON" \
        NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLL" \
        NODESPACED_SYNC_ACCESS_TOKEN="$JWT" RUST_LOG="warn"

@@ -12,13 +12,42 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::conflict_journal::{ConflictJournal, SupersededEdit};
 
 /// A boxed, sendable future (the trait is used as `dyn`).
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A local node a drop is about to destroy, read BEFORE the delete so each one can
+/// be journaled (a subtree drop must not lose descendants unrecorded).
+#[derive(Debug, Clone)]
+pub struct LostNode {
+    pub id: String,
+    pub content: String,
+    pub properties: Value,
+    pub modified_at: DateTime<Utc>,
+}
+
+/// How long a first RLS refusal of a node INSERT must have stood before a second one
+/// may drop the node. Matches the 5 minute membership poll, so access that an
+/// admin has just granted has had one full poll to propagate.
+pub const RLS_REPEAT_MIN_GAP: Duration = Duration::from_secs(5 * 60);
+
+/// Remembers when each node's INSERT was first refused, so a drop needs a refusal
+/// that repeats at least `min_gap` later (membership lag and a child inserted ahead
+/// of its collection are transient). Cleared when the node's push succeeds.
+struct RlsRepeatGuard {
+    first_refused: Mutex<HashMap<String, Instant>>,
+    min_gap: Duration,
+}
 
 /// The local half of a resolved conflict, implemented by the daemon.
 pub trait LocalResolver: Send + Sync {
@@ -44,6 +73,12 @@ pub trait LocalResolver: Send + Sync {
 
     /// Drop the local node (and its subtree) exactly like a lost-access subtree.
     /// `Ok(false)` means nothing was there.
+    /// Every local node a [`Self::drop_local`] of `node_id` would delete, EXCLUDING
+    /// `node_id` itself, parents before children, limited to nodes that carry content
+    /// or properties. An error means the subtree cannot be enumerated and the drop
+    /// must not happen.
+    fn drop_preview<'a>(&'a self, node_id: &'a str) -> BoxFut<'a, Result<Vec<LostNode>>>;
+
     /// `at_version` has the same meaning as for [`Self::replace_with_cloud`].
     fn drop_local<'a>(
         &'a self,
@@ -57,7 +92,8 @@ pub trait LocalResolver: Send + Sync {
 pub enum LocalAction {
     /// The cloud version replaces the local node (`occ`, and an `rls` UPDATE/DELETE).
     ReplaceWithCloud,
-    /// The local node is dropped (an `rls` INSERT, and a cloud hard delete).
+    /// The local node and its subtree are dropped (an `rls` INSERT whose refusal
+    /// has repeated).
     DropLocal,
 }
 
@@ -80,11 +116,50 @@ pub enum Resolution {
 pub struct ConflictHandling {
     journal: Arc<ConflictJournal>,
     local: Arc<dyn LocalResolver>,
+    repeat: Arc<RlsRepeatGuard>,
 }
 
 impl ConflictHandling {
     pub fn new(journal: Arc<ConflictJournal>, local: Arc<dyn LocalResolver>) -> Self {
-        Self { journal, local }
+        Self {
+            journal,
+            local,
+            repeat: Arc::new(RlsRepeatGuard {
+                first_refused: Mutex::new(HashMap::new()),
+                min_gap: RLS_REPEAT_MIN_GAP,
+            }),
+        }
+    }
+
+    /// Same, with a different minimum gap between the first and the confirming
+    /// refusal (tests).
+    pub fn with_repeat_gap(mut self, min_gap: Duration) -> Self {
+        self.repeat = Arc::new(RlsRepeatGuard {
+            first_refused: Mutex::new(HashMap::new()),
+            min_gap,
+        });
+        self
+    }
+
+    /// Record an RLS refusal of `node_id`'s INSERT and say whether the node may now
+    /// be dropped: only when an EARLIER refusal of the same node stands at least the
+    /// minimum gap in the past. The first refusal (and any that follow it too
+    /// closely, e.g. two sweeps back to back) answers `false`.
+    pub async fn rls_insert_may_drop(&self, node_id: &str) -> bool {
+        let mut seen = self.repeat.first_refused.lock().await;
+        match seen.get(node_id) {
+            Some(first) => first.elapsed() >= self.repeat.min_gap,
+            None => {
+                seen.insert(node_id.to_string(), Instant::now());
+                false
+            }
+        }
+    }
+
+    /// The node's push succeeded: forget any earlier refusal, so a refusal weeks
+    /// later does not count as the confirming one.
+    pub async fn rls_insert_cleared(&self, node_id: &str) {
+        self.repeat.first_refused.lock().await.remove(node_id);
     }
 
     /// The journal this handling writes to.
@@ -117,10 +192,33 @@ impl ConflictHandling {
             return Resolution::SkippedInactiveIdentity;
         }
         let node_id = edit.node_id.clone();
+        // A drop deletes the whole subtree: enumerate it first and journal every
+        // descendant that carries data, so none of it vanishes unrecorded. Failing
+        // to enumerate counts as failing to journal.
+        let mut lost = Vec::new();
+        if action == LocalAction::DropLocal {
+            match self.local.drop_preview(&edit.node_id).await {
+                Ok(nodes) => lost = nodes,
+                Err(e) => {
+                    warn!(node_id = %edit.node_id, error = %e, "conflict handling: cannot enumerate the subtree to drop — leaving it");
+                    return Resolution::JournalFailed;
+                }
+            }
+        }
         // Journal first: the edit is durable before the local node changes, and a
-        // failed write stops the destructive half.
+        // failed write (root or any descendant) stops the destructive half.
         if self.journal.record(&edit).is_err() {
             return Resolution::JournalFailed;
+        }
+        for n in lost {
+            let child = SupersededEdit::new(n.id, edit.cause).losing(
+                Some(n.content),
+                Some(n.properties),
+                Some(n.modified_at),
+            );
+            if self.journal.record(&child).is_err() {
+                return Resolution::JournalFailed;
+            }
         }
         let outcome = match action {
             LocalAction::ReplaceWithCloud => {
@@ -156,6 +254,10 @@ pub(crate) mod test_support {
         pub active: AtomicBool,
         pub calls: Mutex<Vec<(String, LocalAction)>>,
         pub versions: Mutex<Vec<Option<i64>>>,
+        /// What `drop_preview` reports as the subtree.
+        pub lost: Mutex<Vec<LostNode>>,
+        /// Make `drop_preview` fail (the subtree cannot be enumerated).
+        pub preview_fails: AtomicBool,
     }
 
     impl FakeLocal {
@@ -164,6 +266,8 @@ pub(crate) mod test_support {
                 active: AtomicBool::new(active),
                 calls: Mutex::new(Vec::new()),
                 versions: Mutex::new(Vec::new()),
+                lost: Mutex::new(Vec::new()),
+                preview_fails: AtomicBool::new(false),
             })
         }
         pub fn calls(&self) -> Vec<(String, LocalAction)> {
@@ -189,6 +293,14 @@ pub(crate) mod test_support {
                 Ok(true)
             })
         }
+        fn drop_preview<'a>(&'a self, _node_id: &'a str) -> BoxFut<'a, Result<Vec<LostNode>>> {
+            Box::pin(async move {
+                if self.preview_fails.load(Ordering::SeqCst) {
+                    anyhow::bail!("cannot enumerate");
+                }
+                Ok(self.lost.lock().unwrap().clone())
+            })
+        }
         fn drop_local<'a>(
             &'a self,
             node_id: &'a str,
@@ -205,8 +317,8 @@ pub(crate) mod test_support {
         }
     }
 
-    /// A handling over a temp journal and a [`FakeLocal`]; the returned `TempDir`
-    /// must outlive the handling.
+    /// A handling over a temp journal and a [`FakeLocal`] with a ZERO repeat gap (so a
+    /// second refusal confirms at once); the returned `TempDir` must outlive it.
     pub fn handling(active: bool) -> (ConflictHandling, Arc<FakeLocal>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let journal = Arc::new(ConflictJournal::for_user(
@@ -215,7 +327,11 @@ pub(crate) mod test_support {
             crate::conflict_journal::notice_channel(),
         ));
         let local = FakeLocal::new(active);
-        (ConflictHandling::new(journal, local.clone()), local, dir)
+        (
+            ConflictHandling::new(journal, local.clone()).with_repeat_gap(Duration::ZERO),
+            local,
+            dir,
+        )
     }
 }
 
@@ -302,5 +418,92 @@ mod tests {
         )
         .await;
         assert_eq!(local.versions.lock().unwrap().clone(), vec![Some(7)]);
+    }
+
+    #[tokio::test]
+    async fn a_drop_journals_every_descendant_with_the_root() {
+        let (h, local, _dir) = handling(true);
+        *local.lost.lock().unwrap() = (0..3)
+            .map(|i| LostNode {
+                id: format!("child-{i}"),
+                content: format!("text {i}"),
+                properties: serde_json::json!({"p": i}),
+                modified_at: Utc::now(),
+            })
+            .collect();
+
+        let r = h
+            .resolve(
+                SupersededEdit::new("root", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(r, Resolution::Resolved);
+        let ids: Vec<_> = h
+            .journal()
+            .read_all()
+            .into_iter()
+            .map(|e| e.node_id)
+            .collect();
+        assert_eq!(ids, vec!["root", "child-0", "child-1", "child-2"]);
+        assert_eq!(local.calls().len(), 1, "then the single drop");
+    }
+
+    #[tokio::test]
+    async fn a_replace_does_not_enumerate_a_subtree() {
+        let (h, local, _dir) = handling(true);
+        *local.lost.lock().unwrap() = vec![LostNode {
+            id: "c".into(),
+            content: "x".into(),
+            properties: serde_json::json!({}),
+            modified_at: Utc::now(),
+        }];
+        h.resolve(
+            SupersededEdit::new("n", ConflictCause::Occ),
+            LocalAction::ReplaceWithCloud,
+        )
+        .await;
+        assert_eq!(h.journal().read_all().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_rls_repeat_rule_needs_a_time_separated_second_refusal() {
+        // Zero gap: the second refusal confirms; the first never does.
+        let (h, _l, _d) = handling(true);
+        let h = h.with_repeat_gap(Duration::ZERO);
+        assert!(!h.rls_insert_may_drop("n").await, "first refusal");
+        assert!(h.rls_insert_may_drop("n").await, "repeat");
+        h.rls_insert_cleared("n").await;
+        assert!(
+            !h.rls_insert_may_drop("n").await,
+            "cleared: a later refusal is a first again"
+        );
+
+        // A real gap: a refusal right behind the first (two sweeps back to back) is
+        // not a confirmation.
+        let (h, _l, _d) = handling(true);
+        let h = h.with_repeat_gap(Duration::from_secs(3600));
+        assert!(!h.rls_insert_may_drop("n").await);
+        assert!(!h.rls_insert_may_drop("n").await, "too soon");
+    }
+
+    #[tokio::test]
+    async fn a_subtree_that_cannot_be_enumerated_is_not_dropped() {
+        let (h, local, _dir) = handling(true);
+        local
+            .preview_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let r = h
+            .resolve(
+                SupersededEdit::new("root", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(r, Resolution::JournalFailed);
+        assert!(local.calls().is_empty());
+        assert!(h.journal().read_all().is_empty());
     }
 }

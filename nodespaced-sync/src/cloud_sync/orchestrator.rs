@@ -814,7 +814,6 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 swept_memberships: Default::default(),
                 settled_at_local_version: Default::default(),
                 conflicts: Some(conflicts.clone()),
-                rls_seen_once: Default::default(),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -1067,9 +1066,6 @@ struct PushSweepContext {
     /// Journal + local resolver for a node the database refuses to INSERT (RLS).
     /// `None` (tests) keeps the old leave-it-unsynced behaviour.
     conflicts: Option<ConflictHandling>,
-    /// Ids whose INSERT the database has refused once this session; a node is only
-    /// dropped on a repeated refusal (see the sweep's RLS handling).
-    rls_seen_once: Arc<Mutex<HashSet<String>>>,
 }
 
 /// What the sweep decided about a node the cloud already held.
@@ -1355,6 +1351,9 @@ impl PushSweepContext {
                 match res {
                     Ok(NodePushOutcome::Pushed) => {
                         pushed += 1;
+                        if let Some(c) = &self.conflicts {
+                            c.rls_insert_cleared(&id).await;
+                        }
                         if let Some(&v) = local_versions.get(&id) {
                             synced.push((id.clone(), v));
                         }
@@ -1380,12 +1379,15 @@ impl PushSweepContext {
                         // a lost-access subtree and journal it with cause `rls`
                         // (ADR-096 §7). An inactive identity short-circuits inside.
                         //
-                        // Only on the SECOND refusal in this session: a first one can
-                        // be membership that has not propagated yet (an admin just
-                        // added this person) or a child inserted ahead of its
-                        // collection, and the node stays unsynced so the next sweep
-                        // retries it.
-                        let repeated = !self.rls_seen_once.lock().await.insert(id.clone());
+                        // Only on a REPEATED refusal, at least the membership poll
+                        // later: a first one can be membership that has not propagated
+                        // yet (an admin just added this person) or a child inserted
+                        // ahead of its collection. The node stays unsynced and a later
+                        // sweep retries it. The guard is shared with the live push.
+                        let repeated = match &self.conflicts {
+                            Some(c) => c.rls_insert_may_drop(&id).await,
+                            None => false,
+                        };
                         if let (true, Some(conflicts), Some(node)) =
                             (repeated, &self.conflicts, by_id.get(&id))
                         {
@@ -2544,7 +2546,6 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
-            rls_seen_once: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -2681,7 +2682,6 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
-            rls_seen_once: Default::default(),
         };
         (ctx, sync_state)
     }
@@ -2996,7 +2996,6 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
-            rls_seen_once: Default::default(),
         };
 
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
@@ -4824,7 +4823,6 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
-            rls_seen_once: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -4907,7 +4905,6 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
-            rls_seen_once: Default::default(),
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
@@ -5318,6 +5315,12 @@ mod tests {
     }
 
     impl LocalResolver for RecordingLocal {
+        fn drop_preview<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> BoxFut<'a, anyhow::Result<Vec<nodespace_sync::conflict_handling::LostNode>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
         fn identity_active(&self) -> BoxFut<'_, bool> {
             Box::pin(async move { self.active })
         }
@@ -5373,7 +5376,10 @@ mod tests {
                 active,
                 calls: Default::default(),
             });
-            ctx.conflicts = Some(ConflictHandling::new(journal.clone(), local.clone()));
+            ctx.conflicts = Some(
+                ConflictHandling::new(journal.clone(), local.clone())
+                    .with_repeat_gap(std::time::Duration::ZERO),
+            );
 
             // First refusal: the node stays (membership may not have propagated).
             ctx.push_unsynced_once("jwt", &CancellationToken::new())

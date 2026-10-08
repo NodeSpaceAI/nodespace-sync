@@ -258,6 +258,13 @@ impl ConflictJournal {
         if std::fs::metadata(&self.path).is_ok_and(|m| m.len() >= self.max_bytes) {
             // Replaces any existing `.1`: the oldest generation is what is dropped.
             std::fs::rename(&self.path, self.rotated_path())?;
+            // Make the rename itself durable (best effort: not every filesystem
+            // supports syncing a directory handle).
+            if let Some(dir) = self.path.parent() {
+                if let Ok(d) = std::fs::File::open(dir) {
+                    let _ = d.sync_all();
+                }
+            }
         }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -265,7 +272,11 @@ impl ConflictJournal {
             .open(&self.path)?;
         // One write per record so a crash cannot leave half a line followed by a
         // good one.
-        file.write_all(format!("{line}\n").as_bytes())
+        file.write_all(format!("{line}\n").as_bytes())?;
+        // Durable before anything is destroyed: the caller deletes or overwrites the
+        // local node right after this returns, and the journal line must not still
+        // be in the page cache when power fails.
+        file.sync_data()
     }
 
     /// Every record still on disk, oldest first (older generation, then current).

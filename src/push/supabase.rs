@@ -921,6 +921,10 @@ where
         // A confirmed push means this node converged with the cloud — drop any
         // lost-conflict debounce so a following edit isn't needlessly held.
         self.lost_lww_debounce.clear(node_id).await;
+        // ... and any earlier RLS refusal of its INSERT no longer counts towards a drop.
+        if let Some(conflicts) = &self.conflicts {
+            conflicts.rls_insert_cleared(node_id).await;
+        }
         record_pushed(&self.sync_state, node_id, cloud_version).await;
     }
 
@@ -1134,6 +1138,12 @@ where
                         warn!(node_id, "supabase push: insert RLS-rejected");
                         self.handle_rls_insert_rejected(&node_id, &push).await;
                     }
+                    // 42501 that is NOT a row-level-security policy refusal (a missed
+                    // GRANT, a schema not exposed yet): a deployment fault, never a
+                    // reason to touch the local node. Retried on the next event/sweep.
+                    InsertNodeOutcome::PermissionDenied => {
+                        warn!(node_id, "supabase push: insert denied (42501, not an RLS policy refusal) — local node untouched, will retry")
+                    }
                 }
             }
             Some(expected) => {
@@ -1193,16 +1203,16 @@ where
                 //   Items instead (T18) — same outcome as the soft-delete tombstone
                 //   branch below.
                 if self.previously_synced(id).await {
-                    warn!(node_id = id, "supabase push conflict: cloud row gone after a prior sync — the delete wins, the local edit is journaled");
+                    // An empty probe is NOT a confirmed delete: nothing is
+                    // hard-deleted in the cloud (a delete is a tombstone row, which
+                    // the probe returns), so an absent row almost always means RLS
+                    // can no longer see it. Leave the local node and its subtree
+                    // alone; a real tombstone arrives through the pull, and the
+                    // membership reconcile removes what access loss orphans.
+                    warn!(node_id = id, "supabase push conflict: cloud row not visible after a prior sync — local node kept (not a confirmed delete)");
                     // Debounce the immediate re-push like the LWW branch below, so a
                     // resolution can't feed itself into a churn.
                     self.lost_lww_debounce.note_loss(id).await;
-                    if let Some(conflicts) = &self.conflicts {
-                        let edit = losing_edit(id, ConflictCause::DeleteWins, push, Some(base));
-                        conflicts
-                            .resolve_at(edit, LocalAction::DropLocal, Some(push.version))
-                            .await;
-                    }
                     return;
                 }
                 if let Some(collection) = push.collection_id.as_deref() {
@@ -1233,6 +1243,9 @@ where
                         Ok(InsertNodeOutcome::RlsRejected) => {
                             warn!(node_id = id, "supabase push: re-insert RLS-rejected");
                             self.handle_rls_insert_rejected(id, push).await;
+                        }
+                        Ok(InsertNodeOutcome::PermissionDenied) => {
+                            warn!(node_id = id, "supabase push: re-insert denied (42501, not an RLS policy refusal) — local node untouched")
                         }
                         Err(e) => {
                             error!(error = %e, node_id = id, "supabase push: re-insert after cloud-absent errored")
@@ -1470,8 +1483,15 @@ where
     /// rebase onto, so the local node is dropped like a lost-access subtree and the
     /// edit is journaled with cause `rls` (ADR-096 §7).
     async fn handle_rls_insert_rejected(&self, id: &str, push: &PushNode) {
-        self.lost_lww_debounce.note_loss(id).await;
         if let Some(conflicts) = &self.conflicts {
+            // The drop waits for a refusal that repeats well after the first one
+            // (membership lag, a child ahead of its collection); the node stays
+            // and the next event or sweep retries it.
+            if !conflicts.rls_insert_may_drop(id).await {
+                debug!(node_id = id, "supabase push: first RLS refusal of this insert — keeping the local node until it repeats");
+                return;
+            }
+            self.lost_lww_debounce.note_loss(id).await;
             let edit = losing_edit(id, ConflictCause::Rls, push, None);
             conflicts
                 .resolve_at(edit, LocalAction::DropLocal, Some(push.version))
@@ -1772,10 +1792,10 @@ where
                         "supabase push: missing edge endpoint already present in cloud"
                     );
                 }
-                InsertNodeOutcome::RlsRejected => {
+                InsertNodeOutcome::RlsRejected | InsertNodeOutcome::PermissionDenied => {
                     warn!(
                         node_id = missing,
-                        "supabase push: missing edge endpoint insert RLS-rejected — giving up"
+                        "supabase push: missing edge endpoint insert refused — giving up"
                     );
                     return Ok(());
                 }
@@ -4010,10 +4030,11 @@ mod tests {
         assert_eq!(rows[0].winning_modified_at, Some(ts(CLOUD_T)));
     }
 
-    /// Cause `delete_wins` (push side): the cloud row is gone after a prior sync, so
-    /// the delete wins — the edit is journaled and the local node dropped.
+    /// An EMPTY probe after a prior sync is not a confirmed delete (nothing is
+    /// hard-deleted in the cloud; a row RLS cannot see reads as absent): the local
+    /// node is kept and nothing is journaled or dropped.
     #[tokio::test]
-    async fn cloud_row_gone_after_prior_sync_journals_delete_wins_and_drops_local() {
+    async fn cloud_row_not_visible_after_prior_sync_keeps_the_local_node() {
         let (base, _seen) = crate::push::test_server::spawn(scripted("[]", "[]", (201, ""))).await;
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(Mutex::new(
@@ -4030,15 +4051,8 @@ mod tests {
 
         c.handle_node_upsert("n1".into(), None).await.unwrap();
 
-        let rows = journaled(&h);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
-        assert_eq!(rows[0].losing_content.as_deref(), Some("local text"));
-        assert_eq!(rows[0].local_base_version, Some(3));
-        assert_eq!(
-            local.calls(),
-            vec![("n1".to_string(), LocalAction::DropLocal)]
-        );
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty(), "no drop on a single empty probe");
     }
 
     /// A cloud TOMBSTONE seen by the push path is not journaled here: the pull apply
@@ -4109,6 +4123,10 @@ mod tests {
             None,
         );
 
+        // First refusal: the node stays (membership may not have propagated).
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+        assert!(journaled(&h).is_empty() && local.calls().is_empty());
+        // The repeat drops it.
         c.handle_node_upsert("n1".into(), None).await.unwrap();
 
         let rows = journaled(&h);
@@ -4212,6 +4230,34 @@ mod tests {
 
         c.handle_node_upsert("n1".into(), None).await.unwrap();
 
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// `42501` without a row-level-security message ("permission denied for ...": a
+    /// missed GRANT, a schema not exposed yet) is a deployment fault, never a reason
+    /// to drop the local node, however often it repeats.
+    #[tokio::test]
+    async fn plain_permission_denied_never_drops_the_node() {
+        let (base, _seen) = crate::push::test_server::spawn(scripted(
+            "[]",
+            "[]",
+            (
+                403,
+                r#"{"code":"42501","message":"permission denied for function insert_node_with_member_of"}"#,
+            ),
+        ))
+        .await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", None, 1, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+        for _ in 0..3 {
+            c.handle_node_upsert("n1".into(), None).await.unwrap();
+        }
         assert!(journaled(&h).is_empty());
         assert!(local.calls().is_empty());
     }

@@ -38,7 +38,7 @@ echo "✓ minted owner JWT"
 
 rm -rf /tmp/co-a /tmp/co-b "$SOCK_A" "$SOCK_B" \
        "$HOME/.nodespace/sync-state-co-a.json" "$HOME/.nodespace/sync-state-co-b.json" \
-       "$HOME/.nodespace/recovered-items-co-a.jsonl" "$HOME/.nodespace/recovered-items-co-b.jsonl"
+       "$HOME/.nodespace/conflict-journal-co-a.jsonl" "$HOME/.nodespace/conflict-journal-co-b.jsonl"
 export NODESPACED_SYNC_SUPABASE_URL="$URL" NODESPACED_SYNC_ANON_KEY="$ANON" \
        NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLL" \
        NODESPACED_SYNC_ACCESS_TOKEN="$JWT" RUST_LOG="warn"
@@ -99,13 +99,13 @@ fi
 echo "✅ PASS — B converged to A's newer edit (offline pull-before-push, LWW gate)"
 
 # Loser-preservation: B's superseded offline edit must be captured in
-# B's local-only recovery log, not silently dropped.
-REC="$HOME/.nodespace/recovered-items-co-b.jsonl"
-echo "──────────── RECOVERED ITEMS (loser-preservation population) ────────────"
+# B's local conflict journal, not silently dropped.
+REC="$HOME/.nodespace/conflict-journal-co-b.jsonl"
+echo "──────────── CONFLICT JOURNAL (loser-preservation population) ────────────"
 if [ -s "$REC" ] && grep -q 'B-offline-edit' "$REC"; then
   echo "✅ PASS — B's superseded edit preserved in $REC:"
   grep 'B-offline-edit' "$REC" | tail -1
 else
-  echo "❌ FAIL — superseded edit 'B-offline-edit' not found in recovery log $REC"
+  echo "❌ FAIL — superseded edit 'B-offline-edit' not found in conflict journal $REC"
   exit 1
 fi

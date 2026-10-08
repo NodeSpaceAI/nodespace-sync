@@ -88,6 +88,10 @@ pub enum InsertNodeOutcome {
     AlreadyPresent,
     /// RLS rejected the INSERT (zero rows) — the node did not land.
     RlsRejected,
+    /// `42501` that is not a row-level-security policy refusal ("permission denied
+    /// for function/schema/table": a missed GRANT, a schema not exposed yet). A
+    /// deployment fault, not a statement about this person's access.
+    PermissionDenied,
 }
 
 /// Per-request timeout. A sync daemon must bound every network call — the error
@@ -178,6 +182,13 @@ pub fn is_rls_rejection(status: u16, body: &str) -> bool {
         }
     }
     body.contains(SQLSTATE_RLS_VIOLATION)
+}
+
+/// Is this `42501` body the row-level-security POLICY refusal ("new row violates
+/// row-level security policy ...") rather than a plain privilege error ("permission
+/// denied for ...")? Only the former says anything about this person's access.
+pub fn is_policy_refusal(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("row-level security")
 }
 
 /// Classify an INSERT response. Success (2xx) → `Applied` at the version we
@@ -589,7 +600,10 @@ impl PostgrestWriter {
                     .record_cloud_write(id, cloud_version_for_echo(version, id));
                 Ok(InsertNodeOutcome::Inserted { cloud_version })
             }
-            WriteOutcome::NotApplied => Ok(InsertNodeOutcome::RlsRejected),
+            WriteOutcome::NotApplied if is_policy_refusal(&body) => {
+                Ok(InsertNodeOutcome::RlsRejected)
+            }
+            WriteOutcome::NotApplied => Ok(InsertNodeOutcome::PermissionDenied),
         }
     }
 
