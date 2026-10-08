@@ -67,7 +67,7 @@ pub struct Removed {
 
 /// Runs one daemon call on the shared channel, bounded in time; a refusal is the daemon's
 /// message only (no "failed:" prefix, no gRPC code), which is what the person is shown.
-async fn call<R, T, F, Fut>(app: &AppHandle<R>, what: &str, f: F) -> Result<T, String>
+pub(crate) async fn call<R, T, F, Fut>(app: &AppHandle<R>, what: &str, f: F) -> Result<T, String>
 where
     R: Runtime,
     F: FnOnce(CloudSyncServiceClient<tonic::transport::Channel>) -> Fut,

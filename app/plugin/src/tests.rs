@@ -900,3 +900,38 @@ fn the_default_permission_set_grants_exactly_the_commands_build_rs_lists() {
 
     assert_eq!(granted, commands);
 }
+
+/// A command listed in build.rs (so it has a permission) but missing from the plugin's
+/// `generate_handler!` answers "command not found" at run time, which the frontend's silent
+/// fallbacks hide. The two lists must name the same commands.
+#[test]
+fn the_invoke_handler_registers_exactly_the_commands_build_rs_lists() {
+    let build_rs = include_str!("../build.rs");
+    let list = build_rs
+        .split("const COMMANDS: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("build.rs has a COMMANDS list");
+    let mut listed: Vec<String> = list
+        .split(',')
+        .map(|c| c.trim().trim_matches('"').to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    listed.sort();
+    assert!(!listed.is_empty(), "the COMMANDS list parsed to nothing");
+
+    let lib_rs = include_str!("lib.rs");
+    let handler = lib_rs
+        .split("tauri::generate_handler![")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("lib.rs has a generate_handler! list");
+    let mut registered: Vec<String> = handler
+        .split(',')
+        .map(|c| c.trim().rsplit("::").next().unwrap_or("").to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    registered.sort();
+
+    assert_eq!(registered, listed);
+}

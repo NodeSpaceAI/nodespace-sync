@@ -3,6 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import AccountCard from './account-card.svelte';
+import listWorkspacesReply from './fixtures/list-workspaces.json';
 import { BIND_FAILURES, SIGN_IN_EXPLANATION, type SyncStatus, type Workspace } from './account';
 
 const mockInvoke = vi.fn();
@@ -24,9 +25,9 @@ const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus
   user_email: '',
   ...extra
 });
-const workspaces: Workspace[] = [
-  { tenant_schema: 'tenant_acme', display_name: 'Acme Inc', person_node_id: 'p1', role: 'tenant_admin', status: 'active', source: 'bound' }
-];
+// The plugin's `list_workspaces` reply as the plugin crate's own test pins it (the same file),
+// so the card is rendered from the real shape, not one this file made up.
+const workspaces: Workspace[] = listWorkspacesReply;
 
 /** Answers the plugin commands: `current` is the status read, `overrides` replace other commands. */
 function plugin(current: SyncStatus | null, overrides: Record<string, () => unknown> = {}) {
@@ -155,6 +156,27 @@ describe('the Sync account card', () => {
     expect(screen.getByTestId('account-email').textContent).toBe('me@example.com');
     expect(screen.getByTestId('account-role').textContent).toBe('Admin');
     expect(screen.getByTestId('account-status').textContent?.trim()).toBe('Connected');
+  });
+
+  it('names the workspace marked current when the person has identities in several', async () => {
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+      [`${P}list_workspaces`]: () => [...workspaces].reverse().map((w) => ({ ...w }))
+    });
+    render(AccountCard);
+
+    await waitFor(() => expect(screen.getByTestId('account-workspace').textContent).toBe('Acme Inc'));
+    expect(screen.getByTestId('account-role').textContent).toBe('Admin');
+  });
+
+  it('names no workspace when none is marked current', async () => {
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+      [`${P}list_workspaces`]: () => workspaces.map((w) => ({ ...w, current: false }))
+    });
+    render(AccountCard);
+
+    await screen.findByTestId('account-email');
+    await waitFor(() => expect(calls('list_workspaces')).toHaveLength(1));
+    expect(screen.queryByTestId('account-workspace')).toBeNull();
   });
 
   it('signed in still renders when the workspace cannot be read', async () => {

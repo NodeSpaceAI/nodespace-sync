@@ -146,18 +146,18 @@ fn the_sync_commands_are_granted_to_the_main_window_only() {
     let main = window(&app, "main");
     let other = window(&app, "other");
 
-    for command in [
-        "current_status",
-        "subscribe_status",
-        "sign_in",
-        "sign_out",
-        "sign_out_and_unbind",
-        "list_people",
-        "list_tenant_members",
-        "add_person",
-        "remove_person",
-        "set_person_role",
-    ] {
+    // Every command the plugin lists, not a copy of the list that could fall behind it.
+    let commands = include_str!("../plugin/build.rs")
+        .split("const COMMANDS: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("the plugin's build.rs has a COMMANDS list")
+        .split(',')
+        .map(|c| c.trim().trim_matches('"'))
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>();
+    assert!(commands.contains(&"list_workspaces"), "{commands:?}");
+    for command in commands {
         let name = format!("plugin:nodespace-sync|{command}");
         let reached = invoke(&main, &name).expect_err("no daemon link: the command's own error");
         assert!(

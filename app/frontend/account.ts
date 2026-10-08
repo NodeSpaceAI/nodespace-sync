@@ -24,6 +24,8 @@ export type Workspace = {
   role: string;
   status: string;
   source: string;
+  /** Whether this device's database is bound to this workspace (the plugin compares the bound person with the row's). */
+  current: boolean;
 };
 
 // ─── The texts ───────────────────────────────────────────────────────────────────────────
@@ -195,14 +197,15 @@ export function roleLabel(role: string): string {
 }
 
 /**
- * The workspace this device is signed in to, out of the person's discovery rows: the rows with
- * `source` `bound` are the workspaces the person has an identity in. Exactly one means it is
- * this one; several cannot be told apart from here (the daemon reports no bound-workspace
- * marker), so none is named rather than a wrong one.
+ * The workspace this device's database is bound to, out of the person's discovery rows. The
+ * daemon's rows mark no bound workspace (`source` `bound` says only that the person has an
+ * identity there, and a person can have one in several), so the plugin marks `current` on the
+ * row whose person is the database's bound identity. None marked means none is named rather
+ * than a guessed one.
  */
 export function boundWorkspace(rows: readonly Workspace[]): Workspace | null {
-  const bound = rows.filter((w) => w.source === 'bound');
-  return bound.length === 1 ? bound[0] : null;
+  const current = rows.filter((w) => w.current);
+  return current.length === 1 ? current[0] : null;
 }
 
 export const HEALTH_LABELS: Record<Health, string> = {
