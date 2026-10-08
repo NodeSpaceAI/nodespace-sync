@@ -1,0 +1,123 @@
+// Prevents an additional console window on Windows in release.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use nodespace_app_lib::{AppExtensions, DaemonProfile, LatestVersionSource, UpdateSource};
+
+/// The Sync daemon's binary name: the ONE daemon name, the same as core's, so the Sync daemon
+/// is installed over core's in place (ADR-084 section 4). It must equal the `[[bin]]` name of
+/// `nodespaced-sync/Cargo.toml`; scripts/names-agree.test.ts holds that.
+const DAEMON_BINARY_NAME: &str = "nodespaced";
+
+/// The extension id the Sync daemon reports as supported. The startup product check compares
+/// the set the running daemon reports with this one and boots out a daemon that differs
+/// (ADR-084 section 4.3). It must equal `SYNC_EXTENSION_ID` in the daemon
+/// (`nodespaced-sync/src/sync_settings.rs`); scripts/names-agree.test.ts holds that.
+const SYNC_EXTENSION_ID: &str = "sync";
+
+/// The daemon this app installs, registers and starts (ADR-082 section 4.5).
+fn daemon_profile() -> DaemonProfile {
+    DaemonProfile {
+        binary_name: DAEMON_BINARY_NAME,
+        extensions: vec![SYNC_EXTENSION_ID.to_string()],
+        // The deployment-wide Supabase endpoint the installer's launchd plist also carries
+        // (scripts/build-sync-pkg.sh). The app's own registration needs the same values, so
+        // they are baked at compile time and empty when unset (a local dev build).
+        service_env: vec![
+            (
+                "NODESPACED_SYNC_SUPABASE_URL".to_string(),
+                option_env!("NODESPACED_SYNC_SUPABASE_URL")
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            (
+                "NODESPACED_SYNC_ANON_KEY".to_string(),
+                option_env!("NODESPACED_SYNC_ANON_KEY")
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+        ],
+    }
+}
+
+/// Where the update check looks and what the banner's Download button opens: the one Sync
+/// host (ADR-096). There is no auto-update; the banner links to the download page.
+fn update_source() -> UpdateSource {
+    UpdateSource {
+        latest: LatestVersionSource::VersionEndpoint {
+            url: "https://sync.nodespace.ai/sync/latest-version",
+        },
+        download_url: Some("https://sync.nodespace.ai/"),
+    }
+}
+
+/// What the Sync app adds to core's app (ADR-082 section 4.2).
+fn extensions() -> AppExtensions {
+    AppExtensions::none()
+        .daemon_profile(daemon_profile())
+        .update_source(update_source())
+        .plugin(tauri_plugin_nodespace_sync::init())
+        // The plugin's commands talk to the daemon on core's shared channel, which only
+        // exists once core has tried to start the daemon, and must follow a channel rebuild.
+        .on_daemon_ready(|ready| async move {
+            let grpc = ready.grpc;
+            // A fresh channel on every call, so a rebuilt channel is picked up without a cache.
+            tauri_plugin_nodespace_sync::connect(&ready.app, move || {
+                let grpc = grpc.clone();
+                Box::pin(async move { grpc.channel().await })
+            });
+        })
+        .on_channel_rebuilt(|app, _channel| async move {
+            tauri_plugin_nodespace_sync::channel_rebuilt(&app);
+        })
+}
+
+fn main() {
+    nodespace_app_lib::run(extensions(), context())
+}
+
+/// This crate's Tauri context: its tauri.conf.json, ACL and assets. Generic over the runtime
+/// so the tests build the same context on `MockRuntime`.
+fn context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
+#[cfg(test)]
+mod sync_plugin_tests;
+#[cfg(test)]
+mod window_capability_tests;
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn the_profile_names_the_one_daemon_and_the_sync_extension() {
+        let profile = daemon_profile();
+        assert_eq!(profile.binary_name, "nodespaced");
+        assert_eq!(profile.extensions, vec!["sync".to_string()]);
+    }
+
+    #[test]
+    fn the_profile_adds_no_variable_core_sets_itself() {
+        // `AppExtensions::daemon_profile` panics on a reserved key; building them is the check.
+        let _ = extensions();
+        for (key, _) in daemon_profile().service_env {
+            assert!(
+                key != "NODESPACED_SOCKET" && key != "NODESPACE_UI_BINARY",
+                "{key} is set by core's launcher"
+            );
+        }
+    }
+
+    #[test]
+    fn the_update_source_is_the_one_sync_host() {
+        let source = update_source();
+        match source.latest {
+            LatestVersionSource::VersionEndpoint { url } => {
+                assert_eq!(url, "https://sync.nodespace.ai/sync/latest-version")
+            }
+            _ => panic!("the Sync app reads its latest version from the Sync host"),
+        }
+        assert_eq!(source.download_url, Some("https://sync.nodespace.ai/"));
+    }
+}

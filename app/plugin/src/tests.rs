@@ -1,0 +1,506 @@
+//! The plugin's tests run against an in-process fake daemon: a hand-written tonic service for
+//! the two RPCs the plugin calls, reached over `tokio::io::duplex` (no socket, no network, no
+//! model, no real daemon, nothing registered with the OS).
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use hyper_util::rt::TokioIo;
+use tauri::test::{mock_app, MockRuntime};
+use tauri::Listener;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::{Stream, StreamExt};
+use tonic::codegen::{http, BoxFuture};
+use tonic::transport::{Channel, Endpoint, Server};
+use tonic::{Request, Response, Status};
+use tower::service_fn;
+
+use crate::commands::{self, forward_status, SyncStatus, Timing, STATUS_EVENT};
+use crate::pb::sync_status_event::State;
+use crate::pb::{SignOutRequest, SignOutResponse, SyncStatusEvent, WatchSyncStatusRequest};
+
+type EventStream = Pin<Box<dyn Stream<Item = Result<SyncStatusEvent, Status>> + Send>>;
+
+/// What one `WatchSyncStatus` call yields, then whether the stream stays open.
+struct Watch {
+    events: Vec<Result<SyncStatusEvent, Status>>,
+    stays_open: bool,
+}
+
+/// How the fake answers one `WatchSyncStatus` call.
+enum Script {
+    Stream(Watch),
+    Refuse(Box<Status>),
+}
+
+#[derive(Default)]
+struct Fake {
+    /// One script per call; a call with none left gets an open, silent stream.
+    watches: Mutex<VecDeque<Script>>,
+    watch_calls: AtomicUsize,
+    sign_out_result: Mutex<Option<Status>>,
+    sign_out_calls: AtomicUsize,
+}
+
+impl Fake {
+    fn script(&self, script: Script) {
+        self.watches.lock().unwrap().push_back(script);
+    }
+
+    fn next_watch(&self) -> Result<EventStream, Box<Status>> {
+        self.watch_calls.fetch_add(1, Ordering::SeqCst);
+        let script = match self.watches.lock().unwrap().pop_front() {
+            Some(Script::Stream(watch)) => watch,
+            Some(Script::Refuse(status)) => return Err(status),
+            None => Watch {
+                events: vec![],
+                stays_open: true,
+            },
+        };
+        let events = tokio_stream::iter(script.events);
+        Ok(if script.stays_open {
+            Box::pin(events.chain(tokio_stream::pending()))
+        } else {
+            Box::pin(events)
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeService(Arc<Fake>);
+
+impl tonic::server::NamedService for FakeService {
+    const NAME: &'static str = "nodespace.sync.v1.CloudSyncService";
+}
+
+impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
+    type Response = http::Response<tonic::body::BoxBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<tonic::body::BoxBody>) -> Self::Future {
+        let fake = self.0.clone();
+        match request.uri().path() {
+            "/nodespace.sync.v1.CloudSyncService/WatchSyncStatus" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::ServerStreamingService<WatchSyncStatusRequest> for Svc {
+                    type Response = SyncStatusEvent;
+                    type ResponseStream = EventStream;
+                    type Future = BoxFuture<Response<EventStream>, Status>;
+                    fn call(&mut self, _: Request<WatchSyncStatusRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.next_watch()
+                                .map(Response::new)
+                                .map_err(|status| *status)
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .server_streaming(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
+            "/nodespace.sync.v1.CloudSyncService/SignOut" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::UnaryService<SignOutRequest> for Svc {
+                    type Response = SignOutResponse;
+                    type Future = BoxFuture<Response<SignOutResponse>, Status>;
+                    fn call(&mut self, _: Request<SignOutRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.sign_out_calls.fetch_add(1, Ordering::SeqCst);
+                            match fake.sign_out_result.lock().unwrap().clone() {
+                                Some(status) => Err(status),
+                                None => Ok(Response::new(SignOutResponse {})),
+                            }
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
+            _ => Box::pin(async {
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("grpc-status", "12")
+                    .header("content-type", "application/grpc")
+                    .body(tonic::codegen::empty_body())
+                    .unwrap())
+            }),
+        }
+    }
+}
+
+/// A channel to `fake`, served in this process over an in-memory pipe.
+fn channel_to(fake: &Arc<Fake>) -> Channel {
+    let (pipes, incoming) = mpsc::unbounded_channel();
+    tokio::spawn(
+        Server::builder()
+            .add_service(FakeService(fake.clone()))
+            .serve_with_incoming(UnboundedReceiverStream::new(incoming).map(Ok::<_, io::Error>)),
+    );
+    Endpoint::from_static("http://fake-daemon.invalid").connect_with_connector_lazy(service_fn(
+        move |_| {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            let _ = pipes.send(server);
+            async move { Ok::<_, io::Error>(TokioIo::new(client)) }
+        },
+    ))
+}
+
+fn event(state: State, email: &str) -> SyncStatusEvent {
+    SyncStatusEvent {
+        state: state as i32,
+        detail: String::new(),
+        user_email: email.into(),
+    }
+}
+
+fn open(events: Vec<SyncStatusEvent>) -> Script {
+    Script::Stream(Watch {
+        events: events.into_iter().map(Ok).collect(),
+        stays_open: true,
+    })
+}
+
+/// A mock app whose plugin is connected to `fake`.
+fn app_connected_to(fake: &Arc<Fake>) -> tauri::AppHandle<MockRuntime> {
+    let app = mock_app();
+    let handle = app.handle().clone();
+    let channel = channel_to(fake);
+    crate::connect(&handle, move || {
+        let channel = channel.clone();
+        Box::pin(async move { channel })
+    });
+    // The mock app must outlive the test body; leaking one per test is fine.
+    std::mem::forget(app);
+    handle
+}
+
+/// Collects the payloads of `sync:status` events.
+fn collect_status_events(
+    app: &tauri::AppHandle<MockRuntime>,
+) -> mpsc::UnboundedReceiver<serde_json::Value> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    app.listen(STATUS_EVENT, move |event| {
+        let _ = tx.send(serde_json::from_str(event.payload()).expect("a JSON payload"));
+    });
+    rx
+}
+
+async fn next_event(rx: &mut mpsc::UnboundedReceiver<serde_json::Value>) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("a sync:status event arrives")
+        .expect("the listener is alive")
+}
+
+// ─── The status shape ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_status_carries_the_state_number_its_name_and_the_signed_in_email() {
+    let status = SyncStatus::from(event(State::AuthRequired, "a@example.com"));
+    assert_eq!(status.state, State::AuthRequired as i32);
+    assert_eq!(status.state_name, "AUTH_REQUIRED");
+    assert_eq!(status.user_email, "a@example.com");
+}
+
+#[test]
+fn a_state_number_this_plugin_does_not_know_is_named_unknown() {
+    let status = SyncStatus::from(SyncStatusEvent {
+        state: 999,
+        ..Default::default()
+    });
+    assert_eq!((status.state, status.state_name.as_str()), (999, "UNKNOWN"));
+}
+
+// ─── Commands before the daemon link exists ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
+    let app = mock_app();
+    let handle = app.handle().clone();
+    let not_connected = "the Sync daemon is not connected yet";
+    assert_eq!(
+        commands::current_status(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
+        commands::subscribe_status(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
+        commands::sign_out(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    // And a rebuild notice before connect is harmless.
+    crate::channel_rebuilt(&handle);
+}
+
+// ─── current_status ──────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn current_status_is_the_first_event_the_daemon_pushes() {
+    let fake = Arc::new(Fake::default());
+    fake.script(open(vec![
+        event(State::Connected, "me@example.com"),
+        event(State::Syncing, ""),
+    ]));
+    let app = app_connected_to(&fake);
+
+    let status = commands::current_status(app)
+        .await
+        .unwrap()
+        .expect("a status");
+
+    assert_eq!(status.state_name, "CONNECTED");
+    assert_eq!(status.user_email, "me@example.com");
+}
+
+#[tokio::test(start_paused = true)]
+async fn current_status_is_none_when_the_daemon_stays_silent() {
+    let fake = Arc::new(Fake::default()); // an open stream that never yields
+    let app = app_connected_to(&fake);
+
+    assert_eq!(commands::current_status(app).await, Ok(None));
+}
+
+#[tokio::test]
+async fn current_status_is_none_when_the_daemon_ends_the_stream_without_an_event() {
+    let fake = Arc::new(Fake::default());
+    fake.script(Script::Stream(Watch {
+        events: vec![],
+        stays_open: false,
+    }));
+    let app = app_connected_to(&fake);
+
+    assert_eq!(commands::current_status(app).await, Ok(None));
+}
+
+#[tokio::test]
+async fn current_status_reports_a_daemon_error() {
+    let fake = Arc::new(Fake::default());
+    fake.script(Script::Refuse(Box::new(Status::unavailable(
+        "daemon is starting",
+    ))));
+    let app = app_connected_to(&fake);
+
+    let error = commands::current_status(app).await.unwrap_err();
+
+    assert!(
+        error.contains("WatchSyncStatus failed") && error.contains("daemon is starting"),
+        "{error}"
+    );
+}
+
+// ─── sign_out ────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sign_out_calls_the_daemon_once() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    commands::sign_out(app).await.unwrap();
+
+    assert_eq!(fake.sign_out_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn sign_out_reports_a_daemon_error() {
+    let fake = Arc::new(Fake::default());
+    *fake.sign_out_result.lock().unwrap() = Some(Status::internal("keychain locked"));
+    let app = app_connected_to(&fake);
+
+    let error = commands::sign_out(app).await.unwrap_err();
+
+    assert!(
+        error.contains("SignOut failed") && error.contains("keychain locked"),
+        "{error}"
+    );
+}
+
+// ─── The status subscription ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn subscribing_forwards_each_daemon_event_as_a_sync_status_event() {
+    let fake = Arc::new(Fake::default());
+    fake.script(open(vec![
+        event(State::AuthRequired, ""),
+        event(State::Connected, "me@example.com"),
+    ]));
+    let app = app_connected_to(&fake);
+    let mut events = collect_status_events(&app);
+
+    commands::subscribe_status(app).await.unwrap();
+
+    let first = next_event(&mut events).await;
+    assert_eq!(first["state_name"], "AUTH_REQUIRED");
+    let second = next_event(&mut events).await;
+    assert_eq!(
+        (second["state_name"].as_str(), second["user_email"].as_str()),
+        (Some("CONNECTED"), Some("me@example.com"))
+    );
+}
+
+#[tokio::test]
+async fn subscribing_twice_runs_one_forwarder() {
+    let fake = Arc::new(Fake::default());
+    fake.script(open(vec![event(State::Connected, "")]));
+    let app = app_connected_to(&fake);
+    let mut events = collect_status_events(&app);
+
+    commands::subscribe_status(app.clone()).await.unwrap();
+    commands::subscribe_status(app.clone()).await.unwrap();
+    next_event(&mut events).await;
+    // A second forwarder would have opened a second stream by now.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_rebuilt_channel_makes_the_forwarder_open_the_stream_again() {
+    let fake = Arc::new(Fake::default());
+    fake.script(open(vec![event(State::Connected, "")]));
+    fake.script(open(vec![event(State::Syncing, "")]));
+    let app = app_connected_to(&fake);
+    let mut events = collect_status_events(&app);
+    commands::subscribe_status(app.clone()).await.unwrap();
+    assert_eq!(next_event(&mut events).await["state_name"], "CONNECTED");
+
+    crate::channel_rebuilt(&app);
+
+    // No DISCONNECTED flash on a rebuild: the next event is the new stream's.
+    assert_eq!(next_event(&mut events).await["state_name"], "SYNCING");
+    assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_shows_disconnected_and_is_opened_again() {
+    let fake = Arc::new(Fake::default());
+    fake.script(Script::Stream(Watch {
+        events: vec![Ok(event(State::Connected, ""))],
+        stays_open: false,
+    }));
+    fake.script(open(vec![event(State::Syncing, "")]));
+    let app = app_connected_to(&fake);
+    let mut events = collect_status_events(&app);
+
+    let task = tokio::spawn(forward_status(
+        app.clone(),
+        Timing {
+            subscribe: Duration::from_secs(5),
+            backoff: Duration::from_millis(10),
+        },
+    ));
+
+    assert_eq!(next_event(&mut events).await["state_name"], "CONNECTED");
+    let gone = next_event(&mut events).await;
+    assert_eq!(gone["state_name"], "DISCONNECTED");
+    assert_eq!(gone["detail"], "status stream ended");
+    assert_eq!(next_event(&mut events).await["state_name"], "SYNCING");
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_failed_subscribe_shows_disconnected_and_is_retried() {
+    let fake = Arc::new(Fake::default());
+    fake.script(Script::Refuse(Box::new(Status::unavailable("starting"))));
+    fake.script(open(vec![event(State::Connected, "")]));
+    let app = app_connected_to(&fake);
+    let mut events = collect_status_events(&app);
+
+    let task = tokio::spawn(forward_status(
+        app.clone(),
+        Timing {
+            subscribe: Duration::from_secs(5),
+            backoff: Duration::from_millis(10),
+        },
+    ));
+
+    let failed = next_event(&mut events).await;
+    assert_eq!(failed["state_name"], "DISCONNECTED");
+    assert!(failed["detail"].as_str().unwrap().contains("starting"));
+    assert_eq!(next_event(&mut events).await["state_name"], "CONNECTED");
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_outage_is_reported_once_not_on_every_retry() {
+    let fake = Arc::new(Fake::default());
+    for _ in 0..3 {
+        fake.script(Script::Refuse(Box::new(Status::unavailable("down"))));
+    }
+    fake.script(open(vec![event(State::Connected, "")]));
+    let app = app_connected_to(&fake);
+    let mut events = collect_status_events(&app);
+
+    let task = tokio::spawn(forward_status(
+        app.clone(),
+        Timing {
+            subscribe: Duration::from_secs(5),
+            backoff: Duration::from_millis(10),
+        },
+    ));
+
+    assert_eq!(next_event(&mut events).await["state_name"], "DISCONNECTED");
+    // The two further failed retries emit nothing: the next event is the recovery.
+    assert_eq!(next_event(&mut events).await["state_name"], "CONNECTED");
+    assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 4);
+    task.abort();
+}
+
+// ─── Permissions ─────────────────────────────────────────────────────────────────────────
+
+/// A command in build.rs that the default permission set does not grant is unreachable from
+/// the frontend; one the set grants that build.rs does not list is a typo Tauri would reject
+/// only at build time. Both directions are checked.
+#[test]
+fn the_default_permission_set_grants_exactly_the_commands_build_rs_lists() {
+    let build_rs = include_str!("../build.rs");
+    let list = build_rs
+        .split("const COMMANDS: &[&str] = &[")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("build.rs has a COMMANDS list");
+    let mut commands: Vec<String> = list
+        .split(',')
+        .map(|c| c.trim().trim_matches('"').replace('_', "-"))
+        .filter(|c| !c.is_empty())
+        .map(|c| format!("allow-{c}"))
+        .collect();
+    commands.sort();
+
+    let default: toml::Table = include_str!("../permissions/default.toml")
+        .parse()
+        .expect("default.toml is TOML");
+    let mut granted: Vec<String> = default["default"]["permissions"]
+        .as_array()
+        .expect("a permissions array")
+        .iter()
+        .map(|p| p.as_str().expect("a string").to_string())
+        .collect();
+    granted.sort();
+
+    assert_eq!(granted, commands);
+}

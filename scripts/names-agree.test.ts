@@ -3,14 +3,16 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 
 /**
- * Three names must agree or the installer and the product check disagree:
- *   1. the product value (`sync`): what the daemon reports with `--edition` and what the
- *      installer compares against (the app's `NodeSpaceProduct` plist key carries the same
- *      value; the app project does not exist on main yet, so it is not covered here),
+ * The names must agree or the installer, the app and the product check disagree:
+ *   1. the product value (`sync`): what the daemon reports with `--edition`, what the
+ *      installer compares against and what the app bundle's `NodeSpaceProduct` plist key says,
  *   2. the installer's own comparison (`EXPECTED_PRODUCT` in the postinstall script),
  *   3. the daemon's binary name: the `[[bin]]` name in the crate manifest, which must be the
  *      ONE daemon name core's default `binary_name` uses (no suffix), and which the plist,
- *      the postinstall script and the packaging script must all install/launch.
+ *      the postinstall script, the packaging script and the app's daemon profile must all
+ *      install/launch,
+ *   4. the extension id the daemon declares supported, which the app's daemon profile expects
+ *      the running daemon to report (the startup product check).
  * Each value is read from ONE place.
  */
 const ROOT = join(import.meta.dir, '..');
@@ -38,7 +40,13 @@ const postinstallDaemon = capture(read('scripts/pkg-resources/postinstall'), /^S
 const installPrefix = capture(read('scripts/pkg-resources/postinstall'), /^INSTALL_PREFIX="([^"]+)"/m, 'INSTALL_PREFIX');
 const pkgDaemon = capture(read('scripts/build-sync-pkg.sh'), /^DAEMON_BIN_NAME="([^"]+)"/m, 'DAEMON_BIN_NAME');
 
-describe('the three names agree', () => {
+const appMain = read('app/src/main.rs');
+const appBinaryName = capture(appMain, /const DAEMON_BINARY_NAME: &str = "([^"]+)";/, "the app's DAEMON_BINARY_NAME");
+const appExtensionId = capture(appMain, /const SYNC_EXTENSION_ID: &str = "([^"]+)";/, "the app's SYNC_EXTENSION_ID");
+const daemonExtensionId = capture(read('nodespaced-sync/src/sync_settings.rs'), /pub const SYNC_EXTENSION_ID: &str = "([^"]+)";/, "the daemon's SYNC_EXTENSION_ID");
+const appPlistProduct = capture(read('app/Info.sync.plist'), /<key>NodeSpaceProduct<\/key>\s*<string>([^<]+)<\/string>/, 'NodeSpaceProduct in the app plist');
+
+describe('the names agree', () => {
   test('the product value is `sync` and the installer compares against the same value', () => {
     expect(product).toBe('sync');
     expect(installerProduct).toBe(product);
@@ -52,6 +60,18 @@ describe('the three names agree', () => {
     expect(plistProgram).toBe(`${installPrefix}/${manifestBin}`);
     expect(postinstallDaemon).toBe(manifestBin);
     expect(pkgDaemon).toBe(manifestBin);
+  });
+
+  test('the app bundle declares the product the daemon reports', () => {
+    expect(appPlistProduct).toBe(product);
+  });
+
+  test('the app installs and starts the daemon the manifest builds', () => {
+    expect(appBinaryName).toBe(manifestBin);
+  });
+
+  test('the app expects the extension id the daemon declares supported', () => {
+    expect(appExtensionId).toBe(daemonExtensionId);
   });
 
   test('no script, workflow or example refers to the old suffixed binary name', () => {

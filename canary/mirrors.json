@@ -1,1 +1,15 @@
-[]
+[
+  {
+    "workaround": "app/src/window_capability_tests.rs",
+    "mirrors": "packages/desktop-app/src-tauri/src/window_capability_tests.rs",
+    "sha256": "9f56d22b1f8c54b7b69dc682ac88390138e87ad8b5d0d0816e50288120c0e930",
+    "note": "Core does not export its window-capability test, so the app crate carries a verbatim copy that runs against this crate's own context and ACL. If it needs porting twice, ask core for a generic hook."
+  },
+  {
+    "workaround": "app/build.rs:sync_external_bin_staging",
+    "mirrors": "packages/desktop-app/src-tauri/build.rs",
+    "lines": [1, 81],
+    "sha256": "155d1f314cba0b70bec244dfb1ba3b967e42992be9fa5d12892d7ecfb4917701",
+    "note": "Core's sidecar-staging loop (its sidecar list, the call to nodespace_app_build::sync_stale_sidecar and the order in main) is private to core's app crate, so the app's build script repeats it with the Sync sidecar list. If it needs porting twice, ask core for a generic hook."
+  }
+]

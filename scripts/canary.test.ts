@@ -4,6 +4,10 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import {
   checkMirrors,
+  APP_CHECKS,
+  APP_PREPARE,
+  CHECKS,
+  MANIFEST_FILES,
   currentPin,
   extractPins,
   formatReport,
@@ -14,6 +18,9 @@ import {
   parseLsRemote,
   parseManifest,
   renderCargoErrors,
+  scrubCredentials,
+  summarizeCargoTest,
+  summarizeSvelteCheck,
   runCanary,
   sha256,
   type Check,
@@ -27,10 +34,12 @@ const B = 'b'.repeat(40);
 const pinLine = (rev: string) =>
   `nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "${rev}" }`;
 
-// A throwaway sync tree: two manifests carrying five pins at `rev`.
+// A throwaway sync tree: three manifests carrying seven pins at `rev`.
 function fakeRepo(rev: string): string {
   const root = mkdtempSync(join(tmpdir(), 'canary-test-'));
   mkdirSync(join(root, 'nodespaced-sync'));
+  mkdirSync(join(root, 'app'));
+  writeFileSync(join(root, 'app/Cargo.toml'), ['a', 'b'].map(() => pinLine(rev)).join('\n') + '\n');
   writeFileSync(join(root, 'Cargo.toml'), `[dependencies]\n${pinLine(rev)}\nserde = "1"\n`);
   writeFileSync(
     join(root, 'nodespaced-sync/Cargo.toml'),
@@ -39,7 +48,7 @@ function fakeRepo(rev: string): string {
   return root;
 }
 const rewritePins = (root: string, rev: string) => {
-  for (const f of ['Cargo.toml', 'nodespaced-sync/Cargo.toml']) {
+  for (const f of ['Cargo.toml', 'nodespaced-sync/Cargo.toml', 'app/Cargo.toml']) {
     const p = join(root, f);
     writeFileSync(p, readFileSync(p, 'utf8').replace(/rev = "[0-9a-f]{40}"/g, `rev = "${rev}"`));
   }
@@ -74,12 +83,11 @@ describe('parseArgs', () => {
 });
 
 describe('pins', () => {
-  test('extracts five pins with file and line', () => {
+  test('extracts seven pins with file and line, the app manifest included', () => {
     const root = fakeRepo(A);
-    const pins = extractPins(
-      ['Cargo.toml', 'nodespaced-sync/Cargo.toml'].map((p) => ({ path: p, text: readFileSync(join(root, p), 'utf8') })),
-    );
-    expect(pins).toHaveLength(5);
+    const pins = extractPins(MANIFEST_FILES.map((p) => ({ path: p, text: readFileSync(join(root, p), 'utf8') })));
+    expect(pins).toHaveLength(7);
+    expect(pins.filter((p) => p.file === 'app/Cargo.toml')).toHaveLength(2);
     expect(pins[0]).toEqual({ file: 'Cargo.toml', line: 2, rev: A });
     expect(currentPin(pins)).toBe(A);
   });
@@ -89,8 +97,8 @@ describe('pins', () => {
   });
   test('wrong count and disagreeing pins are errors', () => {
     const one = [{ file: 'f', line: 1, rev: A }];
-    expect(() => currentPin(one)).toThrow('expected 5 core pins, found 1');
-    const mixed = Array.from({ length: 5 }, (_, i) => ({ file: 'f', line: i, rev: i === 3 ? B : A }));
+    expect(() => currentPin(one)).toThrow('expected 7 core pins, found 1');
+    const mixed = Array.from({ length: 7 }, (_, i) => ({ file: 'f', line: i, rev: i === 3 ? B : A }));
     expect(() => currentPin(mixed)).toThrow('disagree');
   });
   test('parseLsRemote prefers the peeled tag and matches exact names', () => {
@@ -260,6 +268,7 @@ describe('runCanary (orchestration with fakes)', () => {
     resolveRef: async () => B,
     bump: async (root, rev) => rewritePins(root, rev),
     openCore: async () => core,
+    ensureCore: async (root) => join(root, '.core'),
     checks,
     restore: async () => {},
     ...over,
@@ -278,8 +287,9 @@ describe('runCanary (orchestration with fakes)', () => {
     expect(text).toContain(`${A.slice(0, 12)} -> ${B.slice(0, 12)}`);
     expect(text).toContain('nodespaced-sync/src/a.rs (2)');
     expect(report.commits).toEqual(['abc one']);
-    // the pins really moved, all five
+    // the pins really moved, all seven (the app manifest too)
     expect(extractPins([{ path: 'x', text: readFileSync(join(root, 'Cargo.toml'), 'utf8') }])[0].rev).toBe(B);
+    expect(extractPins([{ path: 'x', text: readFileSync(join(root, 'app/Cargo.toml'), 'utf8') }]).map((p) => p.rev)).toEqual([B, B]);
   });
   test('passing checks exit zero', async () => {
     const root = fakeRepo(A);
@@ -356,5 +366,116 @@ describe('mirror check against a real throwaway git repo standing in for core', 
     expect(checkMirrors([e], { ...local, readCore: show(r1) })[0].status).toBe('ok');
     expect(checkMirrors([e], { ...local, readCore: show(r2) })[0].status).toBe('stale');
     expect(checkMirrors([{ ...e, mirrors: 'gone.rs' }], { ...local, readCore: show(r2) })[0].status).toBe('missing');
+  });
+});
+
+describe('the check list', () => {
+  test('lock alignment runs before the compile, the app checks after it, mirrors last', () => {
+    const names = CHECKS.map((c) => c.name);
+    expect(names[0]).toBe('core lock alignment');
+    expect(names.indexOf('cargo check --workspace --all-targets')).toBe(APP_PREPARE.length);
+    expect(names.slice(-1)).toEqual(['mirrored workarounds']);
+  });
+  test('the app checks cover config, app tests, frontend build, svelte-check, sync tests and the import boundary', () => {
+    expect(APP_CHECKS.map((c) => c.name)).toEqual([
+      'tauri config',
+      'app crate tests',
+      'frontend build',
+      'svelte-check',
+      'sync frontend tests',
+      'frontend import boundary',
+    ]);
+  });
+  test('the core checkout is made once and shared by every check', async () => {
+    const root = fakeRepo(A);
+    let made = 0;
+    const seen: string[] = [];
+    const needsCore = (name: string): Check => ({
+      name,
+      run: async (ctx) => {
+        seen.push(await ctx.coreCheckout());
+        return { name, ok: true, lines: [] };
+      },
+    });
+    const deps: Deps = {
+      resolveRef: async () => B,
+      bump: async (r, rev) => rewritePins(r, rev),
+      openCore: async () => ({ readFile: () => null, log: () => null }),
+      ensureCore: async (r) => {
+        made++;
+        return join(r, '.core');
+      },
+      checks: [needsCore('one'), needsCore('two'), needsCore('three')],
+      restore: async () => {},
+    };
+    await runCanary(root, { coreRef: 'main', maxErrors: 20, restore: false }, deps, () => {});
+    expect(made).toBe(1);
+    expect(seen).toEqual([join(root, '.core'), join(root, '.core'), join(root, '.core')]);
+  });
+  test('a core checkout that cannot be made fails the checks that need it, not the others', async () => {
+    const root = fakeRepo(A);
+    const needs: Check = { name: 'needs', run: async (ctx) => { await ctx.coreCheckout(); return { name: 'needs', ok: true, lines: [] }; } };
+    const free: Check = { name: 'free', run: async () => ({ name: 'free', ok: true, lines: [] }) };
+    const deps: Deps = {
+      resolveRef: async () => B,
+      bump: async (r, rev) => rewritePins(r, rev),
+      openCore: async () => ({ readFile: () => null, log: () => null }),
+      ensureCore: async () => { throw new Error('clone refused'); },
+      checks: [needs, free],
+      restore: async () => {},
+    };
+    const { report } = await runCanary(root, { coreRef: 'main', maxErrors: 20, restore: false }, deps, () => {});
+    expect(report.results.map((r) => [r.name, r.ok])).toEqual([['needs', false], ['free', true]]);
+    expect(report.results[0].lines[0]).toContain('clone refused');
+  });
+});
+
+describe('app check summaries', () => {
+  const CARGO_TEST = [
+    'running 3 tests',
+    'test a::ok ... ok',
+    'test window_capability_tests::the_app_crate_depends_directly ... FAILED',
+    'test b::also_bad ... FAILED',
+    'error: test failed, to rerun pass `-p nodespace-sync-app --bin nodespace-sync-app`',
+  ].join('\n');
+  test('failed tests are listed by name, the rerun hint is not an error', () => {
+    const s = summarizeCargoTest(CARGO_TEST, 10);
+    expect(s[0]).toBe('2 failed tests');
+    expect(s).toContain('  window_capability_tests::the_app_crate_depends_directly');
+    expect(s.join('\n')).not.toContain('to rerun');
+  });
+  test('compiler errors are listed and capped', () => {
+    const out = 'error[E0432]: unresolved import `a`\nerror[E0599]: no method\nerror: could not compile `x` (lib) due to 2 previous errors';
+    expect(summarizeCargoTest(out, 1)).toEqual(['2 compiler errors', '  error[E0432]: unresolved import `a`']);
+  });
+  test('a failure with neither says so and shows the tail', () => {
+    expect(summarizeCargoTest('Updating index\nfailed to select a version', 5)[0]).toContain('no failed test or compiler error');
+  });
+  test('svelte-check errors are file, position and message', () => {
+    const out = [
+      '1791 START "/x"',
+      '1791 ERROR "../../../app/frontend/index.ts" 18:7 "Type \'number\' is not assignable to type \'string\'."',
+      '1791 WARNING "a.svelte" 1:1 "unused"',
+      '1791 COMPLETED 10 FILES 1 ERRORS 1 WARNINGS 2 FILES_WITH_PROBLEMS',
+    ].join('\n');
+    expect(summarizeSvelteCheck(out, 5)).toEqual([
+      '1 type error',
+      "../../../app/frontend/index.ts 18:7: Type 'number' is not assignable to type 'string'.",
+    ]);
+    expect(summarizeSvelteCheck('boom', 5)[0]).toContain('no ERROR lines');
+  });
+});
+
+describe('scrubCredentials', () => {
+  test('drops the core token and the git header config, keeps the rest', () => {
+    const env = scrubCredentials({
+      CORE_REPO_PAT: 'x',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'http.extraheader',
+      GIT_CONFIG_VALUE_0: 'AUTHORIZATION: basic abc',
+      PATH: '/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    });
+    expect(Object.keys(env).sort()).toEqual(['GIT_CONFIG_GLOBAL', 'PATH']);
   });
 });

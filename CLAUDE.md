@@ -74,20 +74,23 @@ nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", re
 ```
 
 The HTTPS form works anonymously (no SSH auth needed in CI); pin an exact `rev` (not a
-moving tag) so builds are reproducible. The core crates are pinned in five places across two
-manifests — `Cargo.toml` and `nodespaced-sync/Cargo.toml` (`nodespace-core`,
-`nodespace-daemon`, `nodespace-agent`, `nodespace-nlp-engine`) — so never hand-edit the hash.
+moving tag) so builds are reproducible. The core crates are pinned in seven places across three
+manifests — `Cargo.toml`, `nodespaced-sync/Cargo.toml` (`nodespace-core`, `nodespace-daemon`,
+`nodespace-agent`, `nodespace-nlp-engine`) and `app/Cargo.toml` (`nodespace-app-lib`,
+`nodespace-app-build`) — so never hand-edit the hash.
 
 **Bumping the core pin is a single command:**
 
 ```bash
-bun run bump:core-rev              # advance all five pins to the tip of core's main
+bun run bump:core-rev              # advance all seven pins to the tip of core's main
 bun run bump:core-rev <rev|ref>    # or to an explicit 40-hex revision / branch / tag
 ```
 
 It rewrites every pin atomically and refreshes the tracked `Cargo.lock` (which captures the
-transitive graph). Review the diff, run `cargo test`, then commit the manifests and lockfile
-together. Because the pin is an exact revision, a force-push on core that orphans it will fail
+transitive graph). When the core checkout `.core/` exists (see the app section below) it also moves it to
+the new pin, aligns the Tauri-family and tonic versions in `Cargo.lock` to core's and regenerates the
+app's `tauri.conf.json` and `Info.sync.plist`; without it, it prints those two steps. Review the diff,
+run `cargo test`, then commit the manifests, lockfile and generated files together. Because the pin is an exact revision, a force-push on core that orphans it will fail
 the next `cargo fetch` loudly rather than silently drifting.
 
 ### Integration Surface with nodespace-core
@@ -199,18 +202,51 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 - `package.json` carries no runtime JS dependencies — only dev-only tooling typings. Do not
   turn this into a JavaScript project.
 
+### The desktop app (`app/`)
+
+The app follows [ADR-082](../nodespace-docs/decisions/082-core-extension-points-for-the-pro-app.md)
+and the [extension points guide](../nodespace-docs/architecture/extension-points.md). The assembly,
+in short:
+
+- **Crates.** `app/` (`nodespace-sync-app`) calls core's `nodespace_app_lib::run` with the Sync
+  `AppExtensions`: the daemon profile (binary `nodespaced`, the supported extension id `sync`, the
+  service environment), the update source (the one Sync host) and the plugin. `app/plugin/`
+  (`tauri-plugin-nodespace-sync`, `links` key) holds the Sync commands (`current_status`,
+  `subscribe_status`, `sign_out`), generated from the daemon's own proto file. The app crate grants
+  them through its own capability file (`app/capabilities/sync-window.json`) and depends directly on
+  every plugin crate a capability names; a test fails when one is missing.
+- **Frontend.** Core's frontend is built in the pinned core checkout `.core/` with
+  `NODESPACE_EXTENSIONS=app/frontend/index.ts`. The Sync frontend imports only
+  `@nodespace/extension-api`, `@tauri-apps/api` and `svelte` (`bun run check:app-frontend`).
+- **Config.** `app/tauri.conf.json` and `app/Info.sync.plist` are generated from core's config at the
+  pin plus `app/tauri.overlay.json` (`bun run gen:tauri-conf`; it refuses a core checkout that is not at
+  the pin). Identifier `com.nodespace.desktop`; the bundle's `NodeSpaceProduct` is `sync`. Core's
+  `binaries/nodespaced` sidecar entry is kept: the Sync daemon is staged at that path.
+- **Core artifacts.** The CLI and the skill installer are fetched from core's release
+  (`bun run fetch:core-artifacts`, checksum-verified), never built from source here.
+- **Lockfile.** `Cargo.lock` must resolve the same Tauri-family and tonic versions as core's lock at the
+  pin (`bun run check:core-lock`, `--fix` aligns them).
+- **Local build.** `bun run build:app` makes an unsigned debug `.app`. It never launches anything.
+- **Not built here yet.** Signing and notarization (the installer pipeline), the embedding model, and
+  the Sync screens beyond the placeholder settings section.
+
 ### Core Canary and Mirrored Workarounds
 
 A scheduled job (`.github/workflows/canary.yml`, `bun run canary` locally) moves the core pin
 without committing and runs the checks, so a core change that would break Sync is seen the night
-it lands, not when we next bump. Every workaround in this repo that **mirrors core code** (a
-copied test, a name removed from core's configuration) carries a comment directly above it naming
+it lands, not when we next bump. The checks are the workspace compile, the app checks (lock
+alignment, the generated Tauri config, the app crate and plugin tests, core's frontend built with the
+Sync extension, `svelte-check`, the Sync frontend tests, the import boundary) and the mirrored
+workarounds; the header of `scripts/canary.ts` lists them with their commands. The app checks put a
+checkout of core at the new pin in `.core/` (git-ignored) and need the Tauri system libraries on Linux. Every workaround in this repo that **mirrors core code** (a
+copied test, a repeated build-script loop) carries a comment directly above it naming
 the core file it mirrors, and has one entry in `canary/mirrors.json` (`workaround`, `mirrors`,
 `sha256`, `note`; the format is in the header of `scripts/canary.ts`). The canary hashes the
 mirrored file at the target core revision and fails, naming the entry, when it changed: a quiet
-core change that does not break the build would otherwise leave the copy stale. If either of the
-two known workarounds (the copied window-capability test, removing core's sidecar entry by name)
-bites twice, that is the signal for core to add a generic hook.
+core change that does not break the build would otherwise leave the copy stale. The two registered
+today are the copied window-capability test (`app/src/window_capability_tests.rs`) and the sidecar
+staging loop of `app/build.rs`. If either bites twice, that is the signal for core to add a generic
+hook.
 
 ### Pre-Push Test Gate
 

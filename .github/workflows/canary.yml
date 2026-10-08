@@ -2,13 +2,15 @@
 #
 # Core makes no compatibility promise about its extension points (ADR-082 section 8), so a
 # core change reaches Sync only when Sync moves its pin. This job moves the pin WITHOUT
-# committing (scripts/canary.ts drives scripts/bump-core-rev.ts), runs the checks that
-# exist today (cargo check of the workspace, the mirrored-workarounds check) and fails the
-# job with a report of what moved and what broke. See the header of scripts/canary.ts.
+# committing (scripts/canary.ts drives scripts/bump-core-rev.ts), runs the checks (cargo check
+# of the workspace, the app checks against a checkout of the new core in .core, the
+# mirrored-workarounds check) and fails the job with a report of what moved and what broke.
+# See the header of scripts/canary.ts for the list.
 #
 # Cost (ADR-047 limits hosted CI): ONE Linux job per night, a bounded timeout, caches for
 # the cargo registry and build output, and a concurrency group so runs never overlap. No
-# bundling, signing or notarization (those need macOS and stay in release.yml).
+# bundling, signing or notarization (those need macOS and stay in release.yml). The app checks
+# add a clone of core, its bun install and a frontend build to the daemon's compile.
 #
 # Required secret: CORE_REPO_PAT (repo-read token for the private nodespace-core), the same
 # secret release.yml and build-tenant-image.yml use. It is only ever passed through `env:`
@@ -42,7 +44,7 @@ jobs:
   canary:
     name: Sync against the next core
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: never
@@ -54,11 +56,13 @@ jobs:
       # (bindgen), pkg-config + libssl-dev, protobuf-compiler (tonic/prost build scripts),
       # libdbus-1-dev (the keyring crate's Linux backend). VERIFIED by the first hosted run:
       # core's nodespace-daemon pulls tray-icon, which needs libgtk-3-dev and
-      # libayatana-appindicator3-dev (libxdo-dev for muda). The app project later adds
-      # libwebkit2gtk-4.1-dev and libsoup-3.0-dev.
+      # libayatana-appindicator3-dev (libxdo-dev for muda). The app crate adds Tauri's Linux
+      # libraries: libwebkit2gtk-4.1-dev, libsoup-3.0-dev and librsvg2-dev. UNVERIFIED until a
+      # hosted run compiles the app crate; adjust here when a run shows a gap.
       APT_PACKAGES: >-
         build-essential cmake clang libclang-dev pkg-config libssl-dev
         protobuf-compiler libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+        libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev
     steps:
       - name: Check out sync
         uses: actions/checkout@v4
