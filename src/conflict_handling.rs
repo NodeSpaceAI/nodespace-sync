@@ -308,6 +308,18 @@ impl ConflictHandling {
                     .await
             }
         };
+        // A drop that did not complete (a node changed mid-delete, a failed delete,
+        // nothing there) may have deleted some of the journaled nodes already, so
+        // their records are the only copy until a retry finishes: keep them through
+        // journal rotation. A completed drop releases them.
+        if action == LocalAction::DropLocal {
+            if matches!(outcome, Ok(true)) {
+                self.journal.release(&node_id);
+            } else {
+                self.journal
+                    .protect(&node_id, journaled.keys().cloned().chain([node_id.clone()]));
+            }
+        }
         match outcome {
             Ok(true) => {}
             Ok(false) => {
@@ -347,6 +359,8 @@ pub(crate) mod test_support {
         /// never settles): each call returns one node whose version is the call number.
         pub never_settles: AtomicBool,
         pub preview_calls: Mutex<usize>,
+        /// What `drop_local` answers (a held drop answers `false`).
+        pub drop_completes: AtomicBool,
         /// The journaled set each `drop_local` was handed.
         pub dropped_with: Mutex<Vec<Journaled>>,
     }
@@ -362,6 +376,7 @@ pub(crate) mod test_support {
                 previews: Mutex::new(Default::default()),
                 never_settles: AtomicBool::new(false),
                 preview_calls: Mutex::new(0),
+                drop_completes: AtomicBool::new(true),
                 dropped_with: Mutex::new(Vec::new()),
             })
         }
@@ -426,7 +441,7 @@ pub(crate) mod test_support {
                     .lock()
                     .unwrap()
                     .push((node_id.to_string(), LocalAction::DropLocal));
-                Ok(true)
+                Ok(self.drop_completes.load(Ordering::SeqCst))
             })
         }
     }
@@ -750,5 +765,64 @@ mod tests {
             h.repeat.first_refused.lock().await.len() <= 2,
             "never grows past the cap"
         );
+    }
+
+    /// A held drop (it answered `false` after journaling) keeps the records of its
+    /// nodes through rotation; a completed retry releases them.
+    #[tokio::test]
+    async fn a_held_drop_protects_its_records_until_a_retry_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Cap of 1 byte: every append rotates.
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            1,
+            crate::conflict_journal::notice_channel(),
+        ));
+        let local = test_support::FakeLocal::new(true);
+        *local.lost.lock().unwrap() = vec![lost("c0", "child text", 1)];
+        local
+            .drop_completes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let h = ConflictHandling::new(journal.clone(), local.clone());
+
+        h.resolve(
+            SupersededEdit::new("root", ConflictCause::Rls),
+            LocalAction::DropLocal,
+        )
+        .await;
+        // Unrelated losses push the journal through several rotations.
+        for i in 0..4 {
+            journal
+                .record(&SupersededEdit::new(
+                    format!("other{i}"),
+                    ConflictCause::Occ,
+                ))
+                .unwrap();
+        }
+        let ids: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+        assert!(
+            ids.contains(&"c0".to_string()) && ids.contains(&"root".to_string()),
+            "the held operation's records survive rotation: {ids:?}"
+        );
+
+        // The retry completes: released, so rotation may drop them again.
+        local
+            .drop_completes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.resolve(
+            SupersededEdit::new("root", ConflictCause::Rls),
+            LocalAction::DropLocal,
+        )
+        .await;
+        for i in 4..9 {
+            journal
+                .record(&SupersededEdit::new(
+                    format!("other{i}"),
+                    ConflictCause::Occ,
+                ))
+                .unwrap();
+        }
+        let ids: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+        assert!(!ids.contains(&"c0".to_string()), "released: {ids:?}");
     }
 }

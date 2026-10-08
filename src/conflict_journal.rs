@@ -25,6 +25,24 @@
 //! ([`ConflictJournal::read_all`]) return the older generation first, so the order is
 //! chronological.
 //!
+//! Rotation is the only place a record is ever lost, so it says so: before the old
+//! generation is replaced, a `warn` names how many records go with it
+//! ([`ConflictJournal::dropped_on_rotation`] counts them). Records of an **open
+//! held operation** are exempt: a subtree drop or tombstone that was held back (a node
+//! changed while it was being deleted) has already deleted some of its journaled
+//! nodes, so the journal holds their only copy until the operation completes. Such
+//! nodes are registered with [`ConflictJournal::protect`]; rotation carries their
+//! records into the new generation instead of dropping them, until
+//! [`ConflictJournal::release`].
+//!
+//! # Duplicates
+//!
+//! A node that keeps losing the same way (the replace is skipped because the person
+//! kept typing, the next push loses again) would append the same full content each
+//! time and evict unrelated older records. An append identical to the PREVIOUS record
+//! for the same node (cause, losing content and properties, winning version) is
+//! skipped while that earlier record is still on disk, and counts as recorded.
+//!
 //! # Notification
 //!
 //! Every recorded edit also emits a [`ConflictNotice`] on a `tokio` broadcast channel
@@ -34,15 +52,17 @@
 //! superseded. Only a record that was actually written is announced: a failed append
 //! sends no notice, and callers treat the failure as "do not destroy the local edit".
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Why an edit lost (ADR-068 §6). Serialised as `occ`, `delete_wins`, `rls`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +215,43 @@ pub struct ConflictJournal {
     /// an append.
     io: Mutex<()>,
     notices: broadcast::Sender<ConflictNotice>,
+    /// Duplicate suppression, open-operation protection and the rotation count.
+    book: Mutex<Book>,
+    dropped: AtomicU64,
+}
+
+/// Most node ids the open-operation protection holds. Past it the oldest group is
+/// released: the journal stays bounded even if operations never complete.
+const MAX_PROTECTED_IDS: usize = 10_000;
+/// Most nodes whose last record is remembered for duplicate suppression.
+const MAX_REMEMBERED: usize = 4096;
+
+#[derive(Default)]
+struct Book {
+    /// Number of rotations so far.
+    epoch: u64,
+    /// node id -> (fingerprint of its last record, the epoch it was written in).
+    last: HashMap<String, (String, u64)>,
+    /// Open held operations: group key -> node ids whose records must survive
+    /// rotation. Insertion order is kept for eviction.
+    protected: Vec<(String, HashSet<String>)>,
+}
+
+impl Book {
+    fn is_protected(&self, node_id: &str) -> bool {
+        self.protected.iter().any(|(_, ids)| ids.contains(node_id))
+    }
+}
+
+/// What makes two records "the same loss": everything but the timestamps.
+fn fingerprint(edit: &SupersededEdit) -> String {
+    format!(
+        "{}|{:?}|{:?}|{:?}",
+        edit.cause.as_str(),
+        edit.losing_content,
+        edit.losing_properties,
+        edit.winning_version
+    )
 }
 
 impl ConflictJournal {
@@ -228,7 +285,36 @@ impl ConflictJournal {
             max_bytes,
             io: Mutex::new(()),
             notices,
+            book: Mutex::new(Book::default()),
+            dropped: AtomicU64::new(0),
         }
+    }
+
+    /// How many records rotation has dropped since this journal was opened.
+    pub fn dropped_on_rotation(&self) -> u64 {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// Keep the records of `node_ids` through rotation until [`Self::release`] of the
+    /// same `group` (a held operation: some of these nodes are already deleted
+    /// locally, so the journal holds their only copy). Re-protecting a group
+    /// replaces its set.
+    pub fn protect(&self, group: &str, node_ids: impl IntoIterator<Item = String>) {
+        let ids: HashSet<String> = node_ids.into_iter().collect();
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        b.protected.retain(|(g, _)| g != group);
+        b.protected.push((group.to_string(), ids));
+        while b.protected.iter().map(|(_, i)| i.len()).sum::<usize>() > MAX_PROTECTED_IDS
+            && b.protected.len() > 1
+        {
+            b.protected.remove(0);
+        }
+    }
+
+    /// The operation completed: its records may rotate out like any other.
+    pub fn release(&self, group: &str) {
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        b.protected.retain(|(g, _)| g != group);
     }
 
     /// The path of the older generation (`….jsonl.1`).
@@ -248,10 +334,15 @@ impl ConflictJournal {
     pub fn record(&self, edit: &SupersededEdit) -> std::io::Result<()> {
         let appended = self.append(edit);
         match &appended {
-            Ok(()) => info!(
+            Ok(true) => info!(
                 node_id = %edit.node_id,
                 cause = edit.cause.as_str(),
                 "conflict journal: recorded superseded edit"
+            ),
+            Ok(false) => debug!(
+                node_id = %edit.node_id,
+                cause = edit.cause.as_str(),
+                "conflict journal: identical to this node's previous record, still on disk — not repeated"
             ),
             Err(e) => warn!(
                 node_id = %edit.node_id,
@@ -260,28 +351,64 @@ impl ConflictJournal {
                 "conflict journal: append failed (sync unaffected)"
             ),
         }
-        // Only a record that exists is announced. No receivers is normal (no app
-        // attached); ignore the send error.
-        if appended.is_ok() {
+        // Only a record that was newly written is announced. No receivers is normal
+        // (no app attached); ignore the send error.
+        if matches!(appended, Ok(true)) {
             let _ = self.notices.send(ConflictNotice {
                 node_id: edit.node_id.clone(),
                 cause: edit.cause,
                 detected_at: edit.detected_at,
             });
         }
-        appended
+        appended.map(|_| ())
     }
 
-    fn append(&self, edit: &SupersededEdit) -> std::io::Result<()> {
+    /// `Ok(true)` when a line was written, `Ok(false)` for a skipped exact repeat.
+    fn append(&self, edit: &SupersededEdit) -> std::io::Result<bool> {
         let line = serde_json::to_string(&JournalLine::SupersededEdit(edit.clone()))
             .map_err(std::io::Error::other)?;
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
+        let print = fingerprint(edit);
+        {
+            // Skip an exact repeat of this node's previous record while that record
+            // is still on disk (written in this or the previous generation).
+            let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((last, epoch)) = b.last.get(&edit.node_id) {
+                if *last == print && b.epoch < epoch + 2 {
+                    return Ok(false);
+                }
+            }
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let mut carried: Vec<String> = Vec::new();
         if std::fs::metadata(&self.path).is_ok_and(|m| m.len() >= self.max_bytes) {
-            // Replaces any existing `.1`: the oldest generation is what is dropped.
+            // The generation about to be replaced: say what goes, keep what an open
+            // operation still needs.
+            let mut total = 0usize;
+            if let Ok(old) = std::fs::read_to_string(self.rotated_path()) {
+                let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+                for l in old.lines().filter(|l| !l.trim().is_empty()) {
+                    total += 1;
+                    if let Ok(JournalLine::SupersededEdit(e)) = serde_json::from_str(l) {
+                        if b.is_protected(&e.node_id) {
+                            carried.push(l.to_string());
+                        }
+                    }
+                }
+            }
+            let dropped = total - carried.len();
+            if dropped > 0 {
+                self.dropped.fetch_add(dropped as u64, Ordering::SeqCst);
+                warn!(
+                    dropped,
+                    kept = carried.len(),
+                    "conflict journal: rotation is discarding the oldest generation — these superseded edits are no longer recoverable"
+                );
+            }
             std::fs::rename(&self.path, self.rotated_path())?;
+            self.book.lock().unwrap_or_else(|p| p.into_inner()).epoch += 1;
             // Make the rename itself durable.
             sync_dir(self.path.parent());
         }
@@ -290,6 +417,11 @@ impl ConflictJournal {
             .create(true)
             .append(true)
             .open(&self.path)?;
+        // Records an open held operation still needs go first into the new
+        // generation (one write per record, flushed with the rest below).
+        for l in &carried {
+            file.write_all(format!("{l}\n").as_bytes())?;
+        }
         // One write per record so a crash cannot leave half a line followed by a
         // good one.
         file.write_all(format!("{line}\n").as_bytes())?;
@@ -302,7 +434,13 @@ impl ConflictJournal {
             // loss can lose the whole file though its data was flushed.
             sync_dir(self.path.parent());
         }
-        Ok(())
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        if b.last.len() >= MAX_REMEMBERED {
+            b.last.clear();
+        }
+        let epoch = b.epoch;
+        b.last.insert(edit.node_id.clone(), (print, epoch));
+        Ok(true)
     }
 
     /// Every record still on disk, oldest first (older generation, then current).
@@ -490,5 +628,115 @@ mod tests {
         let mut f = std::fs::File::create(dir.path().join("x")).unwrap();
         f.write_all(b"data").unwrap();
         flush_to_disk(&f).unwrap();
+    }
+
+    #[test]
+    fn rotation_counts_the_records_it_discards() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        j.record(&edit("b", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.dropped_on_rotation(), 0, "nothing was in .1 yet");
+        j.record(&edit("c", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.dropped_on_rotation(), 1, "a went with the old generation");
+        j.record(&edit("d", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.dropped_on_rotation(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_identical_repeat_for_the_same_node_is_not_appended_or_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        let mut rx = j.subscribe();
+        j.record(&edit("n1", ConflictCause::Occ)).unwrap();
+        // Same loss, later detection time: still a repeat.
+        let mut again = edit("n1", ConflictCause::Occ);
+        again.detected_at += chrono::Duration::seconds(5);
+        j.record(&again).unwrap();
+        assert_eq!(j.read_all().len(), 1);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "a skipped repeat is not announced");
+    }
+
+    #[test]
+    fn a_different_loss_or_an_alternating_one_is_still_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        let a = edit("n1", ConflictCause::Occ);
+        let mut b = edit("n1", ConflictCause::Occ);
+        b.losing_content = Some("other text".into());
+        let mut c = edit("n1", ConflictCause::Occ);
+        c.winning_version = Some(8);
+        let d = edit("n1", ConflictCause::Rls);
+        for e in [&a, &b, &a, &c, &d] {
+            j.record(e).unwrap();
+        }
+        assert_eq!(
+            j.read_all().len(),
+            5,
+            "A,B,A is not a repeat of the last record"
+        );
+    }
+
+    /// Once the earlier identical record has rotated out of both generations, the
+    /// repeat is written again (it must not be skipped on the strength of a record
+    /// that no longer exists).
+    #[test]
+    fn a_repeat_is_recorded_again_once_the_earlier_one_has_rotated_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record(&edit("n1", ConflictCause::Occ)).unwrap();
+        j.record(&edit("x1", ConflictCause::Occ)).unwrap(); // rotation 1: n1 in .1
+                                                            // n1 is still on disk (in .1): a repeat is skipped.
+        j.record(&edit("n1", ConflictCause::Occ)).unwrap();
+        let n = |j: &ConflictJournal| {
+            j.read_all()
+                .into_iter()
+                .filter(|e| e.node_id == "n1")
+                .count()
+        };
+        assert_eq!(n(&j), 1);
+        j.record(&edit("x2", ConflictCause::Occ)).unwrap(); // rotation 2: n1 gone
+        assert_eq!(n(&j), 0);
+        j.record(&edit("n1", ConflictCause::Occ)).unwrap();
+        assert_eq!(
+            n(&j),
+            1,
+            "written again, not skipped for a record that is gone"
+        );
+    }
+
+    /// Protected nodes' records are carried through rotation; released ones are not.
+    #[test]
+    fn protected_records_survive_rotation_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record(&edit("held", ConflictCause::Rls)).unwrap();
+        j.protect("op", ["held".to_string()]);
+        for i in 0..5 {
+            j.record(&edit(&format!("other{i}"), ConflictCause::Occ))
+                .unwrap();
+        }
+        let ids: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
+        assert!(ids.contains(&"held".to_string()), "{ids:?}");
+        j.release("op");
+        for i in 5..10 {
+            j.record(&edit(&format!("other{i}"), ConflictCause::Occ))
+                .unwrap();
+        }
+        let ids: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
+        assert!(!ids.contains(&"held".to_string()), "released: {ids:?}");
+    }
+
+    /// The protection set is bounded: past the cap the oldest group is released.
+    #[test]
+    fn protection_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        j.protect("old", (0..MAX_PROTECTED_IDS).map(|i| format!("o{i}")));
+        j.protect("new", (0..10).map(|i| format!("n{i}")));
+        let b = j.book.lock().unwrap();
+        assert!(!b.is_protected("o0"), "the oldest group was released");
+        assert!(b.is_protected("n0"));
     }
 }
