@@ -43,6 +43,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
+use crate::conflict_handling::{ConflictHandling, LocalAction};
+use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{
     FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome, COL_IN_NODE,
@@ -91,6 +93,26 @@ fn authoritative_cloud_time(
     fallback_modified_at: DateTime<Utc>,
 ) -> DateTime<Utc> {
     cache.get(node_id).unwrap_or(fallback_modified_at)
+}
+
+/// The losing local edit as the conflict journal records it, read from the row the
+/// push was about to write. `base` is the OCC version the write was based on.
+fn losing_edit(
+    id: &str,
+    cause: ConflictCause,
+    push: &PushNode,
+    base: Option<i64>,
+) -> SupersededEdit {
+    SupersededEdit::new(id, cause)
+        .losing(
+            push.row
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            push.row.get("properties").cloned(),
+            Some(push.local_modified_at),
+        )
+        .base(base)
 }
 
 /// What the orchestrator resolves a `node_id` into so the consumer can push it.
@@ -720,13 +742,13 @@ fn coalesce_push_batch(batch: Vec<EventEnvelope>) -> Vec<EventEnvelope> {
 
 /// Domain-event → PostgREST push consumer. One per running sync session.
 /// How long a node's push stays suppressed after it lost LWW and its local edit
-/// was moved to Recovered Items. Long enough to swallow the immediate re-push that
+/// was journaled and replaced by the cloud version. Long enough to swallow the immediate re-push that
 /// the resolution itself provokes, short enough to bound the delay of a genuine
 /// later user edit to the same node (such an edit within the window has its event
 /// dropped and is re-pushed via the unsynced-node backstop, not lost). The
 /// connect-heal reconciliation sweep re-pushes any node the window happened to
 /// gate, so nothing is permanently withheld.
-const RECOVERED_REPUSH_DEBOUNCE: Duration = Duration::from_secs(5);
+const LOST_LWW_REPUSH_DEBOUNCE: Duration = Duration::from_secs(5);
 
 /// Minimum spacing between pending-delete drains attempted from the push loop.
 ///
@@ -741,24 +763,24 @@ const DELETE_DRAIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Breaks the self-feeding conflict loop (ADR-026 LWW).
 ///
-/// When a push loses LWW, the losing local edit is moved to Recovered Items — which
-/// is itself a local edit, so it produces a fresh domain event that the consumer
-/// would push right back. Under a re-pull storm the cloud row is still newer, so
-/// that re-push loses again and moves to Recovered Items again: a bounded set of
-/// nodes churns `conflict → move-to-Recovered-Items → push → cloud-wins → …`,
+/// When a push loses LWW, the losing local edit is journaled and the local node is
+/// replaced by the cloud version. Replacing is itself a local write, so it can
+/// produce a fresh domain event that the consumer would push right back. Under a
+/// re-pull storm the cloud row is still newer, so that re-push loses again: a
+/// bounded set of nodes churns `conflict → journal → push → cloud-wins → …`,
 /// amplifying itself off a transient burst.
 ///
 /// Recording the loss here makes the very next push of that same node a no-op for a
 /// short window, so a resolution can't immediately re-conflict. The entry expires
 /// after `window` (a real later edit still pushes) and a successful push clears it
-/// at once, so a legitimate Recovered-Items edit is never permanently blocked.
-struct RecoveredItemsDebounce {
+/// at once, so a legitimate later edit is never permanently blocked.
+struct LostLwwDebounce {
     /// Node id → the instant its local edit last lost LWW to a newer cloud row.
     seen: Mutex<HashMap<String, Instant>>,
     window: Duration,
 }
 
-impl RecoveredItemsDebounce {
+impl LostLwwDebounce {
     fn new(window: Duration) -> Self {
         Self {
             seen: Mutex::new(HashMap::new()),
@@ -766,7 +788,7 @@ impl RecoveredItemsDebounce {
         }
     }
 
-    /// Remember that `id` just lost LWW and was moved to Recovered Items.
+    /// Remember that `id` just lost LWW and was journaled.
     async fn note_loss(&self, id: &str) {
         self.seen
             .lock()
@@ -826,7 +848,10 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// Suppresses the immediate re-push of a node that just lost LWW and was moved
     /// to Recovered Items, so a conflict resolution can't feed itself into a churn
     /// loop under a re-pull storm.
-    recovered_debounce: RecoveredItemsDebounce,
+    lost_lww_debounce: LostLwwDebounce,
+    /// Journal + local resolver for a write that lost (ADR-026, ADR-096 §7). `None`
+    /// (tests, a session without a journal) keeps the old log-only behaviour.
+    conflicts: Option<ConflictHandling>,
     /// When the push loop last attempted a pending-delete drain, so a queue that
     /// keeps failing costs one dead round-trip per [`DELETE_DRAIN_INTERVAL`] rather
     /// than one per burst. `None` until the first attempt.
@@ -851,6 +876,8 @@ pub struct SupabasePushConsumerParams<F> {
     pub fetch: F,
     pub cancel: CancellationToken,
     pub sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    /// Where a losing write is recorded and how the local node is brought into line.
+    pub conflicts: Option<ConflictHandling>,
 }
 
 impl<F, Fut> SupabasePushConsumer<F, Fut>
@@ -869,6 +896,7 @@ where
             fetch,
             cancel,
             sync_state,
+            conflicts,
         } = params;
         Self {
             rx,
@@ -880,7 +908,8 @@ where
             fetch,
             cancel,
             sync_state,
-            recovered_debounce: RecoveredItemsDebounce::new(RECOVERED_REPUSH_DEBOUNCE),
+            lost_lww_debounce: LostLwwDebounce::new(LOST_LWW_REPUSH_DEBOUNCE),
+            conflicts,
             last_delete_drain: Mutex::new(None),
             _phantom: PhantomData,
         }
@@ -891,7 +920,7 @@ where
     async fn mark_pushed(&self, node_id: &str, cloud_version: i64) {
         // A confirmed push means this node converged with the cloud — drop any
         // Recovered-Items debounce so a following edit isn't needlessly held.
-        self.recovered_debounce.clear(node_id).await;
+        self.lost_lww_debounce.clear(node_id).await;
         record_pushed(&self.sync_state, node_id, cloud_version).await;
     }
 
@@ -1032,14 +1061,13 @@ where
         }
 
         // Break the self-feeding conflict loop: a node whose push just lost LWW had
-        // its local edit moved to Recovered Items. Re-pushing it right away — the
-        // move-to-Recovered-Items is itself a local edit that fires a fresh event —
-        // would only re-conflict and move it again, a churn that amplifies off a
-        // re-pull storm. Suppress that immediate re-push; the window expires (a real
-        // later edit still pushes) and the reconciliation sweep re-pushes anything
-        // this happened to gate.
-        if self.recovered_debounce.suppress_repush(&node_id).await {
-            debug!(node_id, "supabase push skip: recently moved to Recovered Items — debouncing re-push to break the conflict loop");
+        // its local edit journaled and its local node replaced. Re-pushing it right
+        // away would only re-conflict, a churn that amplifies off a re-pull storm.
+        // Suppress that immediate re-push; the window expires (a real later edit
+        // still pushes) and the reconciliation sweep re-pushes anything this
+        // happened to gate.
+        if self.lost_lww_debounce.suppress_repush(&node_id).await {
+            debug!(node_id, "supabase push skip: just lost a conflict — debouncing re-push to break the conflict loop");
             return Ok(());
         }
 
@@ -1099,9 +1127,12 @@ where
                         )
                     }
                     // An INSERT 0-rows is an RLS rejection (stranger / lost access),
-                    // not an OCC conflict — there's nothing to rebase onto.
+                    // not an OCC conflict — there's nothing to rebase onto. The local
+                    // node is dropped like a lost-access subtree and the edit is
+                    // journaled with cause `rls` (ADR-096 §7).
                     InsertNodeOutcome::RlsRejected => {
-                        warn!(node_id, "supabase push: insert RLS-rejected")
+                        warn!(node_id, "supabase push: insert RLS-rejected");
+                        self.handle_rls_insert_rejected(&node_id, &push).await;
                     }
                 }
             }
@@ -1132,9 +1163,13 @@ where
     ///
     /// - cloud advanced past `base` → **ContentOnly** → rebase the local patch on
     ///   the current cloud version and re-push once (local content wins).
-    /// - cloud row absent → cloud deletion wins; the local edit is lost (the
-    ///   Recovered-Items surface is T18).
-    /// - cloud unchanged at `base` → not an OCC conflict (an RLS rejection).
+    /// - cloud row absent after a prior sync → the cloud delete wins; the edit is
+    ///   journaled (`delete_wins`) and the local node dropped.
+    /// - cloud advanced past `base` and the cloud time is later → the cloud wins;
+    ///   the edit is journaled (`occ`) and the local node replaced by the cloud one.
+    /// - cloud unchanged at `base` → not an OCC conflict: the database refused the
+    ///   write (RLS). The cloud version replaces the local node and the edit is
+    ///   journaled with cause `rls`.
     ///
     /// One re-push attempt only: if the rebase also misses (cloud moved again),
     /// the next domain event or the reconciliation sweep (T10) picks it up rather
@@ -1158,11 +1193,14 @@ where
                 //   Items instead (T18) — same outcome as the soft-delete tombstone
                 //   branch below.
                 if self.previously_synced(id).await {
-                    warn!(node_id = id, "supabase push conflict: cloud row hard-deleted after a prior sync — local edit to Recovered Items (T18)");
-                    // This T18 move is a local edit like the LWW branch below, so
-                    // record the loss to debounce its immediate re-push and break the
-                    // same self-feeding churn.
-                    self.recovered_debounce.note_loss(id).await;
+                    warn!(node_id = id, "supabase push conflict: cloud row gone after a prior sync — the delete wins, the local edit is journaled");
+                    // Debounce the immediate re-push like the LWW branch below, so a
+                    // resolution can't feed itself into a churn.
+                    self.lost_lww_debounce.note_loss(id).await;
+                    if let Some(conflicts) = &self.conflicts {
+                        let edit = losing_edit(id, ConflictCause::DeleteWins, push, Some(base));
+                        conflicts.resolve(edit, LocalAction::DropLocal).await;
+                    }
                     return;
                 }
                 if let Some(collection) = push.collection_id.as_deref() {
@@ -1191,14 +1229,15 @@ where
                             warn!(node_id = id, "supabase push: re-insert raced a concurrent create — cloud row present and untouched")
                         }
                         Ok(InsertNodeOutcome::RlsRejected) => {
-                            warn!(node_id = id, "supabase push: re-insert RLS-rejected")
+                            warn!(node_id = id, "supabase push: re-insert RLS-rejected");
+                            self.handle_rls_insert_rejected(id, push).await;
                         }
                         Err(e) => {
                             error!(error = %e, node_id = id, "supabase push: re-insert after cloud-absent errored")
                         }
                     }
                 } else {
-                    warn!(node_id = id, "supabase push conflict: cloud row gone and no collection — local edit lost (T18)");
+                    warn!(node_id = id, "supabase push conflict: cloud row gone and no collection — nothing to re-insert into");
                 }
                 return;
             }
@@ -1263,12 +1302,29 @@ where
                         }
                     }
                 } else {
+                    // The cloud row sits exactly at our OCC base, so the version
+                    // check cannot have missed: the database refused the write
+                    // (row-level security). Not a conflict — the cloud version
+                    // replaces the local node and the edit is journaled `rls`.
+                    //
+                    // Only when the local row really is past `base`: a snapshot that
+                    // is not ahead of the recorded sync carries no edit to lose.
+                    if push.version <= base {
+                        debug!(node_id = id, base, cloud_version = cloud.version, "supabase push: local snapshot not ahead of the recorded sync — nothing refused");
+                        return;
+                    }
                     warn!(
                         node_id = id,
                         base,
                         cloud_version = cloud.version,
-                        "supabase push: update rejected with no version conflict (RLS?)"
+                        "supabase push: update refused by the database (RLS) — the cloud version replaces the local node"
                     );
+                    self.lost_lww_debounce.note_loss(id).await;
+                    if let Some(conflicts) = &self.conflicts {
+                        let edit = losing_edit(id, ConflictCause::Rls, push, Some(base))
+                            .winning(Some(cloud.version), Some(cloud_modified_at));
+                        conflicts.resolve(edit, LocalAction::ReplaceWithCloud).await;
+                    }
                 }
             }
             ResolutionOutcome::PushMerged { target_version } => {
@@ -1360,14 +1416,14 @@ where
                     Err(e) => error!(error = %e, node_id = id, "supabase push: rebase re-push errored"),
                 }
             }
-            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+            ResolutionOutcome::CloudWins { reason } => {
                 // Single-writer self-echo guard. LWW chose the cloud because its
                 // `modified_at` is newer — but if the cloud row at this version is
                 // our OWN earlier push (a later keystroke reached the cloud first,
                 // so this push carries a stale older snapshot), there is no foreign
                 // edit to preserve. The cloud already holds our newer content, so
                 // drop the stale snapshot rather than surface a spurious conflict
-                // and churn Recovered Items on every rapid keystroke.
+                // and journal a superseded edit on every rapid keystroke.
                 //
                 // A genuine remote edit bumps the cloud version past anything we
                 // pushed, so `is_own_cloud_write` is false and the real conflict
@@ -1383,11 +1439,66 @@ where
                         "supabase push: dropped stale self-echo snapshot (our own newer edit already in cloud) — not a conflict"
                     );
                 } else {
-                    warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — local edit to Recovered Items (T18)");
-                    // Remember the loss so the move-to-Recovered-Items edit this
-                    // provokes isn't pushed straight back into the same conflict.
-                    self.recovered_debounce.note_loss(id).await;
+                    warn!(node_id = id, %reason, "supabase push conflict: cloud wins (newer remote edit or delete) — the local edit is journaled");
+                    // Remember the loss so the replacement this provokes isn't
+                    // pushed straight back into the same conflict.
+                    self.lost_lww_debounce.note_loss(id).await;
+                    // A tombstone is journaled (`delete_wins`) by the pull apply,
+                    // which removes the local node and still holds its content;
+                    // doing it here too would record the same loss twice. A live
+                    // cloud row that is newer is an `occ` loss.
+                    if !cloud.is_deleted {
+                        if let Some(conflicts) = &self.conflicts {
+                            let edit = losing_edit(id, ConflictCause::Occ, push, Some(base))
+                                .winning(Some(cloud.version), Some(cloud_modified_at));
+                            conflicts.resolve(edit, LocalAction::ReplaceWithCloud).await;
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    /// A node INSERT refused by row-level security (`42501`): the person has no
+    /// write access where the node lives. Not a version conflict and nothing to
+    /// rebase onto, so the local node is dropped like a lost-access subtree and the
+    /// edit is journaled with cause `rls` (ADR-096 §7).
+    async fn handle_rls_insert_rejected(&self, id: &str, push: &PushNode) {
+        self.lost_lww_debounce.note_loss(id).await;
+        if let Some(conflicts) = &self.conflicts {
+            let edit = losing_edit(id, ConflictCause::Rls, push, None);
+            conflicts.resolve(edit, LocalAction::DropLocal).await;
+        }
+    }
+
+    /// A node DELETE that matched no row. Either the cloud row is already gone or
+    /// tombstoned (nothing is owed), or the database refused the delete (RLS): the
+    /// cloud row is still live and readable, so the cloud version replaces the local
+    /// node (the deleted node comes back) and a `SupersededEdit` with cause `rls` is
+    /// journaled. The node is already gone locally, so the record has no content.
+    async fn handle_delete_not_applied(&self, id: &str) {
+        let Some(conflicts) = &self.conflicts else {
+            return;
+        };
+        match self.writer.probe_node(&self.token(), id).await {
+            Ok(Some(cloud)) if !cloud.is_deleted => {
+                warn!(
+                    node_id = id,
+                    "supabase push: delete refused by the database (RLS) — the cloud version replaces the local node"
+                );
+                let edit = SupersededEdit::new(id, ConflictCause::Rls).winning(
+                    Some(cloud.version),
+                    Some(authoritative_cloud_time(
+                        &self.cloud_time,
+                        id,
+                        cloud.modified_at,
+                    )),
+                );
+                conflicts.resolve(edit, LocalAction::ReplaceWithCloud).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                debug!(node_id = id, error = %e, "supabase push delete: probe after a no-op delete failed")
             }
         }
     }
@@ -1433,6 +1544,7 @@ where
             Ok(WriteOutcome::NotApplied) => {
                 debug!(node_id, "supabase push delete: absent / RLS-rejected");
                 self.clear_delete_retry(&node_id).await;
+                self.handle_delete_not_applied(&node_id).await;
             }
             // Transport fault / 5xx — the delete did NOT reach the cloud. Letting
             // this propagate would drop it for good: the local row is already gone,
@@ -1908,6 +2020,7 @@ mod tests {
             fetch: gate_fetch as fn(String) -> GateFut,
             cancel: cancel.clone(),
             sync_state: None,
+            conflicts: None,
         });
         let handle = tokio::spawn(consumer.run());
 
@@ -2055,6 +2168,7 @@ mod tests {
             fetch: gate_fetch as fn(String) -> GateFut,
             cancel: cancel.clone(),
             sync_state: None,
+            conflicts: None,
         });
         let handle = tokio::spawn(consumer.run());
 
@@ -2117,6 +2231,21 @@ mod tests {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<PushNode>>> + Send,
     {
+        test_consumer_full(base_url, fetch, sync_state, None)
+    }
+
+    /// [`test_consumer_with_state`] plus conflict handling, for the paths that
+    /// journal a losing write and reconcile the local node.
+    fn test_consumer_full<F, Fut>(
+        base_url: &str,
+        fetch: F,
+        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+        conflicts: Option<ConflictHandling>,
+    ) -> SupabasePushConsumer<F, Fut>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<PushNode>>> + Send,
+    {
         let (_event_tx, event_rx) = broadcast::channel::<EventEnvelope>(4);
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
         let (_gate_tx, gate_rx) = watch::channel(true);
@@ -2134,6 +2263,7 @@ mod tests {
             fetch,
             cancel: CancellationToken::new(),
             sync_state,
+            conflicts,
         })
     }
 
@@ -2831,7 +2961,7 @@ mod tests {
         let cloud_new = conflict_info("n1", 3, ts(2000), false, None);
         assert!(matches!(
             ConflictResolver::detect_and_resolve(&local_old, &cloud_new, 1),
-            ResolutionOutcome::MoveToRecoveredItems { .. }
+            ResolutionOutcome::CloudWins { .. }
         ));
 
         // Cloud unchanged at base → the UPDATE failed for a non-OCC reason (RLS);
@@ -2849,7 +2979,7 @@ mod tests {
         let cloud_tombstone = conflict_info("n1", 2, ts(1000), true, None);
         assert!(matches!(
             ConflictResolver::detect_and_resolve(&local_edit, &cloud_tombstone, 1),
-            ResolutionOutcome::MoveToRecoveredItems { .. }
+            ResolutionOutcome::CloudWins { .. }
         ));
     }
 
@@ -2892,7 +3022,7 @@ mod tests {
         let cloud_naive = conflict_info("n1", 4, cloud_probed_modified_at, false, None);
         assert!(matches!(
             ConflictResolver::detect_and_resolve(&local, &cloud_naive, 2),
-            ResolutionOutcome::MoveToRecoveredItems { .. }
+            ResolutionOutcome::CloudWins { .. }
         ));
 
         // The server's commit timestamp for A's write (t=2000) is authoritative
@@ -3008,8 +3138,8 @@ mod tests {
     /// suppressed, an unrelated node is not, a converged push clears it, and an
     /// elapsed window never permanently blocks a legitimate later edit.
     #[tokio::test]
-    async fn recovered_debounce_suppresses_then_releases() {
-        let d = RecoveredItemsDebounce::new(Duration::from_secs(60));
+    async fn lost_lww_debounce_suppresses_then_releases() {
+        let d = LostLwwDebounce::new(Duration::from_secs(60));
         d.note_loss("loser").await;
         assert!(
             d.suppress_repush("loser").await,
@@ -3027,7 +3157,7 @@ mod tests {
 
         // A zero window models an entry whose debounce has elapsed: the node is
         // released, so a genuine later Recovered-Items edit is never permanently held.
-        let expired = RecoveredItemsDebounce::new(Duration::ZERO);
+        let expired = LostLwwDebounce::new(Duration::ZERO);
         expired.note_loss("loser").await;
         assert!(
             !expired.suppress_repush("loser").await,
@@ -3673,5 +3803,408 @@ mod tests {
             "the sync mark must be withheld when the stale-edge delete failed, \
              so the node stays eligible for the push_children_edges backstop"
         );
+    }
+
+    // ── Conflict journal wiring (ADR-026 as amended, ADR-068 §6, ADR-096 §7) ──────
+
+    use crate::conflict_handling::test_support::handling;
+    use crate::conflict_journal::SupersededEdit as Journaled;
+
+    const COLLECTION: &str = "c0000000-0000-0000-0000-000000000001";
+
+    /// A scripted PostgREST: the UPDATE/DELETE PATCH returns `patch`, the probe GET
+    /// returns `probe`, the insert RPC returns `insert`.
+    fn scripted(
+        patch: &'static str,
+        probe: &'static str,
+        insert: (u16, &'static str),
+    ) -> Arc<crate::push::test_server::Script> {
+        Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") {
+                (insert.0, insert.1.to_string())
+            } else if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (200, probe.to_string())
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, patch.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    fn pushnode(
+        id: &str,
+        expected: Option<i64>,
+        version: i64,
+        modified_secs: i64,
+    ) -> Option<PushNode> {
+        Some(PushNode {
+            row: json!({ "id": id, "node_type": "text", "content": "local text",
+                         "properties": {"p": 1}, "version": version }),
+            expected_cloud_version: expected,
+            collection_id: Some(COLLECTION.into()),
+            version,
+            local_modified_at: ts(modified_secs),
+            local_parent_id: LocalParent::Root,
+        })
+    }
+
+    fn consumer_with(
+        base: &str,
+        push: Option<PushNode>,
+        conflicts: Option<ConflictHandling>,
+        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    ) -> SupabasePushConsumer<impl Fn(String) -> GateFut + Send + Sync + 'static, GateFut> {
+        let fetch = move |_id: String| -> GateFut {
+            let node = push.as_ref().map(|p| PushNode {
+                row: p.row.clone(),
+                expected_cloud_version: p.expected_cloud_version,
+                collection_id: p.collection_id.clone(),
+                version: p.version,
+                local_modified_at: p.local_modified_at,
+                local_parent_id: LocalParent::Root,
+            });
+            Box::pin(async move { Ok(node) })
+        };
+        test_consumer_full(base, fetch, sync_state, conflicts)
+    }
+
+    fn journaled(h: &ConflictHandling) -> Vec<Journaled> {
+        h.journal().read_all()
+    }
+
+    // Probe bodies: the cloud row at version 5, modified at 1_800_000_010 s.
+    const PROBE_V5: &str =
+        r#"[{"version":5,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false}]"#;
+    const PROBE_V5_AT_BASE: &str =
+        r#"[{"version":1,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false}]"#;
+    const PROBE_TOMBSTONE: &str =
+        r#"[{"version":5,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":true}]"#;
+    // 2027-01-15T08:00:10Z
+    const CLOUD_T: i64 = 1_800_000_010;
+
+    /// Cause `occ`: a later cloud write wins, the local edit is journaled with both
+    /// timestamps and versions, and the cloud version replaces the local node.
+    #[tokio::test]
+    async fn occ_cloud_later_journals_the_local_loser_and_replaces_it() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T - 10),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "exactly one SupersededEdit: {rows:?}");
+        let r = &rows[0];
+        assert_eq!(r.cause, ConflictCause::Occ);
+        assert_eq!(r.node_id, "n1");
+        assert_eq!(r.losing_content.as_deref(), Some("local text"));
+        assert_eq!(r.losing_properties, Some(json!({"p": 1})));
+        assert_eq!(r.losing_modified_at, Some(ts(CLOUD_T - 10)));
+        assert_eq!(r.winning_version, Some(5));
+        assert_eq!(r.winning_modified_at, Some(ts(CLOUD_T)));
+        assert_eq!(r.local_base_version, Some(1));
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+    }
+
+    /// The winner rule's other side: a later LOCAL write wins, is re-pushed, and
+    /// nothing is journaled (the other member's device records its own loser).
+    #[tokio::test]
+    async fn occ_local_later_wins_and_journals_nothing() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T + 10),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// A tie keeps the local edit (documented in `ConflictResolver::resolve`): the
+    /// loser is never recorded for equal timestamps.
+    #[tokio::test]
+    async fn occ_exact_tie_keeps_the_local_edit() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// Clock fallback, hit: a cached Postgres commit time that is EARLIER than the
+    /// local edit beats the later replicated `modified_at` the probe returned, so the
+    /// local edit wins even though the replicated clock would have made it lose.
+    #[tokio::test]
+    async fn occ_commit_time_cache_hit_overrides_the_replicated_clock() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T - 5),
+            Some(h.clone()),
+            None,
+        );
+        c.cloud_time.record("n1", ts(CLOUD_T - 100)); // server commit: earlier than local
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(
+            journaled(&h).is_empty() && local.calls().is_empty(),
+            "the authoritative commit time says local is later: local wins"
+        );
+    }
+
+    /// Clock fallback, miss: with no cached commit time the resolver uses the
+    /// replicated `modified_at` — the same local edit now loses.
+    #[tokio::test]
+    async fn occ_commit_time_cache_miss_falls_back_to_the_replicated_clock() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, _local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T - 5),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+        assert_eq!(rows[0].winning_modified_at, Some(ts(CLOUD_T)));
+    }
+
+    /// Cause `delete_wins` (push side): the cloud row is gone after a prior sync, so
+    /// the delete wins — the edit is journaled and the local node dropped.
+    #[tokio::test]
+    async fn cloud_row_gone_after_prior_sync_journals_delete_wins_and_drops_local() {
+        let (base, _seen) = crate::push::test_server::spawn(scripted("[]", "[]", (201, ""))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.mark_synced("n1", 3);
+        let (h, local, _jd) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(3), 4, CLOUD_T),
+            Some(h.clone()),
+            Some(state),
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("local text"));
+        assert_eq!(rows[0].local_base_version, Some(3));
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::DropLocal)]
+        );
+    }
+
+    /// A cloud TOMBSTONE seen by the push path is not journaled here: the pull apply
+    /// removes the local node and records `delete_wins` with the content it still
+    /// holds, so recording it twice would double-count one loss.
+    #[tokio::test]
+    async fn cloud_tombstone_on_push_is_left_to_the_pull_apply() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_TOMBSTONE, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T - 10),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// Cause `rls`, UPDATE: the cloud row sits at exactly our OCC base, so the
+    /// version check cannot have missed — the database refused the write. The cloud
+    /// version replaces the local node.
+    #[tokio::test]
+    async fn rls_rejected_update_replaces_local_and_journals_rls() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5_AT_BASE, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 2, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("local text"));
+        assert_eq!(rows[0].local_base_version, Some(1));
+        assert_eq!(rows[0].winning_version, Some(1));
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+    }
+
+    /// Cause `rls`, INSERT (`42501`): nothing to replace the node with, so it is
+    /// dropped like a lost-access subtree and the edit journaled.
+    #[tokio::test]
+    async fn rls_rejected_insert_drops_local_and_journals_rls() {
+        let (base, _seen) = crate::push::test_server::spawn(scripted(
+            "[]",
+            "[]",
+            (403, r#"{"code":"42501","message":"row-level security"}"#),
+        ))
+        .await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", None, 1, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(rows[0].winning_version, None, "no cloud row won");
+        assert_eq!(rows[0].losing_content.as_deref(), Some("local text"));
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::DropLocal)]
+        );
+    }
+
+    /// A removed or suspended identity short-circuits the rls path: nothing is
+    /// dropped, replaced or journaled.
+    #[tokio::test]
+    async fn rls_path_short_circuits_for_an_inactive_identity() {
+        let (base, _seen) = crate::push::test_server::spawn(scripted(
+            "[]",
+            PROBE_V5_AT_BASE,
+            (403, r#"{"code":"42501"}"#),
+        ))
+        .await;
+        let (h, local, _dir) = handling(false);
+
+        let insert = consumer_with(
+            &base,
+            pushnode("n1", None, 1, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+        insert.handle_node_upsert("n1".into(), None).await.unwrap();
+        let update = consumer_with(
+            &base,
+            pushnode("n2", Some(1), 2, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+        update.handle_node_upsert("n2".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// Cause `rls`, DELETE: the PATCH matched no row but the cloud row is live and
+    /// readable, so the database refused the delete — the cloud version replaces
+    /// (restores) the local node.
+    #[tokio::test]
+    async fn rls_rejected_delete_restores_the_cloud_version_and_journals_rls() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(&base, None, Some(h.clone()), None);
+
+        c.handle_node_delete("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(
+            rows[0].losing_content, None,
+            "the node was already gone locally"
+        );
+        assert_eq!(rows[0].winning_version, Some(5));
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+    }
+
+    /// A zero-row DELETE where the cloud row is absent or already tombstoned is not
+    /// a refusal: nothing to restore, nothing journaled.
+    #[tokio::test]
+    async fn delete_of_an_absent_or_tombstoned_row_journals_nothing() {
+        for probe in ["[]", PROBE_TOMBSTONE] {
+            let (base, _seen) =
+                crate::push::test_server::spawn(scripted("[]", probe, (201, ""))).await;
+            let (h, local, _dir) = handling(true);
+            let c = consumer_with(&base, None, Some(h.clone()), None);
+            c.handle_node_delete("n1".into(), None).await.unwrap();
+            assert!(journaled(&h).is_empty(), "probe {probe}");
+            assert!(local.calls().is_empty(), "probe {probe}");
+        }
+    }
+
+    /// The RLS branch needs a real local edit past the OCC base: a snapshot that is
+    /// not ahead of the recorded sync has nothing to lose, so nothing is journaled
+    /// and the local node is left alone.
+    #[tokio::test]
+    async fn zero_row_update_without_a_local_edit_past_base_is_not_a_refusal() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5_AT_BASE, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        // version 1 == base 1: the snapshot carries no edit past the sync point.
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 1, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
     }
 }

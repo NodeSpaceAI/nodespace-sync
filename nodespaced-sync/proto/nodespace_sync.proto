@@ -31,6 +31,14 @@ service CloudSyncService {
   // in-process Tauri event bus from the archived scaffold.
   rpc WatchSyncStatus (WatchSyncStatusRequest) returns (stream SyncStatusEvent);
 
+  // Conflict notifications (ADR-026 as amended, ADR-068 section 6). One event
+  // each time a local edit is superseded (a later cloud write, a delete, or a
+  // write the database refused) and recorded in the local conflict journal. The
+  // events are thin on purpose (the journal holds the full record); the Conflicts
+  // list that browses it is a separate surface. The stream lives for the daemon's
+  // lifetime, across database switches.
+  rpc WatchConflicts (WatchConflictsRequest) returns (stream ConflictNotification);
+
   // Force an immediate reconcile cycle (push pending + pull recent).
   // No-op if the orchestrator is already in SYNCING.
   rpc TriggerSync (TriggerSyncRequest) returns (TriggerSyncResponse);
@@ -187,6 +195,24 @@ message SyncStatusEvent {
   // <email>" affordance on the silent-resume path (#199 S6), where the
   // frontend never sees an OAuth response and so otherwise has no identity.
   string user_email = 3;
+}
+
+message WatchConflictsRequest {}
+
+message ConflictNotification {
+  enum Cause {
+    CAUSE_UNSPECIFIED = 0;
+    // Version OCC detected diverging edits and the other side's timestamp was later.
+    OCC               = 1;
+    // The node was deleted elsewhere; a delete wins over a concurrent edit.
+    DELETE_WINS       = 2;
+    // The database refused the write (row-level security); not a version conflict.
+    RLS               = 3;
+  }
+  string node_id = 1;
+  Cause cause = 2;
+  // RFC 3339 detection time.
+  string detected_at = 3;
 }
 
 message TriggerSyncRequest {}

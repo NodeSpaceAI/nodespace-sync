@@ -37,15 +37,16 @@ use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
-    BindTenantRequest, BindTenantResponse, EnableSyncRequest, EnableSyncResponse,
-    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse,
-    LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse,
-    ListPeopleRequest, ListPeopleResponse, ListTenantMembersRequest, ListTenantMembersResponse,
-    ListTenantMembershipsRequest, ListTenantMembershipsResponse, Member, MembershipAck,
-    MigrationProgressEvent, MigrationRequest, PersonEntry, RemoveFromWorkspaceRequest,
-    RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse, SetMemberRequest,
-    SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember,
-    TenantMembershipInfo, TriggerSyncRequest, TriggerSyncResponse, WatchSyncStatusRequest,
+    BindTenantRequest, BindTenantResponse, ConflictNotification, EnableSyncRequest,
+    EnableSyncResponse, GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest,
+    InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest,
+    ListMembersResponse, ListPeopleRequest, ListPeopleResponse, ListTenantMembersRequest,
+    ListTenantMembersResponse, ListTenantMembershipsRequest, ListTenantMembershipsResponse, Member,
+    MembershipAck, MigrationProgressEvent, MigrationRequest, PersonEntry,
+    RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
+    SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
+    TenantMember, TenantMembershipInfo, TriggerSyncRequest, TriggerSyncResponse,
+    WatchConflictsRequest, WatchSyncStatusRequest,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -104,6 +105,24 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+/// The wire form of a conflict notice (`WatchConflicts`).
+pub fn conflict_notice_to_pb(
+    n: &nodespace_sync::conflict_journal::ConflictNotice,
+) -> ConflictNotification {
+    use crate::pb::conflict_notification::Cause as PbCause;
+    use nodespace_sync::conflict_journal::ConflictCause;
+    let cause = match n.cause {
+        ConflictCause::Occ => PbCause::Occ,
+        ConflictCause::DeleteWins => PbCause::DeleteWins,
+        ConflictCause::Rls => PbCause::Rls,
+    };
+    ConflictNotification {
+        node_id: n.node_id.clone(),
+        cause: cause as i32,
+        detected_at: n.detected_at.to_rfc3339(),
     }
 }
 
@@ -363,6 +382,25 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 ev.user_email = email_rx.borrow().clone();
                 ev
             })
+            .map(Ok);
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    type WatchConflictsStream = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<ConflictNotification, Status>> + Send + 'static>,
+    >;
+
+    /// One event per superseded local edit, from the daemon-lifetime channel the
+    /// conflict journal reports on. A subscriber that falls behind skips the notices
+    /// it missed (the journal still holds every record) rather than failing the
+    /// stream.
+    async fn watch_conflicts(
+        &self,
+        _req: Request<WatchConflictsRequest>,
+    ) -> Result<Response<Self::WatchConflictsStream>, Status> {
+        let stream = tokio_stream::wrappers::BroadcastStream::new(self.conflict_tx.subscribe())
+            .filter_map(Result::ok)
+            .map(|n| conflict_notice_to_pb(&n))
             .map(Ok);
         Ok(Response::new(Box::pin(stream)))
     }
@@ -4762,5 +4800,63 @@ mod tests {
             .await
             .expect_err("roster refusal surfaces");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    /// The conflict notification reaches an app subscribed through the gRPC stream:
+    /// a journal built on the channel the orchestrator handles carry, recording an
+    /// edit, produces one `ConflictNotification` with the node, the cause and the
+    /// detection time. The channel belongs to the daemon, so a stream opened BEFORE
+    /// the session's journal exists still receives it.
+    #[tokio::test]
+    async fn watch_conflicts_streams_a_notification_per_superseded_edit() {
+        use crate::pb::conflict_notification::Cause;
+        use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
+        use tokio_stream::StreamExt;
+
+        let (svc, dir) = make_test_svc().await;
+        let mut stream = svc
+            .watch_conflicts(Request::new(WatchConflictsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+
+        // What `run_orchestrator_loop` does for a session.
+        let journal =
+            ConflictJournal::for_user(dir.path(), "alice", svc.handles().conflict_tx.clone());
+        let edit = SupersededEdit::new("node-1", ConflictCause::Rls);
+        journal.record(&edit).unwrap();
+        journal
+            .record(&SupersededEdit::new("node-2", ConflictCause::DeleteWins))
+            .unwrap();
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("a notification arrives")
+            .expect("stream open")
+            .unwrap();
+        assert_eq!(first.node_id, "node-1");
+        assert_eq!(first.cause, Cause::Rls as i32);
+        assert_eq!(first.detected_at, edit.detected_at.to_rfc3339());
+        let second = stream.next().await.unwrap().unwrap();
+        assert_eq!(second.node_id, "node-2");
+        assert_eq!(second.cause, Cause::DeleteWins as i32);
+    }
+
+    /// Each cause maps to its own wire value.
+    #[test]
+    fn conflict_cause_maps_to_distinct_wire_values() {
+        use crate::pb::conflict_notification::Cause;
+        use nodespace_sync::conflict_journal::{ConflictCause, ConflictNotice};
+        let wire = |cause| {
+            conflict_notice_to_pb(&ConflictNotice {
+                node_id: "n".into(),
+                cause,
+                detected_at: Utc::now(),
+            })
+            .cause
+        };
+        assert_eq!(wire(ConflictCause::Occ), Cause::Occ as i32);
+        assert_eq!(wire(ConflictCause::DeleteWins), Cause::DeleteWins as i32);
+        assert_eq!(wire(ConflictCause::Rls), Cause::Rls as i32);
     }
 }

@@ -826,7 +826,7 @@ async fn run() -> Result<()> {
         warn!(%reason, "cloud sync is unavailable; databases keep working as local");
     }
     // Base directory for this daemon's own local sync-service state (per-database
-    // sync-state, the recovered-items log) — resolved through `nodespace_dir()`
+    // sync-state, the conflict journal) — resolved through `nodespace_dir()`
     // (not a raw `$HOME` read), for the same reason as `resolve_db_path` and
     // friends: so an isolated `NODESPACE_HOME` redirects this too, and so
     // `CloudSyncSvc` never has to reach into the environment on its own.

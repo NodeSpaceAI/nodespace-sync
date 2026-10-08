@@ -36,6 +36,7 @@ use tracing::{info, warn};
 use crate::auth::refresh::run_refresh_loop;
 use crate::auth::supabase::SupabaseSession;
 use crate::conflict::CloudTimeCache;
+use crate::conflict_handling::ConflictHandling;
 use crate::echo::EchoGuard;
 use crate::pull::realtime::{RealtimeClient, RealtimeConfig};
 use crate::pull::supabase::{ApplySupabase, SupabaseApplyLoop};
@@ -113,6 +114,9 @@ where
     /// connect-heal sweep doesn't re-probe the already-synced graph each
     /// reconnect. `None` disables it (tests).
     pub sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    /// Conflict journal + local resolver for writes that lose (version OCC,
+    /// delete-wins, row-level security). `None` disables journaling (tests).
+    pub conflicts: Option<ConflictHandling>,
 }
 
 /// Orchestrator handle. Construct via [`SupabaseSyncService::new`], drive with
@@ -174,6 +178,7 @@ where
             external_token_rx,
             cancel,
             sync_state,
+            conflicts,
         } = config;
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
@@ -219,6 +224,7 @@ where
             fetch,
             cancel: cancel.clone(),
             sync_state,
+            conflicts,
         });
 
         // In-service JWT-refresh loop: only for the internal bus, and only when a
@@ -362,6 +368,7 @@ mod tests {
             external_token_rx: None,
             cancel: CancellationToken::new(),
             sync_state: None,
+            conflicts: None,
         })
     }
 
@@ -398,6 +405,7 @@ mod tests {
             external_token_rx: None,
             cancel: cancel.clone(),
             sync_state: None,
+            conflicts: None,
         });
         let mut status = svc.subscribe_status();
         let handle = tokio::spawn(svc.run());
