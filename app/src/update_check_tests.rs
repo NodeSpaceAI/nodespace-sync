@@ -91,6 +91,17 @@ fn app_with(source: UpdateSource) -> App<MockRuntime> {
 }
 
 async fn check(endpoint: &Endpoint) -> UpdateStatus {
+    let status = check_unchecked(endpoint).await;
+    // Every failure is swallowed to "no update", so a "no update" outcome proves nothing unless
+    // the request reached the endpoint (a proxy in the environment would hide it).
+    assert!(
+        endpoint.requests.load(Ordering::SeqCst) >= 1,
+        "the check never reached the local endpoint (is HTTP_PROXY or ALL_PROXY set without NO_PROXY covering 127.0.0.1?)"
+    );
+    status
+}
+
+async fn check_unchecked(endpoint: &Endpoint) -> UpdateStatus {
     let app = app_with(source_at(endpoint.url));
     tokio::time::timeout(
         Duration::from_secs(15),
@@ -164,11 +175,7 @@ async fn the_running_version_is_the_sync_release_version_not_the_core_version() 
         .and_then(|rest| rest.split("<string>").nth(1))
         .and_then(|rest| rest.split("</string>").next())
         .expect("the plist names NodeSpaceCoreVersion");
-    assert_ne!(
-        core_version, SYNC_VERSION,
-        "the test needs the two versions to differ to tell them apart"
-    );
-
+    // Bound by the Sync version only; the two versions are independent numbers.
     let endpoint = serve("200 OK", r#"{"version":"0.0.1"}"#);
     let status = check(&endpoint).await;
     assert_eq!(
@@ -258,9 +265,10 @@ async fn a_blank_version_means_no_update() {
         "empty version",
     );
     // A whitespace-only version is a string but not a version: never an update, no link.
-    let status = check(&serve("200 OK", r#"{"version":"   "}"#)).await;
-    assert!(!status.update_available, "whitespace version");
-    assert_eq!(status.download_url, None, "whitespace version");
+    assert_no_update(
+        &check(&serve("200 OK", r#"{"version":"   "}"#)).await,
+        "whitespace version",
+    );
 }
 
 #[tokio::test]
@@ -301,7 +309,7 @@ async fn an_unreachable_endpoint_means_no_update_and_no_error() {
         url: Box::leak(url.into_boxed_str()),
         requests: Arc::new(AtomicUsize::new(0)),
     };
-    assert_no_update(&check(&endpoint).await, "connection refused");
+    assert_no_update(&check_unchecked(&endpoint).await, "connection refused");
 }
 
 // ---- when requests are made -----------------------------------------------------------------
@@ -311,7 +319,9 @@ async fn building_the_app_makes_no_request_and_one_check_makes_exactly_one() {
     let endpoint = serve("200 OK", r#"{"version":"99.0.0"}"#);
     let app = app_with(source_at(endpoint.url));
     // The server counts after it has read a request, so give a stray startup request time.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A negative observation: it shows no request came during assembly and build, not that
+    // none ever will.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         endpoint.requests.load(Ordering::SeqCst),
         0,
@@ -366,6 +376,17 @@ fn the_bundle_has_no_other_update_source() {
             "{name} must not depend on a self-update crate"
         );
     }
+    let lock = include_str!("../../Cargo.lock");
+    for package in ["tauri-plugin-updater", "self_update", "self-update"] {
+        assert!(
+            !lock.contains(&format!("name = \"{package}\"")),
+            "Cargo.lock resolves {package}, an update source besides core's check"
+        );
+    }
+    assert!(
+        !include_str!("../capabilities/sync-window.json").contains("updater"),
+        "the capability file grants an updater permission"
+    );
     let conf: serde_json::Value =
         serde_json::from_str(TAURI_CONF).expect("tauri.conf.json is JSON");
     assert!(

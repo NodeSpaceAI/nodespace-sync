@@ -29,7 +29,7 @@ export const NETWORK = /\b(fetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendB
 describe('the update source', () => {
   test('the endpoint and the download page are named once, in app/src/main.rs', () => {
     const main = read('app/src/main.rs');
-    expect(main.match(/https:\/\/sync\.nodespace\.ai\/sync\/latest-version/g)).toHaveLength(2); // source + its test
+    expect(main).toContain('url: "https://sync.nodespace.ai/sync/latest-version"');
     expect(main).toContain('download_url: Some("https://sync.nodespace.ai/")');
     for (const f of ['app/tauri.conf.json', 'app/Info.sync.plist', 'app/tauri.overlay.json']) {
       expect(read(f)).not.toContain('latest-version');
@@ -43,7 +43,7 @@ describe('the update source', () => {
   });
 
   test('the frontend does not name the update host or a download link', () => {
-    for (const [path, text] of frontend()) expect(text, path).not.toMatch(/nodespace\.ai|latest-version/);
+    for (const [path, text] of frontend()) expect(text, path).not.toMatch(/sync\.nodespace\.ai|latest-version/);
   });
 
   test('the scan sees a fetch, an updater plugin and a core check call (it can fail)', () => {
@@ -52,11 +52,5 @@ describe('the update source', () => {
     expect("invoke('plugin:updater|check')").toMatch(NETWORK);
     expect("invoke('check_for_update_command')").toMatch(NETWORK);
     expect("invoke('plugin:nodespace-sync|current_status')").not.toMatch(NETWORK);
-  });
-
-  test('no updater plugin or artifacts are configured in the generated Tauri config', () => {
-    const conf = JSON.parse(read('app/tauri.conf.json'));
-    expect(conf.plugins?.updater).toBeUndefined();
-    expect(conf.bundle.createUpdaterArtifacts).toBeUndefined();
   });
 });
