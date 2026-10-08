@@ -545,6 +545,10 @@ impl PostgrestWriter {
     /// push), the collection row is materialized idempotently and the RPC is
     /// retried exactly once.
     ///
+    /// An empty `collection_id` files the node into the workspace's default open
+    /// collection ([`super::DEFAULT_COLLECTION_ID`]): the sign-in bind stores no
+    /// landing collection, and no caller may send an empty one.
+    ///
     /// A `23505` is **not** a write: see [`InsertNodeOutcome::AlreadyPresent`].
     pub async fn insert_node_with_member_of(
         &self,
@@ -553,6 +557,7 @@ impl PostgrestWriter {
         collection_id: &str,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
+        let collection_id = super::landing_collection(Some(collection_id));
         let id = require_id(node)?;
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
         let (mut status, mut body) = self.call_insert_node_with_member_of(jwt, &args).await?;
@@ -1879,6 +1884,49 @@ mod tests {
             ],
             "RPC → seed collection → RPC retry, in order, exactly once each"
         );
+    }
+
+    /// An atomic node insert never sends an empty collection: the writer files the node
+    /// into the workspace's default open collection, and passes a named one through.
+    #[tokio::test]
+    async fn an_empty_collection_is_replaced_by_the_default_collection() {
+        use crate::push::test_server;
+
+        for (given, expected) in [("", crate::push::DEFAULT_COLLECTION_ID), ("c-own", "c-own")] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base, "anon", "tenant_test"),
+                Arc::new(EchoGuard::new()),
+            );
+            let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+            let out = writer
+                .insert_node_with_member_of("jwt", &node, given, 1)
+                .await
+                .unwrap();
+
+            assert!(matches!(out, InsertNodeOutcome::Inserted { .. }));
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
+            assert_eq!(
+                body["p_collection_id"], expected,
+                "collection given: {given:?}"
+            );
+        }
+    }
+
+    /// The landing collection is the one given when it names something, else the default.
+    #[test]
+    fn landing_collection_prefers_a_named_collection() {
+        use crate::push::{landing_collection, DEFAULT_COLLECTION_ID};
+        assert_eq!(landing_collection(None), DEFAULT_COLLECTION_ID);
+        assert_eq!(landing_collection(Some("")), DEFAULT_COLLECTION_ID);
+        assert_eq!(landing_collection(Some("c-own")), "c-own");
     }
 
     /// The collection seed racing another device's seed (23505 duplicate) is

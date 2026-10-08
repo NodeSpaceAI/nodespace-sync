@@ -67,8 +67,11 @@ pub struct SyncConfig {
     pub anon_key: String,
     /// Tenant schema, e.g. `tenant_demo`.
     pub schema: String,
-    /// Default collection the daemon's new nodes join (the atomic
-    /// node+`member_of` target). Two daemons must share one to see each other.
+    /// The collection the daemon's new nodes join (the atomic node+`member_of`
+    /// target). Empty for a workspace bound by sign-in, which stores no collection:
+    /// new nodes then go into the workspace's default open collection
+    /// ([`nodespace_sync::push::DEFAULT_COLLECTION_ID`]); a database still bound to a
+    /// collection of its own keeps using it.
     pub collection: String,
     /// User identity tag (per-user paths and the keychain account).
     pub user_id: String,
