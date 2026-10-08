@@ -1,0 +1,157 @@
+// The first-sync confirmation dialog, with the plugin mocked at the Tauri boundary.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
+import FirstSyncDialog from './first-sync-dialog.svelte';
+import AccountCard from './account-card.svelte';
+import type { SyncStatus } from './account';
+import { FIRST_SYNC_NOT_NOW_NOTE } from './workspace-state';
+
+const mockInvoke = vi.fn();
+vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
+let emit: (status: SyncStatus) => void = () => {};
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_e: string, handler: (e: { payload: SyncStatus }) => void) => {
+    emit = (payload) => handler({ payload });
+    return () => {};
+  })
+}));
+
+const P = 'plugin:nodespace-sync|';
+const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', user_email: 'me@example.com', ...extra });
+const awaiting = (name = 'Acme Inc', count = 2431) => status('AWAITING_FIRST_SYNC_CONFIRMATION', { first_sync: { workspace_name: name, node_count: count } });
+
+function plugin(current: SyncStatus | null, overrides: Record<string, () => unknown> = {}) {
+  mockInvoke.mockImplementation(async (command: string) => {
+    if (overrides[command]) return overrides[command]();
+    return command === `${P}current_status` ? current : undefined;
+  });
+}
+const calls = (command: string) => mockInvoke.mock.calls.filter((c) => c[0] === `${P}${command}`);
+const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+describe('the first-sync confirmation dialog', () => {
+  beforeEach(() => {
+    cleanup();
+    mockInvoke.mockReset();
+    emit = () => {};
+  });
+
+  it('shows the workspace name and the node count the daemon reported, and no credential field', async () => {
+    plugin(awaiting('Acme Inc', 2431));
+    render(FirstSyncDialog);
+
+    const text = (await screen.findByTestId('first-sync-description')).textContent ?? '';
+    expect(text).toContain('"Acme Inc"');
+    expect(text).toContain('2,431 nodes');
+    expect(screen.getByTestId('first-sync-not-now-note').textContent).toBe(FIRST_SYNC_NOT_NOW_NOTE);
+    expect(document.querySelectorAll('input, textarea')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Confirm and start syncing' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Not now' })).toBeTruthy();
+  });
+
+  it('shows the count of the status it is given, not a fixed one', async () => {
+    plugin(awaiting('Other', 1));
+    render(FirstSyncDialog);
+    expect((await screen.findByTestId('first-sync-description')).textContent).toContain('1 node ');
+  });
+
+  it('Confirm calls the plugin once and closes the dialog', async () => {
+    plugin(awaiting());
+    render(FirstSyncDialog);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Confirm and start syncing' }));
+
+    await waitFor(() => expect(calls('confirm_first_sync')).toHaveLength(1));
+    await waitFor(() => expect(screen.queryByTestId('first-sync-dialog')).toBeNull());
+    // The daemon repeating its waiting status before it moves on does not bring the dialog back.
+    emit(awaiting());
+    await settle();
+    expect(screen.queryByTestId('first-sync-dialog')).toBeNull();
+  });
+
+  it('a second click while the confirmation is going does not send a second one', async () => {
+    plugin(awaiting(), { [`${P}confirm_first_sync`]: () => new Promise(() => {}) });
+    render(FirstSyncDialog);
+    const button = await screen.findByRole('button', { name: 'Confirm and start syncing' });
+    await fireEvent.click(button);
+    await fireEvent.click(button);
+
+    expect(calls('confirm_first_sync')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Confirming…' })).toBeTruthy();
+  });
+
+  it('a refused confirmation keeps the dialog open with the reason and allows another try', async () => {
+    let fail = true;
+    plugin(awaiting(), {
+      [`${P}confirm_first_sync`]: () => {
+        if (fail) throw 'ConfirmFirstSync failed: not ready';
+        return undefined;
+      }
+    });
+    render(FirstSyncDialog);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Confirm and start syncing' }));
+
+    expect((await screen.findByTestId('first-sync-error')).textContent).toContain('not ready');
+    fail = false;
+    await fireEvent.click(screen.getByRole('button', { name: 'Confirm and start syncing' }));
+    await waitFor(() => expect(screen.queryByTestId('first-sync-dialog')).toBeNull());
+    expect(calls('confirm_first_sync')).toHaveLength(2);
+  });
+
+  it('Not now closes the dialog, shares nothing and calls nothing', async () => {
+    plugin(awaiting());
+    render(FirstSyncDialog);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
+
+    await waitFor(() => expect(screen.queryByTestId('first-sync-dialog')).toBeNull());
+    expect(calls('confirm_first_sync')).toHaveLength(0);
+    emit(awaiting('Acme Inc', 2500));
+    await settle();
+    expect(screen.queryByTestId('first-sync-dialog')).toBeNull();
+  });
+
+  it('opens when the wait begins after launch, and closes when the daemon moves on', async () => {
+    plugin(status('CONNECTING'));
+    render(FirstSyncDialog);
+    await settle();
+    expect(screen.queryByTestId('first-sync-dialog')).toBeNull();
+
+    emit(awaiting());
+    expect(await screen.findByTestId('first-sync-dialog')).toBeTruthy();
+
+    emit(status('SYNCING'));
+    await waitFor(() => expect(screen.queryByTestId('first-sync-dialog')).toBeNull());
+  });
+
+  it('a status event that arrives while the first read is in flight is newer than the read', async () => {
+    let answer: (s: SyncStatus) => void = () => {};
+    plugin(null, { [`${P}current_status`]: () => new Promise<SyncStatus>((resolve) => (answer = resolve)) });
+    render(FirstSyncDialog);
+    await waitFor(() => expect(calls('current_status')).toHaveLength(1));
+
+    emit(status('SYNCING'));
+    answer(awaiting());
+    await settle();
+
+    expect(screen.queryByTestId('first-sync-dialog')).toBeNull();
+  });
+
+  it('is not shown for any other state', async () => {
+    plugin(status('CONNECTED'));
+    render(FirstSyncDialog);
+    await settle();
+    expect(screen.queryByTestId('first-sync-dialog')).toBeNull();
+  });
+
+  it('the account card brings it back after Not now', async () => {
+    plugin(awaiting());
+    render(FirstSyncDialog);
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
+    await waitFor(() => expect(screen.queryByTestId('first-sync-dialog')).toBeNull());
+
+    await fireEvent.click(await screen.findByRole('button', { name: 'Review and confirm' }));
+
+    expect(await screen.findByTestId('first-sync-dialog')).toBeTruthy();
+    expect(calls('confirm_first_sync')).toHaveLength(0);
+  });
+});

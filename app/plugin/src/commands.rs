@@ -1,4 +1,5 @@
-//! The plugin's commands: status, its subscription, sign-in, sign-out and sign-out-and-unbind.
+//! The plugin's commands: status, its subscription, sign-in, sign-out, sign-out-and-unbind,
+//! the first-sync confirmation and the conflict subscription.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -9,14 +10,20 @@ use tokio_stream::StreamExt;
 
 use crate::link::DaemonLink;
 use crate::pb::cloud_sync_service_client::CloudSyncServiceClient;
+use crate::pb::conflict_notification::Cause;
 use crate::pb::sync_status_event::State;
 use crate::pb::{
-    BindTenantRequest, InitiateOAuthRequest, SignOutRequest, SyncStatusEvent,
-    WatchSyncStatusRequest,
+    BindTenantRequest, ConfirmFirstSyncRequest, ConflictNotification, InitiateOAuthRequest,
+    SignOutRequest, SyncStatusEvent, WatchConflictsRequest, WatchSyncStatusRequest,
 };
 
 /// The event the status subscription emits, one per change the daemon reports.
 pub const STATUS_EVENT: &str = "sync:status";
+
+/// The event the conflict subscription emits, one per superseded local edit.
+pub const CONFLICT_EVENT: &str = "sync:conflict";
+/// Bound on the first-sync confirmation call.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a status read waits for the daemon's first event.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -72,6 +79,33 @@ impl From<SyncStatusEvent> for SyncStatus {
                 workspace_name: p.workspace_name,
                 node_count: p.node_count,
             }),
+        }
+    }
+}
+
+/// One local edit the daemon superseded and recorded in its conflict journal, as the frontend
+/// receives it on `sync:conflict`. Thin on purpose: the journal holds the full record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Conflict {
+    pub node_id: String,
+    /// `OCC`, `DELETE_WINS`, `RLS`, or `UNSPECIFIED` for a cause this plugin does not know.
+    pub cause: String,
+    /// RFC 3339 detection time.
+    pub detected_at: String,
+}
+
+impl From<ConflictNotification> for Conflict {
+    fn from(n: ConflictNotification) -> Self {
+        let cause = match Cause::try_from(n.cause) {
+            Ok(Cause::Occ) => "OCC",
+            Ok(Cause::DeleteWins) => "DELETE_WINS",
+            Ok(Cause::Rls) => "RLS",
+            _ => "UNSPECIFIED",
+        };
+        Self {
+            node_id: n.node_id,
+            cause: cause.to_string(),
+            detected_at: n.detected_at,
         }
     }
 }
@@ -175,6 +209,44 @@ pub async fn sign_out_and_unbind<R: Runtime>(app: AppHandle<R>) -> Result<(), St
     sign_out(app).await
 }
 
+/// The person's confirmation of the first sync of a freshly bound workspace: the daemon then
+/// pushes the local content. Declining or closing the prompt is not calling this; the database
+/// stays bound, nothing is pushed and the prompt returns on the next daemon start. The state
+/// change arrives on `sync:status`.
+#[tauri::command]
+pub async fn confirm_first_sync<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let channel = link(&app)?.channel().await;
+    let mut client = CloudSyncServiceClient::new(channel);
+    match tokio::time::timeout(
+        CONFIRM_TIMEOUT,
+        client.confirm_first_sync(ConfirmFirstSyncRequest {}),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(status)) => Err(format!("ConfirmFirstSync failed: {}", status.message())),
+        Err(_elapsed) => Err("ConfirmFirstSync timed out".to_string()),
+    }
+}
+
+/// Starts forwarding the daemon's conflict notifications to the frontend as `sync:conflict`
+/// events. Idempotent like [`subscribe_status`]; it re-subscribes by itself when the stream ends
+/// or core rebuilds the channel. A notification missed while the stream was down is not replayed
+/// (the journal holds the record; the toast is a courtesy).
+#[tauri::command]
+pub async fn subscribe_conflicts<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let link = link(&app)?;
+    if link.forwarding_conflicts.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let guard = ConflictForwardingGuard(app.clone());
+    tauri::async_runtime::spawn(async move {
+        forward_conflicts(guard.0.clone(), Timing::default()).await;
+        drop(guard);
+    });
+    Ok(())
+}
+
 /// Signs out of the daemon's session: it drops the session and wipes the stored refresh token,
 /// so a restart does not sign back in. The resulting state change arrives on `sync:status`.
 #[tauri::command]
@@ -196,6 +268,16 @@ impl<R: Runtime> Drop for ForwardingGuard<R> {
     fn drop(&mut self) {
         if let Some(link) = self.0.try_state::<DaemonLink>() {
             link.forwarding.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+struct ConflictForwardingGuard<R: Runtime>(AppHandle<R>);
+
+impl<R: Runtime> Drop for ConflictForwardingGuard<R> {
+    fn drop(&mut self) {
+        if let Some(link) = self.0.try_state::<DaemonLink>() {
+            link.forwarding_conflicts.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -305,5 +387,55 @@ async fn wait_for_rebuild_or(
     tokio::select! {
         _ = generation.changed() => {}
         _ = tokio::time::sleep(backoff) => {}
+    }
+}
+
+/// Forwards `WatchConflicts` events until the process ends. Reopens at once when core rebuilds
+/// the channel and after a backoff when the stream ends or fails; nothing is told to the
+/// frontend about an outage (the status stream owns that).
+pub(crate) async fn forward_conflicts<R: Runtime>(app: AppHandle<R>, timing: Timing) {
+    let Some(link) = app.try_state::<DaemonLink>() else {
+        return;
+    };
+    let mut generation = link.generation.subscribe();
+    loop {
+        let mut client = CloudSyncServiceClient::new(link.channel().await);
+        let subscribe = client.watch_conflicts(WatchConflictsRequest {});
+        let mut stream = match tokio::time::timeout(timing.subscribe, subscribe).await {
+            Ok(Ok(response)) => response.into_inner(),
+            Ok(Err(status)) => {
+                tracing::debug!(%status, "nodespace-sync: conflict subscribe failed");
+                wait_for_rebuild_or(&mut generation, timing.backoff).await;
+                continue;
+            }
+            Err(_elapsed) => {
+                tracing::warn!("nodespace-sync: conflict subscribe timed out; retrying");
+                wait_for_rebuild_or(&mut generation, timing.backoff).await;
+                continue;
+            }
+        };
+        let rebuilt = loop {
+            tokio::select! {
+                biased;
+                _ = generation.changed() => break true,
+                item = stream.next() => match item {
+                    Some(Ok(notification)) => {
+                        let conflict = Conflict::from(notification);
+                        if let Err(error) = app.emit(CONFLICT_EVENT, &conflict) {
+                            tracing::warn!(%error, "nodespace-sync: could not emit {CONFLICT_EVENT}");
+                            break false;
+                        }
+                    }
+                    Some(Err(status)) => {
+                        tracing::warn!(%status, "nodespace-sync: conflict stream error");
+                        break false;
+                    }
+                    None => break false,
+                },
+            }
+        };
+        if !rebuilt {
+            wait_for_rebuild_or(&mut generation, timing.backoff).await;
+        }
     }
 }

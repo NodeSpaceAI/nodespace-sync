@@ -24,7 +24,7 @@ pub mod pb {
     tonic::include_proto!("nodespace.sync.v1");
 }
 
-pub use commands::{SyncStatus, STATUS_EVENT};
+pub use commands::{Conflict, SyncStatus, CONFLICT_EVENT, STATUS_EVENT};
 pub use link::{channel_rebuilt, connect, ChannelFuture};
 
 use tauri::plugin::{Builder, TauriPlugin};
@@ -47,6 +47,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             people::add_person,
             people::remove_person,
             people::set_person_role,
+            commands::confirm_first_sync,
+            commands::subscribe_conflicts,
         ])
         .build()
 }
