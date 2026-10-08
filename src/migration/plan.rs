@@ -113,11 +113,17 @@ impl MigrationEvent {
     }
     fn done(r: &MigrationReport) -> Self {
         let skipped = r.non_migratable_skipped;
-        let tail = if skipped > 0 {
+        let mut tail = if skipped > 0 {
             format!("; {skipped} non-UUID nodes (incl. date pages) could not be migrated")
         } else {
             String::new()
         };
+        if r.chats_kept_on_device > 0 {
+            tail.push_str(&format!(
+                "; {} AI chats kept on this device",
+                r.chats_kept_on_device
+            ));
+        }
         Self {
             phase: MigrationPhase::Done,
             processed: r.verify.cloud_present as i64,
@@ -162,6 +168,10 @@ pub struct MigrationReport {
     /// `has_child` edges were not pushed.
     pub classification_refused: Vec<String>,
     pub edges_pushed: usize,
+    /// AI chats, and nodes under one, left out of the migration because chat sync is
+    /// off. Not counted in `local_total` or the verification; reported as kept on
+    /// this device.
+    pub chats_kept_on_device: usize,
     pub verify: VerifyReport,
 }
 
@@ -231,15 +241,31 @@ impl MigrationPlan {
             .map_err(|e| anyhow!(e.to_string()))
             .context("migration: scan local nodes")?;
         let scanned = all.len();
-        let nodes: Vec<_> = all
-            .into_iter()
-            .filter(|n| {
-                is_migratable_id(&n.id)
-                    && self.config.exclude_node.as_deref() != Some(n.id.as_str())
-            })
-            .collect();
+        // AI chats stay on this device unless the person switched chat sync on
+        // (ADR-085 §3): they are left out of the node count and the verification,
+        // and reported as kept here, so a database with chats still completes.
+        let mut chats_kept_on_device = 0usize;
+        let mut nodes: Vec<_> = Vec::new();
+        let mut not_migratable = 0usize;
+        for n in all {
+            if !(is_migratable_id(&n.id)
+                && self.config.exclude_node.as_deref() != Some(n.id.as_str()))
+            {
+                not_migratable += 1;
+            } else if !writer.chat_gate().permits_node(&n).await {
+                chats_kept_on_device += 1;
+            } else {
+                nodes.push(n);
+            }
+        }
         let local_total = nodes.len();
-        let non_migratable_skipped = scanned - local_total;
+        let non_migratable_skipped = not_migratable;
+        if chats_kept_on_device > 0 {
+            info!(
+                chats_kept_on_device,
+                "migration: AI chats (and anything under one) stay on this device"
+            );
+        }
         if non_migratable_skipped > 0 {
             warn!(
                 scanned,
@@ -353,6 +379,7 @@ impl MigrationPlan {
             rls_rejected,
             classification_refused,
             edges_pushed,
+            chats_kept_on_device,
             verify,
         };
         if !report.ok() {
@@ -390,6 +417,7 @@ mod tests {
             rls_rejected,
             classification_refused: Vec::new(),
             edges_pushed: 0,
+            chats_kept_on_device: 0,
             verify: verify_counts(local_total, cloud_present),
         }
     }
@@ -721,7 +749,7 @@ mod tests {
             CHAT.into(),
             "ai-chat-native".into(),
             "Chat".into(),
-            serde_json::json!({}),
+            serde_json::json!({ "agent": "nodespace" }),
         ))
         .await
         .unwrap();
@@ -729,7 +757,9 @@ mod tests {
             LANDING.into(),
             "collection".into(),
             "My Workspace".into(),
-            serde_json::json!({ "collection": { "restrictedToMembers": true } }),
+            // Core stores no restriction field on a collection (the Sync data model
+            // owns it); the tests that depend on one are ignored.
+            serde_json::json!({}),
         ))
         .await
         .unwrap();
@@ -915,6 +945,118 @@ mod tests {
             .await
             .expect_err("a 23514 on a non-chat node must abort");
         assert!(format!("{err:#}").contains("23514"), "{err:#}");
+    }
+
+    /// AI chats stay on the device (ADR-085 §3): with chat sync off the migration
+    /// never offers the chat to the cloud, counts it as kept on this device, leaves it
+    /// out of the verification, and still completes. Nothing under the chat is pushed
+    /// and no edge touches it.
+    #[tokio::test]
+    async fn a_chat_is_left_out_of_the_migration_and_reported_as_kept() {
+        use nodespace_core::{InsertPosition, Node};
+
+        let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
+        let page =
+            h.ns.create_node(Node::new(
+                "text".into(),
+                "page".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        // A note filed under the chat, and the chat filed under the page.
+        let under_chat =
+            h.ns.create_node(Node::new(
+                "text".into(),
+                "private note".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        h.ns.create_parent_edge(&under_chat, CHAT, InsertPosition::End)
+            .await
+            .unwrap();
+        h.ns.create_parent_edge(CHAT, &page, InsertPosition::End)
+            .await
+            .unwrap();
+
+        // The daemon's gate classifies by ancestry against the local store.
+        let writer = h
+            .writer
+            .clone()
+            .with_chat_gate(crate::chat_policy::ChatGate::new(
+                crate::chat_policy::ChatSyncSetting::unknown(),
+                std::sync::Arc::new(h.ns.clone()),
+            ));
+        let (tx, _rx) = mpsc::channel(64);
+        let report = MigrationPlan::new(
+            MigrationConfig {
+                exclude_node: None,
+                collection: LANDING.into(),
+            },
+            tx,
+        )
+        .run(&h.ns, &writer, "jwt", &CancellationToken::new())
+        .await
+        .expect("a database with a chat migrates");
+
+        let mock = h.mock.lock().unwrap();
+        assert!(
+            chat_attempts(&mock).is_empty(),
+            "the chat was never offered"
+        );
+        assert!(!mock.landed.contains(CHAT));
+        assert!(
+            !mock.rpc_log.iter().any(|(id, _)| *id == under_chat),
+            "a note under the chat follows it: {:?}",
+            mock.rpc_log
+        );
+        assert!(
+            !mock
+                .edge_log
+                .iter()
+                .any(|(i, o)| [i, o].iter().any(|n| **n == CHAT || **n == under_chat)),
+            "no edge touches the chat or what is under it: {:?}",
+            mock.edge_log
+        );
+        assert_eq!(
+            report.chats_kept_on_device, 2,
+            "the chat and the note under it"
+        );
+        assert!(report.classification_refused.is_empty());
+        assert!(
+            report.ok(),
+            "the migration is clean without the chat: {report:?}"
+        );
+    }
+
+    /// The setting on lets the same chat through to the cloud: the setting is the only
+    /// thing that held it back.
+    #[tokio::test]
+    async fn with_chat_sync_on_the_chat_is_offered() {
+        let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        let writer = h
+            .writer
+            .clone()
+            .with_chat_gate(crate::chat_policy::ChatGate::by_type_only().with_setting(setting));
+        let (tx, _rx) = mpsc::channel(64);
+        let report = MigrationPlan::new(
+            MigrationConfig {
+                exclude_node: None,
+                collection: LANDING.into(),
+            },
+            tx,
+        )
+        .run(&h.ns, &writer, "jwt", &CancellationToken::new())
+        .await
+        .expect("a refused chat does not abort");
+        assert_eq!(report.chats_kept_on_device, 0);
+        assert!(
+            !chat_attempts(&h.mock.lock().unwrap()).is_empty(),
+            "the chat was offered to the cloud"
+        );
     }
 
     #[test]

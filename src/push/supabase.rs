@@ -42,13 +42,14 @@ use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use crate::chat_policy::Subject;
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::conflict_handling::{ConflictHandling, LocalAction};
 use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{
-    FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome, COL_IN_NODE,
-    COL_OUT_NODE,
+    ChatWithheld, FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome,
+    COL_IN_NODE, COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -376,6 +377,16 @@ pub async fn retry_pending_deletes(
                 debug!(node_id, ?outcome, "pending delete retry: cloud row settled");
                 cleared.push(node_id.clone());
             }
+            // A delete queued for a chat (an outbox from before chat sync was held
+            // back) is never sent while chat sync is off; leaving it would stall the
+            // drain behind it forever, so it leaves the outbox unsent.
+            Err(e) if e.downcast_ref::<ChatWithheld>().is_some() => {
+                debug!(
+                    node_id,
+                    "pending delete retry: an AI chat's delete is never sent"
+                );
+                cleared.push(node_id.clone());
+            }
             Err(e) => {
                 warn!(node_id, error = %e, "pending delete retry failed — the outbox keeps it for the next drain");
                 break;
@@ -500,7 +511,7 @@ pub async fn repush_parent_move(
         match old_parent_edge_sync_seq {
             Some(sync_seq) => {
                 match writer
-                    .delete_relationship_if_sync_seq(&token(), &stale, sync_seq)
+                    .delete_relationship_if_sync_seq(&token(), &stale, parent, id, sync_seq)
                     .await
                 {
                     Ok(WriteOutcome::Applied { .. }) => debug!(
@@ -1061,6 +1072,13 @@ where
             debug!("supabase push skip: the settings node and its edges stay on the device");
             return Ok(());
         }
+        // An AI chat, anything under one, and any edge touching one stays on the
+        // device unless the person switched chat sync on (ADR-085 §3). This is the
+        // live path's candidate filter; the writer holds the same line again.
+        if self.withheld_by_chat_policy(&envelope.event).await {
+            debug!("supabase push skip: an AI chat (or something under one) stays on the device");
+            return Ok(());
+        }
         // A member's local seeded person is never pushed: the member binds the
         // workspace person node `add_person` created, not this one.
         if let Some(state) = &self.sync_state {
@@ -1102,6 +1120,48 @@ where
             // NodeUpdated/RelationshipCreated events, each pushed normally.
             DomainEvent::BackgroundImportFailed { .. } => Ok(()),
         }
+    }
+
+    /// Does this domain event concern an AI chat, something under one, or an edge
+    /// with such a node at either end, while chat sync is off?
+    async fn withheld_by_chat_policy(&self, event: &DomainEvent) -> bool {
+        let gate = self.writer.chat_gate();
+        let permitted = match event {
+            DomainEvent::NodeCreated { node_id, node_type }
+            | DomainEvent::NodeUpdated {
+                node_id, node_type, ..
+            } => {
+                gate.permits(Subject::Node {
+                    id: strip_thing(node_id),
+                    node_type: Some(node_type),
+                })
+                .await
+            }
+            DomainEvent::NodeDeleted { id, node_type } => {
+                gate.permits(Subject::Node {
+                    id: strip_thing(id),
+                    node_type: Some(node_type),
+                })
+                .await
+            }
+            DomainEvent::RelationshipCreated { relationship }
+            | DomainEvent::RelationshipUpdated { relationship } => {
+                gate.permits(Subject::Edge {
+                    from: strip_thing(&relationship.from_id),
+                    to: strip_thing(&relationship.to_id),
+                })
+                .await
+            }
+            DomainEvent::RelationshipDeleted { from_id, to_id, .. } => {
+                gate.permits(Subject::Edge {
+                    from: strip_thing(from_id),
+                    to: strip_thing(to_id),
+                })
+                .await
+            }
+            DomainEvent::BackgroundImportFailed { .. } => true,
+        };
+        !permitted
     }
 
     async fn handle_node_upsert(&self, node_id: String, source: Option<String>) -> Result<()> {
@@ -1630,6 +1690,14 @@ where
             // never rediscover it, and every peer — and this device, on the next
             // foreign edit's re-create — keeps a node the user deleted. Park it in
             // the durable outbox instead and retry on the next drain.
+            // An AI chat's delete is never sent while chat sync is off, so there is
+            // nothing to retry and nothing to queue.
+            Err(e) if e.downcast_ref::<ChatWithheld>().is_some() => {
+                debug!(
+                    node_id,
+                    "supabase push delete: withheld, an AI chat stays on the device"
+                );
+            }
             Err(e) => {
                 warn!(node_id, error = %e, "supabase push delete failed — queued for retry");
                 self.queue_delete_retry(&node_id).await;
@@ -1902,7 +1970,11 @@ where
         let in_node = strip_thing(from_id);
         let out_node = strip_thing(to_id);
         let id = edge_id(in_node, out_node, "has_child");
-        match self.writer.delete_relationship(&self.token(), &id).await? {
+        match self
+            .writer
+            .delete_relationship(&self.token(), &id, in_node, out_node)
+            .await?
+        {
             WriteOutcome::Applied { .. } => {
                 debug!(
                     parent = in_node,
@@ -3078,6 +3150,54 @@ mod tests {
             2,
             "the delete is re-issued exactly once, not replayed forever"
         );
+    }
+
+    /// An AI chat's delete is never sent and never queued, and a chat id already in the
+    /// outbox (queued by an older build) leaves it unsent without stalling the drain
+    /// behind it.
+    #[tokio::test]
+    async fn a_chats_delete_is_never_sent_or_queued() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.n-del") {
+                (200, r#"[{"id":"n-del","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer.chat_gate().note_chat("chat-1");
+
+        // The direct handler: refused by the writer, not queued for a retry.
+        consumer
+            .handle_node_delete("chat-1".to_string(), None)
+            .await
+            .unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+
+        // An outbox entry for the chat, ahead of an ordinary delete.
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_delete("chat-1");
+            st.mark_pending_delete("n-del");
+        }
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            2,
+            "the chat entry leaves the outbox and the drain goes on to the next entry"
+        );
+        assert!(state.lock().await.pending_deletes().is_empty());
+        let sent = seen.lock().unwrap().clone();
+        assert!(
+            sent.iter().all(|p| !p.contains("chat-1")),
+            "no request names the chat: {sent:?}"
+        );
+        assert_eq!(sent.len(), 1, "only the ordinary delete was sent");
     }
 
     /// A delete that lands — or that comes back zero-row (already absent, or
@@ -4606,5 +4726,258 @@ mod tests {
                 .is_err(),
             "an accepted write raises nothing"
         );
+    }
+
+    // ── AI chats never leave the device unless chat sync is on (ADR-085 §3) ──────
+
+    /// A stand-in cloud that counts connections, so "no bytes left" is observable.
+    async fn counting_cloud() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        (format!("http://{addr}"), connections)
+    }
+
+    /// A running live consumer over `gate`, and the bus to drive it with.
+    fn chat_consumer(
+        base_url: &str,
+        gate: crate::chat_policy::ChatGate,
+    ) -> (
+        broadcast::Sender<EventEnvelope>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (event_tx, event_rx) = broadcast::channel::<EventEnvelope>(32);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_chat_gate(gate);
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: event_rx,
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
+            writer,
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: gate_fetch as fn(String) -> GateFut,
+            cancel: cancel.clone(),
+            sync_state: None,
+            conflicts: None,
+            rls_rejection: None,
+        });
+        (event_tx, cancel, tokio::spawn(consumer.run()))
+    }
+
+    fn chat_events() -> Vec<EventEnvelope> {
+        use nodespace_core::Node;
+        let chat = Node::new_with_id(
+            "chat-1".into(),
+            "ai-chat-pty".into(),
+            "Private".into(),
+            json!({}),
+        );
+        vec![
+            env_of(DomainEvent::NodeCreated {
+                node_id: "chat-1".into(),
+                node_type: "ai-chat-native".into(),
+            }),
+            env_of(DomainEvent::NodeUpdated {
+                node_id: "chat-1".into(),
+                node_type: "ai-chat-pty".into(),
+                node: chat,
+                changed_properties: vec![],
+            }),
+            env_of(DomainEvent::NodeCreated {
+                node_id: "msg-1".into(),
+                node_type: "ai-chat-message".into(),
+            }),
+            env_of(DomainEvent::NodeDeleted {
+                id: "chat-1".into(),
+                node_type: "ai-chat-native".into(),
+            }),
+            // An edge from an ordinary page to the chat, and from the chat to its message.
+            env_of(DomainEvent::RelationshipCreated {
+                relationship: rel("e1", "page-1", "chat-1", "has_child"),
+            }),
+            env_of(DomainEvent::RelationshipUpdated {
+                relationship: rel("e2", "chat-1", "msg-1", "has_child"),
+            }),
+            // The chat's membership of a collection.
+            env_of(DomainEvent::RelationshipCreated {
+                relationship: rel("e3", "chat-1", "collection-1", "member_of"),
+            }),
+            env_of(DomainEvent::RelationshipDeleted {
+                id: "e1".into(),
+                from_id: "page-1".into(),
+                to_id: "chat-1".into(),
+                relationship_type: "has_child".into(),
+            }),
+        ]
+    }
+
+    async fn settle(connections: &std::sync::atomic::AtomicUsize) -> usize {
+        for _ in 0..200 {
+            if connections.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The consumer's own event filter, asked directly: every chat event is withheld
+    /// (the writer behind it is not what this shows), an edge with a chat at either end
+    /// too, and an ordinary node or edge is not.
+    #[tokio::test]
+    async fn the_live_event_filter_withholds_chat_events_and_passes_the_rest() {
+        let consumer = test_consumer("http://127.0.0.1:1", gate_fetch as fn(String) -> GateFut);
+        let events = chat_events();
+        assert!(events.len() >= 8);
+        for env in &events {
+            assert!(
+                consumer.withheld_by_chat_policy(&env.event).await,
+                "a chat event must be withheld: {:?}",
+                env.event
+            );
+        }
+        for ordinary in [
+            env_upsert("n-1"),
+            env_delete("n-1"),
+            env_of(DomainEvent::RelationshipCreated {
+                relationship: rel("e", "n-1", "n-2", "has_child"),
+            }),
+            env_of(DomainEvent::RelationshipDeleted {
+                id: "e".into(),
+                from_id: "n-1".into(),
+                to_id: "n-2".into(),
+                relationship_type: "has_child".into(),
+            }),
+        ] {
+            assert!(
+                !consumer.withheld_by_chat_policy(&ordinary.event).await,
+                "an ordinary event passes: {:?}",
+                ordinary.event
+            );
+        }
+    }
+
+    /// With chat sync off, the live consumer sends nothing for a chat, its message, or
+    /// any edge touching either: not on create, update, delete, or an edge change. The
+    /// next ordinary event still goes out, so the silence is the policy's, not a
+    /// stalled consumer's.
+    #[tokio::test]
+    async fn the_live_consumer_sends_nothing_for_a_chat_by_default() {
+        let (base, connections) = counting_cloud().await;
+        // The setting was never read: the fail-closed state.
+        let (tx, cancel, handle) =
+            chat_consumer(&base, crate::chat_policy::ChatGate::by_type_only());
+        for ev in chat_events() {
+            tx.send(ev).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no bytes leave the device for a chat"
+        );
+        tx.send(env_upsert("n-ordinary")).unwrap();
+        assert!(
+            settle(&connections).await > 0,
+            "an ordinary node is still pushed"
+        );
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    /// The same events, with chat sync switched on, are published: the setting is the
+    /// only thing that held them back.
+    #[tokio::test]
+    async fn the_live_consumer_sends_a_chat_once_chat_sync_is_on() {
+        let (base, connections) = counting_cloud().await;
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting);
+        let (tx, cancel, handle) = chat_consumer(&base, gate);
+        tx.send(chat_events().remove(0)).unwrap();
+        assert!(settle(&connections).await > 0, "the chat is pushed");
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    /// An explicit "off" and an unreadable value both hold a chat back, and a setting
+    /// that is read as on and then off again stops the very next chat event.
+    #[tokio::test]
+    async fn off_and_unreadable_both_hold_a_chat_back() {
+        let (base, connections) = counting_cloud().await;
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(false));
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting.clone());
+        let (tx, cancel, handle) = chat_consumer(&base, gate);
+        tx.send(chat_events().remove(0)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "off"
+        );
+        setting.set_unreadable();
+        tx.send(chat_events().remove(0)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unreadable"
+        );
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    /// A node filed under a chat follows it: its own create, update and delete events,
+    /// and an edge between it and the chat's other content, stay on the device.
+    #[tokio::test]
+    async fn a_node_under_a_chat_is_held_back_with_it() {
+        use crate::chat_policy::test_support::{
+            local_store, put, CHAT, CHAT_NOTE, PAGE, PAGE_NOTE,
+        };
+        let (_dir, ns) = local_store().await;
+        put(&ns, CHAT, "ai-chat-native", "Private plans", None).await;
+        put(&ns, CHAT_NOTE, "text", "filed under the chat", Some(CHAT)).await;
+        put(&ns, PAGE, "text", "A page", None).await;
+        put(&ns, PAGE_NOTE, "text", "under a page", Some(PAGE)).await;
+        let (base, connections) = counting_cloud().await;
+        let gate =
+            crate::chat_policy::ChatGate::new(crate::chat_policy::ChatSyncSetting::unknown(), ns);
+        let (tx, cancel, handle) = chat_consumer(&base, gate);
+        tx.send(env_upsert(CHAT_NOTE)).unwrap();
+        tx.send(env_of(DomainEvent::RelationshipCreated {
+            relationship: rel("e9", CHAT, CHAT_NOTE, "has_child"),
+        }))
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a node under a chat stays on the device"
+        );
+        // The same shape under an ordinary page goes out.
+        tx.send(env_upsert(PAGE_NOTE)).unwrap();
+        assert!(
+            settle(&connections).await > 0,
+            "a note under a page still syncs"
+        );
+        cancel.cancel();
+        let _ = handle.await;
     }
 }

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+use crate::chat_policy::Subject;
 use crate::push::postgrest::{
     CheckViolation, InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome,
     SQLSTATE_UNIQUE_VIOLATION,
@@ -253,6 +254,11 @@ async fn push_children_edges_skipping(
     limiter: &Semaphore,
     skip_children: &HashSet<String>,
 ) -> Result<usize> {
+    // A chat is never a parent in the cloud, and nothing under one crosses: the whole
+    // pass is skipped for it (ADR-085 §3).
+    if !writer.chat_gate().permits(Subject::Id(parent_id)).await {
+        return Ok(0);
+    }
     let children = ns
         .get_children(parent_id)
         .await
@@ -299,7 +305,10 @@ async fn push_children_edges_skipping(
     let owned: Vec<(usize, String)> = children
         .iter()
         .enumerate()
-        .filter(|(_, child)| !skip_children.contains(&child.id))
+        .filter(|(_, child)| {
+            !skip_children.contains(&child.id)
+                && writer.chat_gate().permits_child_of_clear_parent(child)
+        })
         .map(|(position, child)| (position, child.id.clone()))
         .collect();
     let outcomes: Vec<Result<usize>> = stream::iter(owned)
@@ -420,7 +429,13 @@ async fn push_one_child_edge(
         // see `parse_parent_edges_response`), so there is no `None` arm
         // to handle.
         match writer
-            .delete_relationship_if_sync_seq(jwt, &stale_id, stale_edge.sync_seq)
+            .delete_relationship_if_sync_seq(
+                jwt,
+                &stale_id,
+                &stale_edge.in_node,
+                child_id,
+                stale_edge.sync_seq,
+            )
             .await
         {
             Ok(WriteOutcome::Applied { .. }) => info!(
@@ -883,5 +898,109 @@ mod tests {
         // Guards the assertion above against passing vacuously (e.g. a
         // sequential regression): the limit must actually have been reached.
         assert_eq!(peak, LIMIT, "expected the shared limit to be saturated");
+    }
+
+    // ── AI chats in the has_child edge pass (ADR-085 §3) ──────────────────────────
+
+    /// A recording stand-in cloud: every request is stored, every answer is benign.
+    async fn recording_cloud() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<crate::push::test_server::Recorded>>>,
+    ) {
+        use crate::push::test_server;
+        let script: std::sync::Arc<test_server::Script> = std::sync::Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/relationships") {
+                (201, String::new())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        (base, requests)
+    }
+
+    /// The edge pass skips a chat as a parent (its messages and notes) and skips a chat
+    /// as a child (its edge from the page that holds it), and still pushes the edges of
+    /// the ordinary siblings: not one request names a chat or what is under it.
+    #[tokio::test]
+    async fn the_edge_pass_sends_no_edge_with_a_chat_at_either_end() {
+        use crate::chat_policy::test_support::{
+            local_store, put, CHAT, CHAT_NOTE, MSG, PAGE, PAGE_NOTE,
+        };
+        use crate::chat_policy::{ChatGate, ChatSyncSetting};
+        use crate::push::postgrest::PostgrestConfig;
+        use std::sync::Arc;
+
+        let (_dir, ns) = local_store().await;
+        put(&ns, PAGE, "text", "A page", None).await;
+        put(&ns, PAGE_NOTE, "text", "ordinary", Some(PAGE)).await;
+        // The chat is filed under the page (a chat made before it was moved to the
+        // root), and holds a message and a note.
+        put(&ns, CHAT, "ai-chat-native", "Private plans", Some(PAGE)).await;
+        put(&ns, MSG, "ai-chat-message", "hello", Some(CHAT)).await;
+        put(&ns, CHAT_NOTE, "text", "under the chat", Some(CHAT)).await;
+
+        let (base, requests) = recording_cloud().await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        )
+        .with_chat_gate(ChatGate::new(ChatSyncSetting::unknown(), ns.clone()));
+
+        // The page's pass: the chat child is left out, the ordinary child is sent.
+        let n = push_children_edges(&ns, &writer, "jwt", PAGE, false)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "only the ordinary child's edge");
+        // The chat's own pass sends nothing at all.
+        assert_eq!(
+            push_children_edges(&ns, &writer, "jwt", CHAT, true)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let sent = requests.lock().unwrap();
+        for forbidden in [CHAT, MSG, CHAT_NOTE] {
+            assert!(
+                sent.iter()
+                    .all(|r| !r.body.contains(forbidden) && !r.head.contains(forbidden)),
+                "{forbidden} must not appear in any request: {:?}",
+                sent.iter()
+                    .map(|r| r.head.lines().next())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(sent.iter().any(|r| r.body.contains(PAGE_NOTE)));
+    }
+
+    /// With chat sync on, the same pass sends the chat's edge.
+    #[tokio::test]
+    async fn with_chat_sync_on_the_edge_pass_sends_the_chats_edge() {
+        use crate::chat_policy::test_support::{local_store, put, CHAT, PAGE};
+        use crate::chat_policy::{ChatGate, ChatSyncSetting};
+        use crate::push::postgrest::PostgrestConfig;
+        use std::sync::Arc;
+
+        let (_dir, ns) = local_store().await;
+        put(&ns, PAGE, "text", "A page", None).await;
+        put(&ns, CHAT, "ai-chat-native", "Private plans", Some(PAGE)).await;
+        let setting = ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        let (base, requests) = recording_cloud().await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        )
+        .with_chat_gate(ChatGate::new(setting, ns.clone()));
+        let n = push_children_edges(&ns, &writer, "jwt", PAGE, false)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.body.contains(CHAT)));
     }
 }

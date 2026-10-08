@@ -47,6 +47,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use crate::chat_policy::ChatSyncSetting;
 use crate::error::{NodeSyncState, SyncError};
 
 /// The durability-critical sync metadata written to and read from the JSON file.
@@ -178,6 +179,22 @@ pub struct SyncStateData {
     /// account.
     #[serde(default)]
     pub local_uid: Option<String>,
+
+    /// The person's "Sync AI chats" choice for this database's workspace (ADR-085
+    /// §4). `None` (never set) and `false` both mean off; only an explicit `true`
+    /// lets a chat cross the wire. A stored value that is not a boolean reads as
+    /// `None`, so a damaged setting blocks chats instead of failing the whole load.
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub sync_ai_chats: Option<bool>,
+}
+
+/// Read an optional boolean, mapping any other JSON value to `None`.
+fn lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool())
 }
 
 /// A workspace status that stops sync for this database (ADR-096 §7).
@@ -267,6 +284,11 @@ pub struct SyncStateManager {
     /// recorded may have taken its replay snapshot before that row was even
     /// committed, so it must not clear it.
     failed_live_apply_generation: u64,
+    /// The shared cell behind the "Sync AI chats" choice (`SyncStateData::sync_ai_chats`).
+    /// Every [`ChatGate`](crate::chat_policy::ChatGate) of this database is built from a
+    /// clone of it, so a change made through [`Self::set_sync_ai_chats`] reaches the
+    /// push and pull paths at once. Starts unread (blocking); `load` reads it.
+    chat_setting: ChatSyncSetting,
 }
 
 /// The cursor freezes one catch-up cycle is entitled to release, captured at the
@@ -322,6 +344,7 @@ impl SyncStateManager {
             SyncStateData::default()
         };
 
+        let state_chat_choice = state.sync_ai_chats;
         Ok(Self {
             file_path,
             conn,
@@ -337,6 +360,11 @@ impl SyncStateManager {
             subscription_covering: false,
             failed_live_apply_floor: None,
             failed_live_apply_generation: 0,
+            chat_setting: {
+                let setting = ChatSyncSetting::unknown();
+                setting.set_read(state_chat_choice);
+                setting
+            },
         })
     }
 
@@ -928,8 +956,29 @@ impl SyncStateManager {
         self.state.bound_at = None;
         self.state.workspace_terminal = None;
         self.state.removal_at = None;
+        // The choice belongs to the workspace being left; the next one starts off.
+        self.state.sync_ai_chats = None;
+        self.chat_setting.set_read(None);
         // The map and cursors describe the old workspace; the next one starts clean.
         self.reset_workspace_data();
+    }
+
+    // ── "Sync AI chats" (ADR-085 §4) ──────────────────────────────────────────
+
+    /// The shared cell behind the choice. Gates are built from a clone of it.
+    pub fn chat_sync_setting(&self) -> ChatSyncSetting {
+        self.chat_setting.clone()
+    }
+
+    /// The stored choice: `None` when never set. Off unless `Some(true)`.
+    pub fn sync_ai_chats(&self) -> Option<bool> {
+        self.state.sync_ai_chats
+    }
+
+    /// Record the choice and publish it to every gate. Caller persists via `save`.
+    pub fn set_sync_ai_chats(&mut self, on: bool) {
+        self.state.sync_ai_chats = Some(on);
+        self.chat_setting.set_read(Some(on));
     }
 
     // ── Pending cloud deletes ─────────────────────────────────────────────────
@@ -1402,6 +1451,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), anyhow::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat_policy::SettingState;
     use crate::error::SyncError;
     use tempfile::tempdir;
 
@@ -2084,6 +2134,80 @@ mod tests {
         assert_eq!(cleared.bound_person_id(), None);
         assert_eq!(cleared.workspace_name(), None);
         assert_eq!(cleared.local_seed_person_id(), None);
+    }
+
+    // ── "Sync AI chats" (ADR-085 §4) ──────────────────────────────────────────
+
+    /// The setting is OFF for a database that never set it, and only an explicit,
+    /// saved `true` turns it on and survives a restart.
+    #[test]
+    fn sync_ai_chats_is_off_by_default_and_on_only_when_set_and_saved() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.sync_ai_chats(), None);
+        assert_eq!(mgr.chat_sync_setting().state(), SettingState::Off);
+        assert!(!mgr.chat_sync_setting().is_on());
+
+        // A gate built BEFORE the change sees it at once: the cell is shared.
+        let cell = mgr.chat_sync_setting();
+        mgr.set_sync_ai_chats(true);
+        assert!(cell.is_on());
+        mgr.save().unwrap();
+
+        let reloaded = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(reloaded.sync_ai_chats(), Some(true));
+        assert!(reloaded.chat_sync_setting().is_on());
+
+        let mut off = reloaded;
+        off.set_sync_ai_chats(false);
+        off.save().unwrap();
+        assert!(!SyncStateManager::load(path)
+            .unwrap()
+            .chat_sync_setting()
+            .is_on());
+    }
+
+    /// Fail-closed: a stored value that is not a boolean is read as "not on" (and the
+    /// rest of the state still loads), never as on.
+    #[test]
+    fn an_unreadable_sync_ai_chats_value_reads_as_not_on() {
+        for damaged in [
+            r#""true""#,
+            r#""yes""#,
+            "1",
+            "null",
+            r#"{"on":true}"#,
+            "[true]",
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("s.json");
+            std::fs::write(
+                &path,
+                format!(r#"{{"last_sync_cursor": 7, "sync_ai_chats": {damaged}}}"#),
+            )
+            .unwrap();
+            let mgr = SyncStateManager::load(path).unwrap();
+            assert!(
+                !mgr.chat_sync_setting().is_on(),
+                "{damaged} must not turn chat sync on"
+            );
+            assert_eq!(mgr.last_sync_cursor(), Some(7), "the rest still loads");
+        }
+    }
+
+    /// The choice belongs to the workspace: unbinding forgets it, so the next
+    /// workspace starts off.
+    #[test]
+    fn an_unbind_resets_sync_ai_chats_to_off() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.set_sync_ai_chats(true);
+        let cell = mgr.chat_sync_setting();
+        assert!(cell.is_on());
+        mgr.clear_workspace_binding();
+        assert_eq!(mgr.sync_ai_chats(), None);
+        assert!(!cell.is_on(), "gates built earlier see the reset");
     }
 
     // ── mark_synced ───────────────────────────────────────────────────────────

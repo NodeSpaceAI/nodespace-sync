@@ -230,6 +230,7 @@ async fn spawn_device(
         sync_state: None,
         conflicts: None,
         rls_rejection: None,
+        chat_gate: nodespace_sync::chat_policy::ChatGate::by_type_only(),
     });
     let status = svc.subscribe_status();
     let handle = tokio::spawn(svc.run());

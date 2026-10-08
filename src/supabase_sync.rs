@@ -35,6 +35,7 @@ use tracing::{info, warn};
 
 use crate::auth::refresh::run_refresh_loop;
 use crate::auth::supabase::SupabaseSession;
+use crate::chat_policy::ChatGate;
 use crate::conflict::CloudTimeCache;
 use crate::conflict_handling::ConflictHandling;
 use crate::echo::EchoGuard;
@@ -122,6 +123,9 @@ where
     /// removed or suspended identity is refused on every write. `None` raises
     /// nothing (tests).
     pub rls_rejection: Option<Arc<Notify>>,
+    /// The database's AI-chat gate (ADR-085). The push writer is built with it, so
+    /// every request the live push sends passes the chat policy first.
+    pub chat_gate: ChatGate,
 }
 
 /// Orchestrator handle. Construct via [`SupabaseSyncService::new`], drive with
@@ -185,6 +189,7 @@ where
             sync_state,
             conflicts,
             rls_rejection,
+            chat_gate,
         } = config;
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
@@ -219,7 +224,7 @@ where
             SupabaseApplyLoop::new(rx, echo.clone(), cloud_time.clone(), apply, cancel.clone());
 
         // Push: domain events → PostgREST writer. Reads its JWT from the bus.
-        let writer = PostgrestWriter::new(postgrest, echo.clone());
+        let writer = PostgrestWriter::new(postgrest, echo.clone()).with_chat_gate(chat_gate);
         let push = SupabasePushConsumer::new(SupabasePushConsumerParams {
             rx: domain_events,
             echo,
@@ -377,6 +382,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            chat_gate: ChatGate::by_type_only(),
         })
     }
 
@@ -415,6 +421,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            chat_gate: ChatGate::by_type_only(),
         });
         let mut status = svc.subscribe_status();
         let handle = tokio::spawn(svc.run());

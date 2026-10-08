@@ -301,6 +301,17 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             .local_seed_person_id()
             .map(str::to_string);
         let jwt = token.access_token;
+        // The migration reads the database's own chat setting, so a chat is left out
+        // of it unless the person switched chat sync on (ADR-085 §3).
+        let chat_gate = nodespace_sync::chat_policy::ChatGate::new(
+            self.sync_state_for(&db_id)
+                .await
+                .map_err(|e| Status::internal(format!("sync state: {e:#}")))?
+                .lock()
+                .await
+                .chat_sync_setting(),
+            node_service.clone(),
+        );
         let writer = PostgrestWriter::new(
             PostgrestConfig::new(
                 self.config.base_url.clone(),
@@ -308,7 +319,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 schema,
             ),
             Arc::new(EchoGuard::new()),
-        );
+        )
+        .with_chat_gate(chat_gate);
         // Per-RPC child of the daemon-shutdown token, NOT the daemon token itself.
         // A daemon shutdown still cancels it (parent → child), but it can also be
         // cancelled on its own — which is what lets a client disconnect stop this
