@@ -814,6 +814,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 swept_memberships: Default::default(),
                 settled_at_local_version: Default::default(),
                 conflicts: Some(conflicts.clone()),
+                rls_seen_once: Default::default(),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -1066,6 +1067,9 @@ struct PushSweepContext {
     /// Journal + local resolver for a node the database refuses to INSERT (RLS).
     /// `None` (tests) keeps the old leave-it-unsynced behaviour.
     conflicts: Option<ConflictHandling>,
+    /// Ids whose INSERT the database has refused once this session; a node is only
+    /// dropped on a repeated refusal (see the sweep's RLS handling).
+    rls_seen_once: Arc<Mutex<HashSet<String>>>,
 }
 
 /// What the sweep decided about a node the cloud already held.
@@ -1375,13 +1379,24 @@ impl PushSweepContext {
                         // The database refused this INSERT: drop the local node like
                         // a lost-access subtree and journal it with cause `rls`
                         // (ADR-096 §7). An inactive identity short-circuits inside.
-                        if let (Some(conflicts), Some(node)) = (&self.conflicts, by_id.get(&id)) {
+                        //
+                        // Only on the SECOND refusal in this session: a first one can
+                        // be membership that has not propagated yet (an admin just
+                        // added this person) or a child inserted ahead of its
+                        // collection, and the node stays unsynced so the next sweep
+                        // retries it.
+                        let repeated = !self.rls_seen_once.lock().await.insert(id.clone());
+                        if let (true, Some(conflicts), Some(node)) =
+                            (repeated, &self.conflicts, by_id.get(&id))
+                        {
                             let edit = SupersededEdit::new(id.clone(), ConflictCause::Rls).losing(
                                 Some(node.content.clone()),
                                 Some(node.properties.clone()),
                                 Some(node.modified_at),
                             );
-                            conflicts.resolve(edit, LocalAction::DropLocal).await;
+                            conflicts
+                                .resolve_at(edit, LocalAction::DropLocal, Some(node.version))
+                                .await;
                         }
                     }
                     Err(e) if is_permanent_push_rejection(&e) => {
@@ -2529,6 +2544,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            rls_seen_once: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -2665,6 +2681,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            rls_seen_once: Default::default(),
         };
         (ctx, sync_state)
     }
@@ -2979,6 +2996,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            rls_seen_once: Default::default(),
         };
 
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
@@ -4806,6 +4824,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            rls_seen_once: Default::default(),
         };
         let cancel = CancellationToken::new();
 
@@ -4888,6 +4907,7 @@ mod tests {
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
+            rls_seen_once: Default::default(),
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
@@ -5301,7 +5321,11 @@ mod tests {
         fn identity_active(&self) -> BoxFut<'_, bool> {
             Box::pin(async move { self.active })
         }
-        fn replace_with_cloud<'a>(&'a self, id: &'a str) -> BoxFut<'a, anyhow::Result<bool>> {
+        fn replace_with_cloud<'a>(
+            &'a self,
+            id: &'a str,
+            _at: Option<i64>,
+        ) -> BoxFut<'a, anyhow::Result<bool>> {
             Box::pin(async move {
                 self.calls
                     .lock()
@@ -5310,7 +5334,11 @@ mod tests {
                 Ok(true)
             })
         }
-        fn drop_local<'a>(&'a self, id: &'a str) -> BoxFut<'a, anyhow::Result<bool>> {
+        fn drop_local<'a>(
+            &'a self,
+            id: &'a str,
+            _at: Option<i64>,
+        ) -> BoxFut<'a, anyhow::Result<bool>> {
             Box::pin(async move {
                 self.calls
                     .lock()
@@ -5347,6 +5375,15 @@ mod tests {
             });
             ctx.conflicts = Some(ConflictHandling::new(journal.clone(), local.clone()));
 
+            // First refusal: the node stays (membership may not have propagated).
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(
+                local.calls.lock().unwrap().is_empty() && journal.read_all().is_empty(),
+                "a first refusal drops and journals nothing"
+            );
+            // Second refusal: now it is dropped.
             ctx.push_unsynced_once("jwt", &CancellationToken::new())
                 .await
                 .unwrap();

@@ -205,9 +205,15 @@ pub(super) async fn with_task_journal<F: Future>(
 /// pull replay's own snapshot fires only on an exact version tie, which an offline
 /// edit never has, so the sweep records its losers itself before the replay writes
 /// the cloud content over them.
-pub(super) fn record_superseded_edit(edit: SupersededEdit) {
-    if let Some(journal) = current_journal() {
-        let _ = journal.record(&edit);
+///
+/// Returns `false` only when a journal IS installed and the append failed. Callers
+/// that go on to DELETE the local node (a tombstone) must treat that as "do not
+/// destroy an edit that is not on disk" and retry later; the overwrite paths stay
+/// best-effort because the winning row is itself the record that something changed.
+pub(super) fn record_superseded_edit(edit: SupersededEdit) -> bool {
+    match current_journal() {
+        Some(journal) => journal.record(&edit).is_ok(),
+        None => true,
     }
 }
 
@@ -489,13 +495,17 @@ pub async fn apply_change(
             // not).
             if node.is_deleted {
                 if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
-                    if !existing.content.is_empty() {
-                        record_superseded_edit(superseded_local_edit(
+                    if !existing.content.is_empty()
+                        && !record_superseded_edit(superseded_local_edit(
                             &existing,
                             ConflictCause::DeleteWins,
                             node.version,
                             node.modified_at,
-                        ));
+                        ))
+                    {
+                        // Not journaled: keep the node, retry on the next replay.
+                        error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
+                        return Err(());
                     }
                     if let Err(e) = ns.delete_node(&node.id, existing.version).await {
                         error!(node_id = %node.id, error = %e, "apply: tombstone delete failed");
@@ -1986,7 +1996,11 @@ pub async fn apply_node_upserts_batched(
     let mut halted = false;
     for (id, version, snap) in deletes {
         if let Some(edit) = snap {
-            record_superseded_edit(edit);
+            if !record_superseded_edit(edit) {
+                error!(node_id = %id, "batched apply: tombstone not applied — the superseded edit could not be journaled");
+                halted = true;
+                break;
+            }
         }
         if let Err(e) = ns.delete_node(&id, version).await {
             error!(node_id = %id, error = %e, "batched apply: tombstone delete failed");
@@ -5054,5 +5068,33 @@ mod tests {
 
         assert_eq!(ns.get_node(JID).await.unwrap().unwrap().content, "theirs");
         assert!(journal.read_all().is_empty());
+    }
+
+    /// A tombstone is not applied while the superseded edit cannot be journaled: the
+    /// node (and the edit) survive and the apply reports failure so it is replayed.
+    #[tokio::test]
+    async fn tombstone_is_held_back_when_the_journal_cannot_be_written() {
+        let (ns, dir) = test_ns().await;
+        let blocked = dir.path().join("blocked.jsonl");
+        std::fs::create_dir(&blocked).unwrap(); // appends to a directory fail
+        let journal = Arc::new(ConflictJournal::at(
+            blocked,
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "my unsent edit").await;
+
+        let applied = with_task_journal(journal, async {
+            apply_change(&ns, &pe, &oc, tombstone(JID, 4, 10)).await
+        })
+        .await;
+
+        assert!(applied.is_err(), "reported as failed so the replay retries");
+        assert_eq!(
+            ns.get_node(JID).await.unwrap().unwrap().content,
+            "my unsent edit"
+        );
     }
 }

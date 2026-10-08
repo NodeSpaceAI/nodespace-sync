@@ -1199,7 +1199,9 @@ where
                     self.lost_lww_debounce.note_loss(id).await;
                     if let Some(conflicts) = &self.conflicts {
                         let edit = losing_edit(id, ConflictCause::DeleteWins, push, Some(base));
-                        conflicts.resolve(edit, LocalAction::DropLocal).await;
+                        conflicts
+                            .resolve_at(edit, LocalAction::DropLocal, Some(push.version))
+                            .await;
                     }
                     return;
                 }
@@ -1323,7 +1325,9 @@ where
                     if let Some(conflicts) = &self.conflicts {
                         let edit = losing_edit(id, ConflictCause::Rls, push, Some(base))
                             .winning(Some(cloud.version), Some(cloud_modified_at));
-                        conflicts.resolve(edit, LocalAction::ReplaceWithCloud).await;
+                        conflicts
+                            .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(push.version))
+                            .await;
                     }
                 }
             }
@@ -1451,7 +1455,9 @@ where
                         if let Some(conflicts) = &self.conflicts {
                             let edit = losing_edit(id, ConflictCause::Occ, push, Some(base))
                                 .winning(Some(cloud.version), Some(cloud_modified_at));
-                            conflicts.resolve(edit, LocalAction::ReplaceWithCloud).await;
+                            conflicts
+                                .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(push.version))
+                                .await;
                         }
                     }
                 }
@@ -1467,7 +1473,9 @@ where
         self.lost_lww_debounce.note_loss(id).await;
         if let Some(conflicts) = &self.conflicts {
             let edit = losing_edit(id, ConflictCause::Rls, push, None);
-            conflicts.resolve(edit, LocalAction::DropLocal).await;
+            conflicts
+                .resolve_at(edit, LocalAction::DropLocal, Some(push.version))
+                .await;
         }
     }
 

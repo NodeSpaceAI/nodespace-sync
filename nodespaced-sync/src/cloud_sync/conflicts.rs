@@ -33,6 +33,21 @@ pub struct DaemonLocalResolver {
 }
 
 impl DaemonLocalResolver {
+    /// Has the local node moved past the snapshot that was journaled? Then it holds an
+    /// edit the journal does not, and it must not be replaced or dropped.
+    async fn moved_past(&self, node_id: &str, at_version: Option<i64>) -> bool {
+        let Some(at) = at_version else {
+            return false;
+        };
+        match self.ns.get_node(node_id).await {
+            Ok(Some(n)) if n.version > at => {
+                debug!(node_id, local = n.version, snapshot = at, "conflict resolve: the local node moved past the journaled snapshot — leaving it");
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn http() -> reqwest::Client {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -57,8 +72,15 @@ impl LocalResolver for DaemonLocalResolver {
         })
     }
 
-    fn replace_with_cloud<'a>(&'a self, node_id: &'a str) -> BoxFut<'a, Result<bool>> {
+    fn replace_with_cloud<'a>(
+        &'a self,
+        node_id: &'a str,
+        at_version: Option<i64>,
+    ) -> BoxFut<'a, Result<bool>> {
         Box::pin(async move {
+            if self.moved_past(node_id, at_version).await {
+                return Ok(false);
+            }
             let token = self
                 .token_store
                 .current()
@@ -87,6 +109,22 @@ impl LocalResolver for DaemonLocalResolver {
                 return Ok(false);
             }
             let core = node.to_core_node();
+            // Floor: if this device has already recorded a sync point at or past this
+            // cloud version (the pull applied it, or a newer one, while we were
+            // reading), a forced write would regress the row.
+            let recorded = self
+                .sync_state
+                .lock()
+                .await
+                .get_node_state(node_id)
+                .map_or(0, |s| s.last_synced_cloud_version);
+            if recorded >= core.version.max(0) as u64 {
+                debug!(
+                    node_id,
+                    "conflict replace: the pull already applied this cloud version"
+                );
+                return Ok(false);
+            }
             let outcome = apply_node_upsert_forced(&self.ns, &core.id, &core, core.version)
                 .await
                 .context("replace the local node with the cloud version")?;
@@ -107,8 +145,15 @@ impl LocalResolver for DaemonLocalResolver {
         })
     }
 
-    fn drop_local<'a>(&'a self, node_id: &'a str) -> BoxFut<'a, Result<bool>> {
+    fn drop_local<'a>(
+        &'a self,
+        node_id: &'a str,
+        at_version: Option<i64>,
+    ) -> BoxFut<'a, Result<bool>> {
         Box::pin(async move {
+            if self.moved_past(node_id, at_version).await {
+                return Ok(false);
+            }
             if self.ns.get_node(node_id).await.ok().flatten().is_none() {
                 return Ok(false);
             }
@@ -256,7 +301,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(r.replace_with_cloud(ID).await.unwrap());
+        assert!(r.replace_with_cloud(ID, None).await.unwrap());
 
         assert_eq!(
             ns.get_node(ID).await.unwrap().unwrap().content,
@@ -275,7 +320,7 @@ mod tests {
         let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
         assert!(ns.get_node(ID).await.unwrap().is_none());
 
-        assert!(r.replace_with_cloud(ID).await.unwrap());
+        assert!(r.replace_with_cloud(ID, None).await.unwrap());
 
         assert_eq!(
             ns.get_node(ID).await.unwrap().unwrap().content,
@@ -291,7 +336,10 @@ mod tests {
         for body in ["[]", tomb] {
             let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
             local(&ns, ID, "mine").await;
-            assert!(!r.replace_with_cloud(ID).await.unwrap(), "body {body}");
+            assert!(
+                !r.replace_with_cloud(ID, None).await.unwrap(),
+                "body {body}"
+            );
             assert_eq!(ns.get_node(ID).await.unwrap().unwrap().content, "mine");
         }
     }
@@ -313,14 +361,17 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(r.drop_local(ID).await.unwrap());
+        assert!(r.drop_local(ID, None).await.unwrap());
 
         assert!(ns.get_node(ID).await.unwrap().is_none());
         assert!(
             ns.get_node(CHILD).await.unwrap().is_none(),
             "subtree dropped"
         );
-        assert!(!r.drop_local(ID).await.unwrap(), "already gone: no-op");
+        assert!(
+            !r.drop_local(ID, None).await.unwrap(),
+            "already gone: no-op"
+        );
     }
 
     /// The identity check follows the registry: `removed` and `suspended` are not
@@ -342,5 +393,37 @@ mod tests {
         assert!(outage.identity_active().await, "an outage is not a removal");
         let (signed_out, _ns, _dir) = resolver("http://127.0.0.1:1".into(), false).await;
         assert!(!signed_out.identity_active().await);
+    }
+
+    /// A node edited after the journaled snapshot is left alone by both actions.
+    #[tokio::test]
+    async fn a_node_edited_past_the_snapshot_is_left_alone() {
+        let body = r#"[{"id":"00000000-0000-4000-8000-0000000000a1","node_type":"text","content":"cloud text","properties":{},"version":9,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        local(&ns, ID, "mine").await;
+        let v = ns.get_node(ID).await.unwrap().unwrap().version;
+
+        // Snapshot at the current version: acts. Snapshot one behind: leaves it.
+        assert!(!r.replace_with_cloud(ID, Some(v - 1)).await.unwrap());
+        assert!(!r.drop_local(ID, Some(v - 1)).await.unwrap());
+        assert_eq!(ns.get_node(ID).await.unwrap().unwrap().content, "mine");
+        assert!(r.drop_local(ID, Some(v)).await.unwrap());
+        assert!(ns.get_node(ID).await.unwrap().is_none());
+    }
+
+    /// The pull already applied this cloud version (or newer): a forced write would
+    /// regress the row, so the replace is refused.
+    #[tokio::test]
+    async fn replace_refuses_to_regress_below_the_recorded_sync_point() {
+        let body = r#"[{"id":"00000000-0000-4000-8000-0000000000a1","node_type":"text","content":"older cloud","properties":{},"version":2,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        local(&ns, ID, "newer, from the pull").await;
+        r.sync_state.lock().await.mark_synced(ID, 5);
+
+        assert!(!r.replace_with_cloud(ID, None).await.unwrap());
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "newer, from the pull"
+        );
     }
 }

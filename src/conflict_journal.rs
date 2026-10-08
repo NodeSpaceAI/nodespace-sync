@@ -31,7 +31,8 @@
 //! the daemon streams to the app (`WatchConflicts`). The notice is deliberately thin
 //! (node id, cause, time); the Conflicts list that browses full records is a separate
 //! deliverable. A failed append still notifies: the person must hear that an edit was
-//! superseded even if the record could not be written.
+//! superseded. Only a record that was actually written is announced: a failed append
+//! sends no notice, and callers treat the failure as "do not destroy the local edit".
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -235,12 +236,15 @@ impl ConflictJournal {
                 "conflict journal: append failed (sync unaffected)"
             ),
         }
-        // No receivers is normal (no app attached); ignore the send error.
-        let _ = self.notices.send(ConflictNotice {
-            node_id: edit.node_id.clone(),
-            cause: edit.cause,
-            detected_at: edit.detected_at,
-        });
+        // Only a record that exists is announced. No receivers is normal (no app
+        // attached); ignore the send error.
+        if appended.is_ok() {
+            let _ = self.notices.send(ConflictNotice {
+                node_id: edit.node_id.clone(),
+                cause: edit.cause,
+                detected_at: edit.detected_at,
+            });
+        }
         appended
     }
 
@@ -409,7 +413,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_append_still_notifies() {
+    async fn a_failed_append_does_not_notify() {
         // The journal path is a directory, so the append fails.
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("j.jsonl");
@@ -421,6 +425,9 @@ mod tests {
         );
         let mut rx = j.subscribe();
         assert!(j.record(&edit("n1", ConflictCause::Occ)).is_err());
-        assert_eq!(rx.try_recv().unwrap().node_id, "n1");
+        assert!(
+            rx.try_recv().is_err(),
+            "no notice for a record that was not written"
+        );
     }
 }
