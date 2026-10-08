@@ -1,0 +1,382 @@
+// The People section, with the plugin mocked at the Tauri boundary. The tests act as each role:
+// what the section renders, which commands it calls, and that a refusal is shown as given.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
+import PeopleSection from './people-section.svelte';
+import type { SyncStatus } from './account';
+import type { Member, PersonEntry } from './people';
+
+const mockInvoke = vi.fn();
+vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
+
+let emit: (status: SyncStatus) => void = () => {};
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_event: string, handler: (e: { payload: SyncStatus }) => void) => {
+    emit = (payload) => handler({ payload });
+    return () => {};
+  })
+}));
+
+const P = 'plugin:nodespace-sync|';
+const connected = (email: string): SyncStatus => ({ state: 6, state_name: 'CONNECTED', detail: '', user_email: email });
+const member = (over: Partial<Member>): Member => ({ person_id: 'id', email: 'x@example.com', role: 'member', status: 'active', ...over });
+const entry = (over: Partial<PersonEntry>): PersonEntry => ({ email: 'x@example.com', role: 'member', status: 'active', claimed: true, ...over });
+
+type World = { me: string; roster: Member[]; people: PersonEntry[]; overrides?: Record<string, (args?: unknown) => unknown> };
+
+/** Answers the plugin commands for one workspace; `overrides` replace single commands. */
+function plugin(world: World) {
+  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
+    const override = world.overrides?.[command];
+    if (override) return override(args);
+    switch (command) {
+      case `${P}current_status`:
+        return connected(world.me);
+      case `${P}subscribe_status`:
+        return undefined;
+      case `${P}list_tenant_members`:
+        return world.roster;
+      case `${P}list_people`:
+        return world.people;
+      case `${P}add_person`:
+        return { outcome: 'added', email: (args as { email: string }).email, role: (args as { role: string }).role, person_node_id: 'new' };
+      default:
+        return undefined;
+    }
+  });
+}
+
+const calls = (command: string) => mockInvoke.mock.calls.filter((c) => c[0] === `${P}${command}`);
+const rowFor = (email: string) => document.querySelector(`[data-testid="people-row"][data-email="${email}"]`) as HTMLElement;
+
+/** Queries inside one row (the host API's testing entry has no `within`). */
+function within(root: HTMLElement) {
+  const named = (name: string | RegExp) =>
+    Array.from(root.querySelectorAll('button')).filter((b) => {
+      const text = (b.textContent ?? '').trim();
+      return typeof name === 'string' ? text === name : name.test(text);
+    }) as HTMLButtonElement[];
+  return {
+    queryAllByRole: (_role: string) => Array.from(root.querySelectorAll('button')),
+    getByRole: (_role: string, o: { name: string }) => {
+      const found = named(o.name);
+      if (found.length !== 1) throw new Error(`expected one button "${o.name}" in the row, found ${found.length}`);
+      return found[0];
+    },
+    queryByRole: (_role: string, o: { name: string | RegExp }) => named(o.name)[0] ?? null,
+    getByTestId: (id: string) => {
+      const el = root.querySelector(`[data-testid="${id}"]`);
+      if (!el) throw new Error(`no ${id} in the row`);
+      return el as HTMLElement;
+    },
+    queryByTestId: (id: string) => root.querySelector(`[data-testid="${id}"]`)
+  };
+}
+
+const OWNER = member({ person_id: 'p-owner', email: 'owner@example.com', role: 'owner' });
+const ADMIN = member({ person_id: 'p-admin', email: 'admin@example.com', role: 'tenant_admin' });
+const BOUND = member({ person_id: 'p-bound', email: 'bound@example.com' });
+const LIST = [
+  entry({ email: 'admin@example.com', role: 'tenant_admin' }),
+  entry({ email: 'bound@example.com' }),
+  entry({ email: 'waiting@example.com', claimed: false }),
+  entry({ email: 'gone@example.com', status: 'removed' })
+];
+const ROSTER = [OWNER, ADMIN, BOUND];
+
+describe('the People section', () => {
+  beforeEach(() => {
+    cleanup();
+    mockInvoke.mockReset();
+    emit = () => {};
+  });
+
+  it('is not rendered for a plain member, whose list is never even requested', async () => {
+    plugin({ me: 'bound@example.com', roster: ROSTER, people: LIST });
+    const { container } = render(PeopleSection);
+    await waitFor(() => expect(calls('list_tenant_members')).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('people-section')).toBeNull();
+    expect(container.textContent?.trim()).toBe('');
+    expect(calls('list_people')).toHaveLength(0);
+  });
+
+  it('is not rendered when the role is unknown: the roster fails, or does not carry the address', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST, overrides: { [`${P}list_tenant_members`]: () => { throw 'daemon down'; } } });
+    const first = render(PeopleSection);
+    await waitFor(() => expect(calls('list_tenant_members')).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('people-section')).toBeNull();
+    first.unmount();
+
+    mockInvoke.mockReset();
+    plugin({ me: 'stranger@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await waitFor(() => expect(calls('list_tenant_members')).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('people-section')).toBeNull();
+    expect(calls('list_people')).toHaveLength(0);
+  });
+
+  it('is not rendered when nobody is signed in', async () => {
+    plugin({ me: '', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByTestId('people-section')).toBeNull();
+    expect(calls('list_tenant_members')).toHaveLength(0);
+  });
+
+  it('a tenant admin sees the list but no role select, no change-role control and no control on an admin row', async () => {
+    plugin({ me: 'admin@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findByTestId('people-section');
+    await screen.findAllByTestId('people-row');
+
+    expect(screen.queryByTestId('people-role-select')).toBeNull();
+    expect(screen.queryByRole('button', { name: /make admin|make member/i })).toBeNull();
+    // Rows: the owner, the admin themself, and the other admin-free rows.
+    expect(within(rowFor('owner@example.com')).queryAllByRole('button')).toHaveLength(0);
+    expect(within(rowFor('admin@example.com')).queryAllByRole('button')).toHaveLength(0);
+    expect(within(rowFor('bound@example.com')).getByRole('button', { name: 'Remove' })).toBeTruthy();
+    expect(within(rowFor('waiting@example.com')).getByRole('button', { name: 'Remove' })).toBeTruthy();
+    expect(within(rowFor('waiting@example.com')).queryByTestId('people-role-note')).toBeNull();
+    expect(screen.getByTestId('people-section').getAttribute('data-viewer')).toBe('tenant_admin');
+  });
+
+  it('a tenant admin sees no remove on a tenant admin row even when the list carries a second admin', async () => {
+    const roster = [OWNER, ADMIN, member({ person_id: 'p-2', email: 'second@example.com', role: 'tenant_admin' })];
+    const list = [entry({ email: 'admin@example.com', role: 'tenant_admin' }), entry({ email: 'second@example.com', role: 'tenant_admin' })];
+    plugin({ me: 'admin@example.com', roster, people: list });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    expect(within(rowFor('second@example.com')).queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it('the owner sees the admin option, role changes for people who signed in, and a note for those who did not', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+
+    const select = screen.getByTestId('people-role-select') as HTMLSelectElement;
+    expect([...select.options].map((o) => o.value)).toEqual(['member', 'tenant_admin']);
+    expect(within(rowFor('bound@example.com')).getByRole('button', { name: 'Make admin' })).toBeTruthy();
+    expect(within(rowFor('admin@example.com')).getByRole('button', { name: 'Make member' })).toBeTruthy();
+    expect(within(rowFor('waiting@example.com')).queryByRole('button', { name: /make/i })).toBeNull();
+    expect(within(rowFor('waiting@example.com')).getByTestId('people-role-note').textContent).toContain('after this person has signed in');
+    // Nobody removes the owner, and the owner does not remove themself.
+    expect(within(rowFor('owner@example.com')).queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it('lists email, role and status, with removed people dimmed and offered Add again', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+
+    const gone = rowFor('gone@example.com');
+    expect(gone.getAttribute('data-status')).toBe('removed');
+    expect(gone.className).toContain('opacity-60');
+    expect(within(gone).getByTestId('people-row-status').textContent).toContain('Removed');
+    expect(within(gone).getByRole('button', { name: 'Add again' })).toBeTruthy();
+    expect(within(gone).queryByRole('button', { name: 'Remove' })).toBeNull();
+    expect(within(rowFor('waiting@example.com')).getByTestId('people-row-status').textContent).toContain('not signed in yet');
+    expect(within(rowFor('bound@example.com')).getByTestId('people-row-status').textContent).toContain('signed in');
+    expect(within(rowFor('admin@example.com')).getByTestId('people-row-role').textContent).toBe('Admin');
+  });
+
+  it('Add person sends the trimmed lowercase address with the chosen role and then reads the list again', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    const reads = calls('list_people').length;
+
+    await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: '  New.Person@Example.COM ' } });
+    const choice = screen.getByTestId('people-role-select') as HTMLSelectElement;
+    choice.value = 'tenant_admin';
+    await fireEvent(choice, new Event('change', { bubbles: true }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+
+    await waitFor(() => expect(calls('add_person')).toHaveLength(1));
+    expect(calls('add_person')[0]).toEqual([`${P}add_person`, { email: 'new.person@example.com', role: 'tenant_admin' }]);
+    await screen.findByTestId('people-notice');
+    expect(screen.getByTestId('people-notice').textContent).toContain('new.person@example.com was added');
+    await waitFor(() => expect(calls('list_people').length).toBeGreaterThan(reads));
+    expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('');
+  });
+
+  it('a tenant admin adds only members', async () => {
+    plugin({ me: 'admin@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'n@example.com' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+    await waitFor(() => expect(calls('add_person')).toHaveLength(1));
+    expect(calls('add_person')[0][1]).toEqual({ email: 'n@example.com', role: 'member' });
+  });
+
+  it('a malformed address is refused on the page without a call', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'not an address' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+    expect((await screen.findByTestId('people-email-error')).textContent).toBe('Enter a valid email address.');
+    expect(calls('add_person')).toHaveLength(0);
+  });
+
+  it('shows the database refusal verbatim and leaves the list as the database has it', async () => {
+    plugin({
+      me: 'owner@example.com',
+      roster: ROSTER,
+      people: LIST,
+      overrides: { [`${P}add_person`]: () => { throw 'This person is already in the workspace.'; } }
+    });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    const before = screen.getAllByTestId('people-row').map((r) => r.getAttribute('data-email'));
+
+    await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'bound@example.com' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+
+    expect((await screen.findByTestId('people-error')).textContent).toBe('This person is already in the workspace.');
+    expect(screen.getAllByTestId('people-row').map((r) => r.getAttribute('data-email'))).toEqual(before);
+    // The address stays so it can be corrected.
+    expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('bound@example.com');
+  });
+
+  it('shows a refusal the page did not expect (a role that changed meanwhile) as the database said it', async () => {
+    plugin({
+      me: 'admin@example.com',
+      roster: ROSTER,
+      people: LIST,
+      overrides: { [`${P}remove_person`]: () => { throw 'only the workspace owner may remove a tenant admin'; } }
+    });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Remove' }));
+    await fireEvent.click(within(await screen.findByTestId('people-confirm')).getByRole('button', { name: 'Remove' }));
+    expect((await screen.findByTestId('people-error')).textContent).toBe('only the workspace owner may remove a tenant admin');
+  });
+
+  it('Remove asks first, says what removal means, and does nothing on Cancel', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+
+    await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Remove' }));
+    const text = (await screen.findByTestId('people-confirm-text')).textContent ?? '';
+    expect(text).toContain('bound@example.com');
+    expect(text).toContain('They lose access');
+    expect(text).toContain('Nothing is deleted');
+    expect(text).toContain('Their device deletes the workspace');
+    expect(text).toContain('You can add them again');
+    expect(calls('remove_person')).toHaveLength(0);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByTestId('people-confirm')).toBeNull();
+    expect(calls('remove_person')).toHaveLength(0);
+  });
+
+  it('confirming a removal calls remove_person with the address and reads the list again', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    const reads = calls('list_people').length;
+    await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Remove' }));
+    await fireEvent.click(within(await screen.findByTestId('people-confirm')).getByRole('button', { name: 'Remove' }));
+
+    await waitFor(() => expect(calls('remove_person')).toHaveLength(1));
+    expect(calls('remove_person')[0]).toEqual([`${P}remove_person`, { email: 'bound@example.com' }]);
+    await waitFor(() => expect(calls('list_people').length).toBeGreaterThan(reads));
+    expect((await screen.findByTestId('people-notice')).textContent).toBe('bound@example.com was removed.');
+  });
+
+  it('a role change asks first and then calls set_person_role with the person id from the roster', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+
+    await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Make admin' }));
+    expect((await screen.findByTestId('people-confirm-text')).textContent).toContain('Make bound@example.com an admin');
+    expect(calls('set_person_role')).toHaveLength(0);
+    await fireEvent.click(within(screen.getByTestId('people-confirm')).getByRole('button', { name: 'Change role' }));
+
+    await waitFor(() => expect(calls('set_person_role')).toHaveLength(1));
+    expect(calls('set_person_role')[0]).toEqual([`${P}set_person_role`, { personId: 'p-bound', role: 'tenant_admin' }]);
+  });
+
+  it('demoting an admin sends member', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.click(within(rowFor('admin@example.com')).getByRole('button', { name: 'Make member' }));
+    await fireEvent.click(within(await screen.findByTestId('people-confirm')).getByRole('button', { name: 'Change role' }));
+    await waitFor(() => expect(calls('set_person_role')).toHaveLength(1));
+    expect(calls('set_person_role')[0][1]).toEqual({ personId: 'p-admin', role: 'member' });
+  });
+
+  it('Add again puts the address in the form and re-adding calls add_person', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.click(within(rowFor('gone@example.com')).getByRole('button', { name: 'Add again' }));
+    expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('gone@example.com');
+    await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+    await waitFor(() => expect(calls('add_person')).toHaveLength(1));
+    expect(calls('add_person')[0][1]).toEqual({ email: 'gone@example.com', role: 'member' });
+  });
+
+  it('disables the controls while a call is in flight, so it cannot be sent twice', async () => {
+    let release: () => void = () => {};
+    plugin({
+      me: 'owner@example.com',
+      roster: ROSTER,
+      people: LIST,
+      overrides: { [`${P}add_person`]: () => new Promise((resolve) => { release = () => resolve({ outcome: 'added', email: 'n@example.com', role: 'member', person_node_id: 'x' }); }) }
+    });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'n@example.com' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Add person' }) as HTMLButtonElement).disabled).toBe(true));
+    await fireEvent.submit(screen.getByTestId('people-add-form'));
+    expect(calls('add_person')).toHaveLength(1);
+    release();
+    await screen.findByTestId('people-notice');
+  });
+
+  it('disappears when the person signs out', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    emit({ state: 4, state_name: 'AUTH_REQUIRED', detail: 'signed out', user_email: '' });
+    await waitFor(() => expect(screen.queryByTestId('people-section')).toBeNull());
+  });
+
+  it('shows the database text when the list is refused and offers no controls', async () => {
+    plugin({
+      me: 'admin@example.com',
+      roster: ROSTER,
+      people: LIST,
+      overrides: { [`${P}list_people`]: () => { throw 'only an active owner or tenant admin may list people'; } }
+    });
+    render(PeopleSection);
+    expect((await screen.findByTestId('people-load-failed')).textContent).toBe('only an active owner or tenant admin may list people');
+    expect(screen.queryAllByTestId('people-row')).toHaveLength(0);
+  });
+
+  it('has no invitation, approval or request wording and no password field', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    const { container } = render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    expect(container.textContent).not.toMatch(/invit|approv|pending|request access|join request|password/i);
+    expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
+    expect(screen.getByTestId('people-explanation').textContent).toContain('sign in with the account that uses this address');
+  });
+
+  it('after a refused list offers no Add form', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST, overrides: { [`${P}list_people`]: () => { throw 'refused'; } } });
+    render(PeopleSection);
+    await screen.findByTestId('people-load-failed');
+    expect(screen.queryByTestId('people-add-form')).toBeNull();
+  });
+});

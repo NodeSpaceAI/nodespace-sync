@@ -8,6 +8,11 @@ const COMMANDS: &[&str] = &[
     "sign_in",
     "sign_out",
     "sign_out_and_unbind",
+    "list_people",
+    "list_tenant_members",
+    "add_person",
+    "remove_person",
+    "set_person_role",
 ];
 
 /// The daemon's gRPC surface; the plugin generates its client from the daemon's own proto file,
