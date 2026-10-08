@@ -488,7 +488,7 @@ mod tests {
         .await;
         let out = out.expect("sign-in succeeds");
         assert_eq!(out.workspace, "tenant_acme");
-        assert_eq!(out.jwt, "access-1");
+        assert_eq!(out.jwt, crate::auth::fake_worker::access_token());
         assert_eq!(out.refresh_token.as_deref(), Some("refresh-1"));
 
         // The daemon redeemed the code with the verifier behind the challenge it sent.

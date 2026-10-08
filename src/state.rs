@@ -131,6 +131,20 @@ pub struct SyncStateData {
     /// enforces access server-side); this is only a local "who was I bound for" tag.
     #[serde(default)]
     pub bound_uid: Option<String>,
+
+    /// The display name of the workspace this database is bound to, as discovery
+    /// reported it at bind. Kept so the first-sync confirmation can name the
+    /// workspace after a daemon restart without a network call.
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+
+    /// The id of the local person node seeded with this database when a MEMBER
+    /// bound it (the member binds the workspace person node `add_person` created,
+    /// never this one). It is never pushed: neither the sweep nor the live push
+    /// path sends it. `None` for the workspace owner, whose first local person is
+    /// the node that `bind_identity` creates in the workspace.
+    #[serde(default)]
+    pub local_seed_person_id: Option<String>,
 }
 
 /// Manages sync state persistence: cursor/epoch metadata to an atomic-write JSON
@@ -709,6 +723,31 @@ impl SyncStateManager {
     pub fn clear_bound_person_id(&mut self) {
         self.state.bound_person_id = None;
         self.state.bound_uid = None;
+    }
+
+    /// The workspace display name recorded at bind, if any.
+    pub fn workspace_name(&self) -> Option<&str> {
+        self.state.workspace_name.as_deref()
+    }
+
+    /// The local seeded person a member never pushes, if one was recorded.
+    pub fn local_seed_person_id(&self) -> Option<&str> {
+        self.state.local_seed_person_id.as_deref()
+    }
+
+    /// Record what the bind step learned about the workspace and the local
+    /// person this device must not push. Caller persists via `save`.
+    pub fn set_bind_record(&mut self, workspace_name: &str, local_seed_person_id: Option<&str>) {
+        self.state.workspace_name = Some(workspace_name.to_string());
+        self.state.local_seed_person_id = local_seed_person_id.map(str::to_string);
+    }
+
+    /// Forget the bind record (and the bound person) after an unbind. Caller
+    /// persists via `save`.
+    pub fn clear_bind_record(&mut self) {
+        self.clear_bound_person_id();
+        self.state.workspace_name = None;
+        self.state.local_seed_person_id = None;
     }
 
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
@@ -1845,6 +1884,34 @@ mod tests {
         mgr.set_sync_cursor(100);
         mgr.set_sync_cursor(50); // stale — must be ignored
         assert_eq!(mgr.last_sync_cursor(), Some(100));
+    }
+
+    // ── bind record ───────────────────────────────────────────────────────────
+
+    /// What the bind step records survives a restart, and an unbind forgets all of it.
+    #[test]
+    fn the_bind_record_persists_and_an_unbind_clears_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.workspace_name(), None);
+        assert_eq!(mgr.local_seed_person_id(), None);
+
+        mgr.set_bound_person_id("person-ws", "uid-1");
+        mgr.set_bind_record("Acme Inc", Some("seed-person"));
+        mgr.save().unwrap();
+
+        let mut reloaded = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(reloaded.bound_person_id(), Some("person-ws"));
+        assert_eq!(reloaded.workspace_name(), Some("Acme Inc"));
+        assert_eq!(reloaded.local_seed_person_id(), Some("seed-person"));
+
+        reloaded.clear_bind_record();
+        reloaded.save().unwrap();
+        let cleared = SyncStateManager::load(path).unwrap();
+        assert_eq!(cleared.bound_person_id(), None);
+        assert_eq!(cleared.workspace_name(), None);
+        assert_eq!(cleared.local_seed_person_id(), None);
     }
 
     // ── mark_synced ───────────────────────────────────────────────────────────

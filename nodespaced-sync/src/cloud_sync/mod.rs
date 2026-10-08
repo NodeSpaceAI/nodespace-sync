@@ -22,12 +22,17 @@
 
 mod apply;
 mod conflicts;
+mod bind;
+#[cfg(test)]
+mod fake_postgrest;
+mod first_sync;
 mod grpc;
 mod identity;
 mod orchestrator;
 mod reconnect;
 mod subtree_gate;
 
+pub use first_sync::{FirstSyncGate, Launch};
 #[cfg(debug_assertions)]
 pub use orchestrator::AutoSignin;
 pub use orchestrator::{seed_resumed_session, spawn_orchestrator};
@@ -270,6 +275,8 @@ pub struct CloudSyncSvc {
     /// call, so a bind never re-enters while already holding it — the
     /// reentrancy hazard the issue this lock closes explicitly calls out.
     transition_lock: Arc<Mutex<()>>,
+    /// The parked launch of a first sync the person has not confirmed yet.
+    first_sync: FirstSyncGate,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -503,6 +510,7 @@ impl CloudSyncSvc {
             ..Default::default()
         };
         let (status_tx, status_rx) = watch::channel(init);
+        let first_sync = FirstSyncGate::new(status_tx.clone());
         let (auth_state_tx, _auth_state_rx) = watch::channel(AuthState::ReauthRequired {
             reason: crate::auth::ReauthReason::NeverAuthenticated,
         });
@@ -531,7 +539,14 @@ impl CloudSyncSvc {
             secrets: Arc::new(KeychainStoreFactory),
             state_root,
             transition_lock: Arc::new(Mutex::new(())),
+            first_sync,
         }
+    }
+
+    /// The gate every session start goes through: a database whose first sync the
+    /// person has not confirmed is parked there instead of syncing.
+    pub fn first_sync_gate(&self) -> FirstSyncGate {
+        self.first_sync.clone()
     }
 
     /// Substitute the secret-store factory, so a test drives the whole session
@@ -792,7 +807,10 @@ pub(crate) async fn write_tenant_binding(
     let (mirror_schema, mirror_collection) = if schema.is_empty() {
         (None, None)
     } else {
-        (Some(schema.to_string()), Some(collection.to_string()))
+        (
+            Some(schema.to_string()),
+            (!collection.is_empty()).then(|| collection.to_string()),
+        )
     };
     manager
         .set_extensions(
@@ -1009,9 +1027,19 @@ impl CloudSyncSvc {
                     .session_registrar()
                     .begin(db_id.clone(), schema.clone())
                     .await;
+                let user_email = self.user_email_tx.borrow().clone();
                 let handles = self.handles_for(sync_state, schema.clone());
-                spawn_orchestrator(handles, ns, config, self.status_tx.clone(), child);
-                info!(database = %db_id, schema = %schema, "activate: cloud-sync session started for switched database");
+                let started = self
+                    .first_sync
+                    .start_or_await(Launch {
+                        handles,
+                        node_service: ns,
+                        config,
+                        child,
+                        user_email,
+                    })
+                    .await;
+                info!(database = %db_id, schema = %schema, ?started, "activate: cloud-sync session for switched database");
                 Ok((true, schema))
             }
         }
@@ -1030,6 +1058,7 @@ impl CloudSyncSvc {
     /// itself. Tests call this directly for teardown; there is no concurrent
     /// caller in those bodies, so the lock is immaterial there.
     async fn deactivate_locked(&self) {
+        self.first_sync.clear().await;
         let prev = self.active.lock().await.take();
         if let Some(session) = prev {
             if let Some(c) = session.cancel {
@@ -1177,48 +1206,28 @@ impl CloudSyncSvc {
         }
     }
 
-    /// Bind a local database to a cloud tenant and start syncing it (ADR-053
-    /// per-database cloud sync). Writes the binding to the database's
+    /// Test helper: bind a local database to a cloud tenant and activate it, with no
+    /// discovery and no `bind_identity` (the `BindTenant` RPC does both). Writes the binding to the database's
     /// DatabaseSettingsNode (authoritative) and the registry display mirror (what
     /// `database list` shows), then activates the database (activate-on-bind) so a
     /// local-only one becomes synced in a single call. An empty `db_id` targets
     /// the active/default database; an empty `schema` unbinds (→ local-only).
     /// Returns `(session_started, schema)`.
+    #[cfg(test)]
     pub async fn bind_tenant(
         &self,
         db_id: String,
         schema: String,
         collection: String,
     ) -> anyhow::Result<(bool, String)> {
-        // A tenant binding needs BOTH a schema and a collection: core treats an
-        // empty-collection binding as unbound (`get_bound_tenant` requires both),
-        // so accepting schema-without-collection would write the registry mirror as
-        // bound while the authoritative node stays unbound — a silent divergence.
-        // Reject it up front (an empty schema, meaning unbind, is still fine).
-        if !schema.is_empty() && collection.is_empty() {
-            return Err(anyhow!(
-                "bind_tenant: binding tenant {schema:?} requires a non-empty collection"
-            ));
-        }
         let db_id = if db_id.is_empty() {
             self.active_or_default_db_id().await
         } else {
             db_id
         };
-        // A non-empty bind through this RPC is an explicit user action to sync this
-        // database to this tenant — i.e. explicit consent — so opt it into push.
-        // Without this the push sweep (gated per database on `sync_enabled`) would
-        // upload nothing and the database's existing local graph would never reach
-        // the tenant, even though pull re-targets. (The browser sign-in bind does
-        // NOT take this shortcut: binding never pushes until the user confirms.)
-        write_tenant_binding(
-            &self.manager,
-            &db_id,
-            &schema,
-            &collection,
-            !schema.is_empty(),
-        )
-        .await?;
+        // Binding never opts the database into pushing: that waits for the person's
+        // confirmation of the first sync (`ConfirmFirstSync`).
+        write_tenant_binding(&self.manager, &db_id, &schema, &collection, false).await?;
         info!(database = %db_id, schema = %schema, "bind_tenant: bound database to tenant");
 
         // Activate-on-bind: `activate` re-reads the binding just written, so a
@@ -1295,9 +1304,8 @@ impl CloudSyncSvc {
     /// The bound-person id `GetIdentity` should report: the ACTIVE database's own
     /// recorded bind, not the boot database's [`Self::sync_state`]. A switched
     /// database's identity bind is written into that database's OWN per-database
-    /// sync-state file (`identity::ensure_identity_bound` is handed the session's
-    /// `sync_state`, which for a switched database is its own, via
-    /// [`Self::handles_for`]) — `self.sync_state` never sees it, so reading that
+    /// sync-state file (the bind step is handed the session's `sync_state`, which for a switched
+    /// database is its own, via [`Self::handles_for`]) — `self.sync_state` never sees it, so reading that
     /// field unconditionally returns the boot database's binding (or none) even
     /// after a switch. Re-reads the active database's file fresh rather than
     /// caching it, matching every other active-database resolver in this file.
