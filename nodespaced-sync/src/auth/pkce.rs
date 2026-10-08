@@ -309,7 +309,7 @@ impl TokenResponse {
                 bail!("/token response names two different workspaces")
             }
             (Some(w), _) | (None, Some(w)) => Ok(w),
-            (None, None) => bail!("/token response does not name a valid workspace"),
+            (None, None) => bail!("/token response names no workspace"),
         }
     }
 }
@@ -719,7 +719,10 @@ mod tests {
     async fn a_reply_naming_no_workspace_is_refused() {
         let (out, _) = sign_in_with_keys(WorkspaceKeys::Neither).await;
         let err = out.expect_err("no workspace, no bind");
-        assert!(format!("{err}").contains("valid workspace"), "got: {err}");
+        assert!(
+            format!("{err}").contains("names no workspace"),
+            "got: {err}"
+        );
     }
 
     // ── loopback callback listener ──────────────────────────────────
