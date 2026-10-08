@@ -1,0 +1,112 @@
+#!/bin/bash
+# preinstall — runs as root before the .pkg payload is written (ADR-084 section 3.2).
+#
+# The pre-install checks P1 to P4. They read files and process state and EXECUTE NO INSTALLED
+# BINARY (ADR-084 section 5): the installed app's product and version are read from its
+# Info.plist with the system's plutil. A failure prints the ADR's message and exits 1, before
+# anything is written; the Distribution installation check (distribution.xml.in) makes the
+# same decisions earlier, in the Installer window, and this script covers every install,
+# `installer` on the command line included. Keep the two in step.
+#
+#   P1  a NodeSpace app (com.nodespace.desktop) is running
+#   P2  the installing user has the nodespace-cli Homebrew formula's service loaded
+#   P3  Homebrew records core's `nodespace` cask as installed
+#   P4  the installed app's core version is newer than the core release this package is built on
+#
+# When all pass, the registered daemon is stopped, so the binary the payload replaces is not
+# running while it is swapped (the Sync app then starts against a Sync daemon).
+#
+# __NODESPACE_CORE_VERSION__ is substituted at package build time with the NodeSpaceCoreVersion
+# of the app bundle in the payload; build-sync-pkg.sh fails if it is left.
+#
+# macOS Installer passes: $1 package path, $2 target location, $3 target volume, $4 startup disk.
+# Test seam: NS_TEST_BIN (a directory searched first for the tools below) and
+# NS_TEST_USER, which tests set; the installer sets neither.
+
+set -euo pipefail
+
+BASE_CORE_VERSION="__NODESPACE_CORE_VERSION__"
+LAUNCHD_LABEL="app.nodespace.daemon"
+BREW_SERVICE_LABEL="homebrew.mxcl.nodespace-cli"
+
+tool() { if [[ -n "${NS_TEST_BIN:-}" && -x "${NS_TEST_BIN}/$1" ]]; then echo "${NS_TEST_BIN}/$1"; else echo "$2"; fi; }
+PGREP="$(tool pgrep /usr/bin/pgrep)"
+LAUNCHCTL="$(tool launchctl /bin/launchctl)"
+PLUTIL="$(tool plutil /usr/bin/plutil)"
+ID="$(tool id /usr/bin/id)"
+STAT="$(tool stat /usr/bin/stat)"
+
+VOLUME="${3:-/}"
+VOL="${VOLUME%/}"
+APP="${VOL}/Applications/NodeSpace.app"
+
+refuse() { echo "$1" >&2; exit 1; }
+
+# --- P1: a NodeSpace app is running -------------------------------------------------------
+if "${PGREP}" -f '^/Applications/NodeSpace\.app/Contents/MacOS/NodeSpace( |$)' >/dev/null 2>&1; then
+    refuse "Quit NodeSpace, then run the installer again."
+fi
+
+# The installing user: the user Installer runs for, else the console owner.
+INSTALLING_USER="${NS_TEST_USER:-${USER:-}}"
+if [[ -z "${INSTALLING_USER}" || "${INSTALLING_USER}" == "root" ]]; then
+    INSTALLING_USER="$("${STAT}" -f %Su /dev/console 2>/dev/null || true)"
+fi
+USER_UID=""
+if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
+    USER_UID="$("${ID}" -u "${INSTALLING_USER}" 2>/dev/null || true)"
+fi
+
+# --- P2: the Homebrew formula's service is loaded ------------------------------------------
+if [[ -n "${USER_UID}" ]] && "${LAUNCHCTL}" print "gui/${USER_UID}/${BREW_SERVICE_LABEL}" >/dev/null 2>&1; then
+    refuse "Run \`brew services stop nodespace-cli\`, then run this installer again."
+fi
+
+# --- P3: Homebrew records core's cask as installed -----------------------------------------
+# Apple Silicon only, so Homebrew lives in /opt/homebrew. The Caskroom directory of the cask
+# holds one directory per installed version and is removed by `brew uninstall --cask`.
+CASKROOM="${VOL}/opt/homebrew/Caskroom/nodespace"
+if [[ -d "${CASKROOM}" && -n "$(find "${CASKROOM}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+    refuse "NodeSpace was installed with Homebrew. Run \`brew uninstall --cask nodespace\` (without \`--zap\`), then run this installer again. Your databases stay on this Mac."
+fi
+
+# --- P4: the installed core is newer than the core this package is built on ----------------
+# Dotted numeric versions; anything else (an unreadable or non-numeric version) is not
+# compared, so an odd version string never blocks an install.
+numeric_version() {
+    local v="${1%%[-+]*}"
+    [[ "${v}" =~ ^[0-9]+(\.[0-9]+)*$ ]] && echo "${v}"
+}
+# Exit 0 when $1 is a higher version than $2.
+version_gt() {
+    local IFS=. a b i x y
+    read -r -a a <<< "$1"
+    read -r -a b <<< "$2"
+    for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+        x=$((10#${a[i]:-0})); y=$((10#${b[i]:-0}))
+        if ((x > y)); then return 0; fi
+        if ((x < y)); then return 1; fi
+    done
+    return 1
+}
+if [[ -e "${APP}" ]]; then
+    PLIST="${APP}/Contents/Info.plist"
+    INSTALLED="$("${PLUTIL}" -extract NodeSpaceCoreVersion raw -o - "${PLIST}" 2>/dev/null || true)"
+    if [[ -z "${INSTALLED}" ]]; then
+        INSTALLED="$("${PLUTIL}" -extract CFBundleShortVersionString raw -o - "${PLIST}" 2>/dev/null || true)"
+    fi
+    INSTALLED_N="$(numeric_version "${INSTALLED}" || true)"
+    BASE_N="$(numeric_version "${BASE_CORE_VERSION}" || true)"
+    if [[ -n "${INSTALLED_N}" && -n "${BASE_N}" ]] && version_gt "${INSTALLED_N}" "${BASE_N}"; then
+        refuse "This NodeSpace Sync is built on NodeSpace ${BASE_CORE_VERSION}, and the NodeSpace on this Mac (${INSTALLED}) is newer. Install a NodeSpace Sync built on ${INSTALLED} or later."
+    fi
+fi
+
+# --- All checks passed: stop the registered daemon before the payload replaces its binary --
+# Ignored when nothing is loaded; postinstall boots the label out again (Q2) and registers the
+# new plist.
+if [[ -n "${USER_UID}" ]]; then
+    "${LAUNCHCTL}" bootout "gui/${USER_UID}/${LAUNCHD_LABEL}" >/dev/null 2>&1 || true
+fi
+
+exit 0

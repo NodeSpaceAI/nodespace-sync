@@ -32,7 +32,7 @@ const manifestBin = capture(read('nodespaced-sync/Cargo.toml'), /\[\[bin\]\][^\[
 const product = capture(read('nodespaced-sync/src/main.rs'), /const PRODUCT: &str = "([^"]+)";/, 'PRODUCT constant');
 const installerProduct = capture(read('scripts/pkg-resources/postinstall'), /^EXPECTED_PRODUCT="([^"]+)"/m, 'EXPECTED_PRODUCT');
 const plistProgram = capture(
-  read('scripts/pkg-resources/com.nodespace.daemon.plist'),
+  read('scripts/pkg-resources/app.nodespace.daemon.plist'),
   /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]+)<\/string>/,
   'plist ProgramArguments[0]',
 );
@@ -60,6 +60,21 @@ describe('the names agree', () => {
     expect(plistProgram).toBe(`${installPrefix}/${manifestBin}`);
     expect(postinstallDaemon).toBe(manifestBin);
     expect(pkgDaemon).toBe(manifestBin);
+  });
+
+  test('the shared launchd label is the same in the plist and in every script that handles it', () => {
+    const plistLabel = capture(read('scripts/pkg-resources/app.nodespace.daemon.plist'), /<key>Label<\/key>\s*<string>([^<]+)<\/string>/, 'plist Label');
+    expect(plistLabel).toBe('app.nodespace.daemon');
+    expect(capture(read('scripts/pkg-resources/postinstall'), /^LAUNCHD_LABEL="([^"]+)"/m, 'postinstall LAUNCHD_LABEL')).toBe(plistLabel);
+    expect(capture(read('scripts/pkg-resources/preinstall'), /^LAUNCHD_LABEL="([^"]+)"/m, 'preinstall LAUNCHD_LABEL')).toBe(plistLabel);
+    expect(capture(read('scripts/uninstall-sync.sh'), /^LAUNCHD_LABEL="([^"]+)"/m, 'uninstall LAUNCHD_LABEL')).toBe(plistLabel);
+    expect(capture(read('scripts/pkg-lib.sh'), /^NS_LAUNCHD_LABEL="([^"]+)"/m, 'lib label')).toBe(plistLabel);
+    expect(capture(read('scripts/pkg-resources/postinstall'), /^LAUNCHD_PLIST="\/Library\/LaunchAgents\/([^"]+)\.plist"/m, 'postinstall plist')).toBe(plistLabel);
+  });
+
+  test('the uninstaller\'s product comparison and the bundle key it reads are the product the daemon reports', () => {
+    expect(read('scripts/uninstall-sync.sh')).toContain(`"\${APP_PRODUCT}" == "${product}"`);
+    expect(read('scripts/uninstall-sync.sh')).toContain('NodeSpaceProduct');
   });
 
   test('the app bundle declares the product the daemon reports', () => {

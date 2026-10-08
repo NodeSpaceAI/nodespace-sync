@@ -1,72 +1,152 @@
 #!/bin/bash
-# postinstall — runs as root after the Sync .pkg payload is extracted.
+# postinstall — runs as root after the Sync .pkg payload is extracted (ADR-084 section 3.2).
 #
 # Payload layout (relative to the install location /):
-#   usr/local/bin/nodespace          (CLI)
-#   usr/local/bin/nodespaced          (Sync daemon; the ONE daemon name, replaces core's)
-#   Applications/NodeSpace.app
-#   Library/LaunchAgents/com.nodespace.daemon.plist
+#   usr/local/bin/nodespace          (core's CLI, from the core release the package is built on)
+#   usr/local/bin/nodespaced         (the Sync daemon; the ONE daemon name, replaces core's)
+#   Applications/NodeSpace.app       (the Sync app, same bundle identifier as core's)
+#   Library/LaunchAgents/app.nodespace.daemon.plist
 #
-# This script:
-#   1. Checks that the installed daemon reports the expected product (`sync`):
-#      the Sync daemon replaces core's at the same path, so a different answer
-#      means the wrong binary was packaged.
-#   2. Fixes ownership/permissions on the installed files.
-#   3. (Re)loads the launchd service pointing at nodespaced for the user.
+# Steps:
+#   Q1  check /Applications/NodeSpace.app declares NodeSpaceProduct = sync; report and stop
+#       before Q2 otherwise (running the installer again retries)
+#   Q2  boot out the shared label for the installing user (ignored if nothing was loaded)
+#   Q3  delete the installing user's per-user app.nodespace.daemon.plist if it runs a program
+#       other than nodespaced (the Sync app writes its own on first launch)
+#   Q4  bootstrap the machine-wide registration, retrying once on an I/O error and treating
+#       "already loaded" as success; a failure is a warning (the app registers the service on
+#       first launch)
+#   Q5  leave ~/.nodespace data and the login keychain untouched
+# plus file permissions, the log directory, and a warning if the installed daemon reports a
+# product other than `sync` (it is the payload's own binary, installed a moment ago).
+#
+# Test seam: NS_TEST_BIN, NS_TEST_USER and NS_TEST_USER_HOME, which tests set; the installer
+# sets none of them. $3 is the target volume, as for preinstall.
 
 set -euo pipefail
 
 INSTALL_PREFIX="/usr/local/bin"
-LAUNCHD_PLIST="/Library/LaunchAgents/com.nodespace.daemon.plist"
-LAUNCHD_LABEL="com.nodespace.daemon"
+LAUNCHD_PLIST="/Library/LaunchAgents/app.nodespace.daemon.plist"
+LAUNCHD_LABEL="app.nodespace.daemon"
 SYNC_DAEMON="${INSTALL_PREFIX}/nodespaced"
-# Must equal the product the daemon reports (`--edition`) and the app's
-# NodeSpaceProduct value; scripts/names-agree.test.ts keeps the three in step.
+# Must equal the product the daemon reports (`--edition`) and the app's NodeSpaceProduct value;
+# scripts/names-agree.test.ts keeps the three in step.
 EXPECTED_PRODUCT="sync"
 
+tool() { if [[ -n "${NS_TEST_BIN:-}" && -x "${NS_TEST_BIN}/$1" ]]; then echo "${NS_TEST_BIN}/$1"; else echo "$2"; fi; }
+LAUNCHCTL="$(tool launchctl /bin/launchctl)"
+PLUTIL="$(tool plutil /usr/bin/plutil)"
+ID="$(tool id /usr/bin/id)"
+STAT="$(tool stat /usr/bin/stat)"
+DSCL="$(tool dscl /usr/bin/dscl)"
+
+VOLUME="${3:-/}"
+VOL="${VOLUME%/}"
+APP="${VOL}/Applications/NodeSpace.app"
+
 # ---------------------------------------------------------------------------
-# The payload replaced core's daemon at this path. Warn (do not abort the install)
-# if what is now there does not report the Sync product.
+# Q1: the app that is now installed must be the Sync app.
 # ---------------------------------------------------------------------------
-if [[ -x "${SYNC_DAEMON}" ]]; then
-    INSTALLED_PRODUCT="$("${SYNC_DAEMON}" --edition 2>/dev/null || echo "unknown")"
+PRODUCT="$("${PLUTIL}" -extract NodeSpaceProduct raw -o - "${APP}/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "${PRODUCT}" != "${EXPECTED_PRODUCT}" ]]; then
+    echo "NodeSpace Sync: /Applications/NodeSpace.app declares product '${PRODUCT:-none}', expected '${EXPECTED_PRODUCT}'. The service was not registered; run the installer again." >&2
+    exit 1
+fi
+
+# The payload replaced core's daemon at this path. Warn (do not abort the install) if what is
+# now there does not report the Sync product.
+if [[ -x "${VOL}${SYNC_DAEMON}" ]]; then
+    INSTALLED_PRODUCT="$("${VOL}${SYNC_DAEMON}" --edition 2>/dev/null || echo "unknown")"
     if [[ "${INSTALLED_PRODUCT}" != "${EXPECTED_PRODUCT}" ]]; then
         echo "NodeSpace Sync: ${SYNC_DAEMON} reports product '${INSTALLED_PRODUCT}', expected '${EXPECTED_PRODUCT}'." >&2
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# Log directory for the LaunchAgent (must exist before bootstrap so the daemon
-# can write logs on first start).
+# The installing user (Installer sets $USER; fall back to the console owner).
 # ---------------------------------------------------------------------------
-INSTALLING_USER="${USER:-$(logname 2>/dev/null || echo "")}"
+INSTALLING_USER="${NS_TEST_USER:-${USER:-}}"
+if [[ -z "${INSTALLING_USER}" || "${INSTALLING_USER}" == "root" ]]; then
+    INSTALLING_USER="$("${STAT}" -f %Su /dev/console 2>/dev/null || true)"
+fi
+USER_UID=""
+USER_HOME=""
 if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
-    INSTALLING_USER_HOME=$(eval echo "~${INSTALLING_USER}" 2>/dev/null || echo "")
-    if [[ -n "${INSTALLING_USER_HOME}" && -d "${INSTALLING_USER_HOME}" ]]; then
-        mkdir -p "${INSTALLING_USER_HOME}/Library/Logs/com.nodespace"
+    USER_UID="$("${ID}" -u "${INSTALLING_USER}" 2>/dev/null || true)"
+    USER_HOME="${NS_TEST_USER_HOME:-$("${DSCL}" . -read "/Users/${INSTALLING_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')}"
+fi
+
+# Log directory for the LaunchAgent (must exist before bootstrap so the daemon can write logs
+# on first start).
+if [[ -n "${USER_HOME}" && -d "${USER_HOME}" ]]; then
+    mkdir -p "${USER_HOME}/Library/Logs/com.nodespace"
+    chown "${INSTALLING_USER}" "${USER_HOME}/Library/Logs/com.nodespace" 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# Permissions: binaries must be executable by all users; the bundle's own executables
+# (the app and the sidecars beside it) get the same defense against a lost executable bit
+# between the build and this machine.
+# ---------------------------------------------------------------------------
+for bin in "${VOL}${INSTALL_PREFIX}/nodespace" "${VOL}${SYNC_DAEMON}"; do
+    chmod 755 "${bin}" || true
+    chown root:wheel "${bin}" 2>/dev/null || true
+done
+if [[ -d "${APP}/Contents/MacOS" ]]; then
+    shopt -s nullglob
+    APP_MACOS_BINS=("${APP}/Contents/MacOS/"*)
+    shopt -u nullglob
+    if [[ ${#APP_MACOS_BINS[@]} -gt 0 ]]; then
+        chmod 755 "${APP_MACOS_BINS[@]}" || echo "Warning: failed to chmod ${APP}/Contents/MacOS/* — continuing install" >&2
+    fi
+fi
+
+if [[ -z "${USER_UID}" ]]; then
+    # No GUI user to register for (a headless or remote install): the machine-wide plist
+    # takes effect at the next login of each user.
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Q2: boot out the shared label for the installing user.
+# ---------------------------------------------------------------------------
+SERVICE_TARGET="gui/${USER_UID}/${LAUNCHD_LABEL}"
+"${LAUNCHCTL}" bootout "${SERVICE_TARGET}" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# Q3: a per-user registration that runs another program is removed; the Sync app writes its
+# own on first launch. One that runs nodespaced is left (it is core's or Sync's own).
+# ---------------------------------------------------------------------------
+USER_PLIST="${USER_HOME}/Library/LaunchAgents/app.nodespace.daemon.plist"
+if [[ -n "${USER_HOME}" && -f "${USER_PLIST}" ]]; then
+    PROGRAM="$("${PLUTIL}" -extract ProgramArguments.0 raw -o - "${USER_PLIST}" 2>/dev/null || true)"
+    if [[ "$(basename "${PROGRAM:-}")" != "nodespaced" ]]; then
+        rm -f "${USER_PLIST}" || echo "Warning: could not remove ${USER_PLIST}" >&2
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# Permissions: binaries must be executable by all users.
+# Q4: bootstrap the machine-wide registration for the installing user.
+#
+# `launchctl bootstrap` returns error 5 (EIO) both when the label is already registered and
+# when the bootout above is still mid-teardown (a race); neither is a real failure. Retry once
+# and, if the service ends up loaded either way, treat that as success. Only a failure that
+# leaves the service NOT loaded is reported, and it does not fail the package: the binaries
+# are installed, and the app registers the service on first launch.
 # ---------------------------------------------------------------------------
-chmod 755 "${INSTALL_PREFIX}/nodespace" || true
-chmod 755 "${SYNC_DAEMON}" || true
-chown root:wheel "${INSTALL_PREFIX}/nodespace" || true
-chown root:wheel "${SYNC_DAEMON}" || true
-
-# ---------------------------------------------------------------------------
-# LaunchAgent: (re)load the Sync service for the installing (GUI) user. Boot out
-# any existing registration first — community or a prior Sync install — so the
-# new plist (pointing at nodespaced) takes effect; only one daemon runs
-# under the label, avoiding a SQLite-lock fight (ADR-031).
-# ---------------------------------------------------------------------------
-if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
-    USER_UID=$(id -u "${INSTALLING_USER}" 2>/dev/null || echo "")
-    if [[ -n "${USER_UID}" ]]; then
-        launchctl bootout "gui/${USER_UID}/${LAUNCHD_LABEL}" 2>/dev/null || true
-        launchctl bootstrap "gui/${USER_UID}" "${LAUNCHD_PLIST}"
+# --- BEGIN launchd-bootstrap (verified by scripts/pkg-postinstall.test.ts) ---
+if ! "${LAUNCHCTL}" bootstrap "gui/${USER_UID}" "${LAUNCHD_PLIST}" 2>/dev/null; then
+    sleep "${NS_TEST_SLEEP:-1}"
+    if ! "${LAUNCHCTL}" bootstrap "gui/${USER_UID}" "${LAUNCHD_PLIST}" 2>/dev/null; then
+        if "${LAUNCHCTL}" print "${SERVICE_TARGET}" &>/dev/null; then
+            echo "Note: ${LAUNCHD_LABEL} was already registered; reused the existing registration." >&2
+        else
+            echo "Warning: failed to register the ${LAUNCHD_LABEL} launchd service. Installation completed, but the background service is not running." >&2
+            echo "         The NodeSpace Sync app registers it on first launch, or run: launchctl bootstrap gui/${USER_UID} ${LAUNCHD_PLIST}" >&2
+        fi
     fi
 fi
+# --- END launchd-bootstrap ---
 
+# Q5: nothing else is touched: ~/.nodespace data and the login keychain stay as they were.
 exit 0

@@ -1,0 +1,262 @@
+// scripts/build-sync-pkg.sh end to end, without Apple credentials: --dry-run assembles the
+// payload and runs every check on a fixture bundle, and a signing-mode run uses shims for
+// codesign (and strips productbuild's --sign) to prove every executable is signed and that an
+// unsigned one fails the build. The fixture bundle's executables are a real tiny arm64 Mach-O
+// that answers `--edition` with `sync` (needs the Xcode command line tools; otherwise skipped).
+// Nothing is installed; the packages are only expanded into temporary directories.
+import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { chmodSync, existsSync, readFileSync, readdirSync, statSync } from 'fs';
+import { join } from 'path';
+import { RES, SCRIPTS, REPO, cleanupAll, editionBinary, makeSyncApp, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
+
+setDefaultTimeout(60_000);
+afterAll(cleanupAll);
+
+const BUILD = join(SCRIPTS, 'build-sync-pkg.sh');
+const CONFIG = { SYNC_SUPABASE_URL: 'https://abcdef.supabase.co', SYNC_ANON_KEY: 'sb_publishable_test_key' };
+const bin = onMac ? editionBinary() : null;
+const can = onMac && bin !== null;
+
+function build(args: string[], env: Record<string, string> = {}, appOpts = {}, withApp = true) {
+  const root = tmp('bld-');
+  const app = withApp ? makeSyncApp(root, bin!, appOpts) : join(root, 'missing', 'NodeSpace.app');
+  const out = join(root, 'out');
+  const r = runFile(
+    BUILD,
+    { SYNC_APP: app, PKG_BUILD_DIR: join(root, 'b'), PKG_OUTPUT_DIR: out, ...CONFIG, ...env },
+    args,
+  );
+  const pkgs = existsSync(out) ? readdirSync(out).filter((f) => f.endsWith('.pkg')) : [];
+  return { r, root, app, out, pkgs, pkg: pkgs[0] ? join(out, pkgs[0]) : '' };
+}
+
+const plutil = (file: string, key: string) =>
+  Bun.spawnSync(['/usr/bin/plutil', '-extract', key, 'raw', '-o', '-', file]).stdout.toString().trim();
+
+describe.skipIf(!can)('--dry-run', () => {
+  const d = build(['--dry-run']);
+  const dir = tmp('exp-');
+  const expanded = join(dir, 'x');
+  if (can && d.pkg) Bun.spawnSync(['/usr/sbin/pkgutil', '--expand-full', d.pkg, expanded]);
+  const component = join(expanded, 'NodeSpace-Sync-component.pkg');
+
+  test('succeeds without Apple credentials and names the result UNSIGNED', () => {
+    expect(d.r.status).toBe(0);
+    expect(d.pkgs).toEqual(['NodeSpace-Sync_0.1.0_aarch64-apple-darwin.UNSIGNED.pkg']);
+    expect(d.r.out).toContain('DRY RUN');
+    expect(d.r.out).toContain('would be signed');
+  });
+
+  test('lists every executable it would sign, the Contents/MacOS sidecars included', () => {
+    for (const p of ['/Contents/MacOS/nodespaced', '/Contents/MacOS/nodespace', '/Contents/MacOS/nodespace-sync-app', '/usr/local/bin/nodespaced', '/usr/local/bin/nodespace']) {
+      expect(d.r.out).toContain(p);
+    }
+  });
+
+  test('the package is not signed, and only the dry run produces that', () => {
+    const sig = Bun.spawnSync(['/usr/sbin/pkgutil', '--check-signature', d.pkg]);
+    expect(sig.stdout.toString() + sig.stderr.toString()).toContain('no signature');
+  });
+
+  test('the payload plist carries the three variables and the shared label', () => {
+    const plist = join(component, 'Payload/Library/LaunchAgents/app.nodespace.daemon.plist');
+    expect(plutil(plist, 'EnvironmentVariables.NODESPACED_SYNC_SUPABASE_URL')).toBe(CONFIG.SYNC_SUPABASE_URL);
+    expect(plutil(plist, 'EnvironmentVariables.NODESPACED_SYNC_ANON_KEY')).toBe(CONFIG.SYNC_ANON_KEY);
+    expect(plutil(plist, 'EnvironmentVariables.NODESPACED_SYNC_HOST')).toBe('sync.nodespace.ai');
+    expect(plutil(plist, 'Label')).toBe('app.nodespace.daemon');
+    expect(read(plist)).not.toMatch(/__[A-Z][A-Z0-9_]*__/);
+  });
+
+  test('the payload has the app, both binaries, and the uninstaller inside the bundle', () => {
+    const p = join(component, 'Payload');
+    for (const f of ['Applications/NodeSpace.app/Contents/Info.plist', 'usr/local/bin/nodespaced', 'usr/local/bin/nodespace', 'Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh']) {
+      expect(existsSync(join(p, f))).toBe(true);
+    }
+    expect(statSync(join(p, 'Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh')).mode & 0o111).not.toBe(0);
+    expect(plutil(join(p, 'Applications/NodeSpace.app/Contents/Info.plist'), 'NodeSpaceProduct')).toBe('sync');
+  });
+
+  test('the install scripts are in the package, with the core version filled in and no placeholder left', () => {
+    const pre = read(join(component, 'Scripts/preinstall'));
+    expect(pre).toContain('BASE_CORE_VERSION="0.3.4"');
+    expect(pre).not.toMatch(/__[A-Z][A-Z0-9_]*__/);
+    expect(read(join(component, 'Scripts/postinstall'))).toContain('EXPECTED_PRODUCT="sync"');
+    for (const s of ['preinstall', 'postinstall']) expect(statSync(join(component, 'Scripts', s)).mode & 0o100).not.toBe(0);
+  });
+
+  test('the component declares BundleIsRelocatable=false and BundleIsVersionChecked=false, and the identifier', () => {
+    const info = read(join(component, 'PackageInfo'));
+    expect(info).toContain('identifier="com.nodespace.sync.pkg"');
+    expect(info).toContain('version="0.1.0"');
+    const comp = read(join(RES, 'component.plist'));
+    expect(comp).toMatch(/<key>BundleIsRelocatable<\/key>\s*<false\/>/);
+    expect(comp).toMatch(/<key>BundleIsVersionChecked<\/key>\s*<false\/>/);
+    expect(info).toContain('relocatable="false"');
+  });
+
+  test('the distribution is Apple-Silicon-only and carries the installation check with the core version', () => {
+    const dist = read(join(expanded, 'Distribution'));
+    expect(dist).toMatch(/<options [^>]*hostArchitectures="arm64"/);
+    expect(dist).toContain("var baseCore = '0.3.4';");
+    expect(dist).toContain('NodeSpace Sync 0.1.0');
+    expect(dist).not.toMatch(/__[A-Z][A-Z0-9_]*__/);
+  });
+});
+
+describe.skipIf(!can)('failures before anything is built', () => {
+  test('a missing SYNC_SUPABASE_URL or SYNC_ANON_KEY fails with a clear message and no package', () => {
+    for (const [name, env] of [
+      ['SYNC_SUPABASE_URL', { SYNC_SUPABASE_URL: '' }],
+      ['SYNC_ANON_KEY', { SYNC_ANON_KEY: '' }],
+    ] as const) {
+      const b = build(['--dry-run'], env);
+      expect(b.r.status).toBe(1);
+      expect(b.r.err).toContain(`${name} is not set`);
+      expect(b.pkgs).toEqual([]);
+    }
+  });
+
+  test('an http host or an http Supabase URL fails the build', () => {
+    expect(build(['--dry-run'], { SYNC_HOST: 'http://sync.nodespace.ai' }).r.err).toContain('SYNC_HOST must not be an http host');
+    expect(build(['--dry-run'], { SYNC_SUPABASE_URL: 'http://abcdef.supabase.co' }).r.err).toContain('must use https');
+  });
+
+  test('a bundle that is not the Sync app fails the build', () => {
+    expect(build(['--dry-run'], {}, { product: 'community' }).r.err).toContain("expected 'sync'");
+    expect(build(['--dry-run'], {}, { product: null }).r.err).toContain("expected 'sync'");
+    expect(build(['--dry-run'], {}, { identifier: 'com.example.other' }).r.err).toContain('com.nodespace.desktop');
+    expect(build(['--dry-run'], {}, { coreVersion: null }).r.err).toContain('NodeSpaceCoreVersion');
+    expect(build(['--dry-run'], {}, { version: '9.9.9' }).r.err).toContain('the package is 0.1.0');
+  });
+
+  test('a missing app bundle fails the build', () => {
+    expect(build(['--dry-run'], {}, {}, false).r.err).toContain('app bundle not found');
+  });
+
+  test('a stale core daemon (one that does not report sync) fails the build', () => {
+    const root = tmp('bld-');
+    const app = makeSyncApp(root, bin!);
+    const fake = join(root, 'core-daemon.sh');
+    plainFile(fake, '#!/bin/bash\n[ "$1" = --edition ] && echo community\n', 0o755);
+    // A Mach-O with a script body is enough for the magic check; give it the arm64 binary's
+    // behaviour for `community` by pointing the daemon override at a real binary that says so.
+    const cc = join(root, 'c.c');
+    plainFile(cc, '#include <stdio.h>\nint main(){puts("community");return 0;}\n');
+    Bun.spawnSync(['cc', '-arch', 'arm64', '-o', join(root, 'core-daemon'), cc]);
+    const r = runFile(BUILD, { SYNC_APP: app, SYNC_DAEMON_BIN: join(root, 'core-daemon'), PKG_BUILD_DIR: join(root, 'b'), PKG_OUTPUT_DIR: join(root, 'o'), ...CONFIG }, ['--dry-run']);
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("reports product 'community', expected 'sync'");
+  });
+
+  test('without --dry-run it refuses to build with no signing identity (never an unsigned distributable)', () => {
+    const b = build([], { APPLE_SIGNING_IDENTITY: '', APPLE_INSTALLER_IDENTITY: '' });
+    expect(b.r.status).not.toBe(0);
+    expect(b.r.err).toContain('APPLE_SIGNING_IDENTITY must be set');
+    expect(b.pkgs).toEqual([]);
+  });
+
+  test('an unknown argument is refused', () => {
+    expect(build(['--sign-everything']).r.status).toBe(2);
+  });
+});
+
+describe.skipIf(!can)('signing mode (codesign and productbuild --sign shimmed)', () => {
+  const CODESIGN = `echo "$*" >> "$SHIM_LOG"
+case "$1" in
+  --verify) for a in "$@"; do last="$a"; done
+    if [ -n "\${SHIM_UNSIGNED:-}" ] && [[ "$last" == *"$SHIM_UNSIGNED"* ]]; then exit 1; fi; exit 0;;
+  -d) echo "CodeDirectory flags=0x10000(runtime)" >&2; exit 0;;
+esac
+exit 0`;
+  // productbuild --sign needs a certificate; drop the signing flags and build unsigned.
+  const PRODUCTBUILD = `args=(); skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in --sign) skip=1;; --timestamp) ;; *) args+=("$a");; esac
+done
+exec /usr/bin/productbuild "\${args[@]}"`;
+
+  function signed(extra: Record<string, string> = {}) {
+    const log = join(tmp(), 'codesign.log');
+    plainFile(log, '');
+    const shim = shims({ codesign: CODESIGN, productbuild: PRODUCTBUILD });
+    const b = build([], {
+      PATH: `${shim}:/usr/bin:/bin:/usr/sbin:/sbin`,
+      SHIM_LOG: log,
+      APPLE_SIGNING_IDENTITY: 'Developer ID Application: Test (TEAM)',
+      APPLE_INSTALLER_IDENTITY: 'Developer ID Installer: Test (TEAM)',
+      SKIP_NOTARIZATION: '1',
+      ...extra,
+    });
+    return { b, calls: read(log).split('\n').filter(Boolean) };
+  }
+
+  test('signs every executable in the payload, including the Contents/MacOS sidecars, then the app', () => {
+    const { b, calls } = signed();
+    expect(b.r.status).toBe(0);
+    expect(b.pkgs).toEqual(['NodeSpace-Sync_0.1.0_aarch64-apple-darwin.pkg']);
+    const signs = calls.filter((c) => c.startsWith('--force')).map((c) => c.split(' ').pop()!);
+    for (const p of ['Contents/MacOS/nodespaced', 'Contents/MacOS/nodespace', 'Contents/MacOS/nodespace-sync-app']) {
+      expect(signs.some((s) => s.endsWith(`/Applications/NodeSpace.app/${p}`))).toBe(true);
+    }
+    expect(signs.some((s) => s.endsWith('/usr/local/bin/nodespaced'))).toBe(true);
+    expect(signs.some((s) => s.endsWith('/usr/local/bin/nodespace'))).toBe(true);
+    expect(signs.some((s) => s.endsWith('/Applications/NodeSpace.app'))).toBe(true);
+    expect(calls.every((c) => !c.startsWith('--force') || (c.includes('--options runtime') && c.includes('--timestamp')))).toBe(true);
+    expect(b.r.out).toContain('Asserting nothing executable in the payload is unsigned');
+    expect(b.r.out).toContain('NOT notarized');
+  });
+
+  test('signs the copy in the payload, never the build output', () => {
+    const { b, calls } = signed();
+    expect(b.r.status).toBe(0);
+    const signs = calls.filter((c) => c.startsWith('--force')).map((c) => c.split(' ').pop()!);
+    expect(signs.some((s) => s.startsWith(b.app))).toBe(false);
+  });
+
+  test('an executable left unsigned fails the build, and no package is left to upload', () => {
+    const { b } = signed({ SHIM_UNSIGNED: 'Contents/MacOS/nodespaced' });
+    expect(b.r.status).toBe(1);
+    expect(b.r.err).toContain('not signed');
+    expect(b.r.err).toContain('Contents/MacOS/nodespaced');
+    expect(b.pkgs).toEqual([]);
+  });
+
+  test('notarization credentials are required unless it is skipped explicitly', () => {
+    const { b } = signed({ SKIP_NOTARIZATION: '0', APPLE_ID: '', APPLE_PASSWORD: '', APPLE_TEAM_ID: '' });
+    expect(b.r.status).not.toBe(0);
+    expect(b.r.err).toContain('APPLE_ID must be set');
+  });
+});
+
+describe('what the scripts and the build refer to', () => {
+  const files = ['scripts/build-sync-pkg.sh', 'scripts/build-sync-app.sh', 'scripts/pkg-lib.sh', 'scripts/uninstall-sync.sh', 'scripts/pkg-resources/app.nodespace.daemon.plist', 'scripts/pkg-resources/component.plist', 'scripts/pkg-resources/distribution.xml.in', 'scripts/pkg-resources/preinstall', 'scripts/pkg-resources/postinstall', '.github/workflows/release.yml'];
+
+  test('no retired host, route or build path appears in the packaging scripts or the workflow', () => {
+    const banned = [/pro\.nodespace\.ai/, /\/pro\/latest-version/, /cloud-worker\.nodespace\.ai/, /NODESPACE_PRO_/, /tauri\.pro\.conf/, /universal-apple-darwin/, /com\.nodespace\.daemon/, /daemon-pro/, /\.pro\b/];
+    const hits: string[] = [];
+    for (const f of files) {
+      read(join(REPO, f)).split('\n').forEach((line, i) => {
+        for (const re of banned) if (re.test(line)) hits.push(`${f}:${i + 1}: ${line.trim()}`);
+      });
+    }
+    expect(hits).toEqual([]);
+  });
+
+  test('the retired per-tenant image workflow and the universal dmg script are gone', () => {
+    expect(existsSync(join(REPO, '.github/workflows/build-tenant-image.yml'))).toBe(false);
+    expect(existsSync(join(REPO, 'scripts/build-sync-dmg.sh'))).toBe(false);
+  });
+
+  test('tenant-binding-check.sh isolates HOME before it boots a daemon', () => {
+    const text = read(join(REPO, 'scripts/tenant-binding-check.sh'));
+    const home = text.indexOf('export HOME=');
+    const nodespaceHome = text.indexOf('export NODESPACE_HOME=');
+    const firstBoot = text.indexOf('boot tenant_demo');
+    expect(home).toBeGreaterThan(0);
+    expect(nodespaceHome).toBeGreaterThan(0);
+    expect(home).toBeLessThan(firstBoot);
+    expect(nodespaceHome).toBeLessThan(firstBoot);
+    expect(text).toMatch(/export HOME="\$TMP\//);
+  });
+});
