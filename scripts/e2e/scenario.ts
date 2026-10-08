@@ -43,6 +43,17 @@ await step("1", "operator provisions workspace A with owner O", "rig", async () 
   return `schema ${SCHEMA}, provisioning_owner seeded, default open collection present=${c.n === 1}`;
 });
 
+await step("1b", "the cloud repo's operator tooling accepts the provisioned workspace: verify-tenant, apply-tenant-migrations --execute (idempotent), verify-tenant again", "cloud (operator scripts)", async () => {
+  const cloud = env("CLOUD_REPO"), penv = { ...process.env, PGHOST: "127.0.0.1", PGPORT: env("PGPORT"), PGUSER: "postgres", PGDATABASE: "postgres", PGSSLMODE: "disable", PGPASSWORD: "x" };
+  const run = async (args: string[]) => { const p = Bun.spawn(["bun", ...args], { cwd: cloud, env: penv, stdout: "pipe", stderr: "pipe" }); const [o, e] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]); return { code: await p.exited, out: o + e }; };
+  const v1 = await run(["scripts/verify-tenant.ts", "--schema", SCHEMA, "--no-project"]);
+  const ap = await run(["scripts/apply-tenant-migrations.ts", "--schema", SCHEMA, "--execute"]);
+  const v2 = await run(["scripts/verify-tenant.ts", "--schema", SCHEMA, "--no-project"]);
+  const tail = (r: { out: string }) => r.out.trim().split("\n").slice(-2).join(" / ").slice(0, 160);
+  if (v1.code !== 0 || ap.code !== 0 || v2.code !== 0) throw new Error(`verify=${v1.code} apply=${ap.code} verify-after=${v2.code}: ${tail(v1)} | ${tail(ap)} | ${tail(v2)}`);
+  return `verify exit 0; apply --execute exit 0 (${tail(ap)}); verify after exit 0`;
+});
+
 await step("2", "daemon O starts (scratch home, no model)", "sync", async () => { await dO.start(); return `socket ${dO.sock}`; });
 
 await step("3", "O signs in: Worker pages -> fake Google -> /callback -> loopback /cb -> daemon /token", "cloud+sync", async () => {
@@ -90,8 +101,8 @@ await step("6a", "what the first-sync prompt counts", "sync", async () => {
   const local = await dO.client.call("node", "CountNodes", {}).catch(() => null);
   const n = Number(prompt?.nodeCount);
   // the database held ONE user-created node at bind time: anything above that is system content
-  const seedLike = n > 1;
-  return `prompt said ${n} nodes; the database held 1 user-created node (made after the prompt) and ${local ? "CountNodes=" + JSON.stringify(local) : "no CountNodes"}; cloud grew ${cloudBefore} -> ${cloudAfter}; top cloud types ${JSON.stringify(types)}; prompt counts system seed/schema/agent nodes: ${seedLike}`;
+  const seedLike = n > 10; // a fresh home should show a handful (its person node and sync's own settings schema), not core's ~300 built-ins
+  return `prompt said ${n} nodes; the database held 1 user-created node (made after the prompt) and ${local ? "CountNodes=" + JSON.stringify(local) : "no CountNodes"}; cloud grew ${cloudBefore} -> ${cloudAfter}; top cloud types ${JSON.stringify(types)}; prompt still counts core's built-in content: ${seedLike}`;
 });
 
 await step("7", "O adds member M with AddPerson (database add_person)", "sync", async () => {
@@ -135,6 +146,17 @@ await step("10b", "M edits O's node in the open default collection (a member edi
   return `cloud v${(await cloudNode(oNode)).version}; O sees M's edit`;
 });
 
+await step("10d", "typed nodes (a task) push from O, pull to M, and M can edit them (schema nodes no longer travel)", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const t = await dO.client.call("node", "CreateNode", { nodeType: "task", content: "typed task by O", properties: JSON.stringify({ task: { status: "open" } }) });
+  await until("task in cloud", async () => cloudNode(t.nodeId), 25000);
+  const on = await until("task on M", async () => dM.client.call("node", "GetNode", { nodeId: t.nodeId }).catch(() => null), 60000);
+  await dM.client.call("node", "UpdateNode", { nodeId: t.nodeId, content: "typed task edited by M" });
+  await until("M's edit of the task in the cloud", async () => (await cloudNode(t.nodeId))?.content === "typed task edited by M", 25000);
+  const schemaRows = (await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'schema'`))[0].n;
+  return `task ${t.nodeId.slice(0, 8)} type=${on.nodeType} pushed, pulled, edited by M; schema nodes in the cloud: ${schemaRows}`;
+});
+
 await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an AI chat with a message and a note filed under it: none of the three reaches the cloud, while an ordinary note made at the same time does", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const chat = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "private chat of M", properties: JSON.stringify({ agent: "e2e" }) });
@@ -144,8 +166,9 @@ await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an A
   await until("control note in the cloud", async () => cloudNode(control.nodeId), 25000);
   await sleep(8000); // longer than a push round trip: a stalled push would not prove the policy
   const ids = [chat.nodeId, msg.nodeId, under.nodeId];
-  const rows = await q(`select id, node_type from ${SCHEMA}.nodes where id = any($1)`, [ids]);
-  const edges = await q(`select in_node, out_node from ${SCHEMA}.relationships where in_node = any($1) or out_node = any($1)`, [ids]);
+  const idList = ids.map((i) => `'${i}'`).join(","); // uuids from the daemon
+  const rows = await q(`select id, node_type from ${SCHEMA}.nodes where id in (${idList})`);
+  const edges = await q(`select in_node, out_node from ${SCHEMA}.relationships where in_node in (${idList}) or out_node in (${idList})`);
   const leaked = await q(`select id from ${SCHEMA}.nodes where content like '%private%chat%' or content like '%private message%'`);
   if (rows.length || edges.length || leaked.length) throw new Error(`a chat reached the cloud: nodes=${JSON.stringify(rows)} edges=${JSON.stringify(edges)} by content=${JSON.stringify(leaked)}`);
   return `chat ${chat.nodeId.slice(0, 8)}, its message and the note under it stayed on M's device; the control note ${control.nodeId.slice(0, 8)} reached the cloud`;
