@@ -1,0 +1,119 @@
+// The first-launch prompt: shown once to a signed-out person, never to a signed-in one.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
+import FirstLaunchPrompt from './first-launch-prompt.svelte';
+import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION } from './account';
+
+const mockInvoke = vi.fn();
+let emit: (status: unknown) => void = () => {};
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_e: string, handler: (e: { payload: unknown }) => void) => {
+    emit = (payload) => handler({ payload });
+    return () => {};
+  })
+}));
+vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
+
+const signedOut = { state: 4, state_name: 'AUTH_REQUIRED', detail: 'no token — awaiting sign-in', user_email: '' };
+const signedIn = { state: 6, state_name: 'CONNECTED', detail: '', user_email: 'me@example.com' };
+
+/** Lets the prompt's status read finish and its dialog open, if it is going to. */
+async function settle() {
+  await waitFor(() => expect(mockInvoke).toHaveBeenCalled());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
+describe('the first-launch prompt', () => {
+  beforeEach(() => {
+    cleanup();
+    localStorage.clear();
+    mockInvoke.mockReset();
+  });
+
+  it('explains the account and the local database to a signed-out person', async () => {
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Not now' })).toBeTruthy();
+    expect(document.querySelectorAll('input')).toHaveLength(0);
+  });
+
+  it('Sign in starts the sign-in and is not shown again', async () => {
+    mockInvoke.mockImplementation(async (command: string) => (command.endsWith('current_status') ? signedOut : 'attempt-1'));
+    render(FirstLaunchPrompt);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('plugin:nodespace-sync|sign_in'));
+    expect(localStorage.getItem(FIRST_LAUNCH_SEEN_KEY)).toBe('1');
+  });
+
+  it('Not now remembers the choice and a later launch stays quiet', async () => {
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
+    expect(localStorage.getItem(FIRST_LAUNCH_SEEN_KEY)).toBe('1');
+
+    cleanup();
+    mockInvoke.mockClear();
+    render(FirstLaunchPrompt);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // It does not even read the status again.
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+  });
+
+  it('is not shown to a signed-in person', async () => {
+    mockInvoke.mockResolvedValue(signedIn);
+    render(FirstLaunchPrompt);
+
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+  });
+
+  it('is not shown after a rejected refresh, which has its own prompt', async () => {
+    mockInvoke.mockResolvedValue({ ...signedOut, detail: 'refresh failed — awaiting re-sign-in' });
+    render(FirstLaunchPrompt);
+
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+  });
+
+  it('opens on the first signed-out report when the daemon was not up at launch', async () => {
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command.endsWith('current_status')) throw 'the Sync daemon is not connected yet';
+      return undefined;
+    });
+    render(FirstLaunchPrompt);
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+
+    emit(signedOut);
+
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+  });
+
+  it('a second click while the sign-in is starting does not start a second one', async () => {
+    mockInvoke.mockImplementation((command: string) =>
+      command.endsWith('sign_in') ? new Promise(() => {}) : Promise.resolve(command.endsWith('current_status') ? signedOut : undefined)
+    );
+    render(FirstLaunchPrompt);
+    const button = await screen.findByRole('button', { name: 'Sign in' });
+    await fireEvent.click(button);
+    await fireEvent.click(button);
+
+    expect(mockInvoke.mock.calls.filter((c) => String(c[0]).endsWith('sign_in'))).toHaveLength(1);
+  });
+
+  it('keeps the prompt open with the reason when the sign-in cannot start', async () => {
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command.endsWith('sign_in')) throw 'InitiateOAuth failed: no sync host';
+      return command.endsWith('current_status') ? signedOut : undefined;
+    });
+    render(FirstLaunchPrompt);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+
+    expect((await screen.findByTestId('first-launch-failure')).textContent).toContain('no sync host');
+  });
+});

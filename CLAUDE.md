@@ -197,7 +197,7 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 - Use `Bun.$` / `Bun.spawn` for any shell-out from a tooling script.
 - A `.sh` file is acceptable **only** where shell is genuinely required — e.g. a
   signing/packaging pipeline that drives platform tools, or a check that must run without Bun
-  present. The release/packaging scripts (`build-sync-dmg.sh`, `build-sync-pkg.sh`) and the
+  present. The release/packaging scripts (`build-sync-app.sh`, `build-sync-pkg.sh`, `uninstall-sync.sh`) and the
   device/demo/conflict check scripts stay as shell for that reason.
 - `package.json` carries no runtime JS dependencies — only dev-only tooling typings. Do not
   turn this into a JavaScript project.
@@ -212,12 +212,16 @@ in short:
   `AppExtensions`: the daemon profile (binary `nodespaced`, the supported extension id `sync`, the
   service environment), the update source (the one Sync host) and the plugin. `app/plugin/`
   (`tauri-plugin-nodespace-sync`, `links` key) holds the Sync commands (`current_status`,
-  `subscribe_status`, `sign_out`), generated from the daemon's own proto file. The app crate grants
+  `subscribe_status`, `sign_in`, `sign_out`, `sign_out_and_unbind`), generated from the daemon's own proto file. The app crate grants
   them through its own capability file (`app/capabilities/sync-window.json`) and depends directly on
   every plugin crate a capability names; a test fails when one is missing.
 - **Frontend.** Core's frontend is built in the pinned core checkout `.core/` with
   `NODESPACE_EXTENSIONS=app/frontend/index.ts`. The Sync frontend imports only
   `@nodespace/extension-api`, `@tauri-apps/api` and `svelte` (`bun run check:app-frontend`).
+  It contributes the account card (sign-in, signed-in workspace, "Sign in again", bind failures,
+  sign-out) to the Sync settings section and to core's `collaboration.entry` slot, and a
+  first-launch prompt as an `app-shell-modal` chrome contribution. `app/frontend/account.ts`
+  holds the logic (daemon status to view) without Svelte or Tauri.
 - **Config.** `app/tauri.conf.json` and `app/Info.sync.plist` are generated from core's config at the
   pin plus `app/tauri.overlay.json` (`bun run gen:tauri-conf`; it refuses a core checkout that is not at
   the pin). Identifier `com.nodespace.desktop`; the bundle's `NodeSpaceProduct` is `sync`. Core's
@@ -236,7 +240,7 @@ in short:
   pin (`bun run check:core-lock`, `--fix` aligns them).
 - **Local build.** `bun run build:app` makes an unsigned debug `.app`. It never launches anything.
 - **Not built here yet.** Signing and notarization (the installer pipeline), the embedding model, and
-  the Sync screens beyond the placeholder settings section.
+  the Sync screens beyond the account card (people, the workspace states, the first-sync confirmation).
 
 ### Core Canary and Mirrored Workarounds
 

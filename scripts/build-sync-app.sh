@@ -5,7 +5,8 @@
 # belong to the installer pipeline: build-sync-pkg.sh.)
 #
 #   bun run build:app                       # debug .app under target/debug/bundle/macos/
-#   PROFILE=release bun run build:app       # a release-profile bundle (needs the staged model)
+#   PROFILE=release bun run build:app       # a release-profile bundle (needs the staged model and
+#                                           #   the release configuration below)
 #   CORE_RELEASE=v0.3.4 bun run build:app   # take the CLI and skill installer from that core
 #                                           #   release when the pin is not at a release tag
 #
@@ -28,6 +29,17 @@ case "$PROFILE" in
   release) CARGO_PROFILE_FLAG="--release"; TAURI_PROFILE_FLAG="" ;;
   *) echo "PROFILE must be debug or release, got '$PROFILE'" >&2; exit 2 ;;
 esac
+# A release bundle bakes the same release configuration the installer's launchd plist carries
+# (scripts/build-sync-pkg.sh), because the app registers the daemon itself on first launch and
+# that registration needs the same values: SYNC_SUPABASE_URL, SYNC_ANON_KEY and optionally
+# SYNC_HOST (default sync.nodespace.ai). A missing or malformed value fails the build here, not
+# after a long compile.
+if [ "$PROFILE" = release ]; then
+  # shellcheck source=pkg-lib.sh
+  source "$REPO/scripts/pkg-lib.sh"
+  ns_resolve_release_config || exit 1
+  export NODESPACED_SYNC_SUPABASE_URL="$NS_SUPABASE_URL" NODESPACED_SYNC_ANON_KEY="$NS_ANON_KEY" NODESPACED_SYNC_HOST="$NS_HOST"
+fi
 TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 START=$SECONDS
 LAST=$SECONDS

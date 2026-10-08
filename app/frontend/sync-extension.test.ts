@@ -8,6 +8,8 @@ import extensions, { SYNC_EXTENSION_ID } from './index';
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
+
 const callsAtImport = mockInvoke.mock.calls.length;
 
 async function loadSection() {
@@ -18,10 +20,12 @@ async function loadSection() {
 describe('the Sync frontend extension', () => {
   beforeEach(() => mockInvoke.mockReset());
 
-  it('registers one extension with one settings section', () => {
+  it('registers one extension with the account section, the collaboration entry and the first-launch prompt', () => {
     expect(extensions).toHaveLength(1);
     expect(extensions[0].id).toBe(SYNC_EXTENSION_ID);
     expect(extensions[0].settingsSections?.map((s) => s.id)).toEqual(['sync']);
+    expect(extensions[0].replaceableSlots?.map((s) => [s.id, s.slot])).toEqual([['account', 'collaboration.entry']]);
+    expect(extensions[0].chrome?.map((c) => [c.id, c.slot])).toEqual([['first-launch-prompt', 'app-shell-modal']]);
   });
 
   it('calls nothing at import time', () => {
@@ -30,22 +34,17 @@ describe('the Sync frontend extension', () => {
     expect(callsAtImport).toBe(0);
   });
 
-  it('its section shows the status the Sync plugin reports', async () => {
+  it('its section shows the account card', async () => {
     mockInvoke.mockResolvedValue({ state: 6, state_name: 'CONNECTED', detail: '', user_email: 'me@example.com' });
     render(await loadSection(), { navigate: () => {} });
-    await waitFor(() => expect(screen.getByTestId('sync-status').textContent).toBe('CONNECTED (me@example.com)'));
+    await waitFor(() => expect(screen.getByTestId('account-email').textContent).toBe('me@example.com'));
     expect(mockInvoke).toHaveBeenCalledWith('plugin:nodespace-sync|current_status');
   });
 
-  it('its section says so when the daemon reports no status', async () => {
-    mockInvoke.mockResolvedValue(null);
-    render(await loadSection(), { navigate: () => {} });
-    await waitFor(() => expect(screen.getByTestId('sync-status').textContent).toBe('Status unknown'));
-  });
-
-  it('its section shows the plugin error instead of throwing', async () => {
-    mockInvoke.mockRejectedValueOnce('the Sync daemon is not connected yet');
-    render(await loadSection(), { navigate: () => {} });
-    await waitFor(() => expect(screen.getByTestId('sync-status-failure').textContent).toContain('not connected'));
+  it('every contribution loads a component', async () => {
+    const [entry] = extensions[0].replaceableSlots!;
+    const [prompt] = extensions[0].chrome!;
+    expect((await entry.load()).default).toBeTruthy();
+    expect((await prompt.load()).default).toBeTruthy();
   });
 });

@@ -211,8 +211,6 @@ pub async fn call_membership_rpc(
 /// 42501 alone (those also fire on a network blip / half-applied server state).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MembershipStatus {
-    /// Not yet active. The final design creates no `pending` rows; tolerated if a schema still returns one.
-    Pending,
     /// Admitted and syncing normally.
     Active,
     /// Access paused — a lapsed subscription (billing) parks the workspace
@@ -228,11 +226,11 @@ pub enum MembershipStatus {
 }
 
 impl MembershipStatus {
-    /// Parse the registry status string (`pending|active|suspended|removed`).
+    /// Parse the registry status string (`active|suspended|removed`). The design has
+    /// no `pending` status, so one parses as [`MembershipStatus::Unknown`].
     /// Case-insensitive; anything else is [`MembershipStatus::Unknown`].
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "pending" => Self::Pending,
             "active" => Self::Active,
             "suspended" => Self::Suspended,
             "removed" => Self::Removed,
@@ -245,7 +243,6 @@ impl MembershipStatus {
     /// status over gRPC.
     pub fn as_str(&self) -> &str {
         match self {
-            Self::Pending => "pending",
             Self::Active => "active",
             Self::Suspended => "suspended",
             Self::Removed => "removed",
@@ -253,15 +250,15 @@ impl MembershipStatus {
         }
     }
 
-    /// The terminal sync state this status maps to, if any (sync#371):
-    /// `removed → Evicted`, `suspended → SubscriptionExpired`. `active` / `pending`
-    /// / an unknown value are **not** terminal (return `None`) — the session keeps
+    /// The terminal sync state this status maps to, if any (see `TerminalState`):
+    /// `removed → Evicted`, `suspended → SubscriptionExpired`. `active` / an unknown
+    /// value are **not** terminal (return `None`) — the session keeps
     /// running / reconnecting.
     pub fn terminal_state(&self) -> Option<TerminalState> {
         match self {
             Self::Removed => Some(TerminalState::Evicted),
             Self::Suspended => Some(TerminalState::SubscriptionExpired),
-            Self::Pending | Self::Active | Self::Unknown(_) => None,
+            Self::Active | Self::Unknown(_) => None,
         }
     }
 }
@@ -284,15 +281,34 @@ pub enum TerminalState {
 /// user's role in that tenant (`owner`/`tenant-admin`/`member`, open set).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantMembership {
-    /// Tenant id (the billable unit — one tenant = one Postgres schema).
+    /// The `tenant` column of `my_tenant_memberships()`: the workspace's schema
+    /// name (`tenant_<id>`), which is what the daemon binds a database to.
     pub tenant: String,
-    /// Tenant schema name (`tenant_<id>`) when the RPC returns it; the daemon
-    /// binds a database to this schema.
+    /// The schema name when the RPC returns it as a separate column; otherwise the
+    /// `tenant` column (see [`Self::schema_name`]).
     pub schema: Option<String>,
+    /// The workspace's display name (the schema comment, or the schema name).
+    pub display_name: Option<String>,
+    /// The person node to bind: the allowed-email entry's or the caller's own
+    /// identity's. `None` for `source = owner`, whose person node does not exist
+    /// yet (the owner's first bind creates it from the local person).
+    pub person_node_id: Option<String>,
+    /// Why the row is offered: `bound` (an `auth_identities` row exists), `entry`
+    /// (an active allowed-email entry matches the verified email) or `owner` (the
+    /// provisioner-designated owner, not yet bound).
+    pub source: Option<String>,
     /// Registry lifecycle status.
     pub status: MembershipStatus,
     /// The user's role in this tenant, if returned.
     pub role: Option<String>,
+}
+
+impl TenantMembership {
+    /// The workspace's schema name: the separate `schema` column when present,
+    /// else the `tenant` column.
+    pub fn schema_name(&self) -> &str {
+        self.schema.as_deref().unwrap_or(&self.tenant)
+    }
 }
 
 /// The caller's tenant memberships, via `POST /rest/v1/rpc/my_tenant_memberships`
@@ -346,6 +362,9 @@ pub fn parse_tenant_memberships(body: &str) -> Result<Vec<TenantMembership>> {
         schema: Option<String>,
         status: Option<String>,
         role: Option<String>,
+        display_name: Option<String>,
+        person_node_id: Option<String>,
+        source: Option<String>,
     }
     let rows: Vec<Row> =
         serde_json::from_str(body).context("decode my_tenant_memberships response")?;
@@ -360,6 +379,9 @@ pub fn parse_tenant_memberships(body: &str) -> Result<Vec<TenantMembership>> {
                 .map(MembershipStatus::parse)
                 .unwrap_or(MembershipStatus::Unknown(String::new())),
             role: r.role,
+            display_name: r.display_name,
+            person_node_id: r.person_node_id,
+            source: r.source,
         })
         .collect())
 }
@@ -384,8 +406,8 @@ pub fn status_for_tenant<'a>(
 /// workspace, auto-selects the single tenant, or shows a picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TenantSelection {
-    /// Zero active tenants — the user belongs to no syncable workspace (a pending
-    /// entry is not yet selectable; a removed/suspended tenant is not offered).
+    /// Zero active tenants — the user belongs to no syncable workspace (a
+    /// removed/suspended tenant is not offered).
     NoWorkspace,
     /// Exactly one active tenant — auto-select it (no picker).
     AutoSelect(TenantMembership),
@@ -394,8 +416,7 @@ pub enum TenantSelection {
 }
 
 /// Choose the sign-in tenant from the caller's memberships (sync#409). Only
-/// `active` tenants are selectable — `pending` (awaiting approval),
-/// `suspended`/`removed` (terminal) are excluded: `0 → NoWorkspace`, `1 →
+/// `active` tenants are selectable — `suspended`/`removed` (terminal) are excluded: `0 → NoWorkspace`, `1 →
 /// AutoSelect`, `N → Picker`.
 pub fn select_tenant(memberships: &[TenantMembership]) -> TenantSelection {
     let mut active: Vec<TenantMembership> = memberships
@@ -411,7 +432,7 @@ pub fn select_tenant(memberships: &[TenantMembership]) -> TenantSelection {
 }
 
 /// The terminal sync state for the daemon's bound tenant, given the caller's
-/// memberships (sync#371). `None` when the tenant is active/pending, unknown, or
+/// memberships (see `TerminalState`). `None` when the tenant is active, unknown, or
 /// **not present** in the list. Absence is deliberately NON-terminal: a benign RPC
 /// shape mismatch (e.g. the row is keyed by an id the daemon can't match against
 /// its schema name) must never false-evict a user; only an explicit
@@ -700,9 +721,10 @@ mod tests {
 
     #[test]
     fn membership_status_parses_case_insensitively() {
+        // The design has no pending status: it is just an unrecognised value.
         assert_eq!(
             MembershipStatus::parse("pending"),
-            MembershipStatus::Pending
+            MembershipStatus::Unknown("pending".into())
         );
         assert_eq!(MembershipStatus::parse("ACTIVE"), MembershipStatus::Active);
         assert_eq!(
@@ -722,7 +744,7 @@ mod tests {
     #[test]
     fn only_removed_and_suspended_are_terminal() {
         // removed → Evicted, suspended → SubscriptionExpired; everything else keeps
-        // the session running (never evict on active/pending/unknown).
+        // the session running (never evict on active/unknown).
         assert_eq!(
             MembershipStatus::Removed.terminal_state(),
             Some(TerminalState::Evicted)
@@ -732,7 +754,6 @@ mod tests {
             Some(TerminalState::SubscriptionExpired)
         );
         assert_eq!(MembershipStatus::Active.terminal_state(), None);
-        assert_eq!(MembershipStatus::Pending.terminal_state(), None);
         assert_eq!(
             MembershipStatus::Unknown("frozen".into()).terminal_state(),
             None,
@@ -817,7 +838,7 @@ mod tests {
 
     #[test]
     fn membership_status_as_str_round_trips() {
-        for s in ["pending", "active", "suspended", "removed"] {
+        for s in ["active", "suspended", "removed"] {
             assert_eq!(MembershipStatus::parse(s).as_str(), s);
         }
         assert_eq!(
@@ -826,18 +847,42 @@ mod tests {
         );
     }
 
+    /// The discovery function's six columns decode, and the `tenant` column is the
+    /// workspace's schema name.
+    #[test]
+    fn discovery_rows_decode_every_column() {
+        let rows = parse_tenant_memberships(
+            r#"[
+                {"tenant":"tenant_acme","display_name":"Acme Inc","person_node_id":"p-1",
+                 "role":"member","status":"active","source":"entry"},
+                {"tenant":"tenant_zed","display_name":"tenant_zed","person_node_id":null,
+                 "role":"owner","status":"active","source":"owner"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(rows[0].schema_name(), "tenant_acme");
+        assert_eq!(rows[0].display_name.as_deref(), Some("Acme Inc"));
+        assert_eq!(rows[0].person_node_id.as_deref(), Some("p-1"));
+        assert_eq!(rows[0].source.as_deref(), Some("entry"));
+        assert_eq!(rows[0].role.as_deref(), Some("member"));
+        assert_eq!(rows[0].status, MembershipStatus::Active);
+        // The owner's first bind has no person node yet.
+        assert_eq!(rows[1].person_node_id, None);
+        assert_eq!(rows[1].source.as_deref(), Some("owner"));
+    }
+
     #[test]
     fn select_tenant_zero_one_many() {
-        // 0 active → NoWorkspace (a lone pending/suspended/removed is not selectable).
+        // 0 active → NoWorkspace (a lone suspended/removed is not selectable).
         let rows = parse_tenant_memberships(
-            r#"[{"tenant_id":"t1","status":"pending"},{"tenant_id":"t2","status":"suspended"}]"#,
+            r#"[{"tenant_id":"t1","status":"removed"},{"tenant_id":"t2","status":"suspended"}]"#,
         )
         .unwrap();
         assert_eq!(select_tenant(&rows), TenantSelection::NoWorkspace);
 
         // 1 active → AutoSelect that one (ignoring non-active siblings).
         let rows = parse_tenant_memberships(
-            r#"[{"tenant_id":"t1","status":"pending"},{"tenant_id":"t2","tenant_schema":"tenant_t2","status":"active","role":"member"}]"#,
+            r#"[{"tenant_id":"t1","status":"removed"},{"tenant_id":"t2","tenant_schema":"tenant_t2","status":"active","role":"member"}]"#,
         )
         .unwrap();
         match select_tenant(&rows) {

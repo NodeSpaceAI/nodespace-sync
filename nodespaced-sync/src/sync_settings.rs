@@ -286,9 +286,10 @@ pub async fn set_auth_status(ns: &Arc<NodeService>, status: &str) -> Result<(), 
     write_fields(ns, vec![("auth_status", json!(status))]).await
 }
 
-/// Read the cloud tenant (schema and collection) this database is bound to.
-/// `Some` only when both are present and non-empty; `None` for an unbound
-/// database.
+/// Read the cloud tenant this database is bound to: the workspace schema and the
+/// default collection. `Some` whenever a schema is bound; the collection is empty
+/// for a workspace bound without a landing collection (the sign-in bind creates
+/// none). `None` for an unbound database.
 pub async fn get_bound_tenant(
     ns: &NodeService,
 ) -> Result<Option<(String, String)>, NodeServiceError> {
@@ -299,7 +300,7 @@ pub async fn get_bound_tenant(
     };
     let schema = text(read_field(ns, "bound_tenant_schema").await?);
     let collection = text(read_field(ns, "bound_tenant_collection").await?);
-    Ok(schema.zip(collection))
+    Ok(schema.map(|schema| (schema, collection.unwrap_or_default())))
 }
 
 /// Bind this database to a cloud tenant. The sync fields the write does not name
@@ -578,6 +579,22 @@ mod tests {
         write_fields(&ns, vec![("bound_tenant_schema", Value::Null)])
             .await
             .unwrap();
+        assert_eq!(get_bound_tenant(&ns).await.unwrap(), None);
+    }
+
+    /// A workspace bound without a landing collection is bound: the schema alone
+    /// is enough, and the collection reads back empty.
+    #[tokio::test]
+    async fn a_schema_without_a_collection_is_a_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("schema-only.sqlite")).await;
+        set_bound_tenant(&ns, "tenant_a", "").await.unwrap();
+        assert_eq!(
+            get_bound_tenant(&ns).await.unwrap(),
+            Some(("tenant_a".to_string(), String::new()))
+        );
+        // Unbinding clears it.
+        set_bound_tenant(&ns, "", "").await.unwrap();
         assert_eq!(get_bound_tenant(&ns).await.unwrap(), None);
     }
 

@@ -1,4 +1,4 @@
-//! The plugin's commands: status, its subscription, sign-out.
+//! The plugin's commands: status, its subscription, sign-in, sign-out and sign-out-and-unbind.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -10,7 +10,10 @@ use tokio_stream::StreamExt;
 use crate::link::DaemonLink;
 use crate::pb::cloud_sync_service_client::CloudSyncServiceClient;
 use crate::pb::sync_status_event::State;
-use crate::pb::{SignOutRequest, SyncStatusEvent, WatchSyncStatusRequest};
+use crate::pb::{
+    BindTenantRequest, InitiateOAuthRequest, SignOutRequest, SyncStatusEvent,
+    WatchSyncStatusRequest,
+};
 
 /// The event the status subscription emits, one per change the daemon reports.
 pub const STATUS_EVENT: &str = "sync:status";
@@ -23,6 +26,11 @@ const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
 /// Bound on the sign-out call.
 const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on the call that starts the browser sign-in. The call returns once the attempt is
+/// started; the browser wait itself is reported on the status stream.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on the unbind call of "Sign out and unbind".
+const UNBIND_TIMEOUT: Duration = Duration::from_secs(10);
 
 const NO_LINK: &str = "the Sync daemon is not connected yet";
 
@@ -37,6 +45,16 @@ pub struct SyncStatus {
     pub detail: String,
     /// Email of the signed-in user; empty when signed out.
     pub user_email: String,
+    /// Present with `AWAITING_FIRST_SYNC_CONFIRMATION`: what the confirmation shows.
+    pub first_sync: Option<FirstSyncPrompt>,
+}
+
+/// The first-sync confirmation's content: the workspace and how many nodes the first push
+/// would share with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FirstSyncPrompt {
+    pub workspace_name: String,
+    pub node_count: u64,
 }
 
 impl From<SyncStatusEvent> for SyncStatus {
@@ -50,6 +68,10 @@ impl From<SyncStatusEvent> for SyncStatus {
             state_name,
             detail: event.detail,
             user_email: event.user_email,
+            first_sync: event.first_sync.map(|p| FirstSyncPrompt {
+                workspace_name: p.workspace_name,
+                node_count: p.node_count,
+            }),
         }
     }
 }
@@ -61,6 +83,7 @@ impl SyncStatus {
             state: State::Disconnected as i32,
             detail: reason,
             user_email: String::new(),
+            first_sync: None,
         }
         .into()
     }
@@ -107,6 +130,49 @@ pub async fn subscribe_status<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
         drop(guard);
     });
     Ok(())
+}
+
+/// Starts the browser sign-in (ADR-096 section 3): the daemon opens the system browser on the
+/// Worker's sign-in page, listens for the callback and binds the workspace the person chose.
+/// The call returns the attempt id as soon as the attempt has started; progress, a failure and
+/// the signed-in state arrive on `sync:status`. The request carries nothing: the host comes from
+/// the daemon's own environment and the provider is picked in the browser, so no email, password
+/// or provider name passes through the app.
+#[tauri::command]
+pub async fn sign_in<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+    let channel = link(&app)?.channel().await;
+    let mut client = CloudSyncServiceClient::new(channel);
+    match tokio::time::timeout(
+        SIGN_IN_TIMEOUT,
+        client.initiate_o_auth(InitiateOAuthRequest::default()),
+    )
+    .await
+    {
+        Ok(Ok(response)) => Ok(response.into_inner().attempt_id),
+        Ok(Err(status)) => Err(format!("InitiateOAuth failed: {}", status.message())),
+        Err(_elapsed) => Err("InitiateOAuth timed out".to_string()),
+    }
+}
+
+/// "Sign out and unbind" (ADR-096 section 7): unbinds the active database from its workspace
+/// (a `BindTenant` with no workspace: the database goes local-only and keeps its content), then
+/// signs out, which wipes the keychain item. The unbind comes first because it needs the
+/// session. If the unbind fails nothing is signed out, so the person can retry.
+#[tauri::command]
+pub async fn sign_out_and_unbind<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let channel = link(&app)?.channel().await;
+    let mut client = CloudSyncServiceClient::new(channel);
+    match tokio::time::timeout(
+        UNBIND_TIMEOUT,
+        client.bind_tenant(BindTenantRequest::default()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(status)) => return Err(format!("BindTenant (unbind) failed: {}", status.message())),
+        Err(_elapsed) => return Err("BindTenant (unbind) timed out".to_string()),
+    }
+    sign_out(app).await
 }
 
 /// Signs out of the daemon's session: it drops the session and wipes the stored refresh token,

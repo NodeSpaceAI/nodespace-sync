@@ -5,9 +5,9 @@
 //! core's capabilities never name them. They wrap the Sync daemon's `CloudSyncService` calls on
 //! core's shared gRPC channel; the plugin never dials the daemon socket itself.
 //!
-//! The commands today are the status read, the status subscription and sign-out. Sign-in is not
-//! a command here: the browser sign-in flow (ADR-096) adds its own. People management, bind and
-//! the workspace commands arrive with their own features.
+//! The commands today are the status read, the status subscription, sign-in (the browser flow of
+//! ADR-096, started by the daemon), sign-out, and sign-out-and-unbind. People management and the
+//! workspace commands arrive with their own features.
 //!
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
 //! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs
@@ -37,7 +37,9 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .invoke_handler(tauri::generate_handler![
             commands::current_status,
             commands::subscribe_status,
+            commands::sign_in,
             commands::sign_out,
+            commands::sign_out_and_unbind,
         ])
         .build()
 }
