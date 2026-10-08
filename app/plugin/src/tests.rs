@@ -918,6 +918,7 @@ fn the_invoke_handler_registers_exactly_the_commands_build_rs_lists() {
         .filter(|c| !c.is_empty())
         .collect();
     listed.sort();
+    assert!(!listed.is_empty(), "the COMMANDS list parsed to nothing");
 
     let lib_rs = include_str!("lib.rs");
     let handler = lib_rs

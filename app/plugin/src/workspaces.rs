@@ -30,7 +30,9 @@ pub struct Workspace {
     pub status: String,
     /// `bound`, `entry` or `owner`.
     pub source: String,
-    /// Whether this is the workspace the active database is bound to.
+    /// Whether this is the workspace the active database is bound to. A removed or suspended
+    /// workspace the database is still bound to is marked too: the card then names it next to
+    /// its stopped-state message.
     pub current: bool,
 }
 
@@ -57,18 +59,23 @@ pub(crate) fn mark_current(
 /// the daemon's refusal ("no session token — sign in first") is the error.
 #[tauri::command]
 pub async fn list_workspaces<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Workspace>, String> {
-    let rows = call(&app, "ListWorkspaces", |mut c| async move {
-        c.list_workspaces(ListWorkspacesRequest {}).await
-    })
-    .await?
-    .into_inner()
-    .workspaces;
+    // Both calls at once, so a slow identity read cannot double the wait.
+    let (rows, identity) = tokio::join!(
+        call(&app, "ListWorkspaces", |mut c| async move {
+            c.list_workspaces(ListWorkspacesRequest {}).await
+        }),
+        call(&app, "GetIdentity", |mut c| async move {
+            c.get_identity(GetIdentityRequest {}).await
+        })
+    );
+    let rows = rows?.into_inner().workspaces;
     // Best effort: the list is the answer, the marker is an addition.
-    let bound_person = call(&app, "GetIdentity", |mut c| async move {
-        c.get_identity(GetIdentityRequest {}).await
-    })
-    .await
-    .map(|r| r.into_inner().person_node_id)
-    .unwrap_or_default();
+    let bound_person = match identity {
+        Ok(r) => r.into_inner().person_node_id,
+        Err(error) => {
+            tracing::warn!(%error, "nodespace-sync: GetIdentity failed; no workspace is marked current");
+            String::new()
+        }
+    };
     Ok(mark_current(rows, &bound_person))
 }
