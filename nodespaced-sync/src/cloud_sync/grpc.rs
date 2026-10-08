@@ -4994,15 +4994,24 @@ mod tests {
             .id;
 
         browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        // Everything local except the settings node and the member's own seeded
-        // person (the bind itself adds the Sync settings schema, so this is taken
+        // Everything local except the settings node, core's built-in items and the
+        // member's own seeded person (the bind itself adds the Sync settings schema, so this is taken
         // after it).
-        let expected = default_ns
+        let all = default_ns
             .query_nodes(nodespace_core::NodeFilter::default())
             .await
-            .unwrap()
-            .into_iter()
-            .filter(|n| n.id != nodespace_sync::device_local::SETTINGS_NODE_ID && n.id != seed)
+            .unwrap();
+        let built_in = super::super::bind::built_in_node_ids(&default_ns, &all)
+            .await
+            .unwrap();
+        assert!(!built_in.is_empty(), "core seeds its schemas");
+        let expected = all
+            .iter()
+            .filter(|n| {
+                n.id != nodespace_sync::device_local::SETTINGS_NODE_ID
+                    && n.id != seed
+                    && !built_in.contains(&n.id)
+            })
             .count() as u64;
         assert!(expected >= 3);
         // Give a (wrongly) started session every chance to talk.
