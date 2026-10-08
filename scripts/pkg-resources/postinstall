@@ -25,6 +25,12 @@
 
 set -euo pipefail
 
+# Test seams are for unprivileged test runs only: as root they are dropped, so an inherited
+# environment can never redirect what this script removes or runs.
+if [[ "${EUID}" -eq 0 ]]; then
+    unset NS_TEST_BIN NS_TEST_ROOT NS_TEST_USERS NS_TEST_USER NS_TEST_USER_HOME NS_TEST_SLEEP
+fi
+
 INSTALL_PREFIX="/usr/local/bin"
 LAUNCHD_PLIST="/Library/LaunchAgents/app.nodespace.daemon.plist"
 LAUNCHD_LABEL="app.nodespace.daemon"

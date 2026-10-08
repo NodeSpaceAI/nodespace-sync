@@ -31,6 +31,7 @@
 # path, NS_TEST_BIN is searched first for the tools below, NS_TEST_USERS (one per line) lists the user
 # homes to treat as the Mac's users.
 
+# No `set -e`: every step is best effort and the exit status reports what was left.
 set -uo pipefail
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -45,6 +46,12 @@ case "${BASH_SOURCE[0]}" in
         ;;
 esac
 [[ -z "${NS_UNINSTALL_COPY:-}" ]] || trap 'rm -f "${NS_UNINSTALL_COPY}"' EXIT
+
+# Test seams are for unprivileged test runs only: as root they are dropped, so an inherited
+# environment can never redirect what this script removes or runs.
+if [[ "${EUID}" -eq 0 ]]; then
+    unset NS_TEST_BIN NS_TEST_ROOT NS_TEST_USERS NS_TEST_USER NS_TEST_USER_HOME NS_TEST_SLEEP
+fi
 
 ROOT="${NS_TEST_ROOT:-}"
 LAUNCHD_LABEL="app.nodespace.daemon"

@@ -248,6 +248,12 @@ describe('what the scripts and the build refer to', () => {
     expect(existsSync(join(REPO, 'scripts/build-sync-dmg.sh'))).toBe(false);
   });
 
+  test('scripts that run as root drop their test seams when run as root', () => {
+    for (const f of ['scripts/uninstall-sync.sh', 'scripts/pkg-resources/preinstall', 'scripts/pkg-resources/postinstall']) {
+      expect(read(join(REPO, f))).toMatch(/if \[\[ "\$\{EUID\}" -eq 0 \]\]; then\n\s+unset NS_TEST_BIN/);
+    }
+  });
+
   test('tenant-binding-check.sh isolates HOME before it boots a daemon', () => {
     const text = read(join(REPO, 'scripts/tenant-binding-check.sh'));
     const home = text.indexOf('export HOME=');
