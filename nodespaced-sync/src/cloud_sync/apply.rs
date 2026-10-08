@@ -391,6 +391,25 @@ where
     None
 }
 
+/// A tombstone cascade removes the journaled nodes one by one, so once it starts the
+/// journal holds their only copy until it completes: keep them through journal
+/// rotation. Taken BEFORE the first delete; [`release_tombstone`] lifts it.
+fn protect_held_tombstone(root_id: &str, journaled: &Journaled) {
+    if let Some(j) = current_journal() {
+        j.protect(
+            &format!("tombstone:{root_id}"),
+            journaled.keys().cloned().chain([root_id.to_string()]),
+        );
+    }
+}
+
+/// The tombstone completed: its records may rotate out like any other.
+fn release_tombstone(root_id: &str) {
+    if let Some(j) = current_journal() {
+        j.release(&format!("tombstone:{root_id}"));
+    }
+}
+
 /// The journal record for a local node that is about to be overwritten or deleted by
 /// a winning cloud row.
 pub(super) fn superseded_local_edit(
@@ -744,6 +763,7 @@ pub async fn apply_change(
                         error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
                         return Err(());
                     };
+                    protect_held_tombstone(&node.id, &journaled);
                     // Delete node by node, re-checking each against the journal right
                     // before it goes: a cascade would also remove a descendant edited
                     // after the last verification (the access-gate round trip alone
@@ -761,6 +781,7 @@ pub async fn apply_change(
                         error!(node_id = %node.id, "apply: tombstone not applied — the subtree changed or a delete failed; retried on the next replay");
                         return Err(());
                     }
+                    release_tombstone(&node.id);
                 }
                 return Ok(Applied::no_node(true));
             }
@@ -2353,6 +2374,7 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         };
+        protect_held_tombstone(&id, &journaled);
         if super::reconnect::drop_journaled_subtree(ns, &id, &journaled, Some(version), false).await
             != super::reconnect::JournaledDrop::Dropped
         {
@@ -2360,6 +2382,7 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         }
+        release_tombstone(&id);
     }
 
     PageApplyOutcome {
@@ -5753,6 +5776,68 @@ mod tests {
             );
             assert!(ns.get_node(&root).await.unwrap().is_some());
         }
+    }
+
+    /// A held tombstone (the subtree changed after it was journaled) keeps its
+    /// journaled nodes' records through journal rotation; the completed retry
+    /// releases them.
+    #[tokio::test]
+    async fn a_held_tombstone_protects_its_records_through_rotation() {
+        let (ns, dir) = test_ns().await;
+        // Cap 1 byte: every append rotates.
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            1,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (root, child, _g) = tree(&ns).await;
+        let v = ns.get_node(&child).await.unwrap().unwrap().version;
+        let (ns2, child2) = (ns.clone(), child.clone());
+        type NodeHook =
+            Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+        let hook: NodeHook = Arc::new(move |id| {
+            let (ns, child) = (ns2.clone(), child2.clone());
+            Box::pin(async move {
+                if id == child {
+                    ns.update_node(
+                        &child,
+                        v,
+                        NodeUpdate {
+                            content: Some("typed after the final pass".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+        });
+        with_task_journal(journal.clone(), async {
+            let r = super::super::reconnect::BEFORE_NODE_DELETE
+                .scope(hook, async {
+                    apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10)).await
+                })
+                .await;
+            assert!(r.is_err(), "held");
+            // The held operation's grandchild was deleted already; its record is the
+            // only copy. Unrelated losses rotate the journal repeatedly.
+            for i in 0..5 {
+                journal
+                    .record(&SupersededEdit::new(
+                        format!("other{i}"),
+                        ConflictCause::Occ,
+                    ))
+                    .unwrap();
+            }
+            let ids: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+            assert!(
+                ids.contains(&"00000000-0000-4000-8000-0000000000e3".to_string()),
+                "the deleted grandchild's record survived rotation: {ids:?}"
+            );
+        })
+        .await;
     }
 
     fn data_node(id: &str, version: i64) -> nodespace_core::Node {
