@@ -42,6 +42,8 @@
 //!   so the desktop prompts for re-login. Real refresh becomes
 //!   functional the moment the Worker grows the grant.
 
+#[cfg(test)]
+pub(crate) mod fake_worker;
 pub mod keychain;
 pub mod pkce;
 pub mod refresh;

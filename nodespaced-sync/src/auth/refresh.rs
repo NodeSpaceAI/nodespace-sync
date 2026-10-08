@@ -36,23 +36,13 @@ use crate::auth::state::{AuthState, ReauthReason};
 use crate::auth::token::{TokenEntry, TokenStore};
 use nodespace_sync::error::SyncErrorCategory;
 
-/// Where a refresh grant is redeemed. Two auth modes reach the same
-/// `TokenStore`-as-source-of-truth refresh path through different HTTP legs:
-/// production OAuth refreshes through the cloud Worker; the dev/test
-/// password-grant (`--auto-signin`) session has no Worker and refreshes directly
-/// against Supabase Auth (GoTrue).
+/// Where a refresh grant is redeemed. The daemon has one auth path: the grant is
+/// redeemed at the Worker's `POST /token` on the host from `NODESPACED_SYNC_HOST`.
+/// (There is no direct-to-Supabase leg: the Worker relays Supabase's own session.)
 #[derive(Debug, Clone)]
 pub enum RefreshBackend {
-    /// Worker-brokered OAuth: `POST {worker_url}/token` with
-    /// `grant_type=refresh_token`.
+    /// Worker-brokered: `POST {worker_url}/token` with `grant_type=refresh_token`.
     Worker { worker_url: String },
-    /// Direct Supabase Auth (GoTrue) for the password-grant `--auto-signin` path,
-    /// which has no Worker to broker the refresh. Redeems the grant via
-    /// [`nodespace_sync::auth::supabase::refresh_session`] — the same GoTrue
-    /// endpoint the password grant used (`POST
-    /// {base_url}/auth/v1/token?grant_type=refresh_token`, `apikey` header) — which
-    /// rotates and returns a fresh refresh token.
-    SupabaseAuth { base_url: String, anon_key: String },
 }
 
 /// Defaults match's spec: proactive threshold at T-3min before
@@ -71,19 +61,6 @@ impl RefreshConfig {
         Self {
             backend: RefreshBackend::Worker {
                 worker_url: worker_url.into(),
-            },
-            proactive_threshold: Duration::minutes(3),
-            request_timeout: std::time::Duration::from_secs(15),
-        }
-    }
-
-    /// Direct Supabase-Auth (GoTrue) refresh for the dev/test `--auto-signin`
-    /// password-grant session, which has no Worker to refresh against.
-    pub fn supabase(base_url: impl Into<String>, anon_key: impl Into<String>) -> Self {
-        Self {
-            backend: RefreshBackend::SupabaseAuth {
-                base_url: base_url.into(),
-                anon_key: anon_key.into(),
             },
             proactive_threshold: Duration::minutes(3),
             request_timeout: std::time::Duration::from_secs(15),
@@ -415,16 +392,6 @@ async fn exchange_refresh_token(
         RefreshBackend::Worker { worker_url } => {
             exchange_via_worker(worker_url, refresh_token, timeout, proactive_threshold).await
         }
-        RefreshBackend::SupabaseAuth { base_url, anon_key } => {
-            exchange_via_supabase(
-                base_url,
-                anon_key,
-                refresh_token,
-                timeout,
-                proactive_threshold,
-            )
-            .await
-        }
     }
 }
 
@@ -475,53 +442,6 @@ async fn exchange_via_worker(
     // misconfiguration (IdP returning sub-threshold lifetimes) gets
     // visible in logs rather than burning Worker QPS.
     token_entry_from_response(parsed, proactive_threshold)
-}
-
-/// GoTrue refresh for the `--auto-signin` password-grant session: reuse the sync
-/// crate's [`nodespace_sync::auth::supabase::refresh_session`] — the same grant the
-/// password sign-in used — which rotates and returns a new refresh token. The
-/// sub-threshold guard applies identically to the Worker path.
-async fn exchange_via_supabase(
-    base_url: &str,
-    anon_key: &str,
-    refresh_token: &str,
-    timeout: std::time::Duration,
-    proactive_threshold: Duration,
-) -> std::result::Result<TokenEntry, RefreshError> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| RefreshError::transport(anyhow!(e)))?;
-    match nodespace_sync::auth::supabase::refresh_session(
-        &client,
-        base_url,
-        anon_key,
-        refresh_token,
-    )
-    .await
-    {
-        Ok(session) => token_entry_from_response(
-            RefreshResponse {
-                access_token: session.access_token,
-                refresh_token: session.refresh_token,
-                expires_in: session.expires_in,
-            },
-            proactive_threshold,
-        ),
-        Err(e) => Err(classify_supabase_refresh_error(e)),
-    }
-}
-
-/// Map a [`nodespace_sync::auth::supabase::refresh_session`] failure onto the
-/// refresh-error taxonomy ([`classify_status`], the same table as the Worker
-/// path): a typed non-success answer is classified by its status and
-/// `Retry-After`; anything else (transport error, undecodable body) is
-/// transient, so the current token is kept for a retry.
-fn classify_supabase_refresh_error(err: anyhow::Error) -> RefreshError {
-    match err.downcast_ref::<nodespace_sync::auth::supabase::RefreshRejected>() {
-        Some(r) => error_for_status(r.status, r.retry_after.as_deref(), &r.body),
-        None => RefreshError::transport(err),
-    }
 }
 
 fn token_entry_from_response(
@@ -1080,7 +1000,7 @@ mod tests {
         // A prior boot persisted `rt-old`; the live store carries it too,
         // inside the proactive window so the refresh round-trip fires.
         let keychain = InMemoryStore::default();
-        session::save(&keychain, "u1", "rt-old", &worker_url).expect("seed prior session");
+        session::save(&keychain, "u1", "rt-old").expect("seed prior session");
 
         let tokens = TokenStore::new();
         tokens
@@ -1105,7 +1025,7 @@ mod tests {
         // Persist step (mirrors the daemon's post-refresh persist): save
         // whatever the single-source-of-truth store now holds.
         let latest = current.refresh_token.expect("rotated refresh token");
-        session::save(&keychain, "u1", &latest, &worker_url).expect("persist rotated session");
+        session::save(&keychain, "u1", &latest).expect("persist rotated session");
 
         let persisted = session::load(&keychain, "u1").expect("session round-trips");
         assert_eq!(
@@ -1134,7 +1054,7 @@ mod tests {
         // A resumed session: a persisted (now-dead) token + the live store
         // seeded from it, due for refresh.
         let keychain = InMemoryStore::default();
-        session::save(&keychain, "u1", "rt-dead", &worker_url).expect("seed persisted session");
+        session::save(&keychain, "u1", "rt-dead").expect("seed persisted session");
         assert!(
             session::load(&keychain, "u1").is_some(),
             "precondition: session persisted"
@@ -1227,141 +1147,6 @@ mod tests {
             1,
             "the dead token is never replayed against the Worker"
         );
-
-        server_handle.abort();
-    }
-
-    // --- Supabase Auth (GoTrue) backend — the `--auto-signin` refresh path ------
-    //
-    // These drive `refresh_if_due` with the `SupabaseAuth` backend against the same
-    // hand-rolled fake HTTP server the Worker tests use (it answers any path, and
-    // `supabase::refresh_session` POSTs to `/auth/v1/token`). A GoTrue token
-    // response is `{access_token, refresh_token, expires_in}` — the same shape the
-    // Worker returns — so the fixtures only differ in the backend the config picks.
-
-    /// Happy-path GoTrue `/auth/v1/token` server: returns a rotated access/refresh
-    /// pair (`gotrue-jwt` / `gotrue-rt`).
-    async fn spawn_fake_gotrue_server() -> (
-        String,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        spawn_token_server(
-            "200 OK",
-            b"{\"access_token\":\"gotrue-jwt\",\
-              \"refresh_token\":\"gotrue-rt\",\"expires_in\":3600}",
-        )
-        .await
-    }
-
-    /// An about-to-expire `--auto-signin` (password-grant) session refreshes through
-    /// the Supabase backend: the round-trip fires, the rotated refresh token
-    /// replaces the old one, and the access token updates in the store. This is the
-    /// core of the fix — before it, the auto-signin session was never refreshed.
-    #[tokio::test]
-    async fn supabase_backend_refreshes_and_rotates_the_token() {
-        let (base_url, counter, server_handle) = spawn_fake_gotrue_server().await;
-
-        let tokens = TokenStore::new();
-        tokens
-            .set(TokenEntry {
-                access_token: "jwt-old".into(),
-                refresh_token: Some("rt-old".into()),
-                // Inside the proactive threshold ⇒ the refresh round-trip fires.
-                expires_at: Utc::now() + Duration::seconds(60),
-            })
-            .await;
-        let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::supabase(base_url, "anon-key");
-
-        let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
-            .await
-            .expect("supabase refresh round-trip");
-        assert_eq!(outcome, RefreshOutcome::Refreshed);
-        assert_eq!(
-            counter.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "exactly one GoTrue refresh round-trip"
-        );
-
-        let current = tokens.current().await.expect("store populated");
-        assert_eq!(current.access_token, "gotrue-jwt", "access token updated");
-        assert_eq!(
-            current.refresh_token.as_deref(),
-            Some("gotrue-rt"),
-            "rotated refresh token replaces the old one"
-        );
-        assert_eq!(*tx.borrow(), AuthState::Authenticated);
-
-        server_handle.abort();
-    }
-
-    /// A dead/expired refresh token (GoTrue answers 4xx) escalates to
-    /// `ReauthRequired` and clears the store — the auto-signin analogue of a
-    /// server-side revoke. This is the "works once then wedges" case surfaced
-    /// clearly instead of a silent 401 loop.
-    #[tokio::test]
-    async fn supabase_backend_dead_refresh_token_forces_reauth() {
-        let (base_url, _counter, server_handle) =
-            spawn_token_server("400 Bad Request", b"{\"error\":\"invalid_grant\"}").await;
-
-        let tokens = TokenStore::new();
-        tokens
-            .set(TokenEntry {
-                access_token: "jwt".into(),
-                refresh_token: Some("rt-dead".into()),
-                expires_at: Utc::now() + Duration::seconds(60),
-            })
-            .await;
-        let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::supabase(base_url, "anon-key");
-
-        let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
-            .await
-            .expect("dead-token path is graceful");
-        assert_eq!(outcome, RefreshOutcome::ReauthRequired);
-        assert!(
-            tokens.current().await.is_none(),
-            "store cleared on a rejected refresh token"
-        );
-        assert!(matches!(
-            *tx.borrow(),
-            AuthState::ReauthRequired {
-                reason: ReauthReason::TokenExpired
-            }
-        ));
-
-        server_handle.abort();
-    }
-
-    /// A transient GoTrue failure (5xx) is NOT terminal: the current token is kept
-    /// (not cleared) and the attempt returns `Err` so the caller retries — a network
-    /// blip must not wedge the session into re-auth.
-    #[tokio::test]
-    async fn supabase_backend_transient_5xx_keeps_token() {
-        let (base_url, _counter, server_handle) =
-            spawn_token_server("500 Internal Server Error", b"{}").await;
-
-        let tokens = TokenStore::new();
-        tokens
-            .set(TokenEntry {
-                access_token: "jwt".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + Duration::seconds(60),
-            })
-            .await;
-        let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::supabase(base_url, "anon-key");
-
-        let err = refresh_if_due(&tokens, &lock, &tx, &config)
-            .await
-            .expect_err("a 5xx is a transient Err, not a clean outcome");
-        assert!(format!("{err}").contains("transient"));
-        assert!(
-            tokens.current().await.is_some(),
-            "transient failure keeps the current token for a retry"
-        );
-        assert!(matches!(*tx.borrow(), AuthState::AuthUnavailable { .. }));
 
         server_handle.abort();
     }
@@ -1648,31 +1433,5 @@ mod tests {
             classify_status(S::NOT_FOUND),
             StatusVerdict::Transient(SyncErrorCategory::Network)
         );
-    }
-
-    /// The GoTrue (`--auto-signin`) backend shares the table: 429 keeps the
-    /// token and honours Retry-After.
-    #[tokio::test]
-    async fn supabase_backend_429_keeps_token_and_honours_retry_after() {
-        let (base_url, _counter, server_handle) = spawn_token_server_with_headers(
-            "429 Too Many Requests",
-            "Retry-After: 45\r\n",
-            b"{\"msg\":\"rate limit\"}",
-        )
-        .await;
-        let tokens = TokenStore::new();
-        tokens.set(due_token()).await;
-        let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::supabase(base_url, "anon-key");
-        refresh_if_due(&tokens, &lock, &tx, &config)
-            .await
-            .expect_err("transient");
-        assert!(tokens.current().await.is_some());
-        let AuthState::AuthUnavailable { retry_at, .. } = tx.borrow().clone() else {
-            panic!("expected AuthUnavailable, got {:?}", *tx.borrow());
-        };
-        let wait = (retry_at - Utc::now()).num_seconds();
-        assert!((40..=45).contains(&wait), "got {wait}s");
-        server_handle.abort();
     }
 }

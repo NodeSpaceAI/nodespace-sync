@@ -10,12 +10,10 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 #[cfg(debug_assertions)]
-use anyhow::Context;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
 #[cfg(debug_assertions)]
-use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
 };
@@ -2025,10 +2023,9 @@ fn membership_key(collection: &str, member: &str) -> String {
 /// The session therefore lasts **until logout** (or until the refresh token dies),
 /// never the access-token lifetime. Single auth owner: it refreshes through the
 /// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5) via
-/// `refresh_if_due`, which picks the backend by auth mode — the Worker for
-/// production OAuth, Supabase Auth (GoTrue) for the dev/test `--auto-signin`
-/// password-grant session — so the two never race the rotating refresh token and
-/// both auth modes survive past the access-token lifetime. Stops on cancel, a
+/// `refresh_if_due`, which redeems the refresh grant at the Worker's `POST /token`
+/// (the only backend) — so the two never race the rotating refresh token and the
+/// session survives past the access-token lifetime. Stops on cancel, a
 /// closed bus (sync service gone), a cleared store (logout), or a dead refresh
 /// token.
 /// Wake inside `refresh_if_due`'s 3-min proactive window so the refresh actually
@@ -2245,8 +2242,8 @@ async fn wait_or_cancel(cancel: &CancellationToken, dur: Duration) {
 /// handles socket-level reconnect. Seed a resumed Sync session (S3) into the
 /// orchestrator handles so the proactive-refresh step mints a fresh JWT and starts
 /// sync with no sign-in UI. Loads the saved **refresh token** into the token bus as
-/// an already-expired entry (so the first refresh tick fires immediately) and
-/// records the worker URL the refresh grant targets. A revoked/expired token
+/// an already-expired entry (so the first refresh tick fires immediately); the
+/// refresh grant targets the Worker host from the plist environment. A revoked/expired token
 /// simply fails that refresh → the orchestrator surfaces `ReauthRequired` and falls
 /// back to a normal sign-in (no crash, no spin). Identity correctness on resume is
 /// guaranteed by the reconciling bind (1a); the tenant-recognition gate is S4.
@@ -2262,13 +2259,13 @@ pub async fn seed_resumed_session(
             expires_at: chrono::Utc::now(),
         })
         .await;
-    *handles.last_worker_url.lock().await = Some(session.worker_url);
 }
 
-/// Boot-time auto-signin path (dev/test). Signs in via the Supabase Auth password
-/// grant and starts the orchestrator without a browser. Used by the two-daemon
-/// smoke that can't open a browser. Compiled out of release builds (a password
-/// sign-in must not ship), together with its `sign_in_password` call.
+/// Boot-time auto-signin path (dev/test). Starts the orchestrator without a
+/// browser on a pre-acquired access token (`NODESPACED_SYNC_ACCESS_TOKEN`, minted
+/// by the admin magic-link script against the NON-production Supabase project).
+/// Used by the two-daemon smokes that can't open a browser. There is no password
+/// grant. Compiled out of release builds together with the flag and the variable.
 #[cfg(debug_assertions)]
 pub struct AutoSignin {
     pub config: SyncConfig,
@@ -2287,41 +2284,24 @@ impl AutoSignin {
     pub async fn run(self) -> anyhow::Result<()> {
         let _ = self.status_tx.send(SyncStatusEvent {
             state: PbState::Authenticating as i32,
-            detail: "auto-signin: supabase password grant".into(),
+            detail: "auto-signin: injected access token".into(),
             ..Default::default()
         });
 
-        // Two ways to obtain the JWT: a pre-injected access token (headless
-        // harness / demo — no password needed) or the password grant.
-        let (access_token, refresh_token, expires_in) = if !self.config.access_token.is_empty() {
-            (self.config.access_token.clone(), None, 3600)
-        } else {
-            let session = sign_in_password(
-                &self.config.base_url,
-                &self.config.anon_key,
-                &self.config.email,
-                &self.config.password,
-            )
-            .await
-            .context("auto-signin: supabase password grant")?;
-            let exp = session.expires_in.unwrap_or(3600);
-            (session.access_token, session.refresh_token, exp)
-        };
-
-        // No Worker here, but the session is still kept alive: the in-session
-        // refresh loop refreshes this password-grant session directly against
-        // Supabase Auth (GoTrue) using its rotating refresh token, so it survives
-        // past the ~60-min access-token lifetime instead of wedging on 401s. A
-        // pre-injected access token (headless harness) carries no refresh token, so
-        // it rides out its lifetime and then escalates to ReauthRequired — a restart
-        // re-runs this boot path.
-        let expires_in = expires_in.max(60);
+        let access_token = self.config.access_token.clone();
+        anyhow::ensure!(
+            !access_token.is_empty(),
+            "auto-signin: NODESPACED_SYNC_ACCESS_TOKEN is not set (there is no password sign-in)"
+        );
+        // An injected access token carries no refresh token, so it rides out its
+        // lifetime and then escalates to ReauthRequired; a restart re-runs this
+        // boot path.
         self.handles
             .token_store
             .set(TokenEntry {
                 access_token,
-                refresh_token,
-                expires_at: Utc::now() + ChronoDuration::seconds(expires_in),
+                refresh_token: None,
+                expires_at: Utc::now() + ChronoDuration::seconds(3600),
             })
             .await;
         let _ = self.handles.auth_state_tx.send(AuthState::Authenticated);
@@ -4887,9 +4867,7 @@ mod tests {
             secrets: Arc::new(crate::auth::keychain::InMemoryStoreFactory::default()),
             token_store: TokenStore::new(),
             auth_state_tx,
-            last_worker_url: Arc::new(Mutex::new(None)),
-            supabase_base_url: String::new(),
-            supabase_anon_key: String::new(),
+            worker_url: None,
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             sync_state: Arc::new(Mutex::new(sync_state)),
             schema: "tenant_test".to_string(),
@@ -4962,38 +4940,42 @@ mod tests {
         assert!(res.is_ok(), "should return promptly when logged out");
     }
 
-    /// The `--auto-signin` fix: with no Worker URL but a Supabase project URL
-    /// present, the handle selects the GoTrue refresh backend and returns `Some`
-    /// (so the in-session loop refreshes the password-grant session) rather than
-    /// `None` (which made it give up and let the token expire). A token comfortably
-    /// before expiry exercises backend SELECTION with no network round-trip.
+    /// The only refresh backend is the Worker at the configured host: a due
+    /// token is redeemed with the refresh grant at `POST {worker_url}/token`, and
+    /// the rotated refresh token lands in the store.
     #[tokio::test]
-    async fn refresh_if_due_selects_supabase_backend_for_auto_signin() {
+    async fn refresh_if_due_redeems_the_grant_at_the_configured_worker() {
+        let worker = crate::auth::fake_worker::FakeWorker::start().await;
         let (mut handles, _dir) = test_handles();
-        handles.supabase_base_url = "https://project.supabase.co".into();
-        handles.supabase_anon_key = "anon-key".into();
+        handles.worker_url = Some(worker.url.clone());
         handles
             .token_store
             .set(TokenEntry {
                 access_token: "jwt".into(),
                 refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
+                expires_at: Utc::now() + ChronoDuration::seconds(30),
             })
             .await;
 
         let outcome = handles.refresh_if_due().await;
         assert!(
-            matches!(outcome, Some(Ok(RefreshOutcome::Skipped))),
-            "auto-signin selects the Supabase backend and skips a still-fresh token, got {outcome:?}"
+            matches!(outcome, Some(Ok(RefreshOutcome::Refreshed))),
+            "got {outcome:?}"
         );
+        let reqs = worker.token_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["grant_type"], "refresh_token");
+        assert_eq!(reqs[0]["refresh_token"], "rt");
+        let cur = handles.token_store.current().await.unwrap();
+        assert_eq!(cur.refresh_token.as_deref(), Some("refreshed-rt"));
     }
 
-    /// With neither a Worker URL nor a Supabase project URL there is genuinely
+    /// With no Worker host configured there is genuinely
     /// nothing to refresh against, so the handle returns `None` and the in-session
     /// loop logs + stops rather than spinning.
     #[tokio::test]
     async fn refresh_if_due_none_when_no_backend_configured() {
-        let (handles, _dir) = test_handles(); // both worker + supabase creds empty
+        let (handles, _dir) = test_handles(); // no Worker host
         handles
             .token_store
             .set(TokenEntry {
@@ -5004,7 +4986,7 @@ mod tests {
             .await;
         assert!(
             handles.refresh_if_due().await.is_none(),
-            "no Worker and no Supabase endpoint ⇒ no refresh backend"
+            "no Worker host ⇒ no refresh backend"
         );
     }
 
@@ -5055,7 +5037,7 @@ mod tests {
 
     /// S3: resuming a persisted session loads the saved refresh token into the
     /// bus as an already-expired entry (so the proactive refresh fires at once and
-    /// mints a fresh JWT) and records the worker URL — the contract the no-UI
+    /// mints a fresh JWT) — the contract the no-UI
     /// auto-auth launch depends on.
     #[tokio::test]
     async fn seed_resumed_session_loads_refresh_token_into_bus() {
@@ -5065,7 +5047,6 @@ mod tests {
             &handles,
             crate::auth::session::PersistedSession {
                 refresh_token: "rt-resume".into(),
-                worker_url: "https://pro.nodespace.ai".into(),
             },
         )
         .await;
@@ -5079,11 +5060,6 @@ mod tests {
         assert!(
             entry.expires_at <= Utc::now() && entry.expires_at >= before,
             "seeded already-expired so the first refresh tick fires immediately"
-        );
-        assert_eq!(
-            handles.last_worker_url.lock().await.as_deref(),
-            Some("https://pro.nodespace.ai"),
-            "worker URL recorded for the refresh grant"
         );
     }
 

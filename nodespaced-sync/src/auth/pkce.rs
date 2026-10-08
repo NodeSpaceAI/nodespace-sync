@@ -1,7 +1,11 @@
-//! OAuth PKCE client — a from-scratch RFC 7636 S256 implementation:
-//! it generates the code verifier/challenge, runs a localhost callback
-//! listener for the redirect, and performs the `/token` exchange. The
-//! trigger surface is the `InitiateOAuth` gRPC handler.
+//! Worker PKCE sign-in — a from-scratch RFC 7636 S256 implementation and the
+//! daemon's ONLY sign-in path (ADR-096 §3/§4). The daemon generates the code
+//! verifier, challenge and state, binds an ephemeral loopback port on
+//! `127.0.0.1`, opens the browser on the Worker's `/authorize` page, accepts
+//! exactly one `GET /cb?code=&state=` whose state matches, and exchanges the code
+//! at the Worker's `POST /token`. The `/token` response names the workspace the
+//! code is bound to; the caller binds that workspace and no other. The trigger
+//! surface is the `InitiateOAuth` gRPC handler.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -49,65 +53,67 @@ fn announce_manual_signin_url(authorize: &str, open_err: &dyn std::fmt::Display)
     }
 }
 
+/// A Worker sign-in attempt. `worker_url` is the Worker's base URL, derived by
+/// the daemon from `NODESPACED_SYNC_HOST` (never from a request field).
 pub struct Pkce {
     pub worker_url: String,
     pub user_hint: String,
     pub timeout: Duration,
-    /// Social OAuth provider to sign in with (e.g. `"google"`). Empty =
-    /// the Worker-brokered email/password flow (the default).
-    pub provider: String,
-    /// Supabase project URL. Used only by the direct-provider flow
-    /// (`provider` non-empty) to reach GoTrue's `/authorize` + `/token`.
-    pub supabase_url: String,
-    /// Supabase anon/publishable key — the `apikey` GoTrue's
-    /// `grant_type=pkce` token exchange requires.
-    pub anon_key: String,
 }
 
 #[derive(Debug)]
 pub struct PkceOutcome {
     pub jwt: String,
-    /// Refresh token if the Worker `/token` response carried one.
-    /// Today's happy-path Worker omits this — the refresh primitive
-    /// in [`super::refresh`] surfaces `ReauthRequired` when refresh
-    /// is needed and the token is absent. Becomes functional the
-    /// moment the Worker grows the grant.
+    /// Refresh token from the Worker `/token` response (the Supabase session's).
     pub refresh_token: Option<String>,
     /// Seconds until the access token expires. Absent on Workers
     /// that don't surface it — callers fall back to a conservative
     /// default when computing `expires_at`.
     pub expires_in: Option<i64>,
+    /// The workspace (tenant schema) the single-use code was bound to in the
+    /// browser. The daemon binds exactly this workspace.
+    pub workspace: String,
 }
 
-/// Social providers the daemon will drive through GoTrue. An empty
-/// `provider` is the default Worker email/password flow; any other
-/// non-empty value is rejected rather than round-tripped into the
-/// browser, so a bad gRPC value can't reach GoTrue's `/authorize`.
-const SUPPORTED_PROVIDERS: [&str; 1] = ["google"];
+/// Whether `schema` is a plausible workspace schema name: `tenant_` followed by
+/// lowercase letters, digits or underscores, at most 63 bytes (Postgres'
+/// identifier limit). The name becomes a keychain service (`nodespace.<schema>`)
+/// and a PostgREST profile header, so a response naming anything else is refused
+/// rather than trusted.
+pub fn is_valid_tenant_schema(schema: &str) -> bool {
+    schema.len() <= 63
+        && schema
+            .strip_prefix("tenant_")
+            .is_some_and(|rest| !rest.is_empty())
+        && schema
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
 
 impl Pkce {
+    /// Run the flow, opening the system browser (or, when it cannot be opened,
+    /// announcing the URL for a developer in a terminal).
     pub async fn run(&self) -> Result<PkceOutcome> {
-        if self.provider.is_empty() {
-            self.run_worker().await
-        } else if SUPPORTED_PROVIDERS.contains(&self.provider.as_str()) {
-            self.run_provider().await
-        } else {
-            bail!("unsupported OAuth provider: {:?}", self.provider)
-        }
+        self.run_with(|authorize| {
+            if let Err(e) = webbrowser_open(authorize) {
+                announce_manual_signin_url(authorize, &e);
+            }
+            Ok(())
+        })
+        .await
     }
 
-    /// Worker-brokered email/password PKCE flow (the default). The Worker
-    /// renders the login form, brokers the Supabase password grant, and
-    /// hands an authorization code back to our loopback.
-    async fn run_worker(&self) -> Result<PkceOutcome> {
+    /// The flow with an injectable "open the browser" step, so a test can play the
+    /// Worker's sign-in pages against the real loopback listener.
+    pub(crate) async fn run_with<F>(&self, open: F) -> Result<PkceOutcome>
+    where
+        F: FnOnce(&str) -> Result<()>,
+    {
         let verifier = generate_verifier();
         let challenge = challenge_from_verifier(&verifier);
         let state = random_b64(16);
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("bind localhost callback listener")?;
-        let port = listener.local_addr()?.port();
+        let (listener, port) = bind_callback_listener().await?;
         let redirect_uri = format!("http://127.0.0.1:{port}/cb");
 
         let authorize = build_authorize_url(
@@ -118,138 +124,36 @@ impl Pkce {
             &self.user_hint,
         )?;
         tracing::info!(url = %redacted_authorize_url(&authorize), "PKCE: opening browser");
-        if let Err(e) = webbrowser_open(&authorize) {
-            announce_manual_signin_url(&authorize, &e);
-        }
+        open(&authorize)?;
 
-        let (code, returned_state) = tokio::time::timeout(self.timeout, accept_callback(&listener))
+        let code = tokio::time::timeout(self.timeout, accept_callback(&listener, &state))
             .await
             .map_err(|_| anyhow!("PKCE callback timed out"))??;
-        if returned_state != state {
-            bail!("PKCE state mismatch");
-        }
 
         let resp = exchange_code(&self.worker_url, &code, &verifier, &redirect_uri).await?;
+        let workspace = resp
+            .workspace
+            .filter(|w| is_valid_tenant_schema(w))
+            .ok_or_else(|| anyhow!("/token response does not name a valid workspace"))?;
         Ok(PkceOutcome {
             jwt: resp.access_token,
             refresh_token: resp.refresh_token,
             expires_in: resp.expires_in,
-        })
-    }
-
-    /// Direct Supabase GoTrue social-provider OAuth (PKCE). GoTrue holds
-    /// our `code_challenge` server-side, drives the provider (Google)
-    /// round-trip, and redirects an authorization code back to our
-    /// loopback; we exchange it via `grant_type=pkce` — which, unlike the
-    /// Worker's password grant, returns a real refresh token.
-    ///
-    /// GoTrue only redirects to a `redirect_to` in the project's
-    /// `uri_allow_list`, so the callback listener uses a fixed registered
-    /// port rather than the Worker flow's ephemeral one.
-    async fn run_provider(&self) -> Result<PkceOutcome> {
-        let verifier = generate_verifier();
-        let challenge = challenge_from_verifier(&verifier);
-
-        let (listener, port) = bind_provider_callback().await?;
-        let redirect_uri = format!("http://127.0.0.1:{port}/cb");
-
-        let authorize = build_provider_authorize_url(
-            &self.supabase_url,
-            &self.provider,
-            &challenge,
-            &redirect_uri,
-        )?;
-        tracing::info!(url = %redacted_authorize_url(&authorize), provider = %self.provider, "PKCE(provider): opening browser");
-        if let Err(e) = webbrowser_open(&authorize) {
-            announce_manual_signin_url(&authorize, &e);
-        }
-
-        // GoTrue's PKCE redirect carries only `?code=` (no round-tripped
-        // `state`), so — unlike the Worker flow — there's no state to
-        // verify; the single-shot loopback listener plus PKCE bind the
-        // exchange.
-        let code = tokio::time::timeout(self.timeout, accept_callback_code(&listener))
-            .await
-            .map_err(|_| anyhow!("PKCE callback timed out"))??;
-
-        let resp = exchange_pkce_code(&self.supabase_url, &self.anon_key, &code, &verifier).await?;
-        Ok(PkceOutcome {
-            jwt: resp.access_token,
-            refresh_token: resp.refresh_token,
-            expires_in: resp.expires_in,
+            workspace,
         })
     }
 }
 
-/// Loopback ports registered in the project's `uri_allow_list` for the
-/// direct-provider callback. GoTrue refuses to redirect to an
-/// unregistered `redirect_to`, so we can't use an ephemeral port here —
-/// try this fixed set in order and take the first free one.
-const PROVIDER_CALLBACK_PORTS: [u16; 3] = [47100, 47101, 47102];
-
-async fn bind_provider_callback() -> Result<(TcpListener, u16)> {
-    for port in PROVIDER_CALLBACK_PORTS {
-        match TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(listener) => return Ok((listener, port)),
-            Err(e) => {
-                tracing::debug!(port, error = %e, "provider callback port busy, trying next")
-            }
-        }
-    }
-    bail!(
-        "no free loopback callback port in {PROVIDER_CALLBACK_PORTS:?} — \
-         close another in-progress sign-in and retry"
-    )
-}
-
-fn build_provider_authorize_url(
-    supabase_url: &str,
-    provider: &str,
-    challenge: &str,
-    redirect_uri: &str,
-) -> Result<String> {
-    let mut url = url::Url::parse(supabase_url).context("parse supabase_url")?;
-    url.path_segments_mut()
-        .map_err(|_| anyhow!("supabase_url cannot be base"))?
-        .extend(["auth", "v1", "authorize"]);
-    url.query_pairs_mut()
-        .append_pair("provider", provider)
-        .append_pair("redirect_to", redirect_uri)
-        .append_pair("code_challenge", challenge)
-        .append_pair("code_challenge_method", "s256");
-    Ok(url.to_string())
-}
-
-async fn exchange_pkce_code(
-    supabase_url: &str,
-    anon_key: &str,
-    code: &str,
-    verifier: &str,
-) -> Result<TokenResponse> {
-    let url = format!(
-        "{}/auth/v1/token?grant_type=pkce",
-        supabase_url.trim_end_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
-    let resp = client
-        .post(&url)
-        .header("apikey", anon_key)
-        .header("Authorization", format!("Bearer {anon_key}"))
-        .json(&serde_json::json!({
-            "auth_code": code,
-            "code_verifier": verifier,
-        }))
-        .send()
+/// Bind the callback listener: an ephemeral port on `127.0.0.1` only — never a
+/// fixed port (a fixed set cannot carry concurrent attempts and is guessable by
+/// a page probing for it), never a wildcard address (the callback carries a
+/// single-use code).
+async fn bind_callback_listener() -> Result<(TcpListener, u16)> {
+    let listener = TcpListener::bind("127.0.0.1:0")
         .await
-        .context("POST /auth/v1/token?grant_type=pkce")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        bail!("GoTrue /token (pkce) returned {status}: {body}");
-    }
-    resp.json().await.context("decode GoTrue /token response")
+        .context("bind localhost callback listener")?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
 }
 
 fn build_authorize_url(
@@ -263,13 +167,17 @@ fn build_authorize_url(
     url.path_segments_mut()
         .map_err(|_| anyhow!("worker_url cannot be base"))?
         .push("authorize");
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("code_challenge", challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("state", state)
-        .append_pair("redirect_uri", redirect_uri)
-        .append_pair("user_hint", user_hint);
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("response_type", "code")
+            .append_pair("code_challenge", challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", state)
+            .append_pair("redirect_uri", redirect_uri);
+        if !user_hint.is_empty() {
+            q.append_pair("user_hint", user_hint);
+        }
+    }
     Ok(url.to_string())
 }
 
@@ -285,16 +193,16 @@ where
     write.flush().await
 }
 
-/// Wait for the genuine OAuth redirect on the loopback listener and
-/// return its parsed URL. Only a `GET /cb…` request that actually
-/// carries a `code` or `error` param is treated as the callback; any
-/// other request — a stray localhost probe, a malicious page's `fetch`
-/// to the published fixed port, a favicon poll — is answered `404` and
-/// the listener keeps accepting. Without this loop the one-shot
-/// `accept()` could be consumed by such a request, connection-refusing
-/// the real callback (a sign-in DoS/race; PKCE still guards the
-/// exchange, so it's not account compromise).
-async fn read_callback_request(listener: &TcpListener) -> Result<url::Url> {
+/// Wait for the genuine redirect on the loopback listener and return its code.
+///
+/// Only a `GET /cb` (the path exactly, nothing longer) that carries the `state`
+/// this attempt sent is the callback. Everything else — a stray localhost probe,
+/// a malicious page's `fetch`, a favicon poll, a `/cbx` lookalike, a callback
+/// whose state does not match — is answered (`404` / `400`) and the listener
+/// keeps accepting, so such a request can neither consume the one-shot callback
+/// (a sign-in DoS) nor inject a code from another attempt (login CSRF). A
+/// callback that carries the right state and an `error` ends the attempt.
+async fn accept_callback(listener: &TcpListener, expected_state: &str) -> Result<String> {
     loop {
         let (stream, _peer) = listener.accept().await.context("accept callback")?;
         let (read, mut write) = stream.into_split();
@@ -319,69 +227,47 @@ async fn read_callback_request(listener: &TcpListener) -> Result<url::Url> {
         let method = parts.next().unwrap_or_default();
         let target = parts.next().unwrap_or_default();
 
-        // Reject anything that isn't a GET to our callback path outright.
-        if method != "GET" || !target.starts_with("/cb") {
-            let _ = write_http_response(&mut write, "404 Not Found", "Not found.").await;
-            continue;
-        }
-
         let url = match url::Url::parse(&format!("http://127.0.0.1{target}")) {
-            Ok(u) => u,
-            Err(_) => {
-                let _ = write_http_response(&mut write, "400 Bad Request", "Bad request.").await;
+            Ok(u) if method == "GET" && u.path() == "/cb" => u,
+            _ => {
+                let _ = write_http_response(&mut write, "404 Not Found", "Not found.").await;
                 continue;
             }
         };
-        // A /cb request with neither code nor error is a probe, not the
-        // OAuth redirect — answer it and keep listening rather than
-        // burning the callback.
-        let has_signal = url.query_pairs().any(|(k, _)| k == "code" || k == "error");
-        if !has_signal {
+
+        let mut code = None;
+        let mut state = None;
+        let mut error = None;
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "code" => code = Some(v.into_owned()),
+                "state" => state = Some(v.into_owned()),
+                "error" => error = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        // A `/cb` request with neither code nor error is a probe, not the redirect.
+        if code.is_none() && error.is_none() {
             let _ = write_http_response(&mut write, "404 Not Found", "Not found.").await;
             continue;
         }
-
+        if state.as_deref() != Some(expected_state) {
+            tracing::warn!("PKCE: ignoring a callback whose state does not match this attempt");
+            let _ = write_http_response(&mut write, "400 Bad Request", "State mismatch.").await;
+            continue;
+        }
+        if let Some(e) = error {
+            let _ = write_http_response(&mut write, "400 Bad Request", "Sign-in failed.").await;
+            bail!("authorize error: {e}");
+        }
         let _ = write_http_response(
             &mut write,
             "200 OK",
             "<html><body><h2>Signed in.</h2><p>You can close this window.</p></body></html>",
         )
         .await;
-        return Ok(url);
+        return code.ok_or_else(|| anyhow!("callback missing code"));
     }
-}
-
-/// Worker flow: expects the `?code=&state=` pair it minted.
-async fn accept_callback(listener: &TcpListener) -> Result<(String, String)> {
-    let parsed = read_callback_request(listener).await?;
-    let mut code = None;
-    let mut state = None;
-    for (k, v) in parsed.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "state" => state = Some(v.into_owned()),
-            "error" => bail!("authorize error: {v}"),
-            _ => {}
-        }
-    }
-    Ok((
-        code.ok_or_else(|| anyhow!("callback missing code"))?,
-        state.ok_or_else(|| anyhow!("callback missing state"))?,
-    ))
-}
-
-/// Direct-provider flow: GoTrue's PKCE redirect carries `?code=` only.
-async fn accept_callback_code(listener: &TcpListener) -> Result<String> {
-    let parsed = read_callback_request(listener).await?;
-    let mut code = None;
-    for (k, v) in parsed.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "error" | "error_description" => bail!("provider authorize error: {v}"),
-            _ => {}
-        }
-    }
-    code.ok_or_else(|| anyhow!("callback missing code"))
 }
 
 #[derive(Deserialize)]
@@ -391,6 +277,9 @@ struct TokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+    /// The workspace (tenant schema) the exchanged code was bound to.
+    #[serde(default, alias = "tenant_schema")]
+    workspace: Option<String>,
 }
 
 async fn exchange_code(
@@ -428,7 +317,7 @@ fn generate_verifier() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn challenge_from_verifier(verifier: &str) -> String {
+pub(crate) fn challenge_from_verifier(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
@@ -454,6 +343,9 @@ fn webbrowser_open(url: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    use crate::auth::fake_worker::{browser_redirect, parse_authorize, FakeWorker};
+    use std::sync::{Arc, Mutex};
+
     #[test]
     fn pkce_rfc7636_vector() {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -463,10 +355,10 @@ mod tests {
 
     #[test]
     fn redacted_authorize_url_drops_query_pii() {
-        let full = "https://abc.supabase.co/auth/v1/authorize?\
-             provider=email&user_hint=alice%40example.com&code_challenge=abc&state=nonce";
+        let full = "https://sync.nodespace.ai/authorize?\
+             user_hint=alice%40example.com&code_challenge=abc&state=nonce";
         let redacted = redacted_authorize_url(full);
-        assert_eq!(redacted, "https://abc.supabase.co/auth/v1/authorize");
+        assert_eq!(redacted, "https://sync.nodespace.ai/authorize");
         assert!(!redacted.contains("user_hint"));
         assert!(!redacted.contains("example.com"));
         assert!(!redacted.contains("code_challenge"));
@@ -476,59 +368,265 @@ mod tests {
     }
 
     #[test]
-    fn provider_authorize_url_targets_gotrue_with_pkce() {
-        let url = build_provider_authorize_url(
-            "https://abc.supabase.co",
-            "google",
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-            "http://127.0.0.1:47100/cb",
-        )
-        .expect("builds");
-        let parsed = url::Url::parse(&url).unwrap();
-        assert_eq!(parsed.path(), "/auth/v1/authorize");
-        let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
-        assert_eq!(q.get("provider").map(String::as_str), Some("google"));
-        assert_eq!(
-            q.get("redirect_to").map(String::as_str),
-            Some("http://127.0.0.1:47100/cb")
-        );
-        assert_eq!(
-            q.get("code_challenge").map(String::as_str),
-            Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
-        );
-        // GoTrue expects the lowercase method token.
-        assert_eq!(
-            q.get("code_challenge_method").map(String::as_str),
-            Some("s256")
-        );
+    fn tenant_schema_names_are_validated() {
+        for ok in ["tenant_acme", "tenant_public", "tenant_a1_b2"] {
+            assert!(is_valid_tenant_schema(ok), "{ok} should be valid");
+        }
+        let too_long = format!("tenant_{}", "a".repeat(60));
+        for bad in [
+            "",
+            "tenant_",
+            "public",
+            "Tenant_acme",
+            "tenant_ACME",
+            "tenant_a-b",
+            "tenant_a.b",
+            "tenant_a b",
+            "../tenant_a",
+            "tenant_a/../b",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_tenant_schema(bad), "{bad:?} should be refused");
+        }
     }
 
     #[test]
-    fn provider_callback_ports_are_registered_in_allow_list() {
-        // These must stay in lockstep with the project's uri_allow_list
-        // (`http://127.0.0.1:{47100,47101,47102}/cb`) — GoTrue drops any
-        // redirect_to that isn't allow-listed.
-        assert_eq!(PROVIDER_CALLBACK_PORTS, [47100, 47101, 47102]);
+    fn authorize_url_carries_s256_state_and_loopback_redirect() {
+        let url = build_authorize_url(
+            "https://sync.nodespace.ai",
+            "CH",
+            "ST",
+            "http://127.0.0.1:5555/cb",
+            "",
+        )
+        .unwrap();
+        let a = parse_authorize(&url);
+        assert_eq!(a.path, "/authorize");
+        assert_eq!(a.challenge_method, "S256");
+        assert_eq!(a.challenge, "CH");
+        assert_eq!(a.state, "ST");
+        assert_eq!(a.redirect_uri, "http://127.0.0.1:5555/cb");
+        assert!(!url.contains("user_hint"), "an empty hint is omitted");
+        let hinted = build_authorize_url("https://sync.nodespace.ai", "C", "S", "r", "me").unwrap();
+        assert!(hinted.contains("user_hint=me"));
+    }
+
+    fn pkce_for(worker: &FakeWorker, timeout: Duration) -> Pkce {
+        Pkce {
+            worker_url: worker.url.clone(),
+            user_hint: String::new(),
+            timeout,
+        }
+    }
+
+    /// What the test "browser" does with the Worker's authorize URL.
+    #[derive(Clone, Copy)]
+    enum Browser {
+        /// Redirect back with the code bound to `workspace` and the right state.
+        Honest(&'static str),
+        /// Redirect with a valid code but a state the daemon never sent.
+        WrongState(&'static str),
+        /// A valid code, bound to a different challenge than the daemon's.
+        CodeForAnotherChallenge(&'static str),
+    }
+
+    /// Run a whole sign-in against the fake Worker; returns the outcome plus the
+    /// authorize parameters the daemon produced.
+    async fn sign_in(
+        worker: &Arc<FakeWorker>,
+        browser: Browser,
+        timeout: Duration,
+    ) -> (
+        Result<PkceOutcome>,
+        Arc<Mutex<Option<super::super::fake_worker::Authorize>>>,
+    ) {
+        let seen = Arc::new(Mutex::new(None));
+        let seen_for_browser = seen.clone();
+        let w = worker.clone();
+        let result = pkce_for(worker, timeout)
+            .run_with(move |url| {
+                let a = parse_authorize(url);
+                let (code, state) = match browser {
+                    Browser::Honest(ws) => (w.issue_code(&a.challenge, ws), a.state.clone()),
+                    Browser::WrongState(ws) => (w.issue_code(&a.challenge, ws), "forged".into()),
+                    Browser::CodeForAnotherChallenge(ws) => {
+                        (w.issue_code("some-other-challenge", ws), a.state.clone())
+                    }
+                };
+                let redirect = a.redirect_uri.clone();
+                *seen_for_browser.lock().unwrap() = Some(a);
+                tokio::spawn(async move {
+                    browser_redirect(&redirect, &format!("code={code}&state={state}")).await;
+                });
+                Ok(())
+            })
+            .await;
+        (result, seen)
     }
 
     #[tokio::test]
-    async fn run_rejects_unsupported_provider_without_touching_network() {
-        // A non-empty, unknown provider must be rejected before any
-        // browser/network round-trip (the `else` bail in `run`).
-        let pkce = Pkce {
-            worker_url: "http://example.invalid".into(),
-            user_hint: String::new(),
-            timeout: Duration::from_secs(1),
-            provider: "facebook".into(),
-            supabase_url: "https://x.supabase.co".into(),
-            anon_key: "anon".into(),
-        };
-        let err = pkce.run().await.expect_err("unknown provider rejected");
-        assert!(format!("{err}").contains("unsupported OAuth provider"));
+    async fn sign_in_binds_exactly_the_workspace_the_code_names() {
+        let worker = Arc::new(FakeWorker::start().await);
+        let (out, seen) = sign_in(
+            &worker,
+            Browser::Honest("tenant_acme"),
+            Duration::from_secs(10),
+        )
+        .await;
+        let out = out.expect("sign-in succeeds");
+        assert_eq!(out.workspace, "tenant_acme");
+        assert_eq!(out.jwt, "access-1");
+        assert_eq!(out.refresh_token.as_deref(), Some("refresh-1"));
+
+        // The daemon redeemed the code with the verifier behind the challenge it sent.
+        let a = seen.lock().unwrap().take().expect("authorize url seen");
+        assert_eq!(a.path, "/authorize");
+        assert_eq!(a.challenge_method, "S256");
+        let reqs = worker.token_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["grant_type"], "authorization_code");
+        let verifier = reqs[0]["code_verifier"].as_str().unwrap();
+        assert_eq!(challenge_from_verifier(verifier), a.challenge);
+    }
+
+    #[tokio::test]
+    async fn state_mismatch_is_rejected_and_nothing_is_exchanged() {
+        let worker = Arc::new(FakeWorker::start().await);
+        let (out, _) = sign_in(
+            &worker,
+            Browser::WrongState("tenant_acme"),
+            Duration::from_millis(800),
+        )
+        .await;
+        let err = out.expect_err("a callback with a foreign state never completes the attempt");
+        assert!(format!("{err}").contains("timed out"), "got: {err}");
+        assert!(
+            worker.token_requests().is_empty(),
+            "a rejected callback must not reach /token"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_state_cannot_burn_the_real_callback() {
+        let worker = Arc::new(FakeWorker::start().await);
+        let w = worker.clone();
+        let out = pkce_for(&worker, Duration::from_secs(10))
+            .run_with(move |url| {
+                let a = parse_authorize(url);
+                let real = w.issue_code(&a.challenge, "tenant_acme");
+                let attacker = w.issue_code(&a.challenge, "tenant_evil");
+                tokio::spawn(async move {
+                    let bad =
+                        browser_redirect(&a.redirect_uri, &format!("code={attacker}&state=forged"))
+                            .await;
+                    assert_eq!(bad, 400);
+                    browser_redirect(&a.redirect_uri, &format!("code={real}&state={}", a.state))
+                        .await;
+                });
+                Ok(())
+            })
+            .await
+            .expect("the genuine callback still wins");
+        assert_eq!(out.workspace, "tenant_acme");
+        assert_eq!(
+            worker.token_requests().len(),
+            1,
+            "only the genuine code was exchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_path_is_exactly_cb() {
+        let worker = Arc::new(FakeWorker::start().await);
+        let w = worker.clone();
+        let out = pkce_for(&worker, Duration::from_secs(10))
+            .run_with(move |url| {
+                let a = parse_authorize(url);
+                let code = w.issue_code(&a.challenge, "tenant_acme");
+                let base = a.redirect_uri.trim_end_matches("/cb").to_string();
+                tokio::spawn(async move {
+                    let q = format!("code={code}&state={}", a.state);
+                    for wrong in ["/cbx", "/cb/extra", "/", "/callback", "/CB"] {
+                        let s = browser_redirect(&format!("{base}{wrong}"), &q).await;
+                        assert_eq!(s, 404, "{wrong} must not be a callback");
+                    }
+                    browser_redirect(&a.redirect_uri, &q).await;
+                });
+                Ok(())
+            })
+            .await
+            .expect("only /cb completes the attempt");
+        assert_eq!(out.workspace, "tenant_acme");
+        assert_eq!(worker.token_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn callback_listener_binds_loopback_on_an_ephemeral_port() {
+        let (listener, port) = bind_callback_listener().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(addr.ip().is_loopback(), "bound to {addr}, not loopback");
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        assert_ne!(port, 0);
+        assert!(
+            !(47100..=47102).contains(&port),
+            "the retired fixed provider ports must not be used"
+        );
+        // Concurrent attempts never collide: ports are chosen by the OS.
+        let mut ports = std::collections::HashSet::new();
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let (l, p) = bind_callback_listener().await.unwrap();
+            assert!(ports.insert(p));
+            held.push(l);
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_uri_sent_to_the_worker_is_the_loopback_cb_address() {
+        let worker = Arc::new(FakeWorker::start().await);
+        let (out, seen) = sign_in(
+            &worker,
+            Browser::Honest("tenant_acme"),
+            Duration::from_secs(10),
+        )
+        .await;
+        out.expect("ok");
+        let a = seen.lock().unwrap().take().unwrap();
+        let u = url::Url::parse(&a.redirect_uri).unwrap();
+        assert_eq!(u.scheme(), "http");
+        assert_eq!(u.host_str(), Some("127.0.0.1"));
+        assert_eq!(u.path(), "/cb");
+        assert!(u.query().is_none() && u.fragment().is_none());
+        assert!(!(47100..=47102).contains(&u.port().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_code_bound_to_another_challenge_yields_no_session() {
+        let worker = Arc::new(FakeWorker::start().await);
+        let (out, _) = sign_in(
+            &worker,
+            Browser::CodeForAnotherChallenge("tenant_acme"),
+            Duration::from_secs(10),
+        )
+        .await;
+        let err = out.expect_err("PKCE mismatch is refused by the Worker");
+        assert!(format!("{err}").contains("400"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_token_response_without_a_valid_workspace_is_refused() {
+        for bad in ["", "public", "tenant_", "Tenant_X", "tenant_a;drop", "../x"] {
+            let worker = Arc::new(FakeWorker::start().await);
+            let (out, _) = sign_in(&worker, Browser::Honest(bad), Duration::from_secs(10)).await;
+            let err = out.expect_err(&format!("workspace {bad:?} must be refused"));
+            assert!(
+                format!("{err}").contains("valid workspace"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     // ── loopback callback listener ──────────────────────────────────
-    // `AsyncWriteExt` + `TcpListener` come in via `use super::*`.
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpStream;
 
@@ -544,21 +642,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_callback_code_parses_code_only() {
+    async fn accept_callback_bails_on_an_authentic_provider_error() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move { send_get(addr, "/cb?code=abc123").await });
-        let code = accept_callback_code(&listener).await.expect("code parsed");
-        assert_eq!(code, "abc123");
-        client.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn accept_callback_code_bails_on_provider_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = tokio::spawn(async move { send_get(addr, "/cb?error=access_denied").await });
-        let err = accept_callback_code(&listener)
+        let client =
+            tokio::spawn(async move { send_get(addr, "/cb?error=access_denied&state=S").await });
+        let err = accept_callback(&listener, "S")
             .await
             .expect_err("error path bails");
         assert!(format!("{err}").contains("access_denied"));
@@ -566,22 +655,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_error_callback_with_a_foreign_state_does_not_end_the_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            send_get(addr, "/cb?error=access_denied&state=forged").await;
+            send_get(addr, "/cb?code=real&state=S").await;
+        });
+        assert_eq!(accept_callback(&listener, "S").await.unwrap(), "real");
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn callback_listener_survives_stray_probes() {
-        // The security fix: a wrong-path request, a wrong-method request,
-        // and a bare `/cb` probe (a malicious page's fetch to the fixed
-        // port) must NOT consume the one-shot callback — the genuine
-        // `?code=` redirect that follows still wins.
+        // A wrong-path request, a wrong-method request, and a bare `/cb` probe
+        // must NOT consume the one-shot callback — the genuine redirect still wins.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = tokio::spawn(async move {
             send_get(addr, "/favicon.ico").await; // wrong path
             send_get(addr, "/cb").await; // /cb but no code|error (probe)
-            send_get(addr, "/cb?code=real").await; // the genuine callback
+            send_get(addr, "/cb?code=real&state=S").await; // the genuine callback
         });
-        let code = accept_callback_code(&listener)
-            .await
-            .expect("real code wins");
-        assert_eq!(code, "real");
+        assert_eq!(accept_callback(&listener, "S").await.unwrap(), "real");
         client.await.unwrap();
     }
 }
