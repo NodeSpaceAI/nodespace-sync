@@ -1,9 +1,9 @@
 -- M6 — end-to-end two-user RBAC lifecycle.
 --
 -- Proves the whole team-membership epic in one non-destructive BEGIN..ROLLBACK:
--- an admin restricts a collection, invites a second user by email, the user
--- auto-redeems → readOnly (reads, can't write) → promoted to modify (can write) →
--- kicked (loses access + write) → and the last admin can't be removed. Mirrors the
+-- an admin restricts a collection, grants an existing workspace member readOnly
+-- directly (reads, can't write) → promoted to modify (can write) → kicked (loses
+-- access + write) → and the last admin can't be removed. Mirrors the
 -- real demo@nodespace.dev (admin) + user@nodespace.dev (member) demo, but with
 -- synthetic uids so it's safe to run against a live tenant repeatedly.
 --
@@ -26,7 +26,7 @@ INSERT INTO nodes (id, node_type, content, properties, version) VALUES
   ('e2e-admin',  'person',     'Demo',       '{}', 1),
   ('e2e-member', 'person',     'User',       '{}', 1);
 -- Content hangs off the collection via has_child (the real containment edge);
--- member_of is the person->collection edge, set later by joining.
+-- member_of is the person->collection edge, set later by the grant.
 INSERT INTO relationships (in_node, out_node, relationship_type) VALUES
   ('e2e-coll', 'e2e-doc', 'has_child');
 INSERT INTO auth_identities (person_node_id, supabase_uid) VALUES
@@ -40,24 +40,22 @@ SELECT set_config('request.jwt.claims',
 UPDATE nodes SET properties = '{"collection":{"restrictedToMembers":true}}' WHERE id = 'e2e-coll';
 RESET role;
 
--- [1/6] Before joining, the member can't reach the restricted content.
+-- [1/6] Before being granted, the member can't reach the restricted content.
 DO $$ BEGIN
   ASSERT NOT user_can_access_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
     'non-member must not access restricted content';
   RAISE NOTICE 'OK [1/6]: non-member blocked from restricted content';
 END $$;
 
--- Admin invites the member by email; the member signs in and auto-redeems.
+-- Admin grants the existing workspace member readOnly directly (sharing is a
+-- grant among people who are already members; there are no invites).
 SET LOCAL role authenticated;
 SELECT set_config('request.jwt.claims',
   '{"sub":"11111111-0000-0000-0000-0000000000a1","role":"authenticated"}', true);
-SELECT create_invite('e2e-coll', 'readOnly', 'user@nodespace.dev');
-SELECT set_config('request.jwt.claims',
-  '{"sub":"22222222-0000-0000-0000-0000000000b2","email":"user@nodespace.dev","role":"authenticated"}', true);
-SELECT redeem_my_invites();
+SELECT set_member('e2e-coll', 'e2e-member', 'readOnly');
 RESET role;
 
--- [2/6] Invited as readOnly: can read, but a REAL write through the RLS policy is
+-- [2/6] Granted readOnly: can read, but a REAL write through the RLS policy is
 -- rejected (drives nodes_update's USING = user_can_write_node, not just the helper).
 DO $$ BEGIN
   ASSERT user_can_access_node('e2e-doc', '22222222-0000-0000-0000-0000000000b2'),
@@ -74,7 +72,7 @@ BEGIN
   UPDATE nodes SET content = 'hacked-by-readonly' WHERE id = 'e2e-doc';
   GET DIAGNOSTICS n = ROW_COUNT;
   ASSERT n = 0, format('readOnly member UPDATE must be RLS-rejected (0 rows), got %s', n);
-  RAISE NOTICE 'OK [2/6]: invited as readOnly — reads; real RLS write rejected (0 rows)';
+  RAISE NOTICE 'OK [2/6]: granted readOnly — reads; real RLS write rejected (0 rows)';
 END $$;
 RESET role;
 
