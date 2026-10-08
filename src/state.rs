@@ -40,6 +40,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -248,6 +249,10 @@ pub struct SyncStateManager {
     edges_dirty: HashSet<String>,
     /// Edge ids removed since the last flush — deleted from the table on `save`.
     edges_removed: HashSet<String>,
+    /// Serialises "write a node's content, then record its sync point" between the
+    /// pull apply and a forced replace-with-cloud: see [`Self::apply_gate`].
+    /// In-memory only.
+    apply_gate: Arc<tokio::sync::Mutex<()>>,
     /// Whether a realtime pull gap is currently open — see [`Self::open_pull_gap`].
     /// While set, `advance_live_cursor` is suppressed.
     pull_gap_open: bool,
@@ -355,6 +360,7 @@ impl SyncStateManager {
             edge_endpoints,
             edges_dirty: HashSet::new(),
             edges_removed: HashSet::new(),
+            apply_gate: Arc::new(tokio::sync::Mutex::new(())),
             pull_gap_open: false,
             pull_gap_generation: 0,
             subscription_covering: false,
@@ -1037,6 +1043,22 @@ impl SyncStateManager {
             entry.last_error = None;
         }
         self.mark_dirty(node_id);
+    }
+
+    /// The gate that makes a local content write and the sync mark that follows it
+    /// one step with respect to the other writer of cloud content. The pull apply
+    /// (live row, or a reconnect page) and the forced replace-with-cloud both hold it
+    /// across "check the sync point, write the node, record the sync point"; without
+    /// it a pull that lands cloud v+1 between the replace's check and its write is
+    /// followed by the forced write of v, and the peer's v+1 is gone locally until the
+    /// node changes again.
+    ///
+    /// Clone it out under the `sync_state` lock, DROP that lock, then lock the gate:
+    /// the order is always gate, then `sync_state`, never the reverse (the apply path
+    /// takes the `sync_state` lock itself for edge endpoints, so holding that lock
+    /// across the gate would deadlock).
+    pub fn apply_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.apply_gate.clone()
     }
 
     /// Mark a node as pending write confirmation.

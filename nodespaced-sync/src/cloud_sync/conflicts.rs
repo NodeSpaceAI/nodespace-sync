@@ -23,6 +23,17 @@ use super::reconnect::{drop_journaled_subtree, JournaledDrop};
 use super::status::detect_terminal_state;
 use super::SyncConfig;
 
+#[cfg(test)]
+type StepHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test seam: runs in `replace_with_cloud` between the sync-point check and the
+    /// forced write, i.e. where a concurrent pull apply would land.
+    static BETWEEN_CHECK_AND_WRITE: StepHook;
+}
+
 /// Replaces or drops local nodes for the conflict handling of one orchestrator
 /// session. `ns` MUST be the `sync-service`-tagged `NodeService` so the writes it
 /// makes are skipped by the push echo gate (otherwise replacing a node would push it
@@ -120,6 +131,13 @@ impl LocalResolver for DaemonLocalResolver {
                 return Ok(false);
             }
             let core = node.to_core_node();
+            // From the floor check to the sync mark this is ONE step against the pull
+            // apply (live row or reconnect page): a pull landing cloud v+1 between the
+            // check and the forced write would otherwise be followed by the forced
+            // write of v, and the peer's v+1 would be gone locally. See
+            // `SyncStateManager::apply_gate` for the lock order.
+            let gate = self.sync_state.lock().await.apply_gate();
+            let _apply_step = gate.lock().await;
             // Floor: if this device has already recorded a sync point at or past this
             // cloud version (the pull applied it, or a newer one, while we were
             // reading), a forced write would regress the row.
@@ -135,6 +153,10 @@ impl LocalResolver for DaemonLocalResolver {
                     "conflict replace: the pull already applied this cloud version"
                 );
                 return Ok(false);
+            }
+            #[cfg(test)]
+            if let Ok(hook) = BETWEEN_CHECK_AND_WRITE.try_with(Arc::clone) {
+                hook().await;
             }
             let outcome =
                 apply_node_upsert_forced(&self.ns, &core.id, &core, core.version, at_version)
@@ -1016,5 +1038,105 @@ mod tests {
             .await
             .unwrap());
         assert!(ns.get_node("2026-10-08").await.unwrap().is_some());
+    }
+
+    /// A pull apply that arrives while a forced replace sits between its sync-point
+    /// check and its write must wait for the replace to finish (check, write and
+    /// mark are one step), and then apply: the newer cloud content survives and the
+    /// sync mark does not regress.
+    #[tokio::test]
+    async fn a_pull_landing_mid_replace_waits_and_the_newer_version_survives() {
+        use super::super::apply::{DaemonApply, EdgeCache};
+        use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let body = r#"[{"id":"00000000-0000-4000-8000-0000000000a1","node_type":"text","content":"cloud v5","properties":{},"version":5,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        local(&ns, ID, "mine").await;
+        let snapshot = ns.get_node(ID).await.unwrap().unwrap().version;
+        let apply = Arc::new(DaemonApply {
+            ns: ns.clone(),
+            sync_state: r.sync_state.clone(),
+            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            order_cache: Arc::new(Mutex::new(EdgeCache::default())),
+            gap_catch_up: Arc::new(tokio::sync::Notify::new()),
+        });
+        let pull_finished = Arc::new(AtomicBool::new(false));
+        let pull_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let blocked = Arc::new(AtomicBool::new(false));
+
+        let hook: StepHook = {
+            let (apply, finished, handle, blocked) = (
+                apply.clone(),
+                pull_finished.clone(),
+                pull_handle.clone(),
+                blocked.clone(),
+            );
+            Arc::new(move || {
+                let (apply, finished, handle, blocked) = (
+                    apply.clone(),
+                    finished.clone(),
+                    handle.clone(),
+                    blocked.clone(),
+                );
+                Box::pin(async move {
+                    let row = RemoteApply::NodeUpsert {
+                        node: Box::new(
+                            serde_json::from_value(serde_json::json!({
+                                "id": ID, "node_type": "text", "content": "cloud v9",
+                                "properties": {}, "version": 9,
+                                "modified_at": "2099-06-01T00:00:00Z",
+                                "sync_seq": 12, "is_deleted": false
+                            }))
+                            .unwrap(),
+                        ),
+                    };
+                    let f = finished.clone();
+                    *handle.lock().unwrap() = Some(tokio::spawn(async move {
+                        apply.apply(row).await.unwrap();
+                        f.store(true, Ordering::SeqCst);
+                    }));
+                    // Give the pull ample time to run: it must be parked on the gate.
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    blocked.store(!finished.load(Ordering::SeqCst), Ordering::SeqCst);
+                })
+            })
+        };
+
+        let replaced = BETWEEN_CHECK_AND_WRITE
+            .scope(hook, r.replace_with_cloud(ID, Some(snapshot)))
+            .await
+            .unwrap();
+        assert!(replaced);
+        assert!(
+            blocked.load(Ordering::SeqCst),
+            "the pull apply must wait for the replace's write and mark"
+        );
+        let mark_after_replace = r
+            .sync_state
+            .lock()
+            .await
+            .get_node_state(ID)
+            .map_or(0, |s| s.last_synced_cloud_version);
+
+        let h = pull_handle.lock().unwrap().take().unwrap();
+        h.await.unwrap();
+
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "cloud v9",
+            "the newer cloud version survives"
+        );
+        let mark_after_pull = r
+            .sync_state
+            .lock()
+            .await
+            .get_node_state(ID)
+            .map_or(0, |s| s.last_synced_cloud_version);
+        assert!(
+            mark_after_pull >= mark_after_replace && mark_after_pull > 0,
+            "the sync mark does not regress ({mark_after_replace} -> {mark_after_pull})"
+        );
     }
 }

@@ -347,6 +347,11 @@ pub async fn run_reconnect_replay(
                 // one page bounds that delay to a single page's apply, and it is
                 // dropped explicitly (before the inter-page yield) so those events —
                 // the page's and any captured foreground edit's — flush promptly.
+                // Page write and page sync marks are one step against a forced
+                // replace-with-cloud (`SyncStateManager::apply_gate`): held until the
+                // marks below are recorded.
+                let apply_gate = sync_state.lock().await.apply_gate();
+                let apply_step = apply_gate.lock().await;
                 let page_batch = ns.begin_batch_emit();
                 let outcome =
                     apply_node_upserts_batched(ns, &pending_edges, &order_cache, page).await;
@@ -386,6 +391,7 @@ pub async fn run_reconnect_replay(
                         }
                     }
                 }
+                drop(apply_step);
                 let _ = progress_tx.send(format!(
                     "{}/{} nodes",
                     with_commas(applied_count),
@@ -1804,5 +1810,72 @@ mod tests {
                 "{id} must be removed on access revocation"
             );
         }
+    }
+
+    /// A reconnect page's write and sync marks are one step against a forced
+    /// replace-with-cloud: with the apply gate held (a replace in flight), the page
+    /// is not written; once released it is.
+    #[tokio::test]
+    async fn a_reconnect_page_waits_for_the_apply_gate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const ID: &str = "00000000-0000-4000-8000-0000000000c1";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = head.lines().next().unwrap_or("").to_string();
+                    let body = if first.contains("/rest/v1/nodes") {
+                        format!(
+                            r#"[{{"id":"{ID}","node_type":"text","content":"from the cloud","properties":{{}},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}}]"#
+                        )
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let config =
+            crate::cloud_sync::subtree_gate::test_support::test_config(format!("http://{addr}"));
+
+        let gate = sync_state.lock().await.apply_gate();
+        let held = gate.lock().await;
+        let (ns2, state2) = (ns.clone(), sync_state.clone());
+        let replay = tokio::spawn(async move {
+            let (tx, _rx) = watch::channel(String::new());
+            let _ =
+                run_reconnect_replay(&config, "jwt", &ns2, &state2, CycleToken::mint(), &tx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            ns.get_node(ID).await.unwrap().is_none(),
+            "the page must not be written while a replace holds the gate"
+        );
+        drop(held);
+        replay.await.unwrap();
+        assert!(ns.get_node(ID).await.unwrap().is_some(), "then it applies");
     }
 }

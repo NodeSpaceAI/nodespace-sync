@@ -484,6 +484,11 @@ impl ApplySupabase for DaemonApply {
             // gap, and above a row whose own apply failed, this row's `sync_seq` is
             // higher than rows that still need fetching, so advancing on it would
             // strand them below the cursor forever.
+            // One step with the sync mark below, against a forced replace-with-cloud
+            // (see `SyncStateManager::apply_gate`). Taken before the write; released
+            // when this block ends, after the mark.
+            let gate = sync_state.lock().await.apply_gate();
+            let _apply_step = gate.lock().await;
             let Ok(applied) = apply_change(&ns, &pending_edges, &order_cache, change).await else {
                 // Skipping the advance is NOT enough on its own: the next live change
                 // applies fine and carries a higher `sync_seq`, and ITS advance jumps

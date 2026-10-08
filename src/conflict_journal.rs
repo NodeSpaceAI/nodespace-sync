@@ -183,6 +183,23 @@ pub fn notice_channel() -> broadcast::Sender<ConflictNotice> {
     broadcast::channel(NOTICE_CHANNEL_CAPACITY).0
 }
 
+/// Read the persisted protection set; absent or unreadable is empty (logged).
+fn load_protected(file: &Path) -> Vec<(String, HashSet<String>)> {
+    let Ok(raw) = std::fs::read(file) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<Vec<(String, Vec<String>)>>(&raw) {
+        Ok(groups) => groups
+            .into_iter()
+            .map(|(g, ids)| (g, ids.into_iter().collect()))
+            .collect(),
+        Err(e) => {
+            warn!(error = %e, file = %file.display(), "conflict journal: the protected set is unreadable — starting without it");
+            Vec::new()
+        }
+    }
+}
+
 /// Flush `file` all the way to the storage device. On macOS `fsync` (what
 /// `sync_data` calls) only hands the data to the drive, whose cache can still lose it
 /// on power failure; `F_FULLFSYNC` asks the drive to flush too. Falls back to a plain
@@ -280,13 +297,56 @@ impl ConflictJournal {
 
     /// A journal at an explicit path with an explicit cap (tests use a tiny cap).
     pub fn at(path: PathBuf, max_bytes: u64, notices: broadcast::Sender<ConflictNotice>) -> Self {
+        // A held operation's protection survives a daemon restart: its journaled
+        // nodes may already be deleted, so the journal holds their only copy.
+        let book = Book {
+            protected: load_protected(&Self::protected_file(&path)),
+            ..Book::default()
+        };
         Self {
             path,
             max_bytes,
             io: Mutex::new(()),
             notices,
-            book: Mutex::new(Book::default()),
+            book: Mutex::new(book),
             dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Where the open-operation protection set is kept (`….jsonl.protected`).
+    fn protected_file(path: &Path) -> PathBuf {
+        let mut s = path.to_path_buf().into_os_string();
+        s.push(".protected");
+        PathBuf::from(s)
+    }
+
+    /// Write the protection set (atomic replace, flushed). Best effort: a failure is
+    /// logged and the in-memory protection still applies for this process.
+    fn persist_protected(&self, book: &Book) {
+        let file = Self::protected_file(&self.path);
+        if book.protected.is_empty() {
+            let _ = std::fs::remove_file(&file);
+            return;
+        }
+        let groups: Vec<(&String, Vec<&String>)> = book
+            .protected
+            .iter()
+            .map(|(g, ids)| (g, ids.iter().collect()))
+            .collect();
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = file.with_extension("protected.tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(&groups).map_err(std::io::Error::other)?)?;
+            flush_to_disk(&f)?;
+            std::fs::rename(&tmp, &file)?;
+            sync_dir(file.parent());
+            Ok(())
+        })();
+        if let Err(e) = result {
+            warn!(error = %e, "conflict journal: could not persist the protected set — protection holds for this process only");
         }
     }
 
@@ -313,12 +373,17 @@ impl ConflictJournal {
         {
             b.protected.remove(0);
         }
+        self.persist_protected(&b);
     }
 
     /// The operation completed: its records may rotate out like any other.
     pub fn release(&self, group: &str) {
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        let before = b.protected.len();
         b.protected.retain(|(g, _)| g != group);
+        if b.protected.len() != before {
+            self.persist_protected(&b);
+        }
     }
 
     /// The path of the older generation (`….jsonl.1`).
@@ -792,5 +857,45 @@ mod tests {
         let old = std::fs::read_to_string(j.rotated_path()).unwrap();
         assert!(old.contains("held"), "the old generation is intact");
         std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// A held operation's protection survives a restart (a new journal instance on
+    /// the same path), and releasing it removes the persisted set.
+    #[test]
+    fn protection_survives_a_restart_and_release_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = journal(&dir, 1);
+        first.record(&edit("held", ConflictCause::Rls)).unwrap();
+        first.protect("op", ["held".to_string()]);
+        drop(first);
+
+        let second = journal(&dir, 1);
+        for i in 0..5 {
+            second
+                .record(&edit(&format!("other{i}"), ConflictCause::Occ))
+                .unwrap();
+        }
+        let ids: Vec<_> = second.read_all().into_iter().map(|e| e.node_id).collect();
+        assert!(ids.contains(&"held".to_string()), "{ids:?}");
+
+        second.release("op");
+        assert!(!ConflictJournal::protected_file(&dir.path().join("j.jsonl")).exists());
+        drop(second);
+        let third = journal(&dir, 1);
+        assert!(!third.book.lock().unwrap().is_protected("held"));
+    }
+
+    /// An unreadable persisted set must not stop the journal from opening.
+    #[test]
+    fn a_corrupt_protected_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ConflictJournal::protected_file(&dir.path().join("j.jsonl")),
+            b"{not json",
+        )
+        .unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.read_all().len(), 1);
     }
 }
