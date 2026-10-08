@@ -22,11 +22,15 @@ use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status};
 use tower::service_fn;
 
-use crate::commands::{self, forward_status, SyncStatus, Timing, STATUS_EVENT};
+use crate::commands::{
+    self, forward_conflicts, forward_status, SyncStatus, Timing, CONFLICT_EVENT, STATUS_EVENT,
+};
+use crate::pb::conflict_notification::Cause;
 use crate::pb::sync_status_event::State;
 use crate::pb::{
-    BindTenantRequest, BindTenantResponse, InitiateOAuthRequest, InitiateOAuthResponse,
-    SignOutRequest, SignOutResponse, SyncStatusEvent, WatchSyncStatusRequest,
+    BindTenantRequest, BindTenantResponse, ConfirmFirstSyncRequest, ConfirmFirstSyncResponse,
+    ConflictNotification, InitiateOAuthRequest, InitiateOAuthResponse, SignOutRequest,
+    SignOutResponse, SyncStatusEvent, WatchConflictsRequest, WatchSyncStatusRequest,
 };
 
 type EventStream = Pin<Box<dyn Stream<Item = Result<SyncStatusEvent, Status>> + Send>>;
@@ -58,6 +62,12 @@ struct Fake {
     bind_result: Mutex<Option<Status>>,
     /// The requests `BindTenant` received.
     bind_requests: Mutex<Vec<BindTenantRequest>>,
+    /// The refusal `ConfirmFirstSync` answers with; unset means it succeeds.
+    confirm_result: Mutex<Option<Status>>,
+    confirm_calls: AtomicUsize,
+    /// One script per `WatchConflicts` call (events, then the stream stays open or ends).
+    conflict_watches: Mutex<VecDeque<(Vec<ConflictNotification>, bool)>>,
+    conflict_watch_calls: AtomicUsize,
     /// Which mutating calls arrived, in order: "bind" and "sign_out".
     order: Mutex<Vec<&'static str>>,
 }
@@ -210,6 +220,65 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     )
                 })
             }
+            "/nodespace.sync.v1.CloudSyncService/ConfirmFirstSync" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::UnaryService<ConfirmFirstSyncRequest> for Svc {
+                    type Response = ConfirmFirstSyncResponse;
+                    type Future = BoxFuture<Response<ConfirmFirstSyncResponse>, Status>;
+                    fn call(&mut self, _: Request<ConfirmFirstSyncRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.confirm_calls.fetch_add(1, Ordering::SeqCst);
+                            match fake.confirm_result.lock().unwrap().clone() {
+                                Some(status) => Err(status),
+                                None => Ok(Response::new(ConfirmFirstSyncResponse {})),
+                            }
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
+            "/nodespace.sync.v1.CloudSyncService/WatchConflicts" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::ServerStreamingService<WatchConflictsRequest> for Svc {
+                    type Response = ConflictNotification;
+                    type ResponseStream =
+                        Pin<Box<dyn Stream<Item = Result<ConflictNotification, Status>> + Send>>;
+                    type Future = BoxFuture<Response<Self::ResponseStream>, Status>;
+                    fn call(&mut self, _: Request<WatchConflictsRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.conflict_watch_calls.fetch_add(1, Ordering::SeqCst);
+                            let (events, stays_open) = fake
+                                .conflict_watches
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or((vec![], true));
+                            let events = tokio_stream::iter(events.into_iter().map(Ok));
+                            let stream: Self::ResponseStream = if stays_open {
+                                Box::pin(events.chain(tokio_stream::pending()))
+                            } else {
+                                Box::pin(events)
+                            };
+                            Ok(Response::new(stream))
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .server_streaming(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
             _ => Box::pin(async {
                 Ok(http::Response::builder()
                     .status(200)
@@ -350,6 +419,14 @@ async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
     );
     assert_eq!(
         commands::sign_out_and_unbind(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
+        commands::confirm_first_sync(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
+        commands::subscribe_conflicts(handle.clone()).await,
         Err(not_connected.into())
     );
     // And a rebuild notice before connect is harmless.
@@ -642,6 +719,151 @@ async fn an_outage_is_reported_once_not_on_every_retry() {
     assert_eq!(next_event(&mut events).await["state_name"], "CONNECTED");
     assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 4);
     task.abort();
+}
+
+// ─── The first-sync confirmation ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn confirm_first_sync_calls_the_daemon_once() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    commands::confirm_first_sync(app).await.unwrap();
+
+    assert_eq!(fake.confirm_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn confirm_first_sync_reports_the_daemons_refusal() {
+    let fake = Arc::new(Fake::default());
+    *fake.confirm_result.lock().unwrap() = Some(Status::failed_precondition("nothing to confirm"));
+    let app = app_connected_to(&fake);
+
+    let error = commands::confirm_first_sync(app).await.unwrap_err();
+
+    assert!(error.contains("ConfirmFirstSync failed"), "{error}");
+    assert!(error.contains("nothing to confirm"), "{error}");
+}
+
+// ─── The conflict subscription ───────────────────────────────────────────────────────────
+
+fn conflict(node: &str, cause: Cause) -> ConflictNotification {
+    ConflictNotification {
+        node_id: node.into(),
+        cause: cause as i32,
+        detected_at: "2026-10-08T09:00:00Z".into(),
+    }
+}
+
+fn collect_conflicts(
+    app: &tauri::AppHandle<MockRuntime>,
+) -> mpsc::UnboundedReceiver<serde_json::Value> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    app.listen(CONFLICT_EVENT, move |event| {
+        let _ = tx.send(serde_json::from_str(event.payload()).expect("a JSON payload"));
+    });
+    rx
+}
+
+#[test]
+fn a_conflict_carries_the_node_the_cause_name_and_the_time() {
+    let occ = crate::Conflict::from(conflict("n1", Cause::Occ));
+    assert_eq!(
+        (
+            occ.node_id.as_str(),
+            occ.cause.as_str(),
+            occ.detected_at.as_str()
+        ),
+        ("n1", "OCC", "2026-10-08T09:00:00Z")
+    );
+    assert_eq!(
+        crate::Conflict::from(conflict("n", Cause::DeleteWins)).cause,
+        "DELETE_WINS"
+    );
+    assert_eq!(
+        crate::Conflict::from(conflict("n", Cause::Rls)).cause,
+        "RLS"
+    );
+    let unknown = ConflictNotification {
+        cause: 99,
+        ..Default::default()
+    };
+    assert_eq!(crate::Conflict::from(unknown).cause, "UNSPECIFIED");
+}
+
+#[tokio::test]
+async fn subscribing_to_conflicts_forwards_each_notification_as_a_sync_conflict_event() {
+    let fake = Arc::new(Fake::default());
+    fake.conflict_watches.lock().unwrap().push_back((
+        vec![conflict("n1", Cause::Occ), conflict("n2", Cause::Rls)],
+        true,
+    ));
+    let app = app_connected_to(&fake);
+    let mut events = collect_conflicts(&app);
+
+    commands::subscribe_conflicts(app.clone()).await.unwrap();
+    commands::subscribe_conflicts(app).await.unwrap();
+
+    let first = next_event(&mut events).await;
+    assert_eq!(
+        (first["node_id"].as_str(), first["cause"].as_str()),
+        (Some("n1"), Some("OCC"))
+    );
+    let second = next_event(&mut events).await;
+    assert_eq!(
+        (second["node_id"].as_str(), second["cause"].as_str()),
+        (Some("n2"), Some("RLS"))
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Twice subscribed, one forwarder.
+    assert_eq!(fake.conflict_watch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_conflict_stream_that_ends_is_opened_again() {
+    let fake = Arc::new(Fake::default());
+    {
+        let mut scripts = fake.conflict_watches.lock().unwrap();
+        scripts.push_back((vec![conflict("n1", Cause::Occ)], false));
+        scripts.push_back((vec![conflict("n2", Cause::DeleteWins)], true));
+    }
+    let app = app_connected_to(&fake);
+    let mut events = collect_conflicts(&app);
+
+    let task = tokio::spawn(forward_conflicts(
+        app.clone(),
+        Timing {
+            subscribe: Duration::from_secs(5),
+            backoff: Duration::from_millis(10),
+        },
+    ));
+
+    assert_eq!(next_event(&mut events).await["node_id"], "n1");
+    let second = next_event(&mut events).await;
+    assert_eq!(
+        (second["node_id"].as_str(), second["cause"].as_str()),
+        (Some("n2"), Some("DELETE_WINS"))
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_rebuilt_channel_makes_the_conflict_forwarder_open_the_stream_again() {
+    let fake = Arc::new(Fake::default());
+    {
+        let mut scripts = fake.conflict_watches.lock().unwrap();
+        scripts.push_back((vec![conflict("n1", Cause::Occ)], true));
+        scripts.push_back((vec![conflict("n2", Cause::Occ)], true));
+    }
+    let app = app_connected_to(&fake);
+    let mut events = collect_conflicts(&app);
+    commands::subscribe_conflicts(app.clone()).await.unwrap();
+    assert_eq!(next_event(&mut events).await["node_id"], "n1");
+
+    crate::channel_rebuilt(&app);
+
+    assert_eq!(next_event(&mut events).await["node_id"], "n2");
+    assert_eq!(fake.conflict_watch_calls.load(Ordering::SeqCst), 2);
 }
 
 // ─── Permissions ─────────────────────────────────────────────────────────────────────────

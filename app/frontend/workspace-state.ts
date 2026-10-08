@@ -1,0 +1,190 @@
+// The logic of the workspace-state screens, free of Svelte and Tauri so it is tested alone: the
+// first-sync confirmation, the removed and suspended notices, and the conflict toast (ADR-096
+// sections 5 and 7, ADR-068 section 6, the error-handling doc's message table). The account
+// card's own states (sign-in, bind failures, "Sign in again") stay in account.ts. Nothing here
+// asks for an email address or a password, and nothing names an identity provider.
+import type { SyncStatus } from './account';
+
+// ─── The texts ───────────────────────────────────────────────────────────────────────────
+
+/** What the person sees once removed (ADR-096 section 7); the daemon reports the same text. */
+export const REMOVED_MESSAGE = 'You have been removed from this workspace.';
+/** What the person sees while the workspace is suspended (ADR-096 section 7); the daemon reports the same text. */
+export const SUSPENDED_MESSAGE = 'Sync is suspended. Please contact your admin or owner.';
+export const REMOVED_NOTE = 'Sync for this workspace has stopped, and the data that came from the workspace is removed from this computer; your local-only content stays. Sign out and unbind to disconnect this database from the workspace; a person who is added again can sign in and rebind.';
+export const SUSPENDED_NOTE = 'Your local database keeps working. Sync checks again every few minutes and resumes by itself when the workspace is active.';
+
+/** The conflict toast's texts: the error-handling doc's rows for an OCC conflict and an RLS rejection. */
+export const CONFLICT_TEXT = 'A conflict was detected. The later edit of this node was kept and the other was replaced.';
+export const CONFLICT_TEXT_MANY = (count: number) => `${count} conflicts were detected. The later edit of each node was kept and the other was replaced.`;
+export const DELETED_TEXT = 'A node you edited was deleted by someone else. The deletion was kept.';
+export const DELETED_TEXT_MANY = (count: number) => `${count} nodes you edited were deleted by someone else. The deletions were kept.`;
+export const REFUSED_TEXT = "You don't have permission to edit this node. The workspace's version replaced it.";
+export const REFUSED_TEXT_MANY = (count: number) => `You don't have permission to edit ${count} nodes. The workspace's versions replaced them.`;
+
+// ─── The first-sync confirmation ─────────────────────────────────────────────────────────
+
+export const FIRST_SYNC_TITLE = 'Share this database with your team?';
+/** Says what Not now does, because the daemon keeps the database bound and asks again at the next start. */
+export const FIRST_SYNC_NOT_NOW_NOTE = 'If you choose Not now, none of your content is shared. The database stays connected to the workspace and you are asked again the next time Sync starts.';
+
+/** What the confirmation shows: from the daemon's status, never from a hard-coded number. */
+export type FirstSyncPrompt = { workspaceName: string; nodeCount: number | null };
+
+/** The prompt of a status that awaits the confirmation, or `null` for any other status. */
+export function firstSyncPromptOf(status: SyncStatus | null): FirstSyncPrompt | null {
+  if (!status || status.state_name !== 'AWAITING_FIRST_SYNC_CONFIRMATION') return null;
+  const first = status.first_sync;
+  return { workspaceName: first?.workspace_name ?? '', nodeCount: first && Number.isFinite(first.node_count) ? first.node_count : null };
+}
+
+/** "1 node", "2,431 nodes". */
+export function nodeCountText(count: number): string {
+  return `${count.toLocaleString('en-US')} ${count === 1 ? 'node' : 'nodes'}`;
+}
+
+/** The sentence under the title: the workspace name and the number of nodes about to be shared. */
+export function firstSyncDescription(prompt: FirstSyncPrompt): string {
+  const where = prompt.workspaceName ? `the workspace "${prompt.workspaceName}"` : 'this workspace';
+  // The daemon's count is the person's own content: core's built-in items stay on the device.
+  const what = prompt.nodeCount === null ? 'your own content' : `${nodeCountText(prompt.nodeCount)} of your own content`;
+  return `You are about to share ${what} from this computer with the team in ${where}. None of your content is shared until you confirm.`;
+}
+
+/** The window event the account card dispatches to bring the confirmation back after Not now. */
+export const REVIEW_FIRST_SYNC_EVENT = 'nodespace-sync:review-first-sync';
+
+export type FirstSyncState = {
+  prompt: FirstSyncPrompt | null;
+  /** The person chose Not now (or closed the dialog) for this wait. */
+  dismissed: boolean;
+  confirming: boolean;
+  /** The confirmation went through; the dialog stays closed until the daemon leaves the wait. */
+  confirmed: boolean;
+  error: string | null;
+};
+
+export const initialFirstSync: FirstSyncState = { prompt: null, dismissed: false, confirming: false, confirmed: false, error: null };
+
+/** A status event. Leaving the wait resets everything, so the next bind asks afresh. */
+export function firstSyncOnStatus(state: FirstSyncState, status: SyncStatus | null): FirstSyncState {
+  const prompt = firstSyncPromptOf(status);
+  return prompt ? { ...state, prompt } : initialFirstSync;
+}
+
+/** Not now, Escape or the close button. Ignored while the confirmation is being sent. */
+export function firstSyncOnDismiss(state: FirstSyncState): FirstSyncState {
+  return state.confirming ? state : { ...state, dismissed: true, error: null };
+}
+
+/** The card's "Review" button: the dialog opens again for the same wait. */
+export function firstSyncOnReview(state: FirstSyncState): FirstSyncState {
+  return state.prompt && !state.confirmed ? { ...state, dismissed: false, error: null } : state;
+}
+
+export function firstSyncOnConfirmStarted(state: FirstSyncState): FirstSyncState {
+  return { ...state, confirming: true, error: null };
+}
+
+export function firstSyncOnConfirmEnded(state: FirstSyncState, error: string | null): FirstSyncState {
+  // The daemon may have left the wait before the call returned; that reset must stand.
+  if (state.prompt === null) return state;
+  return { ...state, confirming: false, confirmed: error === null, error };
+}
+
+export function firstSyncDialogOpen(state: FirstSyncState): boolean {
+  return state.prompt !== null && !state.dismissed && !state.confirmed;
+}
+
+// ─── Removed and suspended ───────────────────────────────────────────────────────────────
+
+export type Notice = {
+  kind: 'removed' | 'suspended';
+  /** The daemon's text for the state (the docs' wording when it sent none). */
+  message: string;
+  note: string;
+};
+
+/** The notice a status calls for. Driven by the daemon's stream only: nothing polls. */
+export function noticeOf(status: SyncStatus | null): Notice | null {
+  if (!status) return null;
+  switch (status.state_name) {
+    case 'EVICTED':
+      return { kind: 'removed', message: status.detail || REMOVED_MESSAGE, note: REMOVED_NOTE };
+    case 'SUBSCRIPTION_EXPIRED':
+      return { kind: 'suspended', message: status.detail || SUSPENDED_MESSAGE, note: SUSPENDED_NOTE };
+    default:
+      return null;
+  }
+}
+
+// ─── The conflict toast ──────────────────────────────────────────────────────────────────
+
+/** What the plugin's `sync:conflict` event carries (app/plugin commands.rs `Conflict`). */
+export type ConflictEvent = {
+  node_id: string;
+  /** `OCC`, `DELETE_WINS`, `RLS`, or `UNSPECIFIED`. */
+  cause: string;
+  detected_at: string;
+};
+
+/** Events closer together than this (to the latest one) are one burst and one toast. */
+export const BURST_GAP_MS = 10_000;
+/** A toast hides itself this long after the latest event of its burst. */
+export const TOAST_VISIBLE_MS = 8_000;
+
+export type ConflictToaster = {
+  /** When the latest event of the burst arrived; `null` before any. */
+  lastAt: number | null;
+  /** The toast is on screen. A dismissed toast stays dismissed for the rest of its burst. */
+  visible: boolean;
+  /** The person closed the toast: the rest of the burst adds no new one (expiry does not set this). */
+  dismissed: boolean;
+  /** `node|cause|time` keys of the events counted in this burst: a repeated event is not counted twice. */
+  keys: string[];
+  /** Distinct nodes per kind of conflict. */
+  superseded: string[];
+  deleted: string[];
+  refused: string[];
+};
+
+export const initialToaster: ConflictToaster = { lastAt: null, visible: false, dismissed: false, keys: [], superseded: [], deleted: [], refused: [] };
+
+const addUnique = (list: string[], value: string) => (list.includes(value) ? list : [...list, value]);
+
+/** A conflict event at time `now` (ms). */
+export function onConflictEvent(state: ConflictToaster, event: ConflictEvent, now: number): ConflictToaster {
+  const burst = state.lastAt !== null && now - state.lastAt <= BURST_GAP_MS;
+  const base = burst ? state : { ...initialToaster, visible: true };
+  const key = `${event.node_id}|${event.cause}|${event.detected_at}`;
+  if (burst && base.keys.includes(key)) return state;
+  // A toast that expired inside its burst comes back with the next event; a dismissed one does not.
+  const next = { ...base, visible: !base.dismissed, lastAt: now, keys: [...base.keys, key] };
+  switch (event.cause) {
+    case 'DELETE_WINS':
+      return { ...next, deleted: addUnique(next.deleted, event.node_id) };
+    case 'RLS':
+      return { ...next, refused: addUnique(next.refused, event.node_id) };
+    default:
+      return { ...next, superseded: addUnique(next.superseded, event.node_id) };
+  }
+}
+
+/** The person closed the toast: the rest of this burst adds no new one. */
+export function dismissToast(state: ConflictToaster): ConflictToaster {
+  return { ...state, visible: false, dismissed: true };
+}
+
+/** Hides the toast once its burst has been quiet for `TOAST_VISIBLE_MS`. */
+export function expireToast(state: ConflictToaster, now: number): ConflictToaster {
+  return state.visible && state.lastAt !== null && now - state.lastAt >= TOAST_VISIBLE_MS ? { ...state, visible: false } : state;
+}
+
+/** The lines of the toast, one per kind of conflict in the burst. */
+export function toastLines(state: ConflictToaster): string[] {
+  const lines: string[] = [];
+  if (state.superseded.length) lines.push(state.superseded.length === 1 ? CONFLICT_TEXT : CONFLICT_TEXT_MANY(state.superseded.length));
+  if (state.deleted.length) lines.push(state.deleted.length === 1 ? DELETED_TEXT : DELETED_TEXT_MANY(state.deleted.length));
+  if (state.refused.length) lines.push(state.refused.length === 1 ? REFUSED_TEXT : REFUSED_TEXT_MANY(state.refused.length));
+  return lines;
+}

@@ -38,6 +38,7 @@
     signOutAndUnbind,
     subscribeStatus
   } from './sync-api';
+  import { REVIEW_FIRST_SYNC_EVENT } from './workspace-state';
 
   let account = $state<AccountState>(initialAccountState);
   let workspace = $state<Workspace | null>(null);
@@ -266,6 +267,13 @@
         <p class="text-destructive m-0 mt-2 text-sm" data-testid="account-problem">{view.detail}</p>
       {:else if view.kind === 'workspace-stopped' && view.message}
         <p class="text-muted-foreground m-0 mt-2 text-sm" data-testid="account-stopped-message">{view.message}</p>
+      {/if}
+      {#if view.kind === 'first-sync-pending'}
+        <div class="mt-3">
+          <Button size="sm" onclick={() => window.dispatchEvent(new CustomEvent(REVIEW_FIRST_SYNC_EVENT))}>
+            Review and confirm
+          </Button>
+        </div>
       {/if}
       {@render signOutControls(view.kind === 'workspace-stopped' && view.reason === 'removed')}
     {/if}

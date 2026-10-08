@@ -8,7 +8,9 @@
 //! The commands today are the status read, the status subscription, sign-in (the browser flow of
 //! ADR-096, started by the daemon), sign-out, and sign-out-and-unbind, plus the People commands
 //! (`list_people`, `list_tenant_members`, `add_person`, `remove_person`, `set_person_role`; see
-//! `people.rs`). The workspace commands arrive with their own feature.
+//! `people.rs`), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
+//! workspace) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
+//! `sync:conflict` events).
 //!
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
 //! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs
@@ -24,7 +26,7 @@ pub mod pb {
     tonic::include_proto!("nodespace.sync.v1");
 }
 
-pub use commands::{SyncStatus, STATUS_EVENT};
+pub use commands::{Conflict, SyncStatus, CONFLICT_EVENT, STATUS_EVENT};
 pub use link::{channel_rebuilt, connect, ChannelFuture};
 
 use tauri::plugin::{Builder, TauriPlugin};
@@ -47,6 +49,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             people::add_person,
             people::remove_person,
             people::set_person_role,
+            commands::confirm_first_sync,
+            commands::subscribe_conflicts,
         ])
         .build()
 }

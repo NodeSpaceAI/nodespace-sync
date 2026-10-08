@@ -25,6 +25,8 @@ pub(crate) struct DaemonLink {
     pub(crate) generation: watch::Sender<u64>,
     /// Whether the status forwarder task is already running (it runs once per process).
     pub(crate) forwarding: AtomicBool,
+    /// Whether the conflict forwarder task is already running (it runs once per process).
+    pub(crate) forwarding_conflicts: AtomicBool,
 }
 
 impl DaemonLink {
@@ -33,6 +35,7 @@ impl DaemonLink {
             source,
             generation: watch::channel(0u64).0,
             forwarding: AtomicBool::new(false),
+            forwarding_conflicts: AtomicBool::new(false),
         }
     }
 

@@ -12,7 +12,8 @@ const syncExtension: NodespaceExtension = {
   id: SYNC_EXTENSION_ID,
   // The account surface: a settings section with the account card, the same card in core's
   // `collaboration.entry` slot (where core shows its sync entry), and a first-launch prompt.
-  // The workspace-state screens and the People section are separate contributions.
+  // The workspace-state screens (first-sync confirmation, removed, suspended, conflict toast) are
+  // chrome below; the People section is a separate contribution.
   settingsSections: [
     {
       id: 'sync',
@@ -32,6 +33,18 @@ const syncExtension: NodespaceExtension = {
       id: 'first-launch-prompt',
       slot: 'app-shell-modal',
       load: () => import('./first-launch-prompt.svelte')
+    },
+    // The workspace states: the first-sync confirmation (workspace name and node count) as a
+    // modal, and the removed and suspended notices and the conflict toast as an overlay.
+    {
+      id: 'first-sync-dialog',
+      slot: 'app-shell-modal',
+      load: () => import('./first-sync-dialog.svelte')
+    },
+    {
+      id: 'state-notices',
+      slot: 'app-shell-overlay',
+      load: () => import('./state-notices.svelte')
     }
   ]
 };

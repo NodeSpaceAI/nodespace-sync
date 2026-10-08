@@ -20,12 +20,16 @@ async function loadSection() {
 describe('the Sync frontend extension', () => {
   beforeEach(() => mockInvoke.mockReset());
 
-  it('registers one extension with the account section, the collaboration entry and the first-launch prompt', () => {
+  it('registers one extension with the account section, the collaboration entry and the chrome (first-launch prompt, first-sync dialog, state notices)', () => {
     expect(extensions).toHaveLength(1);
     expect(extensions[0].id).toBe(SYNC_EXTENSION_ID);
     expect(extensions[0].settingsSections?.map((s) => s.id)).toEqual(['sync']);
     expect(extensions[0].replaceableSlots?.map((s) => [s.id, s.slot])).toEqual([['account', 'collaboration.entry']]);
-    expect(extensions[0].chrome?.map((c) => [c.id, c.slot])).toEqual([['first-launch-prompt', 'app-shell-modal']]);
+    expect(extensions[0].chrome?.map((c) => [c.id, c.slot])).toEqual([
+      ['first-launch-prompt', 'app-shell-modal'],
+      ['first-sync-dialog', 'app-shell-modal'],
+      ['state-notices', 'app-shell-overlay']
+    ]);
   });
 
   it('calls nothing at import time', () => {
@@ -43,8 +47,7 @@ describe('the Sync frontend extension', () => {
 
   it('every contribution loads a component', async () => {
     const [entry] = extensions[0].replaceableSlots!;
-    const [prompt] = extensions[0].chrome!;
     expect((await entry.load()).default).toBeTruthy();
-    expect((await prompt.load()).default).toBeTruthy();
+    for (const chrome of extensions[0].chrome!) expect((await chrome.load()).default).toBeTruthy();
   });
 });

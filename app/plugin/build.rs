@@ -13,6 +13,8 @@ const COMMANDS: &[&str] = &[
     "add_person",
     "remove_person",
     "set_person_role",
+    "confirm_first_sync",
+    "subscribe_conflicts",
 ];
 
 /// The daemon's gRPC surface; the plugin generates its client from the daemon's own proto file,

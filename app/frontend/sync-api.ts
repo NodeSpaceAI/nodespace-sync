@@ -5,10 +5,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SyncStatus, Workspace } from './account';
 import type { AddableRole, AddedPerson, Member, PersonEntry } from './people';
+import type { ConflictEvent } from './workspace-state';
 
 const PLUGIN = 'plugin:nodespace-sync';
 /** The event the plugin's status subscription emits (`STATUS_EVENT` in the plugin). */
 export const STATUS_EVENT = 'sync:status';
+/** The event the plugin's conflict subscription emits (`CONFLICT_EVENT` in the plugin). */
+export const CONFLICT_EVENT = 'sync:conflict';
 
 /** A failed plugin command arrives as a string; anything else is stringified. */
 export function failureText(error: unknown): string {
@@ -36,6 +39,15 @@ export const addPerson = (email: string, role: AddableRole) => invoke<AddedPerso
 export const removePerson = (email: string) => invoke<{ outcome: string; email: string }>(`${PLUGIN}|remove_person`, { email });
 /** Owner only (the database is the gate). Keyed by the person node id from the roster. */
 export const setPersonRole = (personId: string, role: AddableRole) => invoke<void>(`${PLUGIN}|set_person_role`, { personId, role });
+/** The person's go-ahead for the first push of a freshly bound workspace. */
+export const confirmFirstSync = () => invoke<void>(`${PLUGIN}|confirm_first_sync`);
+/** Idempotent: starts the plugin's forwarder of the daemon's conflict notifications as `sync:conflict` events. */
+export const subscribeConflicts = () => invoke<void>(`${PLUGIN}|subscribe_conflicts`);
+
+/** Calls `handler` with every conflict notification the daemon reports; resolves to the unsubscribe function. */
+export function onConflict(handler: (conflict: ConflictEvent) => void): Promise<UnlistenFn> {
+  return listen<ConflictEvent>(CONFLICT_EVENT, (event) => handler(event.payload));
+}
 
 /** Calls `handler` with every status the daemon reports; resolves to the unsubscribe function. */
 export function onStatus(handler: (status: SyncStatus) => void): Promise<UnlistenFn> {
