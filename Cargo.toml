@@ -18,6 +18,10 @@ publish = false
 [features]
 default = []
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# F_FULLFSYNC for the conflict journal's durability flush.
+libc = "0.2"
+
 [dependencies]
 # Core dependency — upstream git tag.
 # Public repo — HTTPS form works anonymously and avoids needing SSH

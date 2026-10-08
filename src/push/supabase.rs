@@ -1245,9 +1245,8 @@ where
                 // - genuine cloud hard-delete: the node WAS previously synced (sync
                 //   state remembers a `last_synced_cloud_version > 0`) and the row is
                 //   now gone. Re-inserting here would resurrect a node the delete
-                //   path meant to keep dead, so route the local edit to Recovered
-                //   Items instead (T18) — same outcome as the soft-delete tombstone
-                //   branch below.
+                //   path meant to keep dead, so the local node is NOT re-inserted
+                //   (an empty probe is treated as lost visibility, below).
                 if self.previously_synced(id).await {
                     // An empty probe is NOT a confirmed delete: nothing is
                     // hard-deleted in the cloud (a delete is a tombstone row, which
@@ -1568,7 +1567,12 @@ where
                         cloud.modified_at,
                     )),
                 );
-                conflicts.resolve(edit, LocalAction::ReplaceWithCloud).await;
+                // `Some(0)`: the node was ABSENT locally when the delete was pushed, so
+                // a row that exists now (the person re-created or restored the id in
+                // the meantime) holds text this record does not, and is left alone.
+                conflicts
+                    .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(0))
+                    .await;
             }
             Ok(_) => {}
             Err(e) => {
@@ -4476,6 +4480,11 @@ mod tests {
         assert_eq!(
             local.calls(),
             vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+        assert_eq!(
+            local.versions.lock().unwrap().clone(),
+            vec![Some(0)],
+            "the restore is guarded: a row re-created locally since the delete stays"
         );
     }
 
