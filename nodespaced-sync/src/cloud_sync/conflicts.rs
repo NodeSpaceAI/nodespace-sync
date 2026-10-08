@@ -988,7 +988,6 @@ mod tests {
     #[tokio::test]
     async fn a_date_row_past_a_nonzero_snapshot_is_left_alone() {
         let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
-        let v = ns.get_node("2026-10-08").await.unwrap().unwrap().version;
         // Snapshot 0 ("absent") exempts the not-yet-persisted date row.
         assert!(!r.moved_past("2026-10-08", Some(0)).await);
         // The person then writes the date page: a persisted row past snapshot v.
