@@ -244,6 +244,7 @@ fn event(state: State, email: &str) -> SyncStatusEvent {
         state: state as i32,
         detail: String::new(),
         user_email: email.into(),
+        first_sync: None,
     }
 }
 
@@ -294,6 +295,25 @@ fn a_status_carries_the_state_number_its_name_and_the_signed_in_email() {
     assert_eq!(status.state, State::AuthRequired as i32);
     assert_eq!(status.state_name, "AUTH_REQUIRED");
     assert_eq!(status.user_email, "a@example.com");
+}
+
+#[test]
+fn the_first_sync_prompt_reaches_the_frontend_with_its_state() {
+    let mut awaiting = event(State::AwaitingFirstSyncConfirmation, "a@example.com");
+    awaiting.first_sync = Some(crate::pb::FirstSyncPrompt {
+        workspace_name: "Acme Inc".into(),
+        node_count: 42,
+    });
+    let status = SyncStatus::from(awaiting);
+    assert_eq!(status.state_name, "AWAITING_FIRST_SYNC_CONFIRMATION");
+    let prompt = status.first_sync.expect("the prompt is forwarded");
+    assert_eq!(
+        (prompt.workspace_name.as_str(), prompt.node_count),
+        ("Acme Inc", 42)
+    );
+    assert!(SyncStatus::from(event(State::Connected, ""))
+        .first_sync
+        .is_none());
 }
 
 #[test]

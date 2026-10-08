@@ -49,12 +49,6 @@ service CloudSyncService {
   // the orchestrator loop then reports AUTH_REQUIRED. Idempotent.
   rpc SignOut (SignOutRequest) returns (SignOutResponse);
 
-  // Opt-in to cloud sync for the active database. Flips the
-  // DatabaseSettingsNode `sync_enabled` flag to true (the writer the Sync
-  // UI's enable-prompt variant needs). Called by the first-sync consent modal
-  // before it starts the OAuth sign-in. Idempotent.
-  rpc EnableSync (EnableSyncRequest) returns (EnableSyncResponse);
-
   // Switch the cloud-sync session to follow a different local database
   // (ADR-053 single-active sync). Deactivates the currently-syncing database's
   // session and activates the target's: reads the target's bound tenant and —
@@ -66,15 +60,16 @@ service CloudSyncService {
   // switch-database action so a tenant switch re-targets sync, not just reads.
   rpc ActivateDatabase (ActivateDatabaseRequest) returns (ActivateDatabaseResponse);
 
-  // Bind a local database to a cloud tenant and start syncing it (ADR-053
-  // per-database cloud sync). Writes the tenant binding to the database's
-  // settings (authoritative) and the registry display mirror, then activates the
-  // database so a local-only one becomes synced in a single call
-  // (activate-on-bind). An empty database_id targets the active/default database;
-  // an empty schema unbinds (the database goes local-only). Rebinding to a
-  // different tenant re-targets sync. The full multi-tenant switch flow: create a
-  // database, BindTenant it to a tenant, and thereafter ActivateDatabase to
-  // switch between bound tenants.
+  // Bind the ACTIVE database to a workspace (ADR-096 section 5). `tenant_schema`
+  // is the workspace's schema from discovery (ListWorkspaces) and
+  // `person_node_id` the person node to bind: the daemon reads discovery itself
+  // and passes `bind_identity` the id discovery returned for members and later
+  // devices, or the database's first local person (with its fields) for the
+  // workspace owner's first bind. The typed `bind_identity` outcome comes back in
+  // the response; a failing outcome (uid_conflict, person_conflict, refused)
+  // leaves the database unbound and pushes nothing. A successful bind pushes
+  // nothing either: the daemon waits for ConfirmFirstSync. An empty
+  // `tenant_schema` unbinds (the database goes local-only).
   rpc BindTenant (BindTenantRequest) returns (BindTenantResponse);
 
   // --- Team membership (M5, #147). Thin adapters over the cloud
@@ -95,11 +90,20 @@ service CloudSyncService {
   // status path untouched. person_node_id is empty when the bind hasn't landed.
   rpc GetIdentity (GetIdentityRequest) returns (GetIdentityResponse);
 
-  // Discovery-driven sign-in (#409): enumerate the caller's tenants via
+  // Discovery-driven sign-in: enumerate the caller's workspaces via
   // public.my_tenant_memberships() and return them with the authoritative status,
   // plus a selection hint the UI uses to drive 0 -> no-workspace, 1 -> auto-select,
-  // N -> picker. The picker's chosen tenant is bound via BindTenant.
-  rpc ListTenantMemberships (ListTenantMembershipsRequest) returns (ListTenantMembershipsResponse);
+  // N -> picker. The chosen workspace is bound via BindTenant.
+  rpc ListWorkspaces (ListWorkspacesRequest) returns (ListWorkspacesResponse);
+
+  // The user's confirmation of the first sync of a freshly bound workspace
+  // (ADR-096 section 5, "First sync needs confirmation"). Until it arrives the
+  // daemon pushes nothing and reports AWAITING_FIRST_SYNC_CONFIRMATION (with the
+  // workspace name and the number of nodes about to be shared) on
+  // WatchSyncStatus. Declining or closing the prompt is simply not calling this:
+  // the database stays bound, nothing is pushed, and the prompt returns on the
+  // next daemon start.
+  rpc ConfirmFirstSync (ConfirmFirstSyncRequest) returns (ConfirmFirstSyncResponse);
 
   // Workspace people and roles (ADR-096 section 5, ADR-066). Thin callers over the
   // tenant-schema functions with the caller's own JWT: the database refuses plain
@@ -186,6 +190,9 @@ message SyncStatusEvent {
     // Subscription lapsed — cached data stays (local-only mode); re-subscription
     // within the retention window drains the parked outbox and sync resumes.
     SUBSCRIPTION_EXPIRED  = 9;
+    // A workspace is bound and the person's identity is in place, but nothing
+    // is pushed until ConfirmFirstSync. `first_sync` carries what to show.
+    AWAITING_FIRST_SYNC_CONFIRMATION = 10;
   }
   State state = 1;
   // Free-form context, e.g. error message or current LIVE SELECT cursor.
@@ -195,6 +202,8 @@ message SyncStatusEvent {
   // <email>" affordance on the silent-resume path (#199 S6), where the
   // frontend never sees an OAuth response and so otherwise has no identity.
   string user_email = 3;
+  // Set only with AWAITING_FIRST_SYNC_CONFIRMATION.
+  FirstSyncPrompt first_sync = 4;
 }
 
 message WatchConflictsRequest {}
@@ -215,14 +224,21 @@ message ConflictNotification {
   string detected_at = 3;
 }
 
+// What the first-sync confirmation shows: the workspace and how many nodes the
+// first push would share with it.
+message FirstSyncPrompt {
+  string workspace_name = 1;
+  uint64 node_count = 2;
+}
+
+message ConfirmFirstSyncRequest {}
+message ConfirmFirstSyncResponse {}
+
 message TriggerSyncRequest {}
 message TriggerSyncResponse {}
 
 message SignOutRequest {}
 message SignOutResponse {}
-
-message EnableSyncRequest {}
-message EnableSyncResponse {}
 
 message ActivateDatabaseRequest {
   // Registry id of the database to make the active cloud-sync target. Empty =
@@ -238,20 +254,44 @@ message ActivateDatabaseResponse {
 }
 
 message BindTenantRequest {
-  // Registry id of the database to bind; empty = the active/default database.
-  string database_id = 1;
-  // Tenant schema to bind to, e.g. "tenant_demo"; empty = unbind (local-only).
-  string schema = 2;
-  // Default collection id within the tenant (the member_of target for new
-  // nodes). Ignored when schema is empty.
-  string collection = 3;
+  // Retired: the database is the active one, the schema is tenant_schema and
+  // there is no landing collection.
+  reserved 1, 2, 3;
+  reserved "database_id", "schema", "collection";
+  // The workspace's schema from discovery, e.g. "tenant_acme"; empty = unbind
+  // (local-only).
+  string tenant_schema = 4;
+  // The person node to bind. Members and later devices: the id discovery
+  // returned. The workspace owner's first bind: the database's first local
+  // person (the daemon sends its fields to bind_identity). Empty = let the
+  // daemon take it from discovery / the local database.
+  string person_node_id = 5;
 }
+
+// The bind_identity outcome (ADR-096 section 5).
+enum BindOutcome {
+  BIND_OUTCOME_UNSPECIFIED = 0;
+  BOUND = 1;
+  ALREADY_BOUND = 2;
+  READMITTED = 3;
+  UID_CONFLICT = 4;
+  PERSON_CONFLICT = 5;
+  REFUSED = 6;
+}
+
 message BindTenantResponse {
-  // True when binding started a cloud-sync session (the schema is non-empty);
-  // false on unbind (the database is now local-only).
-  bool synced = 1;
-  // The tenant schema now bound/syncing; empty when unbound.
-  string schema = 2;
+  // Retired with the old request: `synced` and `schema`.
+  reserved 1, 2;
+  reserved "synced", "schema";
+  // UNSPECIFIED only for an unbind.
+  BindOutcome outcome = 3;
+  // For UID_CONFLICT, PERSON_CONFLICT and REFUSED: the exact text to show. The
+  // database is unbound again and nothing was pushed. Empty otherwise.
+  string message = 4;
+  // The workspace now bound; empty when unbound.
+  string tenant_schema = 5;
+  // The person node recorded for this database (the sync-person); empty when unbound.
+  string person_node_id = 6;
 }
 
 // --- Team membership (M5, #147) ----------------------------------
@@ -304,26 +344,30 @@ message GetIdentityResponse {
 }
 
 // --- Discovery-driven sign-in (#409) ------------------------------
-message ListTenantMembershipsRequest {}
-message TenantMembershipInfo {
-  string tenant_id = 1;  // tenant id (the billable unit)
-  string schema = 2;     // tenant schema (tenant_<id>); may be empty if not returned
-  string status = 3;     // active | suspended | removed (a legacy schema may return pending)
-  string role = 4;       // owner | tenant-admin | member (open set); may be empty
+message ListWorkspacesRequest {}
+message WorkspaceInfo {
+  // The workspace's schema name (the `tenant` column of my_tenant_memberships()).
+  string tenant_schema = 1;
+  string display_name = 2;
+  // Empty for the workspace owner's first bind (the person node does not exist yet).
+  string person_node_id = 3;
+  string role = 4;    // owner | tenant_admin | member
+  string status = 5;  // active | suspended | removed
+  string source = 6;  // bound | entry | owner
 }
-message ListTenantMembershipsResponse {
-  // Every tenant the caller belongs to, with its authoritative registry status.
-  repeated TenantMembershipInfo memberships = 1;
-  // Selection hint derived from the ACTIVE memberships. The UI drives the flow from
-  // this rather than re-deriving it, so daemon and client agree on the count.
+message ListWorkspacesResponse {
+  // Every workspace the caller has a row for, removed and suspended included.
+  repeated WorkspaceInfo workspaces = 1;
+  // Selection hint derived from the ACTIVE rows. The UI drives the flow from this
+  // rather than re-deriving it, so daemon and client agree on the count.
   enum Selection {
-    NO_WORKSPACE = 0;  // zero active tenants
-    AUTO_SELECT  = 1;  // exactly one active tenant -> auto-select it
-    PICKER       = 2;  // more than one active tenant -> show a picker
+    NO_WORKSPACE = 0;  // zero active workspaces
+    AUTO_SELECT  = 1;  // exactly one active workspace -> auto-select it
+    PICKER       = 2;  // more than one active workspace -> show a picker
   }
   Selection selection = 2;
-  // Populated only when selection == AUTO_SELECT: the single active tenant to bind.
-  TenantMembershipInfo auto_selected = 3;
+  // Populated only when selection == AUTO_SELECT.
+  WorkspaceInfo auto_selected = 3;
 }
 
 // --- Tenant-wide user management (#284) ---------------------------

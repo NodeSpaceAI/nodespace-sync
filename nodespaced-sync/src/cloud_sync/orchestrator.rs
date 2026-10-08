@@ -47,7 +47,7 @@ use super::apply::{
 };
 use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
-use super::identity::{ensure_identity_bound, jwt_email};
+use super::identity::jwt_email;
 use super::reconnect::run_catch_up_cycle;
 use super::{OrchestratorHandles, SyncConfig, SYNC_TABLES};
 
@@ -273,6 +273,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 state: state as i32,
                 detail,
                 user_email,
+                ..Default::default()
             });
             warn!(
                 ?terminal,
@@ -313,6 +314,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             state: PbState::Syncing as i32,
             detail: "catching up with cloud".into(),
             user_email: user_email.clone(),
+            ..Default::default()
         });
         // Auto-admin bootstrap (ADR-037 §6) is handled server-side: the cloud
         // `auto_admin_on_restrict` trigger grants the actor admin atomically when a
@@ -404,11 +406,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // (it re-reads per pass) while the live consumer kept publishing until
         // the next reconnect.
         //
-        // Scope note: this gates the GRAPH-content push paths. The identity
-        // bind (one PersonNode row + auth_identities, `ensure_identity_bound`
-        // below) intentionally runs pre-consent — it is the minimum identity
-        // surface membership RPCs need (they 403 without a bound identity), not
-        // user graph content. Recorded on the consent-bypass issue.
+        // Scope note: this gates every push of the person's graph. The only
+        // write before consent is the workspace owner's person node and identity
+        // row, made by `bind_identity` at bind (`bind.rs`), before this
+        // orchestrator exists.
         let sync_enabled_seed = match crate::sync_settings::get_sync_enabled(&node_service).await {
             Ok(v) => v,
             Err(e) => {
@@ -591,18 +592,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             }
         });
 
-        // Identity bind (ADR-037) runs INLINE here — before the daemon
-        // advertises `Authenticated` below and before the background catch-up spawns.
-        // It is a single idempotent `auth_identities` row (one round-trip, not
-        // O(nodes)), so it doesn't meaningfully delay first paint. It MUST land before
-        // we report authenticated: the membership RPCs (`set_member` /
-        // `GetIdentity`) resolve the caller server-side via `auth.uid()` →
-        // `auth_identities`, so an as-yet-unbound identity would 403 "no bound
-        // identity" for anything a user does in the cold-start window. Keeping it
-        // inline (rather than first-in-the-sweep) also guarantees it precedes the
-        // reconcile steps below, which resolve this user's identity/email. Replay is independent of the bind (it pulls by JWT/RLS, not
-        // by local identity), so backgrounding it while the bind runs inline is safe.
-        ensure_identity_bound(&config, &sweep_jwt, &node_service, &handles.sync_state).await;
+        // The identity is bound before this orchestrator exists: the explicit bind
+        // step (`bind.rs`) ran at sign-in, and a resumed session needs no re-bind
+        // (the identity is keyed by the user id). Nothing here binds or pushes a
+        // person node.
 
         // Reflect connected on the active database's DatabaseSettingsNode. This is the
         // axis-2 signal the Sync UI variant machine reads (`auth_status:
@@ -849,8 +842,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         //
         // Accepted edge: a SignOut that lands in the connect window — after the
         // token was fetched (Step 2) but before this borrow_and_update, a span that
-        // now covers only the inline `ensure_identity_bound` (one round-trip; replay
-        // and reconcile were moved to the cancellable background sweep) — is consumed
+        // is now short (replay and reconcile run in the cancellable background sweep) — is consumed
         // here, so the current svc.run() keeps running under the already-copied JWT
         // until it exits on its own; the cleared token store then forces the NEXT
         // iteration to re-auth. It's the user's own session, so no data exposure —
@@ -1231,10 +1223,18 @@ impl PushSweepContext {
             .query_nodes(NodeFilter::default())
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
+        // A member's local seeded person is never pushed (the member binds the
+        // workspace person node instead), so it is not a candidate either.
+        let seed = self
+            .sync_state
+            .lock()
+            .await
+            .local_seed_person_id()
+            .map(str::to_string);
         let mut local_versions: HashMap<String, u64> = HashMap::new();
         let mut by_id: HashMap<String, nodespace_core::Node> = HashMap::new();
         for n in all {
-            if !is_migratable_id(&n.id) {
+            if !super::bind::is_pushable(&n.id, seed.as_deref()) {
                 continue;
             }
             local_versions.insert(n.id.clone(), n.version.max(0) as u64);
@@ -2571,6 +2571,46 @@ mod tests {
         assert!(
             connected.load(Ordering::SeqCst),
             "once opted in, the sweep uploads the unsynced graph"
+        );
+    }
+
+    /// A member's local seeded person is never pushed: the sweep sends the other
+    /// nodes and leaves the seed alone.
+    #[tokio::test]
+    async fn push_sweep_never_sends_the_members_local_seeded_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, other) = local_node_with_edits(dir.path(), &[]).await;
+        let seed = super::super::bind::first_local_person(&ns)
+            .await
+            .unwrap()
+            .expect("core seeds a person")
+            .id;
+        assert_ne!(seed, other);
+
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            "GET" => (200, "[]".to_string()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        sync_state.lock().await.set_bind_record("Acme", Some(&seed));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(_, _, body)| body.contains(&other)),
+            "an ordinary node is pushed: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(_, path, body)| !body.contains(&seed) && !path.contains(&seed)),
+            "the seeded person is not sent: {requests:?}"
         );
     }
 

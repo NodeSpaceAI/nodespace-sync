@@ -742,6 +742,12 @@ async fn run() -> Result<()> {
                     .await
                 {
                     Ok(()) => {
+                        // A seeded binding has confirmed nothing.
+                        if let Err(e) =
+                            crate::sync_settings::set_sync_enabled(&node_service, false).await
+                        {
+                            warn!(error = %e, "failed to reset sync consent for the seeded binding");
+                        }
                         info!(
                             schema = %args.schema(),
                             collection = %landing,
@@ -791,7 +797,7 @@ async fn run() -> Result<()> {
     // `database list` shows its tenant and the one-tenant-per-database invariant
     // (ADR-053 §4) can see it at bind time. Mirror only a real binding — both
     // fields present, matching what the node considers bound — never a partial one.
-    if !schema.is_empty() && !collection.is_empty() {
+    if !schema.is_empty() {
         if let Err(e) = manager
             .set_extensions(
                 &default_id,
@@ -955,13 +961,18 @@ async fn run() -> Result<()> {
             .session_registrar()
             .begin(default_id.to_string(), sync_config.schema.clone())
             .await;
-        cloud_sync::spawn_orchestrator(
-            handles,
-            node_service.clone(),
-            sync_config.clone(),
-            status_tx_for_auto,
-            child,
-        );
+        // A database whose first sync was never confirmed asks again instead of
+        // syncing: the prompt returns on the next start.
+        cloud_sync
+            .first_sync_gate()
+            .start_or_await(cloud_sync::Launch {
+                handles,
+                node_service: node_service.clone(),
+                config: sync_config.clone(),
+                child,
+                user_email: String::new(),
+            })
+            .await;
     }
 
     // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------

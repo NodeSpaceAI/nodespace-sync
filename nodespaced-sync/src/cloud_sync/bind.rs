@@ -1,0 +1,648 @@
+//! The explicit bind step (ADR-096 section 5).
+//!
+//! After the browser sign-in the daemon holds the person's own session and the
+//! workspace the token response named. This module turns that into a bound
+//! database, in the order the docs give:
+//!
+//! 1. **Discovery.** `public.my_tenant_memberships()`, called with the person's own
+//!    session, yields the row for the workspace the token named. Its `source` says
+//!    which person node to bind and how:
+//!    - `owner`: the workspace's designated owner binds for the first time. The
+//!      daemon passes its database's first local person as `p_person` together with
+//!      `p_person_fields` (a jsonb of that node's row), and `bind_identity` creates
+//!      the person node and the `owner`/`active` identity in one transaction.
+//!    - `entry` / `bound`: the person node already exists in the workspace (`add_person`
+//!      created it, or this account bound it before). The daemon passes discovery's
+//!      `person_node_id` and **no** fields. The member's own seeded local person is
+//!      never bound and never pushed.
+//! 2. **Local bind.** The database is bound to that workspace (no landing collection)
+//!    and nothing is opted in to pushing.
+//! 3. **`bind_identity`.** One explicit RPC, one typed outcome. `bound`,
+//!    `already_bound` and `readmitted` proceed. `uid_conflict`, `person_conflict` and
+//!    `refused` unbind the database again, push nothing and surface the exact texts
+//!    below. Nothing is pushed before this step: the person node and identity row the
+//!    owner's bind creates are the only write before the user confirms the first sync.
+//!
+//! Whether anything is pushed after a successful bind is not decided here: the first
+//! sync needs the person's confirmation (`ConfirmFirstSync`).
+
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Context};
+use nodespace_core::{Node, NodeFilter, NodeService};
+use nodespace_daemon::DatabaseManager;
+use nodespace_sync::migration::push::is_migratable_id;
+use nodespace_sync::pull::membership::{fetch_my_tenant_memberships, TenantMembership};
+use nodespace_sync::state::SyncStateManager;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+use super::identity::jwt_subject;
+
+/// What the app shows when `bind_identity` reports `uid_conflict`.
+pub(crate) const TEXT_UID_CONFLICT: &str =
+    "This account is already linked to another person in this workspace.";
+/// What the app shows when `bind_identity` reports `person_conflict`.
+pub(crate) const TEXT_PERSON_CONFLICT: &str = "This person is already linked to another account.";
+/// What the app shows when `bind_identity` reports `refused`.
+pub(crate) const TEXT_REFUSED: &str =
+    "This account cannot join this workspace. Contact your admin or owner.";
+
+/// The typed outcome of `bind_identity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Bound,
+    AlreadyBound,
+    Readmitted,
+    UidConflict,
+    PersonConflict,
+    Refused,
+}
+
+impl Outcome {
+    /// Parse the `outcome` string of the function's jsonb result. An unknown value
+    /// is `None`: the caller must not proceed on an outcome it does not know.
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "bound" => Self::Bound,
+            "already_bound" => Self::AlreadyBound,
+            "readmitted" => Self::Readmitted,
+            "uid_conflict" => Self::UidConflict,
+            "person_conflict" => Self::PersonConflict,
+            "refused" => Self::Refused,
+            _ => return None,
+        })
+    }
+
+    /// The text to show for a failing outcome; `None` for the outcomes that proceed.
+    /// These are the only strings the app shows for a failed bind: the database's
+    /// own `reason` is never forwarded.
+    pub(crate) fn failure_text(self) -> Option<&'static str> {
+        match self {
+            Self::Bound | Self::AlreadyBound | Self::Readmitted => None,
+            Self::UidConflict => Some(TEXT_UID_CONFLICT),
+            Self::PersonConflict => Some(TEXT_PERSON_CONFLICT),
+            Self::Refused => Some(TEXT_REFUSED),
+        }
+    }
+
+    pub(crate) fn to_pb(self) -> crate::pb::BindOutcome {
+        use crate::pb::BindOutcome as Pb;
+        match self {
+            Self::Bound => Pb::Bound,
+            Self::AlreadyBound => Pb::AlreadyBound,
+            Self::Readmitted => Pb::Readmitted,
+            Self::UidConflict => Pb::UidConflict,
+            Self::PersonConflict => Pb::PersonConflict,
+            Self::Refused => Pb::Refused,
+        }
+    }
+}
+
+/// The decoded jsonb result of `bind_identity`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindIdentityResult {
+    pub outcome: Outcome,
+    pub status: Option<String>,
+    pub role: Option<String>,
+}
+
+/// Decode the body PostgREST returns for `bind_identity`: the function's jsonb
+/// `{outcome, person_node_id?, status?, role?, reason?}`.
+pub(crate) fn parse_bind_identity_body(body: &str) -> anyhow::Result<BindIdentityResult> {
+    let v: Value = serde_json::from_str(body).context("decode bind_identity result")?;
+    let name = v
+        .get("outcome")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("bind_identity returned no outcome"))?;
+    let outcome =
+        Outcome::parse(name).ok_or_else(|| anyhow!("bind_identity returned outcome {name:?}"))?;
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    Ok(BindIdentityResult {
+        outcome,
+        status: text("status"),
+        role: text("role"),
+    })
+}
+
+/// Call `bind_identity` in the workspace's schema with the person's own session.
+/// `fields` is sent as `p_person_fields` only when given: only the workspace
+/// owner's first bind passes it.
+pub(crate) async fn call_bind_identity(
+    http: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+    person: &str,
+    fields: Option<&Value>,
+) -> anyhow::Result<BindIdentityResult> {
+    let mut args = json!({ "p_person": person });
+    if let Some(fields) = fields {
+        args["p_person_fields"] = fields.clone();
+    }
+    let resp = http
+        .post(format!(
+            "{}/rest/v1/rpc/bind_identity",
+            base_url.trim_end_matches('/')
+        ))
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Content-Profile", schema)
+        .header("Accept-Profile", schema)
+        .header("Content-Type", "application/json")
+        .json(&args)
+        .send()
+        .await
+        .context("rpc bind_identity")?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("bind_identity failed: HTTP {status}: {body}");
+    }
+    parse_bind_identity_body(&body)
+}
+
+/// `p_person_fields` for the owner's first bind: the local person node's row.
+/// Only the keys `bind_identity` reads are sent; `node_type` is always `person`.
+pub(crate) fn owner_person_fields(node: &Node) -> Value {
+    json!({
+        "node_type": "person",
+        "content": node.content,
+        "properties": node.properties,
+        "version": node.version,
+        "lifecycle_status": node.lifecycle_status,
+        "created_at": node.created_at.to_rfc3339(),
+        "modified_at": node.modified_at.to_rfc3339(),
+    })
+}
+
+/// The database's first local person: the one seeded when the database was first
+/// opened (the oldest). For the workspace owner it is the node `bind_identity`
+/// creates in the workspace; for a member it is the seed that is never bound or
+/// pushed.
+pub(crate) async fn first_local_person(ns: &NodeService) -> anyhow::Result<Option<Node>> {
+    let mut people = ns
+        .query_nodes_by_type("person", false)
+        .await
+        .map_err(|e| anyhow!("read local people: {e}"))?;
+    people.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    Ok(people.into_iter().next())
+}
+
+/// May the sweep (and the first-sync count) push this node? The settings node and
+/// symbolic ids never leave the device; neither does the local seeded person a
+/// member never binds (`seed`).
+pub(crate) fn is_pushable(id: &str, seed: Option<&str>) -> bool {
+    is_migratable_id(id) && seed != Some(id)
+}
+
+/// How many nodes the first push would share with the workspace: exactly the set the
+/// push sweep would send, so the number the person confirms is the number pushed.
+pub(crate) async fn count_nodes_to_share(
+    ns: &NodeService,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> anyhow::Result<u64> {
+    let all = ns
+        .query_nodes(NodeFilter::default())
+        .await
+        .map_err(|e| anyhow!("read local nodes: {e}"))?;
+    let st = sync_state.lock().await;
+    let seed = st.local_seed_person_id().map(str::to_string);
+    let local_versions = all
+        .iter()
+        .filter(|n| is_pushable(&n.id, seed.as_deref()))
+        .map(|n| (n.id.clone(), n.version.max(0) as u64))
+        .collect();
+    Ok(st.find_unsynced_nodes(&local_versions).len() as u64)
+}
+
+/// Everything the bind step needs from the daemon.
+pub(crate) struct BindContext<'a> {
+    pub manager: &'a DatabaseManager,
+    pub db_id: &'a str,
+    pub ns: &'a Arc<NodeService>,
+    pub sync_state: &'a Arc<Mutex<SyncStateManager>>,
+    pub base_url: &'a str,
+    pub anon_key: &'a str,
+}
+
+/// A successful bind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub outcome: Outcome,
+    /// The person node recorded for this database (its `sync-person`).
+    pub person_node_id: String,
+    pub workspace_name: String,
+    pub role: Option<String>,
+    /// `suspended` when the workspace was suspended at bind time.
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BindResult {
+    Bound(Bound),
+    /// `bind_identity` refused the bind. The database is unbound again and nothing
+    /// was pushed; `text` is the exact string to show.
+    Failed {
+        outcome: Outcome,
+        text: &'static str,
+    },
+}
+
+/// What discovery said to bind and how.
+#[derive(Debug)]
+struct Plan {
+    person: String,
+    /// `Some` only for the owner's first bind.
+    fields: Option<Value>,
+    workspace_name: String,
+    /// A member's seeded local person, never pushed.
+    local_seed: Option<String>,
+    /// The owner's person, which `bind_identity` creates in the workspace at the
+    /// local row's version.
+    owner_version: Option<i64>,
+}
+
+fn pick_row<'a>(
+    rows: &'a [TenantMembership],
+    workspace: &str,
+) -> anyhow::Result<&'a TenantMembership> {
+    rows.iter()
+        .find(|m| m.schema_name() == workspace)
+        .ok_or_else(|| anyhow!("workspace {workspace} is not offered to this account by discovery"))
+}
+
+async fn plan(
+    ctx: &BindContext<'_>,
+    row: &TenantMembership,
+    hint: Option<&str>,
+) -> anyhow::Result<Plan> {
+    let workspace_name = row
+        .display_name
+        .clone()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| row.schema_name().to_string());
+    let first_local = first_local_person(ctx.ns).await?;
+    if row.source.as_deref() == Some("owner") {
+        // The owner's first bind: the person does not exist in the workspace yet, so
+        // the daemon offers its own first local person and its row.
+        let local = match hint {
+            Some(h) => ctx
+                .ns
+                .get_node(h)
+                .await
+                .map_err(|e| anyhow!("read person {h}: {e}"))?
+                .filter(|n| n.node_type == "person")
+                .ok_or_else(|| anyhow!("person {h} is not a local person node"))?,
+            None => first_local
+                .ok_or_else(|| anyhow!("this database has no local person to bind as the owner"))?,
+        };
+        return Ok(Plan {
+            person: local.id.clone(),
+            fields: Some(owner_person_fields(&local)),
+            workspace_name,
+            local_seed: None,
+            owner_version: Some(local.version),
+        });
+    }
+    if !matches!(row.source.as_deref(), Some("entry" | "bound")) {
+        bail!("discovery returned an unknown source for this workspace");
+    }
+    // A member, or a later device of anyone: the workspace's own person node.
+    let person = row
+        .person_node_id
+        .clone()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("discovery returned no person node for this workspace"))?;
+    if let Some(h) = hint {
+        if h != person {
+            bail!("person {h} does not match the person node discovery returned for this account");
+        }
+    }
+    let local_seed = first_local.map(|n| n.id).filter(|id| *id != person);
+    Ok(Plan {
+        person,
+        fields: None,
+        workspace_name,
+        local_seed,
+        owner_version: None,
+    })
+}
+
+/// Unbind the database again after a failed bind and forget what the bind recorded.
+async fn roll_back(ctx: &BindContext<'_>) {
+    if let Err(e) = super::write_tenant_binding(ctx.manager, ctx.db_id, "", "", false).await {
+        warn!(error = %e, "bind: could not unbind the database after a failed bind");
+    }
+    let mut st = ctx.sync_state.lock().await;
+    st.clear_bind_record();
+    if let Err(e) = st.save() {
+        warn!(error = %e, "bind: could not persist the cleared bind record");
+    }
+}
+
+/// Bind `ctx.db_id` to `workspace` with the person's own session `jwt`: discovery,
+/// local bind, `bind_identity`, outcome handling. On a failing outcome (or any
+/// error after the local bind) the database is unbound again. Nothing is pushed.
+///
+/// `person_hint` is the `person_node_id` a `BindTenant` caller named; it must agree
+/// with discovery (members) or be a local person (the owner).
+pub(crate) async fn bind_workspace(
+    ctx: &BindContext<'_>,
+    jwt: &str,
+    workspace: &str,
+    person_hint: Option<&str>,
+) -> anyhow::Result<BindResult> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("http client")?;
+    let rows = fetch_my_tenant_memberships(&http, ctx.base_url, ctx.anon_key, jwt)
+        .await
+        .context("workspace discovery")?;
+    let row = pick_row(&rows, workspace)?;
+    let plan = plan(ctx, row, person_hint).await?;
+    let uid = jwt_subject(jwt).ok_or_else(|| anyhow!("the session token carries no user id"))?;
+
+    // Consent belongs to one account on one workspace: a database that was not
+    // bound to this workspace by this same account has not confirmed its first sync
+    // here, whatever an earlier binding recorded.
+    let bound_here = matches!(
+        crate::sync_settings::get_bound_tenant(ctx.ns).await,
+        Ok(Some((bound, _))) if bound == workspace
+    );
+    let same_account = ctx.sync_state.lock().await.bound_uid() == Some(uid.as_str());
+    if !(bound_here && same_account) {
+        crate::sync_settings::set_sync_enabled(ctx.ns, false)
+            .await
+            .map_err(|e| anyhow!("reset sync consent: {e}"))?;
+    }
+    // The local bind: the named workspace, no landing collection, no consent.
+    super::write_tenant_binding(ctx.manager, ctx.db_id, workspace, "", false)
+        .await
+        .with_context(|| format!("bind workspace {workspace}"))?;
+
+    let result = match call_bind_identity(
+        &http,
+        ctx.base_url,
+        ctx.anon_key,
+        workspace,
+        jwt,
+        &plan.person,
+        plan.fields.as_ref(),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            roll_back(ctx).await;
+            return Err(e);
+        }
+    };
+    if let Some(text) = result.outcome.failure_text() {
+        info!(workspace, outcome = ?result.outcome, "bind: refused, unbinding");
+        roll_back(ctx).await;
+        return Ok(BindResult::Failed {
+            outcome: result.outcome,
+            text,
+        });
+    }
+
+    // Success: record the sync-person and the connected state. The person id lives
+    // in the daemon's sync state (the `sync-person` subtype does not exist yet).
+    let saved = {
+        let mut st = ctx.sync_state.lock().await;
+        st.set_bound_person_id(&plan.person, &uid);
+        st.set_bind_record(&plan.workspace_name, plan.local_seed.as_deref());
+        if let (Some(version), Outcome::Bound) = (plan.owner_version, result.outcome) {
+            // `bind_identity` created the owner's person in the workspace at this
+            // version, so the sweep has nothing to send for it.
+            st.mark_synced(&plan.person, version.max(0) as u64);
+        }
+        st.save()
+    };
+    if let Err(e) = saved {
+        // Without the record the member's seeded person would not stay protected.
+        roll_back(ctx).await;
+        return Err(anyhow!("persist the bind record: {e}"));
+    }
+    if let Err(e) =
+        crate::sync_settings::set_auth_status(ctx.ns, crate::sync_settings::AUTH_CONNECTED).await
+    {
+        roll_back(ctx).await;
+        return Err(anyhow!("record auth_status: {e}"));
+    }
+    info!(workspace, outcome = ?result.outcome, "bind: identity bound");
+    Ok(BindResult::Bound(Bound {
+        outcome: result.outcome,
+        person_node_id: plan.person,
+        workspace_name: plan.workspace_name,
+        role: result.role,
+        status: result.status,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud_sync::fake_postgrest::FakePostgrest;
+    use nodespace_core::SqliteStore;
+
+    #[test]
+    fn the_failure_texts_are_exact_and_only_failures_have_one() {
+        assert_eq!(
+            Outcome::UidConflict.failure_text(),
+            Some("This account is already linked to another person in this workspace.")
+        );
+        assert_eq!(
+            Outcome::PersonConflict.failure_text(),
+            Some("This person is already linked to another account.")
+        );
+        assert_eq!(
+            Outcome::Refused.failure_text(),
+            Some("This account cannot join this workspace. Contact your admin or owner.")
+        );
+        for ok in [Outcome::Bound, Outcome::AlreadyBound, Outcome::Readmitted] {
+            assert_eq!(ok.failure_text(), None, "{ok:?} proceeds");
+        }
+    }
+
+    #[test]
+    fn every_outcome_the_database_can_return_parses_and_nothing_else_does() {
+        for (name, outcome) in [
+            ("bound", Outcome::Bound),
+            ("already_bound", Outcome::AlreadyBound),
+            ("readmitted", Outcome::Readmitted),
+            ("uid_conflict", Outcome::UidConflict),
+            ("person_conflict", Outcome::PersonConflict),
+            ("refused", Outcome::Refused),
+        ] {
+            assert_eq!(Outcome::parse(name), Some(outcome));
+        }
+        for unknown in ["pending", "Bound", "", "ok"] {
+            assert_eq!(Outcome::parse(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn the_result_body_is_decoded_and_a_bad_one_is_an_error() {
+        let r = parse_bind_identity_body(
+            r#"{"outcome":"bound","person_node_id":"p","status":"suspended","role":"member"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.outcome, Outcome::Bound);
+        assert_eq!(r.status.as_deref(), Some("suspended"));
+        assert_eq!(r.role.as_deref(), Some("member"));
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            r#"{"outcome":"pending"}"#,
+            r#"{"outcome":3}"#,
+        ] {
+            assert!(parse_bind_identity_body(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_identity_is_called_in_the_workspace_schema_with_the_callers_session() {
+        let pg = FakePostgrest::start().await;
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"already_bound"}"#);
+        let http = reqwest::Client::new();
+
+        let member = call_bind_identity(&http, &pg.url, "anon-k", "tenant_x", "jwt-1", "p-1", None)
+            .await
+            .unwrap();
+        assert_eq!(member.outcome, Outcome::AlreadyBound);
+        let fields = json!({"node_type": "person", "version": 2});
+        call_bind_identity(
+            &http,
+            &pg.url,
+            "anon-k",
+            "tenant_x",
+            "jwt-1",
+            "p-2",
+            Some(&fields),
+        )
+        .await
+        .unwrap();
+
+        let calls = pg.rpc_calls("bind_identity");
+        assert_eq!(calls.len(), 2);
+        // A member's call carries p_person alone: the key itself is absent.
+        assert_eq!(calls[0].json(), json!({"p_person": "p-1"}));
+        assert!(calls[0].json().get("p_person_fields").is_none());
+        // The owner's first bind adds the fields.
+        assert_eq!(
+            calls[1].json(),
+            json!({"p_person": "p-2", "p_person_fields": fields})
+        );
+        for c in &calls {
+            assert_eq!(c.header("content-profile"), Some("tenant_x"));
+            assert_eq!(c.header("authorization"), Some("Bearer jwt-1"));
+            assert_eq!(c.header("apikey"), Some("anon-k"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_bind_identity_call_is_an_error() {
+        let pg = FakePostgrest::start().await;
+        pg.rpc("bind_identity", "403 Forbidden", r#"{"message":"no"}"#);
+        let err = call_bind_identity(
+            &reqwest::Client::new(),
+            &pg.url,
+            "k",
+            "tenant_x",
+            "j",
+            "p",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("403"), "{err}");
+    }
+
+    async fn test_ns(dir: &std::path::Path) -> Arc<NodeService> {
+        let mut store = Arc::new(SqliteStore::new(dir.join("db")).await.unwrap());
+        Arc::new(NodeService::new(&mut store).await.unwrap())
+    }
+
+    async fn note(ns: &Arc<NodeService>, text: &str) -> String {
+        ns.create_node_with_parent(nodespace_core::services::CreateNodeParams {
+            id: None,
+            node_type: "text".into(),
+            content: text.into(),
+            parent_id: None,
+            position: nodespace_core::services::InsertPositionOwned::End,
+            properties: json!({}),
+            lifecycle_status: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_pushable_id_that_is_not_the_seed_is_counted() {
+        assert!(is_pushable("n-1", None));
+        assert!(is_pushable("n-1", Some("seed")));
+        assert!(!is_pushable("seed", Some("seed")));
+        assert!(!is_pushable("", None));
+        assert!(!is_pushable(
+            nodespace_sync::device_local::SETTINGS_NODE_ID,
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_count_is_what_the_sweep_would_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let base = count_nodes_to_share(&ns, &state).await.unwrap();
+
+        let a = note(&ns, "a").await;
+        note(&ns, "b").await;
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), base + 2);
+
+        // A node already synced at its current version is not shared again.
+        let version = ns.get_node(&a).await.unwrap().unwrap().version.max(0) as u64;
+        state.lock().await.mark_synced(&a, version);
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), base + 1);
+
+        // A member's seeded person is never shared.
+        let seed = first_local_person(&ns).await.unwrap().unwrap().id;
+        let with_seed = count_nodes_to_share(&ns, &state).await.unwrap();
+        state.lock().await.set_bind_record("Acme", Some(&seed));
+        assert_eq!(
+            count_nodes_to_share(&ns, &state).await.unwrap(),
+            with_seed - 1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_local_person_is_the_oldest_and_its_fields_are_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let seeded = first_local_person(&ns).await.unwrap().expect("seeded");
+        // A person created later never displaces the seeded one.
+        let later = nodespace_core::Node::new("person".into(), String::new(), json!({}));
+        ns.create_node(later).await.unwrap();
+        assert_eq!(
+            first_local_person(&ns).await.unwrap().unwrap().id,
+            seeded.id
+        );
+
+        let f = owner_person_fields(&seeded);
+        assert_eq!(f["node_type"], "person");
+        assert_eq!(f["version"], seeded.version);
+        assert_eq!(f["properties"], seeded.properties);
+        assert_eq!(f["lifecycle_status"], seeded.lifecycle_status.as_str());
+        assert_eq!(f["created_at"], seeded.created_at.to_rfc3339());
+        assert_eq!(f["modified_at"], seeded.modified_at.to_rfc3339());
+        assert!(f.get("id").is_none(), "the id travels as p_person");
+    }
+}

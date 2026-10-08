@@ -45,6 +45,16 @@ pub struct SyncStatus {
     pub detail: String,
     /// Email of the signed-in user; empty when signed out.
     pub user_email: String,
+    /// Present with `AWAITING_FIRST_SYNC_CONFIRMATION`: what the confirmation shows.
+    pub first_sync: Option<FirstSyncPrompt>,
+}
+
+/// The first-sync confirmation's content: the workspace and how many nodes the first push
+/// would share with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FirstSyncPrompt {
+    pub workspace_name: String,
+    pub node_count: u64,
 }
 
 impl From<SyncStatusEvent> for SyncStatus {
@@ -58,6 +68,10 @@ impl From<SyncStatusEvent> for SyncStatus {
             state_name,
             detail: event.detail,
             user_email: event.user_email,
+            first_sync: event.first_sync.map(|p| FirstSyncPrompt {
+                workspace_name: p.workspace_name,
+                node_count: p.node_count,
+            }),
         }
     }
 }
@@ -69,6 +83,7 @@ impl SyncStatus {
             state: State::Disconnected as i32,
             detail: reason,
             user_email: String::new(),
+            first_sync: None,
         }
         .into()
     }

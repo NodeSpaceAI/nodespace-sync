@@ -1,16 +1,14 @@
-//! Bind a local database to a cloud tenant and start syncing it (ADR-053
-//! per-database cloud sync). This is the headless trigger for turning a
-//! freshly-created, local-only database into a synced tenant — the CLI creates
-//! databases (`nodespace database create`) but has no CloudSyncService client to
-//! bind + activate them.
+//! Bind a local database to a workspace with the signed-in session (ADR-096
+//! section 5). The CLI creates databases (`nodespace database create`) but has no
+//! CloudSyncService client to bind them. The daemon must already hold a session
+//! (sign in first); it reads discovery itself, calls `bind_identity` and answers with
+//! the typed outcome. A successful bind then waits for `ConfirmFirstSync`.
 //!
 //! Usage:
-//!   cargo run -p nodespaced-sync --example bind_tenant -- <socket> <db_id> <schema> [collection]
+//!   cargo run -p nodespaced-sync --example bind_tenant -- <socket> <db_id> <tenant_schema> [person_node_id]
 //!   cargo run -p nodespaced-sync --example bind_tenant -- <socket> <db_id>            # unbind
 //!
-//! Example (headless multi-tenant switch validation):
-//!   DBB=$(NODESPACED_SOCKET=/tmp/ns/a.sock nodespace database create "Demo" ...)
-//!   cargo run -p nodespaced-sync --example bind_tenant -- /tmp/ns/a.sock "$DBB" tenant_demo c0000000-...-001
+//! The database is made the active one first: the RPC binds the active database.
 
 use anyhow::{Context, Result};
 use tokio::net::UnixStream;
@@ -22,7 +20,7 @@ pub mod pb {
 }
 
 use pb::cloud_sync_service_client::CloudSyncServiceClient;
-use pb::BindTenantRequest;
+use pb::{ActivateDatabaseRequest, BindTenantRequest};
 
 async fn uds(path: String) -> Result<Channel> {
     Endpoint::try_from("http://[::]:50051")?
@@ -43,34 +41,41 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let socket = args
         .next()
-        .context("usage: bind_tenant <socket> <db_id> <schema> [collection]")?;
+        .context("usage: bind_tenant <socket> <db_id> <tenant_schema> [person_node_id]")?;
     let database_id = args.next().context("missing <db_id>")?;
     // An omitted schema means "unbind" (go local-only).
-    let schema = args.next().unwrap_or_default();
-    let collection = args.next().unwrap_or_default();
+    let tenant_schema = args.next().unwrap_or_default();
+    let person_node_id = args.next().unwrap_or_default();
 
     let mut client = CloudSyncServiceClient::new(uds(socket.clone()).await?);
     println!("✓ connected to daemon at {socket}");
 
+    client
+        .activate_database(ActivateDatabaseRequest {
+            database_id: database_id.clone(),
+        })
+        .await
+        .context("ActivateDatabase RPC")?;
     let resp = client
         .bind_tenant(BindTenantRequest {
-            database_id: database_id.clone(),
-            schema: schema.clone(),
-            collection,
+            tenant_schema: tenant_schema.clone(),
+            person_node_id,
         })
         .await
         .context("BindTenant RPC")?
         .into_inner();
 
-    if schema.is_empty() {
+    if tenant_schema.is_empty() {
         println!("✓ unbound database {database_id} — now local-only");
-    } else if resp.synced {
+    } else if resp.message.is_empty() {
         println!(
-            "✓ bound database {database_id} to tenant '{}' — syncing",
-            resp.schema
+            "✓ bound database {database_id} to workspace '{}' as person {} (outcome {:?}) — waiting for ConfirmFirstSync",
+            resp.tenant_schema,
+            resp.person_node_id,
+            pb::BindOutcome::try_from(resp.outcome)
         );
     } else {
-        println!("✓ bound database {database_id} to tenant '{schema}' — no session started");
+        println!("✗ not bound: {}", resp.message);
     }
     Ok(())
 }

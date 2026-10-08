@@ -276,6 +276,25 @@ fn touches_device_local_state(event: &DomainEvent) -> bool {
     }
 }
 
+/// Does this domain event concern the node `id`, as the node itself or as an
+/// endpoint of an edge? Used to keep a member's local seeded person off the wire.
+fn event_mentions_node(event: &DomainEvent, id: &str) -> bool {
+    match event {
+        DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
+            strip_thing(node_id) == id
+        }
+        DomainEvent::NodeDeleted { id: deleted, .. } => strip_thing(deleted) == id,
+        DomainEvent::RelationshipCreated { relationship }
+        | DomainEvent::RelationshipUpdated { relationship } => {
+            strip_thing(&relationship.from_id) == id || strip_thing(&relationship.to_id) == id
+        }
+        DomainEvent::RelationshipDeleted { from_id, to_id, .. } => {
+            strip_thing(from_id) == id || strip_thing(to_id) == id
+        }
+        DomainEvent::BackgroundImportFailed { .. } => false,
+    }
+}
+
 /// Core normalises node ids to the SurrealDB Thing form `node:<uuid>`; the cloud
 /// `relationships` columns are bare `UUID`. Strip the table prefix.
 fn strip_thing(thing: &str) -> &str {
@@ -1026,6 +1045,19 @@ where
         if touches_device_local_state(&envelope.event) {
             debug!("supabase push skip: the settings node and its edges stay on the device");
             return Ok(());
+        }
+        // A member's local seeded person is never pushed: the member binds the
+        // workspace person node `add_person` created, not this one.
+        if let Some(state) = &self.sync_state {
+            let seed = state
+                .lock()
+                .await
+                .local_seed_person_id()
+                .map(str::to_string);
+            if seed.is_some_and(|seed| event_mentions_node(&envelope.event, &seed)) {
+                debug!("supabase push skip: the member's local seeded person stays on the device");
+                return Ok(());
+            }
         }
         let source = envelope.metadata.source_client_id.clone();
         match envelope.event {
@@ -2087,6 +2119,97 @@ mod tests {
                 playbook_context: None,
             },
         }
+    }
+
+    /// A node event, or either end of an edge event, mentions a node.
+    #[test]
+    fn events_mention_the_nodes_they_touch() {
+        let created = |id: &str| DomainEvent::NodeCreated {
+            node_id: id.into(),
+            node_type: "person".into(),
+        };
+        assert!(event_mentions_node(&created("seed"), "seed"));
+        assert!(event_mentions_node(&created("node:seed"), "seed"));
+        assert!(!event_mentions_node(&created("other"), "seed"));
+        assert!(event_mentions_node(
+            &DomainEvent::NodeDeleted {
+                id: "seed".into(),
+                node_type: "person".into()
+            },
+            "seed"
+        ));
+        assert!(event_mentions_node(
+            &DomainEvent::RelationshipCreated {
+                relationship: rel("r", "seed", "c1", "member_of"),
+            },
+            "seed"
+        ));
+        assert!(event_mentions_node(
+            &DomainEvent::RelationshipUpdated {
+                relationship: rel("r", "c1", "seed", "has_child"),
+            },
+            "seed"
+        ));
+        assert!(event_mentions_node(
+            &DomainEvent::RelationshipDeleted {
+                id: "r".into(),
+                from_id: "seed".into(),
+                to_id: "c1".into(),
+                relationship_type: "member_of".into(),
+            },
+            "seed"
+        ));
+        assert!(!event_mentions_node(
+            &DomainEvent::RelationshipCreated {
+                relationship: rel("r", "a", "b", "has_child"),
+            },
+            "seed"
+        ));
+    }
+
+    /// A member's local seeded person is never pushed by the live path: its events
+    /// are dropped before the node is even read, while any other node still goes
+    /// through.
+    #[tokio::test]
+    async fn the_live_push_skips_the_members_local_seeded_person() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        state
+            .lock()
+            .await
+            .set_bind_record("Acme", Some("seed-person"));
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let counter = fetched.clone();
+        let consumer = test_consumer_with_state(
+            "http://127.0.0.1:1",
+            move |_id: String| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<Option<PushNode>, anyhow::Error>(None) }
+            },
+            Some(state),
+        );
+
+        consumer
+            .handle_event(env_upsert("seed-person"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fetched.load(Ordering::SeqCst),
+            0,
+            "the seed is not even read"
+        );
+        consumer
+            .handle_event(env_upsert("ordinary-node"))
+            .await
+            .unwrap();
+        assert_eq!(
+            fetched.load(Ordering::SeqCst),
+            1,
+            "other nodes still go through"
+        );
     }
 
     /// Every kind of domain event on the settings node or its `has_role` edge is

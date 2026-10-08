@@ -12,6 +12,25 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+/// A JWT-shaped access token carrying `sub` and `email` (unsigned: the daemon
+/// reads claims for display and binding and never verifies the signature).
+pub fn jwt(sub: &str, email: &str) -> String {
+    use base64::Engine as _;
+    let enc = |v: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+    };
+    format!(
+        "{}.{}.sig",
+        enc(serde_json::json!({"alg": "HS256", "typ": "JWT"})),
+        enc(serde_json::json!({"sub": sub, "email": email}))
+    )
+}
+
+/// The access token the fake Worker's `/token` answers with.
+pub fn access_token() -> String {
+    jwt("uid-1", "alice@example.test")
+}
+
 struct Inner {
     /// code -> (challenge, workspace)
     codes: HashMap<String, (String, String)>,
@@ -151,7 +170,7 @@ fn handle_token(shared: &Arc<Mutex<Inner>>, req: serde_json::Value) -> (&'static
             (
                 "200 OK",
                 serde_json::json!({
-                    "access_token": "access-1",
+                    "access_token": access_token(),
                     "refresh_token": "refresh-1",
                     "expires_in": 3600,
                     "workspace": workspace,
