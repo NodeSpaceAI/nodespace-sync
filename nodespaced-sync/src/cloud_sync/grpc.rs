@@ -5039,6 +5039,56 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// The first sweep after the confirmation files the person's existing local nodes
+    /// into the workspace's default open collection: the bind stores no landing
+    /// collection, and every atomic insert names the default one.
+    #[tokio::test]
+    async fn the_first_sweep_after_confirmation_files_nodes_into_the_default_collection() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme Inc", "person-ws-1")],
+            MEMBER_BOUND,
+        )
+        .await;
+        pg.rpc("insert_node_with_member_of", "201 Created", "");
+        let (svc, _dir, pg) = svc_for_worker_with(&worker, "", pg).await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        for i in 0..3 {
+            write_local_note(&default_ns, &format!("note {i}")).await;
+        }
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let (_, stored) = crate::sync_settings::get_bound_tenant(&default_ns)
+            .await
+            .unwrap()
+            .expect("bound");
+        assert!(stored.is_empty(), "the bind stores no landing collection");
+
+        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
+            .await
+            .expect("confirming starts the first sync");
+
+        let mut inserts = Vec::new();
+        for _ in 0..100 {
+            inserts = pg.rpc_calls("insert_node_with_member_of");
+            if inserts.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            inserts.len() >= 3,
+            "the notes reach the workspace: {:?}",
+            pg.requests()
+        );
+        for call in &inserts {
+            assert_eq!(
+                call.json()["p_collection_id"],
+                nodespace_sync::push::DEFAULT_COLLECTION_ID
+            );
+        }
+        svc.deactivate_locked().await;
+    }
+
     #[tokio::test]
     async fn confirming_with_nothing_waiting_is_refused() {
         let (svc, _dir) = make_test_svc().await;

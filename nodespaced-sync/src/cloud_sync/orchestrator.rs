@@ -2278,7 +2278,8 @@ fn build_fetch(
             // ran, so it takes the UPDATE path and was never inserted — the
             // conflict path re-inserts it atomically with member_of, and needs the
             // collection to do so.
-            let collection_id = Some(collection.clone());
+            let collection_id =
+                Some(nodespace_sync::push::landing_collection(Some(&collection)).to_string());
             // Local parent (its has_child parent), for structural-conflict
             // detection AND, on a resolved structural win, the move repair
             // (`repush_parent_move`). `LocalParent::from_lookup` keeps a failed
@@ -2876,6 +2877,73 @@ mod tests {
             "recorded at the version the rebase produced — recording the local version \
              (3) is what hid the unpushed edit from every later sweep"
         );
+    }
+
+    /// The first sweep of a workspace bound by sign-in (the binding stores no
+    /// collection) files every local node into the workspace's default open
+    /// collection: the atomic insert carries the default collection's id, never an
+    /// empty one.
+    #[tokio::test]
+    async fn first_sweep_without_a_stored_collection_lands_in_the_default_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                (201, String::new())
+            }
+            "GET" => (200, "[]".to_string()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.collection = String::new();
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let inserts: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|(m, p, _)| {
+                m == "POST" && p.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+            })
+            .map(|(_, _, body)| serde_json::from_str(body).expect("JSON body"))
+            .collect();
+        let ours = inserts
+            .iter()
+            .find(|b| b["p_node"]["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("the local node is pushed: {requests:?}"));
+        assert_eq!(
+            ours["p_collection_id"],
+            nodespace_sync::push::DEFAULT_COLLECTION_ID
+        );
+        assert!(
+            inserts
+                .iter()
+                .all(|b| b["p_collection_id"] == nodespace_sync::push::DEFAULT_COLLECTION_ID),
+            "every node of the first sweep lands in the default collection: {inserts:?}"
+        );
+    }
+
+    /// The live-push resolver stamps the default collection on a node when the
+    /// binding stores none, and keeps a stored collection otherwise.
+    #[tokio::test]
+    async fn the_push_resolver_files_a_node_into_the_default_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
+
+        let fetch = build_fetch(ns.clone(), String::new());
+        let push = fetch(id.clone()).await.unwrap().expect("node exists");
+        assert_eq!(
+            push.collection_id.as_deref(),
+            Some(nodespace_sync::push::DEFAULT_COLLECTION_ID)
+        );
+
+        let fetch = build_fetch(ns, "c-own".to_string());
+        let push = fetch(id).await.unwrap().expect("node exists");
+        assert_eq!(push.collection_id.as_deref(), Some("c-own"));
     }
 
     /// A fresh install regenerates scaffolding — date pages, core-schema slugs —

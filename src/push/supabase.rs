@@ -1146,16 +1146,11 @@ where
 
         match push.expected_cloud_version {
             None => {
-                // First push: atomic node + member_of. Without a collection the
-                // node would be an RLS-invisible orphan — refuse rather than
-                // write a row nobody (not even the author) can read back.
-                let Some(collection) = push.collection_id.as_deref() else {
-                    warn!(
-                        node_id,
-                        "supabase push skip: new node has no collection for atomic insert"
-                    );
-                    return Ok(());
-                };
+                // First push: atomic node + member_of, into the node's collection or,
+                // when it names none, the workspace's default open collection (the
+                // writer substitutes it: a node never goes in without a collection,
+                // it would be an RLS-invisible orphan).
+                let collection = push.collection_id.as_deref().unwrap_or_default();
                 let outcome = self
                     .writer
                     .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
@@ -1266,7 +1261,8 @@ where
                     self.lost_lww_debounce.note_loss(id).await;
                     return;
                 }
-                if let Some(collection) = push.collection_id.as_deref() {
+                {
+                    let collection = push.collection_id.as_deref().unwrap_or_default();
                     match self
                         .writer
                         .insert_node_with_member_of(
@@ -1302,8 +1298,6 @@ where
                             error!(error = %e, node_id = id, "supabase push: re-insert after cloud-absent errored")
                         }
                     }
-                } else {
-                    warn!(node_id = id, "supabase push conflict: cloud row gone and no collection — nothing to re-insert into");
                 }
                 return;
             }
@@ -1817,10 +1811,7 @@ where
                 warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint not found locally — giving up (sweep backstop)");
                 return Ok(());
             };
-            let Some(collection) = push.collection_id.as_deref() else {
-                warn!(rel_id = %rel.id, node_id = missing, "supabase push: missing edge endpoint has no collection for atomic insert — giving up");
-                return Ok(());
-            };
+            let collection = push.collection_id.as_deref().unwrap_or_default();
             // Always the atomic INSERT path (never the OCC UPDATE): the cloud row is
             // what's missing, regardless of what the local sync state believes.
             match self
@@ -2531,6 +2522,136 @@ mod tests {
                 "/rest/v1/relationships".to_string(),
             ],
             "edge → endpoint push → edge retry, in order, exactly once each"
+        );
+    }
+
+    const DEFAULT_COLLECTION: &str = crate::push::DEFAULT_COLLECTION_ID;
+
+    /// A resolver for one node with the given collection id and OCC base.
+    fn landing_fetch(
+        collection: Option<&'static str>,
+        expected: Option<i64>,
+        version: i64,
+    ) -> impl Fn(String) -> GateFut + Send + Sync + 'static {
+        move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "x", "version": version }),
+                    expected_cloud_version: expected,
+                    collection_id: collection.map(str::to_string),
+                    version,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: LocalParent::Root,
+                }))
+            })
+        }
+    }
+
+    /// The `p_collection_id` of every atomic node insert the server received.
+    fn inserted_collections(requests: &[crate::push::test_server::Recorded]) -> Vec<String> {
+        requests
+            .iter()
+            .filter(|r| r.head.contains("/rest/v1/rpc/insert_node_with_member_of"))
+            .map(|r| {
+                let body: Value = serde_json::from_str(&r.body).expect("JSON body");
+                body["p_collection_id"]
+                    .as_str()
+                    .expect("p_collection_id")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The live push of a NEW node whose database binding stores no collection (the
+    /// sign-in bind stores none) files it into the workspace's default open
+    /// collection instead of skipping it. A database that still names a collection
+    /// of its own keeps it.
+    #[tokio::test]
+    async fn live_push_of_a_new_node_lands_in_the_default_collection() {
+        use crate::push::test_server;
+
+        for (given, expected) in [
+            (None, DEFAULT_COLLECTION),
+            (Some(""), DEFAULT_COLLECTION),
+            (Some("c-own"), "c-own"),
+        ] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let consumer = test_consumer(&base, landing_fetch(given, None, 1));
+
+            consumer
+                .handle_node_upsert("n1".into(), None)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                inserted_collections(&requests.lock().unwrap()),
+                vec![expected.to_string()],
+                "collection given as {given:?}"
+            );
+        }
+    }
+
+    /// A node created and typed into before its create event was pushed takes the
+    /// UPDATE path, finds no cloud row and is re-inserted: with no collection it goes
+    /// into the default open collection rather than being dropped.
+    #[tokio::test]
+    async fn create_race_reinsert_lands_in_the_default_collection() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path == "/rest/v1/rpc/insert_node_with_member_of" {
+                (201, String::new())
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, "[]".to_string()) // OCC UPDATE: 0 rows, and the probe: no cloud row
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let consumer = test_consumer(&base, landing_fetch(None, Some(1), 2));
+
+        consumer
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            inserted_collections(&requests.lock().unwrap()),
+            vec![DEFAULT_COLLECTION.to_string()]
+        );
+    }
+
+    /// The edge-before-node heal inserts the missing endpoint through the same atomic
+    /// insert: with no collection it lands in the default open collection.
+    #[tokio::test]
+    async fn edge_endpoint_heal_lands_in_the_default_collection() {
+        use crate::push::test_server;
+
+        let fk_body = r#"{"code":"23503","details":"Key (in_node)=(parent-1) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
+            ("/rest/v1/relationships", 1) => (409, fk_body.to_string()),
+            ("/rest/v1/relationships", _) => (201, String::new()),
+            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let consumer = test_consumer(&base, landing_fetch(None, None, 1));
+
+        consumer
+            .handle_rel_upsert(
+                rel("r1", "node:parent-1", "node:child-1", "has_child"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            inserted_collections(&requests.lock().unwrap()),
+            vec![DEFAULT_COLLECTION.to_string()]
         );
     }
 

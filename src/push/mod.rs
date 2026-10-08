@@ -28,6 +28,24 @@ pub mod supabase;
 /// nested concurrency is tuned in one place.
 pub const PUSH_CONCURRENCY: usize = 24;
 
+/// The id of every workspace's default open collection: the landing place of a new
+/// node when the database binding stores no collection of its own (the sign-in bind
+/// stores none). The tenant schema seeds this row for each workspace; it has no member
+/// edge, so it is open to every active member (ADR-037), and nothing syncs as
+/// restricted by default (ADR-096).
+pub const DEFAULT_COLLECTION_ID: &str = "c0000000-0000-0000-0000-000000000001";
+
+/// The collection a new node is filed into: the one given when it is non-empty, else
+/// the workspace's [`DEFAULT_COLLECTION_ID`]. Every atomic node insert goes through
+/// this (see [`PostgrestWriter::insert_node_with_member_of`]), so no push path can
+/// send a node with an empty collection or skip it for lacking one.
+pub fn landing_collection(collection: Option<&str>) -> &str {
+    match collection {
+        Some(c) if !c.is_empty() => c,
+        _ => DEFAULT_COLLECTION_ID,
+    }
+}
+
 pub use postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter, WriteOutcome};
 pub use supabase::{PushNode, SupabasePushConsumer};
 
