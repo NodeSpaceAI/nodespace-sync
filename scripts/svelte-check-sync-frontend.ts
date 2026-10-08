@@ -63,8 +63,13 @@ if (import.meta.main) {
   const appDir = join(core, 'packages/desktop-app');
   const kitConfig = join(appDir, '.svelte-kit/tsconfig.json');
   if (!existsSync(kitConfig)) {
-    console.error(`error: ${kitConfig} is missing; run the frontend build (or \`bunx svelte-kit sync\`) in ${appDir} first`);
-    process.exit(2);
+    // SvelteKit's generated tsconfig; the frontend build writes it too, but this check must not
+    // depend on the build having run.
+    const sync = Bun.spawnSync(['bunx', 'svelte-kit', 'sync'], { cwd: appDir, stdout: 'inherit', stderr: 'inherit' });
+    if (sync.exitCode !== 0 || !existsSync(kitConfig)) {
+      console.error(`error: could not generate ${kitConfig} (\`bunx svelte-kit sync\` in ${appDir}); did core's \`bun install\` run?`);
+      process.exit(2);
+    }
   }
   // With bun workspaces core's node_modules sits at the repository root.
   const modulesDir = existsSync(join(appDir, 'node_modules/svelte')) ? join(appDir, 'node_modules') : join(core, 'node_modules');

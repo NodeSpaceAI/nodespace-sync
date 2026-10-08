@@ -17,7 +17,7 @@
 # in Cargo.toml at <repo>/.core:
 #
 #   git clone https://github.com/NodeSpaceAI/nodespace-core.git .core
-#   git -C .core checkout "$(grep -m1 -o 'rev = "[0-9a-f]*"' Cargo.toml | cut -d'"' -f2)"
+#   git -C .core -c core.hooksPath=/dev/null checkout "$(grep -m1 -o 'rev = "[0-9a-f]*"' Cargo.toml | cut -d'"' -f2)"
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,7 +41,9 @@ bun "$REPO/scripts/check-core-lock-alignment.ts"
 bun "$REPO/scripts/check-sync-frontend-imports.ts"
 
 step "core's frontend, with the Sync extension"
-[ -d "$CORE/node_modules" ] || (cd "$CORE" && bun install --frozen-lockfile)
+# --ignore-scripts: core's `prepare` installs its own Rust tooling into the checkout and wires its
+# git hooks, neither of which this build uses.
+[ -d "$CORE/node_modules" ] || (cd "$CORE" && bun install --frozen-lockfile --ignore-scripts)
 (cd "$CORE/packages/desktop-app" && NODESPACE_EXTENSIONS="$REPO/app/frontend/index.ts" bun run build)
 
 step "core's CLI and skill installer, from core's release"

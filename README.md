@@ -32,7 +32,7 @@ built from a pinned core checkout at `.core/` with the Sync frontend (`app/front
 
 ```bash
 git clone https://github.com/NodeSpaceAI/nodespace-core.git .core
-git -C .core checkout "$(grep -m1 -o 'rev = "[0-9a-f]*"' Cargo.toml | cut -d'"' -f2)"
+git -C .core -c core.hooksPath=/dev/null checkout "$(grep -m1 -o 'rev = "[0-9a-f]*"' Cargo.toml | cut -d'"' -f2)"
 CORE_RELEASE=v0.3.4 bun run build:app   # unsigned debug .app under target/debug/bundle/macos/
 ```
 

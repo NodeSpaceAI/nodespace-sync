@@ -120,7 +120,7 @@ if (!pinsOnly) {
   if (existsSync(join(CORE_CHECKOUT, '.git'))) {
     console.log('Moving .core to the new pin ...');
     await $`git -C ${CORE_CHECKOUT} fetch -q origin ${newRev}`;
-    await $`git -C ${CORE_CHECKOUT} checkout -q --detach ${newRev}`;
+    await $`git -C ${CORE_CHECKOUT} -c core.hooksPath=/dev/null checkout -q --detach ${newRev}`;
     for (const step of appSteps) {
       console.log(`+ ${step}`);
       await $`bun ${step.split(' ').slice(1)}`.cwd(REPO_ROOT);

@@ -657,7 +657,8 @@ export function summarizeSvelteCheck(output: string, max: number): string[] {
 async function ensureCoreCheckout(root: string, rev: string, opts: Options): Promise<string> {
   const dir = join(root, '.core');
   const git = async (...args: string[]) => {
-    const r = await sh(['git', '-C', dir, ...args], root);
+    // Core's own hooks (its husky post-checkout) have no business running here.
+    const r = await sh(['git', '-C', dir, '-c', 'core.hooksPath=/dev/null', ...args], root);
     if (r.code !== 0) throw new Error(`git ${args.join(' ')} failed in .core: ${r.stderr.trim().split('\n').slice(-5).join(' | ')}`);
   };
   if (!existsSync(join(dir, '.git'))) {
@@ -670,7 +671,9 @@ async function ensureCoreCheckout(root: string, rev: string, opts: Options): Pro
   const have = await sh(['git', '-C', dir, 'cat-file', '-e', `${rev}^{commit}`], root);
   if (have.code !== 0) await git('fetch', '-q', opts.coreDir ?? CORE_GIT, rev);
   await git('checkout', '-q', '--detach', rev);
-  const install = await sh(['bun', 'install', '--frozen-lockfile'], dir);
+  // --ignore-scripts: core's `prepare` installs its own Rust tooling into the checkout and wires
+  // its git hooks, neither of which the Sync checks use.
+  const install = await sh(['bun', 'install', '--frozen-lockfile', '--ignore-scripts'], dir);
   if (install.code !== 0) throw new Error(`bun install in .core failed:\n${lastLines(install.stdout + install.stderr, 15).join('\n')}`);
   return dir;
 }
