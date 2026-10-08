@@ -1,8 +1,7 @@
 //! Persisted Sync session (keychain-backed since S2) — survives daemon
 //! restarts so a returning user resumes without re-signing-in.
 //!
-//! Stores ONLY the rotating **refresh token** (+ the non-secret worker URL) in the
-//! OS keychain via [`super::keychain`] — never the access JWT (short-lived; a
+//! Stores ONLY the rotating **refresh token** in the OS keychain via [`super::keychain`] — never the access JWT (short-lived; a
 //! refresh grant re-mints it on boot), and never a plaintext file. On boot the
 //! daemon seeds an already-expired [`super::token::TokenEntry`] carrying this
 //! refresh token and lets the orchestrator's proactive-refresh step mint a fresh
@@ -19,20 +18,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedSession {
     pub refresh_token: String,
-    pub worker_url: String,
 }
 
-/// Persist the rotating refresh token + worker URL to the keychain (one item per
-/// `user_id`). Best-effort at the call site — callers log and continue.
-pub fn save(
-    store: &dyn SecretStore,
-    user_id: &str,
-    refresh_token: &str,
-    worker_url: &str,
-) -> Result<()> {
+/// Persist the rotating refresh token to the keychain. The store is already scoped
+/// to one workspace (`service = nodespace.<tenant schema>`), so there is one item
+/// per workspace and `user_id` is its account. The Worker host is NOT stored: it
+/// comes from the plist environment on every boot. Best-effort at the call site —
+/// callers log and continue.
+pub fn save(store: &dyn SecretStore, user_id: &str, refresh_token: &str) -> Result<()> {
     let json = serde_json::to_string(&PersistedSession {
         refresh_token: refresh_token.to_string(),
-        worker_url: worker_url.to_string(),
     })?;
     store.set(user_id, &json)
 }
@@ -79,14 +74,13 @@ mod tests {
         let store = InMemoryStore::default();
 
         assert!(load(&store, "u1").is_none(), "nothing persisted yet");
-        save(&store, "u1", "rt-abc", "https://pro.nodespace.ai").unwrap();
+        save(&store, "u1", "rt-abc").unwrap();
 
         let got = load(&store, "u1").expect("round-trips");
         assert_eq!(got.refresh_token, "rt-abc");
-        assert_eq!(got.worker_url, "https://pro.nodespace.ai");
 
         // Overwrite (token rotation) replaces in place.
-        save(&store, "u1", "rt-2", "https://pro.nodespace.ai").unwrap();
+        save(&store, "u1", "rt-2").unwrap();
         assert_eq!(load(&store, "u1").unwrap().refresh_token, "rt-2");
 
         clear(&store, "u1").expect("delete succeeds");
@@ -104,7 +98,7 @@ mod tests {
         let store = InMemoryStore::default();
 
         // A live session was persisted, then revoked / signed-out (keychain wiped).
-        save(&store, "u1", "rt-abc", "https://pro.nodespace.ai").unwrap();
+        save(&store, "u1", "rt-abc").unwrap();
         assert!(
             load(&store, "u1").is_some(),
             "precondition: session present"

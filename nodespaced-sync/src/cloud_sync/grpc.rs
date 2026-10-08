@@ -8,8 +8,8 @@
 //! [`nodespace_sync::SupabaseSyncService`] on that JWT and bridges its status
 //! into the gRPC-facing watch channel.
 //!
-//! The boot path (`--auto-signin`) signs in via the Supabase Auth password grant
-//! ([`nodespace_sync::auth::supabase::sign_in_password`]) and calls
+//! The dev/test boot path (`--auto-signin`, debug builds only) starts on a
+//! pre-acquired access token (no password grant exists) and calls
 //! [`spawn_orchestrator`] directly, so the daemon can come up with sync already
 //! running for the two-daemon smoke that has no browser.
 
@@ -200,99 +200,14 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         req: Request<InitiateOAuthRequest>,
     ) -> Result<Response<InitiateOAuthResponse>, Status> {
         let req = req.into_inner();
-        let worker_url = req.worker_url.clone();
-        let user_hint = req.user_hint.clone();
-        let provider = req.provider.clone();
         let attempt_id = uuid::Uuid::new_v4().to_string();
-        info!(attempt = %attempt_id, worker = %worker_url, provider = %provider, "InitiateOAuth: starting");
+        info!(attempt = %attempt_id, "InitiateOAuth: starting");
 
-        // Re-authentication targets the ACTIVE database (ADR-053 single-active
-        // sync), not unconditionally the boot/default one: a switched database
-        // whose session expired must resume on that SAME database, not silently
-        // restart sync on the one the daemon booted on while every edit the user
-        // makes in the switched database keeps not syncing. Resolved synchronously
-        // (before opening a browser) so a stale/unresolvable target fails fast as
-        // an RPC error instead of only surfacing later via the status stream.
-        let (target_db_id, node_service, config, sync_state) =
-            match self.interactive_signin_target().await {
-                Ok(t) => t,
-                Err(e) => {
-                    error!(error = %e, "InitiateOAuth: could not resolve a sign-in target");
-                    return Err(Status::failed_precondition(e.to_string()));
-                }
-            };
-
-        let status_tx = self.status_tx.clone();
-        // Register through the registrar so that a later switch can stop this
-        // session (single-active sync).
-        let registrar = self.session_registrar();
-        let handles = self.handles_for(sync_state, config.schema.clone());
-
-        tokio::spawn(async move {
-            let detail = if provider.is_empty() {
-                format!("opening browser to {worker_url}")
-            } else {
-                format!("opening browser to sign in with {provider}")
-            };
-            let _ = status_tx.send(SyncStatusEvent {
-                state: PbState::Authenticating as i32,
-                detail,
-                ..Default::default()
-            });
-
-            let pkce = Pkce {
-                worker_url: worker_url.clone(),
-                user_hint,
-                timeout: Duration::from_secs(300),
-                provider,
-                supabase_url: config.base_url.clone(),
-                anon_key: config.anon_key.clone(),
-            };
-            let outcome = match pkce.run().await {
-                Ok(o) => o,
-                Err(e) => {
-                    error!(error = %e, "PKCE failed");
-                    let _ = status_tx.send(SyncStatusEvent {
-                        state: PbState::Error as i32,
-                        detail: format!("PKCE failed: {e}"),
-                        ..Default::default()
-                    });
-                    return;
-                }
-            };
-
-            let expires_in_secs = outcome.expires_in.unwrap_or(3600).max(60);
-            handles
-                .token_store
-                .set(TokenEntry {
-                    access_token: outcome.jwt,
-                    refresh_token: outcome.refresh_token,
-                    expires_at: Utc::now() + ChronoDuration::seconds(expires_in_secs),
-                })
-                .await;
-            *handles.last_worker_url.lock().await = Some(worker_url.clone());
-            // Record the session BEFORE persisting it. `begin` is what puts this
-            // tenant within sign-out's reach, and `persist_session` is what writes the
-            // credential — doing them the other way round would leave a window in
-            // which a keychain item exists that nothing has named. `target_db_id`
-            // may be a switched (non-boot) database, so this schema is not always
-            // the boot config's — `begin`'s ledger record is what keeps that
-            // tenant within sign-out's reach regardless of which database it is.
-            let child = registrar.begin(target_db_id, config.schema.clone()).await;
-            // Persist so a daemon restart resumes without re-signing-in.
-            handles.persist_session(&config.user_id).await;
-            let _ = handles
-                .auth_state_tx
-                .send(crate::auth::AuthState::Authenticated);
-
-            let _ = status_tx.send(SyncStatusEvent {
-                state: PbState::Connecting as i32,
-                detail: "orchestrator: connecting to Supabase".into(),
-                ..Default::default()
-            });
-            spawn_orchestrator(handles, node_service, config, status_tx, child);
-        });
-
+        // Resolved synchronously (before opening a browser) so an unavailable
+        // configuration or a stale target fails fast as an RPC error instead of
+        // only surfacing later via the status stream.
+        let task = self.begin_signin().await?;
+        tokio::spawn(task.run(req.user_hint));
         Ok(Response::new(InitiateOAuthResponse { attempt_id }))
     }
 
@@ -458,8 +373,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         _req: Request<TriggerSyncRequest>,
     ) -> Result<Response<TriggerSyncResponse>, Status> {
-        let Some(worker_url) = self.last_worker_url.lock().await.clone() else {
-            // Password-grant / no-Worker path: nothing to refresh.
+        let Ok(worker_url) = self.config.worker_url() else {
+            // No Worker host configured (sync unavailable): nothing to refresh.
             return Ok(Response::new(TriggerSyncResponse {}));
         };
         let config = RefreshConfig::worker(worker_url);
@@ -870,6 +785,265 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 }
             }
         }
+    }
+}
+
+/// One browser sign-in attempt, resolved up front by
+/// [`CloudSyncSvc::begin_signin`] and run in the background.
+///
+/// The daemon has ONE sign-in path: the Worker's PKCE flow on the host from
+/// `NODESPACED_SYNC_HOST`. The workspace is chosen in the browser; the `/token`
+/// response names it and [`SigninTask::complete`] binds that workspace and no other.
+pub(crate) struct SigninTask {
+    manager: Arc<nodespace_daemon::DatabaseManager>,
+    status_tx: tokio::sync::watch::Sender<SyncStatusEvent>,
+    registrar: super::SessionRegistrar,
+    handles: super::OrchestratorHandles,
+    db_id: String,
+    node_service: Arc<nodespace_core::NodeService>,
+    config: super::SyncConfig,
+    worker_url: String,
+    /// The service-wide transition lock and active-session slot: completing a
+    /// sign-in binds a database and starts a session, so it serializes with
+    /// `activate` / `SignOut` and re-checks its target under the lock.
+    transition_lock: Arc<tokio::sync::Mutex<()>>,
+    active: Arc<tokio::sync::Mutex<Option<super::ActiveSession>>>,
+    default_db_id: String,
+    /// Test seam: the landing collection id to bind instead of minting one. The
+    /// pinned core rev does not accept `restrictedToMembers` on a `collection`
+    /// until the `sync-collection` subtype lands, so minting fails there.
+    #[cfg(test)]
+    fixed_collection: Option<String>,
+}
+
+impl SigninTask {
+    /// Drive the whole attempt: browser, code exchange, bind, sync.
+    async fn run(self, user_hint: String) {
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::Authenticating as i32,
+            detail: "opening the browser to sign in".into(),
+            ..Default::default()
+        });
+        let pkce = Pkce {
+            worker_url: self.worker_url.clone(),
+            user_hint,
+            timeout: Duration::from_secs(300),
+        };
+        match pkce.run().await {
+            Ok(outcome) => {
+                if let Err(e) = self.complete(outcome).await {
+                    error!(error = %e, "sign-in could not be completed");
+                }
+            }
+            Err(e) => {
+                error!(error = %e, "PKCE failed");
+                let _ = self.status_tx.send(SyncStatusEvent {
+                    state: PbState::Error as i32,
+                    detail: format!("PKCE failed: {e}"),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    /// Bind the workspace the token response names, keep the session and start
+    /// sync. Returns the bound workspace.
+    ///
+    /// - A database already bound to a DIFFERENT workspace is refused before any
+    ///   token or keychain write: the daemon binds the named workspace and no other,
+    ///   and never rebinds a database behind the person's back.
+    /// - An unbound database is bound to the named workspace with a freshly minted
+    ///   restricted landing collection. Binding does not opt the database into
+    ///   pushing: that waits for the person's confirmation.
+    /// - The refresh token is persisted to the keychain item of that workspace
+    ///   (`nodespace.<tenant schema>`), the access token stays in memory.
+    pub(crate) async fn complete(
+        mut self,
+        outcome: crate::auth::pkce::PkceOutcome,
+    ) -> anyhow::Result<String> {
+        let workspace = outcome.workspace.clone();
+        // The browser wait can last minutes; everything below acts on the state as
+        // it is NOW, under the same lock `activate` and `SignOut` hold.
+        let _transition = self.transition_lock.lock().await;
+        let refuse = |status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>, msg: String| {
+            let _ = status_tx.send(SyncStatusEvent {
+                state: PbState::Error as i32,
+                detail: msg.clone(),
+                ..Default::default()
+            });
+            anyhow!(msg)
+        };
+
+        // The target must still be the database this attempt started on.
+        let still_target = match self.active.lock().await.as_ref() {
+            Some(a) => a.db_id == self.db_id,
+            None => self.db_id == self.default_db_id,
+        };
+        if !still_target {
+            return Err(refuse(
+                &self.status_tx,
+                "The active database changed while the browser sign-in was open. \
+                 Nothing was changed; sign in again."
+                    .into(),
+            ));
+        }
+        // Re-read the binding from the database itself, never from a snapshot.
+        let db_ns = match async {
+            let id = self
+                .manager
+                .resolve_database_id(Some(self.db_id.as_str()))
+                .await?;
+            anyhow::Ok(
+                self.manager
+                    .get_or_open(&id)
+                    .await?
+                    .node_service_grpc
+                    .node_service(),
+            )
+        }
+        .await
+        {
+            Ok(ns) => ns,
+            Err(e) => {
+                return Err(refuse(
+                    &self.status_tx,
+                    format!("Could not open the database: {e:#}"),
+                ))
+            }
+        };
+        let (cur_schema, cur_collection) = crate::sync_settings::get_bound_tenant(&db_ns)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.config.schema = cur_schema;
+        self.config.collection = cur_collection;
+
+        if !self.config.schema.is_empty() && self.config.schema != workspace {
+            return Err(refuse(
+                &self.status_tx,
+                format!(
+                    "This database is bound to workspace {}, but the sign-in chose workspace \
+                     {workspace}. Nothing was changed.",
+                    self.config.schema
+                ),
+            ));
+        }
+        if self.config.schema.is_empty() {
+            let bind = async {
+                super::ensure_schema_free(&self.manager, &self.db_id, &workspace).await?;
+                #[cfg(test)]
+                let fixed = self.fixed_collection.clone();
+                #[cfg(not(test))]
+                let fixed: Option<String> = None;
+                let collection = match fixed {
+                    Some(c) => c,
+                    None => super::mint_restricted_landing_collection(&self.node_service).await?,
+                };
+                super::write_tenant_binding(
+                    &self.manager,
+                    &self.db_id,
+                    &workspace,
+                    &collection,
+                    false,
+                )
+                .await?;
+                anyhow::Ok(collection)
+            };
+            match bind.await {
+                Ok(collection) => {
+                    self.config.schema = workspace.clone();
+                    self.config.collection = collection;
+                }
+                Err(e) => {
+                    // Best effort: leave the database unbound, not half bound.
+                    let _ = super::write_tenant_binding(&self.manager, &self.db_id, "", "", false)
+                        .await;
+                    return Err(refuse(
+                        &self.status_tx,
+                        format!("Could not bind workspace {workspace}: {e:#}"),
+                    ));
+                }
+            }
+        }
+        self.handles.schema = workspace.clone();
+
+        let expires_in_secs = outcome.expires_in.unwrap_or(3600).max(60);
+        self.handles
+            .token_store
+            .set(TokenEntry {
+                access_token: outcome.jwt,
+                refresh_token: outcome.refresh_token,
+                expires_at: Utc::now() + ChronoDuration::seconds(expires_in_secs),
+            })
+            .await;
+        // Record the session BEFORE persisting it. `begin` is what puts this
+        // tenant within sign-out's reach, and `persist_session` is what writes the
+        // credential — doing them the other way round would leave a window in
+        // which a keychain item exists that nothing has named.
+        let child = self
+            .registrar
+            .begin(self.db_id.clone(), workspace.clone())
+            .await;
+        // Persist so a daemon restart resumes without re-signing-in.
+        self.handles.persist_session(&self.config.user_id).await;
+        let _ = self
+            .handles
+            .auth_state_tx
+            .send(crate::auth::AuthState::Authenticated);
+
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::Connecting as i32,
+            detail: "orchestrator: connecting to Supabase".into(),
+            ..Default::default()
+        });
+        spawn_orchestrator(
+            self.handles,
+            self.node_service,
+            self.config,
+            self.status_tx,
+            child,
+        );
+        Ok(workspace)
+    }
+}
+
+impl CloudSyncSvc {
+    /// Resolve a browser sign-in attempt: refuse it when sync is unavailable
+    /// (missing or invalid plist environment) and pick the target database — the
+    /// ACTIVE one (ADR-053 single-active sync), not unconditionally the boot one: a
+    /// switched database whose session expired must resume on that SAME database.
+    pub(crate) async fn begin_signin(&self) -> Result<SigninTask, Status> {
+        if let Some(reason) = self.config.unavailable_reason() {
+            return Err(Status::failed_precondition(format!(
+                "sync is unavailable: {reason}. Databases keep working as local."
+            )));
+        }
+        let worker_url = self
+            .config
+            .worker_url()
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let (db_id, node_service, config, sync_state) =
+            self.interactive_signin_target().await.map_err(|e| {
+                error!(error = %e, "InitiateOAuth: could not resolve a sign-in target");
+                Status::failed_precondition(e.to_string())
+            })?;
+        let handles = self.handles_for(sync_state, config.schema.clone());
+        Ok(SigninTask {
+            manager: self.manager.clone(),
+            status_tx: self.status_tx.clone(),
+            registrar: self.session_registrar(),
+            handles,
+            db_id,
+            node_service,
+            config,
+            worker_url,
+            transition_lock: self.transition_lock.clone(),
+            active: self.active.clone(),
+            default_db_id: self.default_db_id.clone(),
+            #[cfg(test)]
+            fixed_collection: None,
+        })
     }
 }
 
@@ -1399,10 +1573,9 @@ mod tests {
             schema: "tenant_demo".into(),
             collection: "c0000000-0000-0000-0000-000000000001".into(),
             user_id: "alice".into(),
-            #[cfg(debug_assertions)]
-            email: "alice@example.com".into(),
-            #[cfg(debug_assertions)]
-            password: "pw".into(),
+            // A valid, never-contacted host: tests that exercise a real Worker
+            // override it with their fake's loopback URL.
+            worker_host: "sync.test.invalid".into(),
             #[cfg(debug_assertions)]
             access_token: String::new(),
         }
@@ -1444,6 +1617,12 @@ mod tests {
     /// service — and so a test can "restart" the daemon over the same state via
     /// [`restart_svc`].
     async fn make_test_svc() -> (CloudSyncSvc, tempfile::TempDir) {
+        make_test_svc_with(make_test_config()).await
+    }
+
+    async fn make_test_svc_with(
+        config: super::super::SyncConfig,
+    ) -> (CloudSyncSvc, tempfile::TempDir) {
         use crate::auth::keychain::InMemoryStoreFactory;
         use nodespace_core::SqliteStore;
 
@@ -1464,7 +1643,7 @@ mod tests {
         let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
         let ledger = PersistedTenantLedger::load(dir.path().join("tenants.json"));
         let svc = CloudSyncSvc::new(
-            make_test_config(),
+            config,
             ns,
             manager,
             default_id,
@@ -1528,7 +1707,7 @@ mod tests {
         let (svc, _dir) = make_test_svc().await;
 
         let boot = svc.secrets.store_for(&svc.config.schema);
-        crate::auth::session::save(&*boot, &svc.config.user_id, "rt", "http://w").unwrap();
+        crate::auth::session::save(&*boot, &svc.config.user_id, "rt").unwrap();
         assert!(
             boot.get(&svc.config.user_id).unwrap().is_some(),
             "precondition: refresh token persisted"
@@ -1583,7 +1762,7 @@ mod tests {
             .into_iter()
             .map(|schema| {
                 let store = svc.secrets.store_for(schema);
-                crate::auth::session::save(&*store, &svc.config.user_id, "rt", "http://w").unwrap();
+                crate::auth::session::save(&*store, &svc.config.user_id, "rt").unwrap();
                 (schema.to_string(), store)
             })
             .collect();
@@ -1641,7 +1820,7 @@ mod tests {
         );
 
         let prior = svc.secrets.store_for("tenant_prior");
-        crate::auth::session::save(&*prior, &svc.config.user_id, "rt", "http://w").unwrap();
+        crate::auth::session::save(&*prior, &svc.config.user_id, "rt").unwrap();
 
         svc.do_sign_out().await;
 
@@ -1695,7 +1874,7 @@ mod tests {
         svc.deactivate_locked().await;
 
         let orphan = svc.secrets.store_for("tenant_unmirrored");
-        crate::auth::session::save(&*orphan, &svc.config.user_id, "rt", "http://w").unwrap();
+        crate::auth::session::save(&*orphan, &svc.config.user_id, "rt").unwrap();
 
         svc.do_sign_out().await;
 
@@ -1816,7 +1995,7 @@ mod tests {
             .unwrap();
         // Its session persisted a rotating refresh token under its own tenant.
         let b = svc.secrets.store_for("tenant_b");
-        crate::auth::session::save(&*b, &svc.config.user_id, "rt", "http://w").unwrap();
+        crate::auth::session::save(&*b, &svc.config.user_id, "rt").unwrap();
 
         // The user unbinds it — nothing names tenant_b any more.
         svc.bind_tenant(entry.id.to_string(), String::new(), String::new())
@@ -1867,7 +2046,7 @@ mod tests {
             .await
             .unwrap();
         let b = svc.secrets.store_for("tenant_b");
-        crate::auth::session::save(&*b, &svc.config.user_id, "rt", "http://w").unwrap();
+        crate::auth::session::save(&*b, &svc.config.user_id, "rt").unwrap();
 
         svc.deactivate_locked().await; // the UI switches away before unregistering
         svc.manager.remove(&entry.id).await.unwrap();
@@ -1911,7 +2090,6 @@ mod tests {
             &*svc.secrets.store_for("tenant_b"),
             &svc.config.user_id,
             "rt",
-            "http://w",
         )
         .unwrap();
         svc.bind_tenant(entry.id.to_string(), String::new(), String::new())
@@ -1969,7 +2147,7 @@ mod tests {
 
         // And sign-out still clears every tenant the live enumeration names.
         let b = next.secrets.store_for("tenant_b");
-        crate::auth::session::save(&*b, &next.config.user_id, "rt", "http://w").unwrap();
+        crate::auth::session::save(&*b, &next.config.user_id, "rt").unwrap();
         next.do_sign_out().await;
         assert!(
             b.get(&next.config.user_id).unwrap().is_none(),
@@ -2001,13 +2179,7 @@ mod tests {
             svc.bind_tenant(entry.id.to_string(), schema.into(), format!("c-{schema}"))
                 .await
                 .unwrap();
-            crate::auth::session::save(
-                &*stores.store(schema),
-                &svc.config.user_id,
-                "rt",
-                "http://w",
-            )
-            .unwrap();
+            crate::auth::session::save(&*stores.store(schema), &svc.config.user_id, "rt").unwrap();
         }
         // tenant_b's keychain refuses the delete (a locked keychain, a revoked ACL).
         stores.store("tenant_b").fail_deletes();
@@ -2067,13 +2239,7 @@ mod tests {
         svc.bind_tenant(entry.id.to_string(), "tenant_b".into(), "c-b".into())
             .await
             .unwrap();
-        crate::auth::session::save(
-            &*stores.store("tenant_b"),
-            &svc.config.user_id,
-            "rt",
-            "http://w",
-        )
-        .unwrap();
+        crate::auth::session::save(&*stores.store("tenant_b"), &svc.config.user_id, "rt").unwrap();
         stores.store("tenant_b").lie_about_deletes();
 
         svc.do_sign_out().await;
@@ -2871,7 +3037,7 @@ mod tests {
             .await
             .set_bound_person_id("person-mayank", "uid-mayank");
         let boot = svc.secrets.store_for(&svc.config.schema);
-        crate::auth::session::save(&*boot, &svc.config.user_id, "rt", "http://w").unwrap();
+        crate::auth::session::save(&*boot, &svc.config.user_id, "rt").unwrap();
         assert!(
             boot.get(&svc.config.user_id).unwrap().is_some(),
             "precondition: session persisted"
@@ -3541,7 +3707,6 @@ mod tests {
             &*svc.secret_stores().store_for("tenant_target"),
             &svc.config.user_id,
             "rt-target-resumed",
-            "https://worker.example",
         )
         .unwrap();
 
@@ -3726,12 +3891,12 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
-    /// Edge case: an active database with NO tenant bound (local-only) has
-    /// nothing to sign in against. Falling back to the boot database here would
-    /// silently reintroduce the same mistargeting bug for a different reason, so
-    /// this must be reported as an error instead.
+    /// An active database with NO tenant bound (local-only) is a valid sign-in
+    /// target: the workspace the browser sign-in names gets bound to it. (Falling
+    /// back to the boot database here would mistarget the session, so the switched
+    /// database itself is returned, with an empty tenant.)
     #[tokio::test]
-    async fn interactive_signin_target_errors_on_a_local_only_active_database() {
+    async fn interactive_signin_target_accepts_a_local_only_active_database() {
         let (svc, dir) = make_test_svc().await;
         let entry = svc
             .manager
@@ -3739,43 +3904,431 @@ mod tests {
             .await
             .unwrap();
         let db_id = entry.id.to_string();
-        svc.activate(db_id).await.unwrap();
+        svc.activate(db_id.clone()).await.unwrap();
 
-        // `unwrap_err` needs the whole tuple to be `Debug`, which `NodeService`
-        // isn't — match instead.
-        let err = match svc.interactive_signin_target().await {
-            Ok(_) => panic!("expected a local-only target to error"),
-            Err(e) => e,
+        let (target, _ns, config, _state) = match svc.interactive_signin_target().await {
+            Ok(t) => t,
+            Err(e) => panic!("a local-only target must be accepted: {e}"),
         };
-        assert!(
-            err.to_string().contains("local-only"),
-            "unexpected error: {err}"
-        );
+        assert_eq!(target, db_id, "must target the switched database");
+        assert!(config.schema.is_empty() && config.collection.is_empty());
     }
 
-    /// End-to-end at the RPC boundary: `InitiateOAuth` against a local-only
-    /// active database must fail the RPC itself (FAILED_PRECONDITION) rather than
-    /// silently spawning a session against the boot database.
+    /// With the plist environment missing, `InitiateOAuth` is refused at the RPC
+    /// boundary with a message naming the variable, and no browser is opened.
     #[tokio::test]
-    async fn initiate_o_auth_fails_precondition_for_a_local_only_active_database() {
-        let (svc, dir) = make_test_svc().await;
-        let entry = svc
-            .manager
-            .create("Local".into(), Some(dir.path().join("local.db")))
+    async fn initiate_o_auth_is_refused_when_the_environment_is_missing() {
+        for (field, expect) in [
+            ("host", "NODESPACED_SYNC_HOST"),
+            ("url", "NODESPACED_SYNC_SUPABASE_URL"),
+            ("key", "NODESPACED_SYNC_ANON_KEY"),
+        ] {
+            let mut config = make_test_config();
+            match field {
+                "host" => config.worker_host.clear(),
+                "url" => config.base_url.clear(),
+                _ => config.anon_key.clear(),
+            }
+            let (svc, _dir) = make_test_svc_with(config).await;
+            let status = svc
+                .initiate_o_auth(Request::new(InitiateOAuthRequest::default()))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert!(
+                status.message().contains(expect) && status.message().contains("unavailable"),
+                "{field}: {}",
+                status.message()
+            );
+        }
+    }
+
+    /// An unavailable configuration is a status, not a crash: the daemon keeps
+    /// serving, the status stream says why, and the database still works as local.
+    #[tokio::test]
+    async fn missing_environment_reports_unavailable_status_and_the_database_still_works() {
+        let mut config = make_test_config();
+        config.worker_host.clear();
+        let (svc, _dir) = make_test_svc_with(config).await;
+        let reason = svc.config.unavailable_reason().expect("unavailable");
+        svc.announce_unavailable(&reason);
+        let ev = svc.status_rx.borrow().clone();
+        assert_eq!(ev.state, PbState::Error as i32);
+        assert!(ev.detail.contains("Sync is unavailable"), "{}", ev.detail);
+        assert!(ev.detail.contains("NODESPACED_SYNC_HOST"), "{}", ev.detail);
+        assert!(ev.detail.contains("local"), "{}", ev.detail);
+
+        // The database is unaffected: write and read through the same NodeService.
+        let content = write_local_note(&svc.node_service, "still works").await;
+        assert_eq!(content, "still works");
+    }
+
+    /// Create a text node through `ns` and read it back; returns its content.
+    async fn write_local_note(ns: &Arc<NodeService>, text: &str) -> String {
+        let id = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: text.into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .expect("a database works without a session");
+        ns.get_node(&id).await.unwrap().unwrap().content
+    }
+
+    // ── browser sign-in against a fake Worker ───────────────────────
+
+    /// Drive a whole sign-in on `svc`'s sign-in target against `worker`: the fake
+    /// Worker plays the sign-in pages (it issues a code bound to `workspace` and
+    /// the browser redirects to the daemon's loopback). Returns the completion
+    /// result so a test can assert either outcome.
+    async fn browser_sign_in(
+        svc: &CloudSyncSvc,
+        worker: &Arc<crate::auth::fake_worker::FakeWorker>,
+        workspace: &'static str,
+    ) -> anyhow::Result<String> {
+        use crate::auth::fake_worker::{browser_redirect, parse_authorize};
+        let mut task = svc.begin_signin().await.map_err(|s| anyhow!("{s}"))?;
+        task.fixed_collection = Some("c-landing".into());
+        let w = worker.clone();
+        let outcome = Pkce {
+            worker_url: task.worker_url.clone(),
+            user_hint: String::new(),
+            timeout: Duration::from_secs(10),
+        }
+        .run_with(move |url| {
+            let a = parse_authorize(url);
+            let code = w.issue_code(&a.challenge, workspace);
+            tokio::spawn(async move {
+                browser_redirect(&a.redirect_uri, &format!("code={code}&state={}", a.state)).await;
+            });
+            Ok(())
+        })
+        .await?;
+        task.complete(outcome).await
+    }
+
+    /// The NodeService the manager serves for `db_id` (in these tests the service's
+    /// own `node_service` is a separate store from the registry's default database).
+    async fn registry_ns(svc: &CloudSyncSvc, db_id: &str) -> Arc<NodeService> {
+        let id = svc.manager.resolve_database_id(Some(db_id)).await.unwrap();
+        svc.manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service()
+    }
+
+    async fn svc_for_worker(
+        worker: &crate::auth::fake_worker::FakeWorker,
+        schema: &str,
+    ) -> (CloudSyncSvc, tempfile::TempDir) {
+        let mut config = make_test_config();
+        config.worker_host = worker.url.clone(); // http://127.0.0.1:PORT (debug only)
+        config.schema = schema.into();
+        let (svc, dir) = make_test_svc_with(config).await;
+        if !schema.is_empty() {
+            super::super::write_tenant_binding(
+                &svc.manager,
+                &svc.default_db_id,
+                schema,
+                "c-existing",
+                false,
+            )
             .await
             .unwrap();
-        let db_id = entry.id.to_string();
-        svc.activate(db_id).await.unwrap();
+        }
+        (svc, dir)
+    }
 
-        let status = svc
-            .initiate_o_auth(Request::new(InitiateOAuthRequest {
-                worker_url: "http://127.0.0.1:1".into(),
-                user_hint: String::new(),
-                provider: String::new(),
-            }))
+    #[tokio::test]
+    async fn sign_in_binds_the_named_workspace_and_keeps_one_keychain_item_for_it() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir) = svc_for_worker(&worker, "").await;
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&default_ns)
             .await
-            .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            .unwrap()
+            .is_none());
+
+        let workspace = browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(workspace, "tenant_acme");
+
+        // The database is bound to exactly the workspace the token response named.
+        let (schema, collection) = crate::sync_settings::get_bound_tenant(&default_ns)
+            .await
+            .unwrap()
+            .expect("bound");
+        assert_eq!(schema, "tenant_acme");
+        assert!(!collection.is_empty());
+        // Binding does not opt the database into pushing: that waits for the
+        // person's confirmation.
+        assert!(!crate::sync_settings::get_sync_enabled(&default_ns)
+            .await
+            .unwrap());
+
+        // The refresh token is in that workspace's keychain item and nowhere else.
+        let item =
+            crate::auth::session::load(&*svc.secrets.store_for("tenant_acme"), &svc.config.user_id)
+                .expect("item for the named workspace");
+        assert_eq!(item.refresh_token, "refresh-1");
+        for other in ["tenant_demo", "tenant_public", ""] {
+            assert!(
+                crate::auth::session::load(&*svc.secrets.store_for(other), &svc.config.user_id)
+                    .is_none(),
+                "no item for {other:?}"
+            );
+        }
+        // The access token is in memory.
+        assert_eq!(
+            svc.token_store.current().await.unwrap().access_token,
+            "access-1"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    #[tokio::test]
+    async fn a_code_for_another_workspace_than_the_bound_one_is_refused() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir) = svc_for_worker(&worker, "tenant_demo").await;
+
+        let err = browser_sign_in(&svc, &worker, "tenant_other")
+            .await
+            .expect_err("the daemon binds the named workspace and no other");
+        assert!(err.to_string().contains("tenant_demo"), "{err}");
+        assert!(err.to_string().contains("tenant_other"), "{err}");
+        // Nothing was stored or started.
+        assert!(svc.token_store.current().await.is_none());
+        for schema in ["tenant_demo", "tenant_other"] {
+            assert!(
+                crate::auth::session::load(&*svc.secrets.store_for(schema), &svc.config.user_id)
+                    .is_none(),
+                "no keychain item for {schema}"
+            );
+        }
+        assert_eq!(svc.status_rx.borrow().state, PbState::Error as i32);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_bound_to_another_database_is_refused_without_storing_anything() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, dir) = svc_for_worker(&worker, "").await;
+        let other = svc
+            .manager
+            .create("Other".into(), Some(dir.path().join("other.db")))
+            .await
+            .unwrap();
+        svc.bind_tenant(other.id.to_string(), "tenant_acme".into(), "c-a".into())
+            .await
+            .unwrap();
+        // The bind activated `other`; sign-in now targets it, so point the sign-in
+        // at the unbound default database instead.
+        svc.activate(svc.default_db_id.clone()).await.unwrap();
+
+        let err = browser_sign_in(&svc, &worker, "tenant_acme")
+            .await
+            .expect_err("a tenant binds to at most one local database");
+        assert!(err.to_string().contains("already bound"), "{err}");
+        assert!(svc.token_store.current().await.is_none());
+        assert!(crate::auth::session::load(
+            &*svc.secrets.store_for("tenant_acme"),
+            &svc.config.user_id
+        )
+        .is_none());
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&default_ns)
+            .await
+            .unwrap()
+            .is_none());
+        svc.deactivate_locked().await;
+    }
+
+    /// A second sign-in on the same database re-reads its binding from the
+    /// database: naming another workspace is refused and the first binding (and its
+    /// landing collection) is untouched; naming the same one keeps the collection.
+    #[tokio::test]
+    async fn a_second_sign_in_never_rebinds_the_database() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let first = crate::sync_settings::get_bound_tenant(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = browser_sign_in(&svc, &worker, "tenant_beta")
+            .await
+            .expect_err("another workspace than the bound one");
+        assert!(err.to_string().contains("tenant_acme"), "{err}");
+        assert_eq!(
+            crate::sync_settings::get_bound_tenant(&default_ns)
+                .await
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        assert!(crate::auth::session::load(
+            &*svc.secrets.store_for("tenant_beta"),
+            &svc.config.user_id
+        )
+        .is_none());
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(
+            crate::sync_settings::get_bound_tenant(&default_ns)
+                .await
+                .unwrap()
+                .unwrap(),
+            first,
+            "the same workspace keeps its landing collection"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// If the active database changes while the browser is open, completing the
+    /// sign-in refuses instead of binding the database it started on.
+    #[tokio::test]
+    async fn a_sign_in_is_refused_when_the_active_database_changed_meanwhile() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, dir) = svc_for_worker(&worker, "").await;
+        let task = svc.begin_signin().await.unwrap();
+        let other = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        svc.activate(other.id.to_string()).await.unwrap();
+        let outcome = crate::auth::pkce::PkceOutcome {
+            jwt: "j".into(),
+            refresh_token: Some("r".into()),
+            expires_in: Some(3600),
+            workspace: "tenant_acme".into(),
+        };
+        let err = task.complete(outcome).await.expect_err("target changed");
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert!(svc.token_store.current().await.is_none());
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&default_ns)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn binding_refuses_a_malformed_workspace_name() {
+        let (svc, _dir) = make_test_svc().await;
+        for bad in ["public", "tenant_a b", "../x"] {
+            let err = svc
+                .bind_tenant(String::new(), bad.into(), "c".into())
+                .await
+                .expect_err("malformed");
+            assert!(
+                err.to_string().contains("not a valid workspace name"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    /// Two workspaces on one machine: two sign-ins through the same flow leave two
+    /// independent keychain items, one per workspace.
+    #[tokio::test]
+    async fn two_workspaces_get_two_keychain_items() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, dir) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+
+        let second = svc
+            .manager
+            .create("Second".into(), Some(dir.path().join("second.db")))
+            .await
+            .unwrap();
+        svc.activate(second.id.to_string()).await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+
+        for schema in ["tenant_acme", "tenant_beta"] {
+            assert!(
+                crate::auth::session::load(&*svc.secrets.store_for(schema), &svc.config.user_id)
+                    .is_some(),
+                "item for {schema}"
+            );
+        }
+        svc.deactivate_locked().await;
+    }
+
+    /// A rejected refresh (400/401/403/422) asks for a new sign-in and leaves the
+    /// database usable as local: it is neither closed nor wiped.
+    #[tokio::test]
+    async fn a_rejected_refresh_asks_to_sign_in_again_and_the_database_stays_usable() {
+        let worker = crate::auth::fake_worker::FakeWorker::start().await;
+        let (svc, _dir) = svc_for_worker(&worker, "tenant_demo").await;
+        let before = write_local_note(&svc.node_service, "written while signed in").await;
+        assert_eq!(before, "written while signed in");
+
+        for status in [
+            "400 Bad Request",
+            "401 Unauthorized",
+            "403 Forbidden",
+            "422 Unprocessable Entity",
+        ] {
+            worker.set_refresh_response(status, r#"{"error":"invalid_grant"}"#);
+            let handles = svc.handles();
+            handles
+                .token_store
+                .set(TokenEntry {
+                    access_token: "old".into(),
+                    refresh_token: Some("rt-dead".into()),
+                    expires_at: Utc::now() + ChronoDuration::seconds(10),
+                })
+                .await;
+            let outcome = handles.refresh_if_due().await.expect("worker configured");
+            assert!(
+                matches!(outcome, Ok(RefreshOutcome::ReauthRequired)),
+                "{status}: {outcome:?}"
+            );
+            assert!(
+                matches!(
+                    *svc.auth_state_tx.borrow(),
+                    crate::auth::AuthState::ReauthRequired { .. }
+                ),
+                "{status}: sign in again"
+            );
+            // Local data is untouched and writable.
+            let again = write_local_note(&svc.node_service, "still writable").await;
+            assert_eq!(again, "still writable", "{status}");
+        }
+    }
+
+    /// With no session and no network a database opens and works as local, and
+    /// sign-in stays available.
+    #[tokio::test]
+    async fn a_signed_out_database_works_as_local_and_sign_in_is_available() {
+        let (svc, dir) = make_test_svc().await;
+        assert!(svc.token_store.current().await.is_none());
+        assert_eq!(
+            write_local_note(&svc.node_service, "offline").await,
+            "offline"
+        );
+
+        // A second database opens and activates with no session either.
+        let entry = svc
+            .manager
+            .create("Local".into(), Some(dir.path().join("offline.db")))
+            .await
+            .unwrap();
+        let (synced, schema) = svc.activate(entry.id.to_string()).await.unwrap();
+        assert!(
+            !synced && schema.is_empty(),
+            "local-only, no session needed"
+        );
+
+        // Sign-in is available (the environment is complete).
+        assert!(svc.begin_signin().await.is_ok());
     }
 
     /// Regression, wired through a real `CloudSyncSvc`: a database bound and

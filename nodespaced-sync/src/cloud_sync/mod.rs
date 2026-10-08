@@ -54,7 +54,9 @@ use crate::pb::SyncStatusEvent;
 /// Tables both sync directions replicate.
 const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 
-/// Per-daemon Sync config. Captured from CLI args at startup.
+/// Per-daemon Sync config. Captured at startup from the launchd plist environment
+/// (`NODESPACED_SYNC_SUPABASE_URL`, `NODESPACED_SYNC_ANON_KEY`,
+/// `NODESPACED_SYNC_HOST`); the daemon parses no configuration flags.
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
     /// Supabase project URL, e.g. `https://abc.supabase.co`.
@@ -66,22 +68,103 @@ pub struct SyncConfig {
     /// Default collection the daemon's new nodes join (the atomic
     /// node+`member_of` target). Two daemons must share one to see each other.
     pub collection: String,
-    /// User identity tag (`<id>` → `<id>@local` dev email + per-user paths).
+    /// User identity tag (per-user paths and the keychain account).
     pub user_id: String,
-    /// Supabase Auth email for the `--auto-signin` password grant (dev/test).
+    /// The Worker host from `NODESPACED_SYNC_HOST` (e.g. `sync.nodespace.ai`), as
+    /// given. Never taken from a request. Empty when the variable is unset. Use
+    /// [`Self::worker_url`] for the validated base URL.
+    pub worker_host: String,
+    /// Pre-acquired access-token JWT (dev/test), e.g. minted by the admin
+    /// magic-link script against the NON-production Supabase project. When
+    /// non-empty, `--auto-signin` uses it directly. There is no password path.
     /// Debug builds only: the field does not exist in release.
     #[cfg(debug_assertions)]
-    pub email: String,
-    /// Supabase Auth password for `--auto-signin` (dev/test). Debug
-    /// builds only.
-    #[cfg(debug_assertions)]
-    pub password: String,
-    /// Pre-acquired access-token JWT (dev/test). When non-empty, `--auto-signin`
-    /// uses it directly instead of the password grant — lets a headless harness
-    /// (two-daemon smoke / UI demo) mint JWTs via the admin flow and inject them
-    /// without storing passwords. Debug builds only.
-    #[cfg(debug_assertions)]
     pub access_token: String,
+}
+
+impl SyncConfig {
+    /// The Worker's base URL derived from [`Self::worker_host`]: `https://<host>`.
+    /// The host must be a bare `host` or `host:port` (no scheme, userinfo, path,
+    /// query or fragment) so a malformed plist value cannot redirect the sign-in
+    /// or the refresh grant somewhere unintended. Debug builds also accept an
+    /// explicit `http://127.0.0.1:<port>` / `http://localhost:<port>` for a local
+    /// fake Worker; release builds speak https only.
+    pub fn worker_url(&self) -> anyhow::Result<String> {
+        worker_url_from_host(&self.worker_host, cfg!(debug_assertions))
+    }
+
+    /// Why cloud sync cannot run with this configuration, or `None` when all three
+    /// plist variables are present and well formed. The daemon does not exit on a
+    /// bad configuration: databases open and work as local, sign-in is refused
+    /// with this message, and the status stream shows it.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        if self.base_url.is_empty() {
+            return Some("NODESPACED_SYNC_SUPABASE_URL is not set".into());
+        }
+        if let Err(e) = check_supabase_url_scheme(&self.base_url, cfg!(debug_assertions)) {
+            return Some(format!("NODESPACED_SYNC_SUPABASE_URL is invalid: {e}"));
+        }
+        if self.anon_key.is_empty() {
+            return Some("NODESPACED_SYNC_ANON_KEY is not set".into());
+        }
+        if self.worker_host.is_empty() {
+            return Some("NODESPACED_SYNC_HOST is not set".into());
+        }
+        if let Err(e) = self.worker_url() {
+            return Some(format!("NODESPACED_SYNC_HOST is invalid: {e}"));
+        }
+        None
+    }
+}
+
+/// The status text for an unavailable configuration.
+pub(crate) fn unavailable_status_detail(reason: &str) -> String {
+    format!("Sync is unavailable: {reason}. Your databases keep working as local.")
+}
+
+/// `https://<host>` for a bare host (see [`SyncConfig::worker_url`]).
+fn worker_url_from_host(host: &str, allow_loopback_http: bool) -> anyhow::Result<String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(anyhow!("no host configured"));
+    }
+    if allow_loopback_http {
+        if let Some(rest) = host.strip_prefix("http://") {
+            let parsed = url::Url::parse(host).context("parse http host")?;
+            let loopback = matches!(parsed.host_str(), Some("127.0.0.1") | Some("localhost"));
+            if loopback && parsed.path() == "/" && parsed.query().is_none() && rest.len() > 1 {
+                return Ok(host.trim_end_matches('/').to_string());
+            }
+            return Err(anyhow!("http is allowed only for a loopback host"));
+        }
+    }
+    if host.contains("://")
+        || host.contains('/')
+        || host.contains('@')
+        || host.contains('?')
+        || host.contains('#')
+        || host.contains(char::is_whitespace)
+    {
+        return Err(anyhow!(
+            "expected a bare host such as sync.nodespace.ai, got {host:?}"
+        ));
+    }
+    let parsed = url::Url::parse(&format!("https://{host}")).context("parse host")?;
+    if parsed.host_str().is_none() || parsed.path() != "/" {
+        return Err(anyhow!("not a valid host: {host:?}"));
+    }
+    Ok(format!("https://{host}"))
+}
+
+/// Pure scheme check split out so the release invariant ("http is rejected") is
+/// asserted under the default `cargo test` (a debug build), not only under
+/// `cargo test --release`. `https` is always accepted; `http` only when
+/// `allow_http`; everything else is rejected fail-closed.
+pub fn check_supabase_url_scheme(url: &str, allow_http: bool) -> anyhow::Result<()> {
+    if url.starts_with("https://") || (allow_http && url.starts_with("http://")) {
+        return Ok(());
+    }
+    anyhow::bail!("supabase_url must use https:// (got {url:?})")
 }
 
 /// gRPC service state.
@@ -94,8 +177,6 @@ pub struct CloudSyncSvc {
     pub cancel: CancellationToken,
     token_store: TokenStore,
     auth_state_tx: watch::Sender<AuthState>,
-    /// Worker URL captured on the most recent successful PKCE (refresh target).
-    last_worker_url: Arc<Mutex<Option<String>>>,
     refresh_lock: Arc<Mutex<RefreshGate>>,
     sync_state: Arc<Mutex<SyncStateManager>>,
     status_tx: watch::Sender<SyncStatusEvent>,
@@ -428,7 +509,6 @@ impl CloudSyncSvc {
             cancel,
             token_store: TokenStore::new(),
             auth_state_tx,
-            last_worker_url: Arc::new(Mutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             sync_state,
             status_tx,
@@ -473,6 +553,18 @@ impl CloudSyncSvc {
         }
     }
 
+    /// Publish "sync is unavailable" on the status stream. Used at boot when the
+    /// plist environment is missing or malformed: the daemon keeps running, every
+    /// database works as local, and this is what `WatchSyncStatus` subscribers see
+    /// until the configuration is fixed.
+    pub fn announce_unavailable(&self, reason: &str) {
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::Error as i32,
+            detail: unavailable_status_detail(reason),
+            ..Default::default()
+        });
+    }
+
     /// Clone the status sender so `--auto-signin` can drive the same channel
     /// `WatchSyncStatus` subscribers see.
     pub fn status_tx_handle(&self) -> watch::Sender<SyncStatusEvent> {
@@ -498,9 +590,7 @@ impl CloudSyncSvc {
             secrets: self.secrets.clone(),
             token_store: self.token_store.clone(),
             auth_state_tx: self.auth_state_tx.clone(),
-            last_worker_url: self.last_worker_url.clone(),
-            supabase_base_url: self.config.base_url.clone(),
-            supabase_anon_key: self.config.anon_key.clone(),
+            worker_url: self.config.worker_url().ok(),
             refresh_lock: self.refresh_lock.clone(),
             sync_state,
             schema,
@@ -521,14 +611,10 @@ pub struct OrchestratorHandles {
     pub secrets: Arc<dyn SecretStoreFactory>,
     pub token_store: TokenStore,
     pub auth_state_tx: watch::Sender<AuthState>,
-    pub last_worker_url: Arc<Mutex<Option<String>>>,
-    /// Supabase project URL — the GoTrue refresh endpoint for the dev/test
-    /// `--auto-signin` password-grant session, which has no Worker to refresh
-    /// against. Used only when `last_worker_url` is absent.
-    pub supabase_base_url: String,
-    /// Supabase anon/publishable key — the `apikey` header the GoTrue refresh
-    /// grant requires. Paired with [`Self::supabase_base_url`].
-    pub supabase_anon_key: String,
+    /// The Worker base URL the refresh grant is redeemed at, from
+    /// `NODESPACED_SYNC_HOST`. `None` when the host is missing or invalid (sync
+    /// unavailable): there is then nothing to refresh against.
+    pub worker_url: Option<String>,
     pub refresh_lock: Arc<Mutex<RefreshGate>>,
     /// Per-user sync state — the `sync_seq` cursor the reconnect replay (T9/T10)
     /// reads and advances.
@@ -565,22 +651,12 @@ impl OrchestratorHandles {
 
     /// Proactive refresh through this handle's `token_store` + `refresh_lock` +
     /// `auth_state_tx` — the trio that always travels together at every refresh
-    /// call site (boundary refresh, in-session refresh). Picks the refresh backend
-    /// by auth mode: the Worker when a Worker URL was recorded (production OAuth),
-    /// otherwise Supabase Auth / GoTrue for the dev/test `--auto-signin`
-    /// password-grant session — so that session refreshes past its ~60-min
-    /// access-token lifetime instead of wedging on 401s. Returns `None` only when
-    /// neither backend is configured (no Worker URL and no Supabase project URL),
-    /// which a real Sync config never hits.
+    /// call site (boundary refresh, in-session refresh). The grant is redeemed at
+    /// the Worker's `POST /token`; there is no other backend. Returns `None` only
+    /// when no Worker host is configured.
     pub async fn refresh_if_due(&self) -> Option<Result<RefreshOutcome, anyhow::Error>> {
-        let config = match self.last_worker_url.lock().await.clone() {
-            Some(worker_url) => RefreshConfig::worker(worker_url),
-            None if !self.supabase_base_url.is_empty() => RefreshConfig::supabase(
-                self.supabase_base_url.clone(),
-                self.supabase_anon_key.clone(),
-            ),
-            None => return None,
-        };
+        let worker_url = self.worker_url.clone()?;
+        let config = RefreshConfig::worker(worker_url);
         Some(
             refresh_if_due(
                 &self.token_store,
@@ -592,25 +668,133 @@ impl OrchestratorHandles {
         )
     }
 
-    /// Persist the current session — the rotating refresh token + worker URL —
-    /// so the daemon resumes without a new sign-in after a restart.
-    /// Best-effort: called after sign-in and after each successful refresh (the
-    /// refresh token rotates, so the latest must be saved). Does nothing without
-    /// a refresh token.
+    /// Persist the current session — the rotating refresh token — to this
+    /// workspace's keychain item (`nodespace.<tenant schema>`) so the daemon
+    /// resumes without a new sign-in after a restart. Best-effort: called after
+    /// sign-in and after each successful refresh (the refresh token rotates, so the
+    /// latest must be saved). Does nothing without a refresh token or without a
+    /// workspace (a local-only session has no item to write).
     pub async fn persist_session(&self, user_id: &str) {
-        let worker = self.last_worker_url.lock().await.clone();
+        if self.schema.is_empty() {
+            return;
+        }
         let refresh = self
             .token_store
             .current()
             .await
             .and_then(|e| e.refresh_token);
-        if let (Some(worker), Some(rt)) = (worker, refresh) {
+        if let Some(rt) = refresh {
             let store = self.secrets.store_for(&self.schema);
-            if let Err(e) = crate::auth::session::save(&*store, user_id, &rt, &worker) {
+            if let Err(e) = crate::auth::session::save(&*store, user_id, &rt) {
                 tracing::debug!(error = %e, "persist session: skipped");
             }
         }
     }
+}
+
+/// Mint a fresh per-install **RESTRICTED** landing collection and return its id. The
+/// `collection` node carries `restrictedToMembers: true`; once it syncs, the cloud
+/// `auto_admin_on_restrict` trigger makes the signed-in user its sole admin
+/// (ADR-037), so every node pushed `member_of` it is private to that owner. Created
+/// locally first so the push sweep replicates the collection row itself.
+pub(crate) async fn mint_restricted_landing_collection(
+    node_service: &Arc<NodeService>,
+) -> anyhow::Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    node_service
+        .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+            id: Some(id.clone()),
+            node_type: "collection".to_string(),
+            content: "My Workspace".to_string(),
+            parent_id: None,
+            position: nodespace_core::services::InsertPositionOwned::End,
+            properties: serde_json::json!({ "collection": { "restrictedToMembers": true } }),
+            lifecycle_status: None,
+        })
+        .await
+        .context("mint restricted landing collection")?;
+    Ok(id)
+}
+
+/// Refuse `schema` when it is already bound to a registered database other than
+/// `id` (ADR-053 §4, see [`write_tenant_binding`]).
+pub(crate) async fn ensure_schema_free(
+    manager: &DatabaseManager,
+    exclude_id: &str,
+    schema: &str,
+) -> anyhow::Result<()> {
+    if let Some(other) = manager.list().await.databases.into_iter().find(|l| {
+        l.entry.id.as_str() != exclude_id
+            && crate::sync_settings::registry_bound_schema(&l.entry.extensions) == Some(schema)
+    }) {
+        return Err(anyhow!(
+            "bind_tenant: tenant {schema:?} is already bound to database {} ({}); \
+             a tenant binds to at most one local database (ADR-053)",
+            other.entry.id,
+            other.entry.name
+        ));
+    }
+    Ok(())
+}
+
+/// Write the binding of database `db_id` to `schema`/`collection` — the
+/// authoritative node on the settings node, then the registry display mirror — and
+/// return the database's `NodeService`. An empty `schema` clears both (unbind →
+/// local-only). Enforces the ADR-053 §4 invariant that a tenant schema binds to at
+/// most one local database per machine: a second database on the same tenant would
+/// double-push and defeat echo prevention, so a schema already bound to a DIFFERENT
+/// local database is refused (checked against the registry mirror, the ADR's
+/// pre-open display source). Unbind and rebinding the same database always pass.
+/// `enable_sync` additionally flips the database's `sync_enabled` consent flag.
+pub(crate) async fn write_tenant_binding(
+    manager: &DatabaseManager,
+    db_id: &str,
+    schema: &str,
+    collection: &str,
+    enable_sync: bool,
+) -> anyhow::Result<Arc<NodeService>> {
+    if !schema.is_empty() && !crate::auth::pkce::is_valid_tenant_schema(schema) {
+        return Err(anyhow!(
+            "bind_tenant: {schema:?} is not a valid workspace name"
+        ));
+    }
+    let id = manager
+        .resolve_database_id(Some(db_id))
+        .await
+        .with_context(|| format!("bind_tenant: unknown database {db_id}"))?;
+
+    if !schema.is_empty() {
+        ensure_schema_free(manager, id.as_str(), schema).await?;
+    }
+
+    let ns = manager
+        .get_or_open(&id)
+        .await
+        .with_context(|| format!("bind_tenant: open database {db_id}"))?
+        .node_service_grpc
+        .node_service();
+
+    crate::sync_settings::set_bound_tenant(&ns, schema, collection)
+        .await
+        .with_context(|| format!("bind_tenant: write binding for {db_id}"))?;
+    let (mirror_schema, mirror_collection) = if schema.is_empty() {
+        (None, None)
+    } else {
+        (Some(schema.to_string()), Some(collection.to_string()))
+    };
+    manager
+        .set_extensions(
+            &id,
+            &crate::sync_settings::registry_binding_entries(mirror_schema, mirror_collection),
+        )
+        .await
+        .with_context(|| format!("bind_tenant: mirror binding for {db_id}"))?;
+    if enable_sync {
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .with_context(|| format!("bind_tenant: enable sync for {db_id}"))?;
+    }
+    Ok(ns)
 }
 
 /// Per-database sync-state file path, under the given `state_root` (`~/.nodespace`
@@ -793,7 +977,9 @@ impl CloudSyncSvc {
                 // resuming a signed-out account here would re-authenticate it with no
                 // credential prompt (S6). The read is a restart convenience, and it
                 // is safe only for as long as sign-out's reach stays complete.
-                if self.token_store.current().await.is_none() {
+                if self.token_store.current().await.is_none()
+                    && self.config.unavailable_reason().is_none()
+                {
                     if let Some(sess) = crate::auth::session::load(
                         &*self.secrets.store_for(&schema),
                         &self.config.user_id,
@@ -1007,69 +1193,20 @@ impl CloudSyncSvc {
         } else {
             db_id
         };
-        let id = self
-            .manager
-            .resolve_database_id(Some(db_id.as_str()))
-            .await
-            .with_context(|| format!("bind_tenant: unknown database {db_id}"))?;
-
-        // ADR-053 §4 invariant: a tenant schema binds to at most one local database
-        // per machine — a second database on the same tenant would double-push and
-        // defeat echo prevention. Reject a bind whose schema is already bound to a
-        // DIFFERENT local database (checked against the registry mirror, the ADR's
-        // pre-open display source). Unbind (empty schema) and rebinding the same
-        // database are always allowed.
-        if !schema.is_empty() {
-            if let Some(other) = self.manager.list().await.databases.into_iter().find(|l| {
-                l.entry.id != id
-                    && crate::sync_settings::registry_bound_schema(&l.entry.extensions)
-                        == Some(schema.as_str())
-            }) {
-                return Err(anyhow!(
-                    "bind_tenant: tenant {schema:?} is already bound to database {} ({}); \
-                     a tenant binds to at most one local database (ADR-053)",
-                    other.entry.id,
-                    other.entry.name
-                ));
-            }
-        }
-
-        let ns = self
-            .manager
-            .get_or_open(&id)
-            .await
-            .with_context(|| format!("bind_tenant: open database {db_id}"))?
-            .node_service_grpc
-            .node_service();
-
-        // Authoritative binding on the settings node, then the registry mirror. An
-        // empty schema clears both (unbind).
-        crate::sync_settings::set_bound_tenant(&ns, &schema, &collection)
-            .await
-            .with_context(|| format!("bind_tenant: write binding for {db_id}"))?;
-        let (mirror_schema, mirror_collection) = if schema.is_empty() {
-            (None, None)
-        } else {
-            (Some(schema.clone()), Some(collection.clone()))
-        };
-        self.manager
-            .set_extensions(
-                &id,
-                &crate::sync_settings::registry_binding_entries(mirror_schema, mirror_collection),
-            )
-            .await
-            .with_context(|| format!("bind_tenant: mirror binding for {db_id}"))?;
-        // A non-empty bind is an explicit user action to sync this database to this
-        // tenant — i.e. explicit consent — so opt it into push. Without this the push
-        // sweep (gated per database on `sync_enabled`) would upload nothing and the
-        // database's existing local graph would never reach the tenant, even though
-        // pull re-targets. The boot auto-seed deliberately does NOT enable sync, so
-        // the fresh-install consent gate for the world-open public tenant is intact.
-        if !schema.is_empty() {
-            crate::sync_settings::set_sync_enabled(&ns, true)
-                .await
-                .with_context(|| format!("bind_tenant: enable sync for {db_id}"))?;
-        }
+        // A non-empty bind through this RPC is an explicit user action to sync this
+        // database to this tenant — i.e. explicit consent — so opt it into push.
+        // Without this the push sweep (gated per database on `sync_enabled`) would
+        // upload nothing and the database's existing local graph would never reach
+        // the tenant, even though pull re-targets. (The browser sign-in bind does
+        // NOT take this shortcut: binding never pushes until the user confirms.)
+        write_tenant_binding(
+            &self.manager,
+            &db_id,
+            &schema,
+            &collection,
+            !schema.is_empty(),
+        )
+        .await?;
         info!(database = %db_id, schema = %schema, "bind_tenant: bound database to tenant");
 
         // Activate-on-bind: `activate` re-reads the binding just written, so a
@@ -1128,12 +1265,9 @@ impl CloudSyncSvc {
         let bound = crate::sync_settings::get_bound_tenant(&ns)
             .await
             .with_context(|| format!("interactive sign-in: read bound tenant for {db_id}"))?;
-        let Some((schema, collection)) = bound else {
-            return Err(anyhow!(
-                "interactive sign-in: active database {db_id} is local-only (no tenant \
-                 bound) — nothing to sign in against"
-            ));
-        };
+        // A local-only database is a valid sign-in target: the workspace the
+        // browser sign-in names is bound to it once the code is exchanged.
+        let (schema, collection) = bound.unwrap_or_default();
         let db_file = self.database_path(&db_id).await?;
         let sync_state =
             load_sync_state_for_db(&self.state_root, &self.config.user_id, &db_id, &db_file)
@@ -1194,6 +1328,86 @@ impl CloudSyncSvc {
 
 #[cfg(test)]
 mod tests {
+    fn cfg_with(url: &str, key: &str, host: &str) -> SyncConfig {
+        SyncConfig {
+            base_url: url.into(),
+            anon_key: key.into(),
+            schema: String::new(),
+            collection: String::new(),
+            user_id: "u".into(),
+            worker_host: host.into(),
+            #[cfg(debug_assertions)]
+            access_token: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_worker_url_comes_from_the_host_variable_as_https() {
+        let c = cfg_with("https://p.supabase.co", "k", "sync.nodespace.ai");
+        assert_eq!(c.worker_url().unwrap(), "https://sync.nodespace.ai");
+        assert!(c.unavailable_reason().is_none());
+        let c = cfg_with("https://p.supabase.co", "k", "sync.example.com:8443");
+        assert_eq!(c.worker_url().unwrap(), "https://sync.example.com:8443");
+    }
+
+    #[test]
+    fn each_missing_variable_makes_sync_unavailable_and_names_it() {
+        assert!(cfg_with("https://p.supabase.co", "k", "h.example")
+            .unavailable_reason()
+            .is_none());
+        let r = cfg_with("", "k", "h.example").unavailable_reason().unwrap();
+        assert!(r.contains("NODESPACED_SYNC_SUPABASE_URL"), "{r}");
+        let r = cfg_with("https://p.supabase.co", "", "h.example")
+            .unavailable_reason()
+            .unwrap();
+        assert!(r.contains("NODESPACED_SYNC_ANON_KEY"), "{r}");
+        let r = cfg_with("https://p.supabase.co", "k", "")
+            .unavailable_reason()
+            .unwrap();
+        assert!(r.contains("NODESPACED_SYNC_HOST"), "{r}");
+    }
+
+    #[test]
+    fn a_malformed_host_or_url_is_unavailable_not_trusted() {
+        for bad in [
+            "https://sync.nodespace.ai",
+            "sync.nodespace.ai/path",
+            "user@sync.nodespace.ai",
+            "sync.nodespace.ai?x=1",
+            "sync nodespace.ai",
+            "ftp://x",
+            "http://evil.example",
+            "http://127.0.0.1.evil.example",
+        ] {
+            let c = cfg_with("https://p.supabase.co", "k", bad);
+            // Debug builds accept an explicit loopback http host only; every one
+            // of these must be refused in both profiles.
+            assert!(c.worker_url().is_err(), "{bad:?} must be refused");
+            let r = c.unavailable_reason().expect("unavailable");
+            assert!(r.contains("NODESPACED_SYNC_HOST"), "{r}");
+        }
+        let r = cfg_with("ftp://x", "k", "h.example")
+            .unavailable_reason()
+            .unwrap();
+        assert!(r.contains("NODESPACED_SYNC_SUPABASE_URL"), "{r}");
+    }
+
+    #[test]
+    fn release_profile_accepts_https_hosts_only() {
+        // allow_loopback_http = false models a release build.
+        assert!(worker_url_from_host("http://127.0.0.1:8787", false).is_err());
+        assert_eq!(
+            worker_url_from_host("sync.nodespace.ai", false).unwrap(),
+            "https://sync.nodespace.ai"
+        );
+        // allow_loopback_http = true models a debug build with a local fake Worker.
+        assert_eq!(
+            worker_url_from_host("http://127.0.0.1:8787", true).unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert!(worker_url_from_host("http://example.com", true).is_err());
+    }
+
     use super::*;
 
     /// Single-active sync (ADR-053), the unbound counterpart of the sibling test

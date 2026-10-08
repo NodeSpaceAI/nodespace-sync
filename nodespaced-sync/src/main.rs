@@ -2,8 +2,8 @@
 //!
 //! ## Composition
 //!
-//! - `SqliteStore` at `--db-path` (default `<nodespace_dir>/daemon-sync-db`, which
-//!   itself follows `NODESPACE_HOME`)
+//! - `SqliteStore` at `<nodespace_dir>/daemon-sync-db` (which itself follows
+//!   `NODESPACE_HOME`; debug builds also accept `--db-path`)
 //! - `nodespace_core::NodeService` over the store
 //! - gRPC `nodespace.v1.NodeService` via `nodespace_daemon::NodeServiceImpl`,
 //!   with background embedding generation when the NLP model is present
@@ -16,17 +16,12 @@
 //! `GrpcClient::connect()` path can dial it the same way it dials the
 //! community `nodespaced`. The path resolution order is:
 //!
-//!   1. `--socket` flag if explicit
-//!   2. `NODESPACED_SOCKET` env var
-//!   3. `~/.nodespace/daemon-<user_id>.sock` (per-user, so the
-//!      two-window dev harness can run two daemons on the same
-//!      machine without colliding)
+//!   1. (debug builds only) `--socket` / `NODESPACED_SOCKET`
+//!   2. `~/.nodespace/daemon-<user_id>.sock` (`daemon-default.sock` in release)
 //!
-//! The desktop app sets `NODESPACED_SOCKET` per window to point at
-//! the matching daemon socket. ADR-033's production default
-//! (`~/.nodespace/daemon.sock`) is what's used when only one daemon
-//! runs on the machine — the per-user fallback is purely a dev
-//! convenience.
+//! A release binary parses no flags and reads only the three plist variables
+//! (see [`Args`]); the dev harnesses that run several daemons on one machine
+//! use the debug-only flags.
 //!
 //! ## Sign-in paths
 //!
@@ -34,22 +29,20 @@
 //!   against the cloud-worker, daemon exchanges code for JWT, then
 //!   spawns the `nodespace_sync::CloudSyncService` orchestrator on
 //!   the authenticated handle.
-//! - **`--auto-signin`** (debug builds only): the daemon signs in at boot via the
-//!   Supabase Auth password grant ([`nodespace_sync::auth::supabase::sign_in_password`])
-//!   and starts the orchestrator without a browser — used by the two-daemon
-//!   propagation smoke. It is compiled out of release builds, together with
-//!   `--email` and every environment read of its credentials
-//!   (`NODESPACED_SYNC_AUTO_SIGNIN`, `NODESPACED_SYNC_EMAIL`,
-//!   `NODESPACED_SYNC_PASSWORD`, `NODESPACED_SYNC_ACCESS_TOKEN`).
+//! - **`--auto-signin`** (debug builds only): the daemon starts the orchestrator at
+//!   boot on a pre-acquired access token (`NODESPACED_SYNC_ACCESS_TOKEN`, an
+//!   admin-magic-link token for the NON-production Supabase project) with no
+//!   browser — used by the two-daemon propagation smoke. There is no password
+//!   grant in any build. The flag and the token read are compiled out of release
+//!   builds.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+#[cfg(debug_assertions)]
 use clap::Parser;
-use nodespace_core::services::{
-    CollectionService, CreateNodeParams, InsertPositionOwned, NodeService,
-};
+use nodespace_core::services::{CollectionService, NodeService};
 // (ADR-043 / ADR-053): build the base gRPC router from the shared
 // `build_base_router` factory — the single source of truth for which community
 // services a NodeSpace daemon registers — then chain the Sync-only
@@ -80,75 +73,90 @@ pub mod pb {
 
 #[cfg(debug_assertions)]
 use cloud_sync::AutoSignin;
-use cloud_sync::{CloudSyncSvc, SyncConfig};
+use cloud_sync::{mint_restricted_landing_collection, CloudSyncSvc, SyncConfig};
 use pb::cloud_sync_service_server::CloudSyncServiceServer;
 
-#[derive(Parser, Debug, Clone)]
-#[command(name = "nodespaced", about = "NodeSpace Sync daemon")]
+/// The daemon's configuration.
+///
+/// **Release builds take their configuration from the launchd plist environment
+/// only** — `NODESPACED_SYNC_SUPABASE_URL`, `NODESPACED_SYNC_ANON_KEY` and
+/// `NODESPACED_SYNC_HOST` — and parse no command-line flags (ADR-096,
+/// `daemon-cli-protocol.md`): see [`Args::from_plist_env`]. The installer's
+/// `--edition` / `--version` probes are answered before any of this runs.
+///
+/// **Debug builds** additionally parse the dev/test flags below (and their
+/// environment variables) so the headless two-daemon harnesses can run several
+/// daemons on one machine. Every one of those fields is compiled out of release
+/// builds, together with the clap parser, so a release binary has no flag or
+/// environment route to them.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(debug_assertions, derive(Parser))]
+#[cfg_attr(
+    debug_assertions,
+    command(name = "nodespaced", about = "NodeSpace Sync daemon")
+)]
 struct Args {
-    /// Unix Domain Socket path. Honors `NODESPACED_SOCKET` env var.
-    /// Defaults to `~/.nodespace/daemon-<user_id>.sock` so the
-    /// two-window dev harness can run multiple daemons without
-    /// colliding on `~/.nodespace/daemon.sock`.
-    #[arg(long, env = "NODESPACED_SOCKET")]
-    socket: Option<PathBuf>,
-
-    /// Local SurrealKV path. Two-daemon demo uses different paths so
-    /// the two daemons don't race on the single-writer lock.
-    #[arg(long, env = "NODESPACED_DB_PATH")]
-    db_path: Option<PathBuf>,
-
     /// Supabase project URL, e.g. `https://abc.supabase.co`. No default — an
-    /// unconfigured daemon must not silently point at a hardcoded live project
-    /// (matches `anon_key`/`email`/`password`).
-    #[arg(long, env = "NODESPACED_SYNC_SUPABASE_URL", default_value = "")]
+    /// unconfigured daemon must not silently point at a hardcoded live project.
+    #[cfg_attr(
+        debug_assertions,
+        arg(long, env = "NODESPACED_SYNC_SUPABASE_URL", default_value = "")
+    )]
     supabase_url: String,
 
     /// Supabase anon/publishable key (the `apikey`).
-    #[arg(long, env = "NODESPACED_SYNC_ANON_KEY", default_value = "")]
+    #[cfg_attr(
+        debug_assertions,
+        arg(long, env = "NODESPACED_SYNC_ANON_KEY", default_value = "")
+    )]
     anon_key: String,
 
-    /// Tenant schema this database syncs to. Defaults to the public NodeSpace
-    /// workspace: a fresh, unbound database seeds its binding from this value
-    /// (ADR-053 per-database cloud sync), so most installs sync to the public
-    /// tenant with no configuration. Private tenants (e.g. internal deployments)
-    /// are selected by passing this explicitly; dev/test harnesses override it.
-    #[arg(long, env = "NODESPACED_SYNC_SCHEMA", default_value = "tenant_public")]
+    /// The Worker host, e.g. `sync.nodespace.ai`: where the browser sign-in and
+    /// the token exchange/refresh happen. Never taken from a request.
+    #[cfg_attr(
+        debug_assertions,
+        arg(long, env = "NODESPACED_SYNC_HOST", default_value = "")
+    )]
+    worker_host: String,
+
+    /// DEV/TEST ONLY. Unix Domain Socket path.
+    #[cfg(debug_assertions)]
+    #[arg(long, env = "NODESPACED_SOCKET")]
+    socket: Option<PathBuf>,
+
+    /// DEV/TEST ONLY. Local database path; the two-daemon demo uses different
+    /// paths so the daemons don't race on the single-writer lock.
+    #[cfg(debug_assertions)]
+    #[arg(long, env = "NODESPACED_DB_PATH")]
+    db_path: Option<PathBuf>,
+
+    /// DEV/TEST ONLY. Tenant schema a fresh, unbound database is seeded to. There
+    /// is NO default: in production a database's workspace comes only from the
+    /// browser sign-in's token response, never from configuration.
+    #[cfg(debug_assertions)]
+    #[arg(long, env = "NODESPACED_SYNC_SCHEMA", default_value = "")]
     schema: String,
 
-    /// User identity — drives per-user socket/state paths. Two daemons MUST use
-    /// distinct values.
+    /// DEV/TEST ONLY. User identity — drives per-user socket/state paths. Two
+    /// daemons MUST use distinct values.
+    #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_SYNC_USER_ID", default_value = "default")]
     user_id: String,
 
-    /// Default collection the daemon's new nodes join (atomic node+`member_of`
-    /// target). **Omitted is the production default** — the desktop launcher never
-    /// injects one — and then a fresh install MINTS a per-install RESTRICTED landing
-    /// collection so its graph is private by construction (sync#297), and an install
-    /// still bound to the legacy shared-OPEN collection is migrated to one. An
-    /// EXPLICIT value (dev smokes, a private tenant, or the intentional shared-
-    /// restricted workspace of sync#303) is bound verbatim — never minted or
-    /// migrated. Two daemons that must SHARE a collection pass the same explicit id.
+    /// DEV/TEST ONLY. Default collection the daemon's new nodes join (atomic
+    /// node+`member_of` target). **Omitted is the production default** — then a
+    /// fresh install MINTS a per-install RESTRICTED landing collection so its graph
+    /// is private by construction (sync#297). An EXPLICIT value is bound verbatim.
+    #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_SYNC_COLLECTION")]
     collection: Option<String>,
 
-    /// Supabase Auth email for `--auto-signin` (dev/test password grant). Debug
-    /// builds only, like `--auto-signin` itself.
-    #[cfg(debug_assertions)]
-    #[arg(long, env = "NODESPACED_SYNC_EMAIL", default_value = "")]
-    email: String,
-
-    // The `--auto-signin` password and pre-acquired access-token JWT are read
-    // from the environment only (NODESPACED_SYNC_PASSWORD / NODESPACED_SYNC_ACCESS_TOKEN),
-    // never as CLI flags: process argv is visible to other local users via `ps`,
-    // so a secret passed as `--password`/`--access-token` would leak. See
-    // `auto_signin_credentials`.
-    /// Skip the PKCE flow and bring up the sync orchestrator at boot via the
-    /// Supabase password grant. DEV/TEST ONLY: a password in the environment is
-    /// readable by other processes of the same user, so this flag, `--email` and
-    /// the credential environment reads are compiled out of release builds
-    /// entirely; a release binary rejects the flag and never reads those
-    /// variables.
+    // The pre-acquired access-token JWT (`NODESPACED_SYNC_ACCESS_TOKEN`, an
+    // admin-magic-link token for the NON-production Supabase project) is read from
+    // the environment only, never as a CLI flag: process argv is visible to other
+    // local users via `ps`. There is no password sign-in at all (ADR-096 §9).
+    /// DEV/TEST ONLY. Bring up the sync orchestrator at boot on the injected
+    /// access token, with no browser. Compiled out of release builds entirely.
     #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_SYNC_AUTO_SIGNIN", default_value_t = false)]
     auto_signin: bool,
@@ -157,11 +165,109 @@ struct Args {
     /// of the UDS, for the headless two-daemon smoke / CI. A TCP listener has no
     /// socket-permission boundary — the OS socket mode is the entire local
     /// authorization boundary (ADR-052) — so this flag and its listener are
-    /// compiled out of release builds entirely; a release binary rejects the flag
-    /// and can only ever serve the UDS.
+    /// compiled out of release builds entirely.
     #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_ADDR")]
     grpc_addr: Option<String>,
+}
+
+impl Args {
+    /// The production configuration: the three plist variables and nothing else.
+    /// No flag is parsed and no other variable is read, so a launcher cannot
+    /// change where the daemon puts its socket or database, who it signs in as, or
+    /// which workspace a database starts in. `get` reads the environment (injected
+    /// so a test can prove which names are, and are not, consulted).
+    #[cfg_attr(debug_assertions, allow(dead_code))] // debug builds parse flags instead
+    fn from_plist_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self {
+            supabase_url: get("NODESPACED_SYNC_SUPABASE_URL").unwrap_or_default(),
+            anon_key: get("NODESPACED_SYNC_ANON_KEY").unwrap_or_default(),
+            worker_host: get("NODESPACED_SYNC_HOST").unwrap_or_default(),
+            #[cfg(debug_assertions)]
+            socket: None,
+            #[cfg(debug_assertions)]
+            db_path: None,
+            #[cfg(debug_assertions)]
+            schema: String::new(),
+            #[cfg(debug_assertions)]
+            user_id: "default".to_string(),
+            #[cfg(debug_assertions)]
+            collection: None,
+            #[cfg(debug_assertions)]
+            auto_signin: false,
+            #[cfg(debug_assertions)]
+            grpc_addr: None,
+        }
+    }
+
+    /// The arguments for this process: flags + environment in debug builds, the
+    /// plist environment alone in release builds.
+    fn for_process() -> Self {
+        #[cfg(debug_assertions)]
+        {
+            Self::parse()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Self::from_plist_env(&|k| std::env::var(k).ok())
+        }
+    }
+
+    fn socket(&self) -> Option<PathBuf> {
+        #[cfg(debug_assertions)]
+        {
+            self.socket.clone()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
+
+    fn db_path(&self) -> Option<PathBuf> {
+        #[cfg(debug_assertions)]
+        {
+            self.db_path.clone()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
+
+    /// The dev/test seed tenant; always empty in release (see the field doc).
+    fn schema(&self) -> &str {
+        #[cfg(debug_assertions)]
+        {
+            &self.schema
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            ""
+        }
+    }
+
+    fn user_id(&self) -> &str {
+        #[cfg(debug_assertions)]
+        {
+            &self.user_id
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            "default"
+        }
+    }
+
+    fn collection(&self) -> Option<&str> {
+        #[cfg(debug_assertions)]
+        {
+            self.collection.as_deref()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
+        }
+    }
 }
 
 /// Whether `--auto-signin` was requested. Always `false` in release builds,
@@ -178,17 +284,13 @@ fn auto_signin_requested(args: &Args) -> bool {
     }
 }
 
-/// The `(email, password, access_token)` the `--auto-signin` boot path signs in
-/// with. Secrets are env-only (no CLI argv: `ps`-visible to other local users).
-/// Debug builds only: in release there is no such function, no `SyncConfig`
-/// field to hold the values, and so no environment read of these secrets.
+/// The pre-acquired access token the `--auto-signin` boot path starts with
+/// (`NODESPACED_SYNC_ACCESS_TOKEN`, env-only: argv is `ps`-visible). Debug builds
+/// only: in release there is no such function, no `SyncConfig` field to hold it,
+/// and so no environment read of it.
 #[cfg(debug_assertions)]
-fn auto_signin_credentials(args: &Args) -> (String, String, String) {
-    (
-        args.email.clone(),
-        std::env::var("NODESPACED_SYNC_PASSWORD").unwrap_or_default(),
-        std::env::var("NODESPACED_SYNC_ACCESS_TOKEN").unwrap_or_default(),
-    )
+fn auto_signin_access_token() -> String {
+    std::env::var("NODESPACED_SYNC_ACCESS_TOKEN").unwrap_or_default()
 }
 
 /// Resolved through `nodespace_daemon::nodespace_dir()` (not a raw `$HOME` read) so
@@ -198,7 +300,7 @@ fn auto_signin_credentials(args: &Args) -> (String, String, String) {
 /// database it registers, so a test/dev run pointed at a scratch `NODESPACE_HOME`
 /// would silently register — and open — the real user's live Sync database.
 fn resolve_db_path(args: &Args) -> Result<PathBuf> {
-    if let Some(p) = args.db_path.clone() {
+    if let Some(p) = args.db_path() {
         return Ok(p);
     }
     Ok(nodespace_dir()?.join("daemon-sync-db"))
@@ -227,28 +329,6 @@ const LEGACY_SHARED_COLLECTION: &str = "c0000000-0000-0000-0000-000000000001";
 /// Whether `collection` is the retired shared-OPEN default ([`LEGACY_SHARED_COLLECTION`]).
 fn is_legacy_shared_collection(collection: &str) -> bool {
     collection == LEGACY_SHARED_COLLECTION
-}
-
-/// Mint a fresh per-install **RESTRICTED** landing collection and return its id. The
-/// `collection` node carries `restrictedToMembers: true`; once it syncs, the cloud
-/// `auto_admin_on_restrict` trigger makes the signed-in user its sole admin
-/// (ADR-037), so every node pushed `member_of` it is private to that owner. Created
-/// locally first so the push sweep replicates the collection row itself.
-async fn mint_restricted_landing_collection(node_service: &Arc<NodeService>) -> Result<String> {
-    let id = uuid::Uuid::new_v4().to_string();
-    node_service
-        .create_node_with_parent(CreateNodeParams {
-            id: Some(id.clone()),
-            node_type: "collection".to_string(),
-            content: "My Workspace".to_string(),
-            parent_id: None,
-            position: InsertPositionOwned::End,
-            properties: serde_json::json!({ "collection": { "restrictedToMembers": true } }),
-            lifecycle_status: None,
-        })
-        .await
-        .context("mint restricted landing collection")?;
-    Ok(id)
 }
 
 /// Retire a database still bound to the legacy shared-OPEN collection: mint a
@@ -312,7 +392,7 @@ async fn schema_bound_elsewhere(manager: &DatabaseManager, exclude_id: &str, sch
 }
 
 fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
-    if let Some(p) = args.socket.clone() {
+    if let Some(p) = args.socket() {
         return Ok(p);
     }
     // Resolved through `nodespace_dir()` (not a raw `$HOME` read), for the same
@@ -321,17 +401,17 @@ fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
     // Refuse path separators in `--user-id` so we can't synthesize a
     // socket path that escapes the resolved base directory — alpha-num plus
     // dashes is the expected shape; reject anything that looks like a path.
-    if args.user_id.contains('/') || args.user_id.contains("..") || args.user_id.is_empty() {
+    if args.user_id().contains('/') || args.user_id().contains("..") || args.user_id().is_empty() {
         anyhow::bail!(
             "invalid --user-id {:?}: must not contain '/', '..', or be empty",
-            args.user_id
+            args.user_id()
         );
     }
     // Per-user so two daemons on the same machine (two-window dev
     // harness) don't collide on `~/.nodespace/daemon.sock`. The
     // production default (single daemon, single socket) would
     // override via the env var or flag.
-    Ok(base.join(format!("daemon-{}.sock", args.user_id)))
+    Ok(base.join(format!("daemon-{}.sock", args.user_id())))
 }
 
 /// The database-registry path this daemon uses (ADR-053). Per-user — mirroring
@@ -342,19 +422,19 @@ fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
 /// (`--user-id default`) uses the standard `~/.nodespace/databases.toml` so the
 /// desktop app and community CLI share one registry.
 fn resolve_registry_path(args: &Args) -> Result<PathBuf> {
-    if args.user_id == "default" {
+    if args.user_id() == "default" {
         return DatabaseManager::default_registry_path();
     }
-    if args.user_id.contains('/') || args.user_id.contains("..") || args.user_id.is_empty() {
+    if args.user_id().contains('/') || args.user_id().contains("..") || args.user_id().is_empty() {
         anyhow::bail!(
             "invalid --user-id {:?}: must not contain '/', '..', or be empty",
-            args.user_id
+            args.user_id()
         );
     }
     // Resolved through `nodespace_dir()` (not a raw `$HOME` read), for the same
     // reason as `resolve_db_path` and `resolve_socket_path` — so a non-default
     // `--user-id` registry also honors `NODESPACE_HOME`.
-    Ok(nodespace_dir()?.join(format!("databases-{}.toml", args.user_id)))
+    Ok(nodespace_dir()?.join(format!("databases-{}.toml", args.user_id())))
 }
 
 /// Returns `true` if `path` exists and is a Unix domain socket.
@@ -381,28 +461,6 @@ async fn restrict_to_owner(path: &std::path::Path, mode: u32) -> Result<()> {
     tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .await
         .with_context(|| format!("chmod {mode:o} {}", path.display()))
-}
-
-/// Reject a non-`https` Supabase URL in release builds. TLS is the only thing
-/// protecting the anon key and the user JWT in transit to Supabase (Realtime +
-/// PostgREST), verified rustls-only with no escape hatch. `http://` is an
-/// affordance for the localhost dev harness only, so it is gated to debug builds
-/// exactly like the dev TCP listener — a release binary can only ever talk https.
-fn validate_supabase_url_scheme(url: &str) -> Result<()> {
-    // http is a localhost-dev-harness affordance only, so it is allowed in debug
-    // builds and rejected in release — exactly like the dev TCP listener.
-    check_supabase_url_scheme(url, cfg!(debug_assertions))
-}
-
-/// Pure scheme check split out so the release invariant ("http is rejected") is
-/// asserted under the default `cargo test` (a debug build), not only under
-/// `cargo test --release`. `https` is always accepted; `http` only when
-/// `allow_http`; everything else is rejected fail-closed.
-fn check_supabase_url_scheme(url: &str, allow_http: bool) -> Result<()> {
-    if url.starts_with("https://") || (allow_http && url.starts_with("http://")) {
-        return Ok(());
-    }
-    anyhow::bail!("supabase_url must use https:// (got {url:?})")
 }
 
 /// Create a directory (and any missing parents) owner-only from the instant it
@@ -513,8 +571,7 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let args = Args::parse();
-    validate_supabase_url_scheme(&args.supabase_url)?;
+    let args = Args::for_process();
     let db_path = resolve_db_path(&args)?;
     let socket_path = resolve_socket_path(&args)?;
     if let Some(parent) = db_path.parent() {
@@ -552,9 +609,9 @@ async fn run() -> Result<()> {
         socket = %socket_path.display(),
         db = %db_path.display(),
         supabase = %args.supabase_url,
-        schema = %args.schema,
-        user = %args.user_id,
-        collection = ?args.collection,
+        schema = %args.schema(),
+        user = %args.user_id(),
+        collection = ?args.collection(),
         auto_signin = auto_signin_requested(&args),
         "nodespaced: starting"
     );
@@ -634,8 +691,7 @@ async fn run() -> Result<()> {
     // production default (the desktop launcher injects nothing), which drives the
     // sync#297 isolation behavior below.
     let explicit_collection = args
-        .collection
-        .as_deref()
+        .collection()
         .filter(|c| !c.is_empty())
         .map(str::to_string);
 
@@ -660,9 +716,10 @@ async fn run() -> Result<()> {
     // Seed the default's tenant when its node is unbound and no OTHER database already
     // binds that schema (ADR-053 §4 one-tenant-per-database — binding a tenant another
     // database owns would double-push and defeat echo prevention, so stay local-only).
-    let tenant_taken_by_other = !args.schema.is_empty()
-        && schema_bound_elsewhere(&manager, default_id.as_str(), &args.schema).await;
-    let seed_applies = bound_tenant.is_none() && !args.schema.is_empty() && !tenant_taken_by_other;
+    let tenant_taken_by_other = !args.schema().is_empty()
+        && schema_bound_elsewhere(&manager, default_id.as_str(), args.schema()).await;
+    let seed_applies =
+        bound_tenant.is_none() && !args.schema().is_empty() && !tenant_taken_by_other;
     // Fresh install: bind the tenant. With NO explicit collection (production default)
     // MINT a per-install RESTRICTED landing collection so the graph is private by
     // construction (sync#297); an explicit collection is bound verbatim. On mint
@@ -681,12 +738,12 @@ async fn run() -> Result<()> {
         };
         match landing {
             Some(landing) => {
-                match crate::sync_settings::set_bound_tenant(&node_service, &args.schema, &landing)
+                match crate::sync_settings::set_bound_tenant(&node_service, args.schema(), &landing)
                     .await
                 {
                     Ok(()) => {
                         info!(
-                            schema = %args.schema,
+                            schema = %args.schema(),
                             collection = %landing,
                             "seeded cloud tenant binding from CLI/env config"
                         );
@@ -703,7 +760,7 @@ async fn run() -> Result<()> {
     } else {
         if bound_tenant.is_none() && tenant_taken_by_other {
             warn!(
-                schema = %args.schema,
+                schema = %args.schema(),
                 "CLI/env tenant already bound to another database; leaving the default local-only (ADR-053)"
             );
         }
@@ -724,7 +781,7 @@ async fn run() -> Result<()> {
         // A persisted/migrated binding wins; else the collection we just seeded.
         effective_tenant(
             bound_tenant,
-            &args.schema,
+            args.schema(),
             seeded_collection.as_deref().unwrap_or_default(),
         )
     };
@@ -750,21 +807,24 @@ async fn run() -> Result<()> {
     }
 
     // --- Sync services -----------------------------------------------
-    #[cfg(debug_assertions)]
-    let (email, password, access_token) = auto_signin_credentials(&args);
     let sync_config = SyncConfig {
         base_url: args.supabase_url.clone(),
         anon_key: args.anon_key.clone(),
         schema,
         collection,
-        user_id: args.user_id.clone(),
+        user_id: args.user_id().to_string(),
+        worker_host: args.worker_host.clone(),
         #[cfg(debug_assertions)]
-        email,
-        #[cfg(debug_assertions)]
-        password,
-        #[cfg(debug_assertions)]
-        access_token,
+        access_token: auto_signin_access_token(),
     };
+    // A missing or malformed plist variable does not stop the daemon: databases
+    // open and work as local, sign-in is refused with this message, and the status
+    // stream shows it. (The docs do not say what the daemon does here; this is the
+    // chosen behavior.)
+    let sync_unavailable = sync_config.unavailable_reason();
+    if let Some(reason) = &sync_unavailable {
+        warn!(%reason, "cloud sync is unavailable; databases keep working as local");
+    }
     // Base directory for this daemon's own local sync-service state (per-database
     // sync-state, the recovered-items log) — resolved through `nodespace_dir()`
     // (not a raw `$HOME` read), for the same reason as `resolve_db_path` and
@@ -868,10 +928,19 @@ async fn run() -> Result<()> {
                 }
             });
         }
-    } else if let Some(sess) = auth::session::load(
-        &*cloud_sync.secret_stores().store_for(&sync_config.schema),
-        &sync_config.user_id,
-    ) {
+    } else if let Some(reason) = &sync_unavailable {
+        // Missing/invalid plist environment: no resume, no sign-in; the status
+        // stream says why and every database keeps working as local.
+        cloud_sync.announce_unavailable(reason);
+    } else if let Some(sess) = (!sync_config.schema.is_empty())
+        .then(|| {
+            auth::session::load(
+                &*cloud_sync.secret_stores().store_for(&sync_config.schema),
+                &sync_config.user_id,
+            )
+        })
+        .flatten()
+    {
         // + S3: resume without the pill. Seed the saved refresh token
         // into the bus (already-expired so the proactive-refresh step mints a fresh
         // JWT on the first tick) and start sync — no sign-in UI. A revoked/expired
@@ -1011,6 +1080,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nodespace_core::services::{CreateNodeParams, InsertPositionOwned};
 
     #[test]
     fn effective_tenant_prefers_the_persisted_binding() {
@@ -1433,49 +1503,70 @@ mod tests {
         );
     }
 
-    // The password sign-in (`--auto-signin`) is a dev/test stand-in that must not
-    // ship: a password in the environment is readable by other processes of the
-    // same user. Same cfg-split as the TCP flag above, so both profiles assert it.
+    // `--auto-signin` is a dev/test stand-in that must not ship: it is compiled out
+    // of release builds with the clap parser itself. There is no password sign-in
+    // in any build: no `--email`, no `NODESPACED_SYNC_PASSWORD`.
     #[cfg(debug_assertions)]
     #[test]
-    fn auto_signin_flags_are_accepted_in_debug_builds() {
-        let parsed = Args::try_parse_from([
-            "nodespaced-sync",
-            "--auto-signin",
-            "--email",
-            "dev@example.com",
-        ])
-        .expect("debug builds expose --auto-signin and --email for the smoke harness");
+    fn auto_signin_flag_is_accepted_in_debug_builds_and_the_password_flags_are_gone() {
+        let parsed = Args::try_parse_from(["nodespaced-sync", "--auto-signin"])
+            .expect("debug builds expose --auto-signin for the smoke harness");
         assert!(auto_signin_requested(&parsed));
-        assert_eq!(auto_signin_credentials(&parsed).0, "dev@example.com");
-    }
-
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn auto_signin_flags_are_rejected_in_release_builds() {
-        for flag in [["--auto-signin", ""], ["--email", "dev@example.com"]] {
-            let argv: Vec<&str> = std::iter::once("nodespaced-sync")
-                .chain(flag.into_iter().filter(|a| !a.is_empty()))
-                .collect();
+        for retired in [["--email", "dev@example.com"], ["--password", "x"]] {
+            let argv: Vec<&str> = std::iter::once("nodespaced-sync").chain(retired).collect();
             assert!(
                 Args::try_parse_from(argv).is_err(),
-                "release builds must reject {flag:?}: no password sign-in ships (ADR-096)"
+                "{retired:?} must not be accepted in any build (ADR-096 §9)"
             );
         }
     }
 
-    // The NODESPACED_SYNC_AUTO_SIGNIN route must not enable the auto sign-in in a
-    // release build either. (The credential reads, `auto_signin_credentials` and
-    // the `SyncConfig` fields they fill, do not exist in release, which the
-    // compiler enforces.) The variable is restored afterwards.
-    #[cfg(not(debug_assertions))]
+    // A release binary configures itself from the three plist variables and
+    // nothing else. `from_plist_env` is what release `main` calls; it is exercised
+    // here under the default profile with a getter that offers EVERY variable the
+    // daemon has ever read, to prove only the three are consulted.
     #[test]
-    fn auto_signin_env_route_is_ignored_in_release_builds() {
-        std::env::set_var("NODESPACED_SYNC_AUTO_SIGNIN", "true");
-        let parsed = Args::try_parse_from(["nodespaced-sync"]);
-        std::env::remove_var("NODESPACED_SYNC_AUTO_SIGNIN");
-        let parsed = parsed.expect("no flags parse");
-        assert!(!auto_signin_requested(&parsed));
+    fn plist_environment_is_the_only_configuration_source() {
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let args = Args::from_plist_env(&|k| {
+            seen.borrow_mut().push(k.to_string());
+            Some(format!("value-of-{k}"))
+        });
+        let mut names = seen.into_inner();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "NODESPACED_SYNC_ANON_KEY",
+                "NODESPACED_SYNC_HOST",
+                "NODESPACED_SYNC_SUPABASE_URL"
+            ]
+        );
+        assert_eq!(args.supabase_url, "value-of-NODESPACED_SYNC_SUPABASE_URL");
+        assert_eq!(args.anon_key, "value-of-NODESPACED_SYNC_ANON_KEY");
+        assert_eq!(args.worker_host, "value-of-NODESPACED_SYNC_HOST");
+        // Everything else is fixed: no socket/db override, no seeded workspace.
+        assert_eq!(args.socket(), None);
+        assert_eq!(args.db_path(), None);
+        assert_eq!(
+            args.schema(),
+            "",
+            "no default workspace (not tenant_public)"
+        );
+        assert_eq!(args.user_id(), "default");
+        assert_eq!(args.collection(), None);
+        assert!(!auto_signin_requested(&args));
+    }
+
+    #[test]
+    fn a_fresh_database_is_never_seeded_to_a_default_workspace() {
+        // Debug builds accept `--schema` for the dev harnesses, but with no flag
+        // and no variable there is NO seed (the old default was tenant_public).
+        let _guard = NODESPACE_HOME_ENV_LOCK.lock().unwrap();
+        let _restore = EnvVarRestore::snapshot("NODESPACED_SYNC_SCHEMA");
+        std::env::remove_var("NODESPACED_SYNC_SCHEMA");
+        let args = Args::parse_from(["nodespaced"]);
+        assert_eq!(args.schema(), "");
     }
 
     // The bind must leave the socket at 0o600 whatever the ambient umask would
@@ -1519,14 +1610,19 @@ mod tests {
     // invariant is asserted in BOTH profiles.
     #[test]
     fn supabase_url_https_is_always_accepted() {
-        assert!(validate_supabase_url_scheme("https://x.supabase.co").is_ok());
+        assert!(cloud_sync::check_supabase_url_scheme(
+            "https://x.supabase.co",
+            cfg!(debug_assertions)
+        )
+        .is_ok());
     }
 
     #[cfg(debug_assertions)]
     #[test]
     fn supabase_url_http_is_accepted_in_debug_builds() {
         assert!(
-            validate_supabase_url_scheme("http://localhost:54321").is_ok(),
+            cloud_sync::check_supabase_url_scheme("http://localhost:54321", cfg!(debug_assertions))
+                .is_ok(),
             "debug builds allow http:// for the localhost dev harness"
         );
     }
@@ -1535,15 +1631,17 @@ mod tests {
     #[test]
     fn supabase_url_http_is_rejected_in_release_builds() {
         assert!(
-            validate_supabase_url_scheme("http://localhost:54321").is_err(),
+            cloud_sync::check_supabase_url_scheme("http://localhost:54321", cfg!(debug_assertions)).is_err(),
             "release builds must reject non-https supabase_url: TLS is the only transit protection (T11)"
         );
     }
 
     #[test]
     fn supabase_url_unknown_scheme_is_always_rejected() {
-        assert!(validate_supabase_url_scheme("ftp://x").is_err());
-        assert!(validate_supabase_url_scheme("x.supabase.co").is_err());
+        assert!(cloud_sync::check_supabase_url_scheme("ftp://x", cfg!(debug_assertions)).is_err());
+        assert!(
+            cloud_sync::check_supabase_url_scheme("x.supabase.co", cfg!(debug_assertions)).is_err()
+        );
     }
 
     // Profile-independent coverage of the pure scheme decision, so the
@@ -1552,16 +1650,16 @@ mod tests {
     #[test]
     fn check_supabase_url_scheme_release_semantics() {
         // allow_http = false models a release build.
-        assert!(check_supabase_url_scheme("https://x.supabase.co", false).is_ok());
+        assert!(cloud_sync::check_supabase_url_scheme("https://x.supabase.co", false).is_ok());
         assert!(
-            check_supabase_url_scheme("http://localhost:54321", false).is_err(),
+            cloud_sync::check_supabase_url_scheme("http://localhost:54321", false).is_err(),
             "release must reject http:// — TLS is the only transit protection"
         );
         // allow_http = true models a debug build.
-        assert!(check_supabase_url_scheme("http://localhost:54321", true).is_ok());
+        assert!(cloud_sync::check_supabase_url_scheme("http://localhost:54321", true).is_ok());
         // Non-http(s) schemes are rejected in both modes.
-        assert!(check_supabase_url_scheme("ftp://x", true).is_err());
-        assert!(check_supabase_url_scheme("wss://x", false).is_err());
+        assert!(cloud_sync::check_supabase_url_scheme("ftp://x", true).is_err());
+        assert!(cloud_sync::check_supabase_url_scheme("wss://x", false).is_err());
     }
 
     #[test]

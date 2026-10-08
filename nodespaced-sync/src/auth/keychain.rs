@@ -69,10 +69,17 @@ pub struct KeychainStore {
     service: String,
 }
 
+/// The keychain service name of one workspace's item: `nodespace.<tenant schema>`
+/// (ADR-096 §7). One item per workspace, so two workspaces on one machine never
+/// share or clobber a refresh token.
+pub fn keychain_service(tenant_schema: &str) -> String {
+    format!("nodespace.{tenant_schema}")
+}
+
 impl KeychainStore {
     pub fn new(tenant_schema: &str) -> Self {
         Self {
-            service: format!("nodespace.{tenant_schema}"),
+            service: keychain_service(tenant_schema),
         }
     }
 }
@@ -203,6 +210,19 @@ impl SecretStoreFactory for InMemoryStoreFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keychain_item_is_one_per_workspace_under_nodespace_dot_schema() {
+        assert_eq!(keychain_service("tenant_acme"), "nodespace.tenant_acme");
+        assert_ne!(
+            keychain_service("tenant_acme"),
+            keychain_service("tenant_beta")
+        );
+        assert_eq!(
+            KeychainStore::new("tenant_acme").service,
+            "nodespace.tenant_acme"
+        );
+    }
 
     #[test]
     fn in_memory_store_round_trips() {

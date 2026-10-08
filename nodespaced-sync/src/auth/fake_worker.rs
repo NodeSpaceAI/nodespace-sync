@@ -1,0 +1,199 @@
+//! A fake Worker for tests: serves `POST /token` over loopback HTTP and records
+//! every request. No network beyond `127.0.0.1`, no real Worker, no Supabase.
+//!
+//! It models the parts of the Worker the daemon depends on: a single-use code
+//! bound to `{challenge, workspace}`; `S256(verifier) == challenge` checked at
+//! exchange (a wrong verifier is refused and leaves the code intact); the response
+//! naming the bound workspace; and a configurable answer to the refresh grant.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct Inner {
+    /// code -> (challenge, workspace)
+    codes: HashMap<String, (String, String)>,
+    requests: Vec<serde_json::Value>,
+    refresh_status: &'static str,
+    refresh_body: String,
+    next_code: u32,
+}
+
+pub struct FakeWorker {
+    /// Base URL, e.g. `http://127.0.0.1:PORT`.
+    pub url: String,
+    inner: Arc<Mutex<Inner>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeWorker {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl FakeWorker {
+    pub async fn start() -> Self {
+        let inner = Arc::new(Mutex::new(Inner {
+            codes: HashMap::new(),
+            requests: Vec::new(),
+            refresh_status: "200 OK",
+            refresh_body: r#"{"access_token":"refreshed-jwt","refresh_token":"refreshed-rt","expires_in":3600}"#
+                .to_string(),
+            next_code: 0,
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let shared = inner.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let shared = shared.clone();
+                tokio::spawn(async move { serve(sock, shared).await });
+            }
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}"),
+            inner,
+            handle,
+        }
+    }
+
+    /// Mint a single-use code bound to `challenge` and `workspace` (what the
+    /// Worker does after the person picked a workspace in the browser).
+    pub fn issue_code(&self, challenge: &str, workspace: &str) -> String {
+        let mut g = self.inner.lock().unwrap();
+        g.next_code += 1;
+        let code = format!("code-{}", g.next_code);
+        g.codes
+            .insert(code.clone(), (challenge.to_string(), workspace.to_string()));
+        code
+    }
+
+    /// Every `POST /token` body received so far, in order.
+    pub fn token_requests(&self) -> Vec<serde_json::Value> {
+        self.inner.lock().unwrap().requests.clone()
+    }
+
+    /// How the Worker answers the refresh grant from now on.
+    pub fn set_refresh_response(&self, status_line: &'static str, body: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.refresh_status = status_line;
+        g.refresh_body = body.to_string();
+    }
+}
+
+async fn serve(mut sock: tokio::net::TcpStream, shared: Arc<Mutex<Inner>>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        match sock.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length: usize = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse().unwrap_or(0))
+        })
+        .unwrap_or(0);
+    while buf.len() - header_end < content_length {
+        match sock.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let first = head.lines().next().unwrap_or_default();
+    let (status, body) = if first.starts_with("POST /token ") {
+        let req: serde_json::Value =
+            serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
+        handle_token(&shared, req)
+    } else {
+        ("404 Not Found", String::from("{}"))
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.flush().await;
+}
+
+fn handle_token(shared: &Arc<Mutex<Inner>>, req: serde_json::Value) -> (&'static str, String) {
+    let mut g = shared.lock().unwrap();
+    g.requests.push(req.clone());
+    match req.get("grant_type").and_then(|v| v.as_str()) {
+        Some("authorization_code") => {
+            let code = req.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            let verifier = req
+                .get("code_verifier")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let Some((challenge, workspace)) = g.codes.get(code).cloned() else {
+                return ("400 Bad Request", r#"{"error":"invalid_grant"}"#.into());
+            };
+            if super::pkce::challenge_from_verifier(verifier) != challenge {
+                // A wrong verifier is refused and leaves the code intact.
+                return ("400 Bad Request", r#"{"error":"invalid_grant"}"#.into());
+            }
+            g.codes.remove(code);
+            (
+                "200 OK",
+                serde_json::json!({
+                    "access_token": "access-1",
+                    "refresh_token": "refresh-1",
+                    "expires_in": 3600,
+                    "workspace": workspace,
+                })
+                .to_string(),
+            )
+        }
+        Some("refresh_token") => (g.refresh_status, g.refresh_body.clone()),
+        _ => (
+            "400 Bad Request",
+            r#"{"error":"unsupported_grant_type"}"#.into(),
+        ),
+    }
+}
+
+/// The parameters the daemon put on the Worker's `/authorize` URL.
+#[derive(Debug)]
+pub struct Authorize {
+    pub path: String,
+    pub challenge: String,
+    pub challenge_method: String,
+    pub state: String,
+    pub redirect_uri: String,
+}
+
+pub fn parse_authorize(url: &str) -> Authorize {
+    let u = url::Url::parse(url).expect("authorize url");
+    let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+    Authorize {
+        path: u.path().to_string(),
+        challenge: q.get("code_challenge").cloned().unwrap_or_default(),
+        challenge_method: q.get("code_challenge_method").cloned().unwrap_or_default(),
+        state: q.get("state").cloned().unwrap_or_default(),
+        redirect_uri: q.get("redirect_uri").cloned().unwrap_or_default(),
+    }
+}
+
+/// Play the browser's last step: `GET <redirect_uri>?<query>`; returns the status.
+pub async fn browser_redirect(redirect_uri: &str, query: &str) -> u16 {
+    let url = format!("{redirect_uri}?{query}");
+    reqwest::get(&url)
+        .await
+        .map(|r| r.status().as_u16())
+        .unwrap_or(0)
+}

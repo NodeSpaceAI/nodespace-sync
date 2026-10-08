@@ -46,7 +46,7 @@ settings_field() { # $1 = field name
 # Boot the daemon until it logs the gRPC server (or dies), then stop it.
 #   $1 = extra CLI args   $2 = log file
 boot() {
-  RUST_LOG=info NODESPACED_SYNC_EMAIL="check@example.com" NODESPACED_SYNC_PASSWORD="x" \
+  RUST_LOG=info \
     "$BIN" --db-path "$DB" --socket "$TMP/d$RANDOM.sock" --user-id afcheck \
     --schema tenant_public --collection "$COLL" \
     --supabase-url "http://127.0.0.1:9" --anon-key anon $1 > "$2" 2>&1 &

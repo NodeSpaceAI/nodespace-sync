@@ -16,9 +16,11 @@ package nodespace.sync.v1;
 // adapter; conflict resolution, echo prevention, and stamping all
 // happen below this surface.
 service CloudSyncService {
-  // Begin an OAuth PKCE sign-in. The daemon hosts the localhost
-  // callback listener and opens the system browser. Auth state is
-  // observed via WatchSyncStatus.
+  // Begin the browser sign-in (PKCE) on the Worker's hosted pages. The daemon
+  // hosts the loopback callback listener (ephemeral port on 127.0.0.1, path /cb)
+  // and opens the system browser. The workspace the person chose in the browser
+  // comes back from the code exchange, and the daemon binds that workspace and no
+  // other. Auth state is observed via WatchSyncStatus.
   rpc InitiateOAuth (InitiateOAuthRequest) returns (InitiateOAuthResponse);
 
   // One-shot bulk-stamp migration of pre-existing local nodes into
@@ -119,17 +121,15 @@ service CloudSyncService {
 // --- Messages -----------------------------------------------------
 
 message InitiateOAuthRequest {
-  // Worker base URL (e.g. "http://127.0.0.1:8787"). The daemon
-  // appends /authorize and /token.
-  string worker_url = 1;
-  // Hint passed to the worker login form so the user knows which
-  // account they're signing into (typically the local OS username).
+  // Fields 1 (worker_url) and 3 (provider) are retired. The Worker host comes
+  // only from the daemon's launchd plist environment (NODESPACED_SYNC_HOST), never
+  // from a request, and the person picks the provider on the Worker's sign-in
+  // page. No request or response carries an email or a password.
+  reserved 1, 3;
+  reserved "worker_url", "provider";
+  // Hint passed to the Worker's sign-in page so the person knows which
+  // account they're signing into (optional; typically the local OS username).
   string user_hint = 2;
-  // Social OAuth provider to sign in with. Empty = the Worker-brokered
-  // email/password flow (default). "google" = sign in directly against
-  // Supabase GoTrue's provider OAuth (PKCE), bypassing the Worker form.
-  // The Worker is still used for the later refresh grant regardless.
-  string provider = 3;
 }
 
 message InitiateOAuthResponse {
