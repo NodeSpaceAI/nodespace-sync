@@ -1,5 +1,5 @@
-//! Reconnect catch-up: node/relationship replay from the sync cursor, pending
-//! invite redemption, and membership reconciliation. Together these implement
+//! Reconnect catch-up: node/relationship replay from the sync cursor and
+//! membership reconciliation. Together these implement
 //! phases 2-4 of the architecture doc's reconnect flow (re-authenticate →
 //! membership reconciliation → pull catch-up → push reconciliation sweep →
 //! resume real-time) — everything the orchestrator runs in the background
@@ -14,7 +14,6 @@ use nodespace_core::NodeService;
 use nodespace_sync::pull::membership::{
     diff_membership, diff_membership_with_access, fetch_accessible_collections,
     fetch_my_collections, fetch_reachable_node_ids, is_suspicious_wholesale_loss,
-    redeem_my_invites,
 };
 use nodespace_sync::pull::replay::{
     replay_nodes_by_ids, replay_nodes_since, replay_relationships_since,
@@ -592,35 +591,6 @@ pub async fn persist_reconnect_cursor(
         warn!(error = %e, "reconnect replay: cursor save failed");
     }
     Ok(())
-}
-
-/// Auto-redeem the user's pending email-bound invites at sign-in (M4).
-///
-/// Best-effort: a failure just means an emailed invite isn't live yet — the next
-/// reconnect retries. Runs after `ensure_identity_bound` (so `auth.email()` and the
-/// person resolve) and before `reconcile_membership` (which then replays the
-/// just-gained collections). Logs the gained collections so the subsequent replay
-/// is explainable.
-pub async fn redeem_pending_invites(config: &SyncConfig, jwt: &str) {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    match redeem_my_invites(
-        &http,
-        &config.base_url,
-        &config.anon_key,
-        &config.schema,
-        jwt,
-    )
-    .await
-    {
-        Ok(gained) if !gained.is_empty() => {
-            info!(collections = ?gained, "redeemed pending email invites")
-        }
-        Ok(_) => {}
-        Err(e) => debug!(error = %e, "redeem invites: skipped (transient / none)"),
-    }
 }
 
 /// Reconcile collection membership on reconnect (T9).

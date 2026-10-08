@@ -260,7 +260,7 @@ pub async fn ensure_identity_bound(
     // resumed a *prior* user's persisted session carries that user's cached
     // `bound_person_id`; without this, the `is_some()` guard below would
     // short-circuit and a brand-new OAuth user would never get a PersonNode →
-    // `accept_invite` fails "no bound identity". If the cached binding was for a
+    // a membership RPC fails "no bound identity". If the cached binding was for a
     // different uid, drop it so this user is (re-)bound / created below. An unknown
     // prior uid (older state that predates `bound_uid`) is treated as stale too, so
     // the current uid is authoritatively (re-)established.
@@ -303,7 +303,7 @@ pub async fn ensure_identity_bound(
     //     flip it to `"bound"`.
     //   * CREATE from the OAuth/JWT profile ONLY when there is genuinely no local
     //     person at all (e.g. a device that never ran the core install seed), so
-    //     `accept_invite` still has a bound identity.
+    //     the membership RPCs still have a bound identity.
     // Adopting rather than creating when a seed exists is what guarantees exactly ONE
     // person per user after bind — never a duplicate "who-am-I" split (1a).
     let person = match local_person_to_bind(ns).await {

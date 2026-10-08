@@ -36,17 +36,12 @@ use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGr
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
-    AcceptInviteRequest, ActivateDatabaseRequest, ActivateDatabaseResponse,
-    ApproveAdmissionRequest, ApproveRequestRequest, BindTenantRequest, BindTenantResponse,
-    CreateInviteRequest, CreateInviteResponse, EnableSyncRequest, EnableSyncResponse,
-    GetIdentityRequest, GetIdentityResponse, InitiateAdmissionRequest, InitiateAdmissionResponse,
-    InitiateOAuthRequest, InitiateOAuthResponse, Invite, JoinCollectionRequest, JoinRequest,
-    JoinableCollection, LeaveCollectionRequest, ListInvitesRequest, ListInvitesResponse,
-    ListJoinableCollectionsRequest, ListJoinableCollectionsResponse, ListMembersRequest,
-    ListMembersResponse, ListRequestsRequest, ListRequestsResponse, ListTenantMembersRequest,
-    ListTenantMembersResponse, ListTenantMembershipsRequest, ListTenantMembershipsResponse, Member,
-    MembershipAck, MigrationProgressEvent, MigrationRequest, RemoveFromTenantRequest,
-    RemoveMemberRequest, RequestJoinRequest, RequestJoinResponse, RevokeInviteRequest,
+    ActivateDatabaseRequest, ActivateDatabaseResponse, BindTenantRequest, BindTenantResponse,
+    EnableSyncRequest, EnableSyncResponse, GetIdentityRequest, GetIdentityResponse,
+    InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest, ListMembersRequest,
+    ListMembersResponse, ListTenantMembersRequest, ListTenantMembersResponse,
+    ListTenantMembershipsRequest, ListTenantMembershipsResponse, Member, MembershipAck,
+    MigrationProgressEvent, MigrationRequest, RemoveFromTenantRequest, RemoveMemberRequest,
     SetMemberRequest, SetTenantRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
     TenantMember, TenantMembershipInfo, TransferOwnershipRequest, TriggerSyncRequest,
     TriggerSyncResponse, WatchSyncStatusRequest,
@@ -56,7 +51,6 @@ use nodespace_sync::pull::membership::{
     fetch_my_tenant_memberships, select_tenant, TenantMembership, TenantSelection,
 };
 
-use super::admission::resolve_invitee_uid;
 use super::orchestrator::spawn_orchestrator;
 use super::CloudSyncSvc;
 
@@ -190,7 +184,7 @@ fn stakeholder_gate_outcome(gate: Result<String, Status>) -> Option<bool> {
 
 /// Pull a string field from a PostgREST JSON row, defaulting to "" when the key
 /// is absent or null (mirrors the inline pattern in `list_members`; shared by the
-/// `list_invites` / `list_requests` row mappers, S2).
+/// membership and roster row mappers).
 fn str_field(v: &serde_json::Value, key: &str) -> String {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -592,7 +586,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         _req: Request<ListTenantMembersRequest>,
     ) -> Result<Response<ListTenantMembersResponse>, Status> {
         // Tenant-wide roster (#284): all users of the active tenant with their
-        // tenant role + admission status. A thin pass-through over the cloud
+        // tenant role + status. A thin pass-through over the cloud
         // `list_tenant_members` RPC — the cloud gates who may read it.
         let body = self
             .membership_call("list_tenant_members", serde_json::json!({}))
@@ -639,102 +633,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
-    /// Tenant-admission "initiate" half: any ACTIVE
-    /// tenant member invites a new person by email. Two calls, in order:
-    /// 1. Resolve the invitee's email to their stable Supabase uid via the
-    ///    cloud-worker's `/admission/resolve-invitee` endpoint (service-role
-    ///    backed — no tenant-schema RPC can do this). The worker re-checks the
-    ///    caller's own active membership before touching the Admin API, so a
-    ///    non-member never even reaches step 2.
-    /// 2. Call the cloud `initiate_admission` RPC with the resolved uid — this
-    ///    is the call that actually creates the pending PersonNode + pending
-    ///    admission; the daemon adds no authorization of its own here either.
-    ///
-    /// Requires a Worker-brokered session (the email resolution step needs a
-    /// Worker URL to call): the dev/test `--auto-signin` password-grant path,
-    /// which bypasses the Worker entirely, cannot use this RPC.
-    ///
-    /// The schema is resolved exactly ONCE, up front, and that same string is
-    /// threaded into BOTH the worker call and the `initiate_admission` RPC call
-    /// (via `membership_call_for_schema`, not `membership_call`) — not
-    /// re-resolved independently for each. `self.active_schema()` reflects
-    /// whatever `self.active` holds *right now*; if the RPC call re-resolved it
-    /// after the worker round-trip, a concurrent `ActivateDatabase`/`BindTenant`
-    /// landing in that window could switch it to a different tenant, and the
-    /// uid the worker just verified as an active member of tenant A would end up
-    /// creating a pending admission in tenant B instead — a cross-tenant leak,
-    /// not just a stale read. See `initiate_admission_pins_the_schema_across_the_two_network_calls`.
-    async fn initiate_admission(
-        &self,
-        req: Request<InitiateAdmissionRequest>,
-    ) -> Result<Response<InitiateAdmissionResponse>, Status> {
-        let r = req.into_inner();
-        let email = r.email.trim().to_string();
-        if email.is_empty() {
-            return Err(Status::invalid_argument("email is required"));
-        }
-
-        let jwt = self
-            .token_store
-            .current()
-            .await
-            .map(|t| t.access_token)
-            .ok_or_else(|| Status::unauthenticated("not signed in"))?;
-        let Some(worker_url) = self.last_worker_url.lock().await.clone() else {
-            return Err(Status::failed_precondition(
-                "inviting by email requires a Worker-brokered session (OAuth sign-in) — \
-                 not available for this session",
-            ));
-        };
-        // Resolved ONCE — see the doc comment above. Every use of `schema` below
-        // must reuse this exact value; never call `self.active_schema()` again
-        // within this handler.
-        let schema = self.active_schema().await;
-
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| Status::internal(format!("http client: {e}")))?;
-
-        let uid = resolve_invitee_uid(&http, &worker_url, &jwt, &schema, &email).await?;
-
-        let body = self
-            .membership_call_for_schema(
-                &schema,
-                "initiate_admission",
-                serde_json::json!({"p_invitee_uid": uid, "p_email": email}),
-            )
-            .await?;
-        let v: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| Status::internal(format!("decode initiate_admission: {e}")))?;
-        Ok(Response::new(InitiateAdmissionResponse {
-            outcome: str_field(&v, "outcome"),
-            person_node_id: str_field(&v, "person_node_id"),
-            status: str_field(&v, "status"),
-        }))
-    }
-
-    /// Tenant-admission "approve" half: an active tenant admin flips a pending
-    /// admission to active, via the cloud `approve_admission` RPC. Thin
-    /// JWT-forwarding call — the cloud enforces the admin gate server-side.
-    async fn approve_admission(
-        &self,
-        req: Request<ApproveAdmissionRequest>,
-    ) -> Result<Response<MembershipAck>, Status> {
-        let r = req.into_inner();
-        self.membership_call(
-            "approve_admission",
-            serde_json::json!({"p_person": r.person_id}),
-        )
-        .await?;
-        Ok(Response::new(MembershipAck {
-            detail: "ok".into(),
-        }))
-    }
-
-    /// Tenant removal: an active tenant admin declines a pending admission or
-    /// removes a member, via the cloud `remove_from_tenant` RPC. Named for the
-    /// cloud RPC (not "DeclineAdmission") because it is not pending-only. Thin
+    /// Tenant removal: an active tenant admin removes (deactivates) a member, via
+    /// the cloud `remove_from_tenant` RPC. Thin
     /// JWT-forwarding call — the cloud enforces the admin gate, the
     /// owner-is-not-removable rule and target existence (`P0002` → NOT_FOUND).
     async fn remove_from_tenant(
@@ -745,174 +645,6 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         self.membership_call(
             "remove_from_tenant",
             serde_json::json!({"p_person": r.person_id}),
-        )
-        .await?;
-        Ok(Response::new(MembershipAck {
-            detail: "ok".into(),
-        }))
-    }
-
-    async fn list_joinable_collections(
-        &self,
-        _req: Request<ListJoinableCollectionsRequest>,
-    ) -> Result<Response<ListJoinableCollectionsResponse>, Status> {
-        let body = self
-            .membership_call("list_joinable_collections", serde_json::json!({}))
-            .await?;
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
-            .map_err(|e| Status::internal(format!("decode list_joinable_collections: {e}")))?;
-        let collections = rows
-            .iter()
-            .map(|c| JoinableCollection {
-                id: str_field(c, "id"),
-                name: str_field(c, "name"),
-                // `restricted` is a real SQL boolean from the RPC; default to
-                // the safe side (needs a request) if it is somehow absent.
-                restricted: c
-                    .get("restricted")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-            })
-            .collect();
-        Ok(Response::new(ListJoinableCollectionsResponse {
-            collections,
-        }))
-    }
-
-    async fn create_invite(
-        &self,
-        req: Request<CreateInviteRequest>,
-    ) -> Result<Response<CreateInviteResponse>, Status> {
-        let r = req.into_inner();
-        let mut args =
-            serde_json::json!({"p_collection": r.collection_id, "p_permission": r.permission});
-        if !r.email.is_empty() {
-            args["p_email"] = serde_json::Value::String(r.email);
-        }
-        if r.ttl_secs > 0 {
-            args["p_ttl_secs"] = serde_json::Value::from(r.ttl_secs);
-        }
-        let body = self.membership_call("create_invite", args).await?;
-        let code: String = serde_json::from_str(&body)
-            .map_err(|e| Status::internal(format!("decode create_invite: {e}")))?;
-        Ok(Response::new(CreateInviteResponse { code }))
-    }
-
-    async fn accept_invite(
-        &self,
-        req: Request<AcceptInviteRequest>,
-    ) -> Result<Response<MembershipAck>, Status> {
-        let r = req.into_inner();
-        let body = self
-            .membership_call("accept_invite", serde_json::json!({"p_code": r.code}))
-            .await?;
-        let collection: String = serde_json::from_str(&body).unwrap_or_default();
-        Ok(Response::new(MembershipAck { detail: collection }))
-    }
-
-    async fn request_join(
-        &self,
-        req: Request<RequestJoinRequest>,
-    ) -> Result<Response<RequestJoinResponse>, Status> {
-        let r = req.into_inner();
-        let body = self
-            .membership_call(
-                "request_join",
-                serde_json::json!({"p_collection": r.collection_id}),
-            )
-            .await?;
-        let request_id: String = serde_json::from_str(&body).unwrap_or_default();
-        Ok(Response::new(RequestJoinResponse { request_id }))
-    }
-
-    async fn join_collection(
-        &self,
-        req: Request<JoinCollectionRequest>,
-    ) -> Result<Response<MembershipAck>, Status> {
-        let r = req.into_inner();
-        self.membership_call(
-            "join_collection",
-            serde_json::json!({"p_collection": r.collection_id}),
-        )
-        .await?;
-        Ok(Response::new(MembershipAck {
-            detail: "ok".into(),
-        }))
-    }
-
-    async fn approve_request(
-        &self,
-        req: Request<ApproveRequestRequest>,
-    ) -> Result<Response<MembershipAck>, Status> {
-        let r = req.into_inner();
-        let mut args = serde_json::json!({"p_request_id": r.request_id});
-        if !r.permission.is_empty() {
-            args["p_permission"] = serde_json::Value::String(r.permission);
-        }
-        self.membership_call("approve_request", args).await?;
-        Ok(Response::new(MembershipAck {
-            detail: "ok".into(),
-        }))
-    }
-
-    async fn list_invites(
-        &self,
-        req: Request<ListInvitesRequest>,
-    ) -> Result<Response<ListInvitesResponse>, Status> {
-        let r = req.into_inner();
-        let body = self
-            .membership_call(
-                "list_invites",
-                serde_json::json!({"p_collection": r.collection_id}),
-            )
-            .await?;
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
-            .map_err(|e| Status::internal(format!("decode list_invites: {e}")))?;
-        let invites = rows
-            .iter()
-            .map(|v| Invite {
-                id: str_field(v, "id"),
-                code: str_field(v, "code"),
-                email: str_field(v, "email"),
-                permission: str_field(v, "permission"),
-                expires_at: str_field(v, "expires_at"),
-            })
-            .collect();
-        Ok(Response::new(ListInvitesResponse { invites }))
-    }
-
-    async fn list_requests(
-        &self,
-        req: Request<ListRequestsRequest>,
-    ) -> Result<Response<ListRequestsResponse>, Status> {
-        let r = req.into_inner();
-        let body = self
-            .membership_call(
-                "list_requests",
-                serde_json::json!({"p_collection": r.collection_id}),
-            )
-            .await?;
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&body)
-            .map_err(|e| Status::internal(format!("decode list_requests: {e}")))?;
-        let requests = rows
-            .iter()
-            .map(|v| JoinRequest {
-                id: str_field(v, "id"),
-                requested_by: str_field(v, "requested_by"),
-                created_at: str_field(v, "created_at"),
-            })
-            .collect();
-        Ok(Response::new(ListRequestsResponse { requests }))
-    }
-
-    async fn revoke_invite(
-        &self,
-        req: Request<RevokeInviteRequest>,
-    ) -> Result<Response<MembershipAck>, Status> {
-        let r = req.into_inner();
-        self.membership_call(
-            "revoke_invite",
-            serde_json::json!({"p_invite_id": r.invite_id}),
         )
         .await?;
         Ok(Response::new(MembershipAck {
@@ -1376,8 +1108,8 @@ impl CloudSyncSvc {
 
     /// [`Self::membership_call`]'s body, taking the target schema as an explicit
     /// argument instead of resolving it internally. Every caller that ALSO makes
-    /// another awaited network call using the same schema (`initiate_admission`'s
-    /// worker round-trip, `list_members`' stakeholder gate) must resolve the schema ONCE, up
+    /// another awaited network call using the same schema (`list_members`'
+    /// stakeholder gate) must resolve the schema ONCE, up
     /// front, and pass that same string to both calls — resolving it separately in
     /// each (the bug `membership_call` alone used to reproduce here) leaves a
     /// window in which a concurrent `ActivateDatabase`/`BindTenant` swaps
@@ -1445,84 +1177,74 @@ mod tests {
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
 
-    // S2: the list_invites / list_requests handlers map PostgREST rows into
-    // proto messages via `str_field`. Assert that mapping tolerates absent/null
-    // fields (a bearer invite has no email; an invite may never expire) so a
-    // sparse row never panics or drops the whole listing.
+    /// The proto is the daemon's whole RPC surface. Members never add people
+    /// (ADR-096 section 5): the admission, invite, invite-code and join-request
+    /// RPCs and their messages must not exist, and the surface that remains is
+    /// exactly the list below, so adding or restoring an RPC is a deliberate
+    /// edit of this test.
     #[test]
-    fn str_field_reads_present_and_defaults_missing() {
-        let row = serde_json::json!({
-            "id": "11111111-1111-1111-1111-111111111111",
-            "code": "abc",
-            "email": null,          // bearer code — no bound email
-            "permission": "modify",
-        });
-        let inv = Invite {
-            id: str_field(&row, "id"),
-            code: str_field(&row, "code"),
-            email: str_field(&row, "email"),
-            permission: str_field(&row, "permission"),
-            expires_at: str_field(&row, "expires_at"), // key absent — never expires
+    fn proto_surface_has_no_admission_invite_or_join_request_rpcs() {
+        const PROTO: &str = include_str!("../../proto/nodespace_sync.proto");
+        let defined = |kw: &str| -> Vec<String> {
+            PROTO
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix(kw))
+                .filter_map(|r| r.trim_start().split(|c: char| !c.is_alphanumeric()).next())
+                .map(str::to_string)
+                .collect()
         };
-        assert_eq!(inv.id, "11111111-1111-1111-1111-111111111111");
-        assert_eq!(inv.code, "abc");
-        assert_eq!(inv.email, ""); // null → ""
-        assert_eq!(inv.permission, "modify");
-        assert_eq!(inv.expires_at, ""); // absent → ""
-    }
+        let mut rpcs = defined("rpc ");
+        rpcs.sort();
+        let mut expected = vec![
+            "InitiateOAuth",
+            "InitiateMigration",
+            "WatchSyncStatus",
+            "TriggerSync",
+            "SignOut",
+            "EnableSync",
+            "ActivateDatabase",
+            "BindTenant",
+            "SetMember",
+            "RemoveMember",
+            "LeaveCollection",
+            "ListMembers",
+            "GetIdentity",
+            "ListTenantMemberships",
+            "ListTenantMembers",
+            "SetTenantRole",
+            "TransferOwnership",
+            "RemoveFromTenant",
+        ];
+        expected.sort();
+        assert_eq!(rpcs, expected, "daemon RPC surface changed");
 
-    #[test]
-    fn join_request_row_maps_fields() {
-        let row = serde_json::json!({
-            "id": "22222222-2222-2222-2222-222222222222",
-            "requested_by": "person-alice",
-            "created_at": "2026-07-02T00:00:00Z",
-        });
-        let jr = JoinRequest {
-            id: str_field(&row, "id"),
-            requested_by: str_field(&row, "requested_by"),
-            created_at: str_field(&row, "created_at"),
-        };
-        assert_eq!(jr.requested_by, "person-alice");
-        assert_eq!(jr.created_at, "2026-07-02T00:00:00Z");
-    }
-
-    // Collection discovery: the list_joinable_collections handler maps each
-    // PostgREST row into a JoinableCollection. `restricted` is a real SQL
-    // boolean (the cloud RPC COALESCEs the absent property to false), so an
-    // open collection reads false and a restricted one reads true; a missing
-    // flag defaults to the safe side (needs a request).
-    #[test]
-    fn joinable_collection_row_maps_fields() {
-        let open = serde_json::json!({
-            "id": "c-open",
-            "name": "Marketing",
-            "restricted": false,
-        });
-        let jc = JoinableCollection {
-            id: str_field(&open, "id"),
-            name: str_field(&open, "name"),
-            restricted: open
-                .get("restricted")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-        };
-        assert_eq!(jc.id, "c-open");
-        assert_eq!(jc.name, "Marketing");
-        assert!(!jc.restricted);
-
-        let restricted = serde_json::json!({ "id": "c-r", "name": "Legal", "restricted": true });
-        assert!(restricted
-            .get("restricted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true));
-
-        // Missing flag → defaults to restricted (safe side).
-        let sparse = serde_json::json!({ "id": "c-x", "name": "?" });
-        assert!(sparse
-            .get("restricted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true));
+        let removed = [
+            "InitiateAdmission",
+            "ApproveAdmission",
+            "CreateInvite",
+            "AcceptInvite",
+            "RequestJoin",
+            "JoinCollection",
+            "ApproveRequest",
+            "ListInvites",
+            "ListRequests",
+            "RevokeInvite",
+            "ListJoinableCollections",
+        ];
+        let messages = defined("message ");
+        for name in removed {
+            assert!(!rpcs.iter().any(|r| r == name), "rpc {name} must not exist");
+            assert!(
+                !messages.iter().any(|m| m.starts_with(name)),
+                "message for {name} must not exist"
+            );
+        }
+        for name in ["Invite", "JoinRequest", "JoinableCollection"] {
+            assert!(
+                !messages.iter().any(|m| m == name),
+                "message {name} must not exist"
+            );
+        }
     }
 
     /// Regression guard (ADR-045: do not sync embeddings). The cloud `embeddings`
@@ -2460,8 +2182,8 @@ mod tests {
     }
 
     /// One-shot HTTP mock: accepts a single connection, captures the request,
-    /// replies with the given status/body. Shared by the tenant-admission
-    /// initiate/approve tests below — same raw-TCP-listener shape
+    /// replies with the given status/body. Shared by the tenant-removal
+    /// tests below — same raw-TCP-listener shape
     /// `set_tenant_role_forwards_person_and_role`
     /// uses, generalized so a test can stand up TWO independent mocks (worker +
     /// PostgREST) at once.
@@ -2487,314 +2209,6 @@ mod tests {
             }
         });
         (format!("http://{addr}"), req_rx)
-    }
-
-    /// InitiateAdmission is a two-call flow — resolve the invitee's
-    /// email to a uid via the cloud-worker, THEN call `initiate_admission` with
-    /// that uid. This pins both legs: the worker request carries the active
-    /// schema + email + caller JWT, and the PostgREST RPC carries the
-    /// worker-resolved uid (not the email) as `p_invitee_uid`, plus the email
-    /// as the display-only `p_email`.
-    #[tokio::test]
-    async fn initiate_admission_resolves_uid_then_calls_the_cloud_rpc() {
-        let (worker_base, worker_rx) = mock_http_once(
-            "200 OK",
-            r#"{"uid":"22222222-3333-4444-5555-666666666666"}"#.to_string(),
-        )
-        .await;
-        let (supabase_base, rpc_rx) = mock_http_once(
-            "200 OK",
-            serde_json::json!({
-                "outcome": "initiated",
-                "person_node_id": "person-new",
-                "status": "pending",
-            })
-            .to_string(),
-        )
-        .await;
-
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = supabase_base;
-        *svc.last_worker_url.lock().await = Some(worker_base);
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        let resp = svc
-            .initiate_admission(Request::new(InitiateAdmissionRequest {
-                email: "invitee@example.com".into(),
-            }))
-            .await
-            .expect("initiate_admission succeeds against the mocks")
-            .into_inner();
-        assert_eq!(resp.outcome, "initiated");
-        assert_eq!(resp.person_node_id, "person-new");
-        assert_eq!(resp.status, "pending");
-
-        let worker_req = tokio::time::timeout(Duration::from_secs(5), worker_rx)
-            .await
-            .expect("resolve-invitee never called")
-            .expect("worker mock dropped the request");
-        assert!(
-            worker_req.starts_with("POST /admission/resolve-invitee"),
-            "{worker_req}"
-        );
-        assert!(
-            worker_req.contains("\"schema\":\"tenant_demo\""),
-            "{worker_req}"
-        );
-        assert!(
-            worker_req.contains("\"email\":\"invitee@example.com\""),
-            "{worker_req}"
-        );
-        assert!(
-            worker_req
-                .to_ascii_lowercase()
-                .contains("authorization: bearer jwt-abc"),
-            "forwards the caller JWT to the worker; got:\n{worker_req}"
-        );
-
-        let rpc_req = tokio::time::timeout(Duration::from_secs(5), rpc_rx)
-            .await
-            .expect("initiate_admission RPC never called")
-            .expect("rpc mock dropped the request");
-        assert!(
-            rpc_req.starts_with("POST /rest/v1/rpc/initiate_admission"),
-            "{rpc_req}"
-        );
-        assert!(
-            rpc_req.contains("\"p_invitee_uid\":\"22222222-3333-4444-5555-666666666666\""),
-            "forwards the WORKER-RESOLVED uid, not the email, as p_invitee_uid; got:\n{rpc_req}"
-        );
-        assert!(
-            rpc_req.contains("\"p_email\":\"invitee@example.com\""),
-            "carries the email through as the display-only p_email; got:\n{rpc_req}"
-        );
-    }
-
-    /// Regression test for a schema TOCTOU: `initiate_admission` makes TWO
-    /// awaited network calls (the worker resolve-invitee round-trip, then the
-    /// `initiate_admission` PostgREST RPC). If each independently called
-    /// `self.active_schema()`, a concurrent `ActivateDatabase`/`BindTenant`
-    /// landing in the gap between them could swap the daemon's active tenant
-    /// mid-flight — the worker verifies the caller as an active member of
-    /// tenant A and resolves the invitee's uid, but the RPC call would then
-    /// target tenant B instead, creating a pending admission there with NO
-    /// re-check that the caller is even a member of B. This drives exactly that
-    /// interleaving (swap `svc.active` while the worker call is still in
-    /// flight, via a mock that blocks its response until told to proceed) and
-    /// asserts the RPC call still targets the ORIGINAL schema — proving it was
-    /// resolved once, up front, and threaded through
-    /// (`membership_call_for_schema`), not re-derived after the swap.
-    #[tokio::test]
-    async fn initiate_admission_pins_the_schema_across_the_two_network_calls() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // Worker mock: accept, signal the driver it's about to respond, then
-        // BLOCK until the driver says go — this opens the race window.
-        let worker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let worker_addr = worker_listener.local_addr().unwrap();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
-        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            if let Ok((mut sock, _)) = worker_listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = accepted_tx.send(());
-                let _ = go_rx.await;
-                let body = r#"{"uid":"22222222-3333-4444-5555-666666666666"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let (rpc_base, rpc_rx) = mock_http_once(
-            "200 OK",
-            serde_json::json!({
-                "outcome": "initiated",
-                "person_node_id": "person-new",
-                "status": "pending",
-            })
-            .to_string(),
-        )
-        .await;
-
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = rpc_base;
-        *svc.last_worker_url.lock().await = Some(format!("http://{worker_addr}"));
-        *svc.active.lock().await = Some(super::super::ActiveSession {
-            db_id: "db-original".into(),
-            schema: "tenant_original".into(),
-            cancel: None,
-        });
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        let init_fut = svc.initiate_admission(Request::new(InitiateAdmissionRequest {
-            email: "invitee@example.com".into(),
-        }));
-        let swap_fut = async {
-            accepted_rx.await.expect("worker mock accepted the request");
-            // A concurrent ActivateDatabase/BindTenant races into the window
-            // between the worker call and the RPC call — simulate its effect
-            // directly (activate() itself needs a fully registered database;
-            // this exercises the schema-read gap specifically).
-            *svc.active.lock().await = Some(super::super::ActiveSession {
-                db_id: "db-other".into(),
-                schema: "tenant_other".into(),
-                cancel: None,
-            });
-            let _ = go_tx.send(());
-        };
-        let (resp, ()) = tokio::join!(init_fut, swap_fut);
-        let resp = resp
-            .expect("initiate_admission succeeds despite the concurrent swap")
-            .into_inner();
-        assert_eq!(resp.outcome, "initiated");
-
-        let rpc_req = tokio::time::timeout(Duration::from_secs(5), rpc_rx)
-            .await
-            .expect("initiate_admission RPC never called")
-            .expect("rpc mock dropped the request");
-        let rpc_req_lower = rpc_req.to_ascii_lowercase();
-        assert!(
-            rpc_req_lower.contains("tenant_original"),
-            "the RPC must target the schema resolved BEFORE the concurrent swap; got:\n{rpc_req}"
-        );
-        assert!(
-            !rpc_req_lower.contains("tenant_other"),
-            "the RPC must NEVER pick up a tenant swapped in after the schema was resolved \
-             for this call; got:\n{rpc_req}"
-        );
-    }
-
-    /// InitiateAdmission requires a Worker-brokered session: the dev/test
-    /// `--auto-signin` password-grant path (no Worker URL recorded) cannot
-    /// resolve an email, so the RPC must fail fast with a clear precondition
-    /// error rather than attempt a network call to an unknown host.
-    #[tokio::test]
-    async fn initiate_admission_without_a_worker_url_fails_precondition() {
-        let (svc, _dir) = make_test_svc().await;
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-        // last_worker_url starts None for a freshly constructed test service.
-
-        let err = svc
-            .initiate_admission(Request::new(InitiateAdmissionRequest {
-                email: "invitee@example.com".into(),
-            }))
-            .await
-            .expect_err("no worker URL known — must fail, not hang or panic");
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-    }
-
-    /// A blank/whitespace-only email is rejected before any network call —
-    /// mirrors the length/emptiness guards the cloud-worker itself applies.
-    #[tokio::test]
-    async fn initiate_admission_rejects_an_empty_email() {
-        let (svc, _dir) = make_test_svc().await;
-        *svc.last_worker_url.lock().await = Some("http://127.0.0.1:1".into());
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        let err = svc
-            .initiate_admission(Request::new(InitiateAdmissionRequest {
-                email: "   ".into(),
-            }))
-            .await
-            .expect_err("blank email must be rejected");
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    }
-
-    /// ApproveAdmission forwards to the cloud `approve_admission` RPC with the
-    /// target person id — the cloud enforces the admin gate; the daemon only
-    /// forwards.
-    #[tokio::test]
-    async fn approve_admission_forwards_person_id() {
-        let (base, req_rx) = mock_http_once("200 OK", "null".to_string()).await;
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = base;
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        svc.approve_admission(Request::new(ApproveAdmissionRequest {
-            person_id: "person-pending".into(),
-        }))
-        .await
-        .expect("approve_admission succeeds against the mock");
-
-        let req = tokio::time::timeout(Duration::from_secs(5), req_rx)
-            .await
-            .expect("approve_admission never called out")
-            .expect("mock dropped the request");
-        assert!(
-            req.starts_with("POST /rest/v1/rpc/approve_admission"),
-            "{req}"
-        );
-        assert!(
-            req.contains("\"p_person\":\"person-pending\""),
-            "forwards p_person; got:\n{req}"
-        );
-    }
-
-    /// The cloud RPC's 42501 (insufficient privilege — not an active admin)
-    /// must surface as gRPC PermissionDenied, same mapping `membership_call`
-    /// already gives every other admin-gated mutation.
-    #[tokio::test]
-    async fn approve_admission_maps_permission_denied() {
-        let (base, _rx) = mock_http_once(
-            "403 Forbidden",
-            serde_json::json!({
-                "code": "42501",
-                "message": "only an active tenant admin may approve admission",
-            })
-            .to_string(),
-        )
-        .await;
-        let (mut svc, _dir) = make_test_svc().await;
-        svc.config.base_url = base;
-        svc.token_store
-            .set(TokenEntry {
-                access_token: "jwt-abc".into(),
-                refresh_token: Some("rt".into()),
-                expires_at: Utc::now() + ChronoDuration::hours(1),
-            })
-            .await;
-
-        let err = svc
-            .approve_admission(Request::new(ApproveAdmissionRequest {
-                person_id: "person-pending".into(),
-            }))
-            .await
-            .expect_err("a non-admin caller must be refused");
-        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     /// RemoveFromTenant forwards to the cloud `remove_from_tenant` RPC with the

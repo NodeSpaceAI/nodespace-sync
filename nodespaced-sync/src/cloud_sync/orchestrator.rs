@@ -45,7 +45,7 @@ use crate::pb::SyncStatusEvent;
 use super::apply::{init_recovery_log, record_recovered_item, DaemonApply, EdgeCache};
 use super::grpc::sync_status_to_pb;
 use super::identity::{ensure_identity_bound, jwt_email};
-use super::reconnect::{redeem_pending_invites, run_catch_up_cycle};
+use super::reconnect::run_catch_up_cycle;
 use super::{OrchestratorHandles, SyncConfig, SYNC_TABLES};
 
 /// Nodes/parents processed per concurrent page. Bounds the in-flight future set and
@@ -168,7 +168,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
     const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
     // How often a parked terminal session re-checks the registry for recovery
-    // (a fresh invite / re-subscription flipping the status back to active). A
+    // (a re-admission / re-subscription flipping the status back to active). A
     // token change wakes it sooner; this bounds the worst case.
     const TERMINAL_RECHECK: Duration = Duration::from_secs(60);
     let mut backoff = BACKOFF_BASE;
@@ -242,7 +242,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // `suspended` → subscription-expired. On a terminal status we retain ALL local
         // data, spawn NO sync/push task (so the outbox is parked — nothing uploads and
         // nothing is discarded), surface distinct copy on the pill, and park until
-        // recovery (a fresh invite re-auths the token, or a re-subscription flips the
+        // recovery (a re-admission re-auths the token, or a re-subscription flips the
         // status back to active) or cancellation — re-checking on each wake. A fetch
         // ERROR is an OUTAGE, never an eviction (`detect_terminal_state` returns `None`
         // on error), so we fall through and connect normally rather than guessing a
@@ -388,10 +388,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         //
         // Scope note: this gates the GRAPH-content push paths. The identity
         // bind (one PersonNode row + auth_identities, `ensure_identity_bound`
-        // below) and pending-invite redemption intentionally run pre-consent —
-        // they are the minimum identity surface membership RPCs need
-        // (accept_invite 403s without a bound identity), not user graph
-        // content. Recorded on the consent-bypass issue.
+        // below) intentionally runs pre-consent — it is the minimum identity
+        // surface membership RPCs need (they 403 without a bound identity), not
+        // user graph content. Recorded on the consent-bypass issue.
         let sync_enabled_seed = match crate::sync_settings::get_sync_enabled(&node_service).await {
             Ok(v) => v,
             Err(e) => {
@@ -577,14 +576,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // advertises `Authenticated` below and before the background catch-up spawns.
         // It is a single idempotent `auth_identities` row (one round-trip, not
         // O(nodes)), so it doesn't meaningfully delay first paint. It MUST land before
-        // we report authenticated: the membership RPCs (`accept_invite` /
-        // `create_invite` / `GetIdentity`) resolve the caller server-side via
-        // `auth.uid()` → `auth_identities`, so an as-yet-unbound identity would 403
-        // "no bound identity" for anything a user does in the cold-start window — the
-        // very first thing a new user does is redeem an invite from the onboarding
-        // inbox. Keeping it inline (rather than first-in-the-sweep) also guarantees it
-        // precedes the redeem/reconcile steps below, which resolve this user's
-        // identity/email. Replay is independent of the bind (it pulls by JWT/RLS, not
+        // we report authenticated: the membership RPCs (`set_member` /
+        // `GetIdentity`) resolve the caller server-side via `auth.uid()` →
+        // `auth_identities`, so an as-yet-unbound identity would 403 "no bound
+        // identity" for anything a user does in the cold-start window. Keeping it
+        // inline (rather than first-in-the-sweep) also guarantees it precedes the
+        // reconcile steps below, which resolve this user's identity/email. Replay is independent of the bind (it pulls by JWT/RLS, not
         // by local identity), so backgrounding it while the bind runs inline is safe.
         ensure_identity_bound(&config, &sweep_jwt, &node_service, &handles.sync_state).await;
 
@@ -598,7 +595,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             warn!(error = %e, "orchestrator: reflecting auth_status=connected failed");
         }
 
-        // Background startup catch-up: pending-invite redemption, then one reconnect
+        // Background startup catch-up: one reconnect
         // catch-up cycle (cursor replay + relationship reconciliation + membership
         // reconcile). These formerly ran inline BEFORE the live service was built,
         // gating first paint on a multi-minute sweep; they now run concurrently with
@@ -624,14 +621,6 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 tokio::select! {
                     _ = sweep_cancel.cancelled() => {}
                     _ = async {
-                        // Redeem any pending email-bound invites (M4) now that the
-                        // identity is bound (inline, above) and BEFORE the catch-up
-                        // cycle, so the cycle's membership reconcile pulls the
-                        // just-gained collections in the same pass. Redemption is a
-                        // cloud RPC that the replay neither feeds nor depends on, so
-                        // running it ahead of the replay only widens what the replay
-                        // can see.
-                        redeem_pending_invites(&config, &jwt).await;
                         // One reconnect catch-up cycle — the same one every
                         // resubscription runs (see `gap_catch_up` below), so a session
                         // start and a mid-session reconnect close the pull gap
@@ -960,8 +949,8 @@ async fn detect_terminal_state(config: &SyncConfig, jwt: &str) -> Option<Termina
 }
 
 /// The pill state + user-facing copy for a terminal sync state (sync#371). The two
-/// states differ only in copy + recoverability: eviction recovers via a fresh
-/// invite; a lapsed subscription recovers via re-subscription (data stays,
+/// states differ only in copy + recoverability: eviction recovers via the owner or an admin
+/// adding the person again; a lapsed subscription recovers via re-subscription (data stays,
 /// local-only mode, the parked outbox drains on resume).
 fn terminal_pill(state: TerminalState, schema: &str) -> (PbState, String) {
     match state {

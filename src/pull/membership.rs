@@ -167,44 +167,6 @@ pub async fn fetch_reachable_node_ids(
     serde_json::from_str(&body).context("decode collection_reachable_node_ids response")
 }
 
-/// Auto-redeem the caller's pending **email-bound** invites, via
-/// `POST /rest/v1/rpc/redeem_my_invites` (M4).
-///
-/// The SECURITY DEFINER function matches `auth.email()` against pending invites,
-/// creates the `member_of` edge for each, marks them accepted, and returns the
-/// gained collection ids. Called once per reconnect right after identity bind;
-/// the subsequent membership reconcile then replays the gained collections.
-/// Returns the redeemed collection ids (often empty — the steady state).
-pub async fn redeem_my_invites(
-    http: &reqwest::Client,
-    base_url: &str,
-    anon_key: &str,
-    schema: &str,
-    jwt: &str,
-) -> Result<Vec<String>> {
-    let url = format!(
-        "{}/rest/v1/rpc/redeem_my_invites",
-        base_url.trim_end_matches('/')
-    );
-    let resp = http
-        .post(&url)
-        .header("apikey", anon_key)
-        .header("Authorization", format!("Bearer {jwt}"))
-        .header("Accept-Profile", schema)
-        .header("Content-Profile", schema)
-        .header("Content-Type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .context("rpc redeem_my_invites")?;
-    let status = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
-    if !(200..300).contains(&status) {
-        bail!("redeem_my_invites failed: HTTP {status}: {body}");
-    }
-    serde_json::from_str(&body).context("decode redeem_my_invites response")
-}
-
 /// Generic PostgREST call for a membership-operation RPC (M5): `POST
 /// /rest/v1/rpc/<rpc>` with `args` as the JSON body, forwarding the caller's JWT
 /// so the cloud RPC's own admin / last-admin / open-vs-restricted gates apply
@@ -249,7 +211,7 @@ pub async fn call_membership_rpc(
 /// 42501 alone (those also fire on a network blip / half-applied server state).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MembershipStatus {
-    /// Invited but not yet admitted (awaiting an admin's approval).
+    /// Not yet active. The final design creates no `pending` rows; tolerated if a schema still returns one.
     Pending,
     /// Admitted and syncing normally.
     Active,
@@ -257,7 +219,7 @@ pub enum MembershipStatus {
     /// read-only/local-only until re-subscription within the retention window.
     Suspended,
     /// Removed from the tenant — the user's `auth_links` row is gone/removed.
-    /// Recovery only via a fresh invite (re-runs the bind flow).
+    /// Recovery only by the owner or an admin adding the person again (re-runs the bind flow).
     Removed,
     /// A status string the client doesn't recognize — treated as non-terminal
     /// (never evict on an unknown value; a newer server enum must not strand a
@@ -309,7 +271,7 @@ impl MembershipStatus {
 /// copy. The two states share machinery and differ only in copy + recoverability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalState {
-    /// Removed from the workspace (`removed`). Recovery only via a fresh invite.
+    /// Removed from the workspace (`removed`). Recovery only by the owner or an admin adding the person again.
     Evicted,
     /// Subscription lapsed (`suspended`). Cached data stays (local-only mode);
     /// re-subscription within the retention window drains the parked outbox and
@@ -423,7 +385,7 @@ pub fn status_for_tenant<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TenantSelection {
     /// Zero active tenants — the user belongs to no syncable workspace (a pending
-    /// invite is not yet selectable; a removed/suspended tenant is not offered).
+    /// entry is not yet selectable; a removed/suspended tenant is not offered).
     NoWorkspace,
     /// Exactly one active tenant — auto-select it (no picker).
     AutoSelect(TenantMembership),

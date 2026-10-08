@@ -1,8 +1,6 @@
 //! `CloudSyncService` gRPC adapter + Supabase orchestrator launch.
 //!
 //! Decomposed by concern:
-//! - [`admission`] — email -> Supabase-uid resolution for the tenant-admission
-//!   "initiate" flow (a cloud-worker call, not a tenant-schema RPC).
 //! - [`grpc`] — the tonic `CloudSyncServiceGrpc` trait impl and proto mapping.
 //! - [`orchestrator`] — the reconnect loop, in-session token refresh, and the
 //!   post-import push-unsynced sweep.
@@ -22,7 +20,6 @@
 //! removed with the SurrealDB transport in T6; the Realtime client keeps
 //! socket-level reconnect, and the full Supabase reconnect/cursor work is T9/T10.
 
-mod admission;
 mod apply;
 mod grpc;
 mod identity;
