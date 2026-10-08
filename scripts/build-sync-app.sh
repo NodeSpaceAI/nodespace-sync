@@ -29,7 +29,10 @@ case "$PROFILE" in
   *) echo "PROFILE must be debug or release, got '$PROFILE'" >&2; exit 2 ;;
 esac
 TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
-step() { printf '\n==> %s\n' "$1"; }
+START=$SECONDS
+LAST=$SECONDS
+# Prints the step and, once it has finished, how long the previous one took.
+step() { printf '\n==> %s  [%ss since start; previous step %ss]\n' "$1" "$((SECONDS - START))" "$((SECONDS - LAST))"; LAST=$SECONDS; }
 
 [ -d "$CORE/.git" ] || { echo "error: $CORE is not a core checkout; see the header of this script" >&2; exit 1; }
 
@@ -74,5 +77,6 @@ step "the .app bundle ($PROFILE)"
 
 APP="$REPO/target/$PROFILE/bundle/macos/NodeSpace.app"
 echo
+echo "built in $((SECONDS - START))s (last step $((SECONDS - LAST))s)"
 echo "bundle: $APP"
 [ -d "$APP" ] && du -sh "$APP" && ls "$APP/Contents/MacOS"
