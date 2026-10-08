@@ -59,7 +59,7 @@ describe('the first-sync prompt of a status', () => {
   it('names the workspace and the count in the sentence, and says nothing is shared until confirmed', () => {
     const text = firstSyncDescription({ workspaceName: 'Acme', nodeCount: 7 });
     expect(text).toContain('"Acme"');
-    expect(text).toContain('7 nodes');
+    expect(text).toContain('7 nodes of your own content');
     expect(text).toContain('None of your content is shared until you confirm.');
     expect(firstSyncDescription({ workspaceName: '', nodeCount: 7 })).toContain('this workspace');
   });

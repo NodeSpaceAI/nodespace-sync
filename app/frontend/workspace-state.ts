@@ -46,7 +46,8 @@ export function nodeCountText(count: number): string {
 /** The sentence under the title: the workspace name and the number of nodes about to be shared. */
 export function firstSyncDescription(prompt: FirstSyncPrompt): string {
   const where = prompt.workspaceName ? `the workspace "${prompt.workspaceName}"` : 'this workspace';
-  const what = prompt.nodeCount === null ? 'the content of this database' : nodeCountText(prompt.nodeCount);
+  // The daemon's count is the person's own content: core's built-in items stay on the device.
+  const what = prompt.nodeCount === null ? 'your own content' : `${nodeCountText(prompt.nodeCount)} of your own content`;
   return `You are about to share ${what} from this computer with the team in ${where}. None of your content is shared until you confirm.`;
 }
 

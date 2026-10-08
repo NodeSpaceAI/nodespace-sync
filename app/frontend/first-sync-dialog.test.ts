@@ -52,7 +52,7 @@ describe('the first-sync confirmation dialog', () => {
   it('shows the count of the status it is given, not a fixed one', async () => {
     plugin(awaiting('Other', 1));
     render(FirstSyncDialog);
-    expect((await screen.findByTestId('first-sync-description')).textContent).toContain('1 node ');
+    expect((await screen.findByTestId('first-sync-description')).textContent).toContain('1 node of your own content');
   });
 
   it('Confirm calls the plugin once and closes the dialog', async () => {
