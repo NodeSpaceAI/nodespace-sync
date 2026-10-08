@@ -177,6 +177,23 @@ describe('the attempt bookkeeping', () => {
     expect(viewOf(onStatusEvent(state, status('AUTH_REQUIRED', { detail: 'signed out' })))).toEqual({ kind: 'signed-out' });
   });
 
+  it('a session that stalls after sign-in does not leave the wait pending', () => {
+    let state = onSignInStarted(read(status('AUTH_REQUIRED')));
+    state = onStatusEvent(state, status('DISCONNECTED', { user_email: 'a@example.com' }));
+    expect(viewOf(onStatusEvent(state, status('AUTH_REQUIRED', { detail: 'signed out' })))).toEqual({ kind: 'signed-out' });
+  });
+
+  it('Try again over a shown failure shows the progress at once', () => {
+    const failed = read(status('ERROR', { detail: BIND_FAILURES.refused }));
+    expect(viewOf(failed).kind).toBe('bind-failed');
+    expect(viewOf(onSignInStarted(failed))).toEqual({ kind: 'signing-in' });
+  });
+
+  it('cancelling while the daemon reports the browser sign-in returns to signed out', () => {
+    const waiting = onSignInStarted(read(status('AUTHENTICATING', { detail: 'opening the browser to sign in' })));
+    expect(viewOf(onSignInEnded(waiting, null))).toEqual({ kind: 'signed-out' });
+  });
+
   it('a local failure shows until the next attempt starts', () => {
     const failed = onSignInEnded(onSignInStarted(read(status('AUTH_REQUIRED'))), 'InitiateOAuth failed: no sync host');
     expect(viewOf(failed)).toEqual({ kind: 'sign-in-failed', message: 'InitiateOAuth failed: no sync host' });

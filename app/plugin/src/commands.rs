@@ -134,7 +134,7 @@ pub async fn sign_in<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
     .await
     {
         Ok(Ok(response)) => Ok(response.into_inner().attempt_id),
-        Ok(Err(status)) => Err(format!("InitiateOAuth failed: {status}")),
+        Ok(Err(status)) => Err(format!("InitiateOAuth failed: {}", status.message())),
         Err(_elapsed) => Err("InitiateOAuth timed out".to_string()),
     }
 }
@@ -147,11 +147,14 @@ pub async fn sign_in<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
 pub async fn sign_out_and_unbind<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let channel = link(&app)?.channel().await;
     let mut client = CloudSyncServiceClient::new(channel);
-    match tokio::time::timeout(UNBIND_TIMEOUT, client.bind_tenant(BindTenantRequest::default()))
-        .await
+    match tokio::time::timeout(
+        UNBIND_TIMEOUT,
+        client.bind_tenant(BindTenantRequest::default()),
+    )
+    .await
     {
         Ok(Ok(_)) => {}
-        Ok(Err(status)) => return Err(format!("BindTenant (unbind) failed: {status}")),
+        Ok(Err(status)) => return Err(format!("BindTenant (unbind) failed: {}", status.message())),
         Err(_elapsed) => return Err("BindTenant (unbind) timed out".to_string()),
     }
     sign_out(app).await

@@ -8,8 +8,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Button, Dialog } from '@nodespace/extension-api/ui';
-  import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, viewOfStatus } from './account';
-  import { currentStatus, signIn } from './sync-api';
+  import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, viewOfStatus, type SyncStatus } from './account';
+  import { currentStatus, onStatus, signIn, subscribeStatus } from './sync-api';
 
   let open = $state(false);
   let failure = $state('');
@@ -30,14 +30,37 @@
     }
   }
 
-  onMount(async () => {
-    if (seen()) return;
-    try {
-      const view = viewOfStatus(await currentStatus());
-      if (view.kind === 'signed-out') open = true;
-    } catch {
-      // The daemon is not reachable yet; the settings card explains the state later.
+  let shownOnce = false;
+  let starting = $state(false);
+
+  function consider(status: SyncStatus | null) {
+    if (shownOnce || seen()) return;
+    if (viewOfStatus(status).kind === 'signed-out') {
+      shownOnce = true;
+      open = true;
     }
+  }
+
+  onMount(() => {
+    if (seen()) return;
+    let unlisten: (() => void) | undefined;
+    let gone = false;
+    (async () => {
+      try {
+        // The daemon may not be up yet at launch: act on the first signed-out report, whenever it comes.
+        const stop = await onStatus(consider);
+        if (gone) stop();
+        else unlisten = stop;
+        await subscribeStatus();
+        consider(await currentStatus());
+      } catch {
+        // The daemon is not reachable yet; a later status event can still open the prompt.
+      }
+    })();
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
   });
 
   function dismiss() {
@@ -46,12 +69,16 @@
   }
 
   async function startSignIn() {
+    if (starting) return;
+    starting = true;
     failure = '';
     try {
       await signIn();
       dismiss();
     } catch (error) {
       failure = typeof error === 'string' ? error : String(error);
+    } finally {
+      starting = false;
     }
   }
 </script>
@@ -67,7 +94,7 @@
     {/if}
     <Dialog.Footer>
       <Button variant="outline" onclick={dismiss}>Not now</Button>
-      <Button onclick={startSignIn}>Sign in</Button>
+      <Button disabled={starting} onclick={startSignIn}>Sign in</Button>
     </Dialog.Footer>
   </Dialog.Content>
 </Dialog.Root>

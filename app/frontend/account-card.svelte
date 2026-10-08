@@ -44,6 +44,7 @@
   let busy = $state(false);
   let confirmingUnbind = $state(false);
   let actionError = $state('');
+  let confirmBox = $state<HTMLElement | null>(null);
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
 
   const view = $derived(viewOf(account));
@@ -66,7 +67,9 @@
         if (gone) stop();
         else unlisten = stop;
         await subscribeStatus();
-        account = onStatusRead(account, await currentStatus());
+        const read = await currentStatus();
+        // `account` is read after the await: events that arrived meanwhile are in it.
+        account = onStatusRead(account, read);
       } catch (error) {
         account = onStatusFailed(account, failureText(error));
       }
@@ -107,6 +110,10 @@
     return () => clearTimeout(waitTimer);
   });
 
+  $effect(() => {
+    if (confirmingUnbind) confirmBox?.focus();
+  });
+
   async function startSignIn() {
     actionError = '';
     account = onSignInStarted(account);
@@ -137,7 +144,7 @@
 
 {#snippet signOutControls(primaryUnbind: boolean)}
   {#if confirmingUnbind}
-    <div class="mt-3" role="group" aria-label="Confirm sign out and unbind">
+    <div class="mt-3" role="group" aria-label="Confirm sign out and unbind" tabindex="-1" bind:this={confirmBox}>
       <p class="text-foreground m-0 mb-2 text-sm leading-relaxed" data-testid="unbind-confirm-text">
         This disconnects this database from the workspace. The database and your local-only AI chats stay on
         this device.
@@ -153,9 +160,7 @@
     </div>
   {:else}
     <div class="mt-3 flex flex-wrap gap-2">
-      {#if !primaryUnbind}
-        <Button variant="outline" size="sm" disabled={busy} onclick={() => run(signOut)}>Sign out</Button>
-      {/if}
+      <Button variant="outline" size="sm" disabled={busy} onclick={() => run(signOut)}>Sign out</Button>
       <Button
         variant={primaryUnbind ? 'default' : 'outline'}
         size="sm"
@@ -245,7 +250,7 @@
           <dd class="text-foreground m-0" data-testid="account-role">{roleLabel(workspace.role)}</dd>
         {/if}
         <dt class="text-muted-foreground">Status</dt>
-        <dd class="text-foreground m-0" role="status" data-testid="account-status">
+        <dd class="text-foreground m-0" data-testid="account-status"><span role="status">
           {#if view.kind === 'signed-in'}
             {HEALTH_LABELS[view.health]}
           {:else if view.kind === 'first-sync-pending'}
@@ -255,7 +260,7 @@
           {:else}
             Suspended
           {/if}
-        </dd>
+        </span></dd>
       </dl>
       {#if view.kind === 'signed-in' && view.health === 'problem' && view.detail}
         <p class="text-destructive m-0 mt-2 text-sm" data-testid="account-problem">{view.detail}</p>

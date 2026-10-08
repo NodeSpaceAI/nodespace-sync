@@ -5,6 +5,13 @@ import FirstLaunchPrompt from './first-launch-prompt.svelte';
 import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION } from './account';
 
 const mockInvoke = vi.fn();
+let emit: (status: unknown) => void = () => {};
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_e: string, handler: (e: { payload: unknown }) => void) => {
+    emit = (payload) => handler({ payload });
+    return () => {};
+  })
+}));
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 
 const signedOut = { state: 4, state_name: 'AUTH_REQUIRED', detail: 'no token — awaiting sign-in', user_email: '' };
@@ -73,10 +80,36 @@ describe('the first-launch prompt', () => {
     expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
   });
 
+  it('opens on the first signed-out report when the daemon was not up at launch', async () => {
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command.endsWith('current_status')) throw 'the Sync daemon is not connected yet';
+      return undefined;
+    });
+    render(FirstLaunchPrompt);
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+
+    emit(signedOut);
+
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+  });
+
+  it('a second click while the sign-in is starting does not start a second one', async () => {
+    mockInvoke.mockImplementation((command: string) =>
+      command.endsWith('sign_in') ? new Promise(() => {}) : Promise.resolve(command.endsWith('current_status') ? signedOut : undefined)
+    );
+    render(FirstLaunchPrompt);
+    const button = await screen.findByRole('button', { name: 'Sign in' });
+    await fireEvent.click(button);
+    await fireEvent.click(button);
+
+    expect(mockInvoke.mock.calls.filter((c) => String(c[0]).endsWith('sign_in'))).toHaveLength(1);
+  });
+
   it('keeps the prompt open with the reason when the sign-in cannot start', async () => {
     mockInvoke.mockImplementation(async (command: string) => {
-      if (command.endsWith('current_status')) return signedOut;
-      throw 'InitiateOAuth failed: no sync host';
+      if (command.endsWith('sign_in')) throw 'InitiateOAuth failed: no sync host';
+      return command.endsWith('current_status') ? signedOut : undefined;
     });
     render(FirstLaunchPrompt);
     await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));

@@ -92,6 +92,16 @@ describe('the Sync account card', () => {
     await screen.findByTestId('account-signed-out');
   });
 
+  it('Cancel works while the daemon reports the browser sign-in too', async () => {
+    plugin(status('AUTH_REQUIRED'));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    emit(status('AUTHENTICATING', { detail: 'opening the browser to sign in' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+
+    await screen.findByTestId('account-signed-out');
+  });
+
   it('a sign-in the daemon could not start shows the reason with Try again, and the next try works', async () => {
     plugin(status('AUTH_REQUIRED'), {
       [`${P}sign_in`]: () => {
@@ -225,7 +235,8 @@ describe('the Sync account card', () => {
 
     expect((await screen.findByTestId('account-stopped-message')).textContent).toBe('You have been removed from this workspace.');
     expect(screen.getByTestId('account-status').textContent?.trim()).toBe('Removed from the workspace');
-    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    // Plain sign out stays as the fallback when the unbind cannot run (the session is dead).
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Sign out and unbind' })).toBeTruthy();
   });
 
@@ -235,6 +246,20 @@ describe('the Sync account card', () => {
 
     expect((await screen.findByTestId('account-unavailable')).textContent).toContain('local database works');
     expect(screen.getByTestId('account-unavailable-detail').textContent).toContain('not connected');
+  });
+
+  it('an event that arrives while the first read is in flight is not overwritten by the older read', async () => {
+    let resolveRead: (s: SyncStatus) => void = () => {};
+    plugin(null, { [`${P}current_status`]: () => new Promise((resolve) => (resolveRead = resolve as typeof resolveRead)) });
+    render(AccountCard);
+    await waitFor(() => expect(calls('current_status')).toHaveLength(1));
+
+    emit(status('CONNECTED', { user_email: 'me@example.com' }));
+    await waitFor(() => expect(view()).toBe('signed-in'));
+    resolveRead(status('AUTH_REQUIRED', { detail: 'signed out' }));
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(view()).toBe('signed-in');
   });
 
   it('subscribes to the status stream once on mount', async () => {

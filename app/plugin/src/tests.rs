@@ -190,7 +190,10 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     fn call(&mut self, request: Request<BindTenantRequest>) -> Self::Future {
                         let fake = self.0.clone();
                         Box::pin(async move {
-                            fake.bind_requests.lock().unwrap().push(request.into_inner());
+                            fake.bind_requests
+                                .lock()
+                                .unwrap()
+                                .push(request.into_inner());
                             fake.order.lock().unwrap().push("bind");
                             match fake.bind_result.lock().unwrap().clone() {
                                 Some(status) => Err(status),

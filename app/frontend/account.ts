@@ -140,14 +140,18 @@ export type AccountState = {
   attempt: boolean;
   /** A local failure to start or finish the attempt, shown until the next try. */
   error: string | null;
+  /** The status the person cancelled waiting on: the progress view is not shown for that very event. */
+  cancelledOn: SyncStatus | null;
 };
 
-export const initialAccountState: AccountState = { loaded: false, status: null, unreachable: null, attempt: false, error: null };
+export const initialAccountState: AccountState = { loaded: false, status: null, unreachable: null, attempt: false, error: null, cancelledOn: null };
 
 /** The states that end a pending attempt: it either succeeded or failed on the daemon's side. */
 const ENDS_ATTEMPT = new Set(['ERROR', 'SYNCING', 'CONNECTED', 'EVICTED', 'SUBSCRIPTION_EXPIRED', 'AWAITING_FIRST_SYNC_CONFIRMATION']);
 
 export function onStatusRead(state: AccountState, status: SyncStatus | null): AccountState {
+  // An event that arrived while the read was in flight is newer than the read.
+  if (state.loaded) return state;
   return { ...state, loaded: true, status, unreachable: null };
 }
 
@@ -156,16 +160,16 @@ export function onStatusFailed(state: AccountState, reason: string): AccountStat
 }
 
 export function onStatusEvent(state: AccountState, status: SyncStatus): AccountState {
-  const ended = ENDS_ATTEMPT.has(status.state_name);
+  const ended = ENDS_ATTEMPT.has(status.state_name) || status.user_email !== '';
   return { ...state, loaded: true, status, unreachable: null, attempt: ended ? false : state.attempt, error: ended ? null : state.error };
 }
 
 export function onSignInStarted(state: AccountState): AccountState {
-  return { ...state, attempt: true, error: null };
+  return { ...state, attempt: true, error: null, cancelledOn: null };
 }
 
 export function onSignInEnded(state: AccountState, error: string | null): AccountState {
-  return { ...state, attempt: false, error };
+  return { ...state, attempt: false, error, cancelledOn: error === null ? state.status : null };
 }
 
 /** The one view the card renders. A pending attempt hides the idle states the daemon keeps reporting. */
@@ -174,9 +178,11 @@ export function viewOf(state: AccountState): AccountView {
   if (state.unreachable !== null) return { kind: 'unavailable', detail: state.unreachable };
   if (!state.loaded) return { kind: 'loading' };
   const view = viewOfStatus(state.status);
-  if (state.attempt && (view.kind === 'signed-out' || view.kind === 'sign-in-again' || view.kind === 'signing-in')) {
+  if (state.attempt && ['signed-out', 'sign-in-again', 'signing-in', 'sign-in-failed', 'bind-failed'].includes(view.kind)) {
     return { kind: 'signing-in' };
   }
+  // Cancelled while the daemon was reporting the browser sign-in: that report is not shown again.
+  if (view.kind === 'signing-in' && !state.attempt && state.cancelledOn === state.status) return { kind: 'signed-out' };
   return view;
 }
 
