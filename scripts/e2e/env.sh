@@ -4,7 +4,7 @@
 export E2E=${E2E:-/private/tmp/e2e}
 export PGBIN=/opt/homebrew/opt/postgresql@16/bin
 export PATH="$PGBIN:/opt/homebrew/bin:$PATH"
-export CLOUD_REPO=${CLOUD_REPO:-/Users/mayanktomar/nodespace/cloud-worktrees/e2e-rig}   # detached worktree at cloud origin/main
+export CLOUD_REPO=${CLOUD_REPO:-$HOME/nodespace/cloud}   # a checkout/worktree of the cloud repo at origin/main
 export PGPORT=55300 PGSOCK=$E2E/pg/sock
 export REST_PORT=55301 AUTH_PORT=55302 WORKER_PORT=55303 RT_PORT=55304
 # One local "Supabase": /auth/v1 (fake GoTrue), /rest/v1 (PostgREST), /realtime/v1 (shim) behind one port.

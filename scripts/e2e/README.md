@@ -22,15 +22,11 @@ pre-push gate and nothing contacts Supabase, Cloudflare or Google. All keys are 
 ```
 scripts/e2e/run.sh up
 # build the daemon first (heavy; through the machine slot wrapper), then
-scripts/e2e/run.sh scenario <sync-repo-dir> <path-to-nodespaced> [profile]
+scripts/e2e/run.sh scenario <sync-repo-dir> <path-to-nodespaced>
 scripts/e2e/run.sh down
 ```
 
-Until they are merged the rig needs two things the repository does not have yet: the daemon change that places new nodes in the
-workspace's default open collection (a daemon built without it needs `E2E_SEED_COLLECTION=c0000000-0000-0000-0000-000000000001` and a local
-patch that honours it) and the removal/suspension change (PR for issue 555). The Worker (cloud repo) needs
-`patches/worker-redirect.patch` until its immutable-headers fix is merged (cloud#239). Steps that depend on unmerged work report BLOCKED
-with the owning issue, so a run on plain main still shows exactly which steps are missing.
+The rig needs no local patches against current main of the sync and cloud repos. Exit code of `scenario`: 0 all steps PASS, 1 any FAIL, 3 no FAIL but at least one BLOCKED (a step needing work that is not in the build under test; the detail names it).
 
 ## Known limits of the rig
 
@@ -44,4 +40,4 @@ with the owning issue, so a run on plain main still shows exactly which steps ar
 
 - One rig per machine: ports 55300-55305 and `$E2E` are fixed. `up` fetches `@grpc/grpc-js` from the npm registry once; wrangler telemetry is disabled.
 - Step 5 only proves the confirmation gate for the nodes the database already holds at bind time; BLOCKED means a step timed out on a capability a named PR adds, so read the detail before trusting it.
-- Profiles: `combo`/`final` (default) run everything; `574` is for a daemon predating the bind flow. `E2E_TENANT` and `DAEMON_RUST_LOG` override the workspace name and daemon log filter.
+- `E2E_TENANT` and `DAEMON_RUST_LOG` override the workspace name and the daemon log filter.
