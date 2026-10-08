@@ -258,7 +258,7 @@ The gate runs `cargo test --workspace`, except that it excludes the app crate (`
 when core's icons and built frontend are missing from `.core/` (`scripts/test-gate-plan.ts` decides;
 without them `tauri::generate_context!()` cannot compile). It prints a `SKIPPED` line naming the
 missing paths, so the gap is never silent; the app crate's tests then run only in the canary
-(`bun run canary`) or after you set up `.core/` as described in the app section above.
+(`bun run canary`, scheduled nightly and on a moved pin) or after you set up `.core/` as described in the app section above.
 
 - The hooks are **tracked files in a tracked directory**. `.githooks/pre-push` exists the
   moment a working tree exists, including a tree created by `git worktree add`, which copies

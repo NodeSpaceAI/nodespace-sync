@@ -27,6 +27,7 @@
  */
 
 import { $ } from "bun";
+import { fileURLToPath } from "url";
 import { missingPrerequisites, planGate } from "./test-gate-plan";
 
 async function run(label: string, cmd: () => Promise<unknown>) {
@@ -44,6 +45,7 @@ async function run(label: string, cmd: () => Promise<unknown>) {
 // `--workspace` covers the `nodespaced-sync` daemon, the app crate and the app plugin. The app
 // crate needs core's built frontend in `.core/` to compile (see test-gate-plan.ts); without it
 // it is excluded, loudly, and the canary covers it.
-const plan = planGate(missingPrerequisites(new URL("..", import.meta.url).pathname));
+const plan = planGate(missingPrerequisites(fileURLToPath(new URL("..", import.meta.url))));
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);
 await run(`cargo ${plan.args.join(" ")}`, () => $`cargo ${plan.args}`);
+if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);

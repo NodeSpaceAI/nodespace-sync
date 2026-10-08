@@ -18,7 +18,13 @@ export const APP_PACKAGE = "nodespace-sync-app";
 export const APP_PREREQUISITES = [
   ".core/packages/desktop-app/build",
   ".core/packages/desktop-app/src-tauri/icons/32x32.png",
+  ".core/packages/desktop-app/src-tauri/icons/128x128.png",
+  ".core/packages/desktop-app/src-tauri/icons/128x128@2x.png",
+  ".core/packages/desktop-app/src-tauri/icons/icon.icns",
+  ".core/packages/desktop-app/src-tauri/icons/icon.ico",
 ];
+// scripts/test-gate-plan.test.ts fails when this list drifts from app/tauri.conf.json
+// (`build.frontendDist` and every `bundle.icon`).
 
 export interface GatePlan {
   /** Arguments after `cargo`. */
