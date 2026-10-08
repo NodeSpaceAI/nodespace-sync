@@ -70,7 +70,7 @@ export class Daemon {
       stdout: Bun.file(this.log), stderr: Bun.file(this.log),
       env: { PATH: `${E2E}/shim:/usr/bin:/bin`, HOME: this.home, NODESPACE_HOME: this.home, NODESPACED_SOCKET: this.sock,
         NODESPACED_MODEL_PATH: `${this.home}/no-model.gguf`, NODESPACED_SYNC_SUPABASE_URL: env("SUPA_URL"), NODESPACED_SYNC_ANON_KEY: sign({ role: "anon", iss: "e2e", dev: this.name, exp: Math.floor(Date.now() / 1000) + 86400 }, env("JWT_SECRET")),
-        NODESPACED_SYNC_HOST: env("WORKER_ORIGIN"), E2E_OPEN_OUT: this.urlFile, E2E_SEED_COLLECTION: process.env.E2E_SEED_COLLECTION ?? "", RUST_LOG: process.env.DAEMON_RUST_LOG ?? "info,nodespace_sync=debug,nodespaced=debug" },
+        NODESPACED_SYNC_HOST: env("WORKER_ORIGIN"), E2E_OPEN_OUT: this.urlFile, RUST_LOG: process.env.DAEMON_RUST_LOG ?? "info,nodespace_sync=debug,nodespaced=debug" },
     });
     await until(`daemon ${this.name} socket`, async () => existsSync(this.sock), 60000);
     this.client = new Client(this.sock, this.syncRepo);

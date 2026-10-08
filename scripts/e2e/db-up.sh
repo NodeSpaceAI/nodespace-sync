@@ -32,7 +32,7 @@ alter role authenticator set pgrst.db_schemas = 'public';
 alter role authenticator set pgrst.db_anon_role = 'anon';
 grant usage on schema public to anon, authenticated;
 SQL
-for f in "$CLOUD_REPO"/db/global/2026-08-04-tenant-discovery.sql "$CLOUD_REPO"/db/global/2026-10-08-tenant-discovery.sql "$CLOUD_REPO"/db/global/2026-08-10-gdpr-erasure-platform.sql "$CLOUD_REPO"/db/global/2026-10-08-nodespace-operator-role.sql; do
-  echo "loading $(basename "$f")"; psqlc -d postgres -f "$f" 2>&1 | grep -v NOTICE || true
+for f in $(ls "$CLOUD_REPO"/db/global/*.sql | grep -v -- '-test\.sql$' | sort); do
+  echo "loading $(basename "$f")"; psqlc -d postgres -f "$f" > "$E2E/log/dbload.log" 2>&1 || { cat "$E2E/log/dbload.log"; exit 1; }
 done
 echo "db up on 127.0.0.1:$PGPORT"
