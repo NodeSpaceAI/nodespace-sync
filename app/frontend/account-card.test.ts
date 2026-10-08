@@ -1,0 +1,247 @@
+// The account card, one test per state, with the plugin mocked at the Tauri boundary: the
+// invoke calls it makes and the `sync:status` events it listens to.
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
+import AccountCard from './account-card.svelte';
+import { BIND_FAILURES, SIGN_IN_EXPLANATION, type SyncStatus, type Workspace } from './account';
+
+const mockInvoke = vi.fn();
+vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
+
+let emit: (status: SyncStatus) => void = () => {};
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_event: string, handler: (e: { payload: SyncStatus }) => void) => {
+    emit = (payload) => handler({ payload });
+    return () => {};
+  })
+}));
+
+const P = 'plugin:nodespace-sync|';
+const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({
+  state: 0,
+  state_name,
+  detail: '',
+  user_email: '',
+  ...extra
+});
+const workspaces: Workspace[] = [
+  { tenant_schema: 'tenant_acme', display_name: 'Acme Inc', person_node_id: 'p1', role: 'tenant_admin', status: 'active', source: 'bound' }
+];
+
+/** Answers the plugin commands: `current` is the status read, `overrides` replace other commands. */
+function plugin(current: SyncStatus | null, overrides: Record<string, () => unknown> = {}) {
+  mockInvoke.mockImplementation(async (command: string) => {
+    if (overrides[command]) return overrides[command]();
+    switch (command) {
+      case `${P}current_status`:
+        return current;
+      case `${P}subscribe_status`:
+        return undefined;
+      case `${P}list_workspaces`:
+        return workspaces;
+      case `${P}sign_in`:
+        return 'attempt-1';
+      default:
+        return undefined;
+    }
+  });
+}
+
+const calls = (command: string) => mockInvoke.mock.calls.filter((c) => c[0] === `${P}${command}`);
+const view = () => screen.getByTestId('sync-account-card').getAttribute('data-view');
+
+describe('the Sync account card', () => {
+  beforeEach(() => {
+    cleanup();
+    mockInvoke.mockReset();
+    emit = () => {};
+  });
+
+  it('signed out shows the local database, the explanation and a Sign in action, and no credential field', async () => {
+    plugin(status('AUTH_REQUIRED', { detail: 'signed out' }));
+    const { container } = render(AccountCard);
+
+    await screen.findByTestId('account-signed-out');
+    expect(screen.getByTestId('account-signed-out').textContent).toContain('local database');
+    expect(screen.getByTestId('account-explanation').textContent).toBe(SIGN_IN_EXPLANATION);
+    expect(SIGN_IN_EXPLANATION).toContain('owner or admin adds your email address in the app');
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+    expect(container.querySelectorAll('input, textarea')).toHaveLength(0);
+  });
+
+  it('Sign in starts the browser sign-in through the plugin and shows the progress', async () => {
+    plugin(status('AUTH_REQUIRED', { detail: 'signed out' }));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+
+    await screen.findByTestId('account-signing-in');
+    expect(calls('sign_in')).toHaveLength(1);
+    // The call carries no arguments: no host, provider, email or password.
+    expect(calls('sign_in')[0]).toEqual([`${P}sign_in`]);
+    // The daemon repeating AUTH_REQUIRED while the browser is open does not end the wait.
+    emit(status('AUTH_REQUIRED', { detail: 'no token — awaiting sign-in' }));
+    await waitFor(() => expect(view()).toBe('signing-in'));
+  });
+
+  it('Cancel stops waiting and returns to the signed-out state', async () => {
+    plugin(status('AUTH_REQUIRED', { detail: 'signed out' }));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+
+    await screen.findByTestId('account-signed-out');
+  });
+
+  it('a sign-in the daemon could not start shows the reason with Try again, and the next try works', async () => {
+    plugin(status('AUTH_REQUIRED'), {
+      [`${P}sign_in`]: () => {
+        throw 'InitiateOAuth failed: the sync host is not configured';
+      }
+    });
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+
+    const failure = await screen.findByTestId('account-sign-in-failed');
+    expect(failure.textContent).toContain('the sync host is not configured');
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+
+    plugin(status('AUTH_REQUIRED'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await screen.findByTestId('account-signing-in');
+  });
+
+  it('a browser sign-in that did not finish (closed browser, timeout, network) can be tried again', async () => {
+    plugin(status('AUTH_REQUIRED'));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    await screen.findByTestId('account-signing-in');
+
+    emit(status('ERROR', { detail: 'PKCE failed: the browser sign-in timed out' }));
+
+    await screen.findByTestId('account-sign-in-failed');
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(screen.getByText(/local database is still in use/)).toBeTruthy();
+  });
+
+  it.each(Object.entries(BIND_FAILURES))('the %s bind failure shows its exact text and a retry', async (outcome, text) => {
+    plugin(status('AUTH_REQUIRED'));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    await screen.findByTestId('account-signing-in');
+
+    emit(status('ERROR', { detail: text }));
+
+    const failure = await screen.findByTestId('account-bind-failed');
+    expect(failure.textContent?.trim()).toBe(text);
+    expect(failure.getAttribute('data-outcome')).toBe(outcome);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+  });
+
+  it('signed in shows the account, the workspace, the role and the status', async () => {
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }));
+    render(AccountCard);
+
+    await waitFor(() => expect(screen.getByTestId('account-workspace').textContent).toBe('Acme Inc'));
+    expect(screen.getByTestId('account-email').textContent).toBe('me@example.com');
+    expect(screen.getByTestId('account-role').textContent).toBe('Admin');
+    expect(screen.getByTestId('account-status').textContent?.trim()).toBe('Connected');
+  });
+
+  it('signed in still renders when the workspace cannot be read', async () => {
+    plugin(status('SYNCING', { user_email: 'me@example.com' }), {
+      [`${P}list_workspaces`]: () => {
+        throw 'unknown command';
+      }
+    });
+    render(AccountCard);
+
+    await screen.findByTestId('account-email');
+    await waitFor(() => expect(calls('list_workspaces')).toHaveLength(1));
+    expect(screen.queryByTestId('account-workspace')).toBeNull();
+    expect(screen.getByTestId('account-status').textContent?.trim()).toBe('Syncing');
+  });
+
+  it('Sign in again appears after a rejected refresh, with the database still in use', async () => {
+    plugin(status('AUTH_REQUIRED', { detail: 'refresh failed — awaiting re-sign-in' }));
+    render(AccountCard);
+
+    const prompt = await screen.findByTestId('account-sign-in-again');
+    expect(prompt.textContent).toContain('expired');
+    expect(screen.getByText(/database keeps working on this device/)).toBeTruthy();
+    // The person can also leave the workspace instead of signing in again.
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy();
+    await fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+    await screen.findByTestId('account-signing-in');
+    expect(calls('sign_in')).toHaveLength(1);
+  });
+
+  it('the live status events move the card: signed in, then signed out', async () => {
+    plugin(status('AUTH_REQUIRED', { detail: 'signed out' }));
+    render(AccountCard);
+    await screen.findByTestId('account-signed-out');
+
+    emit(status('CONNECTED', { user_email: 'me@example.com' }));
+    await screen.findByTestId('account-email');
+    emit(status('AUTH_REQUIRED', { detail: 'signed out' }));
+    await screen.findByTestId('account-signed-out');
+  });
+
+  it('Sign out calls the plugin and keeps the person on the card until the daemon reports', async () => {
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
+
+    await waitFor(() => expect(calls('sign_out')).toHaveLength(1));
+    expect(calls('sign_out_and_unbind')).toHaveLength(0);
+  });
+
+  it('Sign out and unbind asks first, then calls its own command', async () => {
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
+
+    expect(calls('sign_out_and_unbind')).toHaveLength(0);
+    expect(screen.getByTestId('unbind-confirm-text').textContent?.replace(/\s+/g, ' ')).toContain('stay on this device');
+    await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
+    await waitFor(() => expect(calls('sign_out_and_unbind')).toHaveLength(1));
+  });
+
+  it('a refused unbind is shown and nothing else happens', async () => {
+    plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+      [`${P}sign_out_and_unbind`]: () => {
+        throw 'BindTenant (unbind) failed: registry locked';
+      }
+    });
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
+
+    expect((await screen.findByTestId('account-action-error')).textContent).toContain('registry locked');
+  });
+
+  it('a removed person gets Sign out and unbind as the action, with the daemon message', async () => {
+    plugin(status('EVICTED', { user_email: 'me@example.com', detail: 'You have been removed from this workspace.' }));
+    render(AccountCard);
+
+    expect((await screen.findByTestId('account-stopped-message')).textContent).toBe('You have been removed from this workspace.');
+    expect(screen.getByTestId('account-status').textContent?.trim()).toBe('Removed from the workspace');
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Sign out and unbind' })).toBeTruthy();
+  });
+
+  it('reports a daemon that is not reachable without hiding the local database', async () => {
+    mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
+    render(AccountCard);
+
+    expect((await screen.findByTestId('account-unavailable')).textContent).toContain('local database works');
+    expect(screen.getByTestId('account-unavailable-detail').textContent).toContain('not connected');
+  });
+
+  it('subscribes to the status stream once on mount', async () => {
+    plugin(status('AUTH_REQUIRED'));
+    render(AccountCard);
+    await screen.findByTestId('account-signed-out');
+
+    expect(calls('subscribe_status')).toHaveLength(1);
+  });
+});

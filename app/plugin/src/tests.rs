@@ -1,5 +1,5 @@
 //! The plugin's tests run against an in-process fake daemon: a hand-written tonic service for
-//! the two RPCs the plugin calls, reached over `tokio::io::duplex` (no socket, no network, no
+//! the RPCs the plugin calls, reached over `tokio::io::duplex` (no socket, no network, no
 //! model, no real daemon, nothing registered with the OS).
 
 use std::collections::VecDeque;
@@ -24,7 +24,10 @@ use tower::service_fn;
 
 use crate::commands::{self, forward_status, SyncStatus, Timing, STATUS_EVENT};
 use crate::pb::sync_status_event::State;
-use crate::pb::{SignOutRequest, SignOutResponse, SyncStatusEvent, WatchSyncStatusRequest};
+use crate::pb::{
+    BindTenantRequest, BindTenantResponse, InitiateOAuthRequest, InitiateOAuthResponse,
+    SignOutRequest, SignOutResponse, SyncStatusEvent, WatchSyncStatusRequest,
+};
 
 type EventStream = Pin<Box<dyn Stream<Item = Result<SyncStatusEvent, Status>> + Send>>;
 
@@ -47,6 +50,16 @@ struct Fake {
     watch_calls: AtomicUsize,
     sign_out_result: Mutex<Option<Status>>,
     sign_out_calls: AtomicUsize,
+    /// The refusal `InitiateOAuth` answers with; unset means it starts an attempt.
+    initiate_result: Mutex<Option<Status>>,
+    /// The requests `InitiateOAuth` received.
+    initiate_requests: Mutex<Vec<InitiateOAuthRequest>>,
+    /// The refusal `BindTenant` answers with; unset means it succeeds.
+    bind_result: Mutex<Option<Status>>,
+    /// The requests `BindTenant` received.
+    bind_requests: Mutex<Vec<BindTenantRequest>>,
+    /// Which mutating calls arrived, in order: "bind" and "sign_out".
+    order: Mutex<Vec<&'static str>>,
 }
 
 impl Fake {
@@ -124,9 +137,64 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                         let fake = self.0.clone();
                         Box::pin(async move {
                             fake.sign_out_calls.fetch_add(1, Ordering::SeqCst);
+                            fake.order.lock().unwrap().push("sign_out");
                             match fake.sign_out_result.lock().unwrap().clone() {
                                 Some(status) => Err(status),
                                 None => Ok(Response::new(SignOutResponse {})),
+                            }
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
+            "/nodespace.sync.v1.CloudSyncService/InitiateOAuth" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::UnaryService<InitiateOAuthRequest> for Svc {
+                    type Response = InitiateOAuthResponse;
+                    type Future = BoxFuture<Response<InitiateOAuthResponse>, Status>;
+                    fn call(&mut self, request: Request<InitiateOAuthRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.initiate_requests
+                                .lock()
+                                .unwrap()
+                                .push(request.into_inner());
+                            match fake.initiate_result.lock().unwrap().clone() {
+                                Some(status) => Err(status),
+                                None => Ok(Response::new(InitiateOAuthResponse {
+                                    attempt_id: "attempt-1".into(),
+                                })),
+                            }
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
+            "/nodespace.sync.v1.CloudSyncService/BindTenant" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::UnaryService<BindTenantRequest> for Svc {
+                    type Response = BindTenantResponse;
+                    type Future = BoxFuture<Response<BindTenantResponse>, Status>;
+                    fn call(&mut self, request: Request<BindTenantRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.bind_requests.lock().unwrap().push(request.into_inner());
+                            fake.order.lock().unwrap().push("bind");
+                            match fake.bind_result.lock().unwrap().clone() {
+                                Some(status) => Err(status),
+                                None => Ok(Response::new(BindTenantResponse::default())),
                             }
                         })
                     }
@@ -250,7 +318,15 @@ async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
         Err(not_connected.into())
     );
     assert_eq!(
+        commands::sign_in(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
         commands::sign_out(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
+        commands::sign_out_and_unbind(handle.clone()).await,
         Err(not_connected.into())
     );
     // And a rebuild notice before connect is harmless.
@@ -337,6 +413,81 @@ async fn sign_out_reports_a_daemon_error() {
         error.contains("SignOut failed") && error.contains("keychain locked"),
         "{error}"
     );
+}
+
+// ─── sign_in ─────────────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sign_in_starts_one_attempt_and_sends_nothing_about_the_person() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    let attempt = commands::sign_in(app).await.unwrap();
+
+    assert_eq!(attempt, "attempt-1");
+    // No host, provider, email or password travels with the request: it is the empty message.
+    assert_eq!(
+        *fake.initiate_requests.lock().unwrap(),
+        vec![InitiateOAuthRequest::default()]
+    );
+}
+
+#[tokio::test]
+async fn sign_in_reports_a_daemon_error() {
+    let fake = Arc::new(Fake::default());
+    *fake.initiate_result.lock().unwrap() = Some(Status::failed_precondition("no sync host"));
+    let app = app_connected_to(&fake);
+
+    let error = commands::sign_in(app).await.unwrap_err();
+
+    assert!(
+        error.contains("InitiateOAuth failed") && error.contains("no sync host"),
+        "{error}"
+    );
+}
+
+// ─── sign_out_and_unbind ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sign_out_and_unbind_unbinds_first_then_signs_out() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    commands::sign_out_and_unbind(app).await.unwrap();
+
+    // The empty bind request is the unbind; it runs first because it needs the session.
+    assert_eq!(
+        *fake.bind_requests.lock().unwrap(),
+        vec![BindTenantRequest::default()]
+    );
+    assert_eq!(*fake.order.lock().unwrap(), vec!["bind", "sign_out"]);
+}
+
+#[tokio::test]
+async fn a_failed_unbind_signs_nothing_out_so_the_person_can_retry() {
+    let fake = Arc::new(Fake::default());
+    *fake.bind_result.lock().unwrap() = Some(Status::internal("registry locked"));
+    let app = app_connected_to(&fake);
+
+    let error = commands::sign_out_and_unbind(app).await.unwrap_err();
+
+    assert!(
+        error.contains("BindTenant (unbind) failed") && error.contains("registry locked"),
+        "{error}"
+    );
+    assert_eq!(fake.sign_out_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn sign_out_and_unbind_reports_a_failed_sign_out_after_the_unbind() {
+    let fake = Arc::new(Fake::default());
+    *fake.sign_out_result.lock().unwrap() = Some(Status::internal("keychain locked"));
+    let app = app_connected_to(&fake);
+
+    let error = commands::sign_out_and_unbind(app).await.unwrap_err();
+
+    assert!(error.contains("SignOut failed"), "{error}");
+    assert_eq!(*fake.order.lock().unwrap(), vec!["bind", "sign_out"]);
 }
 
 // ─── The status subscription ─────────────────────────────────────────────────────────────

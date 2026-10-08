@@ -1,0 +1,208 @@
+// The account logic of the Sync interface, free of Svelte and Tauri so it is tested alone:
+// the daemon's status events become the one view the account card renders (ADR-096 sections 5
+// and 7). Nothing here asks for an email address or a password, and nothing names an identity
+// provider: the browser page lists the providers.
+
+/** What the plugin's `current_status` returns and `sync:status` carries (app/plugin commands.rs). */
+export type SyncStatus = {
+  /** The daemon's `SyncStatusEvent.State` number. */
+  state: number;
+  /** That state's proto name, such as `AUTH_REQUIRED`; `UNKNOWN` for a number the plugin does not know. */
+  state_name: string;
+  detail: string;
+  /** Email of the signed-in person; empty when signed out. */
+  user_email: string;
+  /** Present with `AWAITING_FIRST_SYNC_CONFIRMATION` (the daemon's bind flow). */
+  first_sync?: { workspace_name: string; node_count: number } | null;
+};
+
+/** One row of the daemon's workspace discovery (the plugin's `list_workspaces`). */
+export type Workspace = {
+  tenant_schema: string;
+  display_name: string;
+  person_node_id: string;
+  role: string;
+  status: string;
+  source: string;
+};
+
+// ─── The texts ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * The failing `bind_identity` outcomes and their texts, verbatim from ADR-096 section 5. The
+ * daemon puts the same text in the `detail` of the `ERROR` status it reports after a failed
+ * bind (the database's own reason is never shown), so the exact detail identifies the outcome.
+ */
+export const BIND_FAILURES = {
+  uid_conflict: 'This account is already linked to another person in this workspace.',
+  person_conflict: 'This person is already linked to another account.',
+  refused: 'This account cannot join this workspace. Contact your admin or owner.'
+} as const;
+
+export type BindFailure = keyof typeof BIND_FAILURES;
+
+/** The failure whose text `detail` is exactly, or `null`. */
+export function bindFailureOf(detail: string): BindFailure | null {
+  for (const [outcome, text] of Object.entries(BIND_FAILURES)) {
+    if (detail === text) return outcome as BindFailure;
+  }
+  return null;
+}
+
+/** First-launch and signed-out explanation (ADR-084 section 2, ADR-096 section 5). */
+export const SIGN_IN_EXPLANATION =
+  'Syncing needs a NodeSpace account. Your workspace owner or admin adds your email address in the app, then you sign in with the account you use for it. Until then you can keep using your local database; nothing leaves this device.';
+
+/** Where the first-launch prompt records that it was shown: a per-device convenience, the prompt works without it. */
+export const FIRST_LAUNCH_SEEN_KEY = 'nodespace-sync:first-launch-prompt-seen';
+
+export const SIGN_IN_FAILED_FALLBACK = 'The sign-in did not finish.';
+export const SIGN_IN_TIMED_OUT = 'The browser sign-in took too long. Nothing was changed.';
+
+/**
+ * The daemon's `AUTH_REQUIRED` detail after a rejected refresh (orchestrator.rs, "refresh
+ * failed — awaiting re-sign-in"). The status event has no typed reason yet, so the detail
+ * marks "Sign in again" apart from signed out; this is the one place that depends on it.
+ */
+export const REFRESH_REJECTED_MARK = 'refresh failed';
+/** The detail prefix of a browser sign-in that did not complete (closed browser, timeout, network). */
+export const PKCE_FAILED_PREFIX = 'PKCE failed';
+
+/** How long the app waits for the browser sign-in: the daemon's 300 s limit plus a margin. */
+export const SIGN_IN_WAIT_MS = 330_000;
+
+// ─── The view ────────────────────────────────────────────────────────────────────────────
+
+/** How a signed-in session is doing. */
+export type Health = 'connecting' | 'connected' | 'syncing' | 'offline' | 'problem';
+
+export type AccountView =
+  | { kind: 'loading' }
+  | { kind: 'unavailable'; detail: string }
+  | { kind: 'signed-out' }
+  | { kind: 'signing-in' }
+  | { kind: 'sign-in-failed'; message: string }
+  | { kind: 'bind-failed'; outcome: BindFailure; message: string }
+  | { kind: 'sign-in-again' }
+  | { kind: 'signed-in'; email: string; health: Health; detail: string }
+  | { kind: 'first-sync-pending'; email: string; workspaceName: string }
+  | { kind: 'workspace-stopped'; email: string; reason: 'removed' | 'suspended'; message: string };
+
+/** The status as a view, without regard to a sign-in the person just started. */
+export function viewOfStatus(status: SyncStatus | null): AccountView {
+  if (!status) return { kind: 'unavailable', detail: '' };
+  const email = status.user_email;
+  const detail = status.detail;
+  switch (status.state_name) {
+    case 'AUTH_REQUIRED':
+      return detail.toLowerCase().includes(REFRESH_REJECTED_MARK) ? { kind: 'sign-in-again' } : { kind: 'signed-out' };
+    case 'DISCONNECTED':
+      // With an email the session is signed in but cut off. Without one, a detail means the
+      // plugin lost the daemon; none means the database is simply not bound.
+      if (email) return { kind: 'signed-in', email, health: 'offline', detail };
+      return detail ? { kind: 'unavailable', detail } : { kind: 'signed-out' };
+    case 'AUTHENTICATING':
+      return email ? { kind: 'signed-in', email, health: 'connecting', detail } : { kind: 'signing-in' };
+    case 'CONNECTING':
+      return email ? { kind: 'signed-in', email, health: 'connecting', detail } : { kind: 'signing-in' };
+    case 'SYNCING':
+      return { kind: 'signed-in', email, health: 'syncing', detail };
+    case 'CONNECTED':
+      return { kind: 'signed-in', email, health: 'connected', detail };
+    case 'ERROR': {
+      const outcome = bindFailureOf(detail);
+      if (outcome) return { kind: 'bind-failed', outcome, message: BIND_FAILURES[outcome] };
+      if (detail.startsWith(PKCE_FAILED_PREFIX)) return { kind: 'sign-in-failed', message: SIGN_IN_FAILED_FALLBACK };
+      // Any other error while nobody is signed in is a sign-in that could not finish (the
+      // daemon's refusals such as "the active database changed"); with a session it is a
+      // sync problem the session survives.
+      return email ? { kind: 'signed-in', email, health: 'problem', detail } : { kind: 'sign-in-failed', message: detail || SIGN_IN_FAILED_FALLBACK };
+    }
+    case 'EVICTED':
+      return { kind: 'workspace-stopped', email, reason: 'removed', message: detail };
+    case 'SUBSCRIPTION_EXPIRED':
+      return { kind: 'workspace-stopped', email, reason: 'suspended', message: detail };
+    case 'AWAITING_FIRST_SYNC_CONFIRMATION':
+      return { kind: 'first-sync-pending', email, workspaceName: status.first_sync?.workspace_name ?? '' };
+    default:
+      return { kind: 'unavailable', detail };
+  }
+}
+
+/** What the card remembers between events. */
+export type AccountState = {
+  /** Whether the first status read finished (successfully or not). */
+  loaded: boolean;
+  status: SyncStatus | null;
+  /** Why the daemon could not be reached (a plugin command failed), or `null`. */
+  unreachable: string | null;
+  /** A browser sign-in the person started and the daemon has not finished. */
+  attempt: boolean;
+  /** A local failure to start or finish the attempt, shown until the next try. */
+  error: string | null;
+};
+
+export const initialAccountState: AccountState = { loaded: false, status: null, unreachable: null, attempt: false, error: null };
+
+/** The states that end a pending attempt: it either succeeded or failed on the daemon's side. */
+const ENDS_ATTEMPT = new Set(['ERROR', 'SYNCING', 'CONNECTED', 'EVICTED', 'SUBSCRIPTION_EXPIRED', 'AWAITING_FIRST_SYNC_CONFIRMATION']);
+
+export function onStatusRead(state: AccountState, status: SyncStatus | null): AccountState {
+  return { ...state, loaded: true, status, unreachable: null };
+}
+
+export function onStatusFailed(state: AccountState, reason: string): AccountState {
+  return { ...state, loaded: true, unreachable: reason };
+}
+
+export function onStatusEvent(state: AccountState, status: SyncStatus): AccountState {
+  const ended = ENDS_ATTEMPT.has(status.state_name);
+  return { ...state, loaded: true, status, unreachable: null, attempt: ended ? false : state.attempt, error: ended ? null : state.error };
+}
+
+export function onSignInStarted(state: AccountState): AccountState {
+  return { ...state, attempt: true, error: null };
+}
+
+export function onSignInEnded(state: AccountState, error: string | null): AccountState {
+  return { ...state, attempt: false, error };
+}
+
+/** The one view the card renders. A pending attempt hides the idle states the daemon keeps reporting. */
+export function viewOf(state: AccountState): AccountView {
+  if (state.error) return { kind: 'sign-in-failed', message: state.error };
+  if (state.unreachable !== null) return { kind: 'unavailable', detail: state.unreachable };
+  if (!state.loaded) return { kind: 'loading' };
+  const view = viewOfStatus(state.status);
+  if (state.attempt && (view.kind === 'signed-out' || view.kind === 'sign-in-again' || view.kind === 'signing-in')) {
+    return { kind: 'signing-in' };
+  }
+  return view;
+}
+
+// ─── The workspace line ──────────────────────────────────────────────────────────────────
+
+const ROLE_LABELS: Record<string, string> = { owner: 'Owner', tenant_admin: 'Admin', 'tenant-admin': 'Admin', member: 'Member' };
+
+export function roleLabel(role: string): string {
+  return ROLE_LABELS[role] ?? role;
+}
+
+/**
+ * The workspace this device is signed in to, out of the person's discovery rows: the rows with
+ * `source` `bound` are the workspaces the person has an identity in. Exactly one means it is
+ * this one; several cannot be told apart from here (the daemon reports no bound-workspace
+ * marker), so none is named rather than a wrong one.
+ */
+export function boundWorkspace(rows: readonly Workspace[]): Workspace | null {
+  const bound = rows.filter((w) => w.source === 'bound');
+  return bound.length === 1 ? bound[0] : null;
+}
+
+export const HEALTH_LABELS: Record<Health, string> = {
+  connecting: 'Connecting',
+  connected: 'Connected',
+  syncing: 'Syncing',
+  offline: 'Offline',
+  problem: 'Problem'
+};
