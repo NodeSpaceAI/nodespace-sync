@@ -273,7 +273,7 @@ message ListTenantMembershipsRequest {}
 message TenantMembershipInfo {
   string tenant_id = 1;  // tenant id (the billable unit)
   string schema = 2;     // tenant schema (tenant_<id>); may be empty if not returned
-  string status = 3;     // pending | active | suspended | removed
+  string status = 3;     // active | suspended | removed (a legacy schema may return pending)
   string role = 4;       // owner | tenant-admin | member (open set); may be empty
 }
 message ListTenantMembershipsResponse {
@@ -297,7 +297,7 @@ message TenantMember {
   string person_id = 1;  // person node id (the has_role edge subject)
   string email = 2;      // signed-in email, if known
   string role = 3;       // owner | tenant-admin | member
-  string status = 4;     // pending | active
+  string status = 4;     // active (a legacy schema may return pending)
 }
 message ListTenantMembersResponse {
   repeated TenantMember members = 1;

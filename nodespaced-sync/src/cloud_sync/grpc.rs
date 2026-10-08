@@ -184,7 +184,7 @@ fn stakeholder_gate_outcome(gate: Result<String, Status>) -> Option<bool> {
 
 /// Pull a string field from a PostgREST JSON row, defaulting to "" when the key
 /// is absent or null (mirrors the inline pattern in `list_members`; shared by the
-/// tenant-roster row mapper).
+/// membership and roster row mappers).
 fn str_field(v: &serde_json::Value, key: &str) -> String {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -586,7 +586,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         _req: Request<ListTenantMembersRequest>,
     ) -> Result<Response<ListTenantMembersResponse>, Status> {
         // Tenant-wide roster (#284): all users of the active tenant with their
-        // tenant role + admission status. A thin pass-through over the cloud
+        // tenant role + status. A thin pass-through over the cloud
         // `list_tenant_members` RPC — the cloud gates who may read it.
         let body = self
             .membership_call("list_tenant_members", serde_json::json!({}))
@@ -633,9 +633,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
-    /// Tenant removal: an active tenant admin declines a pending admission or
-    /// removes a member, via the cloud `remove_from_tenant` RPC. Named for the
-    /// cloud RPC (not "DeclineAdmission") because it is not pending-only. Thin
+    /// Tenant removal: an active tenant admin removes (deactivates) a member, via
+    /// the cloud `remove_from_tenant` RPC. Thin
     /// JWT-forwarding call — the cloud enforces the admin gate, the
     /// owner-is-not-removable rule and target existence (`P0002` → NOT_FOUND).
     async fn remove_from_tenant(

@@ -211,7 +211,7 @@ pub async fn call_membership_rpc(
 /// 42501 alone (those also fire on a network blip / half-applied server state).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MembershipStatus {
-    /// Invited but not yet admitted (awaiting an admin's approval).
+    /// Not yet active. The final design creates no `pending` rows; tolerated if a schema still returns one.
     Pending,
     /// Admitted and syncing normally.
     Active,
@@ -385,7 +385,7 @@ pub fn status_for_tenant<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TenantSelection {
     /// Zero active tenants — the user belongs to no syncable workspace (a pending
-    /// invite is not yet selectable; a removed/suspended tenant is not offered).
+    /// entry is not yet selectable; a removed/suspended tenant is not offered).
     NoWorkspace,
     /// Exactly one active tenant — auto-select it (no picker).
     AutoSelect(TenantMembership),
