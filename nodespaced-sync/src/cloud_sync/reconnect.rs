@@ -977,23 +977,7 @@ pub async fn reconcile_membership(
 /// the tenant answers exactly the refusal that access loss predicts — and this cleanup
 /// could never complete.
 pub(super) async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
-    // Gather the subtree (parents before children) via iterative DFS, guarding
-    // against cycles, then delete in reverse so children go before their parents.
-    let mut stack = vec![collection_id.to_string()];
-    let mut order: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        if let Ok(children) = ns.get_children(&id).await {
-            for c in children {
-                stack.push(c.id.clone());
-            }
-        }
-        order.push(id);
-    }
-
+    let order = subtree_delete_order(ns, collection_id).await;
     let mut dropped = 0usize;
     let mut all_ok = true;
     for id in order.iter().rev() {
@@ -1015,6 +999,131 @@ pub(super) async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id
         info!(collection = %collection_id, dropped, "membership reconcile: dropped lost-collection subtree");
     }
     all_ok
+}
+
+/// The subtree of `root_id` (parents before children, root first) by iterative DFS,
+/// guarding against cycles. Delete it in reverse so children go before parents.
+async fn subtree_delete_order(ns: &Arc<NodeService>, root_id: &str) -> Vec<String> {
+    let mut stack = vec![root_id.to_string()];
+    let mut order: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Ok(children) = ns.get_children(&id).await {
+            for c in children {
+                stack.push(c.id.clone());
+            }
+        }
+        order.push(id);
+    }
+    order
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test seam: runs for each node right before [`drop_journaled_subtree`] checks
+    /// and deletes it, i.e. where a person's write lands between the gather and the
+    /// delete. The argument is the node about to be checked.
+    pub(super) static BEFORE_NODE_DELETE: std::sync::Arc<
+        dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync,
+    >;
+}
+
+/// What [`drop_journaled_subtree`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JournaledDrop {
+    /// Every node in the subtree was deleted (or was already gone).
+    Dropped,
+    /// A node holding data that is not in the journal (created, or edited past its
+    /// journaled version, after the last enumeration) was found. It and everything
+    /// not yet deleted were kept; the caller's next pass journals it.
+    Held,
+    /// A delete or a read errored; the rest was kept.
+    Failed,
+}
+
+/// [`drop_collection_subtree`] for a subtree whose data has been written to the
+/// conflict journal (`journaled`: node id -> the version it was recorded at), with
+/// the journal re-checked against each node IMMEDIATELY before that node is deleted.
+///
+/// The set of nodes to delete is gathered fresh, so it can contain a node created
+/// after the journaling pass; and a journaled node can have been edited since. Either
+/// holds text the journal does not, so the drop stops there (`Held`) instead of
+/// deleting it. A node that carries no data needs no record. Because the delete runs
+/// leaf first, a node with a child left under it (one created after the gather)
+/// is also held rather than cascaded away. `root_id` itself is guarded by the
+/// caller's snapshot version, not by `journaled`.
+pub(super) async fn drop_journaled_subtree(
+    ns: &Arc<NodeService>,
+    root_id: &str,
+    journaled: &nodespace_sync::conflict_handling::Journaled,
+    root_at: Option<i64>,
+    bypass_gate: bool,
+) -> JournaledDrop {
+    let order = subtree_delete_order(ns, root_id).await;
+    // The root's own text is journaled by the caller at `root_at` (its snapshot
+    // version); without one, the version it has now is the baseline. An edit to the
+    // root after that, while the descendants are being deleted, is not on disk.
+    let root_baseline = match root_at {
+        Some(v) => Some(v),
+        None => ns.get_node(root_id).await.ok().flatten().map(|n| n.version),
+    };
+    let mut dropped = 0usize;
+    for id in order.iter().rev() {
+        #[cfg(test)]
+        if let Ok(hook) = BEFORE_NODE_DELETE.try_with(Arc::clone) {
+            hook(id.clone()).await;
+        }
+        let existing = match ns.get_node(id).await {
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!(node_id = %id, error = %e, "conflict drop: cannot read a node before deleting it — keeping the rest");
+                return JournaledDrop::Failed;
+            }
+        };
+        if id == root_id && root_baseline.is_some_and(|at| existing.version > at) {
+            warn!(node_id = %id, "conflict drop: the root changed after it was journaled — keeping it");
+            return JournaledDrop::Held;
+        }
+        if id != root_id
+            && super::apply::has_user_data(&existing.content, &existing.properties)
+            && journaled.get(id) != Some(&existing.version)
+        {
+            warn!(node_id = %id, "conflict drop: a node changed after it was journaled — keeping it and the rest of the subtree");
+            return JournaledDrop::Held;
+        }
+        match ns.get_children(id).await {
+            Ok(children) if children.is_empty() => {}
+            Ok(_) => {
+                warn!(node_id = %id, "conflict drop: a child appeared under a node being dropped — keeping it and the rest of the subtree");
+                return JournaledDrop::Held;
+            }
+            Err(e) => {
+                warn!(node_id = %id, error = %e, "conflict drop: cannot list a node's children before deleting it — keeping the rest");
+                return JournaledDrop::Failed;
+            }
+        }
+        let version = existing.version;
+        let deleted = if bypass_gate {
+            SyncSubtreeAccessGate::bypass_for_reconcile_wipe(|| ns.delete_node(id, version)).await
+        } else {
+            ns.delete_node(id, version).await
+        };
+        if let Err(e) = deleted {
+            warn!(node_id = %id, error = %e, "conflict drop: delete failed — keeping the rest");
+            return JournaledDrop::Failed;
+        }
+        dropped += 1;
+    }
+    if dropped > 0 {
+        info!(root = %root_id, dropped, "conflict drop: dropped the journaled subtree");
+    }
+    JournaledDrop::Dropped
 }
 
 #[cfg(test)]

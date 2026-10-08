@@ -10,8 +10,8 @@
 //!
 //! JSON Lines, append-only, one tagged record per line, in the Sync state root
 //! (`~/.nodespace` in production, a scratch `NODESPACE_HOME` in tests), one file per
-//! signed-in user: `conflict-journal-{user}.jsonl`. There is no Recovered Items store
-//! and no diff-merge; the node is the conflict unit.
+//! signed-in user: `conflict-journal-{user}.jsonl`. There is no diff-merge; the node is
+//! the conflict unit.
 //!
 //! # Size cap and rotation
 //!
@@ -163,6 +163,30 @@ pub fn notice_channel() -> broadcast::Sender<ConflictNotice> {
     broadcast::channel(NOTICE_CHANNEL_CAPACITY).0
 }
 
+/// Flush `file` all the way to the storage device. On macOS `fsync` (what
+/// `sync_data` calls) only hands the data to the drive, whose cache can still lose it
+/// on power failure; `F_FULLFSYNC` asks the drive to flush too. Falls back to a plain
+/// `sync_data` where the filesystem does not support it.
+fn flush_to_disk(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `fd` is a valid open descriptor owned by `file` for the call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+            return Ok(());
+        }
+    }
+    file.sync_data()
+}
+
+/// Make a directory-entry change (a rename, a new file) durable. Best effort: not
+/// every filesystem supports syncing a directory handle.
+fn sync_dir(dir: Option<&Path>) {
+    if let Some(d) = dir.and_then(|d| std::fs::File::open(d).ok()) {
+        let _ = d.sync_all();
+    }
+}
+
 /// The append-only local journal. Cheap to share behind an `Arc`.
 pub struct ConflictJournal {
     path: PathBuf,
@@ -258,14 +282,10 @@ impl ConflictJournal {
         if std::fs::metadata(&self.path).is_ok_and(|m| m.len() >= self.max_bytes) {
             // Replaces any existing `.1`: the oldest generation is what is dropped.
             std::fs::rename(&self.path, self.rotated_path())?;
-            // Make the rename itself durable (best effort: not every filesystem
-            // supports syncing a directory handle).
-            if let Some(dir) = self.path.parent() {
-                if let Ok(d) = std::fs::File::open(dir) {
-                    let _ = d.sync_all();
-                }
-            }
+            // Make the rename itself durable.
+            sync_dir(self.path.parent());
         }
+        let created = !self.path.exists();
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -276,7 +296,13 @@ impl ConflictJournal {
         // Durable before anything is destroyed: the caller deletes or overwrites the
         // local node right after this returns, and the journal line must not still
         // be in the page cache when power fails.
-        file.sync_data()
+        flush_to_disk(&file)?;
+        if created {
+            // A new file's directory entry is its own write: without this a power
+            // loss can lose the whole file though its data was flushed.
+            sync_dir(self.path.parent());
+        }
+        Ok(())
     }
 
     /// Every record still on disk, oldest first (older generation, then current).
@@ -440,5 +466,29 @@ mod tests {
             rx.try_recv().is_err(),
             "no notice for a record that was not written"
         );
+    }
+
+    /// The first append creates the file; later ones must not need the directory
+    /// sync again. (The sync itself is not observable; this pins that the
+    /// creation path runs and the records survive.)
+    #[test]
+    fn the_first_append_creates_the_file_and_later_ones_extend_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        assert!(!dir.path().join("j.jsonl").exists());
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        assert!(dir.path().join("j.jsonl").exists());
+        j.record(&edit("b", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.read_all().len(), 2);
+    }
+
+    /// The full-flush helper works on an ordinary file (on macOS it issues
+    /// `F_FULLFSYNC`, falling back to `sync_data` where unsupported).
+    #[test]
+    fn flush_to_disk_succeeds_on_an_ordinary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = std::fs::File::create(dir.path().join("x")).unwrap();
+        f.write_all(b"data").unwrap();
+        flush_to_disk(&f).unwrap();
     }
 }

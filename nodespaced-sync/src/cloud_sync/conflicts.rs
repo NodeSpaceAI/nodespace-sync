@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::auth::TokenStore;
 use anyhow::{Context, Result};
 use nodespace_core::NodeService;
-use nodespace_sync::conflict_handling::{BoxFut, LocalResolver, LostNode};
+use nodespace_sync::conflict_handling::{BoxFut, Journaled, LocalResolver, LostNode};
 use nodespace_sync::pull::replay::replay_nodes_by_ids;
 use nodespace_sync::pull::supabase::{synced_mark_version, RemoteApply};
 use nodespace_sync::state::SyncStateManager;
@@ -19,7 +19,7 @@ use tracing::{debug, info};
 use super::apply::{
     apply_node_upsert_forced, collect_subtree, has_user_data, reconcile_mentions, UpsertApplied,
 };
-use super::reconnect::drop_collection_subtree;
+use super::reconnect::{drop_journaled_subtree, JournaledDrop};
 use super::status::detect_terminal_state;
 use super::SyncConfig;
 
@@ -42,7 +42,11 @@ impl DaemonLocalResolver {
             return false;
         };
         match self.ns.get_node(node_id).await {
-            Ok(Some(n)) if n.version > at => {
+            // Snapshot 0 means "absent": a virtual date row (content == id, never
+            // persisted) is no row then. Any other snapshot compares versions.
+            Ok(Some(n))
+                if n.version > at && !(at == 0 && n.node_type == "date" && n.content == n.id) =>
+            {
                 debug!(node_id, local = n.version, snapshot = at, "conflict resolve: the local node moved past the journaled snapshot — leaving it");
                 true
             }
@@ -172,6 +176,7 @@ impl LocalResolver for DaemonLocalResolver {
                     content: n.content,
                     properties: n.properties,
                     modified_at: n.modified_at,
+                    version: n.version,
                 })
                 .collect())
         })
@@ -181,6 +186,7 @@ impl LocalResolver for DaemonLocalResolver {
         &'a self,
         node_id: &'a str,
         at_version: Option<i64>,
+        journaled: &'a Journaled,
     ) -> BoxFut<'a, Result<bool>> {
         Box::pin(async move {
             if self.moved_past(node_id, at_version).await {
@@ -190,12 +196,20 @@ impl LocalResolver for DaemonLocalResolver {
                 return Ok(false);
             }
             // The same subtree drop a lost-access collection gets, bypassing the
-            // access gate that would (correctly) refuse a peer's delete.
-            if drop_collection_subtree(&self.ns, node_id).await {
-                info!(node_id, "conflict resolved: the local node was dropped");
-                Ok(true)
-            } else {
-                anyhow::bail!("dropping the local subtree of {node_id} did not fully succeed")
+            // access gate that would (correctly) refuse a peer's delete, but with the
+            // journal re-checked against each node right before it goes.
+            match drop_journaled_subtree(&self.ns, node_id, journaled, at_version, true).await {
+                JournaledDrop::Dropped => {
+                    info!(node_id, "conflict resolved: the local node was dropped");
+                    Ok(true)
+                }
+                JournaledDrop::Held => {
+                    info!(node_id, "conflict drop held: the subtree changed after it was journaled — the next event or sweep re-decides");
+                    Ok(false)
+                }
+                JournaledDrop::Failed => {
+                    anyhow::bail!("dropping the local subtree of {node_id} did not fully succeed")
+                }
             }
         })
     }
@@ -399,7 +413,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(r.drop_local(ID, None).await.unwrap());
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        assert!(r.drop_local(ID, None, &journaled).await.unwrap());
 
         assert!(ns.get_node(ID).await.unwrap().is_none());
         assert!(
@@ -407,7 +422,7 @@ mod tests {
             "subtree dropped"
         );
         assert!(
-            !r.drop_local(ID, None).await.unwrap(),
+            !r.drop_local(ID, None, &Journaled::new()).await.unwrap(),
             "already gone: no-op"
         );
     }
@@ -443,9 +458,12 @@ mod tests {
 
         // Snapshot at the current version: acts. Snapshot one behind: leaves it.
         assert!(!r.replace_with_cloud(ID, Some(v - 1)).await.unwrap());
-        assert!(!r.drop_local(ID, Some(v - 1)).await.unwrap());
+        assert!(!r
+            .drop_local(ID, Some(v - 1), &Journaled::new())
+            .await
+            .unwrap());
         assert_eq!(ns.get_node(ID).await.unwrap().unwrap().content, "mine");
-        assert!(r.drop_local(ID, Some(v)).await.unwrap());
+        assert!(r.drop_local(ID, Some(v), &Journaled::new()).await.unwrap());
         assert!(ns.get_node(ID).await.unwrap().is_none());
     }
 
@@ -595,5 +613,408 @@ mod tests {
             ns.get_node(ID).await.unwrap().unwrap().content,
             "typed during the fetch"
         );
+    }
+
+    /// What a journaling pass would have recorded for `ids` right now.
+    async fn journaled_now(ns: &Arc<NodeService>, ids: &[&str]) -> Journaled {
+        let mut j = Journaled::new();
+        for id in ids {
+            j.insert(
+                (*id).to_string(),
+                ns.get_node(id).await.unwrap().unwrap().version,
+            );
+        }
+        j
+    }
+
+    async fn child_of(ns: &Arc<NodeService>, id: &str, parent: &str, content: &str) {
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "text".into(),
+            content.into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(id, parent, InsertPosition::End)
+            .await
+            .unwrap();
+    }
+
+    const LATE: &str = "00000000-0000-4000-8000-0000000000a3";
+
+    /// A child that carries text but is not in the journaled set (created after the
+    /// last enumeration) is not deleted, and neither is anything above it.
+    #[tokio::test]
+    async fn drop_local_keeps_a_child_the_journal_does_not_hold() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "journaled child").await;
+        child_of(&ns, LATE, ID, "typed after the journaling pass").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+
+        assert!(!r.drop_local(ID, None, &journaled).await.unwrap());
+
+        for id in [ID, LATE] {
+            assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+        }
+    }
+
+    /// A journaled child that was EDITED afterwards (its version moved) is kept: the
+    /// journal holds the old text.
+    #[tokio::test]
+    async fn drop_local_keeps_a_child_edited_after_it_was_journaled() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "before").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let v = journaled[CHILD];
+        ns.update_node(
+            CHILD,
+            v,
+            nodespace_core::NodeUpdate {
+                content: Some("after".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!r.drop_local(ID, None, &journaled).await.unwrap());
+
+        assert_eq!(ns.get_node(CHILD).await.unwrap().unwrap().content, "after");
+        assert!(ns.get_node(ID).await.unwrap().is_some());
+    }
+
+    /// Run `drop_local` with `inject` firing right before each node is checked.
+    async fn drop_with_injection<F>(
+        r: &DaemonLocalResolver,
+        journaled: &Journaled,
+        inject: F,
+    ) -> bool
+    where
+        F: Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(Arc::new(inject), async {
+                r.drop_local(ID, None, journaled).await.unwrap()
+            })
+            .await
+    }
+
+    /// A child created under a node in the instant between the gather and that
+    /// node's delete is found by the per-node re-check, so the node is not cascaded
+    /// away over it.
+    #[tokio::test]
+    async fn a_child_created_between_the_gather_and_the_delete_is_not_cascaded_away() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "journaled child").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let ns2 = ns.clone();
+        // Fires before the leaf is checked; the new child lands under the ROOT, which
+        // is checked last.
+        let dropped = drop_with_injection(&r, &journaled, move |id| {
+            let ns = ns2.clone();
+            Box::pin(async move {
+                if id == CHILD {
+                    child_of(&ns, LATE, ID, "typed in the gap").await;
+                }
+            })
+        })
+        .await;
+
+        assert!(!dropped);
+        assert!(
+            ns.get_node(LATE).await.unwrap().is_some(),
+            "late child kept"
+        );
+        assert!(ns.get_node(ID).await.unwrap().is_some(), "root kept");
+        assert!(
+            ns.get_node(CHILD).await.unwrap().is_none(),
+            "the journaled leaf was already dropped"
+        );
+    }
+
+    /// A journaled child edited in the instant before its own delete is kept.
+    #[tokio::test]
+    async fn an_edit_between_the_gather_and_the_delete_is_not_dropped() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "before").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let v = journaled[CHILD];
+        let ns2 = ns.clone();
+        let dropped = drop_with_injection(&r, &journaled, move |id| {
+            let ns = ns2.clone();
+            Box::pin(async move {
+                if id == CHILD {
+                    ns.update_node(
+                        CHILD,
+                        v,
+                        nodespace_core::NodeUpdate {
+                            content: Some("typed in the gap".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+        })
+        .await;
+
+        assert!(!dropped);
+        assert_eq!(
+            ns.get_node(CHILD).await.unwrap().unwrap().content,
+            "typed in the gap"
+        );
+    }
+
+    /// Delegates to the real resolver but lands a write after the first enumeration,
+    /// where the journaling window of the drop opens.
+    struct WriteDuringJournaling {
+        inner: DaemonLocalResolver,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl LocalResolver for WriteDuringJournaling {
+        fn identity_active(&self) -> nodespace_sync::conflict_handling::BoxFut<'_, bool> {
+            self.inner.identity_active()
+        }
+        fn replace_with_cloud<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<bool>> {
+            self.inner.replace_with_cloud(node_id, at_version)
+        }
+        fn drop_preview<'a>(
+            &'a self,
+            node_id: &'a str,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<Vec<LostNode>>> {
+            Box::pin(async move {
+                let seen = self.inner.drop_preview(node_id).await;
+                if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    child_of(&self.inner.ns, LATE, node_id, "typed while journaling").await;
+                }
+                seen
+            })
+        }
+        fn drop_local<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+            journaled: &'a Journaled,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<bool>> {
+            self.inner.drop_local(node_id, at_version, journaled)
+        }
+    }
+
+    /// End to end: a child typed under the dropped root during the journaling window
+    /// is journaled before it is deleted (the drop completes, nothing unrecorded).
+    #[tokio::test]
+    async fn a_child_typed_during_the_journaling_window_is_journaled_not_lost() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "first child").await;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = ConflictHandling::new(
+            journal.clone(),
+            Arc::new(WriteDuringJournaling {
+                inner: r,
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
+        );
+
+        let res = h
+            .resolve(
+                SupersededEdit::new(ID, ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(res, Resolution::Resolved);
+        let late = journal
+            .read_all()
+            .into_iter()
+            .find(|e| e.node_id == LATE)
+            .expect("the late child is on disk before it is deleted");
+        assert_eq!(
+            late.losing_content.as_deref(),
+            Some("typed while journaling")
+        );
+        for id in [ID, CHILD, LATE] {
+            assert!(ns.get_node(id).await.unwrap().is_none(), "{id} dropped");
+        }
+    }
+
+    /// A descendant that holds ONLY properties (no content) goes through the drop
+    /// path: it is journaled with those properties, then dropped.
+    #[tokio::test]
+    async fn a_properties_only_descendant_is_journaled_through_the_drop_path() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        ns.create_node(Node::new_with_id(
+            CHILD.into(),
+            "task".into(),
+            String::new(),
+            serde_json::json!({"custom:status": "open", "custom:due": "2026-10-09"}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(CHILD, ID, InsertPosition::End)
+            .await
+            .unwrap();
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = real_handling(r, journal.clone());
+
+        let res = h
+            .resolve(
+                SupersededEdit::new(ID, ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(res, Resolution::Resolved);
+        let rec = journal
+            .read_all()
+            .into_iter()
+            .find(|e| e.node_id == CHILD)
+            .expect("the properties-only node is journaled");
+        assert!(
+            rec.losing_properties
+                .unwrap()
+                .to_string()
+                .contains("2026-10-09"),
+            "the properties were journaled"
+        );
+        assert!(ns.get_node(CHILD).await.unwrap().is_none());
+        assert!(ns.get_node(ID).await.unwrap().is_none());
+    }
+
+    /// `Some(0)` means "the node was absent when the delete was pushed": a node that
+    /// exists now (re-created or restored since) is left alone, and an absent one is
+    /// restored from the cloud.
+    #[tokio::test]
+    async fn snapshot_zero_restores_only_an_absent_node() {
+        let body = r#"[{"id":"00000000-0000-4000-8000-0000000000a1","node_type":"text","content":"cloud text","properties":{},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        local(&ns, ID, "re-created by the person").await;
+        assert!(!r.replace_with_cloud(ID, Some(0)).await.unwrap());
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "re-created by the person"
+        );
+
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        assert!(r.replace_with_cloud(ID, Some(0)).await.unwrap());
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "cloud text"
+        );
+    }
+
+    /// A virtual date row (never persisted, content == id) counts as absent for the
+    /// snapshot guard, so a refused delete of a date page can still be restored.
+    #[tokio::test]
+    async fn snapshot_zero_treats_a_virtual_date_row_as_absent() {
+        let body = r#"[{"id":"2026-10-08","node_type":"date","content":"2026-10-08","properties":{"custom:note":"kept"},"version":3,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        assert!(
+            ns.get_node("2026-10-08").await.unwrap().is_some(),
+            "the virtual date row is synthesised on read"
+        );
+        assert!(
+            r.replace_with_cloud("2026-10-08", Some(0)).await.unwrap(),
+            "the cloud row was applied over the virtual date row"
+        );
+    }
+
+    /// The dropped ROOT edited while its descendants are being deleted: its new text
+    /// is not what the journal holds, so it is kept (the snapshot version guards it
+    /// for the whole drop, not just at entry).
+    #[tokio::test]
+    async fn a_root_edit_during_the_drop_is_not_deleted() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let v = ns.get_node(ID).await.unwrap().unwrap().version;
+        let ns2 = ns.clone();
+        let dropped = super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(
+                Arc::new(move |id: String| {
+                    let ns = ns2.clone();
+                    Box::pin(async move {
+                        if id == CHILD {
+                            ns.update_node(
+                                ID,
+                                v,
+                                nodespace_core::NodeUpdate {
+                                    content: Some("root, edited mid-drop".into()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    })
+                }),
+                async { r.drop_local(ID, Some(v), &journaled).await.unwrap() },
+            )
+            .await;
+
+        assert!(!dropped);
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "root, edited mid-drop"
+        );
+    }
+
+    /// The virtual-date exemption applies to snapshot 0 only: with any other
+    /// snapshot a date row that moved past it is left alone.
+    #[tokio::test]
+    async fn a_date_row_past_a_nonzero_snapshot_is_left_alone() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        // Snapshot 0 ("absent") exempts the not-yet-persisted date row.
+        assert!(!r.moved_past("2026-10-08", Some(0)).await);
+        // The person then writes the date page: a persisted row past snapshot v.
+        ns.create_node(Node::new_with_id(
+            "2026-10-08".into(),
+            "date".into(),
+            "2026-10-08".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let v = ns.get_node("2026-10-08").await.unwrap().unwrap().version;
+        ns.update_node(
+            "2026-10-08",
+            v,
+            nodespace_core::NodeUpdate {
+                properties: Some(serde_json::json!({"custom:note": "typed"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r.moved_past("2026-10-08", Some(v)).await);
+        assert!(!r
+            .drop_local("2026-10-08", Some(v), &Journaled::new())
+            .await
+            .unwrap());
+        assert!(ns.get_node("2026-10-08").await.unwrap().is_some());
     }
 }

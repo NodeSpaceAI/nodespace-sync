@@ -34,7 +34,23 @@ pub struct LostNode {
     pub content: String,
     pub properties: Value,
     pub modified_at: DateTime<Utc>,
+    /// The local version the snapshot was read at. A journaled node counts as
+    /// recorded only while it is still at this version: an edit bumps it.
+    pub version: i64,
 }
+
+/// What a subtree drop has put on disk: node id -> the version it was journaled at.
+/// [`LocalResolver::drop_local`] may delete only nodes that carry data AND appear
+/// here at their current version.
+pub type Journaled = HashMap<String, i64>;
+
+/// The most enumerate-and-journal passes a drop makes before it gives up and keeps
+/// the subtree (it is being typed into continuously; the next sweep retries).
+pub const MAX_JOURNAL_PASSES: usize = 8;
+
+/// Most nodes whose first RLS refusal is remembered. Past it the oldest is forgotten,
+/// which only makes that node's next refusal a first one again (the safe direction).
+pub const RLS_REPEAT_MAX_TRACKED: usize = 4096;
 
 /// How long a first RLS refusal of a node INSERT must have stood before a second one
 /// may drop the node. Matches the 5 minute membership poll, so access that an
@@ -47,6 +63,7 @@ pub const RLS_REPEAT_MIN_GAP: Duration = Duration::from_secs(5 * 60);
 struct RlsRepeatGuard {
     first_refused: Mutex<HashMap<String, Instant>>,
     min_gap: Duration,
+    max_tracked: usize,
 }
 
 /// The local half of a resolved conflict, implemented by the daemon.
@@ -80,10 +97,17 @@ pub trait LocalResolver: Send + Sync {
     fn drop_preview<'a>(&'a self, node_id: &'a str) -> BoxFut<'a, Result<Vec<LostNode>>>;
 
     /// `at_version` has the same meaning as for [`Self::replace_with_cloud`].
+    ///
+    /// `journaled` is exactly what has been recorded for the subtree. A node that
+    /// carries data and is missing from it, or is there at an older version (it was
+    /// created or edited after the last enumeration), is NOT on disk: the
+    /// implementation must re-check each node immediately before deleting it and,
+    /// on finding one, keep it and everything not yet deleted (`Ok(false)`).
     fn drop_local<'a>(
         &'a self,
         node_id: &'a str,
         at_version: Option<i64>,
+        journaled: &'a Journaled,
     ) -> BoxFut<'a, Result<bool>>;
 }
 
@@ -127,6 +151,7 @@ impl ConflictHandling {
             repeat: Arc::new(RlsRepeatGuard {
                 first_refused: Mutex::new(HashMap::new()),
                 min_gap: RLS_REPEAT_MIN_GAP,
+                max_tracked: RLS_REPEAT_MAX_TRACKED,
             }),
         }
     }
@@ -137,6 +162,17 @@ impl ConflictHandling {
         self.repeat = Arc::new(RlsRepeatGuard {
             first_refused: Mutex::new(HashMap::new()),
             min_gap,
+            max_tracked: self.repeat.max_tracked,
+        });
+        self
+    }
+
+    /// Same, remembering at most `max_tracked` first refusals (tests).
+    pub fn with_repeat_capacity(mut self, max_tracked: usize) -> Self {
+        self.repeat = Arc::new(RlsRepeatGuard {
+            first_refused: Mutex::new(HashMap::new()),
+            min_gap: self.repeat.min_gap,
+            max_tracked,
         });
         self
     }
@@ -150,6 +186,19 @@ impl ConflictHandling {
         match seen.get(node_id) {
             Some(first) => first.elapsed() >= self.repeat.min_gap,
             None => {
+                // Bounded: a node that stops being refused and is never pushed
+                // successfully would otherwise stay here for the process lifetime.
+                // Forgetting the OLDEST only turns its next refusal into a first one.
+                while seen.len() >= self.repeat.max_tracked.max(1) {
+                    let Some(oldest) = seen
+                        .iter()
+                        .min_by_key(|(_, at)| **at)
+                        .map(|(id, _)| id.clone())
+                    else {
+                        break;
+                    };
+                    seen.remove(&oldest);
+                }
                 seen.insert(node_id.to_string(), Instant::now());
                 false
             }
@@ -192,39 +241,72 @@ impl ConflictHandling {
             return Resolution::SkippedInactiveIdentity;
         }
         let node_id = edit.node_id.clone();
-        // A drop deletes the whole subtree: enumerate it first and journal every
-        // descendant that carries data, so none of it vanishes unrecorded. Failing
-        // to enumerate counts as failing to journal.
-        let mut lost = Vec::new();
+        // A drop deletes the whole subtree, and journaling costs an fsync per record,
+        // so the subtree can change while it is being recorded (a child typed under
+        // the dropped root). Enumerate, journal what is not yet on disk at its
+        // current version, and enumerate again until a pass finds nothing new: that
+        // last pass is the verification, taken right before the delete, which then
+        // re-checks every node itself. Failing to enumerate, to append, or to settle
+        // counts as failing to journal and keeps everything.
+        let mut journaled = Journaled::new();
         if action == LocalAction::DropLocal {
-            match self.local.drop_preview(&edit.node_id).await {
-                Ok(nodes) => lost = nodes,
-                Err(e) => {
-                    warn!(node_id = %edit.node_id, error = %e, "conflict handling: cannot enumerate the subtree to drop — leaving it");
-                    return Resolution::JournalFailed;
+            let mut settled = false;
+            let mut root_recorded = false;
+            for _ in 0..MAX_JOURNAL_PASSES {
+                let nodes = match self.local.drop_preview(&edit.node_id).await {
+                    Ok(nodes) => nodes,
+                    Err(e) => {
+                        warn!(node_id = %edit.node_id, error = %e, "conflict handling: cannot enumerate the subtree to drop — leaving it");
+                        return Resolution::JournalFailed;
+                    }
+                };
+                // Journal first: the edit is durable before the local node changes,
+                // and a failed write (root or any descendant) stops the destructive
+                // half.
+                if !root_recorded {
+                    if self.journal.record(&edit).is_err() {
+                        return Resolution::JournalFailed;
+                    }
+                    root_recorded = true;
+                }
+                let mut found_new = false;
+                for n in nodes {
+                    if journaled.get(&n.id) == Some(&n.version) {
+                        continue;
+                    }
+                    let (id, version) = (n.id.clone(), n.version);
+                    let child = SupersededEdit::new(n.id, edit.cause).losing(
+                        Some(n.content),
+                        Some(n.properties),
+                        Some(n.modified_at),
+                    );
+                    if self.journal.record(&child).is_err() {
+                        return Resolution::JournalFailed;
+                    }
+                    journaled.insert(id, version);
+                    found_new = true;
+                }
+                if !found_new {
+                    settled = true;
+                    break;
                 }
             }
-        }
-        // Journal first: the edit is durable before the local node changes, and a
-        // failed write (root or any descendant) stops the destructive half.
-        if self.journal.record(&edit).is_err() {
-            return Resolution::JournalFailed;
-        }
-        for n in lost {
-            let child = SupersededEdit::new(n.id, edit.cause).losing(
-                Some(n.content),
-                Some(n.properties),
-                Some(n.modified_at),
-            );
-            if self.journal.record(&child).is_err() {
+            if !settled {
+                warn!(node_id = %edit.node_id, "conflict handling: the subtree kept changing while it was journaled — leaving it");
                 return Resolution::JournalFailed;
             }
+        } else if self.journal.record(&edit).is_err() {
+            return Resolution::JournalFailed;
         }
         let outcome = match action {
             LocalAction::ReplaceWithCloud => {
                 self.local.replace_with_cloud(&node_id, at_version).await
             }
-            LocalAction::DropLocal => self.local.drop_local(&node_id, at_version).await,
+            LocalAction::DropLocal => {
+                self.local
+                    .drop_local(&node_id, at_version, &journaled)
+                    .await
+            }
         };
         match outcome {
             Ok(true) => {}
@@ -258,6 +340,15 @@ pub(crate) mod test_support {
         pub lost: Mutex<Vec<LostNode>>,
         /// Make `drop_preview` fail (the subtree cannot be enumerated).
         pub preview_fails: AtomicBool,
+        /// Scripted answers for successive `drop_preview` calls (a write landing
+        /// between two enumerations); once empty, `lost` answers.
+        pub previews: Mutex<std::collections::VecDeque<Vec<LostNode>>>,
+        /// Make EVERY `drop_preview` answer differ from the last (a subtree that
+        /// never settles): each call returns one node whose version is the call number.
+        pub never_settles: AtomicBool,
+        pub preview_calls: Mutex<usize>,
+        /// The journaled set each `drop_local` was handed.
+        pub dropped_with: Mutex<Vec<Journaled>>,
     }
 
     impl FakeLocal {
@@ -268,6 +359,10 @@ pub(crate) mod test_support {
                 versions: Mutex::new(Vec::new()),
                 lost: Mutex::new(Vec::new()),
                 preview_fails: AtomicBool::new(false),
+                previews: Mutex::new(Default::default()),
+                never_settles: AtomicBool::new(false),
+                preview_calls: Mutex::new(0),
+                dropped_with: Mutex::new(Vec::new()),
             })
         }
         pub fn calls(&self) -> Vec<(String, LocalAction)> {
@@ -298,6 +393,23 @@ pub(crate) mod test_support {
                 if self.preview_fails.load(Ordering::SeqCst) {
                     anyhow::bail!("cannot enumerate");
                 }
+                let call = {
+                    let mut c = self.preview_calls.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                if self.never_settles.load(Ordering::SeqCst) {
+                    return Ok(vec![LostNode {
+                        id: "restless".into(),
+                        content: "x".into(),
+                        properties: serde_json::json!({}),
+                        modified_at: Utc::now(),
+                        version: call as i64,
+                    }]);
+                }
+                if let Some(next) = self.previews.lock().unwrap().pop_front() {
+                    return Ok(next);
+                }
                 Ok(self.lost.lock().unwrap().clone())
             })
         }
@@ -305,9 +417,11 @@ pub(crate) mod test_support {
             &'a self,
             node_id: &'a str,
             at_version: Option<i64>,
+            journaled: &'a Journaled,
         ) -> BoxFut<'a, Result<bool>> {
             Box::pin(async move {
                 self.versions.lock().unwrap().push(at_version);
+                self.dropped_with.lock().unwrap().push(journaled.clone());
                 self.calls
                     .lock()
                     .unwrap()
@@ -429,6 +543,7 @@ mod tests {
                 content: format!("text {i}"),
                 properties: serde_json::json!({"p": i}),
                 modified_at: Utc::now(),
+                version: 1,
             })
             .collect();
 
@@ -458,6 +573,7 @@ mod tests {
             content: "x".into(),
             properties: serde_json::json!({}),
             modified_at: Utc::now(),
+            version: 1,
         }];
         h.resolve(
             SupersededEdit::new("n", ConflictCause::Occ),
@@ -505,5 +621,134 @@ mod tests {
         assert_eq!(r, Resolution::JournalFailed);
         assert!(local.calls().is_empty());
         assert!(h.journal().read_all().is_empty());
+    }
+
+    fn lost(id: &str, content: &str, version: i64) -> LostNode {
+        LostNode {
+            id: id.into(),
+            content: content.into(),
+            properties: serde_json::json!({}),
+            modified_at: Utc::now(),
+            version,
+        }
+    }
+
+    /// A child typed under the dropped root while the first pass is being journaled
+    /// (the second enumeration sees it) is journaled too, before the delete, and the
+    /// delete is handed the full journaled set.
+    #[tokio::test]
+    async fn a_child_created_during_the_journaling_window_is_journaled_before_the_drop() {
+        let (h, local, _dir) = handling(true);
+        {
+            let mut q = local.previews.lock().unwrap();
+            q.push_back(vec![lost("c0", "first", 1)]);
+            q.push_back(vec![
+                lost("c0", "first", 1),
+                lost("c1", "typed meanwhile", 1),
+            ]);
+            q.push_back(vec![
+                lost("c0", "first", 1),
+                lost("c1", "typed meanwhile", 1),
+            ]);
+        }
+
+        let r = h
+            .resolve(
+                SupersededEdit::new("root", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(r, Resolution::Resolved);
+        let ids: Vec<_> = h
+            .journal()
+            .read_all()
+            .into_iter()
+            .map(|e| e.node_id)
+            .collect();
+        assert_eq!(ids, vec!["root", "c0", "c1"], "the late child is on disk");
+        let sets = local.dropped_with.lock().unwrap().clone();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(
+            sets[0].get("c1"),
+            Some(&1),
+            "the drop is told what is recorded"
+        );
+    }
+
+    /// A descendant EDITED during the window (same id, new version) is journaled
+    /// again with its new content.
+    #[tokio::test]
+    async fn a_descendant_edited_during_the_journaling_window_is_journaled_again() {
+        let (h, local, _dir) = handling(true);
+        {
+            let mut q = local.previews.lock().unwrap();
+            q.push_back(vec![lost("c0", "before", 1)]);
+            q.push_back(vec![lost("c0", "after the keystroke", 2)]);
+            q.push_back(vec![lost("c0", "after the keystroke", 2)]);
+        }
+
+        h.resolve(
+            SupersededEdit::new("root", ConflictCause::Rls),
+            LocalAction::DropLocal,
+        )
+        .await;
+
+        let contents: Vec<_> = h
+            .journal()
+            .read_all()
+            .into_iter()
+            .filter(|e| e.node_id == "c0")
+            .map(|e| e.losing_content.unwrap())
+            .collect();
+        assert_eq!(contents, vec!["before", "after the keystroke"]);
+        assert_eq!(local.dropped_with.lock().unwrap()[0].get("c0"), Some(&2));
+    }
+
+    /// A subtree that never stops changing is kept (fail closed), not dropped.
+    #[tokio::test]
+    async fn a_subtree_that_never_settles_is_not_dropped() {
+        let (h, local, _dir) = handling(true);
+        local
+            .never_settles
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let r = h
+            .resolve(
+                SupersededEdit::new("root", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(r, Resolution::JournalFailed);
+        assert!(local.calls().is_empty(), "nothing is dropped");
+        assert_eq!(
+            *local.preview_calls.lock().unwrap(),
+            MAX_JOURNAL_PASSES,
+            "gives up after the pass cap"
+        );
+    }
+
+    /// The first-refusal map is bounded: past the cap the oldest entry is forgotten,
+    /// so that node's next refusal is a first one again.
+    #[tokio::test]
+    async fn the_repeat_guard_forgets_the_oldest_refusal_past_its_cap() {
+        let (h, _l, _d) = handling(true);
+        let h = h.with_repeat_gap(Duration::ZERO).with_repeat_capacity(2);
+        assert!(!h.rls_insert_may_drop("a").await);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(!h.rls_insert_may_drop("b").await);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(!h.rls_insert_may_drop("c").await, "evicts a");
+        assert!(h.rls_insert_may_drop("b").await, "b is still remembered");
+        assert!(h.rls_insert_may_drop("c").await, "c is still remembered");
+        assert!(
+            !h.rls_insert_may_drop("a").await,
+            "a was forgotten: a first again"
+        );
+        assert!(
+            h.repeat.first_refused.lock().await.len() <= 2,
+            "never grows past the cap"
+        );
     }
 }
