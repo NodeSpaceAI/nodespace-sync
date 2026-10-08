@@ -569,7 +569,7 @@ export async function resolveRef(ref: string): Promise<string | null> {
 }
 
 async function bump(root: string, rev: string): Promise<void> {
-  const r = await sh(['bun', 'run', join(root, 'scripts/bump-core-rev.ts'), rev], root);
+  const r = await sh(['bun', 'run', join(root, 'scripts/bump-core-rev.ts'), rev, '--pins-only'], root);
   if (r.code !== 0) throw new Error(`bump-core-rev failed (exit ${r.code}):\n${(r.stdout + r.stderr).trim().split('\n').slice(-15).join('\n')}`);
 }
 

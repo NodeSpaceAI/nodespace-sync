@@ -19,6 +19,7 @@
  *
  * Usage:
  *   bun run bump:core-rev                 # bump to the current tip of core's main
+ *   bun run bump:core-rev <rev> --pins-only   # pins and Cargo.lock only (the canary's mode)
  *   bun run bump:core-rev <rev|ref>       # bump to an explicit 40-hex rev, or a
  *                                         #   branch/tag name (resolved via ls-remote)
  *
@@ -40,7 +41,11 @@ const MANIFESTS = [
 ];
 const CORE_CHECKOUT = join(REPO_ROOT, '.core');
 
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+// `--pins-only` moves the pins and the lockfile and nothing else. The canary uses it: it runs
+// the app steps itself, as checks, and they must not have rewritten the generated files first.
+const pinsOnly = rawArgs.includes('--pins-only');
+const args = rawArgs.filter((a) => a !== '--pins-only');
 
 if (args.includes('--help') || args.includes('-h')) {
   console.log(
@@ -111,19 +116,21 @@ const appSteps = [
   'bun scripts/check-core-lock-alignment.ts --fix',
   'bun scripts/gen-sync-tauri-conf.ts',
 ];
-if (existsSync(join(CORE_CHECKOUT, '.git'))) {
-  console.log('Moving .core to the new pin ...');
-  await $`git -C ${CORE_CHECKOUT} fetch -q origin ${newRev}`;
-  await $`git -C ${CORE_CHECKOUT} checkout -q --detach ${newRev}`;
-  for (const step of appSteps) {
-    console.log(`+ ${step}`);
-    await $`bun ${step.split(' ').slice(1)}`.cwd(REPO_ROOT);
+if (!pinsOnly) {
+  if (existsSync(join(CORE_CHECKOUT, '.git'))) {
+    console.log('Moving .core to the new pin ...');
+    await $`git -C ${CORE_CHECKOUT} fetch -q origin ${newRev}`;
+    await $`git -C ${CORE_CHECKOUT} checkout -q --detach ${newRev}`;
+    for (const step of appSteps) {
+      console.log(`+ ${step}`);
+      await $`bun ${step.split(' ').slice(1)}`.cwd(REPO_ROOT);
+    }
+  } else {
+    console.log();
+    console.log('No core checkout at .core. To finish the app part of the bump, clone core there,');
+    console.log(`check out ${newRev}, and run:`);
+    for (const step of appSteps) console.log(`  ${step}`);
   }
-} else {
-  console.log();
-  console.log('No core checkout at .core. To finish the app part of the bump, clone core there,');
-  console.log(`check out ${newRev}, and run:`);
-  for (const step of appSteps) console.log(`  ${step}`);
 }
 
 console.log();
