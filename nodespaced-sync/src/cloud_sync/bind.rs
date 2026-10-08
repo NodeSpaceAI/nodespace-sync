@@ -26,6 +26,7 @@
 //! Whether anything is pushed after a successful bind is not decided here: the first
 //! sync needs the person's confirmation (`ConfirmFirstSync`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context};
@@ -198,8 +199,39 @@ pub(crate) fn is_pushable(id: &str, seed: Option<&str>) -> bool {
     is_migratable_id(id) && seed != Some(id)
 }
 
+/// Is `node` the root of a built-in item core seeds into every install? Core stamps
+/// each seeded schema, skill, play, query and native tool with a `_seed` object, and
+/// ships its schemas with `isCore: true`; nothing a person writes carries either.
+pub(crate) fn is_built_in_root(node: &Node) -> bool {
+    node.properties.get("_seed").is_some_and(Value::is_object)
+        || (node.node_type == "schema"
+            && node.properties.get("isCore").and_then(Value::as_bool) == Some(true))
+}
+
+/// The ids of core's built-in content in `all`: every seeded root plus everything
+/// filed beneath it (a seeded item's guidance text carries no marker of its own and
+/// is replaced whole whenever core's template changes). Every install seeds these
+/// identically, so they are not workspace content and never leave the device
+/// (ADR-037, core schemas and scaffolding are excluded from sync by policy).
+pub(crate) async fn built_in_node_ids(
+    ns: &NodeService,
+    all: &[Node],
+) -> anyhow::Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for root in all.iter().filter(|n| is_built_in_root(n)) {
+        ids.insert(root.id.clone());
+        let below = ns
+            .get_descendants(&root.id)
+            .await
+            .map_err(|e| anyhow!("read the content filed under built-in {}: {e}", root.id))?;
+        ids.extend(below.into_iter().map(|n| n.id));
+    }
+    Ok(ids)
+}
+
 /// How many nodes the first push would share with the workspace: exactly the set the
-/// push sweep would send, so the number the person confirms is the number pushed.
+/// push sweep would send (the person's own content, not core's built-in items), so
+/// the number the person confirms is the number pushed.
 pub(crate) async fn count_nodes_to_share(
     ns: &NodeService,
     sync_state: &Arc<Mutex<SyncStateManager>>,
@@ -208,11 +240,12 @@ pub(crate) async fn count_nodes_to_share(
         .query_nodes(NodeFilter::default())
         .await
         .map_err(|e| anyhow!("read local nodes: {e}"))?;
+    let built_in = built_in_node_ids(ns, &all).await?;
     let st = sync_state.lock().await;
     let seed = st.local_seed_person_id().map(str::to_string);
     let local_versions = all
         .iter()
-        .filter(|n| is_pushable(&n.id, seed.as_deref()))
+        .filter(|n| is_pushable(&n.id, seed.as_deref()) && !built_in.contains(&n.id))
         .map(|n| (n.id.clone(), n.version.max(0) as u64))
         .collect();
     Ok(st.find_unsynced_nodes(&local_versions).len() as u64)
@@ -621,6 +654,132 @@ mod tests {
             count_nodes_to_share(&ns, &state).await.unwrap(),
             with_seed - 1
         );
+    }
+
+    /// A built-in item the way core seeds one: a root carrying `_seed`, with an
+    /// unmarked text child beneath it.
+    async fn seeded_item(ns: &Arc<NodeService>, node_type: &str) -> (String, String) {
+        let root = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: node_type.into(),
+                content: format!("built-in {node_type}"),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: json!({"_seed": {"key": "k", "config_version": "v"}}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let child = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "guidance".into(),
+                parent_id: Some(root.clone()),
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        (root, child)
+    }
+
+    async fn fresh_state(dir: &std::path::Path) -> Arc<Mutex<SyncStateManager>> {
+        Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("s.json")).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn a_built_in_root_carries_the_seed_marker_or_is_a_core_schema() {
+        let seeded = Node::new("skill".into(), "s".into(), json!({"_seed": {"key": "k"}}));
+        assert!(is_built_in_root(&seeded));
+        let core_schema = Node::new("schema".into(), "t".into(), json!({"isCore": true}));
+        assert!(is_built_in_root(&core_schema));
+        // Anything a person writes, a schema of their own included, is not.
+        assert!(!is_built_in_root(&Node::new(
+            "text".into(),
+            "t".into(),
+            json!({})
+        )));
+        let own_schema = Node::new("schema".into(), "t".into(), json!({"isCore": false}));
+        assert!(!is_built_in_root(&own_schema));
+        let not_an_object = Node::new("text".into(), "t".into(), json!({"_seed": "x"}));
+        assert!(!is_built_in_root(&not_an_object));
+    }
+
+    #[tokio::test]
+    async fn a_database_with_no_content_counts_only_the_person_and_never_core_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let state = fresh_state(dir.path()).await;
+        let all = ns.query_nodes(NodeFilter::default()).await.unwrap();
+        let schemas = all.iter().filter(|n| n.node_type == "schema").count();
+        assert!(schemas > 10, "core seeds its schemas: {schemas}");
+        // Only the seeded person remains: the settings node never leaves the device
+        // and the schemas are built in.
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn built_in_items_and_their_text_are_not_counted_but_every_user_type_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let state = fresh_state(dir.path()).await;
+        let base = count_nodes_to_share(&ns, &state).await.unwrap();
+
+        // Core's real seeded plays, and a seeded root with text beneath it.
+        nodespace_core::playbook::core_plays::seed_core_plays(&ns)
+            .await
+            .unwrap();
+        let (root, _child) = seeded_item(&ns, "text").await;
+        let all = ns.query_nodes(NodeFilter::default()).await.unwrap();
+        assert!(
+            all.iter().any(|n| n.node_type == "play"),
+            "core seeded its plays"
+        );
+        assert!(all.len() > 20, "seeded content is in the database");
+        assert_eq!(
+            count_nodes_to_share(&ns, &state).await.unwrap(),
+            base,
+            "built-in items and their text add nothing"
+        );
+
+        // The person's own nodes of several types all count, even filed beside a
+        // built-in item.
+        note(&ns, "a note").await;
+        for t in ["task", "collection"] {
+            ns.create_node(Node::new(t.into(), format!("own {t}"), json!({})))
+                .await
+                .unwrap();
+        }
+        ns.create_node(Node::new("person".into(), String::new(), json!({})))
+            .await
+            .unwrap();
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), base + 4);
+        assert!(ns.get_node(&root).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_member_seeded_person_and_a_readmission_are_counted_on_top_of_the_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let state = fresh_state(dir.path()).await;
+        seeded_item(&ns, "text").await;
+        let a = note(&ns, "a").await;
+        note(&ns, "b").await;
+        let seed = first_local_person(&ns).await.unwrap().unwrap().id;
+        state.lock().await.set_bind_record("Acme", Some(&seed));
+        // Member: the seeded person is out, so exactly the two notes remain.
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), 2);
+
+        // Readmission: the notes the device already synced are not counted again,
+        // and a built-in item is still not counted.
+        let version = ns.get_node(&a).await.unwrap().unwrap().version.max(0) as u64;
+        state.lock().await.mark_synced(&a, version);
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), 1);
     }
 
     #[tokio::test]

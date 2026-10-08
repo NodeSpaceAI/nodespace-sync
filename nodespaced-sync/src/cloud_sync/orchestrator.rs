@@ -1253,10 +1253,13 @@ impl PushSweepContext {
             .await
             .local_seed_person_id()
             .map(str::to_string);
+        // Core's built-in items (seeded schemas, skills, plays, queries, native tools
+        // and their text) are identical on every install and stay on the device.
+        let built_in = super::bind::built_in_node_ids(&self.node_service, &all).await?;
         let mut local_versions: HashMap<String, u64> = HashMap::new();
         let mut by_id: HashMap<String, nodespace_core::Node> = HashMap::new();
         for n in all {
-            if !super::bind::is_pushable(&n.id, seed.as_deref()) {
+            if !super::bind::is_pushable(&n.id, seed.as_deref()) || built_in.contains(&n.id) {
                 continue;
             }
             local_versions.insert(n.id.clone(), n.version.max(0) as u64);
@@ -2630,6 +2633,64 @@ mod tests {
                 .all(|(_, path, body)| !body.contains(&seed) && !path.contains(&seed)),
             "the seeded person is not sent: {requests:?}"
         );
+    }
+
+    /// Core's built-in items (a seeded root and the text beneath it) are identical on
+    /// every install and stay on the device; the person's own nodes are pushed.
+    #[tokio::test]
+    async fn push_sweep_never_sends_core_built_in_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, own) = local_node_with_edits(dir.path(), &[]).await;
+        let root = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "built-in root".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({"_seed": {"key": "k"}}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        let child = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "built-in guidance".into(),
+                parent_id: Some(root.clone()),
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(_, _, body)| body.contains(&own)),
+            "the person's own node is pushed: {requests:?}"
+        );
+        for built_in in [&root, &child] {
+            assert!(
+                requests
+                    .iter()
+                    .all(|(_, path, body)| !body.contains(built_in) && !path.contains(built_in)),
+                "built-in node {built_in} is not sent: {requests:?}"
+            );
+        }
     }
 
     /// Cloud body for a `23505` duplicate-PK on the atomic node insert.

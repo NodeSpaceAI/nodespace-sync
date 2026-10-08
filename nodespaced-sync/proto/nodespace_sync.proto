@@ -226,7 +226,10 @@ message ConflictNotification {
 }
 
 // What the first-sync confirmation shows: the workspace and how many nodes the
-// first push would share with it.
+// first push would share with it. `node_count` is the person's own content: core's
+// built-in items (seeded schemas, skills, plays, queries, native tools and the text
+// filed under them) are identical on every install, stay on the device and are not
+// counted.
 message FirstSyncPrompt {
   string workspace_name = 1;
   uint64 node_count = 2;
