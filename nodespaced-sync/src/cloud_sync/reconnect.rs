@@ -1061,8 +1061,17 @@ pub(super) async fn drop_journaled_subtree(
     ns: &Arc<NodeService>,
     root_id: &str,
     journaled: &nodespace_sync::conflict_handling::Journaled,
+    root_at: Option<i64>,
+    bypass_gate: bool,
 ) -> JournaledDrop {
     let order = subtree_delete_order(ns, root_id).await;
+    // The root's own text is journaled by the caller at `root_at` (its snapshot
+    // version); without one, the version it has now is the baseline. An edit to the
+    // root after that, while the descendants are being deleted, is not on disk.
+    let root_baseline = match root_at {
+        Some(v) => Some(v),
+        None => ns.get_node(root_id).await.ok().flatten().map(|n| n.version),
+    };
     let mut dropped = 0usize;
     for id in order.iter().rev() {
         #[cfg(test)]
@@ -1077,6 +1086,10 @@ pub(super) async fn drop_journaled_subtree(
                 return JournaledDrop::Failed;
             }
         };
+        if id == root_id && root_baseline.is_some_and(|at| existing.version > at) {
+            warn!(node_id = %id, "conflict drop: the root changed after it was journaled — keeping it");
+            return JournaledDrop::Held;
+        }
         if id != root_id
             && super::apply::has_user_data(&existing.content, &existing.properties)
             && journaled.get(id) != Some(&existing.version)
@@ -1096,9 +1109,12 @@ pub(super) async fn drop_journaled_subtree(
             }
         }
         let version = existing.version;
-        if let Err(e) =
+        let deleted = if bypass_gate {
             SyncSubtreeAccessGate::bypass_for_reconcile_wipe(|| ns.delete_node(id, version)).await
-        {
+        } else {
+            ns.delete_node(id, version).await
+        };
+        if let Err(e) = deleted {
             warn!(node_id = %id, error = %e, "conflict drop: delete failed — keeping the rest");
             return JournaledDrop::Failed;
         }

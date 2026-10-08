@@ -254,10 +254,7 @@ pub(super) async fn collect_subtree(
     Ok(out)
 }
 
-/// The most enumerate-and-journal passes [`journal_subtree_until_stable`] makes
-/// before giving up. A subtree still changing after this many passes is being typed
-/// into continuously; keeping it is safe and the next replay retries.
-const MAX_JOURNAL_PASSES: usize = 8;
+use nodespace_sync::conflict_handling::{Journaled, MAX_JOURNAL_PASSES};
 
 #[cfg(test)]
 type PassHook = Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -280,13 +277,14 @@ tokio::task_local! {
 /// when it was journaled at its CURRENT version, so an edit re-journals it. The
 /// final, empty pass is the verification: it is the last read before the delete.
 ///
-/// `false` (keep the whole subtree) when a level cannot be read, an append fails, or
+/// The journaled set (id -> version) on success, which the delete must then honour;
+/// `None` (keep the whole subtree) when a level cannot be read, an append fails, or
 /// the subtree is still changing after [`MAX_JOURNAL_PASSES`] passes.
 async fn journal_subtree_until_stable(
     ns: &Arc<NodeService>,
     root_id: &str,
     cause: ConflictCause,
-) -> bool {
+) -> Option<Journaled> {
     journal_subtree_until_stable_with(
         root_id,
         cause,
@@ -301,18 +299,18 @@ async fn journal_subtree_until_stable_with<E, F>(
     cause: ConflictCause,
     mut enumerate: E,
     mut record: impl FnMut(SupersededEdit) -> bool,
-) -> bool
+) -> Option<Journaled>
 where
     E: FnMut() -> F,
     F: Future<Output = Result<Vec<nodespace_core::Node>, NodeServiceError>>,
 {
-    let mut journaled: HashMap<String, i64> = HashMap::new();
+    let mut journaled = Journaled::new();
     for pass in 1..=MAX_JOURNAL_PASSES {
         let descendants = match enumerate().await {
             Ok(d) => d,
             Err(e) => {
                 warn!(node_id = %root_id, error = %e, "apply: cannot enumerate the subtree to journal — keeping it");
-                return false;
+                return None;
             }
         };
         let mut found_new = false;
@@ -329,13 +327,13 @@ where
                 Some(d.modified_at),
             );
             if !record(edit) {
-                return false;
+                return None;
             }
             journaled.insert(d.id.clone(), d.version);
             found_new = true;
         }
         if !found_new {
-            return true;
+            return Some(journaled);
         }
         #[cfg(test)]
         if let Ok(hook) = AFTER_JOURNAL_PASS.try_with(Arc::clone) {
@@ -345,7 +343,7 @@ where
         let _ = pass;
     }
     warn!(node_id = %root_id, "apply: the subtree kept changing while it was journaled — keeping it");
-    false
+    None
 }
 
 /// The journal record for a local node that is about to be overwritten or deleted by
@@ -629,22 +627,37 @@ pub async fn apply_change(
                     // The tombstone cascades over the local subtree, including children
                     // the cloud never tombstoned: journal the node AND each descendant
                     // that carries data before anything is deleted.
-                    if (has_user_data(&existing.content, &existing.properties)
+                    let journaled = if has_user_data(&existing.content, &existing.properties)
                         && !record_superseded_edit(superseded_local_edit(
                             &existing,
                             ConflictCause::DeleteWins,
                             node.version,
                             node.modified_at,
-                        )))
-                        || !journal_subtree_until_stable(ns, &node.id, ConflictCause::DeleteWins)
-                            .await
-                    {
+                        )) {
+                        None
+                    } else {
+                        journal_subtree_until_stable(ns, &node.id, ConflictCause::DeleteWins).await
+                    };
+                    let Some(journaled) = journaled else {
                         // Not journaled: keep the node, retry on the next replay.
                         error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
                         return Err(());
-                    }
-                    if let Err(e) = ns.delete_node(&node.id, existing.version).await {
-                        error!(node_id = %node.id, error = %e, "apply: tombstone delete failed");
+                    };
+                    // Delete node by node, re-checking each against the journal right
+                    // before it goes: a cascade would also remove a descendant edited
+                    // after the last verification (the access-gate round trip alone
+                    // can take seconds).
+                    if super::reconnect::drop_journaled_subtree(
+                        ns,
+                        &node.id,
+                        &journaled,
+                        Some(existing.version),
+                        false,
+                    )
+                    .await
+                        != super::reconnect::JournaledDrop::Dropped
+                    {
+                        error!(node_id = %node.id, "apply: tombstone not applied — the subtree changed or a delete failed; retried on the next replay");
                         return Err(());
                     }
                 }
@@ -1487,7 +1500,10 @@ async fn apply_node_upsert_inner(
             // cloud edit land at the same version, the old `>=` gate skipped forever
             // and B stayed stranded on its losing content. A locally-NEWER edit on a
             // tie is still skipped here so the push-side LWW can defend/rebase it.
-            if force && !is_virtual_date && at_version.is_some_and(|at| existing.version > at) {
+            if force
+                && !(is_virtual_date && at_version == Some(0))
+                && at_version.is_some_and(|at| existing.version > at)
+            {
                 debug!(node_id = %id, local = existing.version, snapshot = ?at_version, "forced apply: the local row moved past the journaled snapshot — leaving it");
                 return Ok(UpsertApplied::LocalRetained);
             }
@@ -2144,15 +2160,20 @@ pub async fn apply_node_upserts_batched(
     let mut halted = false;
     for (id, version, snap) in deletes {
         let root_unjournaled = snap.is_some_and(|edit| !record_superseded_edit(edit));
-        if root_unjournaled
-            || !journal_subtree_until_stable(ns, &id, ConflictCause::DeleteWins).await
-        {
+        let journaled = if root_unjournaled {
+            None
+        } else {
+            journal_subtree_until_stable(ns, &id, ConflictCause::DeleteWins).await
+        };
+        let Some(journaled) = journaled else {
             error!(node_id = %id, "batched apply: tombstone not applied — the superseded edit could not be journaled");
             halted = true;
             break;
-        }
-        if let Err(e) = ns.delete_node(&id, version).await {
-            error!(node_id = %id, error = %e, "batched apply: tombstone delete failed");
+        };
+        if super::reconnect::drop_journaled_subtree(ns, &id, &journaled, Some(version), false).await
+            != super::reconnect::JournaledDrop::Dropped
+        {
+            error!(node_id = %id, "batched apply: tombstone not applied — the subtree changed or a delete failed");
             halted = true;
             break;
         }
@@ -5493,6 +5514,64 @@ mod tests {
         }
     }
 
+    /// A descendant EDITED after the final journaling pass and before its own delete
+    /// (the access-gate round trip of a cascade, say) is kept: the tombstone is not
+    /// applied (the cursor holds) and the new text survives. Per-row and batched.
+    #[tokio::test]
+    async fn a_descendant_edit_after_the_final_pass_is_not_deleted() {
+        for batched in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, child, _g) = tree(&ns).await;
+            let v = ns.get_node(&child).await.unwrap().unwrap().version;
+            let (ns2, child2) = (ns.clone(), child.clone());
+            type NodeHook =
+                Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+            let hook: NodeHook = Arc::new(move |id| {
+                let (ns, child) = (ns2.clone(), child2.clone());
+                Box::pin(async move {
+                    if id == child {
+                        ns.update_node(
+                            &child,
+                            v,
+                            NodeUpdate {
+                                content: Some("typed after the final pass".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                })
+            });
+            let failed = super::super::reconnect::BEFORE_NODE_DELETE
+                .scope(hook, async {
+                    with_task_journal(journal.clone(), async {
+                        if batched {
+                            apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(&root, 4, 10)])
+                                .await
+                                .halted
+                        } else {
+                            apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                                .await
+                                .is_err()
+                        }
+                    })
+                    .await
+                })
+                .await;
+            assert!(failed, "batched={batched}: the tombstone is held back");
+            assert_eq!(
+                ns.get_node(&child).await.unwrap().unwrap().content,
+                "typed after the final pass",
+                "batched={batched}"
+            );
+            assert!(ns.get_node(&root).await.unwrap().is_some());
+        }
+    }
+
     fn data_node(id: &str, version: i64) -> nodespace_core::Node {
         let mut n = Node::new_with_id(
             id.into(),
@@ -5523,7 +5602,7 @@ mod tests {
             },
         )
         .await;
-        assert!(!ok, "fail closed: keep the subtree");
+        assert!(ok.is_none(), "fail closed: keep the subtree");
         assert_eq!(recorded, 0);
     }
 
@@ -5537,7 +5616,7 @@ mod tests {
             |_| false,
         )
         .await;
-        assert!(!ok);
+        assert!(ok.is_none());
     }
 
     /// An unchanged subtree is journaled once and verified by an empty second pass.
@@ -5558,7 +5637,7 @@ mod tests {
             },
         )
         .await;
-        assert!(ok);
+        assert!(ok.is_some());
         assert_eq!(recorded, vec!["a", "b"]);
         assert_eq!(passes, 2, "one journaling pass, one verifying pass");
     }
@@ -5580,7 +5659,7 @@ mod tests {
             |_| true,
         )
         .await;
-        assert!(!ok);
+        assert!(ok.is_none());
         assert_eq!(passes, MAX_JOURNAL_PASSES);
     }
 

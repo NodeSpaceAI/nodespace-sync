@@ -42,8 +42,11 @@ impl DaemonLocalResolver {
             return false;
         };
         match self.ns.get_node(node_id).await {
-            // A virtual date row (content == id, never persisted) is "no row".
-            Ok(Some(n)) if n.version > at && !(n.node_type == "date" && n.content == n.id) => {
+            // Snapshot 0 means "absent": a virtual date row (content == id, never
+            // persisted) is no row then. Any other snapshot compares versions.
+            Ok(Some(n))
+                if n.version > at && !(at == 0 && n.node_type == "date" && n.content == n.id) =>
+            {
                 debug!(node_id, local = n.version, snapshot = at, "conflict resolve: the local node moved past the journaled snapshot — leaving it");
                 true
             }
@@ -195,7 +198,7 @@ impl LocalResolver for DaemonLocalResolver {
             // The same subtree drop a lost-access collection gets, bypassing the
             // access gate that would (correctly) refuse a peer's delete, but with the
             // journal re-checked against each node right before it goes.
-            match drop_journaled_subtree(&self.ns, node_id, journaled).await {
+            match drop_journaled_subtree(&self.ns, node_id, journaled, at_version, true).await {
                 JournaledDrop::Dropped => {
                     info!(node_id, "conflict resolved: the local node was dropped");
                     Ok(true)
@@ -937,5 +940,82 @@ mod tests {
             r.replace_with_cloud("2026-10-08", Some(0)).await.unwrap(),
             "the cloud row was applied over the virtual date row"
         );
+    }
+
+    /// The dropped ROOT edited while its descendants are being deleted: its new text
+    /// is not what the journal holds, so it is kept (the snapshot version guards it
+    /// for the whole drop, not just at entry).
+    #[tokio::test]
+    async fn a_root_edit_during_the_drop_is_not_deleted() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let v = ns.get_node(ID).await.unwrap().unwrap().version;
+        let ns2 = ns.clone();
+        let dropped = super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(
+                Arc::new(move |id: String| {
+                    let ns = ns2.clone();
+                    Box::pin(async move {
+                        if id == CHILD {
+                            ns.update_node(
+                                ID,
+                                v,
+                                nodespace_core::NodeUpdate {
+                                    content: Some("root, edited mid-drop".into()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    })
+                }),
+                async { r.drop_local(ID, Some(v), &journaled).await.unwrap() },
+            )
+            .await;
+
+        assert!(!dropped);
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "root, edited mid-drop"
+        );
+    }
+
+    /// The virtual-date exemption applies to snapshot 0 only: with any other
+    /// snapshot a date row that moved past it is left alone.
+    #[tokio::test]
+    async fn a_date_row_past_a_nonzero_snapshot_is_left_alone() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        let v = ns.get_node("2026-10-08").await.unwrap().unwrap().version;
+        // Snapshot 0 ("absent") exempts the not-yet-persisted date row.
+        assert!(!r.moved_past("2026-10-08", Some(0)).await);
+        // The person then writes the date page: a persisted row past snapshot v.
+        ns.create_node(Node::new_with_id(
+            "2026-10-08".into(),
+            "date".into(),
+            "2026-10-08".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let v = ns.get_node("2026-10-08").await.unwrap().unwrap().version;
+        ns.update_node(
+            "2026-10-08",
+            v,
+            nodespace_core::NodeUpdate {
+                properties: Some(serde_json::json!({"custom:note": "typed"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(r.moved_past("2026-10-08", Some(v)).await);
+        assert!(!r
+            .drop_local("2026-10-08", Some(v), &Journaled::new())
+            .await
+            .unwrap());
+        assert!(ns.get_node("2026-10-08").await.unwrap().is_some());
     }
 }
