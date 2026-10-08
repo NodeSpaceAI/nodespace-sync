@@ -136,6 +136,8 @@ pub struct MigrationConfig {
     /// Collection every migrated node is bound to (atomic node+`member_of`). Must
     /// already exist in cloud (provisioned/seeded before the migration).
     pub collection: String,
+    /// A local node that never leaves the device (a member's seeded person).
+    pub exclude_node: Option<String>,
 }
 
 /// Outcome of a migration run. Surfaces every class of dropped/skipped node so
@@ -231,7 +233,10 @@ impl MigrationPlan {
         let scanned = all.len();
         let nodes: Vec<_> = all
             .into_iter()
-            .filter(|n| is_migratable_id(&n.id))
+            .filter(|n| {
+                is_migratable_id(&n.id)
+                    && self.config.exclude_node.as_deref() != Some(n.id.as_str())
+            })
             .collect();
         let local_total = nodes.len();
         let non_migratable_skipped = scanned - local_total;
@@ -471,6 +476,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(32);
         let plan = MigrationPlan::new(
             MigrationConfig {
+                exclude_node: None,
                 collection: "c-test".into(),
             },
             tx,
@@ -746,6 +752,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(64);
         MigrationPlan::new(
             MigrationConfig {
+                exclude_node: None,
                 collection: LANDING.into(),
             },
             tx,

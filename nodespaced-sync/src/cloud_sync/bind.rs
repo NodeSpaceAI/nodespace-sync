@@ -366,13 +366,15 @@ pub(crate) async fn bind_workspace(
     let plan = plan(ctx, row, person_hint).await?;
     let uid = jwt_subject(jwt).ok_or_else(|| anyhow!("the session token carries no user id"))?;
 
-    // A database that was not bound to this workspace has not confirmed its first
-    // sync here, whatever an earlier binding recorded.
-    let already_here = matches!(
+    // Consent belongs to one account on one workspace: a database that was not
+    // bound to this workspace by this same account has not confirmed its first sync
+    // here, whatever an earlier binding recorded.
+    let bound_here = matches!(
         crate::sync_settings::get_bound_tenant(ctx.ns).await,
         Ok(Some((bound, _))) if bound == workspace
     );
-    if !already_here {
+    let same_account = ctx.sync_state.lock().await.bound_uid() == Some(uid.as_str());
+    if !(bound_here && same_account) {
         crate::sync_settings::set_sync_enabled(ctx.ns, false)
             .await
             .map_err(|e| anyhow!("reset sync consent: {e}"))?;

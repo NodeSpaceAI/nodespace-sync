@@ -38,15 +38,15 @@ use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
     BindTenantRequest, BindTenantResponse, ConfirmFirstSyncRequest, ConfirmFirstSyncResponse,
-    ConflictNotification, EnableSyncRequest, EnableSyncResponse, GetIdentityRequest,
-    GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest,
-    LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse, ListPeopleRequest,
-    ListPeopleResponse, ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
-    ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
-    PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
-    RemovePersonResponse, SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse,
-    SyncStatusEvent, TenantMember, TriggerSyncRequest, TriggerSyncResponse,
-    WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
+    ConflictNotification, GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest,
+    InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest,
+    ListMembersResponse, ListPeopleRequest, ListPeopleResponse, ListTenantMembersRequest,
+    ListTenantMembersResponse, ListWorkspacesRequest, ListWorkspacesResponse, Member,
+    MembershipAck, MigrationProgressEvent, MigrationRequest, PersonEntry,
+    RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
+    SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
+    TenantMember, TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest,
+    WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -258,30 +258,57 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 "not signed in — cannot migrate",
             ));
         };
-        // Consent gate: the migration is a whole-graph upload, so the same
-        // `sync_enabled` consent that gates the live push consumer and the sweep
-        // gates it too. Without this, any gRPC client could route a signed-in
-        // but not-yet-consented database's entire graph into the shared tenant —
-        // and strand it there, since the gated live path then withholds every
-        // subsequent edit/delete of the uploaded rows.
-        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+        // The migration is a whole-graph upload, so it runs only on the ACTIVE database
+        // once that database is bound to a workspace and its first sync is confirmed,
+        // against that database and that workspace, and never sends a member's
+        // seeded person.
+        let db_id = self.active_or_default_db_id().await;
+        let node_service = self
+            .manager
+            .resolve_database_id(Some(db_id.as_str()))
             .await
-            .map_err(|e| Status::internal(format!("read sync_enabled: {e}")))?
+            .map_err(|e| Status::not_found(format!("unknown database {db_id}: {e:#}")))?;
+        let node_service = self
+            .manager
+            .get_or_open(&node_service)
+            .await
+            .map_err(|e| Status::internal(format!("open database {db_id}: {e:#}")))?
+            .node_service_grpc
+            .node_service();
+        let Some((schema, _)) = crate::sync_settings::get_bound_tenant(&node_service)
+            .await
+            .map_err(|e| Status::internal(format!("read binding: {e}")))?
+        else {
+            return Err(Status::failed_precondition(
+                "this database is not bound to a workspace — cannot migrate",
+            ));
+        };
+        if self.first_sync.is_pending().await
+            || !crate::sync_settings::get_sync_enabled(&node_service)
+                .await
+                .unwrap_or(false)
         {
             return Err(Status::failed_precondition(
-                "sync is disabled for this database — consent (EnableSync) is required before migrating",
+                "the first sync is not confirmed — confirm it before migrating",
             ));
         }
+        let exclude_node = self
+            .sync_state_for(&db_id)
+            .await
+            .map_err(|e| Status::internal(format!("sync state: {e:#}")))?
+            .lock()
+            .await
+            .local_seed_person_id()
+            .map(str::to_string);
         let jwt = token.access_token;
         let writer = PostgrestWriter::new(
             PostgrestConfig::new(
                 self.config.base_url.clone(),
                 self.config.anon_key.clone(),
-                self.config.schema.clone(),
+                schema,
             ),
             Arc::new(EchoGuard::new()),
         );
-        let node_service = self.node_service.clone();
         // Per-RPC child of the daemon-shutdown token, NOT the daemon token itself.
         // A daemon shutdown still cancels it (parent → child), but it can also be
         // cancelled on its own — which is what lets a client disconnect stop this
@@ -293,7 +320,13 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let plan_cancel = cancel.clone();
 
         let (tx, rx) = mpsc::channel::<MigrationEvent>(32);
-        let plan = MigrationPlan::new(MigrationConfig { collection }, tx);
+        let plan = MigrationPlan::new(
+            MigrationConfig {
+                collection,
+                exclude_node,
+            },
+            tx,
+        );
         // Cloned so the spawned task below owns a handle independent of `self`'s
         // borrow, which ends when this RPC method returns (the migration itself
         // keeps running in the background).
@@ -312,7 +345,7 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                     // leaving a permanent duplicate. Migration also never touches
                     // `SyncStateManager`, so every migrated id reads as "never
                     // synced" here — kicking the same connect-heal push sweep
-                    // `EnableSync` uses (a no-op if no orchestrator session is
+                    // the sweep kick uses (a no-op if no orchestrator session is
                     // live) runs it with `retire_stale_parents: true` for the
                     // migrated nodes' parents, closing that gap instead of
                     // waiting for an unrelated future trigger.
@@ -768,41 +801,6 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         Ok(Response::new(SignOutResponse {}))
     }
 
-    async fn enable_sync(
-        &self,
-        _req: Request<EnableSyncRequest>,
-    ) -> Result<Response<EnableSyncResponse>, Status> {
-        // A first sync that is waiting for its confirmation is confirmed through
-        // ConfirmFirstSync only: this must not bypass the prompt.
-        if self.first_sync.is_pending().await {
-            return Err(Status::failed_precondition(
-                "a first sync is waiting for confirmation; use ConfirmFirstSync",
-            ));
-        }
-        // Opt-in to cloud sync for the active database: flip the DatabaseSettingsNode
-        // `sync_enabled` flag to true — the writer the Sync UI's consent variant
-        // needs. The first-sync consent modal calls this once the user opts in, after
-        // they have already signed in. Targets the ACTIVE database (ADR-053), so
-        // enabling sync after a switch opts the switched database in, not the boot
-        // one. Idempotent.
-        let active = self
-            .active_node_service()
-            .await
-            .map_err(|e| Status::internal(format!("resolve active database: {e}")))?;
-        crate::sync_settings::set_sync_enabled(&active, true)
-            .await
-            .map_err(|e| Status::internal(format!("set sync_enabled: {e}")))?;
-        // Kick the push sweep: because sign-in now precedes consent, the connection
-        // is already live and its connect-time heal ran while sync was still
-        // disabled (a no-op). Signal the orchestrator to sweep now so the existing
-        // local graph uploads immediately instead of waiting for the next local
-        // node-create or reconnect. Dropped harmlessly if no orchestrator is live
-        // (signed out) — the next sign-in's connect-time heal covers it.
-        self.enable_sync_tx.send_modify(|g| *g = g.wrapping_add(1));
-        info!("EnableSync: sync_enabled=true for the active database");
-        Ok(Response::new(EnableSyncResponse {}))
-    }
-
     async fn activate_database(
         &self,
         req: Request<ActivateDatabaseRequest>,
@@ -893,9 +891,18 @@ impl CloudSyncSvc {
             anon_key: &self.config.anon_key,
         };
         let hint = (!person_node_id.is_empty()).then_some(person_node_id.as_str());
-        let result = bind_workspace(&ctx, &token.access_token, &tenant_schema, hint)
-            .await
-            .map_err(|e| Status::failed_precondition(format!("bind {tenant_schema}: {e:#}")))?;
+        let result = match bind_workspace(&ctx, &token.access_token, &tenant_schema, hint).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.first_sync.clear().await;
+                self.session_registrar()
+                    .begin_local_only(db_id.clone())
+                    .await;
+                return Err(Status::failed_precondition(format!(
+                    "bind {tenant_schema}: {e:#}"
+                )));
+            }
+        };
         match result {
             BindResult::Failed { outcome, text } => {
                 self.first_sync.clear().await;
@@ -1132,6 +1139,7 @@ impl SigninTask {
                 return Err(refuse(&self.status_tx, text.to_string()));
             }
             Err(e) => {
+                self.stop_session_after_failed_bind().await;
                 return Err(refuse(
                     &self.status_tx,
                     format!("Could not bind workspace {workspace}: {e:#}"),
@@ -1681,7 +1689,6 @@ mod tests {
             "WatchConflicts",
             "TriggerSync",
             "SignOut",
-            "EnableSync",
             "ActivateDatabase",
             "BindTenant",
             "SetMember",
@@ -3280,61 +3287,6 @@ mod tests {
         );
     }
 
-    /// The first-sync consent modal calls EnableSync before it starts OAuth; the daemon
-    /// flips the active database's `sync_enabled` flag so the Sync UI's enable-prompt
-    /// variant can advance. Verifies the RPC writes that flag and is idempotent.
-    #[tokio::test]
-    async fn enable_sync_opts_the_active_database_into_cloud_sync() {
-        use nodespace_core::SqliteStore;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-
-        // Fresh install: sync is off until the user opts in.
-        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
-
-        let (manager, default_id) = test_manager(dir.path()).await;
-        let sync_state = SyncStateManager::load(dir.path().join("state.json")).unwrap();
-        let ledger = PersistedTenantLedger::load(dir.path().join("tenants.json"));
-        let svc = CloudSyncSvc::new(
-            make_test_config(),
-            ns.clone(),
-            manager,
-            default_id,
-            super::super::LocalState {
-                sync_state: Arc::new(Mutex::new(sync_state)),
-                tenant_ledger: Arc::new(Mutex::new(ledger)),
-                state_root: dir.path().to_path_buf(),
-            },
-            CancellationToken::new(),
-        );
-
-        svc.enable_sync(Request::new(EnableSyncRequest {}))
-            .await
-            .unwrap();
-        assert!(
-            crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
-            "EnableSync persists the opt-in the Sync UI gates on"
-        );
-
-        // Idempotent: a second call is a no-op that leaves sync enabled.
-        svc.enable_sync(Request::new(EnableSyncRequest {}))
-            .await
-            .unwrap();
-        assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
-    }
-
     /// Stand-in cloud that accepts every write and reports every node already
     /// present, generically enough for a real `MigrationPlan::run` pass over
     /// `make_test_svc`'s default scaffolding graph to reach `Done` — so
@@ -3415,7 +3367,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// A completed migration kicks the same connect-heal push sweep `EnableSync`
+    /// A completed migration kicks the same connect-heal push sweep the sweep kick
     /// uses (`enable_sync_tx`) — closing the gap an interrupted-then-resumed
     /// migration can leave: `MigrationPlan::run` always pushes has_child edges
     /// with `retire_stale_parents: false` (a first-ever migration into a fresh
@@ -3430,9 +3382,7 @@ mod tests {
     async fn migration_success_kicks_the_push_sweep() {
         let (mut svc, _dir) = make_test_svc().await;
         svc.config.base_url = spawn_success_cloud().await;
-        crate::sync_settings::set_sync_enabled(&svc.node_service, true)
-            .await
-            .unwrap();
+        bind_and_confirm_default(&svc, "tenant_demo").await;
         svc.token_store
             .set(TokenEntry {
                 access_token: "jwt".into(),
@@ -3475,6 +3425,108 @@ mod tests {
              edge left by a retried migration racing a local move gets the same \
              retire_stale_parents backstop as the rest of the app"
         );
+    }
+
+    /// The default database bound to `schema` with its first sync confirmed, without
+    /// any session: the state a migration is allowed to run in.
+    async fn bind_and_confirm_default(svc: &CloudSyncSvc, schema: &str) -> Arc<NodeService> {
+        let ns =
+            super::super::write_tenant_binding(&svc.manager, &svc.default_db_id, schema, "", false)
+                .await
+                .unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        ns
+    }
+
+    fn migration_request() -> Request<MigrationRequest> {
+        Request::new(MigrationRequest {
+            collection: "c0000000-0000-0000-0000-000000000001".into(),
+        })
+    }
+
+    /// A whole-graph upload needs a bound database whose first sync is confirmed.
+    #[tokio::test]
+    async fn migration_is_refused_until_the_database_is_bound_and_confirmed() {
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        // Unbound.
+        let err = svc
+            .initiate_migration(migration_request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("not bound"), "{err}");
+
+        // Bound but never confirmed (and no prompt parked).
+        let ns = super::super::write_tenant_binding(
+            &svc.manager,
+            &svc.default_db_id,
+            "tenant_acme",
+            "",
+            false,
+        )
+        .await
+        .unwrap();
+        let err = svc
+            .initiate_migration(migration_request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("not confirmed"), "{err}");
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+
+        // Bound through the RPC: the prompt is parked, the migration is refused.
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        let err = svc
+            .initiate_migration(migration_request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        svc.deactivate_locked().await;
+    }
+
+    /// The migration uploads the BOUND database to the BOUND workspace and never the
+    /// member's seeded person.
+    #[tokio::test]
+    async fn migration_uploads_to_the_bound_workspace_and_never_the_seeded_person() {
+        let (svc, _dir, pg) = rpc_svc(&[], "{}").await;
+        pg.rpc("insert_node_with_member_of", "201 Created", "");
+        let ns = bind_and_confirm_default(&svc, "tenant_bound").await;
+        write_local_note(&ns, "ordinary").await;
+        let seed = super::super::bind::first_local_person(&ns)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        svc.sync_state
+            .lock()
+            .await
+            .set_bind_record("W", Some(&seed));
+
+        let mut stream = svc
+            .initiate_migration(migration_request())
+            .await
+            .unwrap()
+            .into_inner();
+        while stream.next().await.is_some() {}
+
+        let inserts = pg.rpc_calls("insert_node_with_member_of");
+        assert!(!inserts.is_empty(), "the migration pushed nodes");
+        for r in &inserts {
+            assert_eq!(r.header("content-profile"), Some("tenant_bound"));
+            assert!(!r.body.contains(&seed), "the seeded person is not uploaded");
+        }
+        assert!(inserts.iter().any(|r| r.body.contains("ordinary")));
     }
 
     /// ActivateDatabase with an empty id deactivates: no session started, no
@@ -5182,26 +5234,6 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
-    /// EnableSync cannot be used to skip a waiting confirmation.
-    #[tokio::test]
-    async fn enable_sync_is_refused_while_a_first_sync_waits() {
-        let (svc, _dir, _pg) = rpc_svc(
-            &[entry_row("tenant_acme", "Acme", "person-a")],
-            MEMBER_BOUND,
-        )
-        .await;
-        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
-            .await
-            .unwrap();
-        let err = CloudSyncServiceGrpc::enable_sync(&svc, Request::new(EnableSyncRequest {}))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        let ns = registry_ns(&svc, &svc.default_db_id).await;
-        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
-        svc.deactivate_locked().await;
-    }
-
     /// A refused re-bind ends the live session on that database too.
     #[tokio::test]
     async fn a_refused_rebind_ends_the_live_session() {
@@ -5234,6 +5266,188 @@ mod tests {
             .await
             .unwrap_err();
         assert!(pg.rpc_calls("bind_identity").is_empty());
+    }
+
+    /// A failed call on a re-bind leaves nothing parked or running, and a stale
+    /// confirmation cannot be used afterwards.
+    #[tokio::test]
+    async fn a_failed_rebind_call_clears_the_parked_launch_and_confirm_is_refused() {
+        let (svc, _dir, pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        assert!(svc.first_sync.is_pending().await);
+        pg.rpc("bind_identity", "500 Internal Server Error", "{}");
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap_err();
+        assert!(!svc.first_sync.is_pending().await);
+        assert!(svc
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .is_none_or(|a| a.cancel.is_none()));
+        let err = CloudSyncServiceGrpc::confirm_first_sync(
+            &svc,
+            Request::new(ConfirmFirstSyncRequest {}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+    }
+
+    /// A consent flag left on an unbound database does not skip the prompt.
+    #[tokio::test]
+    async fn a_stale_consent_on_an_unbound_database_does_not_skip_the_prompt() {
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        assert!(svc.first_sync.is_pending().await);
+        svc.deactivate_locked().await;
+    }
+
+    /// Consent is per account: another account (or an unrecorded one) on the same
+    /// workspace is asked again.
+    #[tokio::test]
+    async fn another_account_on_the_same_workspace_is_asked_again() {
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
+            .await
+            .unwrap();
+        assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+
+        // The same account again keeps its consent.
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+
+        // A different account.
+        svc.token_store
+            .set(TokenEntry {
+                access_token: crate::auth::fake_worker::jwt("uid-2", "bob@example.test"),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        assert!(svc.first_sync.is_pending().await);
+        svc.deactivate_locked().await;
+
+        // No recorded account at all.
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        svc.sync_state.lock().await.clear_bound_person_id();
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        svc.deactivate_locked().await;
+    }
+
+    /// A confirmation cannot start a session that was cancelled, or one whose
+    /// database is no longer bound to the parked workspace; sign-out drops it.
+    #[tokio::test]
+    async fn confirm_refuses_a_cancelled_session_an_unbound_database_and_after_sign_out() {
+        // Cancelled session.
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        svc.session_registrar()
+            .begin_local_only(svc.default_db_id.clone())
+            .await;
+        assert_eq!(
+            CloudSyncServiceGrpc::confirm_first_sync(
+                &svc,
+                Request::new(ConfirmFirstSyncRequest {})
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+
+        // Database unbound behind the gate's back.
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        super::super::write_tenant_binding(&svc.manager, &svc.default_db_id, "", "", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            CloudSyncServiceGrpc::confirm_first_sync(
+                &svc,
+                Request::new(ConfirmFirstSyncRequest {})
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+        svc.deactivate_locked().await;
+
+        // Sign-out.
+        let (svc, _dir, _pg) = rpc_svc(
+            &[entry_row("tenant_acme", "Acme", "person-a")],
+            MEMBER_BOUND,
+        )
+        .await;
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
+            .await
+            .unwrap();
+        svc.do_sign_out().await;
+        assert!(!svc.first_sync.is_pending().await);
+        assert_eq!(
+            CloudSyncServiceGrpc::confirm_first_sync(
+                &svc,
+                Request::new(ConfirmFirstSyncRequest {})
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
     }
 
     #[tokio::test]

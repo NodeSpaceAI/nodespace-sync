@@ -742,6 +742,12 @@ async fn run() -> Result<()> {
                     .await
                 {
                     Ok(()) => {
+                        // A seeded binding has confirmed nothing.
+                        if let Err(e) =
+                            crate::sync_settings::set_sync_enabled(&node_service, false).await
+                        {
+                            warn!(error = %e, "failed to reset sync consent for the seeded binding");
+                        }
                         info!(
                             schema = %args.schema(),
                             collection = %landing,

@@ -58,6 +58,14 @@ pub enum Started {
     AwaitingConfirmation,
 }
 
+/// An unreadable consent flag means NOT confirmed: the safe direction is to ask.
+fn flag_means_confirmed<E: std::fmt::Display>(flag: Result<bool, E>) -> bool {
+    flag.unwrap_or_else(|e| {
+        warn!(error = %e, "first sync: reading sync_enabled failed; asking for confirmation");
+        false
+    })
+}
+
 /// The parked launch of an unconfirmed first sync, shared by every path that
 /// would start a session (sign-in, database switch, daemon start).
 #[derive(Clone)]
@@ -78,12 +86,9 @@ impl FirstSyncGate {
     /// (`sync_enabled`); otherwise park it and ask. An unreadable flag counts as
     /// unconfirmed: the safe direction is to withhold.
     pub async fn start_or_await(&self, launch: Launch) -> Started {
-        let confirmed = crate::sync_settings::get_sync_enabled(&launch.node_service)
-            .await
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "first sync: reading sync_enabled failed; asking for confirmation");
-                false
-            });
+        let confirmed = flag_means_confirmed(
+            crate::sync_settings::get_sync_enabled(&launch.node_service).await,
+        );
         if confirmed {
             self.pending.lock().await.take();
             spawn_orchestrator(
@@ -139,7 +144,11 @@ impl FirstSyncGate {
         let Some(pending) = slot.take() else {
             return Err(ConfirmError::NothingPending);
         };
-        if pending.launch.child.is_cancelled() {
+        let still_bound = matches!(
+            crate::sync_settings::get_bound_tenant(&pending.launch.node_service).await,
+            Ok(Some((schema, _))) if schema == pending.launch.config.schema
+        );
+        if pending.launch.child.is_cancelled() || !still_bound {
             return Err(ConfirmError::SessionEnded);
         }
         if let Err(e) =
@@ -168,5 +177,17 @@ impl FirstSyncGate {
     /// Is a first sync waiting for confirmation?
     pub async fn is_pending(&self) -> bool {
         self.pending.lock().await.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_consent_flag_is_not_confirmed() {
+        assert!(flag_means_confirmed::<String>(Ok(true)));
+        assert!(!flag_means_confirmed::<String>(Ok(false)));
+        assert!(!flag_means_confirmed(Err("db closed".to_string())));
     }
 }

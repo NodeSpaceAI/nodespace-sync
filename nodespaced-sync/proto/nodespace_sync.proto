@@ -49,12 +49,6 @@ service CloudSyncService {
   // the orchestrator loop then reports AUTH_REQUIRED. Idempotent.
   rpc SignOut (SignOutRequest) returns (SignOutResponse);
 
-  // Opt-in to cloud sync for the active database. Flips the
-  // DatabaseSettingsNode `sync_enabled` flag to true (the writer the Sync
-  // UI's enable-prompt variant needs). Called by the first-sync consent modal
-  // before it starts the OAuth sign-in. Idempotent.
-  rpc EnableSync (EnableSyncRequest) returns (EnableSyncResponse);
-
   // Switch the cloud-sync session to follow a different local database
   // (ADR-053 single-active sync). Deactivates the currently-syncing database's
   // session and activates the target's: reads the target's bound tenant and —
@@ -245,9 +239,6 @@ message TriggerSyncResponse {}
 
 message SignOutRequest {}
 message SignOutResponse {}
-
-message EnableSyncRequest {}
-message EnableSyncResponse {}
 
 message ActivateDatabaseRequest {
   // Registry id of the database to make the active cloud-sync target. Empty =

@@ -21,8 +21,8 @@
 //! socket-level reconnect, and the full Supabase reconnect/cursor work is T9/T10.
 
 mod apply;
-mod conflicts;
 mod bind;
+mod conflicts;
 #[cfg(test)]
 mod fake_postgrest;
 mod first_sync;
@@ -194,7 +194,7 @@ pub struct CloudSyncSvc {
     /// lands between iterations can't leave a stray permit that would drop a
     /// later fresh session.
     signout_tx: watch::Sender<u64>,
-    /// Bumped by `EnableSync` after it flips `sync_enabled` → true, to kick the
+    /// Bumped when a migration completes, to kick the
     /// push sweep now that the connection is already live. Without it, enabling
     /// sync after sign-in (the consent-after-auth flow) flips the flag but leaves
     /// the pre-existing local graph unpushed until the next local create or

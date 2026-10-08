@@ -739,7 +739,10 @@ impl SyncStateManager {
     /// person this device must not push. Caller persists via `save`.
     pub fn set_bind_record(&mut self, workspace_name: &str, local_seed_person_id: Option<&str>) {
         self.state.workspace_name = Some(workspace_name.to_string());
-        self.state.local_seed_person_id = local_seed_person_id.map(str::to_string);
+        // The first recorded seed stays: a later bind must not swap in another person.
+        if self.state.local_seed_person_id.is_none() {
+            self.state.local_seed_person_id = local_seed_person_id.map(str::to_string);
+        }
     }
 
     /// Forget the bind record (and the bound person) after an unbind. Caller
@@ -1904,6 +1907,10 @@ mod tests {
         let mut reloaded = SyncStateManager::load(path.clone()).unwrap();
         assert_eq!(reloaded.bound_person_id(), Some("person-ws"));
         assert_eq!(reloaded.workspace_name(), Some("Acme Inc"));
+        assert_eq!(reloaded.local_seed_person_id(), Some("seed-person"));
+
+        // A later bind does not swap the recorded seed for another person.
+        reloaded.set_bind_record("Acme Inc", Some("another-person"));
         assert_eq!(reloaded.local_seed_person_id(), Some("seed-person"));
 
         reloaded.clear_bind_record();

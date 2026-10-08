@@ -83,6 +83,7 @@ async fn main() -> Result<()> {
     let plan = MigrationPlan::new(
         MigrationConfig {
             collection: collection.clone(),
+            exclude_node: None,
         },
         tx,
     );
