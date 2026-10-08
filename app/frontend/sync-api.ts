@@ -4,6 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SyncStatus, Workspace } from './account';
+import type { AddableRole, AddedPerson, Member, PersonEntry } from './people';
 
 const PLUGIN = 'plugin:nodespace-sync';
 /** The event the plugin's status subscription emits (`STATUS_EVENT` in the plugin). */
@@ -24,6 +25,17 @@ export const signOut = () => invoke<void>(`${PLUGIN}|sign_out`);
 export const signOutAndUnbind = () => invoke<void>(`${PLUGIN}|sign_out_and_unbind`);
 /** The person's workspaces from the daemon's discovery. */
 export const listWorkspaces = () => invoke<Workspace[]>(`${PLUGIN}|list_workspaces`);
+
+// The People commands (ADR-096 section 5). A refused call rejects with the daemon's message
+// alone: the database's own text, shown to the person as it is.
+/** The people list (owner and tenant admins; the database refuses anyone else). */
+export const listPeople = () => invoke<PersonEntry[]>(`${PLUGIN}|list_people`);
+/** The roster with person ids; any active member may read it. */
+export const listTenantMembers = () => invoke<Member[]>(`${PLUGIN}|list_tenant_members`);
+export const addPerson = (email: string, role: AddableRole) => invoke<AddedPerson>(`${PLUGIN}|add_person`, { email, role });
+export const removePerson = (email: string) => invoke<{ outcome: string; email: string }>(`${PLUGIN}|remove_person`, { email });
+/** Owner only (the database is the gate). Keyed by the person node id from the roster. */
+export const setPersonRole = (personId: string, role: AddableRole) => invoke<void>(`${PLUGIN}|set_person_role`, { personId, role });
 
 /** Calls `handler` with every status the daemon reports; resolves to the unsubscribe function. */
 export function onStatus(handler: (status: SyncStatus) => void): Promise<UnlistenFn> {

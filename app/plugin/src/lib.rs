@@ -6,8 +6,9 @@
 //! core's shared gRPC channel; the plugin never dials the daemon socket itself.
 //!
 //! The commands today are the status read, the status subscription, sign-in (the browser flow of
-//! ADR-096, started by the daemon), sign-out, and sign-out-and-unbind. People management and the
-//! workspace commands arrive with their own features.
+//! ADR-096, started by the daemon), sign-out, and sign-out-and-unbind, plus the People commands
+//! (`list_people`, `list_tenant_members`, `add_person`, `remove_person`, `set_person_role`; see
+//! `people.rs`). The workspace commands arrive with their own feature.
 //!
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
 //! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs
@@ -15,6 +16,7 @@
 
 mod commands;
 mod link;
+mod people;
 
 pub mod pb {
     //! The daemon's `nodespace.sync.v1` messages and `CloudSyncService`, generated from the
@@ -40,9 +42,16 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::sign_in,
             commands::sign_out,
             commands::sign_out_and_unbind,
+            people::list_people,
+            people::list_tenant_members,
+            people::add_person,
+            people::remove_person,
+            people::set_person_role,
         ])
         .build()
 }
 
+#[cfg(test)]
+mod people_tests;
 #[cfg(test)]
 mod tests;

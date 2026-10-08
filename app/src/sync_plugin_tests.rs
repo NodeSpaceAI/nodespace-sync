@@ -123,7 +123,12 @@ fn invoke(window: &WebviewWindow<MockRuntime>, command: &str) -> Result<serde_js
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         url: url.parse().expect("a valid URL"),
-        body: tauri::ipc::InvokeBody::default(),
+        // One body for every command: each reads the arguments it names and ignores the rest.
+        body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+            "email": "a@example.com",
+            "role": "member",
+            "personId": "p-1"
+        })),
         headers: Default::default(),
         invoke_key: INVOKE_KEY.to_string(),
     };
@@ -147,6 +152,11 @@ fn the_sync_commands_are_granted_to_the_main_window_only() {
         "sign_in",
         "sign_out",
         "sign_out_and_unbind",
+        "list_people",
+        "list_tenant_members",
+        "add_person",
+        "remove_person",
+        "set_person_role",
     ] {
         let name = format!("plugin:nodespace-sync|{command}");
         let reached = invoke(&main, &name).expect_err("no daemon link: the command's own error");

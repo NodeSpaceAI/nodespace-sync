@@ -1,9 +1,10 @@
 <!--
-  The Sync settings section: the account card under a heading. More of the Sync screens (people,
-  workspace states) are contributed separately and sit beside it.
+  The Sync settings section: the account card under a heading. The People section sits below it
+  (it renders for the owner and tenant admins only); the workspace-state screens are contributed separately.
 -->
 <script lang="ts">
   import AccountCard from './account-card.svelte';
+  import PeopleSection from './people-section.svelte';
 
   // A settings section is mounted with `{ navigate }` (core's SettingsSectionContribution
   // props). This section links nowhere, so it reads none of them; the declaration keeps its
@@ -17,4 +18,5 @@
     Your account and workspace for NodeSpace Sync. Your local database works without signing in.
   </p>
   <AccountCard />
+  <PeopleSection />
 </div>

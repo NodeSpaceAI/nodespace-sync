@@ -212,7 +212,8 @@ in short:
   `AppExtensions`: the daemon profile (binary `nodespaced`, the supported extension id `sync`, the
   service environment), the update source (the one Sync host) and the plugin. `app/plugin/`
   (`tauri-plugin-nodespace-sync`, `links` key) holds the Sync commands (`current_status`,
-  `subscribe_status`, `sign_in`, `sign_out`, `sign_out_and_unbind`), generated from the daemon's own proto file. The app crate grants
+  `subscribe_status`, `sign_in`, `sign_out`, `sign_out_and_unbind`, and the People commands `list_people`,
+  `list_tenant_members`, `add_person`, `remove_person`, `set_person_role` in `app/plugin/src/people.rs`), generated from the daemon's own proto file. The app crate grants
   them through its own capability file (`app/capabilities/sync-window.json`) and depends directly on
   every plugin crate a capability names; a test fails when one is missing.
 - **Frontend.** Core's frontend is built in the pinned core checkout `.core/` with
@@ -221,7 +222,11 @@ in short:
   It contributes the account card (sign-in, signed-in workspace, "Sign in again", bind failures,
   sign-out) to the Sync settings section and to core's `collaboration.entry` slot, and a
   first-launch prompt as an `app-shell-modal` chrome contribution. `app/frontend/account.ts`
-  holds the logic (daemon status to view) without Svelte or Tauri.
+  holds the logic (daemon status to view) without Svelte or Tauri. The People section
+  (`people-section.svelte`, logic in `people.ts`) sits below the card in the Sync settings section: it renders for the
+  owner and tenant admins only (the viewer's role is read from the roster by the signed-in address; an unknown role
+  shows nothing), lists people with a role-aware set of row controls, and shows every refusal as the database's own
+  text. The database enforces the rules; the section only hides controls.
 - **Config.** `app/tauri.conf.json` and `app/Info.sync.plist` are generated from core's config at the
   pin plus `app/tauri.overlay.json` (`bun run gen:tauri-conf`; it refuses a core checkout that is not at
   the pin). Identifier `com.nodespace.desktop`; the bundle's `NodeSpaceProduct` is `sync`. Core's
@@ -240,7 +245,7 @@ in short:
   pin (`bun run check:core-lock`, `--fix` aligns them).
 - **Local build.** `bun run build:app` makes an unsigned debug `.app`. It never launches anything.
 - **Not built here yet.** Signing and notarization (the installer pipeline), the embedding model, and
-  the Sync screens beyond the account card (people, the workspace states, the first-sync confirmation).
+  the Sync screens beyond the account card and the People section (the workspace states, the first-sync confirmation).
 
 ### Core Canary and Mirrored Workarounds
 

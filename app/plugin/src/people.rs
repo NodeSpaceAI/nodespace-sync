@@ -1,0 +1,194 @@
+//! The People commands (ADR-096 section 5): thin wrappers over the daemon's `ListPeople`,
+//! `AddPerson`, `RemovePerson`, `SetPersonRole` and `ListTenantMembers` calls.
+//!
+//! The plugin decides nothing about who may do what: the daemon forwards the caller's own
+//! session to the tenant functions and the database refuses a plain member, a tenant admin
+//! touching a tenant admin, and anyone but the owner changing a role. A refusal reaches the
+//! frontend as the daemon's message, unchanged (the database's own text, or the daemon's
+//! "Enter a valid email address." and "This person is already in the workspace."), so the
+//! frontend shows exactly what the database said.
+
+use std::future::Future;
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Manager, Runtime};
+
+use crate::link::DaemonLink;
+use crate::pb::cloud_sync_service_client::CloudSyncServiceClient;
+use crate::pb::{
+    AddPersonRequest, ListPeopleRequest, ListTenantMembersRequest, RemovePersonRequest,
+    SetPersonRoleRequest,
+};
+
+/// Bound on every People call.
+const PEOPLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+const NO_LINK: &str = "the Sync daemon is not connected yet";
+
+/// One entry of the workspace's people list: an address the owner or an admin added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Person {
+    pub email: String,
+    /// `owner`, `tenant_admin` or `member`.
+    pub role: String,
+    /// `active` or `removed`.
+    pub status: String,
+    /// Whether the person has signed in and bound the workspace.
+    pub claimed: bool,
+}
+
+/// One person of the workspace roster: the only place a person id is exposed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Member {
+    pub person_id: String,
+    /// The signed-in email; empty when the database does not know it.
+    pub email: String,
+    pub role: String,
+    pub status: String,
+}
+
+/// What `add_person` did: `added` or `reactivated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Added {
+    pub outcome: String,
+    pub email: String,
+    pub role: String,
+    pub person_node_id: String,
+}
+
+/// What `remove_person` did: `removed` or `already_removed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Removed {
+    pub outcome: String,
+    pub email: String,
+    pub person_node_id: String,
+}
+
+/// Runs one daemon call on the shared channel, bounded in time; a refusal is the daemon's
+/// message only (no "failed:" prefix, no gRPC code), which is what the person is shown.
+async fn call<R, T, F, Fut>(app: &AppHandle<R>, what: &str, f: F) -> Result<T, String>
+where
+    R: Runtime,
+    F: FnOnce(CloudSyncServiceClient<tonic::transport::Channel>) -> Fut,
+    Fut: Future<Output = Result<T, tonic::Status>>,
+{
+    let link = app
+        .try_state::<DaemonLink>()
+        .ok_or_else(|| NO_LINK.to_string())?;
+    let client = CloudSyncServiceClient::new(link.channel().await);
+    match tokio::time::timeout(PEOPLE_TIMEOUT, f(client)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(status)) => Err(refusal(&status)),
+        Err(_elapsed) => Err(format!("{what} timed out")),
+    }
+}
+
+/// The text shown for a refused call: the daemon's message, or the code's name when it sent none.
+pub(crate) fn refusal(status: &tonic::Status) -> String {
+    let message = status.message().trim();
+    if message.is_empty() {
+        format!("The request was refused ({:?}).", status.code())
+    } else {
+        message.to_string()
+    }
+}
+
+/// The workspace's people list (owner and tenant admins; the database refuses anyone else).
+/// It carries no person id and does not list the owner.
+#[tauri::command]
+pub async fn list_people<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Person>, String> {
+    let response = call(&app, "ListPeople", |mut c| async move {
+        c.list_people(ListPeopleRequest {}).await
+    })
+    .await?;
+    Ok(response
+        .into_inner()
+        .people
+        .into_iter()
+        .map(|p| Person {
+            email: p.email,
+            role: p.role,
+            status: p.status,
+            claimed: p.claimed,
+        })
+        .collect())
+}
+
+/// The workspace roster with person ids (any active member may read it; removed people are
+/// not in it). The People section reads the viewer's own role and the ids a role change needs
+/// from it.
+#[tauri::command]
+pub async fn list_tenant_members<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Member>, String> {
+    let response = call(&app, "ListTenantMembers", |mut c| async move {
+        c.list_tenant_members(ListTenantMembersRequest {}).await
+    })
+    .await?;
+    Ok(response
+        .into_inner()
+        .members
+        .into_iter()
+        .map(|m| Member {
+            person_id: m.person_id,
+            email: m.email,
+            role: m.role,
+            status: m.status,
+        })
+        .collect())
+}
+
+/// Adds a person by email with the role `member` or `tenant_admin` (the latter only for the
+/// owner). The database trims, lowercases and validates the address.
+#[tauri::command]
+pub async fn add_person<R: Runtime>(
+    app: AppHandle<R>,
+    email: String,
+    role: String,
+) -> Result<Added, String> {
+    let response = call(&app, "AddPerson", |mut c| async move {
+        c.add_person(AddPersonRequest { email, role }).await
+    })
+    .await?;
+    let r = response.into_inner();
+    Ok(Added {
+        outcome: r.outcome,
+        email: r.email,
+        role: r.role,
+        person_node_id: r.person_node_id,
+    })
+}
+
+/// Removes (deactivates) a person by email. Nothing is deleted in the cloud.
+#[tauri::command]
+pub async fn remove_person<R: Runtime>(
+    app: AppHandle<R>,
+    email: String,
+) -> Result<Removed, String> {
+    let response = call(&app, "RemovePerson", |mut c| async move {
+        c.remove_person(RemovePersonRequest { email }).await
+    })
+    .await?;
+    let r = response.into_inner();
+    Ok(Removed {
+        outcome: r.outcome,
+        email: r.email,
+        person_node_id: r.person_node_id,
+    })
+}
+
+/// Sets a bound person's role to `member` or `tenant_admin` (the owner only). The key is the
+/// person node id from the roster; a person who never signed in has none and the database
+/// answers "no tenant identity for that person".
+#[tauri::command]
+pub async fn set_person_role<R: Runtime>(
+    app: AppHandle<R>,
+    person_id: String,
+    role: String,
+) -> Result<(), String> {
+    call(&app, "SetPersonRole", |mut c| async move {
+        c.set_person_role(SetPersonRoleRequest { person_id, role })
+            .await
+    })
+    .await?;
+    Ok(())
+}
