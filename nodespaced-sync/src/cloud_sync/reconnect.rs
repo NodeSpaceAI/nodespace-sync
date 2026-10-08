@@ -858,6 +858,12 @@ pub async fn reconcile_membership(
                         skipped_deletes += 1;
                         continue;
                     }
+                    // Node content written outside the reconnect pages still races a
+                    // forced replace-with-cloud: one row at a time under the apply gate
+                    // (`SyncStateManager::apply_gate`), so a replace is never starved
+                    // for the length of the whole gained batch.
+                    let apply_gate = sync_state.lock().await.apply_gate();
+                    let _apply_step = apply_gate.lock().await;
                     if apply_change(ns, &pending_edges, &order_cache, change.clone())
                         .await
                         .is_err()

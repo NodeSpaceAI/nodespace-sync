@@ -394,12 +394,16 @@ where
 /// A tombstone cascade removes the journaled nodes one by one, so once it starts the
 /// journal holds their only copy until it completes: keep them through journal
 /// rotation. Taken BEFORE the first delete; [`release_tombstone`] lifts it.
-fn protect_held_tombstone(root_id: &str, journaled: &Journaled) {
-    if let Some(j) = current_journal() {
-        j.protect(
-            &format!("tombstone:{root_id}"),
-            journaled.keys().cloned().chain([root_id.to_string()]),
-        );
+/// `false` when the protection could not be made durable: nothing may be deleted.
+fn protect_held_tombstone(root_id: &str, journaled: &Journaled) -> bool {
+    match current_journal() {
+        Some(j) => j
+            .protect(
+                &format!("tombstone:{root_id}"),
+                journaled.keys().cloned().chain([root_id.to_string()]),
+            )
+            .is_ok(),
+        None => true,
     }
 }
 
@@ -768,7 +772,10 @@ pub async fn apply_change(
                         error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
                         return Err(());
                     };
-                    protect_held_tombstone(&node.id, &journaled);
+                    if !protect_held_tombstone(&node.id, &journaled) {
+                        error!(node_id = %node.id, "apply: tombstone not applied — the journal protection could not be persisted");
+                        return Err(());
+                    }
                     // Delete node by node, re-checking each against the journal right
                     // before it goes: a cascade would also remove a descendant edited
                     // after the last verification (the access-gate round trip alone
@@ -2379,7 +2386,11 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         };
-        protect_held_tombstone(&id, &journaled);
+        if !protect_held_tombstone(&id, &journaled) {
+            error!(node_id = %id, "batched apply: tombstone not applied — the journal protection could not be persisted");
+            halted = true;
+            break;
+        }
         if super::reconnect::drop_journaled_subtree(ns, &id, &journaled, Some(version), false).await
             != super::reconnect::JournaledDrop::Dropped
         {

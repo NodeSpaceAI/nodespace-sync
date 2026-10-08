@@ -183,19 +183,40 @@ pub fn notice_channel() -> broadcast::Sender<ConflictNotice> {
     broadcast::channel(NOTICE_CHANNEL_CAPACITY).0
 }
 
-/// Read the persisted protection set; absent or unreadable is empty (logged).
-fn load_protected(file: &Path) -> Vec<(String, HashSet<String>)> {
+#[derive(Serialize, Deserialize)]
+struct PersistedGroup {
+    group: String,
+    since: i64,
+    ids: Vec<String>,
+}
+
+type Protected = (Vec<(String, HashSet<String>)>, HashMap<String, i64>);
+
+/// Read the persisted protection set, dropping groups older than
+/// [`PROTECTION_MAX_AGE_SECS`] (nothing would ever release them). Absent or
+/// unreadable is empty (logged).
+fn load_protected(file: &Path, now: i64) -> Protected {
     let Ok(raw) = std::fs::read(file) else {
-        return Vec::new();
+        return Default::default();
     };
-    match serde_json::from_slice::<Vec<(String, Vec<String>)>>(&raw) {
-        Ok(groups) => groups
-            .into_iter()
-            .map(|(g, ids)| (g, ids.into_iter().collect()))
-            .collect(),
+    match serde_json::from_slice::<Vec<PersistedGroup>>(&raw) {
+        Ok(groups) => {
+            let mut protected = Vec::new();
+            let mut at = HashMap::new();
+            for g in groups {
+                if now - g.since > PROTECTION_MAX_AGE_SECS {
+                    warn!(group = %g.group, "conflict journal: dropping an expired protection (its operation never completed)");
+                    continue;
+                }
+                info!(group = %g.group, nodes = g.ids.len(), "conflict journal: restored a held operation's protection");
+                at.insert(g.group.clone(), g.since);
+                protected.push((g.group, g.ids.into_iter().collect()));
+            }
+            (protected, at)
+        }
         Err(e) => {
             warn!(error = %e, file = %file.display(), "conflict journal: the protected set is unreadable — starting without it");
-            Vec::new()
+            Default::default()
         }
     }
 }
@@ -237,6 +258,9 @@ pub struct ConflictJournal {
     dropped: AtomicU64,
 }
 
+/// A persisted protection older than this is dropped on load: the operation it
+/// belonged to was abandoned (node gone, workspace left), and nothing releases it.
+const PROTECTION_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 /// Most node ids the open-operation protection holds. Past it the oldest group is
 /// released: the journal stays bounded even if operations never complete.
 const MAX_PROTECTED_IDS: usize = 10_000;
@@ -252,6 +276,9 @@ struct Book {
     /// Open held operations: group key -> node ids whose records must survive
     /// rotation. Insertion order is kept for eviction.
     protected: Vec<(String, HashSet<String>)>,
+    /// When each group was first protected (unix seconds), persisted so a group that
+    /// is never released expires instead of pinning records forever.
+    protected_at: HashMap<String, i64>,
 }
 
 impl Book {
@@ -299,8 +326,11 @@ impl ConflictJournal {
     pub fn at(path: PathBuf, max_bytes: u64, notices: broadcast::Sender<ConflictNotice>) -> Self {
         // A held operation's protection survives a daemon restart: its journaled
         // nodes may already be deleted, so the journal holds their only copy.
+        let (protected, protected_at) =
+            load_protected(&Self::protected_file(&path), Utc::now().timestamp());
         let book = Book {
-            protected: load_protected(&Self::protected_file(&path)),
+            protected,
+            protected_at,
             ..Book::default()
         };
         Self {
@@ -320,34 +350,36 @@ impl ConflictJournal {
         PathBuf::from(s)
     }
 
-    /// Write the protection set (atomic replace, flushed). Best effort: a failure is
-    /// logged and the in-memory protection still applies for this process.
-    fn persist_protected(&self, book: &Book) {
+    /// Write the protection set (atomic replace, flushed).
+    fn persist_protected(&self, book: &Book) -> std::io::Result<()> {
         let file = Self::protected_file(&self.path);
         if book.protected.is_empty() {
-            let _ = std::fs::remove_file(&file);
-            return;
+            match std::fs::remove_file(&file) {
+                Ok(()) => sync_dir(file.parent()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            return Ok(());
         }
-        let groups: Vec<(&String, Vec<&String>)> = book
+        let groups: Vec<PersistedGroup> = book
             .protected
             .iter()
-            .map(|(g, ids)| (g, ids.iter().collect()))
+            .map(|(g, ids)| PersistedGroup {
+                group: g.clone(),
+                since: book.protected_at.get(g).copied().unwrap_or(0),
+                ids: ids.iter().cloned().collect(),
+            })
             .collect();
-        let result = (|| -> std::io::Result<()> {
-            if let Some(parent) = file.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let tmp = file.with_extension("protected.tmp");
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec(&groups).map_err(std::io::Error::other)?)?;
-            flush_to_disk(&f)?;
-            std::fs::rename(&tmp, &file)?;
-            sync_dir(file.parent());
-            Ok(())
-        })();
-        if let Err(e) = result {
-            warn!(error = %e, "conflict journal: could not persist the protected set — protection holds for this process only");
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        let tmp = file.with_extension("protected.tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(&groups).map_err(std::io::Error::other)?)?;
+        flush_to_disk(&f)?;
+        std::fs::rename(&tmp, &file)?;
+        sync_dir(file.parent());
+        Ok(())
     }
 
     /// How many records rotation has dropped since this journal was opened.
@@ -361,19 +393,30 @@ impl ConflictJournal {
     /// to it: a retry enumerates only the nodes that are still there, so replacing
     /// the set would unprotect the ones the first attempt already deleted. Only
     /// `release` shrinks a group.
-    pub fn protect(&self, group: &str, node_ids: impl IntoIterator<Item = String>) {
+    ///
+    /// Fails (`Err`) when the set cannot be made durable: the caller is about to
+    /// delete the only copy of the journaled text, so it must not proceed unprotected.
+    pub fn protect(
+        &self,
+        group: &str,
+        node_ids: impl IntoIterator<Item = String>,
+    ) -> std::io::Result<()> {
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
         let mut ids: HashSet<String> = node_ids.into_iter().collect();
         if let Some(pos) = b.protected.iter().position(|(g, _)| g == group) {
             ids.extend(b.protected.remove(pos).1);
         }
         b.protected.push((group.to_string(), ids));
+        b.protected_at
+            .entry(group.to_string())
+            .or_insert_with(|| Utc::now().timestamp());
         while b.protected.iter().map(|(_, i)| i.len()).sum::<usize>() > MAX_PROTECTED_IDS
             && b.protected.len() > 1
         {
-            b.protected.remove(0);
+            let (g, _) = b.protected.remove(0);
+            b.protected_at.remove(&g);
         }
-        self.persist_protected(&b);
+        self.persist_protected(&b)
     }
 
     /// The operation completed: its records may rotate out like any other.
@@ -381,8 +424,13 @@ impl ConflictJournal {
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
         let before = b.protected.len();
         b.protected.retain(|(g, _)| g != group);
+        b.protected_at.remove(group);
         if b.protected.len() != before {
-            self.persist_protected(&b);
+            if let Err(e) = self.persist_protected(&b) {
+                // A stale larger set on disk only over-protects (it expires); the
+                // operation itself has completed.
+                warn!(error = %e, "conflict journal: could not persist the released protection set");
+            }
         }
     }
 
@@ -789,7 +837,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let j = journal(&dir, 1);
         j.record(&edit("held", ConflictCause::Rls)).unwrap();
-        j.protect("op", ["held".to_string()]);
+        j.protect("op", ["held".to_string()]).unwrap();
         for i in 0..5 {
             j.record(&edit(&format!("other{i}"), ConflictCause::Occ))
                 .unwrap();
@@ -810,8 +858,9 @@ mod tests {
     fn protection_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
-        j.protect("old", (0..MAX_PROTECTED_IDS).map(|i| format!("o{i}")));
-        j.protect("new", (0..10).map(|i| format!("n{i}")));
+        j.protect("old", (0..MAX_PROTECTED_IDS).map(|i| format!("o{i}")))
+            .unwrap();
+        j.protect("new", (0..10).map(|i| format!("n{i}"))).unwrap();
         let b = j.book.lock().unwrap();
         assert!(!b.is_protected("o0"), "the oldest group was released");
         assert!(b.is_protected("n0"));
@@ -825,8 +874,9 @@ mod tests {
         let j = journal(&dir, 1);
         j.record(&edit("deleted-by-attempt-1", ConflictCause::Rls))
             .unwrap();
-        j.protect("op", ["deleted-by-attempt-1".to_string()]);
-        j.protect("op", ["still-there".to_string()]);
+        j.protect("op", ["deleted-by-attempt-1".to_string()])
+            .unwrap();
+        j.protect("op", ["still-there".to_string()]).unwrap();
         for i in 0..5 {
             j.record(&edit(&format!("other{i}"), ConflictCause::Occ))
                 .unwrap();
@@ -845,7 +895,7 @@ mod tests {
         let j = journal(&dir, 1);
         j.record(&edit("held", ConflictCause::Rls)).unwrap();
         j.record(&edit("x", ConflictCause::Occ)).unwrap(); // held now in .1
-        j.protect("op", ["held".to_string()]);
+        j.protect("op", ["held".to_string()]).unwrap();
         let cur = dir.path().join("j.jsonl");
         std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o444)).unwrap();
 
@@ -866,7 +916,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = journal(&dir, 1);
         first.record(&edit("held", ConflictCause::Rls)).unwrap();
-        first.protect("op", ["held".to_string()]);
+        first.protect("op", ["held".to_string()]).unwrap();
         drop(first);
 
         let second = journal(&dir, 1);
@@ -897,5 +947,40 @@ mod tests {
         let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
         j.record(&edit("a", ConflictCause::Occ)).unwrap();
         assert_eq!(j.read_all().len(), 1);
+    }
+
+    /// A protection that cannot be made durable is an error, so the caller does not
+    /// delete the only copy.
+    #[test]
+    fn protect_fails_when_the_set_cannot_be_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        // A directory where the temp file must go.
+        let tmp = ConflictJournal::protected_file(&dir.path().join("j.jsonl"))
+            .with_extension("protected.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(j.protect("op", ["a".to_string()]).is_err());
+    }
+
+    /// A persisted protection nothing ever released expires on load.
+    #[test]
+    fn an_abandoned_protection_expires_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = ConflictJournal::protected_file(&dir.path().join("j.jsonl"));
+        let old = Utc::now().timestamp() - PROTECTION_MAX_AGE_SECS - 10;
+        let fresh = Utc::now().timestamp() - 10;
+        std::fs::write(
+            &file,
+            serde_json::json!([
+                {"group": "stale", "since": old, "ids": ["gone"]},
+                {"group": "live", "since": fresh, "ids": ["kept"]}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        let b = j.book.lock().unwrap();
+        assert!(!b.is_protected("gone"), "expired");
+        assert!(b.is_protected("kept"), "still held");
     }
 }

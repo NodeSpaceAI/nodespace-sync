@@ -300,10 +300,15 @@ impl ConflictHandling {
         }
         let drop_group = format!("drop:{node_id}");
         if action == LocalAction::DropLocal {
-            self.journal.protect(
+            // Fail closed: if the protection cannot be made durable, nothing is
+            // deleted (the records are about to become the only copy).
+            if let Err(e) = self.journal.protect(
                 &drop_group,
                 journaled.keys().cloned().chain([node_id.clone()]),
-            );
+            ) {
+                warn!(node_id = %node_id, error = %e, "conflict handling: cannot persist the protection of the journaled subtree — leaving it");
+                return Resolution::JournalFailed;
+            }
         }
         let outcome = match action {
             LocalAction::ReplaceWithCloud => {
@@ -866,5 +871,33 @@ mod tests {
 
         let ids: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
         assert!(ids.contains(&"c0".to_string()), "{ids:?}");
+    }
+
+    /// If the protection of the journaled subtree cannot be made durable, nothing is
+    /// dropped (fail closed).
+    #[tokio::test]
+    async fn a_drop_is_not_started_when_its_protection_cannot_be_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let journal = Arc::new(ConflictJournal::at(
+            path.clone(),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            crate::conflict_journal::notice_channel(),
+        ));
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".protected.tmp");
+        std::fs::create_dir_all(std::path::PathBuf::from(tmp)).unwrap();
+        let local = test_support::FakeLocal::new(true);
+        let h = ConflictHandling::new(journal, local.clone());
+
+        let r = h
+            .resolve(
+                SupersededEdit::new("root", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(r, Resolution::JournalFailed);
+        assert!(local.calls().is_empty(), "nothing is dropped");
     }
 }

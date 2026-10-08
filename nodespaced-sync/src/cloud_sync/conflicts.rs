@@ -140,7 +140,11 @@ impl LocalResolver for DaemonLocalResolver {
             let _apply_step = gate.lock().await;
             // Floor: if this device has already recorded a sync point at or past this
             // cloud version (the pull applied it, or a newer one, while we were
-            // reading), a forced write would regress the row.
+            // reading), a forced write would regress the row. Best effort: marks are
+            // in LOCAL version space, so this only recognises a pull whose local
+            // version reached the fetched cloud version. The snapshot-version guard
+            // in the forced write is the main protection for an existing row, and the
+            // gate is what keeps the check, the write and the mark one step.
             let recorded = self
                 .sync_state
                 .lock()
@@ -1137,6 +1141,67 @@ mod tests {
         assert!(
             mark_after_pull >= mark_after_replace && mark_after_pull > 0,
             "the sync mark does not regress ({mark_after_replace} -> {mark_after_pull})"
+        );
+    }
+
+    /// Without a snapshot version (nothing but the gate protects the write), a pull
+    /// that lands mid-replace must still end up winning: the replace writes first,
+    /// the pull applies after it and the newer cloud content is what remains.
+    #[tokio::test]
+    async fn without_a_snapshot_the_gate_alone_keeps_the_newer_pull() {
+        use super::super::apply::{DaemonApply, EdgeCache};
+        use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
+        let body = r#"[{"id":"00000000-0000-4000-8000-0000000000a1","node_type":"text","content":"cloud v5","properties":{},"version":5,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        local(&ns, ID, "mine").await;
+        let apply = Arc::new(DaemonApply {
+            ns: ns.clone(),
+            sync_state: r.sync_state.clone(),
+            pending_edges: Arc::new(Mutex::new(Vec::new())),
+            order_cache: Arc::new(Mutex::new(EdgeCache::default())),
+            gap_catch_up: Arc::new(tokio::sync::Notify::new()),
+        });
+        let handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let hook: StepHook = {
+            let (apply, handle) = (apply.clone(), handle.clone());
+            Arc::new(move || {
+                let (apply, handle) = (apply.clone(), handle.clone());
+                Box::pin(async move {
+                    let row = RemoteApply::NodeUpsert {
+                        node: Box::new(
+                            serde_json::from_value(serde_json::json!({
+                                "id": ID, "node_type": "text", "content": "cloud v9",
+                                "properties": {}, "version": 9,
+                                "modified_at": "2099-06-01T00:00:00Z",
+                                "sync_seq": 12, "is_deleted": false
+                            }))
+                            .unwrap(),
+                        ),
+                    };
+                    *handle.lock().unwrap() = Some(tokio::spawn(async move {
+                        apply.apply(row).await.unwrap();
+                    }));
+                    // Let the pull run as far as it can.
+                    for _ in 0..50 {
+                        tokio::task::yield_now().await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                })
+            })
+        };
+
+        BETWEEN_CHECK_AND_WRITE
+            .scope(hook, r.replace_with_cloud(ID, None))
+            .await
+            .unwrap();
+        let h = handle.lock().unwrap().take().unwrap();
+        h.await.unwrap();
+
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "cloud v9",
+            "the older cloud version must not be written over the newer pull"
         );
     }
 }
