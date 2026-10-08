@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+    "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- The shared launchd label (ADR-084 section 4): core and the Sync app register their
+         daemon under the SAME label, so installing Sync replaces core's service instead of
+         adding a second daemon that would fight for the SQLite lock. It must equal the label
+         the app registers itself under (core's launch_agent_label(), release build). -->
+    <key>Label</key>
+    <string>app.nodespace.daemon</string>
+
+    <!-- The one daemon name, nodespaced; Sync's binary replaces core's at this path. The tray
+         flag opts into core's tray icon; the daemon is headless without it. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/nodespaced</string>
+        <string>--tray</string>
+    </array>
+
+    <!-- The daemon's ONLY configuration (a release daemon parses no flags). The three values
+         are fixed at package build time from the release configuration (SYNC_SUPABASE_URL,
+         SYNC_ANON_KEY, SYNC_HOST): build-sync-pkg.sh substitutes the placeholders and fails
+         if one is left or a value is empty. The anon key is the PUBLISHABLE key, public by
+         design; the person's session is never here (the refresh token is in the keychain).
+         Core's plist carries no environment. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>NODESPACED_SYNC_SUPABASE_URL</key>
+        <string>__NODESPACED_SYNC_SUPABASE_URL__</string>
+        <key>NODESPACED_SYNC_ANON_KEY</key>
+        <string>__NODESPACED_SYNC_ANON_KEY__</string>
+        <key>NODESPACED_SYNC_HOST</key>
+        <string>__NODESPACED_SYNC_HOST__</string>
+    </dict>
+
+    <!-- Restart only after a crash (a nonzero exit), never after a deliberate stop such as the
+         tray's Quit, the incompatible-database refusal or a held lock (exit 0). -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <!-- Start at login. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- launchd expands ~ for LaunchAgent plists. -->
+    <key>StandardOutPath</key>
+    <string>~/Library/Logs/com.nodespace/nodespaced.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>~/Library/Logs/com.nodespace/nodespaced.log</string>
+
+    <!-- Throttle rapid restart loops (a crash on startup) to 10s. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+</dict>
+</plist>

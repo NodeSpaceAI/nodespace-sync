@@ -20,6 +20,12 @@ BIN="${1:-$SYNC/target/debug/nodespaced}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+# Isolate the daemon from the real home: it resolves ~/.nodespace (the database registry, the
+# sync-state file, the lock) from HOME / NODESPACE_HOME, and this check must never write there.
+mkdir -p "$TMP/home/.nodespace"
+export HOME="$TMP/home"
+export NODESPACE_HOME="$TMP/home/.nodespace"
+export NODESPACED_MODEL_PATH="$TMP/home/no-model.gguf"
 DB="$TMP/db"
 SOCK="$TMP/d.sock"
 COLL="c0000000-0000-0000-0000-000000000001"

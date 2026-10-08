@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Distribution template for the Sync .pkg (ADR-084 section 3.2). build-sync-pkg.sh renders it
+  with __PKG_VERSION__ (the Sync release version) and __NODESPACE_CORE_VERSION__ (the core
+  release this package is built on, P4's base) and fails if any placeholder is left.
+
+  The installation check runs the pre-install checks P1 to P4 in the Installer window, before
+  anything is written; scripts/pkg-resources/preinstall makes the same decisions for every
+  install, `installer` on the command line included. Keep the two in step. Both read files and
+  process state through system tools and execute no installed binary.
+
+  hostArchitectures="arm64": Apple Silicon only (ADR-084 section 8). rootVolumeOnly pins the
+  target to the startup disk, so the checks look at /Applications there.
+
+  If the check itself throws, it logs and lets the install go on to preinstall, which decides
+  the same way: an Installer quirk must not block every install.
+
+  This file is rendered by an awk substitution, not a shell here-document, so the script may
+  contain dollar signs and backslashes.
+-->
+<installer-gui-script minSpecVersion="1">
+    <title>NodeSpace Sync __PKG_VERSION__</title>
+    <organization>com.nodespace</organization>
+    <domains enable_localSystem="true"/>
+    <options customize="never" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64"/>
+    <installation-check script="nodespaceSyncInstallationCheck()"/>
+    <!-- BEGIN installation-check (run by scripts/pkg-installation-check.test.ts) -->
+    <script><![CDATA[
+function nodespaceSyncInstallationCheck() {
+    try {
+        var baseCore = '__NODESPACE_CORE_VERSION__';
+        var refuse = function (title, message) {
+            my.result.type = 'Fatal';
+            my.result.title = title;
+            my.result.message = message;
+            return false;
+        };
+        // system.run reports success as exit status 0 (or true): anything else, including a
+        // command that cannot run, counts as "no".
+        var ok = function (r) { return r === 0 || r === true; };
+        // P1: a NodeSpace app is running.
+        if (ok(system.run('/usr/bin/pgrep', '-f', '^/Applications/NodeSpace\\.app/Contents/MacOS/NodeSpace( |$)'))) {
+            return refuse('NodeSpace is running', 'Quit NodeSpace, then run the installer again.');
+        }
+        // P2: the installing user has the nodespace-cli Homebrew formula's service loaded.
+        if (ok(system.run('/bin/sh', '-c', '/bin/launchctl print gui/$(/usr/bin/stat -f %u /dev/console)/homebrew.mxcl.nodespace-cli >/dev/null 2>&1'))) {
+            return refuse('A NodeSpace background service is running', 'Run `brew services stop nodespace-cli`, then run this installer again.');
+        }
+        // P3: Homebrew records the core cask as installed (Apple Silicon: /opt/homebrew).
+        if (ok(system.run('/bin/sh', '-c', 'test -n "$(/usr/bin/find /opt/homebrew/Caskroom/nodespace -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"'))) {
+            return refuse('NodeSpace was installed with Homebrew', 'NodeSpace was installed with Homebrew. Run `brew uninstall --cask nodespace` (without `--zap`), then run this installer again. Your databases stay on this Mac.');
+        }
+        // P4: the installed core is newer than the core this package is built on.
+        var app = '/Applications/NodeSpace.app';
+        if (system.files.fileExistsAtPath(app)) {
+            var info = system.files.plistAtPath(app + '/Contents/Info.plist');
+            var installed = info ? String(info.NodeSpaceCoreVersion || info.CFBundleShortVersionString || '') : '';
+            var numeric = function (v) { v = v.split(/[-+]/)[0]; return /^[0-9]+(\.[0-9]+)*$/.test(v) ? v : ''; };
+            if (numeric(installed) && numeric(baseCore) && system.compareVersions(numeric(installed), numeric(baseCore)) > 0) {
+                return refuse('The NodeSpace on this Mac is newer', 'This NodeSpace Sync is built on NodeSpace ' + baseCore + ', and the NodeSpace on this Mac (' + installed + ') is newer. Install a NodeSpace Sync built on ' + installed + ' or later.');
+            }
+        }
+        return true;
+    } catch (e) {
+        system.log('NodeSpace Sync installation check failed: ' + e);
+        return true;
+    }
+}
+    ]]></script>
+    <!-- END installation-check -->
+    <pkg-ref id="com.nodespace.sync.pkg"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.nodespace.sync.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.nodespace.sync.pkg" visible="false">
+        <pkg-ref id="com.nodespace.sync.pkg"/>
+    </choice>
+    <pkg-ref id="com.nodespace.sync.pkg" version="__PKG_VERSION__" onConclusion="none">NodeSpace-Sync-component.pkg</pkg-ref>
+</installer-gui-script>

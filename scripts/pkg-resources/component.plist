@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Component property list for pkgbuild --component-plist (ADR-084 section 3.2).
+
+  BundleIsRelocatable = false: the installer never searches the disk for another bundle with
+  the identifier com.nodespace.desktop (a stale dev build, a moved copy) and installs there;
+  NodeSpace.app always lands at the path below, replacing core's app.
+
+  BundleIsVersionChecked = false: two version series (core's and Sync's) share one bundle
+  identifier, so a version comparison against the installed app would refuse or skip an
+  upgrade from core. The pre-install check P4 does the comparison that matters (the core
+  version this Sync is built on against the core version on this Mac).
+-->
+<array>
+	<dict>
+		<key>RootRelativeBundlePath</key>
+		<string>Applications/NodeSpace.app</string>
+		<key>BundleHasStrictIdentifier</key>
+		<true/>
+		<key>BundleIsRelocatable</key>
+		<false/>
+		<key>BundleIsVersionChecked</key>
+		<false/>
+		<key>BundleOverwriteAction</key>
+		<string>upgrade</string>
+	</dict>
+</array>
+</plist>

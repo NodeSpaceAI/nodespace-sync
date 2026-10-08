@@ -197,7 +197,7 @@ required prerequisite** for working in this repo (install: `curl -fsSL https://b
 - Use `Bun.$` / `Bun.spawn` for any shell-out from a tooling script.
 - A `.sh` file is acceptable **only** where shell is genuinely required — e.g. a
   signing/packaging pipeline that drives platform tools, or a check that must run without Bun
-  present. The release/packaging scripts (`build-sync-dmg.sh`, `build-sync-pkg.sh`) and the
+  present. The release/packaging scripts (`build-sync-app.sh`, `build-sync-pkg.sh`, `uninstall-sync.sh`) and the
   device/demo/conflict check scripts stay as shell for that reason.
 - `package.json` carries no runtime JS dependencies — only dev-only tooling typings. Do not
   turn this into a JavaScript project.

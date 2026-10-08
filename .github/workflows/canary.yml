@@ -13,7 +13,7 @@
 # add a clone of core, its bun install and a frontend build to the daemon's compile.
 #
 # Required secret: CORE_REPO_PAT (repo-read token for the private nodespace-core), the same
-# secret release.yml and build-tenant-image.yml use. It is only ever passed through `env:`
+# secret release.yml uses. It is only ever passed through `env:`
 # of the canary step and masked; nothing here prints it.
 #
 # Scheduled workflows run only from the default branch, and GitHub disables a schedule after
