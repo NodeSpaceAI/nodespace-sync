@@ -11,7 +11,7 @@ import type { SyncStatus } from './account';
 export const REMOVED_MESSAGE = 'You have been removed from this workspace.';
 /** What the person sees while the workspace is suspended (ADR-096 section 7); the daemon reports the same text. */
 export const SUSPENDED_MESSAGE = 'Sync is suspended. Please contact your admin or owner.';
-export const REMOVED_NOTE = 'Sync for this workspace has stopped. Sign out and unbind to disconnect this database from it; a person who is added again can sign in and rebind. The database itself stays on this device.';
+export const REMOVED_NOTE = 'Sync for this workspace has stopped, and the data that came from the workspace is removed from this computer; your local-only content stays. Sign out and unbind to disconnect this database from the workspace; a person who is added again can sign in and rebind.';
 export const SUSPENDED_NOTE = 'Your local database keeps working. Sync checks again every few minutes and resumes by itself when the workspace is active.';
 
 /** The conflict toast's texts: the error-handling doc's rows for an OCC conflict and an RLS rejection. */
@@ -26,7 +26,7 @@ export const REFUSED_TEXT_MANY = (count: number) => `You don't have permission t
 
 export const FIRST_SYNC_TITLE = 'Share this database with your team?';
 /** Says what Not now does, because the daemon keeps the database bound and asks again at the next start. */
-export const FIRST_SYNC_NOT_NOW_NOTE = 'If you choose Not now, nothing is shared. The database stays connected to the workspace and you are asked again the next time Sync starts.';
+export const FIRST_SYNC_NOT_NOW_NOTE = 'If you choose Not now, none of your content is shared. The database stays connected to the workspace and you are asked again the next time Sync starts.';
 
 /** What the confirmation shows: from the daemon's status, never from a hard-coded number. */
 export type FirstSyncPrompt = { workspaceName: string; nodeCount: number | null };
@@ -47,7 +47,7 @@ export function nodeCountText(count: number): string {
 export function firstSyncDescription(prompt: FirstSyncPrompt): string {
   const where = prompt.workspaceName ? `the workspace "${prompt.workspaceName}"` : 'this workspace';
   const what = prompt.nodeCount === null ? 'the content of this database' : nodeCountText(prompt.nodeCount);
-  return `You are about to share ${what} from this computer with the team in ${where}. Nothing is shared until you confirm.`;
+  return `You are about to share ${what} from this computer with the team in ${where}. None of your content is shared until you confirm.`;
 }
 
 /** The window event the account card dispatches to bring the confirmation back after Not now. */
@@ -86,6 +86,8 @@ export function firstSyncOnConfirmStarted(state: FirstSyncState): FirstSyncState
 }
 
 export function firstSyncOnConfirmEnded(state: FirstSyncState, error: string | null): FirstSyncState {
+  // The daemon may have left the wait before the call returned; that reset must stand.
+  if (state.prompt === null) return state;
   return { ...state, confirming: false, confirmed: error === null, error };
 }
 
@@ -135,6 +137,8 @@ export type ConflictToaster = {
   lastAt: number | null;
   /** The toast is on screen. A dismissed toast stays dismissed for the rest of its burst. */
   visible: boolean;
+  /** The person closed the toast: the rest of the burst adds no new one (expiry does not set this). */
+  dismissed: boolean;
   /** `node|cause|time` keys of the events counted in this burst: a repeated event is not counted twice. */
   keys: string[];
   /** Distinct nodes per kind of conflict. */
@@ -143,7 +147,7 @@ export type ConflictToaster = {
   refused: string[];
 };
 
-export const initialToaster: ConflictToaster = { lastAt: null, visible: false, keys: [], superseded: [], deleted: [], refused: [] };
+export const initialToaster: ConflictToaster = { lastAt: null, visible: false, dismissed: false, keys: [], superseded: [], deleted: [], refused: [] };
 
 const addUnique = (list: string[], value: string) => (list.includes(value) ? list : [...list, value]);
 
@@ -153,7 +157,8 @@ export function onConflictEvent(state: ConflictToaster, event: ConflictEvent, no
   const base = burst ? state : { ...initialToaster, visible: true };
   const key = `${event.node_id}|${event.cause}|${event.detected_at}`;
   if (burst && base.keys.includes(key)) return state;
-  const next = { ...base, lastAt: now, keys: [...base.keys, key] };
+  // A toast that expired inside its burst comes back with the next event; a dismissed one does not.
+  const next = { ...base, visible: !base.dismissed, lastAt: now, keys: [...base.keys, key] };
   switch (event.cause) {
     case 'DELETE_WINS':
       return { ...next, deleted: addUnique(next.deleted, event.node_id) };
@@ -166,7 +171,7 @@ export function onConflictEvent(state: ConflictToaster, event: ConflictEvent, no
 
 /** The person closed the toast: the rest of this burst adds no new one. */
 export function dismissToast(state: ConflictToaster): ConflictToaster {
-  return { ...state, visible: false };
+  return { ...state, visible: false, dismissed: true };
 }
 
 /** Hides the toast once its burst has been quiet for `TOAST_VISIBLE_MS`. */

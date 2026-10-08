@@ -60,7 +60,7 @@ describe('the first-sync prompt of a status', () => {
     const text = firstSyncDescription({ workspaceName: 'Acme', nodeCount: 7 });
     expect(text).toContain('"Acme"');
     expect(text).toContain('7 nodes');
-    expect(text).toContain('Nothing is shared until you confirm.');
+    expect(text).toContain('None of your content is shared until you confirm.');
     expect(firstSyncDescription({ workspaceName: '', nodeCount: 7 })).toContain('this workspace');
   });
 });
@@ -105,6 +105,14 @@ describe('the first-sync dialog state', () => {
     // The daemon may repeat the waiting status before it moves on; the dialog does not return.
     expect(firstSyncDialogOpen(firstSyncOnStatus(done, awaiting()))).toBe(false);
     expect(firstSyncOnReview(done)).toBe(done);
+  });
+
+  it('a confirmation that returns after the daemon left the wait changes nothing', () => {
+    const sending = firstSyncOnConfirmStarted(pending);
+    const left = firstSyncOnStatus(sending, status('SYNCING'));
+    expect(firstSyncOnConfirmEnded(left, null)).toBe(left);
+    expect(firstSyncOnConfirmEnded(left, 'late failure')).toBe(left);
+    expect(firstSyncDialogOpen(firstSyncOnStatus(firstSyncOnConfirmEnded(left, null), awaiting()))).toBe(true);
   });
 
   it('a confirmation that failed stays open with the reason and can be tried again', () => {
@@ -190,6 +198,15 @@ describe('the conflict toast', () => {
     expect(expireToast(s, 1000 + TOAST_VISIBLE_MS).visible).toBe(false);
     const more = onConflictEvent(s, event('n2'), 1000 + TOAST_VISIBLE_MS - 1);
     expect(expireToast(more, 1000 + TOAST_VISIBLE_MS).visible).toBe(true);
+  });
+
+  it('a toast that expired inside its burst comes back with the next event; a dismissed one does not', () => {
+    let s = onConflictEvent(initialToaster, event('n1'), 1000);
+    s = expireToast(s, 1000 + TOAST_VISIBLE_MS);
+    expect(s.visible).toBe(false);
+    s = onConflictEvent(s, event('n2'), 1000 + TOAST_VISIBLE_MS + 1);
+    expect(s.visible).toBe(true);
+    expect(toastLines(s)).toEqual([CONFLICT_TEXT_MANY(2)]);
   });
 
   it('an edit the database refused says so, apart from a version conflict', () => {

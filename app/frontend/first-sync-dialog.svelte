@@ -4,7 +4,7 @@
   be shared with the team. It is a chrome contribution to the `app-shell-modal` slot, driven by
   the daemon's status stream. Confirm calls the plugin; Not now (or Escape, or the close button)
   keeps the database bound and shares nothing, and the daemon asks again at its next start. The
-  account card offers a "Review" button to bring the dialog back meanwhile. What is shown is
+  account card offers a "Review and confirm" button to bring the dialog back meanwhile. What is shown is
   decided by workspace-state.ts; this file renders it.
 -->
 <script lang="ts">
