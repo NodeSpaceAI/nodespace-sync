@@ -1432,6 +1432,51 @@ where
                         debug!(node_id = id, base, cloud_version = cloud.version, "supabase push: local snapshot not ahead of the recorded sync — nothing refused");
                         return;
                     }
+                    // One retry before concluding anything. A zero-row PATCH followed by
+                    // a probe at the base is also what this device's OWN previous
+                    // in-flight PATCH landing between the two looks like (rapid typing):
+                    // the probe then shows the version that PATCH wrote. Re-issue the
+                    // write against the probed version; only a SECOND zero-row result
+                    // is a refusal. A transport error is not evidence of a refusal
+                    // either: leave the node for the next event or sweep.
+                    //
+                    // Only when the cloud sits exactly at the base: a row already past it
+                    // (an echo of our own newer write) must not be overwritten with an
+                    // older local version.
+                    if cloud.version == base {
+                        match self
+                            .writer
+                            .update_node(&self.token(), id, &push.row, cloud.version, push.version)
+                            .await
+                        {
+                            Ok(WriteOutcome::Applied { cloud_version }) => {
+                                debug!(
+                                    node_id = id,
+                                    cloud_version,
+                                    "supabase push: zero-row update applied on retry (raced our own earlier write) — no refusal"
+                                );
+                                self.mark_pushed(id, cloud_version).await;
+                                return;
+                            }
+                            Ok(WriteOutcome::NotApplied) => {}
+                            Err(e) => {
+                                error!(error = %e, node_id = id, "supabase push: retry after a zero-row update errored — not treated as a refusal");
+                                return;
+                            }
+                        }
+                        // Zero rows again. A second zero-row result is also what a
+                        // write landing after the first probe looks like (a foreign edit
+                        // or our own next PATCH), so look again: only a row STILL at the
+                        // base, live, is a refusal; anything else is the OCC/LWW path's
+                        // to decide on the next event or sweep.
+                        match self.writer.probe_node(&self.token(), id).await {
+                            Ok(Some(p)) if p.version == cloud.version && !p.is_deleted => {}
+                            other => {
+                                debug!(node_id = id, probe = ?other.as_ref().map(|o| o.as_ref().map(|p| p.version)), "supabase push: the cloud row moved during the retry — not a refusal; next event or sweep re-decides");
+                                return;
+                            }
+                        }
+                    }
                     warn!(
                         node_id = id,
                         base,
@@ -4482,12 +4527,135 @@ mod tests {
         assert!(local.calls().is_empty());
     }
 
+    /// A PostgREST whose probe shows the row at our OCC base and whose PATCH
+    /// answers `first` the first time and `then` after that.
+    fn patch_script(
+        first: (u16, &'static str),
+        then: (u16, &'static str),
+    ) -> Arc<crate::push::test_server::Script> {
+        Arc::new(move |nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (200, PROBE_V5_AT_BASE.to_string())
+            } else if path.starts_with("/rest/v1/nodes") {
+                let r = if nth == 1 { first } else { then };
+                (r.0, r.1.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    /// The first PATCH matched no row only because our own earlier write landed in
+    /// between: the retry applies, nothing is journaled, the local node stays, the
+    /// node is marked pushed, and the retry is an OCC write at the probed version.
+    #[tokio::test]
+    async fn a_zero_row_update_that_applies_on_retry_is_not_a_refusal() {
+        use crate::state::SyncStateManager;
+        let (base, _seen, requests) = crate::push::test_server::spawn_recording(patch_script(
+            (200, "[]"),
+            (200, r#"[{"version":2}]"#),
+        ))
+        .await;
+        let (h, local, dir) = handling(true);
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 2, CLOUD_T),
+            Some(h.clone()),
+            Some(state.clone()),
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty(), "{:?}", journaled(&h));
+        assert!(local.calls().is_empty(), "the local node is kept");
+        assert!(
+            node_has_prior_sync(state.lock().await.get_node_state("n1")),
+            "the applied retry is recorded as pushed"
+        );
+        let patches: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.head.starts_with("PATCH"))
+            .cloned()
+            .collect();
+        assert_eq!(patches.len(), 2, "one retry, no more");
+        assert!(
+            patches[1].head.contains("version=eq.1"),
+            "retry is OCC at the probed version: {}",
+            patches[1].head
+        );
+        assert!(patches[1].body.contains("\"version\":2"));
+    }
+
+    /// Zero rows twice, but the row moved after the first probe (a foreign edit, or
+    /// our next in-flight PATCH): not a refusal, so nothing is journaled or replaced.
+    #[tokio::test]
+    async fn a_row_that_moved_during_the_retry_is_not_a_refusal() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                // 1st probe: at base; 2nd probe (after the retry): moved on.
+                (
+                    200,
+                    if nth == 1 { PROBE_V5_AT_BASE } else { PROBE_V5 }.to_string(),
+                )
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = crate::push::test_server::spawn(script).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 2, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// A transport failure on the retry says nothing about RLS: nothing journaled,
+    /// local node untouched.
+    #[tokio::test]
+    async fn an_errored_retry_is_not_treated_as_a_refusal() {
+        let (base, seen) =
+            crate::push::test_server::spawn(patch_script((200, "[]"), (500, "boom"))).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 2, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+        let patches = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/rest/v1/nodes") && !p.contains("select="))
+            .count();
+        assert_eq!(patches, 2, "the retry itself is what errored");
+    }
+
     /// Cause `rls`, UPDATE: the cloud row sits at exactly our OCC base, so the
     /// version check cannot have missed — the database refused the write. The cloud
     /// version replaces the local node.
     #[tokio::test]
     async fn rls_rejected_update_replaces_local_and_journals_rls() {
-        let (base, _seen) =
+        let (base, seen) =
             crate::push::test_server::spawn(scripted("[]", PROBE_V5_AT_BASE, (201, ""))).await;
         let (h, local, _dir) = handling(true);
         let c = consumer_with(
@@ -4499,6 +4667,14 @@ mod tests {
 
         c.handle_node_upsert("n1".into(), None).await.unwrap();
 
+        // Only the SECOND zero-row result is a refusal: the PATCH was tried twice.
+        let patches = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/rest/v1/nodes") && !p.contains("select="))
+            .count();
+        assert_eq!(patches, 2);
         let rows = journaled(&h);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].cause, ConflictCause::Rls);
