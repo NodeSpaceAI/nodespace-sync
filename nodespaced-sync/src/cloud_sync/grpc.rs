@@ -1412,6 +1412,9 @@ impl CloudSyncSvc {
 /// Reject an empty (or whitespace-only) required argument before any network call.
 /// This is a courtesy for obviously malformed requests, not the control: the
 /// database validates and normalises everything itself.
+// `tonic::Status` is the error type of every gRPC handler; these helpers feed
+// straight into `?` in those handlers, so boxing it here would only add churn.
+#[allow(clippy::result_large_err)]
 fn require_non_empty(field: &str, value: &str) -> Result<(), Status> {
     if value.trim().is_empty() {
         return Err(Status::invalid_argument(format!("{field} is required")));
@@ -1426,6 +1429,9 @@ fn json_str(v: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
+// `tonic::Status` is the error type of every gRPC handler; these helpers feed
+// straight into `?` in those handlers, so boxing it here would only add churn.
+#[allow(clippy::result_large_err)]
 fn parse_object(rpc: &str, body: &str) -> Result<serde_json::Value, Status> {
     // The write has already committed when the body is decoded, so say so.
     let may = "the change may have been applied";
@@ -1448,6 +1454,7 @@ const MSG_ALREADY_IN_WORKSPACE: &str = "This person is already in the workspace.
 /// - 23505 (an active entry exists) and the 22023 "already belongs to a person"
 ///   refusal → ALREADY_EXISTS "This person is already in the workspace.";
 /// - the 22023 invalid-email refusal → INVALID_ARGUMENT "Enter a valid email address.".
+///
 /// Everything else (42501 PERMISSION_DENIED with the database's own text, P0002
 /// NOT_FOUND, the role 22023, ...) passes through unchanged.
 fn people_status(status: Status) -> Status {
