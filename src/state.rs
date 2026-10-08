@@ -145,6 +145,55 @@ pub struct SyncStateData {
     /// the node that `bind_identity` creates in the workspace.
     #[serde(default)]
     pub local_seed_person_id: Option<String>,
+
+    /// When this database first bound a person to its workspace. Nodes created at or
+    /// after this instant and never pushed are the "locally created never-synced nodes
+    /// of that workspace" a removal wipes (ADR-096 §7); everything older is the
+    /// person's own pre-bind content and is never selected by that rule. Set once (a
+    /// later sign-in keeps the original instant) and cleared only by an unbind.
+    /// `None` (a database bound before this field existed) selects no such nodes.
+    #[serde(default)]
+    pub bound_at: Option<DateTime<Utc>>,
+
+    /// The workspace status the daemon last applied, kept across restarts so a
+    /// suspension keeps the session stopped while offline and a removal finishes its
+    /// wipe after a crash. `None` ⇒ active.
+    #[serde(default)]
+    pub workspace_terminal: Option<WorkspaceTerminal>,
+
+    /// When the removal was first applied. The wipe's "created while bound" rule
+    /// stops here, so a retry after a partial wipe never deletes notes the person
+    /// made after the removal.
+    #[serde(default)]
+    pub removal_at: Option<DateTime<Utc>>,
+
+    /// The person node this database bound, kept across a sign-out (which clears
+    /// `bound_person_id`) so the wipe never deletes the person's own node. Cleared
+    /// only by an unbind.
+    #[serde(default)]
+    pub local_person_id: Option<String>,
+
+    /// The account (Supabase uid) this database was bound for, kept across a sign-out
+    /// (which clears `bound_uid`) until an unbind. A removal is only acted on for this
+    /// account.
+    #[serde(default)]
+    pub local_uid: Option<String>,
+}
+
+/// A workspace status that stops sync for this database (ADR-096 §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTerminal {
+    /// The workspace is suspended: no push, no pull, nothing deleted. Cleared when the
+    /// polled row is `active` again.
+    Suspended,
+    /// The person was removed and the wipe of the workspace's data has started but has
+    /// not finished. A restart finishes it before anything else.
+    RemovedPendingWipe,
+    /// Removed, and the wipe is complete. Sticky: only an unbind (or a fresh bind)
+    /// clears it, so a re-admitted person goes through "Sign out and unbind" and a
+    /// new bind rather than silently resuming on a removed identity.
+    Removed,
 }
 
 /// Manages sync state persistence: cursor/epoch metadata to an atomic-write JSON
@@ -711,7 +760,14 @@ impl SyncStateManager {
     /// the cached binding belongs to the current user or a previous one.
     pub fn set_bound_person_id(&mut self, person_node_id: &str, uid: &str) {
         self.state.bound_person_id = Some(person_node_id.to_string());
+        self.state.local_person_id = Some(person_node_id.to_string());
+        self.state.local_uid = Some(uid.to_string());
         self.state.bound_uid = Some(uid.to_string());
+        // Keep the ORIGINAL instant across a sign-out and sign-in: nodes made in
+        // between are still this workspace's never-synced nodes.
+        if self.state.bound_at.is_none() {
+            self.state.bound_at = Some(Utc::now());
+        }
     }
 
     /// Clear the bound PersonNode id (and its uid), returning the device to the
@@ -765,6 +821,115 @@ impl SyncStateManager {
         collections.sort();
         collections.dedup();
         self.state.known_collections = collections;
+    }
+
+    // ── Workspace status and the removal wipe ─────────────────────────────────
+
+    /// When this database first bound a person to its workspace, if recorded.
+    pub fn bound_at(&self) -> Option<DateTime<Utc>> {
+        self.state.bound_at
+    }
+
+    /// The persisted stop state (suspended or removed), `None` while active.
+    pub fn workspace_terminal(&self) -> Option<WorkspaceTerminal> {
+        self.state.workspace_terminal
+    }
+
+    /// Record the stop state. The first removal also records when it was applied.
+    /// Caller persists via `save`.
+    pub fn set_workspace_terminal(&mut self, terminal: WorkspaceTerminal) {
+        if terminal == WorkspaceTerminal::RemovedPendingWipe && self.state.removal_at.is_none() {
+            self.state.removal_at = Some(Utc::now());
+        }
+        self.state.workspace_terminal = Some(terminal);
+    }
+
+    /// Back to active. Caller persists via `save`.
+    pub fn clear_workspace_terminal(&mut self) {
+        self.state.workspace_terminal = None;
+        self.state.removal_at = None;
+    }
+
+    /// Put back a removal instant read earlier (undoing a state change that could
+    /// not be saved).
+    pub fn restore_removal_at(&mut self, at: Option<DateTime<Utc>>) {
+        self.state.removal_at = at;
+    }
+
+    /// When the removal was first applied, if one is in progress or done.
+    pub fn removal_at(&self) -> Option<DateTime<Utc>> {
+        self.state.removal_at
+    }
+
+    /// The account this database was bound for, surviving a sign-out. `None` when the
+    /// database was bound before this was recorded.
+    pub fn account_uid(&self) -> Option<&str> {
+        self.state.local_uid.as_deref()
+    }
+
+    /// The person node the wipe must keep: the one this database bound, even after a
+    /// sign-out cleared the bound id.
+    pub fn local_person_id(&self) -> Option<&str> {
+        self.state
+            .local_person_id
+            .as_deref()
+            .or(self.state.bound_person_id.as_deref())
+    }
+
+    /// Ids of the nodes this database has actually synced with its workspace: a
+    /// confirmed push or a pull that landed (`last_synced_cloud_version > 0`). A
+    /// node that only has an error or a pending-confirmation entry never reached the
+    /// cloud and is not in this set. This is the node half of the synced-state map the
+    /// removal wipe is driven by.
+    pub fn synced_node_ids(&self) -> HashSet<String> {
+        self.nodes
+            .values()
+            .filter(|n| n.last_synced_cloud_version > 0)
+            .map(|n| n.node_id.clone())
+            .collect()
+    }
+
+    /// Forget everything the workspace gave this database: the per-node and edge
+    /// maps, both cursors, the collection set, queued cloud deletes and the pull
+    /// freezes. The bound identity (`bound_person_id`, `bound_uid`, `bound_at`) and
+    /// the stop state stay, because "Sign out and unbind" is the step that ends them.
+    ///
+    /// Without the cursor reset, re-binding the same workspace after a wipe would skip
+    /// every row below the old cursor and the database would stay empty. Caller
+    /// persists via `save`.
+    pub fn reset_workspace_data(&mut self) {
+        for id in self.nodes.keys().cloned().collect::<Vec<_>>() {
+            self.removed.insert(id);
+        }
+        self.nodes.clear();
+        self.dirty.clear();
+        for id in self.edge_endpoints.keys().cloned().collect::<Vec<_>>() {
+            self.edges_removed.insert(id);
+        }
+        self.edge_endpoints.clear();
+        self.edges_dirty.clear();
+        self.state.last_sync_cursor = None;
+        self.state.last_rel_cursor = None;
+        self.state.last_full_sync = None;
+        self.state.known_collections.clear();
+        self.state.pending_deletes.clear();
+        self.pull_gap_open = false;
+        self.subscription_covering = false;
+        self.failed_live_apply_floor = None;
+    }
+
+    /// End the binding to the workspace: forget the bound identity and when it was
+    /// bound, lift the stop state and reset the synced-state map and cursors. Used by the unbind, so a later bind starts
+    /// clean. Caller persists via `save`.
+    pub fn clear_workspace_binding(&mut self) {
+        self.clear_bound_person_id();
+        self.state.local_person_id = None;
+        self.state.local_uid = None;
+        self.state.bound_at = None;
+        self.state.workspace_terminal = None;
+        self.state.removal_at = None;
+        // The map and cursors describe the old workspace; the next one starts clean.
+        self.reset_workspace_data();
     }
 
     // ── Pending cloud deletes ─────────────────────────────────────────────────
@@ -2254,6 +2419,119 @@ mod tests {
         assert!(
             read_dir.all(|e| e.unwrap().file_name() == "state.json"),
             "unexpected files found alongside state.json"
+        );
+    }
+
+    // ── workspace status and the removal wipe ─────────────────────────────────
+
+    /// Only a node that actually reached the cloud counts as synced: an entry holding
+    /// nothing but an error or a pending confirmation is not workspace data.
+    #[test]
+    fn synced_node_ids_lists_only_nodes_that_landed() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.mark_synced("landed", 2);
+        mgr.mark_pending_confirmation("pending-only", 1);
+        mgr.record_node_error("errored-only", make_error());
+        mgr.mark_synced("zero", 0);
+
+        let ids = mgr.synced_node_ids();
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains("landed"));
+    }
+
+    #[test]
+    fn the_stop_state_survives_a_restart_and_is_cleared_by_name() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.workspace_terminal(), None);
+        mgr.set_workspace_terminal(WorkspaceTerminal::Suspended);
+        mgr.save().unwrap();
+
+        let mut reloaded = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(
+            reloaded.workspace_terminal(),
+            Some(WorkspaceTerminal::Suspended)
+        );
+        reloaded.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
+        reloaded.save().unwrap();
+        assert_eq!(
+            SyncStateManager::load(path.clone())
+                .unwrap()
+                .workspace_terminal(),
+            Some(WorkspaceTerminal::RemovedPendingWipe)
+        );
+        reloaded.clear_workspace_terminal();
+        reloaded.save().unwrap();
+        assert_eq!(
+            SyncStateManager::load(path).unwrap().workspace_terminal(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_bind_instant_is_kept_across_a_sign_out_and_cleared_by_an_unbind() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        assert_eq!(mgr.bound_at(), None);
+        mgr.set_bound_person_id("p", "u");
+        let first = mgr.bound_at().expect("recorded at the first bind");
+
+        // Sign-out clears the identity but not when the database was bound; the next
+        // sign-in keeps the original instant.
+        mgr.clear_bound_person_id();
+        assert_eq!(mgr.bound_at(), Some(first));
+        mgr.set_bound_person_id("p", "u");
+        assert_eq!(mgr.bound_at(), Some(first));
+
+        // The kept person survives a sign-out, and the synced map describes one
+        // workspace only.
+        assert_eq!(mgr.local_person_id(), Some("p"));
+        mgr.mark_synced("old-workspace-node", 3);
+        mgr.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
+        assert!(mgr.removal_at().is_some());
+        mgr.clear_workspace_binding();
+        assert_eq!(mgr.local_person_id(), None);
+        assert_eq!(mgr.removal_at(), None);
+        assert!(mgr.synced_node_ids().is_empty());
+        assert_eq!(mgr.bound_at(), None);
+        assert_eq!(mgr.bound_person_id(), None);
+        assert_eq!(mgr.workspace_terminal(), None);
+    }
+
+    /// The reset empties the on-disk per-node and edge tables too, not just memory,
+    /// and keeps the identity and the stop state.
+    #[test]
+    fn reset_workspace_data_empties_the_maps_and_cursors_on_disk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("n1", 4);
+        mgr.record_edge_endpoints("e1", "n1", "n2");
+        mgr.set_sync_cursor(9);
+        mgr.set_rel_cursor(7);
+        mgr.set_known_collections(vec!["c1".into()]);
+        mgr.mark_pending_delete("gone");
+        mgr.set_bound_person_id("p", "u");
+        mgr.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
+        mgr.save().unwrap();
+
+        mgr.reset_workspace_data();
+        mgr.save().unwrap();
+
+        let back = SyncStateManager::load(path).unwrap();
+        assert!(back.synced_node_ids().is_empty());
+        assert!(back.get_node_state("n1").is_none());
+        assert!(back.edge_endpoints("e1").is_none());
+        assert_eq!(back.last_sync_cursor(), None);
+        assert_eq!(back.last_rel_cursor(), None);
+        assert!(back.known_collections().is_empty());
+        assert!(back.pending_deletes().is_empty());
+        assert_eq!(back.bound_person_id(), Some("p"));
+        assert_eq!(
+            back.workspace_terminal(),
+            Some(WorkspaceTerminal::RemovedPendingWipe)
         );
     }
 }

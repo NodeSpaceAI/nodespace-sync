@@ -27,7 +27,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use futures::future::select_all;
 use nodespace_core::EventEnvelope;
-use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
 
 use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
@@ -117,6 +117,11 @@ where
     /// Conflict journal + local resolver for writes that lose (version OCC,
     /// delete-wins, row-level security). `None` disables journaling (tests).
     pub conflicts: Option<ConflictHandling>,
+    /// Raised each time the database refuses a live push (row-level security).
+    /// The caller answers it by re-reading the person's workspace status, since a
+    /// removed or suspended identity is refused on every write. `None` raises
+    /// nothing (tests).
+    pub rls_rejection: Option<Arc<Notify>>,
 }
 
 /// Orchestrator handle. Construct via [`SupabaseSyncService::new`], drive with
@@ -179,6 +184,7 @@ where
             cancel,
             sync_state,
             conflicts,
+            rls_rejection,
         } = config;
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
@@ -225,6 +231,7 @@ where
             cancel: cancel.clone(),
             sync_state,
             conflicts,
+            rls_rejection,
         });
 
         // In-service JWT-refresh loop: only for the internal bus, and only when a
@@ -369,6 +376,7 @@ mod tests {
             cancel: CancellationToken::new(),
             sync_state: None,
             conflicts: None,
+            rls_rejection: None,
         })
     }
 
@@ -406,6 +414,7 @@ mod tests {
             cancel: cancel.clone(),
             sync_state: None,
             conflicts: None,
+            rls_rejection: None,
         });
         let mut status = svc.subscribe_status();
         let handle = tokio::spawn(svc.run());

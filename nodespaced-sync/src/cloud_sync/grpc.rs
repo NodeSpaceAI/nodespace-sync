@@ -848,9 +848,14 @@ impl CloudSyncSvc {
         let _transition = self.transition_lock.lock().await;
         let db_id = self.active_or_default_db_id().await;
         if tenant_schema.is_empty() {
-            self.unbind_locked(&db_id)
-                .await
-                .map_err(|e| Status::internal(format!("unbind: {e:#}")))?;
+            self.unbind_locked(&db_id).await.map_err(|e| {
+                let msg = format!("{e:#}");
+                if msg.contains("removal wipe incomplete") {
+                    Status::failed_precondition(msg)
+                } else {
+                    Status::internal(format!("unbind: {msg}"))
+                }
+            })?;
             return Ok(Response::new(BindTenantResponse::default()));
         }
         let Some(token) = self.token_store.current().await else {
@@ -964,12 +969,27 @@ impl CloudSyncSvc {
     /// Unbind `db_id` (the database goes local-only) and forget what its bind
     /// recorded. Assumes the transition lock is held.
     async fn unbind_locked(&self, db_id: &str) -> anyhow::Result<()> {
+        let sync_state = self.sync_state_for(db_id).await?;
+        // The unbind resets the synced-state map, which would turn the leftovers of an
+        // unfinished removal wipe into ordinary local notes that no later removal
+        // could select. Finish that wipe first, or refuse the unbind.
+        if let Ok(id) = self.manager.resolve_database_id(Some(db_id)).await {
+            let ns = self
+                .manager
+                .get_or_open(&id)
+                .await?
+                .node_service_grpc
+                .node_service();
+            super::status::complete_pending_wipe(&ns, &sync_state).await?;
+        }
         let ns = super::write_tenant_binding(&self.manager, db_id, "", "", false).await?;
         crate::sync_settings::set_auth_status(&ns, crate::sync_settings::AUTH_LOCAL).await?;
-        let sync_state = self.sync_state_for(db_id).await?;
         {
             let mut st = sync_state.lock().await;
             st.clear_bind_record();
+            // Also ends the removed or suspended state, the kept person and account,
+            // and the synced-state map of the workspace being left.
+            st.clear_workspace_binding();
             st.save()?;
         }
         self.activate_locked(db_id.to_string()).await?;
@@ -3660,6 +3680,104 @@ mod tests {
             );
         }
         svc.deactivate_locked().await; // stop the parked orchestrator task
+    }
+
+    /// "Sign out and unbind" is a `BindTenant` with an empty schema: it ends the
+    /// removed (or suspended) state recorded for that database, so a re-admitted
+    /// person can bind again, and it touches only the database named.
+    #[tokio::test]
+    async fn unbinding_lifts_the_removed_state_of_that_database_only() {
+        use nodespace_sync::state::WorkspaceTerminal;
+
+        let (svc, dir) = make_test_svc().await;
+        let boot = svc.default_db_id.clone();
+        let other = svc
+            .manager
+            .create("Other".into(), Some(dir.path().join("other.db")))
+            .await
+            .unwrap()
+            .id
+            .to_string();
+        let other_path = super::super::sync_state_path(&svc.state_root, "alice", &other);
+        {
+            let mut st = SyncStateManager::load(other_path.clone()).unwrap();
+            st.set_bound_person_id("p-other", "u");
+            st.set_workspace_terminal(WorkspaceTerminal::Removed);
+            st.save().unwrap();
+        }
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_bound_person_id("p-boot", "u");
+            st.set_workspace_terminal(WorkspaceTerminal::Removed);
+        }
+
+        svc.bind_workspace_rpc(String::new(), String::new())
+            .await
+            .unwrap();
+
+        {
+            let st = svc.sync_state.lock().await;
+            assert_eq!(st.workspace_terminal(), None);
+            assert_eq!(st.bound_person_id(), None);
+            assert_eq!(st.bound_at(), None);
+            assert_eq!(st.account_uid(), None);
+        }
+        assert_eq!(
+            SyncStateManager::load(other_path)
+                .unwrap()
+                .workspace_terminal(),
+            Some(WorkspaceTerminal::Removed),
+            "another database's state is not reached"
+        );
+        let _ = boot;
+        svc.deactivate_locked().await;
+    }
+
+    /// "Sign out and unbind" on a database whose removal wipe was left unfinished
+    /// finishes the wipe first, so the leftovers are not turned into ordinary local
+    /// notes by the map reset that the unbind performs.
+    #[tokio::test]
+    async fn unbinding_finishes_an_unfinished_removal_wipe_first() {
+        use nodespace_sync::state::WorkspaceTerminal;
+
+        let (svc, _dir) = make_test_svc().await;
+        let boot = svc.default_db_id.clone();
+        let id = svc.manager.resolve_database_id(Some(&boot)).await.unwrap();
+        let ns = svc
+            .manager
+            .get_or_open(&id)
+            .await
+            .unwrap()
+            .node_service_grpc
+            .node_service();
+        let note = "00000000-0000-4000-8000-0000000000a1".to_string();
+        ns.create_node(nodespace_core::Node::new_with_id(
+            note.clone(),
+            "text".into(),
+            "left over".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.mark_synced(&note, 3);
+            st.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
+        }
+
+        svc.bind_workspace_rpc(String::new(), String::new())
+            .await
+            .unwrap();
+
+        assert!(
+            ns.get_node(&note).await.unwrap().is_none(),
+            "the wipe finished"
+        );
+        let st = svc.sync_state.lock().await;
+        assert_eq!(st.workspace_terminal(), None);
+        assert!(st.synced_node_ids().is_empty());
+        drop(st);
+        svc.deactivate_locked().await;
     }
 
     /// A workspace is bound without a landing collection: the schema alone makes the

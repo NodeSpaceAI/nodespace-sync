@@ -21,9 +21,7 @@ use nodespace_sync::echo::{cloud_version_for_echo, EchoGuard};
 use nodespace_sync::migration::push::{
     is_migratable_id, node_row, push_children_edges_limited, push_node, NodePushOutcome,
 };
-use nodespace_sync::pull::membership::{
-    fetch_my_tenant_memberships, terminal_state_for, TerminalState,
-};
+use nodespace_sync::pull::membership::TerminalState;
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
 use nodespace_sync::push::supabase::{
@@ -49,6 +47,10 @@ use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
 use super::identity::jwt_email;
 use super::reconnect::run_catch_up_cycle;
+use super::status::{
+    evaluate_gate, park_until_recheck, poll_interval, Gate, StatusWatch, REMOVED_MESSAGE,
+    SUSPENDED_MESSAGE,
+};
 use super::{OrchestratorHandles, SyncConfig, SYNC_TABLES};
 
 /// Nodes/parents processed per concurrent page. Bounds the in-flight future set and
@@ -185,10 +187,6 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     const BACKOFF_BASE: Duration = Duration::from_secs(2);
     const BACKOFF_CAP: Duration = Duration::from_secs(60);
     const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
-    // How often a parked terminal session re-checks the registry for recovery
-    // (a re-admission / re-subscription flipping the status back to active). A
-    // token change wakes it sooner; this bounds the worst case.
-    const TERMINAL_RECHECK: Duration = Duration::from_secs(60);
     let mut backoff = BACKOFF_BASE;
 
     // Permanently-rejected push ids, shared across every reconnect's sweep so a
@@ -254,19 +252,29 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             continue;
         };
 
-        // --- Step 1.7 — terminal-state gate (sync#371) ---
-        // Before building the live sync service, consult the AUTHORITATIVE registry
-        // status for the bound tenant (`my_tenant_memberships`). `removed` → evicted,
-        // `suspended` → subscription-expired. On a terminal status we retain ALL local
-        // data, spawn NO sync/push task (so the outbox is parked — nothing uploads and
-        // nothing is discarded), surface distinct copy on the pill, and park until
-        // recovery (a re-admission re-auths the token, or a re-subscription flips the
-        // status back to active) or cancellation — re-checking on each wake. A fetch
-        // ERROR is an OUTAGE, never an eviction (`detect_terminal_state` returns `None`
-        // on error), so we fall through and connect normally rather than guessing a
-        // terminal state from a transient failure.
-        if let Some(terminal) = detect_terminal_state(&config, &token.access_token).await {
-            let (state, detail) = terminal_pill(terminal, &config.schema);
+        // --- Step 1.7 — workspace status gate (ADR-096 §7) ---
+        // Before building the live sync service, read the person's own row for the
+        // bound workspace (`my_tenant_memberships`) and apply it:
+        //   - `removed`: the workspace's data is wiped from this device (the
+        //     synced-state map plus the never-synced nodes created in it, never the
+        //     local-only AI chats), and the state is final until "Sign out and unbind".
+        //   - `suspended`: nothing is pushed or pulled and nothing is deleted; the row
+        //     is read again every five minutes and sync resumes when it is `active`.
+        // A fetch ERROR is an OUTAGE, never a state: it connects normally, except that
+        // a suspension already recorded on disk stays in force.
+        let gate = evaluate_gate(
+            &config,
+            &token.access_token,
+            &sync_service_local,
+            &handles.sync_state,
+        )
+        .await;
+        if gate != Gate::Proceed {
+            let terminal = match gate {
+                Gate::Removed => TerminalState::Removed,
+                _ => TerminalState::Suspended,
+            };
+            let (state, detail) = terminal_pill(terminal);
             let user_email = jwt_email(&token.access_token).unwrap_or_default();
             let _ = handles.user_email_tx.send(user_email.clone());
             let _ = status_tx.send(SyncStatusEvent {
@@ -278,13 +286,16 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             warn!(
                 ?terminal,
                 schema = %config.schema,
-                "terminal sync state — parking session; local data retained, outbox parked"
+                "sync stopped by the workspace status — parking the session"
             );
-            tokio::select! {
-                _ = cancel.cancelled() => continue,
-                _ = tokio::time::sleep(TERMINAL_RECHECK) => {}
-                _ = handles.token_store.wait_for_change() => {}
-            }
+            // A removal is final until the unbind, so it waits for a new sign-in or
+            // cancellation only; a suspension also polls.
+            park_until_recheck(
+                &cancel,
+                handles.token_store.wait_for_change(),
+                poll_interval(gate),
+            )
+            .await;
             continue;
         }
 
@@ -462,6 +473,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // `run_until_signed_out` for why racing `svc.run()` against sign-out in a
         // bare `select!` (the previous shape here) leaked them instead.
         let svc_cancel = cancel.child_token();
+        // Raised by the live push path when the database refuses a write (row-level
+        // security); the status watcher answers it with a status check.
+        let rls_rejection = Arc::new(Notify::new());
+        // Held while a catch-up cycle or the timed collection reconcile runs, so the
+        // three never overlap on the shared sync state.
+        let catch_up_lock = Arc::new(Mutex::new(()));
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
             realtime,
             postgrest,
@@ -484,6 +501,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             // the connect-heal sweep skips the already-synced graph next reconnect.
             sync_state: Some(handles.sync_state.clone()),
             conflicts: Some(conflicts.clone()),
+            rls_rejection: Some(rls_rejection.clone()),
         });
 
         // Tracks whether the background startup catch-up (below) has finished. The
@@ -629,15 +647,18 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let sync_state = handles.sync_state.clone();
             let sweep_cancel = cancel.clone();
             let progress_tx = progress_tx.clone();
+            let catch_up_lock = catch_up_lock.clone();
+            let rls_rejection = rls_rejection.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = sweep_cancel.cancelled() => {}
                     _ = async {
+                        let _cycle = catch_up_lock.lock().await;
                         // One reconnect catch-up cycle — the same one every
                         // resubscription runs (see `gap_catch_up` below), so a session
                         // start and a mid-session reconnect close the pull gap
                         // identically.
-                        run_catch_up_cycle(
+                        let completed = run_catch_up_cycle(
                             &config,
                             &jwt,
                             &sync_service_local,
@@ -645,6 +666,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             &progress_tx,
                         )
                         .await;
+                        // A cycle that found the workspace stopped (or failed) asks
+                        // the status watcher to look, so the live session does not
+                        // keep running until the next timer.
+                        if !completed {
+                            rls_rejection.notify_one();
+                        }
                     } => {
                         let _ = sweep_done_tx.send(true);
                     }
@@ -674,6 +701,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let notify = gap_catch_up.clone();
             let progress_tx = progress_tx.clone();
             let mut sweep_done_rx = sweep_done_rx.clone();
+            let catch_up_lock = catch_up_lock.clone();
+            let rls_rejection = rls_rejection.clone();
             // The LIVE token bus, not the seed JWT: a gap caused by a token rotation
             // is reported after the new identity joined, so the seed may already be
             // expired by the time this replays.
@@ -739,6 +768,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     info!(
                         "realtime gap catch-up: replaying the window the live cursor is held below"
                     );
+                    let cycle = catch_up_lock.lock().await;
                     let completed = run_catch_up_cycle(
                         &config,
                         &jwt,
@@ -747,7 +777,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         &progress_tx,
                     )
                     .await;
+                    drop(cycle);
                     last_cycle = Some(tokio::time::Instant::now());
+                    if !completed {
+                        rls_rejection.notify_one();
+                    }
                     if completed {
                         retry = GAP_CATCH_UP_RETRY;
                         continue;
@@ -833,6 +867,23 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             })
         };
 
+        // Status watcher: re-reads the person's row after every token refresh, on the
+        // first refused write and every five minutes; reconciles collection membership
+        // only while the row is proven `active`; and stops the live session when the
+        // workspace is suspended or the person removed (the loop then applies it).
+        let status_watch = tokio::spawn(
+            StatusWatch {
+                config: config.clone(),
+                token_rx: token_rx.clone(),
+                rls_rejection: rls_rejection.clone(),
+                stop_session: svc_cancel.clone(),
+                catch_up_lock: catch_up_lock.clone(),
+                ns: sync_service_local.clone(),
+                sync_state: handles.sync_state.clone(),
+            }
+            .run(cancel.clone()),
+        );
+
         let _ = handles.auth_state_tx.send(AuthState::Authenticated);
         // Run until the service exits OR the user signs out (S6). Mark the
         // current sign-out generation seen first, then react only to a NEW bump.
@@ -852,6 +903,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         bridge.abort();
         unsynced_sweep.abort();
         token_refresh.abort();
+        status_watch.abort();
         startup_sweep.abort();
         gap_catch_up_task.abort();
         push_gate.abort();
@@ -867,6 +919,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let _ = bridge.await;
         let _ = unsynced_sweep.await;
         let _ = token_refresh.await;
+        let _ = status_watch.await;
         let _ = startup_sweep.await;
         let _ = gap_catch_up_task.await;
         let _ = push_gate.await;
@@ -939,43 +992,12 @@ where
     }
 }
 
-/// Consult the authoritative registry status for the bound tenant and return the
-/// terminal sync state, if any (sync#371). `removed` → Evicted, `suspended` →
-/// SubscriptionExpired. Returns `None` on active/pending/unknown/absent AND on any
-/// fetch ERROR — a transport failure is an OUTAGE, never an eviction, so the caller
-/// connects normally and retries. The registry (not an RLS-empty read or a 42501)
-/// is the only signal trusted to enter a terminal state, per the issue's
-/// "never guess from errors alone".
-pub(super) async fn detect_terminal_state(config: &SyncConfig, jwt: &str) -> Option<TerminalState> {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    match fetch_my_tenant_memberships(&http, &config.base_url, &config.anon_key, jwt).await {
-        Ok(memberships) => terminal_state_for(&memberships, &config.schema),
-        Err(e) => {
-            warn!(error = %e, "terminal-state gate: my_tenant_memberships fetch failed — treating as outage, connecting normally");
-            None
-        }
-    }
-}
-
-/// The pill state + user-facing copy for a terminal sync state (sync#371). The two
-/// states differ only in copy + recoverability: eviction recovers via the owner or an admin
-/// adding the person again; a lapsed subscription recovers via re-subscription (data stays,
-/// local-only mode, the parked outbox drains on resume).
-fn terminal_pill(state: TerminalState, schema: &str) -> (PbState, String) {
+/// The pill state and copy for a state that stops the session. The app pairs the
+/// removed state with its "Sign out and unbind" action.
+fn terminal_pill(state: TerminalState) -> (PbState, String) {
     match state {
-        TerminalState::Evicted => (
-            PbState::Evicted,
-            format!("You were removed from workspace {schema}; your local copy is intact."),
-        ),
-        TerminalState::SubscriptionExpired => (
-            PbState::SubscriptionExpired,
-            "Subscription expired — your data stays available in local-only mode. \
-             Re-subscribe to resume sync automatically."
-                .to_string(),
-        ),
+        TerminalState::Removed => (PbState::Evicted, REMOVED_MESSAGE.to_string()),
+        TerminalState::Suspended => (PbState::SubscriptionExpired, SUSPENDED_MESSAGE.to_string()),
     }
 }
 
@@ -2392,23 +2414,18 @@ mod tests {
     }
 
     #[test]
-    fn terminal_pill_maps_state_and_names_the_workspace() {
-        // Eviction → EVICTED, names the workspace, promises the local copy is intact.
-        let (state, detail) = terminal_pill(TerminalState::Evicted, "tenant_demo");
+    fn terminal_pill_maps_state_to_the_documented_copy() {
+        // Removal → EVICTED with the removed copy (the app adds "Sign out and unbind").
+        let (state, detail) = terminal_pill(TerminalState::Removed);
         assert_eq!(state, PbState::Evicted);
-        assert!(
-            detail.contains("tenant_demo"),
-            "eviction copy names the workspace"
-        );
-        assert!(
-            detail.contains("intact"),
-            "eviction reassures data is retained"
-        );
-        // Subscription lapse → SUBSCRIPTION_EXPIRED, local-only + resume messaging.
-        let (state, detail) = terminal_pill(TerminalState::SubscriptionExpired, "tenant_demo");
+        assert_eq!(detail, "You have been removed from this workspace.");
+        // Suspension → the state the app shows as the suspended message.
+        let (state, detail) = terminal_pill(TerminalState::Suspended);
         assert_eq!(state, PbState::SubscriptionExpired);
-        assert!(detail.to_lowercase().contains("local-only"));
-        assert!(detail.to_lowercase().contains("re-subscribe"));
+        assert_eq!(
+            detail,
+            "Sync is suspended. Please contact your admin or owner."
+        );
         // The two states carry distinct pill states (not collapsed to ERROR).
         assert_ne!(PbState::Evicted, PbState::SubscriptionExpired);
     }

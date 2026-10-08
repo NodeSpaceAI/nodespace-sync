@@ -115,6 +115,7 @@ use super::apply::{
     cold_rel_cursor_advance, is_node_delete, reconcile_mentions_sweep, ColdRelSweep, EdgeCache,
     OrderCache, PageApplyOutcome,
 };
+use super::status::{check_workspace_status, WorkspaceStatus};
 use super::SyncConfig;
 
 /// Persist the node `sync_seq` cursor mid-replay, after a page has DURABLY applied,
@@ -169,6 +170,21 @@ pub async fn run_catch_up_cycle(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     progress_tx: &watch::Sender<String>,
 ) -> bool {
+    // The workspace status comes first. A suspended or removed identity reads an EMPTY
+    // `my_collection_ids()`, which taken literally is "access to every collection
+    // lost" and would drop each synced subtree; suspension deletes nothing. So a
+    // cycle that finds the workspace stopped does no replay, no reconcile and no
+    // cursor or freeze change at all — the stopped session is torn down by its
+    // watcher, and the next start re-reads the status.
+    if let status @ (WorkspaceStatus::Suspended | WorkspaceStatus::Removed) =
+        check_workspace_status(config, jwt).await
+    {
+        warn!(
+            ?status,
+            "reconnect catch-up: workspace not active — nothing replayed or reconciled"
+        );
+        return false;
+    }
     let freezes = sync_state.lock().await.capture_freezes();
     // The cursor advance the replay computes is WITHHELD (returned, not persisted)
     // and released by persist_reconnect_cursor only once the access-aware membership

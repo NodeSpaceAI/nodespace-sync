@@ -229,6 +229,7 @@ async fn spawn_device(
         cancel,
         sync_state: None,
         conflicts: None,
+        rls_rejection: None,
     });
     let status = svc.subscribe_status();
     let handle = tokio::spawn(svc.run());

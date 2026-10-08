@@ -213,11 +213,12 @@ pub async fn call_membership_rpc(
 pub enum MembershipStatus {
     /// Admitted and syncing normally.
     Active,
-    /// Access paused — a lapsed subscription (billing) parks the workspace
-    /// read-only/local-only until re-subscription within the retention window.
+    /// The workspace is suspended (an operator act). Sync stops, nothing is deleted,
+    /// and the status is read again until the row is `active`.
     Suspended,
-    /// Removed from the tenant — the user's `auth_links` row is gone/removed.
-    /// Recovery only by the owner or an admin adding the person again (re-runs the bind flow).
+    /// The person was removed from the workspace (deactivation; nothing is deleted
+    /// in the cloud). The device wipes the workspace's data. Recovery is the owner
+    /// or an admin adding the person again, then "Sign out and unbind" and a new bind.
     Removed,
     /// A status string the client doesn't recognize — treated as non-terminal
     /// (never evict on an unknown value; a newer server enum must not strand a
@@ -250,30 +251,27 @@ impl MembershipStatus {
         }
     }
 
-    /// The terminal sync state this status maps to, if any (see `TerminalState`):
-    /// `removed → Evicted`, `suspended → SubscriptionExpired`. `active` / an unknown
-    /// value are **not** terminal (return `None`) — the session keeps
-    /// running / reconnecting.
+    /// The terminal sync state this status maps to, if any: `removed → Removed`,
+    /// `suspended → Suspended`. `active` / `pending` / an unknown value are **not**
+    /// terminal (return `None`).
     pub fn terminal_state(&self) -> Option<TerminalState> {
         match self {
-            Self::Removed => Some(TerminalState::Evicted),
-            Self::Suspended => Some(TerminalState::SubscriptionExpired),
+            Self::Removed => Some(TerminalState::Removed),
+            Self::Suspended => Some(TerminalState::Suspended),
             Self::Active | Self::Unknown(_) => None,
         }
     }
 }
 
-/// A terminal sync state: the session stops, ALL local data is retained, the
-/// outbox is parked (no retry loop, no discard), and the sync pill shows distinct
-/// copy. The two states share machinery and differ only in copy + recoverability.
+/// A state that stops the sync session. The two share machinery and differ in what
+/// they do to local data: a removal wipes the workspace's data, a suspension deletes
+/// nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalState {
-    /// Removed from the workspace (`removed`). Recovery only by the owner or an admin adding the person again.
-    Evicted,
-    /// Subscription lapsed (`suspended`). Cached data stays (local-only mode);
-    /// re-subscription within the retention window drains the parked outbox and
-    /// sync resumes automatically.
-    SubscriptionExpired,
+    /// Removed from the workspace (`removed`).
+    Removed,
+    /// The workspace is suspended (`suspended`); sync resumes when it is `active`.
+    Suspended,
 }
 
 /// A tenant the signed-in user belongs to, as returned by `my_tenant_memberships()`.
@@ -388,9 +386,8 @@ pub fn parse_tenant_memberships(body: &str) -> Result<Vec<TenantMembership>> {
 
 /// The registry status for one specific tenant among the caller's memberships,
 /// matched by tenant id **or** schema name. `None` when the tenant isn't in the
-/// list at all — an absent `auth_links` row, which the caller treats exactly like
-/// `removed` (the row was deleted, e.g. after full tenant deletion), NOT like an
-/// outage (an outage is a fetch error, handled separately by the caller).
+/// list at all. The caller treats absence as unverified, never as `removed`: a
+/// shape mismatch or a half-applied server state must not wipe a database.
 pub fn status_for_tenant<'a>(
     memberships: &'a [TenantMembership],
     tenant_or_schema: &str,
@@ -429,19 +426,6 @@ pub fn select_tenant(memberships: &[TenantMembership]) -> TenantSelection {
         1 => TenantSelection::AutoSelect(active.pop().expect("len checked == 1")),
         _ => TenantSelection::Picker(active),
     }
-}
-
-/// The terminal sync state for the daemon's bound tenant, given the caller's
-/// memberships (see `TerminalState`). `None` when the tenant is active, unknown, or
-/// **not present** in the list. Absence is deliberately NON-terminal: a benign RPC
-/// shape mismatch (e.g. the row is keyed by an id the daemon can't match against
-/// its schema name) must never false-evict a user; only an explicit
-/// `removed`/`suspended` status on the matched tenant is authoritative.
-pub fn terminal_state_for(
-    memberships: &[TenantMembership],
-    tenant_or_schema: &str,
-) -> Option<TerminalState> {
-    status_for_tenant(memberships, tenant_or_schema).and_then(|s| s.terminal_state())
 }
 
 /// The membership delta between the last-known set and the current set.
@@ -743,15 +727,15 @@ mod tests {
 
     #[test]
     fn only_removed_and_suspended_are_terminal() {
-        // removed → Evicted, suspended → SubscriptionExpired; everything else keeps
-        // the session running (never evict on active/unknown).
+        // removed → Removed, suspended → Suspended; everything else keeps
+        // the session running (never wipe on active/unknown).
         assert_eq!(
             MembershipStatus::Removed.terminal_state(),
-            Some(TerminalState::Evicted)
+            Some(TerminalState::Removed)
         );
         assert_eq!(
             MembershipStatus::Suspended.terminal_state(),
-            Some(TerminalState::SubscriptionExpired)
+            Some(TerminalState::Suspended)
         );
         assert_eq!(MembershipStatus::Active.terminal_state(), None);
         assert_eq!(
@@ -805,34 +789,7 @@ mod tests {
         assert_eq!(
             status_for_tenant(&rows, "t-absent"),
             None,
-            "a tenant not in the membership list yields None (caller treats as removed, not outage)"
-        );
-    }
-
-    #[test]
-    fn terminal_state_for_maps_bound_tenant_and_absent_is_non_terminal() {
-        let rows = parse_tenant_memberships(
-            r#"[
-                {"tenant_id":"t-active","tenant_schema":"tenant_active","status":"active"},
-                {"tenant_id":"t-gone","tenant_schema":"tenant_gone","status":"removed"},
-                {"tenant_id":"t-lapsed","tenant_schema":"tenant_lapsed","status":"suspended"}
-            ]"#,
-        )
-        .unwrap();
-        assert_eq!(terminal_state_for(&rows, "tenant_active"), None);
-        assert_eq!(
-            terminal_state_for(&rows, "tenant_gone"),
-            Some(TerminalState::Evicted)
-        );
-        assert_eq!(
-            terminal_state_for(&rows, "t-lapsed"),
-            Some(TerminalState::SubscriptionExpired),
-            "matched by tenant id too"
-        );
-        assert_eq!(
-            terminal_state_for(&rows, "tenant_never_heard_of"),
-            None,
-            "absence must be non-terminal — a shape mismatch must never false-evict"
+            "a tenant not in the membership list yields None (the caller treats it as unverified)"
         );
     }
 
