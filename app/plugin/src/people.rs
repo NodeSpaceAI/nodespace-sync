@@ -80,7 +80,10 @@ where
     match tokio::time::timeout(PEOPLE_TIMEOUT, f(client)).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(status)) => Err(refusal(&status)),
-        Err(_elapsed) => Err(format!("{what} timed out")),
+        Err(_elapsed) => {
+            tracing::warn!("nodespace-sync: {what} timed out");
+            Err("The request timed out. Try again.".to_string())
+        }
     }
 }
 

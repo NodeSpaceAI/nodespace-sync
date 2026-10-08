@@ -60,7 +60,8 @@
   const signedInEmail = $derived(accountView.kind === 'signed-in' ? accountView.email : '');
   const view = $derived(people.view);
   const viewer = $derived(view.kind === 'ready' || view.kind === 'failed' ? view.viewer : null);
-  const roles = $derived(addableRoles(viewer));
+  // Controls only for a list the database served: a refused list offers none.
+  const roles = $derived(view.kind === 'ready' ? addableRoles(view.viewer) : []);
   const busy = $derived(isBusy(people));
 
   onMount(() => {
@@ -102,15 +103,22 @@
       people = onLoaded(people, { kind: 'hidden' });
       return;
     }
-    const members = await attempt(listTenantMembers);
+    // A reply that is not a list is a failed read: the role stays unknown and nothing is shown.
+    const asList = <T,>(read: Loaded<T[]>): Loaded<T[]> =>
+      read.ok && !Array.isArray(read.value) ? { ok: false, message: 'Unexpected reply.' } : read;
+    const members = asList(await attempt(listTenantMembers));
     // Only an owner or an admin asks for the list: for anyone else the call is never made.
     const first = composeView(email, members, null);
     let next = first;
     if (first.kind === 'loading') {
-      const list = await attempt(listPeople);
+      const list = asList(await attempt(listPeople));
       next = composeView(email, members, list);
     }
-    if (mine === generation) people = onLoaded(people, next);
+    if (mine === generation) {
+      people = onLoaded(people, next);
+      // A confirmation belongs to the list it was opened on.
+      confirming = null;
+    }
   }
 
   $effect(() => {
@@ -119,6 +127,8 @@
     untrack(() => {
       people = initialPeopleState;
       confirming = null;
+      emailInput = '';
+      emailError = '';
       load(email);
     });
   });
@@ -133,13 +143,16 @@
 
   async function act<T>(kind: 'add' | 'remove' | 'role', email: string, call: () => Promise<T>, notice: (result: T) => string, onOk?: () => void): Promise<void> {
     people = onActionStarted(people, kind, email);
+    const who = signedInEmail;
     try {
       const result = await call();
+      if (who !== signedInEmail) return;
       people = onActionDone(people, notice(result));
       onOk?.();
       // Confirmed by the database, then shown: the list is read again, not edited.
       await load(signedInEmail);
     } catch (error) {
+      if (who !== signedInEmail) return;
       people = onActionRefused(people, failureText(error));
       // A refusal may mean the rules changed since the list was read: read it again.
       await load(signedInEmail);
@@ -173,6 +186,12 @@
     const pending = confirming;
     if (!pending) return;
     confirming = null;
+    // Act only if the row is still offered this action in the list as it is now.
+    if (view.kind !== 'ready') return;
+    const current = view.rows.find((r) => r.email === pending.row.email);
+    if (!current) return;
+    const offered = rowActions(view.viewer, current);
+    if (pending.kind === 'remove' ? !offered.remove : !offered.changeRole || current.personId !== pending.row.personId) return;
     if (pending.kind === 'remove') {
       await act('remove', pending.row.email, () => removePerson(pending.row.email), () => REMOVED_NOTICE(pending.row.email));
     } else if (pending.to && pending.row.personId) {

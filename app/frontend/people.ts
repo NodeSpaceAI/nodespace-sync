@@ -90,7 +90,7 @@ export type PersonRow = {
   email: string;
   /** The role as the database gave it; an unknown role string is kept for display. */
   role: Role | string;
-  status: 'active' | 'removed';
+  status: 'active' | 'removed' | 'other';
   /** Whether the person signed in and bound the workspace. */
   claimed: boolean;
   /** The person node id a role change needs; `null` until the person has signed in. */
@@ -123,8 +123,8 @@ export function buildRows(people: readonly PersonEntry[], members: readonly Memb
     rows.push({
       email,
       // The roster's role is the bound identity's current one, the list's the entry's or the same identity's.
-      role: p.role,
-      status: p.status === 'removed' ? 'removed' : 'active',
+      role: normalizeRole(p.role) ?? p.role,
+      status: p.status === 'removed' ? 'removed' : p.status === 'active' ? 'active' : 'other',
       claimed: p.claimed,
       personId: p.status === 'removed' ? null : (member?.person_id ?? null),
       listed: true,
@@ -134,7 +134,7 @@ export function buildRows(people: readonly PersonEntry[], members: readonly Memb
   for (const m of members) {
     const email = lower(m.email);
     if (!email || m.status !== 'active' || seen.has(email)) continue;
-    rows.push({ email, role: m.role, status: 'active', claimed: true, personId: m.person_id, listed: false, isViewer: email === me });
+    rows.push({ email, role: normalizeRole(m.role) ?? m.role, status: 'active', claimed: true, personId: m.person_id, listed: false, isViewer: email === me });
   }
   // Stable: owner first, then admins, then members, then the removed.
   const rank = (r: PersonRow) => (r.status === 'removed' ? 3 : r.role === 'owner' ? 0 : r.role === 'tenant_admin' ? 1 : 2);
@@ -169,7 +169,9 @@ export const NOT_SIGNED_IN_NOTE = 'The role can be changed after this person has
  */
 export function rowActions(viewer: Role | null, row: PersonRow): RowActions {
   const rights = rightsOf(viewer);
-  if (!rights.visible || row.role === 'owner' || row.isViewer) return NONE;
+  // A role or status the app does not know offers nothing: unknown fails closed, like the viewer's role.
+  if (!rights.visible || row.role === 'owner' || row.isViewer || normalizeRole(row.role) === null) return NONE;
+  if (row.status === 'other') return NONE;
   const adminRow = row.role === 'tenant_admin';
   const mayTouch = !adminRow || viewer === 'owner';
   if (row.status === 'removed') return { ...NONE, readd: mayTouch };
@@ -248,7 +250,7 @@ export type Loaded<T> = { ok: true; value: T } | { ok: false; message: string };
 /**
  * The view out of the two reads. The viewer's role comes from the roster: if that read fails or the
  * role is not the owner's or an admin's, nothing is shown. A refused list (the role changed since the
- * roster was read) is shown with the database's text and no controls.
+ * roster was read) is shown with the database's text; the component offers no controls for it.
  */
 export function composeView(signedInEmail: string, members: Loaded<readonly Member[]>, people: Loaded<readonly PersonEntry[]> | null): PeopleView {
   if (!members.ok) return { kind: 'hidden' };

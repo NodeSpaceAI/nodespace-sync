@@ -313,3 +313,15 @@ describe('the texts', () => {
     expect(ADD_EXPLANATION).toContain('sign in with the account that uses this address');
   });
 });
+
+describe('review hardening', () => {
+  it('a row with an unknown role or status offers nothing, even to the owner', () => {
+    expect(rowActions('owner', row({ role: 'weird' }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
+    expect(rowActions('tenant_admin', row({ status: 'other' }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
+  });
+  it('a differently spelled admin role is still an admin row for a tenant admin', () => {
+    const rows = buildRows([entry({ email: 'a@example.com', role: 'Tenant-Admin' })], [], 'x@example.com');
+    expect(rows[0].role).toBe('tenant_admin');
+    expect(rowActions('tenant_admin', rows[0]).remove).toBe(false);
+  });
+});

@@ -372,4 +372,11 @@ describe('the People section', () => {
     expect(container.querySelectorAll('input[type="password"]')).toHaveLength(0);
     expect(screen.getByTestId('people-explanation').textContent).toContain('sign in with the account that uses this address');
   });
+
+  it('after a refused list offers no Add form', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST, overrides: { [`${P}list_people`]: () => { throw 'refused'; } } });
+    render(PeopleSection);
+    await screen.findByTestId('people-load-failed');
+    expect(screen.queryByTestId('people-add-form')).toBeNull();
+  });
 });
