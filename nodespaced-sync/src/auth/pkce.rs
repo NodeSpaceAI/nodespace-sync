@@ -510,53 +510,66 @@ mod tests {
     async fn a_foreign_state_cannot_burn_the_real_callback() {
         let worker = Arc::new(FakeWorker::start().await);
         let w = worker.clone();
+        // The browser task reports what the daemon answered, so the assertions run
+        // on the test task (a panic inside a spawned task would be swallowed).
+        let answers: Arc<Mutex<Option<tokio::task::JoinHandle<u16>>>> = Arc::new(Mutex::new(None));
+        let answers_in = answers.clone();
         let out = pkce_for(&worker, Duration::from_secs(10))
             .run_with(move |url| {
                 let a = parse_authorize(url);
                 let real = w.issue_code(&a.challenge, "tenant_acme");
                 let attacker = w.issue_code(&a.challenge, "tenant_evil");
-                tokio::spawn(async move {
+                *answers_in.lock().unwrap() = Some(tokio::spawn(async move {
                     let bad =
                         browser_redirect(&a.redirect_uri, &format!("code={attacker}&state=forged"))
                             .await;
-                    assert_eq!(bad, 400);
                     browser_redirect(&a.redirect_uri, &format!("code={real}&state={}", a.state))
                         .await;
-                });
+                    bad
+                }));
                 Ok(())
             })
             .await
             .expect("the genuine callback still wins");
         assert_eq!(out.workspace, "tenant_acme");
-        assert_eq!(
-            worker.token_requests().len(),
-            1,
-            "only the genuine code was exchanged"
-        );
+        let handle = answers.lock().unwrap().take().unwrap();
+        assert_eq!(handle.await.unwrap(), 400, "the forged callback is refused");
+        let reqs = worker.token_requests();
+        assert_eq!(reqs.len(), 1, "only the genuine code was exchanged");
+        assert_eq!(reqs[0]["code"], "code-1");
     }
 
     #[tokio::test]
     async fn callback_path_is_exactly_cb() {
         let worker = Arc::new(FakeWorker::start().await);
         let w = worker.clone();
+        let answers: Arc<Mutex<Option<tokio::task::JoinHandle<Vec<(String, u16)>>>>> =
+            Arc::new(Mutex::new(None));
+        let answers_in = answers.clone();
         let out = pkce_for(&worker, Duration::from_secs(10))
             .run_with(move |url| {
                 let a = parse_authorize(url);
                 let code = w.issue_code(&a.challenge, "tenant_acme");
                 let base = a.redirect_uri.trim_end_matches("/cb").to_string();
-                tokio::spawn(async move {
+                *answers_in.lock().unwrap() = Some(tokio::spawn(async move {
                     let q = format!("code={code}&state={}", a.state);
+                    let mut seen = Vec::new();
                     for wrong in ["/cbx", "/cb/extra", "/", "/callback", "/CB"] {
                         let s = browser_redirect(&format!("{base}{wrong}"), &q).await;
-                        assert_eq!(s, 404, "{wrong} must not be a callback");
+                        seen.push((wrong.to_string(), s));
                     }
                     browser_redirect(&a.redirect_uri, &q).await;
-                });
+                    seen
+                }));
                 Ok(())
             })
             .await
             .expect("only /cb completes the attempt");
         assert_eq!(out.workspace, "tenant_acme");
+        let seen = answers.lock().unwrap().take().unwrap().await.unwrap();
+        for (path, status) in seen {
+            assert_eq!(status, 404, "{path} must not be a callback");
+        }
         assert_eq!(worker.token_requests().len(), 1);
     }
 

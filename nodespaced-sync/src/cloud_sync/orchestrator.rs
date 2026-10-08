@@ -9,11 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-#[cfg(debug_assertions)]
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
-#[cfg(debug_assertions)]
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
 };

@@ -9,10 +9,10 @@
 # same time or hours apart — the reconnect replay catches up.
 #
 # REAL auth path (no fake JWT injection): the app's sign-in pill → daemon
-# InitiateOAuth → the DEPLOYED auth Worker **https://pro.nodespace.ai** (the
-# release app's default DEFAULT_WORKER_URL) → Supabase Auth (PKCE password grant)
-# → JWT + refresh → daemon → sync. ✅ The pro.nodespace.ai PKCE round-trip
-# (authorize → token → refresh) is live-verified (2026-06-10).
+# InitiateOAuth → the browser on the Worker host from NODESPACED_SYNC_HOST
+# (sync.nodespace.ai) → the person signs in with Google and picks the workspace in
+# the browser → /token → JWT + refresh → daemon binds that workspace → sync.
+# There is no password sign-in.
 #
 # HOW THIS DIFFERS FROM scripts/two-window-demo.sh:
 #   - two-window-demo.sh fakes auth: mints a JWT via the admin API + --auto-signin
@@ -20,7 +20,7 @@
 #   - THIS runs ONE daemon + ONE app per device and uses the REAL pill → Worker
 #     auth, so it exercises the production sign-in path across TWO devices.
 #
-# No local Worker needed: the release app talks to the deployed pro.nodespace.ai
+# No local Worker needed: the release app talks to the deployed sync.nodespace.ai
 # directly (the old per-device `wrangler dev` step is gone).
 #
 # ── Logs (for debugging a broken run later) ────────────────────────────────────
@@ -41,7 +41,7 @@
 #      publishable anon key for the daemon's Supabase data access).
 #   3. Toolchain: Rust (cargo) + bun. A RELEASE-built NodeSpace.app (this script
 #      builds it if missing; rebuild with REBUILD_APP=1 after a core change so the
-#      app's pro.nodespace.ai default is baked in).
+#      app's sync.nodespace.ai default is baked in).
 #   4. A Supabase account to sign into on both devices (same account = shared notes).
 #
 #   Usage:  bash scripts/device-sync.sh
@@ -113,13 +113,13 @@ RUST_LOG_LEVEL="${RUST_LOG:-info}"
   echo "supabase_url   : $SUPABASE_URL"
   echo "schema         : $SCHEMA"
   echo "collection     : $COLLECTION"
-  echo "auth_worker    : https://pro.nodespace.ai (release app default)"
+  echo "auth_worker    : https://sync.nodespace.ai (release app default)"
   echo "RUST_LOG       : $RUST_LOG_LEVEL"
   echo "sync_commit    : $(git -C "$SYNC" rev-parse --short HEAD 2>/dev/null)  ($(git -C "$SYNC" rev-parse --abbrev-ref HEAD 2>/dev/null))"
   echo "core_commit    : $(git -C "$CORE" rev-parse --short HEAD 2>/dev/null)  ($(git -C "$CORE" rev-parse --abbrev-ref HEAD 2>/dev/null))"
   echo "daemon_bin     : $DAEMON  (mtime $(stat -f '%Sm' "$DAEMON" 2>/dev/null || stat -c '%y' "$DAEMON" 2>/dev/null))"
   echo "app_bin        : $APP_BIN  (mtime $(stat -f '%Sm' "$APP_BIN" 2>/dev/null || stat -c '%y' "$APP_BIN" 2>/dev/null))"
-  echo "worker_healthz : $(curl -s -o /dev/null -w '%{http_code}' --max-time 8 https://pro.nodespace.ai/healthz 2>/dev/null)"
+  echo "worker_healthz : $(curl -s -o /dev/null -w '%{http_code}' --max-time 8 https://sync.nodespace.ai/healthz 2>/dev/null)"
 } > "$MANIFEST"
 echo "✓ wrote manifest: $MANIFEST"
 
@@ -142,6 +142,7 @@ fi
 echo "▶ starting daemon ($USER_ID)…"
 NODESPACED_SOCKET="$SOCK" NODESPACED_DB_PATH="$DB" \
 NODESPACED_SYNC_SUPABASE_URL="$SUPABASE_URL" NODESPACED_SYNC_ANON_KEY="$ANON_KEY" \
+NODESPACED_SYNC_HOST="${SYNC_HOST:-sync.nodespace.ai}" \
 NODESPACED_SYNC_SCHEMA="$SCHEMA" NODESPACED_SYNC_COLLECTION="$COLLECTION" \
 RUST_LOG="$RUST_LOG_LEVEL" \
   "$DAEMON" --user-id "$USER_ID" >"$DLOG" 2>&1 &
@@ -162,9 +163,9 @@ NodeSpace Sync is up on this device ($DEVICE).
 
   NEXT — sign in (do the SAME on the other device, SAME Supabase account):
     1. In the app, click the sync pill / "Sign in".
-    2. A browser opens to https://pro.nodespace.ai/authorize (the deployed Worker).
-    3. Enter your Supabase account email + password. Both devices MUST use the
-       same account to share the same notes.
+    2. A browser opens to https://sync.nodespace.ai/authorize (the Worker host).
+    3. Sign in with Google and pick the workspace. Both devices MUST use the
+       same account and workspace to share the same notes.
     4. The daemon stores the JWT and sync starts. Type a node — it appears on the
        other device (through Supabase).
 

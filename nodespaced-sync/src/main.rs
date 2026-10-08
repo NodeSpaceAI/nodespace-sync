@@ -40,6 +40,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+#[cfg(debug_assertions)]
 use clap::Parser;
 use nodespace_core::services::{CollectionService, NodeService};
 // (ADR-043 / ADR-053): build the base gRPC router from the shared
