@@ -1087,6 +1087,12 @@ pub(super) async fn drop_journaled_subtree(
     root_at: Option<i64>,
     bypass_gate: bool,
 ) -> JournaledDrop {
+    // A local AI chat under the root leaves it first, so neither the delete nor a
+    // later pass takes a chat that exists only on this device (ADR-085 §3).
+    if !super::apply::move_chats_to_root(ns, root_id).await {
+        warn!(node_id = %root_id, "conflict drop: an AI chat could not be moved out of the subtree — keeping it");
+        return JournaledDrop::Failed;
+    }
     let order = subtree_delete_order(ns, root_id).await;
     // The root's own text is journaled by the caller at `root_at` (its snapshot
     // version); without one, the version it has now is the baseline. An edit to the
@@ -1232,6 +1238,66 @@ mod tests {
             gate_declined: Default::default(),
         };
         assert!(markable_nodes(&page, &halted_immediately).is_empty());
+    }
+
+    /// The conflict-drop path (RLS-rejected insert, delete-wins, lost access) keeps a
+    /// local AI chat filed under the dropped root, with its message, as a root.
+    #[tokio::test]
+    async fn drop_journaled_subtree_keeps_a_chat_filed_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .with_client("sync-service"),
+        );
+        let place = |id: &str, ty: &str, parent: Option<&str>| nodespace_core::CreateNodeParams {
+            id: Some(id.to_string()),
+            node_type: ty.to_string(),
+            content: "x".to_string(),
+            parent_id: parent.map(str::to_string),
+            position: nodespace_core::InsertPositionOwned::End,
+            properties: if ty == "ai-chat-native" {
+                serde_json::json!({ "agent": "nodespace" })
+            } else {
+                serde_json::json!({})
+            },
+            lifecycle_status: None,
+        };
+        let root = "00000000-0000-4000-8000-000000d0001f";
+        let note = "00000000-0000-4000-8000-000000d00020";
+        let chat = "00000000-0000-4000-8000-000000d00021";
+        let msg = "00000000-0000-4000-8000-000000d00022";
+        ns.create_node_with_parent(place(root, "text", None))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(place(note, "text", Some(root)))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(place(chat, "ai-chat-native", Some(root)))
+            .await
+            .unwrap();
+        ns.create_node_with_parent(place(msg, "ai-chat-message", Some(chat)))
+            .await
+            .unwrap();
+        let journaled: nodespace_sync::conflict_handling::Journaled =
+            [(note.to_string(), 1), (root.to_string(), 1)]
+                .into_iter()
+                .collect();
+        let _ = drop_journaled_subtree(&ns, root, &journaled, None, true).await;
+        assert!(ns.get_node(chat).await.unwrap().is_some(), "the chat stays");
+        assert!(
+            ns.get_node(msg).await.unwrap().is_some(),
+            "with its message"
+        );
+        assert!(ns.get_parent(chat).await.unwrap().is_none(), "as a root");
     }
 
     /// A lost collection's wipe removes what came from the workspace and never a

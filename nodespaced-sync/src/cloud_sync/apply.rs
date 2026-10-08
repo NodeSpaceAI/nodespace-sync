@@ -601,12 +601,15 @@ async fn withheld_from_pull(order_cache: &OrderCache, change: &RemoteApply) -> b
         return false;
     }
     let permitted = match change {
+        // The cloud row's type is the cloud's claim: a row retyped to `text` must not
+        // overwrite a local chat, so the local node under that id is judged as well.
         RemoteApply::NodeUpsert { node } => {
             gate.permits(Subject::Node {
                 id: &node.id,
                 node_type: Some(&node.node_type),
             })
             .await
+                && gate.permits(Subject::Id(&node.id)).await
         }
         RemoteApply::NodeDelete { id } => gate.permits(Subject::Id(id)).await,
         RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
@@ -6261,6 +6264,34 @@ mod tests {
             Some(CLOUD_CHAT.to_string()),
             "the local edge under the chat is untouched"
         );
+    }
+
+    /// A cloud row that claims the type `text` for the id of a LOCAL chat does not
+    /// overwrite the chat: the local node under the id is judged too.
+    #[tokio::test]
+    async fn a_cloud_row_retyping_a_local_chat_is_ignored() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
+        ns.create_node(Node::new_with_id(
+            CLOUD_CHAT.into(),
+            "ai-chat-native".into(),
+            "Local title".into(),
+            serde_json::json!({ "agent": "nodespace" }),
+        ))
+        .await
+        .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            upsert(CLOUD_CHAT, 50, "overwritten", "2099-01-01T00:00:00Z", 9),
+        )
+        .await
+        .unwrap();
+        let after = ns.get_node(CLOUD_CHAT).await.unwrap().unwrap();
+        assert_eq!(after.node_type, "ai-chat-native");
+        assert_eq!(after.content, "Local title");
     }
 
     fn edge_with_order(from: &str, to: &str) -> RemoteApply {
