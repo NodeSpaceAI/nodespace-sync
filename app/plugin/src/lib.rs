@@ -8,7 +8,8 @@
 //! The commands today are the status read, the status subscription, sign-in (the browser flow of
 //! ADR-096, started by the daemon), sign-out, and sign-out-and-unbind, plus the People commands
 //! (`list_people`, `list_tenant_members`, `add_person`, `remove_person`, `set_person_role`; see
-//! `people.rs`), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
+//! `people.rs`), `list_workspaces` (the person's workspaces from discovery, with the one this
+//! device is bound to marked; see `workspaces.rs`), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
 //! workspace) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
 //! `sync:conflict` events).
 //!
@@ -19,6 +20,7 @@
 mod commands;
 mod link;
 mod people;
+mod workspaces;
 
 pub mod pb {
     //! The daemon's `nodespace.sync.v1` messages and `CloudSyncService`, generated from the
@@ -49,6 +51,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             people::add_person,
             people::remove_person,
             people::set_person_role,
+            workspaces::list_workspaces,
             commands::confirm_first_sync,
             commands::subscribe_conflicts,
         ])
@@ -59,3 +62,5 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 mod people_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workspaces_tests;

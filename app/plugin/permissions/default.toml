@@ -1,5 +1,5 @@
 [default]
-description = "The permissions the NodeSpace Sync window needs: read the sync status, subscribe to its changes, sign in, sign out, sign out and unbind, manage the workspace's people (list, add, remove, change a role), confirm the first sync and subscribe to conflict notifications."
+description = "The permissions the NodeSpace Sync window needs: read the sync status, subscribe to its changes, sign in, sign out, sign out and unbind, manage the workspace's people (list, add, remove, change a role), read the person's workspaces, confirm the first sync and subscribe to conflict notifications."
 permissions = [
   "allow-current-status",
   "allow-subscribe-status",
@@ -11,6 +11,7 @@ permissions = [
   "allow-add-person",
   "allow-remove-person",
   "allow-set-person-role",
+  "allow-list-workspaces",
   "allow-confirm-first-sync",
   "allow-subscribe-conflicts",
 ]

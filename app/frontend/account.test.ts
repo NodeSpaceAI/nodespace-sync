@@ -213,15 +213,18 @@ describe('the workspace line', () => {
     role: 'member',
     status: 'active',
     source: 'bound',
+    current: false,
     ...over
   });
 
-  it('names the one workspace the person is bound in', () => {
-    expect(boundWorkspace([row({}), row({ tenant_schema: 'tenant_b', source: 'entry' })])?.display_name).toBe('Acme');
+  it('names the workspace the plugin marked current, among several the person has an identity in', () => {
+    const rows = [row({}), row({ tenant_schema: 'tenant_b', display_name: 'Other', current: true })];
+    expect(boundWorkspace(rows)?.display_name).toBe('Other');
   });
 
-  it('names none when it cannot tell which of several', () => {
+  it('names none when no row is marked, rather than guess from `source`', () => {
     expect(boundWorkspace([row({}), row({ tenant_schema: 'tenant_b', display_name: 'Other' })])).toBeNull();
+    expect(boundWorkspace([row({})])).toBeNull();
     expect(boundWorkspace([])).toBeNull();
   });
 

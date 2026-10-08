@@ -13,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "add_person",
     "remove_person",
     "set_person_role",
+    "list_workspaces",
     "confirm_first_sync",
     "subscribe_conflicts",
 ];
