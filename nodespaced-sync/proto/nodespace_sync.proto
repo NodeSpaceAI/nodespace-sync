@@ -91,20 +91,26 @@ service CloudSyncService {
   // N -> picker. The picker's chosen tenant is bound via BindTenant.
   rpc ListTenantMemberships (ListTenantMembershipsRequest) returns (ListTenantMembershipsResponse);
 
-  // Tenant-wide user management (#284, ADR-066 Decision 2: owner / tenant-admin /
-  // member). Thin JWT-forwarding callers over the live cloud RPCs; the cloud
-  // enforces every gate (owner/admin predicates, exactly-one-owner, person-node
-  // protection), the daemon adds no authorization of its own.
+  // Workspace people and roles (ADR-096 section 5, ADR-066). Thin callers over the
+  // tenant-schema functions with the caller's own JWT: the database refuses plain
+  // members (SQLSTATE 42501) and enforces the owner-only rules (a tenant admin
+  // cannot add, remove, promote or demote a tenant_admin; only the owner changes
+  // roles). The daemon adds no authorization of its own. There is exactly one
+  // owner per workspace and NO ownership-transfer RPC: the operator runs
+  // transfer_ownership. There are no invite, admission or join-request RPCs.
   rpc ListTenantMembers (ListTenantMembersRequest) returns (ListTenantMembersResponse);
-  rpc SetTenantRole (SetTenantRoleRequest) returns (MembershipAck);
-  rpc TransferOwnership (TransferOwnershipRequest) returns (MembershipAck);
+  rpc AddPerson (AddPersonRequest) returns (AddPersonResponse);
+  rpc RemovePerson (RemovePersonRequest) returns (RemovePersonResponse);
+  rpc ListPeople (ListPeopleRequest) returns (ListPeopleResponse);
+  // Owner only; wraps set_tenant_role, which is keyed by person node id.
+  rpc SetPersonRole (SetPersonRoleRequest) returns (MembershipAck);
 
-  // Tenant removal. An active tenant admin removes a person from the tenant
-  // (the cloud RPC deactivates: it sets the identity to the terminal 'removed'
-  // status and deletes nothing). Thin JWT-forwarding call over
-  // `remove_from_tenant`, which enforces the admin gate server-side; the owner
-  // cannot be removed.
-  rpc RemoveFromTenant (RemoveFromTenantRequest) returns (MembershipAck);
+  // Workspace removal. RemoveFromWorkspace: an active tenant admin removes
+  // (deactivates) a bound person by person node id (`remove_from_tenant`; the
+  // owner cannot be removed). LeaveWorkspace: any member leaves
+  // (`leave_tenant()`; the owner cannot leave).
+  rpc RemoveFromWorkspace (RemoveFromWorkspaceRequest) returns (MembershipAck);
+  rpc LeaveWorkspace (LeaveWorkspaceRequest) returns (MembershipAck);
 }
 
 // --- Messages -----------------------------------------------------
@@ -302,14 +308,42 @@ message TenantMember {
 message ListTenantMembersResponse {
   repeated TenantMember members = 1;
 }
-message SetTenantRoleRequest {
-  string person_id = 1;  // target person node
-  string role = 2;       // owner | tenant-admin | member
-}
-message TransferOwnershipRequest {
-  string person_id = 1;  // the person to make the new sole owner
+message SetPersonRoleRequest {
+  string person_id = 1;  // target person node id (from AddPerson or ListTenantMembers)
+  string role = 2;       // member | tenant_admin
 }
 
-message RemoveFromTenantRequest {
-  string person_id = 1;  // target person node (a member)
+message RemoveFromWorkspaceRequest {
+  string person_id = 1;  // target person node (a bound person)
+}
+message LeaveWorkspaceRequest {}
+
+// --- People management (ADR-096 section 5) ---------------------------
+message AddPersonRequest {
+  string email = 1;  // the database normalises (trim + lowercase) and validates
+  string role = 2;   // member | tenant_admin (tenant_admin requires the owner)
+}
+message AddPersonResponse {
+  string outcome = 1;         // added | reactivated
+  string email = 2;           // normalised by the database
+  string role = 3;
+  string person_node_id = 4;
+}
+message RemovePersonRequest {
+  string email = 1;
+}
+message RemovePersonResponse {
+  string outcome = 1;         // removed | already_removed
+  string email = 2;
+  string person_node_id = 3;
+}
+message ListPeopleRequest {}
+message PersonEntry {
+  string email = 1;
+  string role = 2;      // owner | tenant_admin | member
+  string status = 3;    // active | removed
+  bool claimed = 4;     // the person has bound (signed in)
+}
+message ListPeopleResponse {
+  repeated PersonEntry people = 1;
 }
