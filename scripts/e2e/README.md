@@ -41,3 +41,5 @@ The rig needs no local patches against current main of the sync and cloud repos.
 - One rig per machine: ports 55300-55305 and `$E2E` are fixed. `up` fetches `@grpc/grpc-js` from the npm registry once; wrangler telemetry is disabled.
 - Step 5 only proves the confirmation gate for the nodes the database already holds at bind time; BLOCKED means a step timed out on a capability a named PR adds, so read the detail before trusting it.
 - `E2E_TENANT` and `DAEMON_RUST_LOG` override the workspace name and the daemon log filter.
+
+- Step 1b runs the cloud repo's own `verify-tenant.ts` and `apply-tenant-migrations.ts --execute` against the scratch workspace (needs `bun` and the cloud checkout). The stub database grants default function privileges to `anon` only in schema `public`, like Supabase, otherwise the verify gate reports anon access.
