@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use nodespace_core::{DomainEvent, EventEnvelope, RelationshipEvent};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, watch, Mutex};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 
 use crate::error::NodeSyncState;
 use crate::state::SyncStateManager;
@@ -864,6 +864,9 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// (each already-present node → `23505`) until it's been swept once. `None`
     /// disables the bookkeeping (tests / a session without a state handle).
     sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    /// Raised when the database refuses a write (row-level security), so the owner of
+    /// the session can re-read the person's workspace status. `None` raises nothing.
+    rls_rejection: Option<Arc<Notify>>,
     /// Suppresses the immediate re-push of a node that just lost LWW and was moved
     /// to the conflict journal, so a conflict resolution can't feed itself into a churn
     /// loop under a re-pull storm.
@@ -897,6 +900,7 @@ pub struct SupabasePushConsumerParams<F> {
     pub sync_state: Option<Arc<Mutex<SyncStateManager>>>,
     /// Where a losing write is recorded and how the local node is brought into line.
     pub conflicts: Option<ConflictHandling>,
+    pub rls_rejection: Option<Arc<Notify>>,
 }
 
 impl<F, Fut> SupabasePushConsumer<F, Fut>
@@ -916,6 +920,7 @@ where
             cancel,
             sync_state,
             conflicts,
+            rls_rejection,
         } = params;
         Self {
             rx,
@@ -929,6 +934,7 @@ where
             sync_state,
             lost_lww_debounce: LostLwwDebounce::new(LOST_LWW_REPUSH_DEBOUNCE),
             conflicts,
+            rls_rejection,
             last_delete_drain: Mutex::new(None),
             _phantom: PhantomData,
         }
@@ -945,6 +951,15 @@ where
             conflicts.rls_insert_cleared(node_id).await;
         }
         record_pushed(&self.sync_state, node_id, cloud_version).await;
+    }
+
+    /// Tell the session's owner a write was refused by row-level security. The
+    /// owner re-reads the person's workspace status: a removed or suspended identity
+    /// is refused on every write, and only that status says which.
+    fn note_rls_rejection(&self) {
+        if let Some(notify) = &self.rls_rejection {
+            notify.notify_one();
+        }
     }
 
     /// Has `node_id` ever landed a confirmed push? See [`node_has_prior_sync`]
@@ -1168,6 +1183,7 @@ where
                     // journaled with cause `rls` (ADR-096 §7).
                     InsertNodeOutcome::RlsRejected => {
                         warn!(node_id, "supabase push: insert RLS-rejected");
+                        self.note_rls_rejection();
                         self.handle_rls_insert_rejected(&node_id, &push).await;
                     }
                     // 42501 that is NOT a row-level-security policy refusal (a missed
@@ -1220,6 +1236,9 @@ where
         let cloud = match self.writer.probe_node(&self.token(), id).await {
             Ok(Some(p)) => p,
             Ok(None) => {
+                // A row the update could not see is also what row-level security
+                // returns to an identity that lost access.
+                self.note_rls_rejection();
                 // Cloud row ABSENT on an UPDATE. Two situations land here and must
                 // be told apart (ADR-042 delete-wins):
                 //
@@ -1366,6 +1385,7 @@ where
                         cloud_version = cloud.version,
                         "supabase push: update refused by the database (RLS) — the cloud version replaces the local node"
                     );
+                    self.note_rls_rejection();
                     self.lost_lww_debounce.note_loss(id).await;
                     if let Some(conflicts) = &self.conflicts {
                         let edit = losing_edit(id, ConflictCause::Rls, push, Some(base))
@@ -2081,6 +2101,7 @@ mod tests {
             cancel: cancel.clone(),
             sync_state: None,
             conflicts: None,
+            rls_rejection: None,
         });
         let handle = tokio::spawn(consumer.run());
 
@@ -2320,6 +2341,7 @@ mod tests {
             cancel: cancel.clone(),
             sync_state: None,
             conflicts: None,
+            rls_rejection: None,
         });
         let handle = tokio::spawn(consumer.run());
 
@@ -2397,6 +2419,21 @@ mod tests {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<PushNode>>> + Send,
     {
+        test_consumer_with_signal(base_url, fetch, sync_state, conflicts, None)
+    }
+
+    /// [`test_consumer_full`] with the refused-write signal wired.
+    fn test_consumer_with_signal<F, Fut>(
+        base_url: &str,
+        fetch: F,
+        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+        conflicts: Option<ConflictHandling>,
+        rls_rejection: Option<Arc<Notify>>,
+    ) -> SupabasePushConsumer<F, Fut>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<PushNode>>> + Send,
+    {
         let (_event_tx, event_rx) = broadcast::channel::<EventEnvelope>(4);
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
         let (_gate_tx, gate_rx) = watch::channel(true);
@@ -2415,6 +2452,7 @@ mod tests {
             cancel: CancellationToken::new(),
             sync_state,
             conflicts,
+            rls_rejection,
         })
     }
 
@@ -4383,5 +4421,60 @@ mod tests {
         }
         assert!(journaled(&h).is_empty());
         assert!(local.calls().is_empty());
+    }
+
+    /// A write the database refuses raises the signal the session owner answers with a
+    /// workspace status check; an accepted write raises nothing.
+    #[tokio::test]
+    async fn a_refused_insert_raises_the_status_signal_and_an_accepted_one_does_not() {
+        use crate::push::test_server;
+
+        let fetch = |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "x", "version": 1 }),
+                    expected_cloud_version: None,
+                    collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                    version: 1,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: LocalParent::Root,
+                }))
+            })
+        };
+
+        // Refused: row-level security rejects the insert.
+        let refused: Arc<test_server::Script> = Arc::new(|_nth, _path: &str| {
+            (
+                403,
+                r#"{"code":"42501","message":"row-level security"}"#.to_string(),
+            )
+        });
+        let (base, _seen) = test_server::spawn(refused).await;
+        let signal = Arc::new(Notify::new());
+        let consumer = test_consumer_with_signal(&base, fetch, None, None, Some(signal.clone()));
+        consumer
+            .handle_node_upsert("n-refused".into(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), signal.notified())
+            .await
+            .expect("a refused insert must raise the signal");
+
+        // Accepted: nothing is raised.
+        let accepted: Arc<test_server::Script> =
+            Arc::new(|_nth, _path: &str| (201, r#"[{"version":1}]"#.to_string()));
+        let (base, _seen) = test_server::spawn(accepted).await;
+        let signal = Arc::new(Notify::new());
+        let consumer = test_consumer_with_signal(&base, fetch, None, None, Some(signal.clone()));
+        consumer
+            .handle_node_upsert("n-ok".into(), None)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), signal.notified())
+                .await
+                .is_err(),
+            "an accepted write raises nothing"
+        );
     }
 }

@@ -9,6 +9,8 @@
 //! - [`identity`] — PersonNode ↔ Supabase-identity bind and JWT claim decode.
 //! - [`apply`] — the pull-apply engine: has_child ordering, orphan-edge buffer,
 //!   and the conflict-journal recording.
+//! - [`status`] — the removed and suspended workspace states: the status check, the
+//!   removal wipe, the five-minute poll and the in-session watcher.
 //! - [`subtree_gate`] — the Sync answer to core's pre-delete subtree access gate,
 //!   backed by the tenant's inaccessible-descendant count RPC.
 //!
@@ -30,6 +32,7 @@ mod grpc;
 mod identity;
 mod orchestrator;
 mod reconnect;
+mod status;
 mod subtree_gate;
 
 pub use first_sync::{FirstSyncGate, Launch};

@@ -123,7 +123,7 @@ pub async fn push_node(
 const AI_CHAT_TYPES: [&str; 2] = ["ai-chat-native", "ai-chat-pty"];
 
 /// Is `node_type` a concrete AI-chat type?
-fn is_ai_chat_type(node_type: &str) -> bool {
+pub fn is_ai_chat_type(node_type: &str) -> bool {
     AI_CHAT_TYPES.contains(&node_type)
 }
 

@@ -19,8 +19,8 @@ use tracing::{debug, info};
 use super::apply::{
     apply_node_upsert_forced, collect_subtree, has_user_data, reconcile_mentions, UpsertApplied,
 };
-use super::orchestrator::detect_terminal_state;
 use super::reconnect::drop_collection_subtree;
+use super::status::detect_terminal_state;
 use super::SyncConfig;
 
 /// Replaces or drops local nodes for the conflict handling of one orchestrator

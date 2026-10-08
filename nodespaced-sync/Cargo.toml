@@ -67,6 +67,8 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# Paused-clock tests of the five-minute suspended poll.
+tokio = { version = "1", features = ["test-util"] }
 tower = "0.4"
 hyper-util = "0.1"
 # Raw connection to a test SQLite file, to construct a `has_child` edge directly

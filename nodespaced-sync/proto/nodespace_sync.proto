@@ -182,13 +182,14 @@ message SyncStatusEvent {
     SYNCING           = 5;
     CONNECTED         = 6;
     ERROR             = 7;
-    // Terminal states (sync#371): the session is stopped, ALL local data is
-    // retained, and the outbox is parked (no retry loop, no discard). They differ
-    // only in copy + recoverability.
-    // Removed from the workspace — recovery only by the owner or an admin adding the person again.
+    // States that stop the session. Sync pushes and pulls nothing in either.
+    // Removed from the workspace: the workspace's data was wiped from this device
+    // (local-only AI chats and content that never reached the workspace are kept)
+    // and the state stays until "Sign out and unbind". The detail carries the message to show.
     EVICTED               = 8;
-    // Subscription lapsed — cached data stays (local-only mode); re-subscription
-    // within the retention window drains the parked outbox and sync resumes.
+    // The workspace is suspended: nothing was deleted, the local database keeps
+    // working, and sync resumes by itself once the workspace is active again (the
+    // daemon reads the status every 5 minutes). The detail carries the message to show.
     SUBSCRIPTION_EXPIRED  = 9;
     // A workspace is bound and the person's identity is in place, but nothing
     // is pushed until ConfirmFirstSync. `first_sync` carries what to show.

@@ -1,0 +1,1885 @@
+//! Workspace status machinery (ADR-096 §7): what the daemon does when the person is
+//! removed from the workspace or the workspace is suspended.
+//!
+//! The daemon reads the person's own rows of `my_tenant_memberships()` and applies
+//! the state of the workspace its database is bound to:
+//!
+//! * **`removed`** — sync stops and the data that came from the workspace is wiped
+//!   from this device: everything the database's synced-state map records, plus the
+//!   nodes created locally after the bind that never reached the cloud. The person's
+//!   local-only AI chats, the settings node, the bound person node, everything that
+//!   existed before the bind and was never pushed, and every other database are never
+//!   touched. The state is sticky ([`WorkspaceTerminal::Removed`]): only "Sign out and
+//!   unbind" lifts it, so a re-admitted person unbinds and binds again (`readmitted`).
+//! * **`suspended`** — live sync stops (no push, no pull) and NOTHING is deleted. The
+//!   daemon polls again every [`SUSPENDED_POLL_INTERVAL`] and resumes when the row is
+//!   `active`. The state is persisted, so a restart while offline stays stopped.
+//!
+//! Detection points: on connect, after every token refresh, on the first
+//! row-level-security rejection of a write and, while suspended, every five minutes.
+//! The same check gates the five-minute collection reconcile: an identity that is
+//! suspended or removed reads an EMPTY `my_collection_ids()`, which taken literally
+//! would drop every synced subtree, so the reconcile only ever runs on a row the
+//! check has just proven `active`.
+//!
+//! A fetch error is an OUTAGE, never a terminal state: the daemon never guesses
+//! "removed" from a transport failure.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use nodespace_core::{Node, NodeFilter, NodeService};
+use nodespace_sync::device_local::is_settings_node;
+use nodespace_sync::migration::push::is_ai_chat_type;
+use nodespace_sync::pull::membership::{
+    fetch_my_tenant_memberships, status_for_tenant, MembershipStatus, TerminalState,
+};
+use nodespace_sync::state::{SyncStateManager, WorkspaceTerminal};
+use tokio::sync::{watch, Mutex, Notify};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+use super::reconnect::{reconcile_membership, CycleToken};
+use super::SyncConfig;
+
+/// How often a suspended workspace is polled for its row turning `active`.
+pub const SUSPENDED_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How often a connected session re-checks the status and then reconciles
+/// collection membership.
+pub const MEMBERSHIP_RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// Minimum spacing between status checks triggered by rejected writes. A person who
+/// lost access to one collection gets rejections for as long as they edit it; the
+/// status RPC answers the question once.
+pub const RLS_RECHECK_MIN_SPACING: Duration = Duration::from_secs(60);
+
+/// What the app shows while the workspace is suspended.
+pub const SUSPENDED_MESSAGE: &str = "Sync is suspended. Please contact your admin or owner.";
+
+/// What the app shows once the person was removed. The app pairs it with the
+/// "Sign out and unbind" action.
+pub const REMOVED_MESSAGE: &str = "You have been removed from this workspace.";
+
+/// One reading of the person's row for the bound workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceStatus {
+    /// The row says `active`.
+    Active,
+    /// The row says `suspended`.
+    Suspended,
+    /// The row says `removed`.
+    Removed,
+    /// Nothing proves a state: the fetch failed, the workspace is absent from the
+    /// answer, or the row carries a status this build does not know. Never terminal.
+    Unverified,
+}
+
+/// Read the person's own row for `config.schema` from `my_tenant_memberships()`.
+pub async fn check_workspace_status(config: &SyncConfig, jwt: &str) -> WorkspaceStatus {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    match fetch_my_tenant_memberships(&http, &config.base_url, &config.anon_key, jwt).await {
+        Ok(rows) => match status_for_tenant(&rows, &config.schema) {
+            Some(MembershipStatus::Active) => WorkspaceStatus::Active,
+            Some(MembershipStatus::Suspended) => WorkspaceStatus::Suspended,
+            Some(MembershipStatus::Removed) => WorkspaceStatus::Removed,
+            Some(MembershipStatus::Unknown(_)) | None => WorkspaceStatus::Unverified,
+        },
+        Err(e) => {
+            warn!(error = %e, "workspace status: my_tenant_memberships failed — treating as an outage");
+            WorkspaceStatus::Unverified
+        }
+    }
+}
+
+/// Does `jwt` belong to the account this database was bound for? A row read for a
+/// different account says nothing about the bound one, so it must never trigger a
+/// wipe. Unknown on either side counts as a match (nothing to compare).
+async fn account_match(jwt: &str, sync_state: &Arc<Mutex<SyncStateManager>>) -> AccountMatch {
+    let bound = sync_state.lock().await.account_uid().map(str::to_owned);
+    match (bound, super::identity::jwt_subject(jwt)) {
+        (Some(bound), Some(sub)) if bound == sub => AccountMatch::Same,
+        (Some(_), Some(_)) => AccountMatch::Different,
+        _ => AccountMatch::Unknown,
+    }
+}
+
+/// Whether a token belongs to the account the database was bound for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountMatch {
+    Same,
+    /// Both known and different: the row says nothing about the bound account.
+    Different,
+    /// The bound account was never recorded (a database bound before it was) or the
+    /// token cannot be read. Enough to show a state, never enough to delete data.
+    Unknown,
+}
+
+/// The state that stops sync for the bound workspace, if the person's row says so:
+/// `removed` or `suspended`. `None` for anything else, including every error. For
+/// display and for the "is this identity usable" question; never for a deletion.
+pub(super) async fn detect_terminal_state(config: &SyncConfig, jwt: &str) -> Option<TerminalState> {
+    match check_workspace_status(config, jwt).await {
+        WorkspaceStatus::Removed => Some(TerminalState::Removed),
+        WorkspaceStatus::Suspended => Some(TerminalState::Suspended),
+        WorkspaceStatus::Active | WorkspaceStatus::Unverified => None,
+    }
+}
+
+/// What the orchestrator does after the status check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Run the live sync session.
+    Proceed,
+    /// Sync is stopped, the local database is untouched; poll again later.
+    Suspended,
+    /// Sync is stopped and the workspace's data is gone from this device.
+    Removed,
+}
+
+/// Apply the workspace status before a sync session is built.
+///
+/// A persisted `removed` is final until an unbind: it needs no network and finishes a
+/// wipe that a crash interrupted. Otherwise the person's row decides. A persisted
+/// `suspended` survives an unreachable server (the session must not resume on an
+/// outage), and is lifted only by a row that reads `active`.
+pub async fn evaluate_gate(
+    config: &SyncConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> Gate {
+    let persisted = sync_state.lock().await.workspace_terminal();
+    match persisted {
+        Some(WorkspaceTerminal::Removed) => return Gate::Removed,
+        Some(WorkspaceTerminal::RemovedPendingWipe) => {
+            finish_removal(ns, sync_state).await;
+            return Gate::Removed;
+        }
+        Some(WorkspaceTerminal::Suspended) | None => {}
+    }
+
+    let account = account_match(jwt, sync_state).await;
+    let status = if account == AccountMatch::Different {
+        warn!("workspace status: the signed-in account is not the one this database was bound for — not acting on its row");
+        WorkspaceStatus::Unverified
+    } else {
+        check_workspace_status(config, jwt).await
+    };
+    match status {
+        WorkspaceStatus::Removed if account != AccountMatch::Same => {
+            // Deleting data needs proof the row is the bound account's own.
+            warn!("workspace status: removed, but the account cannot be matched to the bound one — nothing wiped");
+            Gate::Removed
+        }
+        WorkspaceStatus::Removed => {
+            // Record the intent BEFORE deleting anything, so a crash mid-wipe is
+            // finished on the next start instead of leaving a half-wiped database that
+            // looks like a normal one. If the intent cannot be saved nothing is deleted.
+            if !set_terminal(sync_state, WorkspaceTerminal::RemovedPendingWipe).await {
+                return Gate::Removed;
+            }
+            finish_removal(ns, sync_state).await;
+            Gate::Removed
+        }
+        WorkspaceStatus::Suspended => {
+            if persisted != Some(WorkspaceTerminal::Suspended) {
+                set_terminal(sync_state, WorkspaceTerminal::Suspended).await;
+                info!(schema = %config.schema, "workspace suspended — sync stopped, local data untouched");
+            }
+            Gate::Suspended
+        }
+        WorkspaceStatus::Active => {
+            if persisted == Some(WorkspaceTerminal::Suspended) {
+                clear_terminal(sync_state).await;
+                info!(schema = %config.schema, "workspace active again — resuming sync");
+            }
+            Gate::Proceed
+        }
+        WorkspaceStatus::Unverified => {
+            if persisted == Some(WorkspaceTerminal::Suspended) {
+                Gate::Suspended
+            } else {
+                Gate::Proceed
+            }
+        }
+    }
+}
+
+/// Record a stop state. Returns whether it was saved; when it was not, the in-memory
+/// state is put back, so nothing later can act on a state the disk does not hold.
+async fn set_terminal(
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    terminal: WorkspaceTerminal,
+) -> bool {
+    let mut st = sync_state.lock().await;
+    let previous = st.workspace_terminal();
+    let previous_removal_at = st.removal_at();
+    st.set_workspace_terminal(terminal);
+    match st.save() {
+        Ok(()) => true,
+        Err(e) => {
+            error!(error = %e, ?terminal, "workspace status: could not persist the stop state");
+            match previous {
+                Some(p) => st.set_workspace_terminal(p),
+                None => st.clear_workspace_terminal(),
+            }
+            st.restore_removal_at(previous_removal_at);
+            false
+        }
+    }
+}
+
+async fn clear_terminal(sync_state: &Arc<Mutex<SyncStateManager>>) {
+    let mut st = sync_state.lock().await;
+    st.clear_workspace_terminal();
+    if let Err(e) = st.save() {
+        error!(error = %e, "workspace status: could not persist the resumed state");
+    }
+}
+
+/// Finish a removal wipe that was left pending, for an unbind that must not strand
+/// leftovers. `Ok` when no wipe is pending or it now completed; an error naming the
+/// retry when deletions still fail.
+pub(super) async fn complete_pending_wipe(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> anyhow::Result<()> {
+    complete_pending_wipe_with(ns, sync_state, |id| {
+        let ns = ns.clone();
+        async move {
+            ns.with_client(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
+                .delete_node_unchecked(&id)
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    })
+    .await
+}
+
+async fn complete_pending_wipe_with<D, Fut>(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    delete: D,
+) -> anyhow::Result<()>
+where
+    D: Fn(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    if sync_state.lock().await.workspace_terminal() != Some(WorkspaceTerminal::RemovedPendingWipe) {
+        return Ok(());
+    }
+    let result = wipe_with(ns, sync_state, delete).await;
+    record_wipe_outcome(result, sync_state).await;
+    if sync_state.lock().await.workspace_terminal() == Some(WorkspaceTerminal::RemovedPendingWipe) {
+        anyhow::bail!("removal wipe incomplete, retry");
+    }
+    Ok(())
+}
+
+/// Run the wipe and record how it ended.
+async fn finish_removal(ns: &Arc<NodeService>, sync_state: &Arc<Mutex<SyncStateManager>>) {
+    let result = wipe_workspace_data(ns, sync_state).await;
+    record_wipe_outcome(result, sync_state).await;
+}
+
+/// Mark the removal complete only if every deletion succeeded. A failed deletion
+/// leaves `RemovedPendingWipe`, so the next start retries it.
+async fn record_wipe_outcome(
+    result: anyhow::Result<WipeReport>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    match result {
+        Ok(report) if report.failed == 0 => {
+            info!(
+                wiped = report.wiped,
+                kept = report.kept,
+                "removed from the workspace — its data is wiped from this device"
+            );
+            set_terminal(sync_state, WorkspaceTerminal::Removed).await;
+        }
+        Ok(report) => warn!(
+            wiped = report.wiped,
+            failed = report.failed,
+            "removal wipe incomplete — it will be retried on the next start"
+        ),
+        Err(e) => warn!(error = %e, "removal wipe could not start — it will be retried"),
+    }
+}
+
+// ── The wipe ─────────────────────────────────────────────────────────────────
+
+/// Why a node survives the wipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepReason {
+    /// The database's settings singleton (device-local, never synced).
+    SettingsNode,
+    /// The person's own bound person node.
+    BoundPerson,
+    /// An AI chat. Local-only chats exist nowhere else and are never wiped.
+    AiChat,
+    /// A schema node: the type system, not workspace content.
+    Schema,
+    /// Not in the synced-state map and not created after the bind: the person's own
+    /// content from before the workspace.
+    NotWorkspaceData,
+}
+
+/// Why a node is wiped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WipeReason {
+    /// The synced-state map records it as synced with the workspace.
+    Synced,
+    /// Created after the bind and never pushed.
+    CreatedWhileBoundNeverSynced,
+}
+
+/// The wipe's decision for one node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WipeVerdict {
+    Keep(KeepReason),
+    Wipe(WipeReason),
+}
+
+/// THE wipe-scope predicate. Every deletion the removal makes goes through it.
+///
+/// Exemptions come first, so nothing below can override them. A node is then wiped
+/// only if the synced-state map recorded it, or it was created at or after `bound_at`
+/// and no later than `removed_at` (and, by being outside the map, never reached the
+/// cloud). With no `bound_at` recorded the second rule selects nothing; the
+/// `removed_at` cap keeps a retried wipe from deleting what the person made after
+/// the removal.
+pub fn wipe_verdict(
+    node: &Node,
+    synced: &HashSet<String>,
+    bound_at: Option<DateTime<Utc>>,
+    removed_at: Option<DateTime<Utc>>,
+    bound_person: Option<&str>,
+) -> WipeVerdict {
+    if is_settings_node(&node.id) {
+        return WipeVerdict::Keep(KeepReason::SettingsNode);
+    }
+    if bound_person == Some(node.id.as_str()) {
+        return WipeVerdict::Keep(KeepReason::BoundPerson);
+    }
+    if is_ai_chat_type(&node.node_type) {
+        return WipeVerdict::Keep(KeepReason::AiChat);
+    }
+    if node.node_type == "schema" {
+        return WipeVerdict::Keep(KeepReason::Schema);
+    }
+    if synced.contains(&node.id) {
+        return WipeVerdict::Wipe(WipeReason::Synced);
+    }
+    let before_removal = removed_at.is_none_or(|r| node.created_at <= r);
+    if before_removal && bound_at.is_some_and(|b| node.created_at >= b) {
+        return WipeVerdict::Wipe(WipeReason::CreatedWhileBoundNeverSynced);
+    }
+    WipeVerdict::Keep(KeepReason::NotWorkspaceData)
+}
+
+/// What a wipe did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WipeReport {
+    pub wiped: usize,
+    pub kept: usize,
+    pub failed: usize,
+}
+
+/// Delete the workspace's data from the database `ns` serves and reset `sync_state`,
+/// the synced-state map of that same database.
+///
+/// Only [`wipe_verdict`] chooses what goes. Each node is deleted ALONE: the delete
+/// removes the node and its edges but not its children, so a kept chat or a
+/// pre-bind node under a wiped parent survives as a root instead of being swept away
+/// with the parent's subtree. `ns` must be the sync service's own handle (the one
+/// whose writes are excluded from the push channel), so the deletions are never
+/// pushed to the cloud.
+///
+/// On full success the synced-state map, both cursors and the collection set are
+/// reset, so binding the same workspace again pulls everything afresh. If any
+/// deletion fails the state is left as it was and `failed` says so.
+pub async fn wipe_workspace_data(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> anyhow::Result<WipeReport> {
+    // Always the sync service's own handle, whatever the caller passed: its writes
+    // carry the origin the push channel excludes, so the deletes are never sent.
+    let ns = Arc::new(ns.with_client(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID));
+    wipe_with(&ns, sync_state, |id| {
+        let ns = ns.clone();
+        async move {
+            ns.delete_node_unchecked(&id)
+                .await
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    })
+    .await
+}
+
+/// [`wipe_workspace_data`] with the single-node delete supplied, so a test can make
+/// one deletion fail.
+async fn wipe_with<D, Fut>(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    delete: D,
+) -> anyhow::Result<WipeReport>
+where
+    D: Fn(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let (synced, bound_at, removed_at, bound_person) = {
+        let st = sync_state.lock().await;
+        (
+            st.synced_node_ids(),
+            st.bound_at(),
+            st.removal_at(),
+            st.local_person_id().map(str::to_owned),
+        )
+    };
+    let nodes = ns
+        .query_nodes(NodeFilter {
+            include_archived: true,
+            ..NodeFilter::default()
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("list local nodes: {e}"))?;
+
+    // Everything filed under a node the wipe keeps is kept with it. Walked through
+    // `get_children`, so it does not depend on what the default listing hides
+    // (chat messages are excluded from it).
+    let mut under_kept: HashSet<String> = HashSet::new();
+    for node in &nodes {
+        let kept_root = node.node_type == "schema"
+            || is_ai_chat_type(&node.node_type)
+            || is_settings_node(&node.id);
+        if !kept_root {
+            continue;
+        }
+        let mut stack = vec![node.id.clone()];
+        while let Some(id) = stack.pop() {
+            if let Ok(children) = ns.get_children(&id).await {
+                for c in children {
+                    if under_kept.insert(c.id.clone()) {
+                        stack.push(c.id);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut report = WipeReport::default();
+    for node in &nodes {
+        if under_kept.contains(&node.id) {
+            report.kept += 1;
+            continue;
+        }
+        match wipe_verdict(node, &synced, bound_at, removed_at, bound_person.as_deref()) {
+            WipeVerdict::Keep(_) => report.kept += 1,
+            WipeVerdict::Wipe(reason) => match delete(node.id.clone()).await {
+                Ok(()) => report.wiped += 1,
+                Err(e) => {
+                    report.failed += 1;
+                    warn!(node_id = %node.id, ?reason, error = %e, "removal wipe: delete failed");
+                }
+            },
+        }
+    }
+
+    if report.failed == 0 {
+        let mut st = sync_state.lock().await;
+        st.reset_workspace_data();
+        st.save()
+            .map_err(|e| anyhow::anyhow!("persist the reset synced-state map: {e}"))?;
+    }
+    Ok(report)
+}
+
+// ── Waiting, and the in-session watcher ──────────────────────────────────────
+
+/// How long a stopped session waits before it reads the status again: a suspension
+/// polls, a removal is final until the unbind and does not.
+pub fn poll_interval(gate: Gate) -> Option<Duration> {
+    match gate {
+        Gate::Suspended => Some(SUSPENDED_POLL_INTERVAL),
+        Gate::Removed | Gate::Proceed => None,
+    }
+}
+
+/// Park a stopped session. Wakes on cancellation, on a token change (the person
+/// signed in again) or, when `poll` is `Some`, after that long. `None` waits for the
+/// first two only.
+pub async fn park_until_recheck(
+    cancel: &CancellationToken,
+    token_changed: impl Future<Output = ()>,
+    poll: Option<Duration>,
+) {
+    let timer = async {
+        match poll {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = timer => {}
+        _ = token_changed => {}
+    }
+}
+
+/// Why the watcher woke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// The access token was refreshed.
+    TokenRefresh,
+    /// A write was rejected by row-level security.
+    RlsRejection,
+    /// The five-minute timer.
+    Timer,
+}
+
+/// What a trigger led to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchOutcome {
+    /// Keep watching.
+    Continue,
+    /// The workspace is suspended or removed: the session must stop.
+    Stop(WorkspaceStatus),
+}
+
+/// The in-session watcher's inputs.
+pub struct StatusWatch {
+    pub config: SyncConfig,
+    /// The live access token; a change is a refresh.
+    pub token_rx: watch::Receiver<String>,
+    /// Raised by the push path on a write the database refused.
+    pub rls_rejection: Arc<Notify>,
+    /// Cancelled to stop the live session when the workspace is no longer active.
+    pub stop_session: CancellationToken,
+    /// Held while a reconcile runs, so it never overlaps a catch-up cycle.
+    pub catch_up_lock: Arc<Mutex<()>>,
+    pub ns: Arc<NodeService>,
+    pub sync_state: Arc<Mutex<SyncStateManager>>,
+}
+
+impl StatusWatch {
+    /// Handle one trigger: check the status, then (for a refresh or the timer, and
+    /// only on a status just proven `active`) reconcile collection membership.
+    ///
+    /// The order is the point. A suspended or removed identity reads an EMPTY
+    /// `my_collection_ids()`, which taken literally is "access to every collection
+    /// lost" and would drop each synced subtree; suspension wipes nothing. Anything
+    /// but a proven `active` therefore skips the reconcile outright.
+    pub async fn on_trigger(&self, trigger: Trigger) -> WatchOutcome {
+        let jwt = self.token_rx.borrow().clone();
+        let status = if account_match(&jwt, &self.sync_state).await == AccountMatch::Different {
+            WorkspaceStatus::Unverified
+        } else {
+            check_workspace_status(&self.config, &jwt).await
+        };
+        match status {
+            status @ (WorkspaceStatus::Suspended | WorkspaceStatus::Removed) => {
+                warn!(
+                    ?trigger,
+                    ?status,
+                    "workspace no longer active — stopping the live session"
+                );
+                self.stop_session.cancel();
+                WatchOutcome::Stop(status)
+            }
+            WorkspaceStatus::Active => {
+                if trigger != Trigger::RlsRejection {
+                    let _lock = match self.catch_up_lock.try_lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            // A catch-up cycle holds the lock, possibly for minutes:
+                            // the proof of "active" above may be stale by now.
+                            let guard = self.catch_up_lock.lock().await;
+                            match check_workspace_status(&self.config, &jwt).await {
+                                WorkspaceStatus::Active => guard,
+                                status
+                                @ (WorkspaceStatus::Suspended | WorkspaceStatus::Removed) => {
+                                    self.stop_session.cancel();
+                                    return WatchOutcome::Stop(status);
+                                }
+                                WorkspaceStatus::Unverified => return WatchOutcome::Continue,
+                            }
+                        }
+                    };
+                    let _ = reconcile_membership(
+                        &self.config,
+                        &jwt,
+                        &self.ns,
+                        &self.sync_state,
+                        CycleToken::mint(),
+                    )
+                    .await;
+                }
+                WatchOutcome::Continue
+            }
+            WorkspaceStatus::Unverified => WatchOutcome::Continue,
+        }
+    }
+
+    /// Watch until cancelled or the workspace stops being active.
+    pub async fn run(mut self, cancel: CancellationToken) {
+        let mut last_rls_check: Option<tokio::time::Instant> = None;
+        // A fixed schedule: refused-write wake-ups must not keep pushing it back.
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + MEMBERSHIP_RECONCILE_INTERVAL,
+            MEMBERSHIP_RECONCILE_INTERVAL,
+        );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let trigger = tokio::select! {
+                _ = cancel.cancelled() => return,
+                changed = self.token_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    Trigger::TokenRefresh
+                }
+                _ = self.rls_rejection.notified() => {
+                    if last_rls_check.is_some_and(|t| t.elapsed() < RLS_RECHECK_MIN_SPACING) {
+                        continue;
+                    }
+                    last_rls_check = Some(tokio::time::Instant::now());
+                    Trigger::RlsRejection
+                }
+                _ = ticker.tick() => Trigger::Timer,
+            };
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => return,
+                o = self.on_trigger(trigger) => o,
+            };
+            if matches!(outcome, WatchOutcome::Stop(_)) {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+    use nodespace_core::{InsertPosition, SqliteStore};
+    use nodespace_sync::device_local::SETTINGS_NODE_ID;
+    use std::sync::Mutex as StdMutex;
+
+    const A: &str = "tenant_a";
+    const B: &str = "tenant_b";
+
+    // ── fixtures ────────────────────────────────────────────────────────────
+
+    /// A decodable access token whose subject is `sub`.
+    fn jwt_for(sub: &str) -> String {
+        use base64::Engine;
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!(
+            "{}.{}.sig",
+            enc.encode(r#"{"alg":"none"}"#),
+            enc.encode(format!(r#"{{"sub":"{sub}"}}"#))
+        )
+    }
+
+    /// A stable UUID for a readable fixture name (the store only takes UUID ids).
+    fn uid(name: &str) -> String {
+        use std::hash::{Hash, Hasher};
+        if name == nodespace_sync::device_local::SETTINGS_NODE_ID {
+            return name.to_string();
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        format!(
+            "00000000-0000-4000-8000-{:012x}",
+            h.finish() & 0xffff_ffff_ffff
+        )
+    }
+
+    type Script = dyn Fn(&str) -> (u16, String) + Send + Sync;
+
+    /// A scripted PostgREST stand-in. Serves `script(path-without-query)` and records
+    /// every path it was asked for, so a test can assert which calls were (not) made.
+    async fn spawn_cloud(script: Arc<Script>) -> (String, Arc<StdMutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let script = script.clone();
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let head_end = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + content_length {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .split('?')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    let (status, body) = script(&path);
+                    let resp = format!(
+                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    const MEMBERSHIPS: &str = "/rest/v1/rpc/my_tenant_memberships";
+    const COLLECTIONS: &str = "/rest/v1/rpc/my_collection_ids";
+
+    fn rows(rows: &[(&str, &str)]) -> String {
+        let items: Vec<String> = rows
+            .iter()
+            .map(|(tenant, status)| {
+                format!(
+                    r#"{{"tenant":"{tenant}","display_name":"{tenant}","person_node_id":"p","role":"member","status":"{status}","source":"bound"}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    fn calls(seen: &Arc<StdMutex<Vec<String>>>, path: &str) -> usize {
+        seen.lock().unwrap().iter().filter(|p| *p == path).count()
+    }
+
+    fn config(base_url: &str, schema: &str) -> SyncConfig {
+        SyncConfig {
+            base_url: base_url.to_string(),
+            anon_key: "anon".into(),
+            schema: schema.into(),
+            collection: "c0000000-0000-0000-0000-000000000001".into(),
+            user_id: "alice".into(),
+            worker_host: String::new(),
+            #[cfg(debug_assertions)]
+            access_token: String::new(),
+        }
+    }
+
+    struct Db {
+        ns: Arc<NodeService>,
+        state: Arc<Mutex<SyncStateManager>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Db {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+            let ns = Arc::new(
+                NodeService::new(&mut store)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .unwrap()
+                    .with_client("sync-service"),
+            );
+            let state = Arc::new(Mutex::new(
+                SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+            ));
+            Self { ns, state, dir }
+        }
+
+        /// A node of `node_type`, created now.
+        async fn add(&self, name: &str, node_type: &str) {
+            let id = uid(name);
+            let properties = if is_ai_chat_type(node_type) {
+                serde_json::json!({ "agent": "test-agent" })
+            } else {
+                serde_json::json!({})
+            };
+            let node = Node::new_with_id(
+                id.clone(),
+                node_type.to_string(),
+                format!("content of {name}"),
+                properties,
+            );
+            self.ns.create_node(node).await.unwrap();
+        }
+
+        async fn child_of(&self, child: &str, parent: &str) {
+            self.ns
+                .create_parent_edge(&uid(child), &uid(parent), InsertPosition::End)
+                .await
+                .unwrap();
+        }
+
+        async fn synced(&self, id: &str) {
+            self.state.lock().await.mark_synced(&uid(id), 3);
+        }
+
+        /// Bind the database to a workspace. Nodes added before this call predate the
+        /// bind, nodes added after it were created while bound; the gaps keep the
+        /// store's timestamps strictly on either side of the recorded instant.
+        async fn bind(&self) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            self.state
+                .lock()
+                .await
+                .set_bound_person_id(&uid("person-me"), "uid-me");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        async fn has(&self, id: &str) -> bool {
+            self.ns.get_node(&uid(id)).await.unwrap().is_some()
+        }
+
+        async fn terminal(&self) -> Option<WorkspaceTerminal> {
+            self.state.lock().await.workspace_terminal()
+        }
+    }
+
+    const HOUR: fn() -> ChronoDuration = || ChronoDuration::hours(1);
+    const NOW: fn() -> ChronoDuration = || ChronoDuration::zero();
+
+    fn node_with(id: &str, node_type: &str, age: ChronoDuration) -> Node {
+        let mut n = Node::new_with_id(
+            id.into(),
+            node_type.into(),
+            String::new(),
+            serde_json::json!({}),
+        );
+        n.created_at = Utc::now() - age;
+        n
+    }
+
+    // ── the wipe-scope predicate ────────────────────────────────────────────
+
+    #[test]
+    fn verdict_wipes_what_the_synced_map_records_and_keeps_every_exemption() {
+        let synced: HashSet<String> = ["n-synced", "chat", "settings", "me", "schema-n"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let bound_at = Some(Utc::now() - HOUR());
+        let me = Some("me");
+
+        let v = |id: &str, ty: &str, age| {
+            wipe_verdict(&node_with(id, ty, age), &synced, bound_at, None, me)
+        };
+        assert_eq!(
+            v("n-synced", "text", HOUR() * 5),
+            WipeVerdict::Wipe(WipeReason::Synced)
+        );
+        // Exempt even though the map records them.
+        assert_eq!(
+            v("chat", "ai-chat-native", NOW()),
+            WipeVerdict::Keep(KeepReason::AiChat)
+        );
+        assert_eq!(
+            v("chat", "ai-chat-pty", NOW()),
+            WipeVerdict::Keep(KeepReason::AiChat)
+        );
+        assert_eq!(
+            v("database-settings-singleton", "database-settings", NOW()),
+            WipeVerdict::Keep(KeepReason::SettingsNode)
+        );
+        assert_eq!(
+            v("me", "person", NOW()),
+            WipeVerdict::Keep(KeepReason::BoundPerson)
+        );
+        assert_eq!(
+            v("schema-n", "schema", NOW()),
+            WipeVerdict::Keep(KeepReason::Schema)
+        );
+    }
+
+    #[test]
+    fn verdict_never_synced_nodes_are_wiped_only_when_created_after_the_bind() {
+        let synced = HashSet::new();
+        let bound_at = Some(Utc::now() - HOUR());
+        // Created after the bind, never pushed: the workspace's never-synced node.
+        assert_eq!(
+            wipe_verdict(
+                &node_with("new", "text", NOW()),
+                &synced,
+                bound_at,
+                None,
+                None
+            ),
+            WipeVerdict::Wipe(WipeReason::CreatedWhileBoundNeverSynced)
+        );
+        // Created before the bind: the person's own pre-bind content.
+        assert_eq!(
+            wipe_verdict(
+                &node_with("old", "text", HOUR() * 2),
+                &synced,
+                bound_at,
+                None,
+                None
+            ),
+            WipeVerdict::Keep(KeepReason::NotWorkspaceData)
+        );
+        // Created after the removal was applied: a retried wipe leaves it alone.
+        let removed_at = Some(Utc::now() - ChronoDuration::minutes(10));
+        assert_eq!(
+            wipe_verdict(
+                &node_with("later", "text", NOW()),
+                &synced,
+                bound_at,
+                removed_at,
+                None
+            ),
+            WipeVerdict::Keep(KeepReason::NotWorkspaceData)
+        );
+        // No bind instant recorded: the second rule selects nothing.
+        assert_eq!(
+            wipe_verdict(&node_with("new", "text", NOW()), &synced, None, None, None),
+            WipeVerdict::Keep(KeepReason::NotWorkspaceData)
+        );
+    }
+
+    // ── the wipe itself ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn wipe_removes_synced_and_bound_never_synced_nodes_and_keeps_everything_else() {
+        let db = Db::new().await;
+        // Before the bind: the person's own notes, one of them later pushed.
+        db.add("pre-local", "text").await;
+        db.add("pre-pushed", "text").await;
+        db.synced("pre-pushed").await;
+        // The settings singleton is device-local, but even if the map recorded it ...
+        assert!(
+            db.has(SETTINGS_NODE_ID).await,
+            "a fresh database seeds its settings singleton"
+        );
+        db.synced(SETTINGS_NODE_ID).await;
+        db.bind().await;
+        // After the bind.
+        db.add("ws-parent", "text").await;
+        db.synced("ws-parent").await;
+        db.add("ws-child", "text").await;
+        db.synced("ws-child").await;
+        db.child_of("ws-child", "ws-parent").await;
+        db.add("ws-draft", "text").await; // created in the workspace, never pushed
+        db.add("local-chat", "ai-chat-pty").await;
+        // A local-only chat filed UNDER a synced parent must survive the parent's wipe.
+        db.add("nested-chat", "ai-chat-native").await;
+        db.child_of("nested-chat", "ws-parent").await;
+        // The bound person node, recorded as synced (the owner's is pushed at bind).
+        db.add("person-me", "text").await;
+        db.synced("person-me").await;
+
+        let report = wipe_workspace_data(&db.ns, &db.state).await.unwrap();
+
+        for gone in ["ws-parent", "ws-child", "ws-draft", "pre-pushed"] {
+            assert!(!db.has(gone).await, "{gone} came from the workspace");
+        }
+        for kept in [
+            "pre-local",
+            SETTINGS_NODE_ID,
+            "local-chat",
+            "nested-chat",
+            "person-me",
+        ] {
+            assert!(db.has(kept).await, "{kept} must survive the wipe");
+        }
+        assert_eq!(report.wiped, 4);
+        assert_eq!(report.failed, 0);
+
+        // The synced-state map and cursors are reset, the identity stays.
+        let st = db.state.lock().await;
+        assert!(st.synced_node_ids().is_empty());
+        assert_eq!(st.last_sync_cursor(), None);
+        assert!(st.known_collections().is_empty());
+        assert_eq!(st.bound_person_id(), Some(uid("person-me").as_str()));
+    }
+
+    /// The wipe is chosen by the state of the database it was handed, and by nothing
+    /// else: another database holding the very same ids is not reached.
+    #[tokio::test]
+    async fn wipe_only_ever_touches_the_database_and_map_it_is_given() {
+        let a = Db::new().await;
+        let b = Db::new().await;
+        for db in [&a, &b] {
+            db.bind().await;
+            db.add("shared-id", "text").await;
+            db.synced("shared-id").await;
+            db.add("b-draft", "text").await;
+        }
+        b.state.lock().await.set_known_collections(vec![uid("c1")]);
+
+        wipe_workspace_data(&a.ns, &a.state).await.unwrap();
+
+        assert!(!a.has("shared-id").await);
+        assert!(
+            b.has("shared-id").await,
+            "the other database keeps its node"
+        );
+        assert!(b.has("b-draft").await);
+        let st = b.state.lock().await;
+        assert!(
+            st.synced_node_ids().contains(&uid("shared-id")),
+            "its map is intact"
+        );
+        assert_eq!(st.known_collections(), [uid("c1")]);
+    }
+
+    /// A deletion that fails leaves the synced-state map and cursors alone and the
+    /// removal unfinished, so the next start can try again with the map intact.
+    #[tokio::test]
+    async fn a_failed_deletion_keeps_the_map_and_leaves_the_removal_pending() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("ws-ok", "text").await;
+        db.synced("ws-ok").await;
+        db.add("ws-stuck", "text").await;
+        db.synced("ws-stuck").await;
+        db.state.lock().await.set_known_collections(vec![uid("c1")]);
+        let stuck = uid("ws-stuck");
+
+        let ns = db.ns.clone();
+        let report = wipe_with(&db.ns, &db.state, |id| {
+            let ns = ns.clone();
+            let stuck = stuck.clone();
+            async move {
+                if id == stuck {
+                    anyhow::bail!("disk error");
+                }
+                ns.delete_node_unchecked(&id)
+                    .await
+                    .map(|_| ())
+                    .map_err(Into::into)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(report.failed, 1);
+        assert!(!db.has("ws-ok").await);
+        assert!(db.has("ws-stuck").await);
+        {
+            let st = db.state.lock().await;
+            assert!(
+                st.synced_node_ids().contains(&stuck),
+                "the map still names it"
+            );
+            assert_eq!(st.known_collections(), [uid("c1")]);
+        }
+
+        record_wipe_outcome(Ok(report), &db.state).await;
+        assert_eq!(db.terminal().await, None, "not recorded as complete");
+        set_terminal(&db.state, WorkspaceTerminal::RemovedPendingWipe).await;
+        record_wipe_outcome(Ok(report), &db.state).await;
+        assert_eq!(
+            db.terminal().await,
+            Some(WorkspaceTerminal::RemovedPendingWipe),
+            "a partial wipe stays pending"
+        );
+        record_wipe_outcome(
+            Ok(WipeReport {
+                failed: 0,
+                ..report
+            }),
+            &db.state,
+        )
+        .await;
+        assert_eq!(db.terminal().await, Some(WorkspaceTerminal::Removed));
+    }
+
+    /// Whatever is filed under a kept chat (or schema node) is kept with it, even a
+    /// note made after the bind that never synced, and even a note that the map names.
+    #[tokio::test]
+    async fn everything_filed_under_a_kept_chat_is_kept() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("chat", "ai-chat-native").await;
+        db.add("chat-note", "text").await;
+        db.child_of("chat-note", "chat").await;
+        db.add("chat-subnote", "text").await;
+        db.child_of("chat-subnote", "chat-note").await;
+        db.synced("chat-subnote").await;
+        db.add("outside", "text").await;
+
+        wipe_workspace_data(&db.ns, &db.state).await.unwrap();
+
+        for id in ["chat", "chat-note", "chat-subnote"] {
+            assert!(db.has(id).await, "{id} belongs to the kept chat");
+        }
+        assert!(!db.has("outside").await, "the control node is wiped");
+    }
+
+    /// A sign-out clears the bound person id; the person's own node must still survive
+    /// a removal that is applied at the next sign-in.
+    #[tokio::test]
+    async fn the_persons_own_node_survives_a_removal_after_a_sign_out() {
+        let db = Db::new().await;
+        db.add("person-me", "text").await;
+        db.bind().await;
+        db.synced("person-me").await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+        db.state.lock().await.clear_bound_person_id();
+
+        wipe_workspace_data(&db.ns, &db.state).await.unwrap();
+
+        assert!(db.has("person-me").await);
+        assert!(!db.has("ws-note").await);
+    }
+
+    /// A wipe retried after a partial failure never deletes what the person made
+    /// after the removal was first applied.
+    #[tokio::test]
+    async fn a_retried_wipe_leaves_notes_made_after_the_removal() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("before-removal", "text").await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        set_terminal(&db.state, WorkspaceTerminal::RemovedPendingWipe).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        db.add("after-removal", "text").await;
+
+        wipe_workspace_data(&db.ns, &db.state).await.unwrap();
+
+        assert!(!db.has("before-removal").await);
+        assert!(db.has("after-removal").await);
+    }
+
+    /// The wipe's own deletes carry the sync-service origin, which the push channel
+    /// excludes, so they are never sent to the cloud; a user delete is (control).
+    #[tokio::test]
+    async fn the_wipes_deletes_never_reach_the_push_channel() {
+        let db = Db::new().await;
+        let mut origin = (*db.ns).clone();
+        origin.set_excluded_event_origin(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID);
+        let mut push_rx = db.ns.subscribe_to_events_excluding_origin();
+        db.bind().await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+        db.add("user-note", "text").await;
+        let user = Arc::new(db.ns.with_client("user"));
+        user.delete_node_unchecked(&uid("user-note")).await.unwrap();
+
+        // Even handed an ordinary (pushed) handle, the wipe deletes as the sync service.
+        let plain = Arc::new(db.ns.with_client("user"));
+        wipe_workspace_data(&plain, &db.state).await.unwrap();
+
+        let mut deleted = Vec::new();
+        while let Ok(env) = push_rx.try_recv() {
+            if let nodespace_core::DomainEvent::NodeDeleted { id, .. } = env.event {
+                deleted.push(id);
+            }
+        }
+        assert_eq!(
+            deleted,
+            vec![uid("user-note")],
+            "only the user's delete is pushed"
+        );
+    }
+
+    /// A row read for a different signed-in account says nothing about the bound one.
+    #[tokio::test]
+    async fn another_accounts_removed_row_never_wipes_this_database() {
+        let (base, _seen) = spawn_cloud(Arc::new(|_| (200, rows(&[(A, "removed")])))).await;
+        let db = Db::new().await;
+        db.bind().await; // bound for uid-me
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+
+        let other =
+            evaluate_gate(&config(&base, A), &jwt_for("uid-other"), &db.ns, &db.state).await;
+        assert_eq!(other, Gate::Proceed);
+        assert!(db.has("ws-note").await);
+
+        let own = evaluate_gate(&config(&base, A), &jwt_for("uid-me"), &db.ns, &db.state).await;
+        assert_eq!(own, Gate::Removed);
+        assert!(!db.has("ws-note").await);
+    }
+
+    /// Without proof the signed-in account is the bound one, a `removed` row is shown
+    /// as the stopped state but deletes nothing: a database bound before the account
+    /// was recorded, or a token that cannot be read.
+    #[tokio::test]
+    async fn an_unknown_or_other_account_never_wipes_even_after_a_sign_out() {
+        let (base, _seen) = spawn_cloud(Arc::new(|_| (200, rows(&[(A, "removed")])))).await;
+
+        // The account was never recorded (a database bound before it existed).
+        let old = Db::new().await;
+        old.add("ws-note", "text").await;
+        old.synced("ws-note").await;
+        let gate = evaluate_gate(
+            &config(&base, A),
+            &jwt_for("uid-other"),
+            &old.ns,
+            &old.state,
+        )
+        .await;
+        assert_eq!(gate, Gate::Removed);
+        assert!(
+            old.has("ws-note").await,
+            "unknown bound account: nothing wiped"
+        );
+        assert_eq!(old.terminal().await, None);
+
+        // Bound, then signed out (which clears the bound uid): still no wipe for
+        // another account or an unreadable token, but the bound account's own does.
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+        db.state.lock().await.clear_bound_person_id();
+        for jwt in [jwt_for("uid-other"), "not-a-jwt".to_string()] {
+            evaluate_gate(&config(&base, A), &jwt, &db.ns, &db.state).await;
+            assert!(db.has("ws-note").await);
+            assert_eq!(db.terminal().await, None);
+        }
+        let own = evaluate_gate(&config(&base, A), &jwt_for("uid-me"), &db.ns, &db.state).await;
+        assert_eq!(own, Gate::Removed);
+        assert!(!db.has("ws-note").await);
+    }
+
+    /// The removal intent must be on disk before anything is deleted: when it cannot
+    /// be saved, nothing is wiped and nothing is left pending in memory either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_whose_intent_cannot_be_saved_deletes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, _seen) = spawn_cloud(Arc::new(|_| (200, rows(&[(A, "removed")])))).await;
+        let db = Db::new().await;
+        let state_dir = db.dir.path().join("state-dir");
+        std::fs::create_dir(&state_dir).unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(state_dir.join("state.json")).unwrap(),
+        ));
+        {
+            let mut st = state.lock().await;
+            st.set_bound_person_id(&uid("person-me"), "uid-me");
+            st.mark_synced(&uid("ws-note"), 3);
+        }
+        db.add("ws-note", "text").await;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let gate = evaluate_gate(&config(&base, A), &jwt_for("uid-me"), &db.ns, &state).await;
+
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(gate, Gate::Removed);
+        assert!(db.has("ws-note").await, "no intent on disk, no deletion");
+        assert_eq!(state.lock().await.workspace_terminal(), None);
+    }
+
+    /// An unbind finishes an unfinished wipe, or refuses with a retry message; it never
+    /// resets the map over leftovers.
+    #[tokio::test]
+    async fn completing_a_pending_wipe_fails_loudly_then_succeeds_on_retry() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("ws-stuck", "text").await;
+        db.synced("ws-stuck").await;
+        set_terminal(&db.state, WorkspaceTerminal::RemovedPendingWipe).await;
+
+        let err = complete_pending_wipe_with(&db.ns, &db.state, |_| async {
+            anyhow::bail!("disk error")
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("removal wipe incomplete, retry"));
+        assert!(db.has("ws-stuck").await);
+        assert_eq!(
+            db.terminal().await,
+            Some(WorkspaceTerminal::RemovedPendingWipe)
+        );
+        assert!(db
+            .state
+            .lock()
+            .await
+            .synced_node_ids()
+            .contains(&uid("ws-stuck")));
+
+        complete_pending_wipe(&db.ns, &db.state).await.unwrap();
+        assert!(!db.has("ws-stuck").await);
+        assert_eq!(db.terminal().await, Some(WorkspaceTerminal::Removed));
+        // Nothing pending: a no-op.
+        complete_pending_wipe(&db.ns, &db.state).await.unwrap();
+    }
+
+    /// A pulled row whose apply the gate declined was never recorded as synced and
+    /// the local row predates the bind, so a removal keeps it. Pinned as the current
+    /// behaviour: the wipe selects only what the map records or what was created
+    /// while bound.
+    #[test]
+    fn a_pulled_row_whose_apply_was_declined_survives_a_removal() {
+        let synced = HashSet::new();
+        let bound_at = Some(Utc::now());
+        assert_eq!(
+            wipe_verdict(
+                &node_with("declined", "text", HOUR()),
+                &synced,
+                bound_at,
+                None,
+                None
+            ),
+            WipeVerdict::Keep(KeepReason::NotWorkspaceData)
+        );
+    }
+
+    /// The catch-up lock can be held for minutes; the proof of "active" read before
+    /// waiting for it must be read again, or the reconcile runs on a stale answer.
+    #[tokio::test]
+    async fn the_reconcile_rechecks_the_status_after_waiting_for_the_lock() {
+        let reads = Arc::new(StdMutex::new(0usize));
+        let counter = reads.clone();
+        let (base, seen) = spawn_cloud(Arc::new(move |p| match p {
+            MEMBERSHIPS => {
+                let mut n = counter.lock().unwrap();
+                *n += 1;
+                // Active for the first read, suspended from then on.
+                (
+                    200,
+                    rows(&[(A, if *n == 1 { "active" } else { "suspended" })]),
+                )
+            }
+            COLLECTIONS => (200, format!(r#"["{}"]"#, uid("coll-1"))),
+            _ => (200, "[]".into()),
+        }))
+        .await;
+        let db = Db::new().await;
+        two_known_collections(&db).await;
+        let (w, _tx, stop) = watch_for(&base, &db);
+        let w = Arc::new(w);
+        let held = w.catch_up_lock.clone().lock_owned().await;
+        let task = {
+            let w = w.clone();
+            tokio::spawn(async move { w.on_trigger(Trigger::Timer).await })
+        };
+        wait_for(|| calls(&seen, MEMBERSHIPS) == 1).await;
+        drop(held);
+
+        let outcome = task.await.unwrap();
+
+        assert!(matches!(outcome, WatchOutcome::Stop(_)), "{outcome:?}");
+        assert_eq!(
+            calls(&seen, COLLECTIONS),
+            0,
+            "no reconcile on the stale proof"
+        );
+        assert!(stop.is_cancelled());
+        assert!(db.has("coll-2").await);
+    }
+
+    // ── the gate ────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn removed_wipes_stops_and_stays_removed_without_asking_again() {
+        let (base, seen) = spawn_cloud(Arc::new(|p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, "removed")])),
+            _ => (500, "unexpected".into()),
+        }))
+        .await;
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+        db.add("local-chat", "ai-chat-pty").await;
+
+        let gate = evaluate_gate(&config(&base, A), &jwt_for("uid-me"), &db.ns, &db.state).await;
+
+        assert_eq!(gate, Gate::Removed);
+        assert!(!db.has("ws-note").await);
+        assert!(db.has("local-chat").await);
+        assert_eq!(db.terminal().await, Some(WorkspaceTerminal::Removed));
+        assert_eq!(calls(&seen, MEMBERSHIPS), 1);
+
+        // Final until the unbind: a second evaluation needs no network.
+        let again = evaluate_gate(&config(&base, A), &jwt_for("uid-me"), &db.ns, &db.state).await;
+        assert_eq!(again, Gate::Removed);
+        assert_eq!(calls(&seen, MEMBERSHIPS), 1);
+    }
+
+    /// A crash between "record the removal" and "finish the wipe" is finished on the
+    /// next start, offline.
+    #[tokio::test]
+    async fn an_interrupted_removal_is_finished_without_the_network() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+        {
+            let mut st = db.state.lock().await;
+            st.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
+            st.save().unwrap();
+        }
+        // An address nothing listens on: any network use would fail loudly.
+        let gate = evaluate_gate(&config("http://127.0.0.1:1", A), "jwt", &db.ns, &db.state).await;
+        assert_eq!(gate, Gate::Removed);
+        assert!(!db.has("ws-note").await);
+        assert_eq!(db.terminal().await, Some(WorkspaceTerminal::Removed));
+    }
+
+    #[tokio::test]
+    async fn suspended_stops_sync_and_wipes_nothing() {
+        let (base, _seen) = spawn_cloud(Arc::new(|p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, "suspended")])),
+            _ => (500, "unexpected".into()),
+        }))
+        .await;
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+        db.add("ws-draft", "text").await;
+        db.add("local-chat", "ai-chat-native").await;
+        db.state.lock().await.set_known_collections(vec![uid("c1")]);
+
+        let gate = evaluate_gate(&config(&base, A), "jwt", &db.ns, &db.state).await;
+
+        assert_eq!(gate, Gate::Suspended);
+        for id in ["ws-note", "ws-draft", "local-chat"] {
+            assert!(db.has(id).await, "suspension deletes nothing: {id}");
+        }
+        let st = db.state.lock().await;
+        assert!(
+            st.synced_node_ids().contains(&uid("ws-note")),
+            "the map is kept"
+        );
+        assert_eq!(st.known_collections(), [uid("c1")]);
+        assert_eq!(st.workspace_terminal(), Some(WorkspaceTerminal::Suspended));
+    }
+
+    /// Suspension survives a restart: with the server unreachable the persisted state
+    /// keeps sync stopped, and only a row that reads `active` resumes it.
+    #[tokio::test]
+    async fn suspension_survives_a_restart_and_resumes_only_on_an_active_row() {
+        let answer = Arc::new(StdMutex::new((200u16, rows(&[(A, "suspended")]))));
+        let served = answer.clone();
+        let (base, _seen) = spawn_cloud(Arc::new(move |p| {
+            if p == MEMBERSHIPS {
+                served.lock().unwrap().clone()
+            } else {
+                (500, "unexpected".into())
+            }
+        }))
+        .await;
+        let db = Db::new().await;
+        db.bind().await;
+        assert_eq!(
+            evaluate_gate(&config(&base, A), "jwt", &db.ns, &db.state).await,
+            Gate::Suspended
+        );
+
+        // "Restart": the state is read back from disk; the server now fails.
+        let reloaded = Arc::new(Mutex::new(
+            SyncStateManager::load(db.dir.path().join("state.json")).unwrap(),
+        ));
+        *answer.lock().unwrap() = (503, "down".into());
+        assert_eq!(
+            evaluate_gate(&config(&base, A), "jwt", &db.ns, &reloaded).await,
+            Gate::Suspended,
+            "an outage must not resume a suspended session"
+        );
+
+        // Reactivated: the polled row reads active and the session resumes.
+        *answer.lock().unwrap() = (200, rows(&[(A, "active")]));
+        assert_eq!(
+            evaluate_gate(&config(&base, A), "jwt", &db.ns, &reloaded).await,
+            Gate::Proceed
+        );
+        assert_eq!(reloaded.lock().await.workspace_terminal(), None);
+    }
+
+    #[tokio::test]
+    async fn an_outage_or_an_unknown_row_never_wipes_or_stops_a_healthy_session() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.add("ws-note", "text").await;
+        db.synced("ws-note").await;
+
+        // The server errors.
+        let (down, _) = spawn_cloud(Arc::new(|_| (500, "boom".into()))).await;
+        assert_eq!(
+            evaluate_gate(&config(&down, A), "jwt", &db.ns, &db.state).await,
+            Gate::Proceed
+        );
+        // The workspace is missing from the answer.
+        let (other, _) = spawn_cloud(Arc::new(|_| (200, rows(&[(B, "removed")])))).await;
+        assert_eq!(
+            evaluate_gate(&config(&other, A), "jwt", &db.ns, &db.state).await,
+            Gate::Proceed
+        );
+        // A status this build does not know.
+        let (odd, _) = spawn_cloud(Arc::new(|_| (200, rows(&[(A, "frozen")])))).await;
+        assert_eq!(
+            evaluate_gate(&config(&odd, A), "jwt", &db.ns, &db.state).await,
+            Gate::Proceed
+        );
+        assert!(db.has("ws-note").await);
+        assert_eq!(db.terminal().await, None);
+    }
+
+    /// One answer, two workspaces: a removal in one leaves the other (its own
+    /// database and map) untouched.
+    #[tokio::test]
+    async fn mixed_rows_apply_per_workspace() {
+        let (base, _seen) = spawn_cloud(Arc::new(|p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, "removed"), (B, "active")])),
+            _ => (500, "unexpected".into()),
+        }))
+        .await;
+        let db_a = Db::new().await;
+        let db_b = Db::new().await;
+        for db in [&db_a, &db_b] {
+            db.bind().await;
+            db.add("note", "text").await;
+            db.synced("note").await;
+        }
+
+        assert_eq!(
+            evaluate_gate(&config(&base, A), &jwt_for("uid-me"), &db_a.ns, &db_a.state).await,
+            Gate::Removed
+        );
+        assert_eq!(
+            evaluate_gate(&config(&base, B), "jwt", &db_b.ns, &db_b.state).await,
+            Gate::Proceed
+        );
+        assert!(!db_a.has("note").await);
+        assert!(db_b.has("note").await);
+        assert_eq!(db_b.terminal().await, None);
+    }
+
+    // ── cadence ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn only_a_suspension_polls_and_it_polls_every_five_minutes() {
+        assert_eq!(SUSPENDED_POLL_INTERVAL, Duration::from_secs(300));
+        assert_eq!(MEMBERSHIP_RECONCILE_INTERVAL, Duration::from_secs(300));
+        assert_eq!(
+            poll_interval(Gate::Suspended),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(poll_interval(Gate::Removed), None);
+        assert_eq!(poll_interval(Gate::Proceed), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_suspension_wakes_after_exactly_five_minutes() {
+        let cancel = CancellationToken::new();
+        let park = park_until_recheck(
+            &cancel,
+            std::future::pending::<()>(),
+            poll_interval(Gate::Suspended),
+        );
+        tokio::pin!(park);
+        assert!(futures::poll!(park.as_mut()).is_pending(), "parks at once");
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(
+            futures::poll!(park.as_mut()).is_pending(),
+            "still parked at 4m59s"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            futures::poll!(park.as_mut()).is_ready(),
+            "re-reads the status at 5 minutes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_removal_never_polls_but_wakes_on_sign_in_or_cancel() {
+        let cancel = CancellationToken::new();
+        let (signed_in, signed_in_rx) = tokio::sync::oneshot::channel::<()>();
+        let park = park_until_recheck(
+            &cancel,
+            async {
+                let _ = signed_in_rx.await;
+            },
+            poll_interval(Gate::Removed),
+        );
+        tokio::pin!(park);
+        assert!(futures::poll!(park.as_mut()).is_pending(), "parks at once");
+        tokio::time::advance(Duration::from_secs(24 * 3600)).await;
+        assert!(
+            futures::poll!(park.as_mut()).is_pending(),
+            "a removal has no timer"
+        );
+        signed_in.send(()).unwrap();
+        assert!(futures::poll!(park.as_mut()).is_ready());
+    }
+
+    // ── reconcile ordering ──────────────────────────────────────────────────
+
+    /// Two collections, each with a child, both recorded as known.
+    async fn two_known_collections(db: &Db) {
+        for (c, child) in [("coll-1", "kid-1"), ("coll-2", "kid-2")] {
+            db.add(c, "text").await;
+            db.add(child, "text").await;
+            db.child_of(child, c).await;
+        }
+        db.state
+            .lock()
+            .await
+            .set_known_collections(vec![uid("coll-1"), uid("coll-2")]);
+    }
+
+    fn watch_for(base: &str, db: &Db) -> (StatusWatch, watch::Sender<String>, CancellationToken) {
+        let (token_tx, token_rx) = watch::channel("jwt".to_string());
+        let stop = CancellationToken::new();
+        let w = StatusWatch {
+            config: config(base, A),
+            token_rx,
+            rls_rejection: Arc::new(Notify::new()),
+            stop_session: stop.clone(),
+            catch_up_lock: Arc::new(Mutex::new(())),
+            ns: db.ns.clone(),
+            sync_state: db.state.clone(),
+        };
+        (w, token_tx, stop)
+    }
+
+    fn collections_cloud(status: &'static str) -> Arc<Script> {
+        Arc::new(move |p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, status)])),
+            // The caller keeps only the first collection.
+            COLLECTIONS => (200, format!(r#"["{}"]"#, uid("coll-1"))),
+            "/rest/v1/nodes" => (200, format!(r#"[{{"id":"{}"}}]"#, uid("coll-1"))),
+            _ => (200, "[]".into()),
+        })
+    }
+
+    /// The control: on a proven-active row the reconcile does run and does drop the
+    /// subtree of a collection the person really lost. Without this the suspension
+    /// tests below could pass on a reconcile that never works.
+    #[tokio::test]
+    async fn an_active_workspace_reconciles_and_drops_a_lost_collection() {
+        let (base, seen) = spawn_cloud(collections_cloud("active")).await;
+        let db = Db::new().await;
+        two_known_collections(&db).await;
+        let (w, _tx, stop) = watch_for(&base, &db);
+
+        assert_eq!(w.on_trigger(Trigger::Timer).await, WatchOutcome::Continue);
+
+        assert_eq!(calls(&seen, COLLECTIONS), 1, "the reconcile ran");
+        assert!(db.has("coll-1").await && db.has("kid-1").await);
+        assert!(!db.has("coll-2").await && !db.has("kid-2").await);
+        assert!(!stop.is_cancelled());
+    }
+
+    /// The architect's open risk: a suspended or removed identity must never be read
+    /// as "lost every collection". The status check comes first and the reconcile is
+    /// skipped outright, so no subtree is dropped and the known set is not touched.
+    #[tokio::test]
+    async fn a_suspended_or_removed_workspace_never_runs_the_reconcile_or_drops_a_subtree() {
+        for status in ["suspended", "removed"] {
+            let (base, seen) = spawn_cloud(collections_cloud(status)).await;
+            let db = Db::new().await;
+            two_known_collections(&db).await;
+            let (w, _tx, stop) = watch_for(&base, &db);
+
+            for trigger in [Trigger::Timer, Trigger::TokenRefresh] {
+                let outcome = w.on_trigger(trigger).await;
+                assert!(
+                    matches!(outcome, WatchOutcome::Stop(_)),
+                    "{status}: {outcome:?}"
+                );
+            }
+
+            assert_eq!(
+                calls(&seen, COLLECTIONS),
+                0,
+                "{status}: reconcile must not run"
+            );
+            for id in ["coll-1", "kid-1", "coll-2", "kid-2"] {
+                assert!(db.has(id).await, "{status}: {id} must survive");
+            }
+            assert_eq!(
+                db.state.lock().await.known_collections(),
+                [uid("coll-1"), uid("coll-2")]
+            );
+            assert!(stop.is_cancelled(), "{status}: the live session is stopped");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outage_skips_the_reconcile_without_stopping_the_session() {
+        let (base, seen) = spawn_cloud(Arc::new(|p| match p {
+            MEMBERSHIPS => (503, "down".into()),
+            _ => (200, r#"[]"#.into()),
+        }))
+        .await;
+        let db = Db::new().await;
+        two_known_collections(&db).await;
+        let (w, _tx, stop) = watch_for(&base, &db);
+
+        assert_eq!(w.on_trigger(Trigger::Timer).await, WatchOutcome::Continue);
+        assert_eq!(calls(&seen, COLLECTIONS), 0);
+        assert!(!stop.is_cancelled());
+        assert!(db.has("coll-2").await);
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_checks_the_status_but_does_not_reconcile() {
+        let (base, seen) = spawn_cloud(collections_cloud("active")).await;
+        let db = Db::new().await;
+        two_known_collections(&db).await;
+        let (w, _tx, _stop) = watch_for(&base, &db);
+
+        assert_eq!(
+            w.on_trigger(Trigger::RlsRejection).await,
+            WatchOutcome::Continue
+        );
+        assert_eq!(calls(&seen, MEMBERSHIPS), 1);
+        assert_eq!(calls(&seen, COLLECTIONS), 0);
+    }
+
+    /// The catch-up cycle (connect and gap recovery) obeys the same ordering: on a
+    /// stopped workspace it replays, reconciles and persists nothing.
+    #[tokio::test]
+    async fn a_catch_up_cycle_on_a_suspended_workspace_does_nothing() {
+        use super::super::reconnect::run_catch_up_cycle;
+        let (base, seen) = spawn_cloud(collections_cloud("suspended")).await;
+        let db = Db::new().await;
+        two_known_collections(&db).await;
+        let (progress_tx, _rx) = watch::channel(String::new());
+
+        let completed =
+            run_catch_up_cycle(&config(&base, A), "jwt", &db.ns, &db.state, &progress_tx).await;
+
+        assert!(!completed);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![MEMBERSHIPS.to_string()],
+            "only the status was read: no replay, no reconcile"
+        );
+        assert!(db.has("coll-2").await);
+        assert_eq!(db.state.lock().await.last_sync_cursor(), None);
+    }
+
+    // ── the running watcher ─────────────────────────────────────────────────
+
+    async fn wait_for(mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition not reached in time");
+    }
+
+    #[tokio::test]
+    async fn the_watcher_checks_after_a_token_refresh_and_stops_the_session_when_removed() {
+        let (base, seen) = spawn_cloud(Arc::new(|p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, "removed")])),
+            _ => (200, "[]".into()),
+        }))
+        .await;
+        let db = Db::new().await;
+        let (w, token_tx, stop) = watch_for(&base, &db);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(w.run(cancel.clone()));
+
+        assert_eq!(calls(&seen, MEMBERSHIPS), 0, "no check before a trigger");
+        token_tx.send("refreshed-jwt".into()).unwrap();
+        wait_for(|| stop.is_cancelled()).await;
+        assert_eq!(calls(&seen, MEMBERSHIPS), 1);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_watcher_checks_on_a_refused_write_and_not_more_than_once_a_minute() {
+        let (base, seen) = spawn_cloud(Arc::new(|p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, "active")])),
+            _ => (200, "[]".into()),
+        }))
+        .await;
+        let db = Db::new().await;
+        let (w, _token_tx, _stop) = watch_for(&base, &db);
+        let rls = w.rls_rejection.clone();
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(w.run(cancel.clone()));
+
+        rls.notify_one();
+        wait_for(|| calls(&seen, MEMBERSHIPS) == 1).await;
+        // A burst of further refusals inside the spacing window costs no further check.
+        for _ in 0..3 {
+            rls.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(calls(&seen, MEMBERSHIPS), 1);
+
+        cancel.cancel();
+        handle.await.unwrap();
+    }
+
+    // ── rebinding after a removal ───────────────────────────────────────────
+
+    /// "Sign out and unbind" (an unbind) lifts the removal; a re-admitted person then
+    /// binds again and the gate lets the session run.
+    #[tokio::test]
+    async fn an_unbind_lifts_a_removal_so_a_readmitted_person_can_bind_again() {
+        let (base, _seen) = spawn_cloud(Arc::new(|p| match p {
+            MEMBERSHIPS => (200, rows(&[(A, "active")])),
+            _ => (500, "unexpected".into()),
+        }))
+        .await;
+        let db = Db::new().await;
+        db.bind().await;
+        {
+            let mut st = db.state.lock().await;
+            st.set_workspace_terminal(WorkspaceTerminal::Removed);
+            st.save().unwrap();
+        }
+        // Still removed even though the server now says active: the unbind comes first.
+        assert_eq!(
+            evaluate_gate(&config(&base, A), "jwt", &db.ns, &db.state).await,
+            Gate::Removed
+        );
+
+        {
+            let mut st = db.state.lock().await;
+            st.clear_workspace_binding();
+            st.save().unwrap();
+        }
+        assert_eq!(
+            evaluate_gate(&config(&base, A), "jwt", &db.ns, &db.state).await,
+            Gate::Proceed
+        );
+        let st = db.state.lock().await;
+        assert_eq!(st.bound_person_id(), None);
+        assert_eq!(st.bound_at(), None);
+    }
+}
