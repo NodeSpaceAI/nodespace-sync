@@ -15,6 +15,8 @@ use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
 };
+use nodespace_sync::conflict_handling::{ConflictHandling, LocalAction};
+use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::echo::{cloud_version_for_echo, EchoGuard};
 use nodespace_sync::migration::push::{
     is_migratable_id, node_row, push_children_edges_limited, push_node, NodePushOutcome,
@@ -38,7 +40,12 @@ use crate::auth::{AuthState, RefreshOutcome, TokenEntry};
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::SyncStatusEvent;
 
-use super::apply::{init_recovery_log, record_recovered_item, DaemonApply, EdgeCache};
+#[cfg(test)]
+use super::apply::with_task_journal;
+use super::apply::{
+    record_superseded_edit, set_process_journal, superseded_local_edit, DaemonApply, EdgeCache,
+};
+use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
 use super::identity::{ensure_identity_bound, jwt_email};
 use super::reconnect::run_catch_up_cycle;
@@ -151,10 +158,25 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         cancel,
     } = ctx;
 
-    // Local-only recovered-items log for this user, under the same injected
-    // state root the sync-state paths resolve under (never `$HOME` directly —
-    // see `apply::recovery_log_path`).
-    init_recovery_log(&handles.state_root, &config.user_id);
+    // Local conflict journal for this user, under the same injected state root the
+    // sync-state paths resolve under (never `$HOME` directly). Notices go out on the
+    // daemon-lifetime channel the `WatchConflicts` stream reads. Installed as the
+    // process journal too, for the free-function pull-apply path.
+    let journal = Arc::new(ConflictJournal::for_user(
+        &handles.state_root,
+        &config.user_id,
+        handles.conflict_tx.clone(),
+    ));
+    set_process_journal(journal.clone());
+    let conflicts = ConflictHandling::new(
+        journal,
+        Arc::new(DaemonLocalResolver {
+            ns: sync_service_local.clone(),
+            sync_state: handles.sync_state.clone(),
+            token_store: handles.token_store.clone(),
+            config: config.clone(),
+        }),
+    );
 
     // Sign-out signal (S6): the connected phase selects on this to tear the
     // live connection down when the user signs out.
@@ -460,6 +482,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             // Live-push bookkeeping: mark_synced on each successful push so
             // the connect-heal sweep skips the already-synced graph next reconnect.
             sync_state: Some(handles.sync_state.clone()),
+            conflicts: Some(conflicts.clone()),
         });
 
         // Tracks whether the background startup catch-up (below) has finished. The
@@ -790,6 +813,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 poisoned: poisoned_pushes.clone(),
                 swept_memberships: Default::default(),
                 settled_at_local_version: Default::default(),
+                conflicts: Some(conflicts.clone()),
             };
             let events = node_service.subscribe_to_events();
             let sweep_cancel = cancel.clone();
@@ -930,7 +954,7 @@ where
 /// connects normally and retries. The registry (not an RLS-empty read or a 42501)
 /// is the only signal trusted to enter a terminal state, per the issue's
 /// "never guess from errors alone".
-async fn detect_terminal_state(config: &SyncConfig, jwt: &str) -> Option<TerminalState> {
+pub(super) async fn detect_terminal_state(config: &SyncConfig, jwt: &str) -> Option<TerminalState> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -1039,6 +1063,9 @@ struct PushSweepContext {
     /// pushes the live event path drops. Not persisted: the pull replay brings
     /// those rows local, and the next reconnect re-decides from current state.
     settled_at_local_version: Arc<Mutex<HashMap<String, u64>>>,
+    /// Journal + local resolver for a node the database refuses to INSERT (RLS).
+    /// `None` (tests) keeps the old leave-it-unsynced behaviour.
+    conflicts: Option<ConflictHandling>,
 }
 
 /// What the sweep decided about a node the cloud already held.
@@ -1052,7 +1079,7 @@ enum ReconcileOutcome {
     Pushed(u64),
     /// The cloud row stands and this device must not overwrite it (a newer remote
     /// edit, a tombstone, or a first-contact id collision). Any superseded local
-    /// text has been snapshotted to Recovered Items; the pull replay delivers the
+    /// text has been recorded in the conflict journal; the pull replay delivers the
     /// cloud content, and its apply is what records the sync mark.
     ///
     /// Deliberately carries NO version to record. A yield is not an adoption: the
@@ -1234,7 +1261,7 @@ impl PushSweepContext {
         // settled node routinely reads as unsynced again on the very next trigger —
         // without this it would be re-inserted, re-probed and re-PATCHed on every
         // trigger, ratcheting the cloud version one step per pass and re-appending a
-        // superseded edit to the Recovered-Items log each time. Comparing versions
+        // superseded edit to the conflict journal each time. Comparing versions
         // rather than membership keeps a genuine NEW local edit sweeping: the sweep
         // is the only backstop for pushes the live event path drops.
         let settled: HashMap<String, u64> = self.settled_at_local_version.lock().await.clone();
@@ -1324,6 +1351,9 @@ impl PushSweepContext {
                 match res {
                     Ok(NodePushOutcome::Pushed) => {
                         pushed += 1;
+                        if let Some(c) = &self.conflicts {
+                            c.rls_insert_cleared(&id).await;
+                        }
                         if let Some(&v) = local_versions.get(&id) {
                             synced.push((id.clone(), v));
                         }
@@ -1343,7 +1373,34 @@ impl PushSweepContext {
                     // granted mid-session (the shared-workspace flow: an admin adds
                     // this user to a collection). Only the genuinely-permanent CHECK
                     // constraint below is poisoned.
-                    Ok(NodePushOutcome::RlsRejected) => rls_rejected += 1,
+                    Ok(NodePushOutcome::RlsRejected) => {
+                        rls_rejected += 1;
+                        // The database refused this INSERT: drop the local node like
+                        // a lost-access subtree and journal it with cause `rls`
+                        // (ADR-096 §7). An inactive identity short-circuits inside.
+                        //
+                        // Only on a REPEATED refusal, at least the membership poll
+                        // later: a first one can be membership that has not propagated
+                        // yet (an admin just added this person) or a child inserted
+                        // ahead of its collection. The node stays unsynced and a later
+                        // sweep retries it. The guard is shared with the live push.
+                        let repeated = match &self.conflicts {
+                            Some(c) => c.rls_insert_may_drop(&id).await,
+                            None => false,
+                        };
+                        if let (true, Some(conflicts), Some(node)) =
+                            (repeated, &self.conflicts, by_id.get(&id))
+                        {
+                            let edit = SupersededEdit::new(id.clone(), ConflictCause::Rls).losing(
+                                Some(node.content.clone()),
+                                Some(node.properties.clone()),
+                                Some(node.modified_at),
+                            );
+                            conflicts
+                                .resolve_at(edit, LocalAction::DropLocal, Some(node.version))
+                                .await;
+                        }
+                    }
                     Err(e) if is_permanent_push_rejection(&e) => {
                         warn!(node = %id, error = %e, "unsynced push sweep: permanent rejection — poisoned for this session");
                         newly_poisoned.push(id.clone());
@@ -1605,7 +1662,7 @@ impl PushSweepContext {
             // preserve it either (its snapshot needs a version tie a never-synced
             // node has no reason to hit), so record it before yielding.
             if node.version > 1 {
-                self.snapshot_superseded_edit(node, cloud_modified_at);
+                self.snapshot_superseded_edit(node, cloud.version, cloud_modified_at);
             }
             return ReconcileOutcome::CloudWins;
         }
@@ -1637,7 +1694,7 @@ impl PushSweepContext {
         // it is narrower than "a write landed" — see the write site below.
         let mut local_won_structural = false;
         match ConflictResolver::detect_and_resolve(&local, &cloud_info, base) {
-            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+            ResolutionOutcome::CloudWins { reason } => {
                 // Single-writer self-echo guard, same as the live push path's. The
                 // LWW tie-break reads the cloud side through `CloudTimeCache`, whose
                 // entries are Postgres commit timestamps — always strictly newer
@@ -1649,7 +1706,7 @@ impl PushSweepContext {
                     return ReconcileOutcome::CloudWins;
                 }
                 warn!(node = %id, %reason, "unsynced push sweep: a newer remote edit wins — the local edit is superseded");
-                self.snapshot_superseded_edit(node, cloud_modified_at);
+                self.snapshot_superseded_edit(node, cloud.version, cloud_modified_at);
                 return ReconcileOutcome::CloudWins;
             }
             // A proven conflict the local edit won: both sides moved past a base the
@@ -1859,8 +1916,8 @@ impl PushSweepContext {
         }
     }
 
-    /// Preserve a local edit the cloud is about to supersede into the local-only
-    /// Recovered-Items log, before anything overwrites it. The pull replay's own
+    /// Preserve a local edit the cloud is about to supersede into the local
+    /// conflict journal, before anything overwrites it. The pull replay's own
     /// upsert snapshot fires only when the two sides sit at the *same* version,
     /// which an offline edit never does (it trails the peer's version), so without
     /// this the text would be gone with no record anywhere.
@@ -1880,17 +1937,20 @@ impl PushSweepContext {
     fn snapshot_superseded_edit(
         &self,
         node: &nodespace_core::Node,
+        winning_version: i64,
         winning_modified_at: DateTime<Utc>,
     ) {
         if node.content.is_empty() {
             return; // nothing to preserve
         }
-        record_recovered_item(
-            &node.id,
-            &node.content,
-            node.modified_at,
-            "(newer remote edit)",
-            winning_modified_at,
+        record_superseded_edit(
+            superseded_local_edit(
+                node,
+                ConflictCause::Occ,
+                winning_version,
+                winning_modified_at,
+            )
+            .base(Some(node.version)),
         );
     }
 
@@ -2485,6 +2545,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
+            conflicts: None,
         };
         let cancel = CancellationToken::new();
 
@@ -2620,6 +2681,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
+            conflicts: None,
         };
         (ctx, sync_state)
     }
@@ -2933,6 +2995,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
+            conflicts: None,
         };
 
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
@@ -4470,9 +4533,28 @@ mod tests {
             st.save().unwrap();
         }
 
-        ctx.push_unsynced_once("jwt", &CancellationToken::new())
-            .await
-            .unwrap();
+        let journal = test_journal(dir.path());
+        with_task_journal(journal.clone(), async {
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+        })
+        .await;
+
+        // The loser is in the local conflict journal, with the winner's version and
+        // time, and the cause is a version conflict.
+        let recorded = journal.read_all();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].node_id, id);
+        assert_eq!(recorded[0].cause, ConflictCause::Occ);
+        assert_eq!(recorded[0].losing_content.as_deref(), Some("offline edit"));
+        assert_eq!(recorded[0].winning_version, Some(7));
+        assert_eq!(
+            recorded[0].winning_modified_at,
+            DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
+                .ok()
+                .map(|t| t.with_timezone(&Utc))
+        );
 
         let requests = seen.lock().unwrap().clone();
         assert!(
@@ -4497,11 +4579,19 @@ mod tests {
         // on the next trigger, so `settled_at_local_version` is doing the whole job. A
         // second pass must issue no network work at all, or every trigger would
         // re-insert, re-probe, and re-append the same superseded text to the
-        // Recovered-Items log.
+        // conflict journal.
         let after_first_pass = seen.lock().unwrap().len();
-        ctx.push_unsynced_once("jwt", &CancellationToken::new())
-            .await
-            .unwrap();
+        with_task_journal(journal.clone(), async {
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(
+            journal.read_all().len(),
+            1,
+            "a settled node is not journaled again on the next trigger"
+        );
         assert_eq!(
             seen.lock().unwrap().len(),
             after_first_pass,
@@ -4732,6 +4822,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
+            conflicts: None,
         };
         let cancel = CancellationToken::new();
 
@@ -4813,6 +4904,7 @@ mod tests {
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
             settled_at_local_version: Default::default(),
+            conflicts: None,
         };
 
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
@@ -4873,6 +4965,7 @@ mod tests {
             enable_sync_rx: watch::channel(0u64).1,
             user_email_tx: watch::channel(String::new()).0,
             state_root: dir.path().to_path_buf(),
+            conflict_tx: nodespace_sync::conflict_journal::notice_channel(),
         };
         (handles, dir)
     }
@@ -5200,6 +5293,137 @@ mod tests {
                     && !body.contains("has_role"),
                 "a request named the settings node or its edge: {method} {path} {body}"
             );
+        }
+    }
+
+    // ── Conflict journal in the sweep (ADR-096 §7) ────────────────────────────────
+
+    use nodespace_sync::conflict_handling::{BoxFut, LocalResolver};
+
+    fn test_journal(dir: &std::path::Path) -> Arc<ConflictJournal> {
+        Arc::new(ConflictJournal::at(
+            dir.join("journal.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ))
+    }
+
+    /// Records what the sweep asked the local side to do.
+    struct RecordingLocal {
+        active: bool,
+        calls: std::sync::Mutex<Vec<(String, LocalAction)>>,
+    }
+
+    impl LocalResolver for RecordingLocal {
+        fn drop_preview<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> BoxFut<'a, anyhow::Result<Vec<nodespace_sync::conflict_handling::LostNode>>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+        fn identity_active(&self) -> BoxFut<'_, bool> {
+            Box::pin(async move { self.active })
+        }
+        fn replace_with_cloud<'a>(
+            &'a self,
+            id: &'a str,
+            _at: Option<i64>,
+        ) -> BoxFut<'a, anyhow::Result<bool>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((id.to_string(), LocalAction::ReplaceWithCloud));
+                Ok(true)
+            })
+        }
+        fn drop_local<'a>(
+            &'a self,
+            id: &'a str,
+            _at: Option<i64>,
+        ) -> BoxFut<'a, anyhow::Result<bool>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((id.to_string(), LocalAction::DropLocal));
+                Ok(true)
+            })
+        }
+    }
+
+    /// A first-sync INSERT the database refuses (`42501`): the sweep drops the local
+    /// node like a lost-access subtree and journals it with cause `rls` — unless the
+    /// identity is no longer an active member, which short-circuits both.
+    #[tokio::test]
+    async fn push_sweep_rls_rejected_insert_drops_local_and_journals_rls() {
+        for active in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, id) = local_node_with_edits(dir.path(), &["private draft"]).await;
+            let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+                "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => (
+                    403,
+                    r#"{"code":"42501","message":"new row violates row-level security policy"}"#
+                        .to_string(),
+                ),
+                _ => (200, "[]".to_string()),
+            });
+            let (base, _seen) = spawn_scripted_cloud(script).await;
+            let (mut ctx, _state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            let journal = test_journal(dir.path());
+            let local = Arc::new(RecordingLocal {
+                active,
+                calls: Default::default(),
+            });
+            ctx.conflicts = Some(
+                ConflictHandling::new(journal.clone(), local.clone())
+                    .with_repeat_gap(std::time::Duration::ZERO),
+            );
+
+            // First refusal: the node stays (membership may not have propagated).
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+            assert!(
+                local.calls.lock().unwrap().is_empty() && journal.read_all().is_empty(),
+                "a first refusal drops and journals nothing"
+            );
+            // Second refusal: now it is dropped.
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+
+            // The seed scaffolding in a fresh database is rejected too; look at the
+            // node this test created.
+            let recorded: Vec<_> = journal
+                .read_all()
+                .into_iter()
+                .filter(|e| e.node_id == id)
+                .collect();
+            let calls: Vec<_> = local
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == id)
+                .cloned()
+                .collect();
+            if active {
+                assert_eq!(recorded.len(), 1, "{recorded:?}");
+                assert_eq!(recorded[0].cause, ConflictCause::Rls);
+                assert_eq!(recorded[0].losing_content.as_deref(), Some("private draft"));
+                assert_eq!(calls, vec![(id.clone(), LocalAction::DropLocal)]);
+            } else {
+                assert!(
+                    journal.read_all().is_empty(),
+                    "inactive identity journals nothing"
+                );
+                assert!(
+                    local.calls.lock().unwrap().is_empty(),
+                    "inactive identity drops nothing"
+                );
+            }
         }
     }
 }

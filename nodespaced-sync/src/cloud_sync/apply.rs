@@ -1,7 +1,7 @@
 //! Pull-apply engine: writes decoded [`RemoteApply`] changes to the local DB.
 //!
 //! Owns the has_child sibling-order cache, the orphan-edge buffer, the
-//! local-only recovered-items log, and the LWW/stale-echo gate that decides
+//! conflict-journal recording, and the LWW/stale-echo gate that decides
 //! whether an incoming cloud upsert should actually be written locally.
 
 use std::collections::{HashMap, HashSet};
@@ -12,10 +12,11 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use nodespace_core::services::node_service::extract_mentions;
 use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
+use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::{Mutex, Notify};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 /// Safety cap on the live orphan-edge buffer (see [`DaemonApply::pending_edges`]).
 /// An edge whose endpoint node never arrives (e.g. the node is outside this user's
@@ -158,70 +159,139 @@ impl PendingEdge {
     }
 }
 
-/// Per-user **local-only** recovered-items log, under the given `state_root`
-/// (`~/.nodespace` in production, an isolated `TempDir` in tests — see
-/// [`super::state_root`](super::CloudSyncSvc) / [`super::OrchestratorHandles::state_root`]).
-/// When a conflict-loss is about to overwrite a genuine local edit on apply, the
-/// superseded content is snapshotted here — one JSON object per line. It stays on
-/// THIS device (never synced — collaborators must not see another user's
-/// superseded edit); a future desktop viewer reads it back. Loser-preservation,
-/// not silent drop.
-///
-/// Takes its root by injection rather than resolving `$HOME` itself, for the same
-/// reason as `sync_state_path`: a function that reached into the environment on
-/// its own would put the real `~/.nodespace` back in reach of any orchestrator
-/// loop a test spins up.
-pub fn recovery_log_path(state_root: &std::path::Path, user_id: &str) -> std::path::PathBuf {
-    state_root.join(format!("recovered-items-{user_id}.jsonl"))
+tokio::task_local! {
+    /// The conflict journal for the current task. Production sets the process-wide
+    /// journal below; a test scopes its own around the call it exercises, so
+    /// concurrently running tests never share (or fight over) one.
+    static TASK_JOURNAL: Arc<ConflictJournal>;
 }
 
-/// Process-global recovery-log path, set once at daemon startup so the free-function
-/// apply path can record without threading it through every call site.
-static RECOVERY_LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+/// The Sync app's local conflict journal for the signed-in user (ADR-068 §6). The
+/// free-function apply path records through this instead of threading a handle
+/// through every call site. Replaced on each orchestrator session start, so a
+/// database switch keeps the journal pointed at the current user's file.
+static PROCESS_JOURNAL: std::sync::RwLock<Option<Arc<ConflictJournal>>> =
+    std::sync::RwLock::new(None);
 
-/// Initialise the recovery-log path for this daemon's user (first set wins).
-pub fn init_recovery_log(state_root: &std::path::Path, user_id: &str) {
-    let _ = RECOVERY_LOG.set(Some(recovery_log_path(state_root, user_id)));
+/// Install `journal` as the process-wide conflict journal.
+pub fn set_process_journal(journal: Arc<ConflictJournal>) {
+    *PROCESS_JOURNAL.write().unwrap_or_else(|p| p.into_inner()) = Some(journal);
 }
 
-/// Append one superseded local edit to the recovery log. Best-effort: a recovery
-/// failure (or an uninitialised log, e.g. in a unit test) must never break sync.
-///
-/// Shared with the connect-heal push sweep: when it finds a newer remote edit on a
-/// node this device changed offline, the local text must be preserved here before
-/// the pull replay writes the cloud content over it — that replay only snapshots on
-/// an exact version tie, which an offline edit never has.
-pub(super) fn record_recovered_item(
-    node_id: &str,
-    superseded_content: &str,
-    superseded_modified_at: DateTime<Utc>,
-    winning_content: &str,
-    winning_modified_at: DateTime<Utc>,
-) {
-    let Some(Some(path)) = RECOVERY_LOG.get() else {
-        return;
-    };
-    let line = serde_json::json!({
-        "node_id": node_id,
-        "superseded_content": superseded_content,
-        "superseded_modified_at": superseded_modified_at.to_rfc3339(),
-        "winning_content": winning_content,
-        "winning_modified_at": winning_modified_at.to_rfc3339(),
-        "recovered_at": Utc::now().to_rfc3339(),
+fn current_journal() -> Option<Arc<ConflictJournal>> {
+    TASK_JOURNAL.try_with(Arc::clone).ok().or_else(|| {
+        PROCESS_JOURNAL
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     })
-    .to_string();
-    use std::io::Write as _;
-    let appended = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| writeln!(f, "{line}"));
-    match appended {
-        Ok(()) => {
-            info!(node_id, log = %path.display(), "recovered-items: snapshotted superseded local edit before LWW overwrite")
-        }
-        Err(e) => warn!(node_id, error = %e, "recovered-items: append failed (sync unaffected)"),
+}
+
+/// Run `fut` with `journal` as the current task's conflict journal (tests).
+#[cfg(test)]
+pub(super) async fn with_task_journal<F: Future>(
+    journal: Arc<ConflictJournal>,
+    fut: F,
+) -> F::Output {
+    TASK_JOURNAL.scope(journal, fut).await
+}
+
+/// Record one superseded local edit in the conflict journal. Best-effort: a journal
+/// failure (or no journal installed, e.g. a unit test that does not care) must never
+/// break sync.
+///
+/// Called when a pull is about to overwrite or delete a local edit that lost: the
+/// connect-heal sweep, the version-tie overwrite, and a tombstone (delete wins). The
+/// pull replay's own snapshot fires only on an exact version tie, which an offline
+/// edit never has, so the sweep records its losers itself before the replay writes
+/// the cloud content over them.
+///
+/// Returns `false` only when a journal IS installed and the append failed. Callers
+/// that go on to DELETE the local node (a tombstone) must treat that as "do not
+/// destroy an edit that is not on disk" and retry later; the overwrite paths stay
+/// best-effort because the winning row is itself the record that something changed.
+pub(super) fn record_superseded_edit(edit: SupersededEdit) -> bool {
+    match current_journal() {
+        Some(journal) => journal.record(&edit).is_ok(),
+        None => true,
     }
+}
+
+/// Does a node carry anything a person typed? Content, or any property value that
+/// is not an empty container / empty string / null (a task's status, a date, a
+/// person field live ONLY in properties, and are lost just the same).
+pub(super) fn has_user_data(content: &str, properties: &serde_json::Value) -> bool {
+    fn props_have_data(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.is_empty(),
+            serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::Object(m) => m.values().any(props_have_data),
+            _ => true,
+        }
+    }
+    !content.is_empty() || props_have_data(properties)
+}
+
+/// Every local descendant of `root_id` (`has_child`), parents before children,
+/// EXCLUDING the root. `Err` when a level cannot be read: callers must then not
+/// delete, because they cannot say what they would destroy.
+pub(super) async fn collect_subtree(
+    ns: &Arc<NodeService>,
+    root_id: &str,
+) -> Result<Vec<nodespace_core::Node>, NodeServiceError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::from([root_id.to_string()]);
+    let mut queue = std::collections::VecDeque::from([root_id.to_string()]);
+    while let Some(id) = queue.pop_front() {
+        for child in ns.get_children(&id).await? {
+            if seen.insert(child.id.clone()) {
+                queue.push_back(child.id.clone());
+                out.push(child);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Journal each descendant of `root_id` that carries data, BEFORE the subtree is
+/// deleted. `false` when a descendant could not be read or journaled: the caller
+/// must then keep the whole subtree.
+async fn journal_descendants(ns: &Arc<NodeService>, root_id: &str, cause: ConflictCause) -> bool {
+    let Ok(descendants) = collect_subtree(ns, root_id).await else {
+        return false;
+    };
+    for d in descendants
+        .iter()
+        .filter(|d| has_user_data(&d.content, &d.properties))
+    {
+        let edit = SupersededEdit::new(d.id.clone(), cause).losing(
+            Some(d.content.clone()),
+            Some(d.properties.clone()),
+            Some(d.modified_at),
+        );
+        if !record_superseded_edit(edit) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The journal record for a local node that is about to be overwritten or deleted by
+/// a winning cloud row.
+pub(super) fn superseded_local_edit(
+    local: &nodespace_core::Node,
+    cause: ConflictCause,
+    winning_version: i64,
+    winning_modified_at: DateTime<Utc>,
+) -> SupersededEdit {
+    SupersededEdit::new(local.id.clone(), cause)
+        .losing(
+            Some(local.content.clone()),
+            Some(local.properties.clone()),
+            Some(local.modified_at),
+        )
+        .winning(Some(winning_version), Some(winning_modified_at))
 }
 
 /// Pull-apply: write a decoded [`RemoteApply`] to the local DB via a
@@ -481,18 +551,25 @@ pub async fn apply_change(
             // only path that delivers a delete to a peer that was offline or had a
             // concurrent edit (the upsert-only catch-up never carried a hard
             // DELETE). The superseded local edit is preserved to the local-only
-            // Recovered-Items log first, so the text is recoverable (the node is
+            // conflict journal first, so the text is recoverable (the node is
             // not).
             if node.is_deleted {
                 if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
-                    if !existing.content.is_empty() {
-                        record_recovered_item(
-                            &node.id,
-                            &existing.content,
-                            existing.modified_at,
-                            "(node deleted)",
+                    // The tombstone cascades over the local subtree, including children
+                    // the cloud never tombstoned: journal the node AND each descendant
+                    // that carries data before anything is deleted.
+                    if (has_user_data(&existing.content, &existing.properties)
+                        && !record_superseded_edit(superseded_local_edit(
+                            &existing,
+                            ConflictCause::DeleteWins,
+                            node.version,
                             node.modified_at,
-                        );
+                        )))
+                        || !journal_descendants(ns, &node.id, ConflictCause::DeleteWins).await
+                    {
+                        // Not journaled: keep the node, retry on the next replay.
+                        error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
+                        return Err(());
                     }
                     if let Err(e) = ns.delete_node(&node.id, existing.version).await {
                         error!(node_id = %node.id, error = %e, "apply: tombstone delete failed");
@@ -892,7 +969,7 @@ pub async fn apply_cold_rel_sweep_batched(
 /// so a mention to a not-yet-synced target is skipped and reconciled on `src`'s
 /// next content sync. Mentions are never pushed (pushable_edge_row skips them) and
 /// the pull applies via a sync-tagged NodeService, so this creates no echo.
-async fn reconcile_mentions(ns: &Arc<NodeService>, src: &str, content: &str) {
+pub(super) async fn reconcile_mentions(ns: &Arc<NodeService>, src: &str, content: &str) {
     let desired: std::collections::HashSet<String> =
         extract_mentions(content).into_iter().collect();
     let existing: std::collections::HashSet<String> = match ns.get_mentions(src).await {
@@ -1261,6 +1338,38 @@ pub async fn apply_node_upsert(
     core: &nodespace_core::Node,
     cloud_version: i64,
 ) -> Result<UpsertApplied, NodeServiceError> {
+    apply_node_upsert_inner(ns, id, core, cloud_version, false, None).await
+}
+
+/// [`apply_node_upsert`] without the stale/LWW gate: the cloud row replaces the
+/// local node unconditionally. For a conflict that has ALREADY been decided in the
+/// cloud's favour (a lost last-write-wins, or a write the database refused), where
+/// the gate's "local is ahead, keep it" answer is exactly the divergence being
+/// repaired. The caller journals the loser first; no snapshot is taken here.
+///
+/// `at_version` is the local version the caller journaled. The local row is
+/// re-read right here, immediately before the write (whose own optimistic check then
+/// pins the version it read), so an edit typed after that snapshot — during a
+/// network fetch, say — is detected and the row is left alone
+/// ([`UpsertApplied::LocalRetained`]) instead of being overwritten unrecorded.
+pub async fn apply_node_upsert_forced(
+    ns: &Arc<NodeService>,
+    id: &str,
+    core: &nodespace_core::Node,
+    cloud_version: i64,
+    at_version: Option<i64>,
+) -> Result<UpsertApplied, NodeServiceError> {
+    apply_node_upsert_inner(ns, id, core, cloud_version, true, at_version).await
+}
+
+async fn apply_node_upsert_inner(
+    ns: &Arc<NodeService>,
+    id: &str,
+    core: &nodespace_core::Node,
+    cloud_version: i64,
+    force: bool,
+    at_version: Option<i64>,
+) -> Result<UpsertApplied, NodeServiceError> {
     // The local version the write below lands on. Assigned on every branch that
     // reaches the end; the two gate-skip branches return before that.
     let landed: i64;
@@ -1306,10 +1415,14 @@ pub async fn apply_node_upsert(
             // cloud edit land at the same version, the old `>=` gate skipped forever
             // and B stayed stranded on its losing content. A locally-NEWER edit on a
             // tie is still skipped here so the push-side LWW can defend/rebase it.
-            let gate = if is_virtual_date {
+            if force && at_version.is_some_and(|at| existing.version > at) {
+                debug!(node_id = %id, local = existing.version, snapshot = ?at_version, "forced apply: the local row moved past the journaled snapshot — leaving it");
+                return Ok(UpsertApplied::LocalRetained);
+            }
+            let gate = if force || is_virtual_date {
                 // A virtual date row (content == id) is "row absent" for the gate,
                 // or the date page would never be written and any has_child onto it
-                // would fail.
+                // would fail. A forced write skips the gate by definition.
                 UpsertGate::Apply
             } else {
                 classify_cloud_upsert(
@@ -1332,16 +1445,15 @@ pub async fn apply_node_upsert(
             }
             // We're applying. On a version TIE with differing content, a genuine
             // local edit is being superseded by the LWW winner — snapshot it to the
-            // local-only recovery log before it's overwritten, so the
+            // local conflict journal before it is overwritten, so the
             // loser's content is preserved rather than silently dropped.
-            if existing.version == cloud_version && existing.content != core.content {
-                record_recovered_item(
-                    id,
-                    &existing.content,
-                    existing.modified_at,
-                    &core.content,
+            if !force && existing.version == cloud_version && existing.content != core.content {
+                record_superseded_edit(superseded_local_edit(
+                    &existing,
+                    ConflictCause::Occ,
+                    cloud_version,
                     core.modified_at,
-                );
+                ));
             }
             // The store bumps the row to `existing.version + 1` — NOT to
             // `cloud_version`, which can be several ahead when one cloud write
@@ -1634,15 +1746,9 @@ fn page_max_seq(page: &[RemoteApply]) -> Option<u64> {
     page.iter().filter_map(|c| c.sync_seq()).max()
 }
 
-/// A superseded-local-edit snapshot to append to the recovery log once the
-/// corresponding write commits: `(node_id, superseded_content,
-/// superseded_modified_at, winning_content, winning_modified_at)`.
-type RecoveredSnapshot = (String, String, DateTime<Utc>, String, DateTime<Utc>);
-
 /// A tombstone delete staged during partition: `(id, existing_version, snapshot)`
-/// where `snapshot` is the non-empty superseded edit to record before the delete,
-/// as `(superseded_content, superseded_modified_at, tombstone_modified_at)`.
-type PendingDelete = (String, i64, Option<(String, DateTime<Utc>, DateTime<Utc>)>);
+/// where `snapshot` is the non-empty superseded edit to journal before the delete.
+type PendingDelete = (String, i64, Option<SupersededEdit>);
 
 /// Locally-derived `title` for a synced node upsert, replicating the content-based
 /// branch of core's `NodeService::compute_title` — exactly what the per-row
@@ -1733,7 +1839,7 @@ async fn apply_page_per_row(
 /// row. At ~10k that's fine (~95/s); at 100k+ the per-row fsync dominates. This
 /// collapses a page into: one `get_nodes_by_ids` read, one `bulk_create`
 /// transaction, and one `bulk_update` transaction — preserving the EXACT LWW/echo
-/// gate ([`classify_cloud_upsert`]), recovered-items snapshotting, tombstone
+/// gate ([`classify_cloud_upsert`]), conflict-journal snapshotting, tombstone
 /// delete-wins, and mention reconciliation of the per-row path.
 ///
 /// Contract:
@@ -1808,9 +1914,9 @@ pub async fn apply_node_upserts_batched(
     // Written nodes of a uniqueness-flagged type, scanned for possible duplicates
     // once the batched writes have committed (mirrors the per-row apply's marker).
     let mut dup_targets: Vec<nodespace_core::Node> = Vec::new();
-    // Recovered snapshots from a version-tie overwrite, recorded to the local log
-    // only AFTER `bulk_update` succeeds (a fallback records its own — no double-write).
-    let mut recovered_upserts: Vec<RecoveredSnapshot> = Vec::new();
+    // Superseded edits from a version-tie overwrite, journaled only AFTER
+    // `bulk_update` succeeds (a fallback records its own — no double-write).
+    let mut recovered_upserts: Vec<SupersededEdit> = Vec::new();
     let mut deletes: Vec<PendingDelete> = Vec::new();
     // (id, content) for nodes we actually wrote and that need mention reconciliation.
     let mut mention_targets: Vec<(String, String)> = Vec::new();
@@ -1827,8 +1933,14 @@ pub async fn apply_node_upserts_batched(
             // Tombstone delete-wins: remove the local node if present (snapshot a
             // non-empty superseded edit first). Mirrors the per-row tombstone branch.
             if let Some(ex) = existing.get(&id) {
-                let snap = (!ex.content.is_empty())
-                    .then(|| (ex.content.clone(), ex.modified_at, node.modified_at));
+                let snap = has_user_data(&ex.content, &ex.properties).then(|| {
+                    superseded_local_edit(
+                        ex,
+                        ConflictCause::DeleteWins,
+                        node.version,
+                        node.modified_at,
+                    )
+                });
                 deletes.push((id, ex.version, snap));
             }
             continue;
@@ -1864,11 +1976,10 @@ pub async fn apply_node_upserts_batched(
                     }
                 }
                 if ex.version == core.version && ex.content != core.content {
-                    recovered_upserts.push((
-                        id.clone(),
-                        ex.content.clone(),
-                        ex.modified_at,
-                        core.content.clone(),
+                    recovered_upserts.push(superseded_local_edit(
+                        ex,
+                        ConflictCause::Occ,
+                        core.version,
                         core.modified_at,
                     ));
                 }
@@ -1941,8 +2052,8 @@ pub async fn apply_node_upserts_batched(
 
     // Node creates/updates persisted → record their recovered snapshots and reconcile
     // mentions (both correspond to writes that already committed).
-    for (id, sc, sm, wc, wm) in &recovered_upserts {
-        record_recovered_item(id, sc, *sm, wc, *wm);
+    for edit in recovered_upserts {
+        record_superseded_edit(edit);
     }
     for (id, content) in &mention_targets {
         reconcile_mentions(ns, id, content).await;
@@ -1960,8 +2071,11 @@ pub async fn apply_node_upserts_batched(
     //    caller's guard; `delete_node` emits a single event through the shared guard.
     let mut halted = false;
     for (id, version, snap) in deletes {
-        if let Some((sc, sm, wm)) = &snap {
-            record_recovered_item(&id, sc, *sm, "(node deleted)", *wm);
+        let root_unjournaled = snap.is_some_and(|edit| !record_superseded_edit(edit));
+        if root_unjournaled || !journal_descendants(ns, &id, ConflictCause::DeleteWins).await {
+            error!(node_id = %id, "batched apply: tombstone not applied — the superseded edit could not be journaled");
+            halted = true;
+            break;
         }
         if let Err(e) = ns.delete_node(&id, version).await {
             error!(node_id = %id, error = %e, "batched apply: tombstone delete failed");
@@ -4767,5 +4881,429 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    // ---- conflict journal recording (ADR-068 §6) -----------------------------
+
+    fn test_journal(dir: &std::path::Path) -> Arc<ConflictJournal> {
+        Arc::new(ConflictJournal::at(
+            dir.join("journal.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ))
+    }
+
+    const JID: &str = "00000000-0000-4000-8000-0000000000e1";
+
+    async fn local_text(ns: &Arc<NodeService>, id: &str, content: &str) {
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "text".into(),
+            content.into(),
+            serde_json::json!({"custom:mine": true}),
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// Delete wins (ADR-042): applying a tombstone over a node holding a local edit
+    /// removes the node and journals the edit with cause `delete_wins`.
+    #[tokio::test]
+    async fn tombstone_apply_journals_delete_wins() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "my unsent edit").await;
+
+        with_task_journal(journal.clone(), async {
+            apply_change(&ns, &pe, &oc, tombstone(JID, 4, 10))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert!(ns.get_node(JID).await.unwrap().is_none(), "the delete wins");
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
+        assert_eq!(rows[0].node_id, JID);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("my unsent edit"));
+        assert_eq!(
+            rows[0].losing_properties,
+            Some(serde_json::json!({"text": {"custom:mine": true}})),
+            "the properties as the local store holds them"
+        );
+        assert_eq!(rows[0].winning_version, Some(4));
+    }
+
+    /// The batched cold-pull path journals a tombstone over a local edit the same
+    /// way the per-row path does.
+    #[tokio::test]
+    async fn batched_tombstone_journals_delete_wins() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "my unsent edit").await;
+
+        let page = vec![tombstone(JID, 4, 10)];
+        let out = with_task_journal(journal.clone(), async {
+            apply_node_upserts_batched(&ns, &pe, &oc, &page).await
+        })
+        .await;
+
+        assert!(!out.halted);
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("my unsent edit"));
+    }
+
+    /// A tombstone over a node with NO content has nothing to preserve.
+    #[tokio::test]
+    async fn tombstone_over_an_empty_node_journals_nothing() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        ns.create_node(Node::new_with_id(
+            JID.into(),
+            "text".into(),
+            String::new(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        with_task_journal(journal.clone(), async {
+            apply_change(&ns, &pe, &oc, tombstone(JID, 4, 10))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert!(journal.read_all().is_empty());
+    }
+
+    /// Version OCC + last-write-wins: a cloud write at the SAME version as the local
+    /// row but with a LATER timestamp wins, replaces the local node, and the local
+    /// edit is journaled with cause `occ`.
+    #[tokio::test]
+    async fn version_tie_with_a_later_cloud_write_journals_occ() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "mine").await;
+        let local_v = ns.get_node(JID).await.unwrap().unwrap().version;
+
+        with_task_journal(journal.clone(), async {
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                upsert(JID, local_v, "theirs", "2099-01-01T00:00:00+00:00", 11),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        assert_eq!(ns.get_node(JID).await.unwrap().unwrap().content, "theirs");
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("mine"));
+        assert_eq!(rows[0].winning_version, Some(local_v));
+    }
+
+    /// The other side of the rule: a version tie where the LOCAL write is later keeps
+    /// the local node, and nothing is journaled (nothing lost).
+    #[tokio::test]
+    async fn version_tie_with_a_later_local_write_journals_nothing() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "mine").await;
+        let local_v = ns.get_node(JID).await.unwrap().unwrap().version;
+
+        with_task_journal(journal.clone(), async {
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                upsert(JID, local_v, "theirs", "2001-01-01T00:00:00+00:00", 11),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+
+        assert_eq!(ns.get_node(JID).await.unwrap().unwrap().content, "mine");
+        assert!(journal.read_all().is_empty());
+    }
+
+    /// The batched path journals a version-tie overwrite too.
+    #[tokio::test]
+    async fn batched_version_tie_journals_occ() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "mine").await;
+        let local_v = ns.get_node(JID).await.unwrap().unwrap().version;
+
+        let page = vec![upsert(
+            JID,
+            local_v,
+            "theirs",
+            "2099-01-01T00:00:00+00:00",
+            11,
+        )];
+        with_task_journal(journal.clone(), async {
+            apply_node_upserts_batched(&ns, &pe, &oc, &page).await
+        })
+        .await;
+
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("mine"));
+    }
+
+    /// The forced upsert replaces a local row the normal gate retains (local version
+    /// ahead of the cloud's) and takes no snapshot of its own — the caller journals.
+    #[tokio::test]
+    async fn forced_upsert_replaces_what_the_gate_would_retain() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        local_text(&ns, JID, "mine").await;
+        let n = ns.get_node(JID).await.unwrap().unwrap();
+        let ahead = ns
+            .update_node(
+                JID,
+                n.version,
+                NodeUpdate {
+                    content: Some("mine, edited again".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let cloud = upsert(JID, 1, "cloud wins", "2099-01-01T00:00:00+00:00", 12);
+        let RemoteApply::NodeUpsert { node } = cloud else {
+            unreachable!()
+        };
+        let core = node.to_core_node();
+
+        // The ordinary path declines: local is ahead.
+        assert_eq!(
+            apply_node_upsert(&ns, JID, &core, core.version)
+                .await
+                .unwrap(),
+            UpsertApplied::LocalRetained
+        );
+        assert_eq!(ahead.content, "mine, edited again");
+
+        let outcome = with_task_journal(journal.clone(), async {
+            apply_node_upsert_forced(&ns, JID, &core, core.version, None)
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert!(matches!(outcome, UpsertApplied::Written(_)));
+        assert_eq!(
+            ns.get_node(JID).await.unwrap().unwrap().content,
+            "cloud wins"
+        );
+        assert!(
+            journal.read_all().is_empty(),
+            "the forced write takes no snapshot"
+        );
+    }
+
+    /// A forced upsert at the SAME version as the local row (the shape that makes the
+    /// ordinary path snapshot a version-tie overwrite) still takes no snapshot: the
+    /// caller has already journaled the loser, so a second record would double-count.
+    #[tokio::test]
+    async fn forced_upsert_at_a_tied_version_takes_no_snapshot() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        local_text(&ns, JID, "mine").await;
+        let local_v = ns.get_node(JID).await.unwrap().unwrap().version;
+        let RemoteApply::NodeUpsert { node } =
+            upsert(JID, local_v, "theirs", "2099-01-01T00:00:00+00:00", 12)
+        else {
+            unreachable!()
+        };
+        let core = node.to_core_node();
+
+        with_task_journal(journal.clone(), async {
+            apply_node_upsert_forced(&ns, JID, &core, core.version, None)
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(ns.get_node(JID).await.unwrap().unwrap().content, "theirs");
+        assert!(journal.read_all().is_empty());
+    }
+
+    /// A tombstone is not applied while the superseded edit cannot be journaled: the
+    /// node (and the edit) survive and the apply reports failure so it is replayed.
+    #[tokio::test]
+    async fn tombstone_is_held_back_when_the_journal_cannot_be_written() {
+        let (ns, dir) = test_ns().await;
+        let blocked = dir.path().join("blocked.jsonl");
+        std::fs::create_dir(&blocked).unwrap(); // appends to a directory fail
+        let journal = Arc::new(ConflictJournal::at(
+            blocked,
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "my unsent edit").await;
+
+        let applied = with_task_journal(journal, async {
+            apply_change(&ns, &pe, &oc, tombstone(JID, 4, 10)).await
+        })
+        .await;
+
+        assert!(applied.is_err(), "reported as failed so the replay retries");
+        assert_eq!(
+            ns.get_node(JID).await.unwrap().unwrap().content,
+            "my unsent edit"
+        );
+    }
+
+    async fn tree(ns: &Arc<NodeService>) -> (String, String, String) {
+        let ids = (
+            JID.to_string(),
+            "00000000-0000-4000-8000-0000000000e2".to_string(),
+            "00000000-0000-4000-8000-0000000000e3".to_string(),
+        );
+        local_text(ns, &ids.0, "root text").await;
+        // Child: content; grandchild: properties ONLY (empty content).
+        ns.create_node(Node::new_with_id(
+            ids.1.clone(),
+            "text".into(),
+            "child text".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            ids.2.clone(),
+            "text".into(),
+            String::new(),
+            serde_json::json!({"custom:status": "done"}),
+        ))
+        .await
+        .unwrap();
+        ns.create_parent_edge(&ids.1, &ids.0, InsertPosition::End)
+            .await
+            .unwrap();
+        ns.create_parent_edge(&ids.2, &ids.1, InsertPosition::End)
+            .await
+            .unwrap();
+        ids
+    }
+
+    /// A tombstone cascades over the local subtree, including children the cloud never
+    /// tombstoned: every node with content OR properties is journaled, a
+    /// properties-only node included.
+    #[tokio::test]
+    async fn tombstone_journals_the_whole_cascaded_subtree() {
+        for batched in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, child, grandchild) = tree(&ns).await;
+
+            with_task_journal(journal.clone(), async {
+                if batched {
+                    let page = vec![tombstone(&root, 4, 10)];
+                    apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+                } else {
+                    apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+
+            let ids: std::collections::HashSet<_> =
+                journal.read_all().into_iter().map(|e| e.node_id).collect();
+            assert_eq!(
+                ids,
+                [root, child, grandchild].into_iter().collect(),
+                "batched={batched}"
+            );
+        }
+    }
+
+    /// A failure while journaling a DESCENDANT holds the whole cascade back.
+    #[tokio::test]
+    async fn tombstone_is_held_back_when_a_descendant_cannot_be_journaled() {
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (root, child, grandchild) = tree(&ns).await;
+        // The second append (the first descendant) cannot rotate onto a non-empty `.1`.
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            1,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        std::fs::create_dir_all(journal.rotated_path().join("keep")).unwrap();
+
+        let applied = with_task_journal(journal, async {
+            apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10)).await
+        })
+        .await;
+
+        assert!(applied.is_err());
+        for id in [&root, &child, &grandchild] {
+            assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+        }
+    }
+
+    /// The forced apply refuses when the row moved past the snapshot version.
+    #[tokio::test]
+    async fn forced_upsert_refuses_a_row_past_the_snapshot_version() {
+        let (ns, _dir) = test_ns().await;
+        local_text(&ns, JID, "mine").await;
+        let v = ns.get_node(JID).await.unwrap().unwrap().version;
+        ns.update_node(
+            JID,
+            v,
+            NodeUpdate {
+                content: Some("typed after the snapshot".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let RemoteApply::NodeUpsert { node } =
+            upsert(JID, 9, "cloud", "2099-01-01T00:00:00+00:00", 12)
+        else {
+            unreachable!()
+        };
+        let core = node.to_core_node();
+
+        let out = apply_node_upsert_forced(&ns, JID, &core, core.version, Some(v))
+            .await
+            .unwrap();
+
+        assert_eq!(out, UpsertApplied::LocalRetained);
+        assert_eq!(
+            ns.get_node(JID).await.unwrap().unwrap().content,
+            "typed after the snapshot"
+        );
     }
 }

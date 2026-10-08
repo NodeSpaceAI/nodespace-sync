@@ -2,10 +2,18 @@
 //!
 //! NodeSpace uses **Optimistic Concurrency Control (OCC)** to detect conflicts:
 //! a conflict exists when both local and cloud have diverged from the same base
-//! version. Resolution uses **true Last-Writer-Wins (LWW)** — the side with the
-//! newer `modified_at` wins. When local is at least as recent it is rebased onto
-//! the cloud version and re-pushed; when the cloud edit is strictly newer it
-//! stands and the local change is preserved in Recovered Items (T18).
+//! version. Resolution uses **last-write-wins (LWW) by timestamp** (ADR-026 as
+//! amended) — the side with the later time wins. When local is at least as recent
+//! it is rebased onto the cloud version and re-pushed; when the cloud edit is
+//! strictly newer it stands and the losing local edit is recorded in the local
+//! conflict journal ([`crate::conflict_journal`]) by the caller.
+//!
+//! The cloud side's time is the Postgres commit time when a [`CloudTimeCache`] entry
+//! exists and the replicated client `modified_at` otherwise (the cache-miss fallback
+//! of the server-timestamp amendment). The local side is always the pushing
+//! device's own `modified_at`. A tie keeps the local edit so an in-flight edit is
+//! never dropped on equal timestamps. Moves and edits resolve the same way: the
+//! later write wins, structural or not.
 //!
 //! This module is pure logic — it operates on `NodeVersionInfo` structs and
 //! produces `ResolutionOutcome` values without performing any I/O.
@@ -115,13 +123,13 @@ pub enum ConflictType {
 
     /// One side moved the node while the other edited content.
     ///
-    /// Resolution: Accept cloud structural change (move wins), re-apply
-    /// local content edit on top.
+    /// Resolution: the same last-write-wins rule as [`ConflictType::ContentOnly`];
+    /// a move gets no precedence over an edit.
     StructuralAndContent,
 
     /// The node was deleted on the remote while edited locally.
     ///
-    /// Resolution: Cloud wins — move local changes to Recovered Items.
+    /// Resolution: the delete wins (ADR-042); the edit is journaled as `delete_wins`.
     DeleteConflict,
 }
 
@@ -134,10 +142,9 @@ pub enum ResolutionOutcome {
     /// (`WHERE version = target_version` in the cloud write).
     PushMerged { target_version: u64 },
 
-    /// Local changes are irrecoverable — move them to Recovered Items.
-    ///
-    /// The remote state (deletion) wins entirely.
-    MoveToRecoveredItems { reason: String },
+    /// The cloud side wins (a later edit, or a delete). The local change is the
+    /// loser: the caller records it in the conflict journal.
+    CloudWins { reason: String },
 
     /// No conflict — the local change can be pushed as-is.
     NoConflict,
@@ -195,10 +202,9 @@ impl ConflictResolver {
     ///   - local `modified_at` ≥ cloud's → `PushMerged` (the local edit is at
     ///     least as recent; rebase it onto `cloud.version` and re-push). Ties
     ///     favour local so an in-flight local edit isn't dropped.
-    ///   - cloud `modified_at` strictly newer → `MoveToRecoveredItems` — the
-    ///     remote edit is fresher, so it stands and the local change is preserved
-    ///     in Recovered Items (T18) rather than clobbering it.
-    /// - `DeleteConflict` → `MoveToRecoveredItems` (cloud deletion wins).
+    ///   - cloud time strictly newer → `CloudWins`: the remote edit is fresher
+    ///     and stands; the caller journals the losing local edit.
+    /// - `DeleteConflict` → `CloudWins` (cloud deletion wins).
     pub fn resolve(
         conflict_type: &ConflictType,
         local: &NodeVersionInfo,
@@ -211,20 +217,20 @@ impl ConflictResolver {
                         target_version: cloud.version,
                     }
                 } else {
-                    ResolutionOutcome::MoveToRecoveredItems {
+                    ResolutionOutcome::CloudWins {
                         reason: format!(
                             "Node '{}' had a newer remote edit (cloud modified {} \
-                             > local {}); local changes moved to Recovered Items.",
+                             > local {}); the local edit is the loser.",
                             local.node_id, cloud.modified_at, local.modified_at
                         ),
                     }
                 }
             }
-            ConflictType::DeleteConflict => ResolutionOutcome::MoveToRecoveredItems {
+            ConflictType::DeleteConflict => ResolutionOutcome::CloudWins {
                 reason: format!(
                     "Node '{}' was deleted on the remote (cloud version {}) \
                      while local edits were pending (local version {}). \
-                     Local changes moved to Recovered Items.",
+                     The local edit is the loser.",
                     local.node_id, cloud.version, local.version
                 ),
             },
@@ -344,15 +350,15 @@ mod tests {
     }
 
     #[test]
-    fn resolves_content_only_cloud_newer_moves_to_recovered() {
+    fn resolves_content_only_cloud_newer_cloud_wins() {
         // Cloud edit is strictly newer → cloud wins, local preserved (true LWW).
         let local = node_at("n1", 6, Some("root"), false, 1000);
         let cloud = node_at("n1", 7, Some("root"), false, 2000);
         match ConflictResolver::resolve(&ConflictType::ContentOnly, &local, &cloud) {
-            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+            ResolutionOutcome::CloudWins { reason } => {
                 assert!(reason.contains("newer remote edit"));
             }
-            other => panic!("expected MoveToRecoveredItems, got {other:?}"),
+            other => panic!("expected CloudWins, got {other:?}"),
         }
     }
 
@@ -390,12 +396,12 @@ mod tests {
     }
 
     #[test]
-    fn resolves_structural_cloud_newer_moves_to_recovered() {
+    fn resolves_structural_cloud_newer_cloud_wins() {
         let local = node_at("n1", 6, Some("parent-a"), false, 1000);
         let cloud = node_at("n1", 7, Some("parent-b"), false, 2000);
         match ConflictResolver::resolve(&ConflictType::StructuralAndContent, &local, &cloud) {
-            ResolutionOutcome::MoveToRecoveredItems { .. } => {}
-            other => panic!("expected MoveToRecoveredItems, got {other:?}"),
+            ResolutionOutcome::CloudWins { .. } => {}
+            other => panic!("expected CloudWins, got {other:?}"),
         }
     }
 
@@ -412,16 +418,16 @@ mod tests {
     }
 
     #[test]
-    fn resolves_delete_conflict_as_move_to_recovered() {
+    fn resolves_delete_conflict_as_cloud_wins() {
         let local = node("n1", 6, Some("root"), false);
         let cloud = node("n1", 7, Some("root"), true);
         let outcome = ConflictResolver::resolve(&ConflictType::DeleteConflict, &local, &cloud);
         match outcome {
-            ResolutionOutcome::MoveToRecoveredItems { reason } => {
+            ResolutionOutcome::CloudWins { reason } => {
                 assert!(reason.contains("n1"));
-                assert!(reason.contains("Recovered Items"));
+                assert!(reason.contains("loser"));
             }
-            other => panic!("expected MoveToRecoveredItems, got {other:?}"),
+            other => panic!("expected CloudWins, got {other:?}"),
         }
     }
 

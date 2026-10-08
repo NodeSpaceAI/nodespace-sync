@@ -15,6 +15,8 @@
 
 pub mod auth;
 pub mod conflict;
+pub mod conflict_handling;
+pub mod conflict_journal;
 pub mod device_local;
 pub mod echo;
 pub mod error;

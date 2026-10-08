@@ -960,7 +960,7 @@ pub async fn reconcile_membership(
 /// lost, so the Sync subtree access gate would otherwise deny every one of these deletes —
 /// the tenant answers exactly the refusal that access loss predicts — and this cleanup
 /// could never complete.
-async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
+pub(super) async fn drop_collection_subtree(ns: &Arc<NodeService>, collection_id: &str) -> bool {
     // Gather the subtree (parents before children) via iterative DFS, guarding
     // against cycles, then delete in reverse so children go before their parents.
     let mut stack = vec![collection_id.to_string()];

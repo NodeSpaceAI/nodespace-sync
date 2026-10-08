@@ -88,6 +88,10 @@ pub enum InsertNodeOutcome {
     AlreadyPresent,
     /// RLS rejected the INSERT (zero rows) — the node did not land.
     RlsRejected,
+    /// `42501` that is not a row-level-security policy refusal ("permission denied
+    /// for function/schema/table": a missed GRANT, a schema not exposed yet). A
+    /// deployment fault, not a statement about this person's access.
+    PermissionDenied,
 }
 
 /// Per-request timeout. A sync daemon must bound every network call — the error
@@ -178,6 +182,13 @@ pub fn is_rls_rejection(status: u16, body: &str) -> bool {
         }
     }
     body.contains(SQLSTATE_RLS_VIOLATION)
+}
+
+/// Is this `42501` body the row-level-security POLICY refusal ("new row violates
+/// row-level security policy ...") rather than a plain privilege error ("permission
+/// denied for ...")? Only the former says anything about this person's access.
+pub fn is_policy_refusal(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("row-level security")
 }
 
 /// Classify an INSERT response. Success (2xx) → `Applied` at the version we
@@ -589,7 +600,10 @@ impl PostgrestWriter {
                     .record_cloud_write(id, cloud_version_for_echo(version, id));
                 Ok(InsertNodeOutcome::Inserted { cloud_version })
             }
-            WriteOutcome::NotApplied => Ok(InsertNodeOutcome::RlsRejected),
+            WriteOutcome::NotApplied if is_policy_refusal(&body) => {
+                Ok(InsertNodeOutcome::RlsRejected)
+            }
+            WriteOutcome::NotApplied => Ok(InsertNodeOutcome::PermissionDenied),
         }
     }
 
@@ -1135,7 +1149,7 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         .context("probe row missing version")?;
     // Fall back to the epoch (oldest) on a missing/unparseable timestamp, so
     // an unreadable cloud time degrades to local-wins rather than surprising
-    // the user by routing their edit to Recovered Items.
+    // the user by journaling their edit.
     let modified_at = row
         .get("modified_at")
         .and_then(Value::as_str)
@@ -1482,7 +1496,7 @@ mod tests {
     #[test]
     fn probe_response_unparseable_timestamp_falls_back_to_epoch() {
         // A missing/garbled `modified_at` degrades to the epoch (local-wins) rather
-        // than routing the edit to Recovered Items.
+        // than journaling the edit.
         let body = json!([{
             "version": 2,
             "modified_at": "not-a-timestamp",

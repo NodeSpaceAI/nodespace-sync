@@ -103,6 +103,10 @@ pub async fn push_node(
             warn!(node_id = %node.id, "migration: node insert RLS-rejected — NOT migrated");
             Ok(NodePushOutcome::RlsRejected)
         }
+        // Not a statement about access: surfaces as an error so the sweep retries.
+        Ok(InsertNodeOutcome::PermissionDenied) => {
+            anyhow::bail!("node insert denied (42501 without an RLS policy message)")
+        }
         // A duplicate primary key surfaced as an error instead of the 409 the
         // writer classifies (an unexpected status carrying the SQLSTATE) — same
         // meaning: the row is present and unwritten.

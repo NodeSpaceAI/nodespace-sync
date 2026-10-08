@@ -8,7 +8,7 @@
 //!   (the architecture doc's reconnect-flow phases 2-4).
 //! - [`identity`] — PersonNode ↔ Supabase-identity bind and JWT claim decode.
 //! - [`apply`] — the pull-apply engine: has_child ordering, orphan-edge buffer,
-//!   and the recovered-items log.
+//!   and the conflict-journal recording.
 //! - [`subtree_gate`] — the Sync answer to core's pre-delete subtree access gate,
 //!   backed by the tenant's inaccessible-descendant count RPC.
 //!
@@ -21,6 +21,7 @@
 //! socket-level reconnect, and the full Supabase reconnect/cursor work is T9/T10.
 
 mod apply;
+mod conflicts;
 mod grpc;
 mod identity;
 mod orchestrator;
@@ -39,8 +40,9 @@ use anyhow::{anyhow, Context};
 use nodespace_core::services::node_service::access_gate::{AlwaysAllowGate, SubtreeAccessGate};
 use nodespace_core::NodeService;
 use nodespace_daemon::{DatabaseManager, SubtreeGateFactory};
+use nodespace_sync::conflict_journal::{notice_channel, ConflictNotice};
 use nodespace_sync::state::{PersistedTenantLedger, SyncStateManager};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -198,6 +200,10 @@ pub struct CloudSyncSvc {
     /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (S6).
     /// Empty when signed out.
     user_email_tx: watch::Sender<String>,
+    /// Conflict notifications. ONE channel for the daemon's lifetime, so a
+    /// `WatchConflicts` stream survives a database switch (each orchestrator
+    /// session writes its own journal but reports on this channel).
+    conflict_tx: broadcast::Sender<ConflictNotice>,
     /// Multi-database manager (ADR-053). A database switch re-targets the
     /// cloud-sync session through it: [`CloudSyncSvc::activate`] opens the target
     /// database and reads its bound tenant via `resolve_database_id` +
@@ -231,10 +237,10 @@ pub struct CloudSyncSvc {
     /// that an item was deleted.
     secrets: Arc<dyn SecretStoreFactory>,
     /// Base directory the sync service's own local state files (per-database
-    /// sync-state, the recovered-items log) live under: `~/.nodespace` in
+    /// sync-state, the conflict journal) live under: `~/.nodespace` in
     /// production, an isolated `TempDir` in tests. Injected here — rather than
     /// resolved from `$HOME` at the point of use — so the `activate` switch path
-    /// and the orchestrator's recovery log never reach outside a directory the
+    /// and the orchestrator's conflict journal never reach outside a directory the
     /// caller controls. The boot database's own sync-state file is loaded by the
     /// caller (`main.rs`) BEFORE this struct exists and handed in as `sync_state`,
     /// so it needs the same root passed to it separately; the two must always
@@ -466,7 +472,7 @@ impl ActiveSchema {
 /// Durable local state the caller loads before constructing [`CloudSyncSvc`]:
 /// the boot database's sync-state (reconnect cursor), the daemon-wide tenant
 /// ledger, and the base directory both — and every later switch's sync-state and
-/// the orchestrator's recovered-items log — live under. Bundled into one struct
+/// the orchestrator's conflict journal — live under. Bundled into one struct
 /// rather than three trailing constructor parameters so `new` doesn't grow an
 /// unbounded positional-argument list as more injected local state is added.
 pub struct LocalState {
@@ -503,6 +509,7 @@ impl CloudSyncSvc {
         let (signout_tx, _) = watch::channel(0u64);
         let (enable_sync_tx, _) = watch::channel(0u64);
         let (user_email_tx, _) = watch::channel(String::new());
+        let conflict_tx = notice_channel();
         Self {
             config,
             node_service,
@@ -516,6 +523,7 @@ impl CloudSyncSvc {
             signout_tx,
             enable_sync_tx,
             user_email_tx,
+            conflict_tx,
             manager,
             default_db_id,
             active: Arc::new(Mutex::new(None)),
@@ -597,6 +605,7 @@ impl CloudSyncSvc {
             signout_rx: self.signout_tx.subscribe(),
             enable_sync_rx: self.enable_sync_tx.subscribe(),
             user_email_tx: self.user_email_tx.clone(),
+            conflict_tx: self.conflict_tx.clone(),
             state_root: self.state_root.clone(),
         }
     }
@@ -637,10 +646,13 @@ pub struct OrchestratorHandles {
     pub user_email_tx: watch::Sender<String>,
     /// Base directory for this daemon's local sync-service state — the same
     /// injected root `CloudSyncSvc` resolves its own per-database sync-state paths
-    /// under. Threaded through so the orchestrator's recovered-items log
-    /// (`apply::init_recovery_log`) resolves under it too, instead of `$HOME` on
+    /// under. Threaded through so the orchestrator's conflict journal
+    /// (`ConflictJournal::for_user`) resolves under it too, instead of `$HOME` on
     /// its own.
     pub state_root: PathBuf,
+    /// Where this session's conflict journal reports each superseded edit, for the
+    /// daemon's `WatchConflicts` stream.
+    pub conflict_tx: broadcast::Sender<ConflictNotice>,
 }
 
 impl OrchestratorHandles {
@@ -1558,30 +1570,27 @@ mod tests {
         );
     }
 
-    /// sync#461 regression, sibling path: the orchestrator's local-only
-    /// recovered-items log (`apply::init_recovery_log` / `recovery_log_path`) must
-    /// have the same property as the sync-state path — the issue explicitly calls
-    /// out that this path shares the leak. `init_recovery_log` no longer returns a
-    /// `Result` (it cannot fail once it stops reading `$HOME`), so the regression
-    /// here is that it must land under the injected root and never touch `$HOME`.
+    /// The orchestrator's local conflict journal must have the same property as the
+    /// sync-state path: its location is a pure function of the injected state root and
+    /// never reads `$HOME`.
     #[test]
-    fn recovery_log_path_never_touches_home_env_var() {
+    fn conflict_journal_path_never_touches_home_env_var() {
         let _lock = HOME_ENV_LOCK.blocking_lock();
         let prev_home = std::env::var("HOME").ok();
         std::env::set_var("HOME", "/nonexistent-home-for-sync461-regression/nope");
 
         let root_a = PathBuf::from("/tmp/sync461-recovery-root-a");
         let root_b = PathBuf::from("/tmp/sync461-recovery-root-b");
-        let path_a = super::apply::recovery_log_path(&root_a, "alice");
-        let path_b = super::apply::recovery_log_path(&root_b, "alice");
+        let path_a = nodespace_sync::conflict_journal::ConflictJournal::path_for(&root_a, "alice");
+        let path_b = nodespace_sync::conflict_journal::ConflictJournal::path_for(&root_b, "alice");
 
         match prev_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
         }
 
-        assert_eq!(path_a, root_a.join("recovered-items-alice.jsonl"));
-        assert_eq!(path_b, root_b.join("recovered-items-alice.jsonl"));
+        assert_eq!(path_a, root_a.join("conflict-journal-alice.jsonl"));
+        assert_eq!(path_b, root_b.join("conflict-journal-alice.jsonl"));
         assert_ne!(path_a, path_b);
     }
 }
