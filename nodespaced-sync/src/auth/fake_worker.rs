@@ -31,7 +31,23 @@ pub fn access_token() -> String {
     jwt("uid-1", "alice@example.test")
 }
 
+/// How the fake Worker names the bound workspace in its `/token` reply. The real
+/// Worker (`session_json`) sends BOTH keys with the same value, so that is the
+/// default; the other shapes exercise the daemon's tolerance and its refusals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceKeys {
+    /// `workspace` and `tenant_schema`, equal (what the real Worker sends).
+    Both,
+    OnlyWorkspace,
+    OnlyTenantSchema,
+    /// `workspace` is the bound one; `tenant_schema` carries this other value.
+    Differing(String),
+    /// Neither key.
+    Neither,
+}
+
 struct Inner {
+    workspace_keys: WorkspaceKeys,
     /// code -> (challenge, workspace)
     codes: HashMap<String, (String, String)>,
     requests: Vec<serde_json::Value>,
@@ -56,6 +72,7 @@ impl Drop for FakeWorker {
 impl FakeWorker {
     pub async fn start() -> Self {
         let inner = Arc::new(Mutex::new(Inner {
+            workspace_keys: WorkspaceKeys::Both,
             codes: HashMap::new(),
             requests: Vec::new(),
             refresh_status: "200 OK",
@@ -96,6 +113,11 @@ impl FakeWorker {
     /// Every `POST /token` body received so far, in order.
     pub fn token_requests(&self) -> Vec<serde_json::Value> {
         self.inner.lock().unwrap().requests.clone()
+    }
+
+    /// How the `/token` reply names the workspace from now on.
+    pub fn set_workspace_keys(&self, keys: WorkspaceKeys) {
+        self.inner.lock().unwrap().workspace_keys = keys;
     }
 
     /// How the Worker answers the refresh grant from now on.
@@ -167,16 +189,26 @@ fn handle_token(shared: &Arc<Mutex<Inner>>, req: serde_json::Value) -> (&'static
                 return ("400 Bad Request", r#"{"error":"invalid_grant"}"#.into());
             }
             g.codes.remove(code);
-            (
-                "200 OK",
-                serde_json::json!({
-                    "access_token": access_token(),
-                    "refresh_token": "refresh-1",
-                    "expires_in": 3600,
-                    "workspace": workspace,
-                })
-                .to_string(),
-            )
+            let mut body = serde_json::json!({
+                "access_token": access_token(),
+                "refresh_token": "refresh-1",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            });
+            match g.workspace_keys.clone() {
+                WorkspaceKeys::Both => {
+                    body["workspace"] = workspace.clone().into();
+                    body["tenant_schema"] = workspace.into();
+                }
+                WorkspaceKeys::OnlyWorkspace => body["workspace"] = workspace.into(),
+                WorkspaceKeys::OnlyTenantSchema => body["tenant_schema"] = workspace.into(),
+                WorkspaceKeys::Differing(other) => {
+                    body["workspace"] = workspace.into();
+                    body["tenant_schema"] = other.into();
+                }
+                WorkspaceKeys::Neither => {}
+            }
+            ("200 OK", body.to_string())
         }
         Some("refresh_token") => (g.refresh_status, g.refresh_body.clone()),
         _ => (

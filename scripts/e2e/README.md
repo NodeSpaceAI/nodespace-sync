@@ -26,11 +26,10 @@ scripts/e2e/run.sh scenario <sync-repo-dir> <path-to-nodespaced> [profile]
 scripts/e2e/run.sh down
 ```
 
-Until they are merged the rig needs three things the repository does not have yet: the daemon change that places new nodes in the
+Until they are merged the rig needs two things the repository does not have yet: the daemon change that places new nodes in the
 workspace's default open collection (a daemon built without it needs `E2E_SEED_COLLECTION=c0000000-0000-0000-0000-000000000001` and a local
-patch that honours it), the removal/suspension change (PR for issue 555), and `patches/daemon-rig.patch` (a serde alias that
-makes the daemon reject the Worker's `/token` reply; apply to the daemon tree locally, never commit). The Worker (cloud repo) needs
-`patches/worker-redirect.patch` until its immutable-headers fix is merged (cloud#239); the daemon patch (sync repo) is for sync#584. Steps that depend on unmerged work report BLOCKED
+patch that honours it) and the removal/suspension change (PR for issue 555). The Worker (cloud repo) needs
+`patches/worker-redirect.patch` until its immutable-headers fix is merged (cloud#239). Steps that depend on unmerged work report BLOCKED
 with the owning issue, so a run on plain main still shows exactly which steps are missing.
 
 ## Known limits of the rig
