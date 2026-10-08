@@ -1228,7 +1228,7 @@ impl CloudSyncSvc {
             "42501" => Status::permission_denied(msg),
             "23514" => Status::failed_precondition(msg),
             "22023" => Status::invalid_argument(msg),
-            "23505" => Status::already_exists(MSG_ALREADY_IN_WORKSPACE),
+            "23505" => Status::already_exists(msg),
             "P0002" => Status::not_found(msg),
             _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
         })
@@ -1253,13 +1253,15 @@ fn json_str(v: &serde_json::Value, key: &str) -> String {
 }
 
 fn parse_object(rpc: &str, body: &str) -> Result<serde_json::Value, Status> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| Status::internal(format!("decode {rpc}: {e}")))?;
-    if v.is_object() {
+    // The write has already committed when the body is decoded, so say so.
+    let may = "the change may have been applied";
+    let v: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| Status::internal(format!("decode {rpc}: {e} ({may})")))?;
+    if v.get("outcome").and_then(|o| o.as_str()).is_some() {
         Ok(v)
     } else {
         Err(Status::internal(format!(
-            "decode {rpc}: expected an object"
+            "decode {rpc}: response has no outcome ({may})"
         )))
     }
 }
@@ -1277,6 +1279,7 @@ const MSG_ALREADY_IN_WORKSPACE: &str = "This person is already in the workspace.
 fn people_status(status: Status) -> Status {
     let msg = status.message().to_ascii_lowercase();
     match status.code() {
+        tonic::Code::AlreadyExists => Status::already_exists(MSG_ALREADY_IN_WORKSPACE),
         tonic::Code::InvalidArgument if msg.contains("already belongs") => {
             Status::already_exists(MSG_ALREADY_IN_WORKSPACE)
         }
@@ -2613,6 +2616,37 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn a_body_without_an_outcome_is_an_error_that_says_the_write_may_have_applied() {
+        let (svc, _d, _rx) = people_svc("200 OK", r#"{"email":"a@b.com"}"#.into()).await;
+        let e = svc
+            .add_person(Request::new(AddPersonRequest {
+                email: "a@b.com".into(),
+                role: "member".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Internal);
+        assert!(
+            e.message().contains("may have been applied"),
+            "{}",
+            e.message()
+        );
+    }
+
+    /// 23505 outside the People flow keeps the database text (it is not rewritten
+    /// into the People message).
+    #[tokio::test]
+    async fn a_23505_outside_the_people_flow_keeps_the_database_text() {
+        let (svc, _d, _rx) = people_svc("409 Conflict", pg_error("23505", "duplicate thing")).await;
+        let e = svc
+            .leave_workspace(Request::new(LeaveWorkspaceRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::AlreadyExists);
+        assert_eq!(e.message(), "duplicate thing");
     }
 
     #[tokio::test]

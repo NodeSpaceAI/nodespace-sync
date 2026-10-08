@@ -102,13 +102,16 @@ service CloudSyncService {
   rpc AddPerson (AddPersonRequest) returns (AddPersonResponse);
   rpc RemovePerson (RemovePersonRequest) returns (RemovePersonResponse);
   rpc ListPeople (ListPeopleRequest) returns (ListPeopleResponse);
-  // Owner only; wraps set_tenant_role, which is keyed by person node id.
+  // Owner only (the database is the gate); wraps set_tenant_role, which is keyed by
+  // person node id. An unclaimed entry has no identity row (NOT_FOUND).
   rpc SetPersonRole (SetPersonRoleRequest) returns (MembershipAck);
 
   // Workspace removal. RemoveFromWorkspace: an active tenant admin removes
   // (deactivates) a bound person by person node id (`remove_from_tenant`; the
   // owner cannot be removed). LeaveWorkspace: any member leaves
-  // (`leave_tenant()`; the owner cannot leave).
+  // (`leave_tenant()`; the owner cannot leave). Note the two removal paths differ in
+  // the database: RemovePerson deactivates the allow-list entry AND the identity;
+  // remove_from_tenant / leave_tenant deactivate the identity only.
   rpc RemoveFromWorkspace (RemoveFromWorkspaceRequest) returns (MembershipAck);
   rpc LeaveWorkspace (LeaveWorkspaceRequest) returns (MembershipAck);
 }
@@ -324,7 +327,9 @@ message AddPersonRequest {
   string role = 2;   // member | tenant_admin (tenant_admin requires the owner)
 }
 message AddPersonResponse {
-  string outcome = 1;         // added | reactivated
+  // added | reactivated. Reactivation re-enables the allow-list entry only: a person
+  // who was bound regains access at their next bind, not immediately.
+  string outcome = 1;
   string email = 2;           // normalised by the database
   string role = 3;
   string person_node_id = 4;
