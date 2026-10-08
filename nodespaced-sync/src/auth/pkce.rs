@@ -411,6 +411,9 @@ mod tests {
         assert!(hinted.contains("user_hint=me"));
     }
 
+    /// What the test browser saw: (path tried, status the daemon answered).
+    type BrowserAnswers = tokio::task::JoinHandle<Vec<(String, u16)>>;
+
     fn pkce_for(worker: &FakeWorker, timeout: Duration) -> Pkce {
         Pkce {
             worker_url: worker.url.clone(),
@@ -543,8 +546,7 @@ mod tests {
     async fn callback_path_is_exactly_cb() {
         let worker = Arc::new(FakeWorker::start().await);
         let w = worker.clone();
-        let answers: Arc<Mutex<Option<tokio::task::JoinHandle<Vec<(String, u16)>>>>> =
-            Arc::new(Mutex::new(None));
+        let answers: Arc<Mutex<Option<BrowserAnswers>>> = Arc::new(Mutex::new(None));
         let answers_in = answers.clone();
         let out = pkce_for(&worker, Duration::from_secs(10))
             .run_with(move |url| {
@@ -566,7 +568,8 @@ mod tests {
             .await
             .expect("only /cb completes the attempt");
         assert_eq!(out.workspace, "tenant_acme");
-        let seen = answers.lock().unwrap().take().unwrap().await.unwrap();
+        let handle = answers.lock().unwrap().take().unwrap();
+        let seen = handle.await.unwrap();
         for (path, status) in seen {
             assert_eq!(status, 404, "{path} must not be a callback");
         }
