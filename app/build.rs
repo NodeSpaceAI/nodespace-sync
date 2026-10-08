@@ -1,3 +1,7 @@
+#[path = "src/service_config.rs"]
+#[allow(dead_code)]
+mod service_config;
+
 use std::env;
 use std::path::PathBuf;
 
@@ -48,7 +52,34 @@ fn sync_external_bin_staging() {
     }
 }
 
+/// Fails the build when the baked service configuration is invalid; a release build also fails
+/// when the Supabase URL or key is missing, as the installer's build does (scripts/pkg-lib.sh).
+fn check_service_config() {
+    let vars = [
+        service_config::SUPABASE_URL_VAR,
+        service_config::ANON_KEY_VAR,
+        service_config::HOST_VAR,
+    ];
+    for var in vars {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let get = |var: &str| env::var(var).ok();
+    let release = env::var("PROFILE").is_ok_and(|p| p == "release");
+    if let Err(problems) = service_config::resolve(
+        get(vars[0]).as_deref(),
+        get(vars[1]).as_deref(),
+        get(vars[2]).as_deref(),
+        release,
+    ) {
+        panic!(
+            "invalid Sync service configuration (set via scripts/build-sync-app.sh SYNC_SUPABASE_URL, SYNC_ANON_KEY, SYNC_HOST):\n  {}",
+            problems.join("\n  ")
+        );
+    }
+}
+
 fn main() {
+    check_service_config();
     // Both run before tauri_build::build(), whose unconditional sidecar copy the first guards
     // against. A debug build leaves whatever is not staged out of its bundle (ADR-082
     // section 4.6); a release build stays strict.

@@ -1,6 +1,8 @@
 // Prevents an additional console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod service_config;
+
 use nodespace_app_lib::{AppExtensions, DaemonProfile, LatestVersionSource, UpdateSource};
 
 /// The Sync daemon's binary name: the ONE daemon name, the same as core's, so the Sync daemon
@@ -19,23 +21,18 @@ fn daemon_profile() -> DaemonProfile {
     DaemonProfile {
         binary_name: DAEMON_BINARY_NAME,
         extensions: vec![SYNC_EXTENSION_ID.to_string()],
-        // The deployment-wide Supabase endpoint the installer's launchd plist also carries
-        // (scripts/build-sync-pkg.sh). The app's own registration needs the same values, so
-        // they are baked at compile time and empty when unset (a local dev build).
-        service_env: vec![
-            (
-                "NODESPACED_SYNC_SUPABASE_URL".to_string(),
-                option_env!("NODESPACED_SYNC_SUPABASE_URL")
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-            (
-                "NODESPACED_SYNC_ANON_KEY".to_string(),
-                option_env!("NODESPACED_SYNC_ANON_KEY")
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-        ],
+        // The deployment configuration the installer's launchd plist also carries
+        // (scripts/build-sync-pkg.sh): all three variables the release daemon needs to sign in,
+        // baked at compile time because the app registers the daemon itself on first launch.
+        // build.rs validated them (and failed a release build that lacks the Supabase values).
+        service_env: service_config::resolve(
+            option_env!("NODESPACED_SYNC_SUPABASE_URL"),
+            option_env!("NODESPACED_SYNC_ANON_KEY"),
+            option_env!("NODESPACED_SYNC_HOST"),
+            !cfg!(debug_assertions),
+        )
+        .unwrap_or_else(|problems| panic!("invalid Sync service configuration: {problems:?}"))
+        .into_env(),
     }
 }
 
@@ -97,6 +94,23 @@ mod profile_tests {
         let profile = daemon_profile();
         assert_eq!(profile.binary_name, "nodespaced");
         assert_eq!(profile.extensions, vec!["sync".to_string()]);
+    }
+
+    #[test]
+    fn the_profile_carries_the_three_variables_the_daemon_reads() {
+        let keys: Vec<String> = daemon_profile()
+            .service_env
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "NODESPACED_SYNC_SUPABASE_URL",
+                "NODESPACED_SYNC_ANON_KEY",
+                "NODESPACED_SYNC_HOST"
+            ]
+        );
     }
 
     #[test]
