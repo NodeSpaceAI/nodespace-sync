@@ -131,10 +131,11 @@ impl Pkce {
             .map_err(|_| anyhow!("PKCE callback timed out"))??;
 
         let resp = exchange_code(&self.worker_url, &code, &verifier, &redirect_uri).await?;
-        let workspace = resp
-            .workspace
-            .filter(|w| is_valid_tenant_schema(w))
-            .ok_or_else(|| anyhow!("/token response does not name a valid workspace"))?;
+        let workspace = resp.bound_workspace()?;
+        if !is_valid_tenant_schema(workspace) {
+            bail!("/token response does not name a valid workspace");
+        }
+        let workspace = workspace.to_string();
         Ok(PkceOutcome {
             jwt: resp.access_token,
             refresh_token: resp.refresh_token,
@@ -287,9 +288,30 @@ struct TokenResponse {
     refresh_token: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
-    /// The workspace (tenant schema) the exchanged code was bound to.
-    #[serde(default, alias = "tenant_schema")]
+    /// The workspace (tenant schema) the exchanged code was bound to. The Worker
+    /// names it twice, as `workspace` and as its alias `tenant_schema`; both keys
+    /// are decoded separately (a serde `alias` would fail on the duplicate) and
+    /// reconciled by [`TokenResponse::bound_workspace`].
+    #[serde(default)]
     workspace: Option<String>,
+    #[serde(default)]
+    tenant_schema: Option<String>,
+}
+
+impl TokenResponse {
+    /// The one workspace the reply names. Either key alone is accepted, both
+    /// are accepted when equal, and a reply that names two different workspaces
+    /// (or none) is refused: the daemon binds the named workspace and no other,
+    /// so a disagreement is never resolved in favour of either key.
+    fn bound_workspace(&self) -> Result<&str> {
+        match (self.workspace.as_deref(), self.tenant_schema.as_deref()) {
+            (Some(w), Some(t)) if w != t => {
+                bail!("/token response names two different workspaces")
+            }
+            (Some(w), _) | (None, Some(w)) => Ok(w),
+            (None, None) => bail!("/token response does not name a valid workspace"),
+        }
+    }
 }
 
 async fn exchange_code(
@@ -650,6 +672,54 @@ mod tests {
                 "{bad:?}: {err}"
             );
         }
+    }
+
+    use super::super::fake_worker::WorkspaceKeys;
+
+    /// Sign in against a fake Worker that names the workspace the given way.
+    async fn sign_in_with_keys(keys: WorkspaceKeys) -> (Result<PkceOutcome>, Arc<FakeWorker>) {
+        let worker = Arc::new(FakeWorker::start().await);
+        worker.set_workspace_keys(keys);
+        let (out, _) = sign_in(
+            &worker,
+            Browser::Honest("tenant_acme"),
+            Duration::from_secs(10),
+        )
+        .await;
+        (out, worker)
+    }
+
+    #[tokio::test]
+    async fn the_real_workers_reply_naming_both_keys_is_accepted() {
+        let (out, _) = sign_in_with_keys(WorkspaceKeys::Both).await;
+        assert_eq!(out.expect("both equal keys").workspace, "tenant_acme");
+    }
+
+    #[tokio::test]
+    async fn a_reply_naming_only_workspace_is_accepted() {
+        let (out, _) = sign_in_with_keys(WorkspaceKeys::OnlyWorkspace).await;
+        assert_eq!(out.expect("workspace alone").workspace, "tenant_acme");
+    }
+
+    #[tokio::test]
+    async fn a_reply_naming_only_tenant_schema_is_accepted() {
+        let (out, _) = sign_in_with_keys(WorkspaceKeys::OnlyTenantSchema).await;
+        assert_eq!(out.expect("tenant_schema alone").workspace, "tenant_acme");
+    }
+
+    #[tokio::test]
+    async fn a_reply_naming_two_different_workspaces_is_refused() {
+        // Both are individually valid names: the refusal is the disagreement.
+        let (out, _) = sign_in_with_keys(WorkspaceKeys::Differing("tenant_evil".into())).await;
+        let err = out.expect_err("a disagreeing reply binds nothing");
+        assert!(format!("{err}").contains("two different"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_naming_no_workspace_is_refused() {
+        let (out, _) = sign_in_with_keys(WorkspaceKeys::Neither).await;
+        let err = out.expect_err("no workspace, no bind");
+        assert!(format!("{err}").contains("valid workspace"), "got: {err}");
     }
 
     // ── loopback callback listener ──────────────────────────────────
