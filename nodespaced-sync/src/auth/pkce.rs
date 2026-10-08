@@ -206,21 +206,31 @@ async fn accept_callback(listener: &TcpListener, expected_state: &str) -> Result
     loop {
         let (stream, _peer) = listener.accept().await.context("accept callback")?;
         let (read, mut write) = stream.into_split();
-        let mut reader = BufReader::new(read);
+        // Bounded: a local client that connects and sends nothing (or an endless
+        // line) must not stall the real redirect behind it.
+        let mut reader = BufReader::new(tokio::io::AsyncReadExt::take(read, 16 * 1024));
 
         let mut request_line = String::new();
-        if reader.read_line(&mut request_line).await.is_err() || request_line.trim().is_empty() {
-            continue; // dead or blank connection — keep waiting
-        }
-        // Drain the remaining request headers off the socket.
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line).await {
-                Ok(0) => break,
-                Ok(_) if line == "\r\n" || line == "\n" => break,
-                Ok(_) => {}
-                Err(_) => break,
+        let head = tokio::time::timeout(Duration::from_secs(5), async {
+            if reader.read_line(&mut request_line).await.is_err() || request_line.trim().is_empty()
+            {
+                return false;
             }
+            // Drain the remaining request headers off the socket.
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => break,
+                    Ok(_) if line == "\r\n" || line == "\n" => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            true
+        })
+        .await;
+        if !matches!(head, Ok(true)) {
+            continue; // dead, blank, oversized or stalled connection — keep waiting
         }
 
         let mut parts = request_line.split_whitespace();
@@ -667,6 +677,21 @@ mod tests {
             .await
             .expect_err("error path bails");
         assert!(format!("{err}").contains("access_denied"));
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_local_client_does_not_block_the_real_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Connects and sends nothing; held open for the whole test.
+        let _stalled = TcpStream::connect(addr).await.unwrap();
+        let client = tokio::spawn(async move { send_get(addr, "/cb?code=real&state=S").await });
+        let got = tokio::time::timeout(Duration::from_secs(15), accept_callback(&listener, "S"))
+            .await
+            .expect("the stalled connection must time out, not block")
+            .unwrap();
+        assert_eq!(got, "real");
         client.await.unwrap();
     }
 

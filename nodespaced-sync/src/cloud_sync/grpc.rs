@@ -803,6 +803,12 @@ pub(crate) struct SigninTask {
     node_service: Arc<nodespace_core::NodeService>,
     config: super::SyncConfig,
     worker_url: String,
+    /// The service-wide transition lock and active-session slot: completing a
+    /// sign-in binds a database and starts a session, so it serializes with
+    /// `activate` / `SignOut` and re-checks its target under the lock.
+    transition_lock: Arc<tokio::sync::Mutex<()>>,
+    active: Arc<tokio::sync::Mutex<Option<super::ActiveSession>>>,
+    default_db_id: String,
     /// Test seam: the landing collection id to bind instead of minting one. The
     /// pinned core rev does not accept `restrictedToMembers` on a `collection`
     /// until the `sync-collection` subtype lands, so minting fails there.
@@ -856,6 +862,9 @@ impl SigninTask {
         outcome: crate::auth::pkce::PkceOutcome,
     ) -> anyhow::Result<String> {
         let workspace = outcome.workspace.clone();
+        // The browser wait can last minutes; everything below acts on the state as
+        // it is NOW, under the same lock `activate` and `SignOut` hold.
+        let _transition = self.transition_lock.lock().await;
         let refuse = |status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>, msg: String| {
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::Error as i32,
@@ -864,6 +873,51 @@ impl SigninTask {
             });
             anyhow!(msg)
         };
+
+        // The target must still be the database this attempt started on.
+        let still_target = match self.active.lock().await.as_ref() {
+            Some(a) => a.db_id == self.db_id,
+            None => self.db_id == self.default_db_id,
+        };
+        if !still_target {
+            return Err(refuse(
+                &self.status_tx,
+                "The active database changed while the browser sign-in was open. \
+                 Nothing was changed; sign in again."
+                    .into(),
+            ));
+        }
+        // Re-read the binding from the database itself, never from a snapshot.
+        let db_ns = match async {
+            let id = self
+                .manager
+                .resolve_database_id(Some(self.db_id.as_str()))
+                .await?;
+            anyhow::Ok(
+                self.manager
+                    .get_or_open(&id)
+                    .await?
+                    .node_service_grpc
+                    .node_service(),
+            )
+        }
+        .await
+        {
+            Ok(ns) => ns,
+            Err(e) => {
+                return Err(refuse(
+                    &self.status_tx,
+                    format!("Could not open the database: {e:#}"),
+                ))
+            }
+        };
+        let (cur_schema, cur_collection) = crate::sync_settings::get_bound_tenant(&db_ns)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.config.schema = cur_schema;
+        self.config.collection = cur_collection;
 
         if !self.config.schema.is_empty() && self.config.schema != workspace {
             return Err(refuse(
@@ -902,6 +956,9 @@ impl SigninTask {
                     self.config.collection = collection;
                 }
                 Err(e) => {
+                    // Best effort: leave the database unbound, not half bound.
+                    let _ = super::write_tenant_binding(&self.manager, &self.db_id, "", "", false)
+                        .await;
                     return Err(refuse(
                         &self.status_tx,
                         format!("Could not bind workspace {workspace}: {e:#}"),
@@ -981,6 +1038,9 @@ impl CloudSyncSvc {
             node_service,
             config,
             worker_url,
+            transition_lock: self.transition_lock.clone(),
+            active: self.active.clone(),
+            default_db_id: self.default_db_id.clone(),
             #[cfg(test)]
             fixed_collection: None,
         })
@@ -3971,12 +4031,19 @@ mod tests {
         let mut config = make_test_config();
         config.worker_host = worker.url.clone(); // http://127.0.0.1:PORT (debug only)
         config.schema = schema.into();
-        config.collection = if schema.is_empty() {
-            String::new()
-        } else {
-            "c-existing".into()
-        };
-        make_test_svc_with(config).await
+        let (svc, dir) = make_test_svc_with(config).await;
+        if !schema.is_empty() {
+            super::super::write_tenant_binding(
+                &svc.manager,
+                &svc.default_db_id,
+                schema,
+                "c-existing",
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        (svc, dir)
     }
 
     #[tokio::test]
@@ -4079,6 +4146,93 @@ mod tests {
             .unwrap()
             .is_none());
         svc.deactivate_locked().await;
+    }
+
+    /// A second sign-in on the same database re-reads its binding from the
+    /// database: naming another workspace is refused and the first binding (and its
+    /// landing collection) is untouched; naming the same one keeps the collection.
+    #[tokio::test]
+    async fn a_second_sign_in_never_rebinds_the_database() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        let first = crate::sync_settings::get_bound_tenant(&default_ns)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = browser_sign_in(&svc, &worker, "tenant_beta")
+            .await
+            .expect_err("another workspace than the bound one");
+        assert!(err.to_string().contains("tenant_acme"), "{err}");
+        assert_eq!(
+            crate::sync_settings::get_bound_tenant(&default_ns)
+                .await
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        assert!(crate::auth::session::load(
+            &*svc.secrets.store_for("tenant_beta"),
+            &svc.config.user_id
+        )
+        .is_none());
+
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert_eq!(
+            crate::sync_settings::get_bound_tenant(&default_ns)
+                .await
+                .unwrap()
+                .unwrap(),
+            first,
+            "the same workspace keeps its landing collection"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// If the active database changes while the browser is open, completing the
+    /// sign-in refuses instead of binding the database it started on.
+    #[tokio::test]
+    async fn a_sign_in_is_refused_when_the_active_database_changed_meanwhile() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, dir) = svc_for_worker(&worker, "").await;
+        let task = svc.begin_signin().await.unwrap();
+        let other = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
+            .await
+            .unwrap();
+        svc.activate(other.id.to_string()).await.unwrap();
+        let outcome = crate::auth::pkce::PkceOutcome {
+            jwt: "j".into(),
+            refresh_token: Some("r".into()),
+            expires_in: Some(3600),
+            workspace: "tenant_acme".into(),
+        };
+        let err = task.complete(outcome).await.expect_err("target changed");
+        assert!(err.to_string().contains("changed"), "{err}");
+        assert!(svc.token_store.current().await.is_none());
+        let default_ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&default_ns)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn binding_refuses_a_malformed_workspace_name() {
+        let (svc, _dir) = make_test_svc().await;
+        for bad in ["public", "tenant_a b", "../x"] {
+            let err = svc
+                .bind_tenant(String::new(), bad.into(), "c".into())
+                .await
+                .expect_err("malformed");
+            assert!(
+                err.to_string().contains("not a valid workspace name"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     /// Two workspaces on one machine: two sign-ins through the same flow leave two

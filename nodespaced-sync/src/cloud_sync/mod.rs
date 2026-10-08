@@ -753,6 +753,11 @@ pub(crate) async fn write_tenant_binding(
     collection: &str,
     enable_sync: bool,
 ) -> anyhow::Result<Arc<NodeService>> {
+    if !schema.is_empty() && !crate::auth::pkce::is_valid_tenant_schema(schema) {
+        return Err(anyhow!(
+            "bind_tenant: {schema:?} is not a valid workspace name"
+        ));
+    }
     let id = manager
         .resolve_database_id(Some(db_id))
         .await
