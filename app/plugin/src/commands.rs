@@ -101,7 +101,11 @@ pub async fn subscribe_status<R: Runtime>(app: AppHandle<R>) -> Result<(), Strin
     if link.forwarding.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    tauri::async_runtime::spawn(forward_status(app.clone(), Timing::default()));
+    let guard = ForwardingGuard(app.clone());
+    tauri::async_runtime::spawn(async move {
+        forward_status(guard.0.clone(), Timing::default()).await;
+        drop(guard);
+    });
     Ok(())
 }
 
@@ -115,6 +119,18 @@ pub async fn sign_out<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(status)) => Err(format!("SignOut failed: {status}")),
         Err(_elapsed) => Err("SignOut timed out".to_string()),
+    }
+}
+
+/// Clears the "forwarder running" flag when the task ends, however it ends (a panic included),
+/// so the next `subscribe_status` starts a new one instead of reporting success forever.
+struct ForwardingGuard<R: Runtime>(AppHandle<R>);
+
+impl<R: Runtime> Drop for ForwardingGuard<R> {
+    fn drop(&mut self) {
+        if let Some(link) = self.0.try_state::<DaemonLink>() {
+            link.forwarding.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -152,6 +168,8 @@ pub(crate) async fn forward_status<R: Runtime>(app: AppHandle<R>, timing: Timing
         return;
     };
     let mut generation = link.generation.subscribe();
+    // Whether the frontend was last told DISCONNECTED: one event per outage, not one per retry.
+    let mut told_disconnected = false;
     loop {
         let mut client = CloudSyncServiceClient::new(link.channel().await);
         let subscribe = client.watch_sync_status(WatchSyncStatusRequest {});
@@ -159,15 +177,23 @@ pub(crate) async fn forward_status<R: Runtime>(app: AppHandle<R>, timing: Timing
             Ok(Ok(response)) => response.into_inner(),
             Ok(Err(status)) => {
                 tracing::debug!(%status, "nodespace-sync: status subscribe failed");
-                emit(
-                    &app,
-                    &SyncStatus::disconnected(format!("status subscribe failed: {status}")),
-                );
+                if !told_disconnected {
+                    told_disconnected = emit(
+                        &app,
+                        &SyncStatus::disconnected(format!("status subscribe failed: {status}")),
+                    );
+                }
                 wait_for_rebuild_or(&mut generation, timing.backoff).await;
                 continue;
             }
             Err(_elapsed) => {
                 tracing::warn!("nodespace-sync: status subscribe timed out; retrying");
+                if !told_disconnected {
+                    told_disconnected = emit(
+                        &app,
+                        &SyncStatus::disconnected("status subscribe timed out".to_string()),
+                    );
+                }
                 wait_for_rebuild_or(&mut generation, timing.backoff).await;
                 continue;
             }
@@ -180,6 +206,7 @@ pub(crate) async fn forward_status<R: Runtime>(app: AppHandle<R>, timing: Timing
                 _ = generation.changed() => break true,
                 item = stream.next() => match item {
                     Some(Ok(event)) => {
+                        told_disconnected = false;
                         if !emit(&app, &event.into()) {
                             break false;
                         }
@@ -195,10 +222,12 @@ pub(crate) async fn forward_status<R: Runtime>(app: AppHandle<R>, timing: Timing
         if rebuilt {
             continue;
         }
-        emit(
-            &app,
-            &SyncStatus::disconnected("status stream ended".to_string()),
-        );
+        if !told_disconnected {
+            told_disconnected = emit(
+                &app,
+                &SyncStatus::disconnected("status stream ended".to_string()),
+            );
+        }
         wait_for_rebuild_or(&mut generation, timing.backoff).await;
     }
 }

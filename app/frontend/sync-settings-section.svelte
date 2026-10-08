@@ -1,6 +1,7 @@
 <!--
   The placeholder Sync settings section: it shows what the Sync plugin reports about the daemon,
-  through the plugin's status command. The Sync screens replace it as their features land.
+  through the plugin's status command, once on mount (the live `sync:status` events come with the
+  real screens). The Sync screens replace it as their features land.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';

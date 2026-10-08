@@ -445,6 +445,31 @@ async fn a_failed_subscribe_shows_disconnected_and_is_retried() {
     task.abort();
 }
 
+#[tokio::test]
+async fn an_outage_is_reported_once_not_on_every_retry() {
+    let fake = Arc::new(Fake::default());
+    for _ in 0..3 {
+        fake.script(Script::Refuse(Box::new(Status::unavailable("down"))));
+    }
+    fake.script(open(vec![event(State::Connected, "")]));
+    let app = app_connected_to(&fake);
+    let mut events = collect_status_events(&app);
+
+    let task = tokio::spawn(forward_status(
+        app.clone(),
+        Timing {
+            subscribe: Duration::from_secs(5),
+            backoff: Duration::from_millis(10),
+        },
+    ));
+
+    assert_eq!(next_event(&mut events).await["state_name"], "DISCONNECTED");
+    // The two further failed retries emit nothing: the next event is the recovery.
+    assert_eq!(next_event(&mut events).await["state_name"], "CONNECTED");
+    assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 4);
+    task.abort();
+}
+
 // ─── Permissions ─────────────────────────────────────────────────────────────────────────
 
 /// A command in build.rs that the default permission set does not grant is unreachable from

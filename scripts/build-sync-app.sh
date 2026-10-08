@@ -32,6 +32,8 @@ TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 START=$SECONDS
 LAST=$SECONDS
 # Prints the step and, once it has finished, how long the previous one took.
+# Unsigned means unsigned: tauri build signs and notarizes when these are set in the caller's shell.
+unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
 step() { printf '\n==> %s  [%ss since start; previous step %ss]\n' "$1" "$((SECONDS - START))" "$((SECONDS - LAST))"; LAST=$SECONDS; }
 
 [ -d "$CORE/.git" ] || { echo "error: $CORE is not a core checkout; see the header of this script" >&2; exit 1; }
@@ -46,12 +48,14 @@ bun "$REPO/scripts/check-sync-frontend-imports.ts"
 step "core's frontend, with the Sync extension"
 # --ignore-scripts: core's `prepare` installs its own Rust tooling into the checkout and wires its
 # git hooks, neither of which this build uses.
-[ -d "$CORE/node_modules" ] || (cd "$CORE" && bun install --frozen-lockfile --ignore-scripts)
+(cd "$CORE" && bun install --frozen-lockfile --ignore-scripts)
 (cd "$CORE/packages/desktop-app" && NODESPACE_EXTENSIONS="$REPO/app/frontend/index.ts" bun run build)
 
 step "core's CLI and skill installer, from core's release"
 FETCH_ARGS=()
 [ -n "${CORE_RELEASE:-}" ] && FETCH_ARGS+=(--release "$CORE_RELEASE")
+# A release-profile build must use the pin's own release; only a debug build may take another.
+[ "$PROFILE" = debug ] && FETCH_ARGS+=(--allow-other-release)
 bun "$REPO/scripts/fetch-core-artifacts.ts" ${FETCH_ARGS[@]+"${FETCH_ARGS[@]}"}
 
 step "the Sync daemon, staged as core's nodespaced sidecar"

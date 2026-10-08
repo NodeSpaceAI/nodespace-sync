@@ -550,8 +550,21 @@ export async function runCanary(
 
 // ─── Real implementations (not unit-tested; exercised by the nightly run) ────────────
 
-async function sh(cmd: string[], cwd: string, env?: Record<string, string>) {
-  const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', env: { ...process.env, ...env } });
+/** Variables that carry the credential for private core; only git and cargo may see them. */
+export const CREDENTIAL_ENV = /^(CORE_REPO_PAT|GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+))$/;
+
+export function scrubCredentials(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !CREDENTIAL_ENV.test(k)));
+}
+
+/**
+ * Runs a command. `scrub` drops the core credential from its environment: the JavaScript
+ * tooling (bun install, vite, vitest, svelte-check) runs third-party code from core's whole
+ * dependency tree and has no use for it.
+ */
+async function sh(cmd: string[], cwd: string, env?: Record<string, string>, scrub = false) {
+  const base = scrub ? scrubCredentials(process.env) : process.env;
+  const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', env: { ...base, ...env } });
   const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { stdout, stderr, code };
 }
@@ -602,6 +615,12 @@ async function openCore(opts: Options, oldRev: string, newRev: string): Promise<
 
 async function restore(root: string): Promise<void> {
   await sh(['git', 'checkout', '--', ...MANIFEST_FILES, 'Cargo.lock'], root);
+  // The app checks moved .core to the new rev; put it back on the restored pin so the next
+  // local build (which refuses a checkout that is not at the pin) still works.
+  if (existsSync(join(root, '.core/.git'))) {
+    const pin = currentPin(extractPins(MANIFEST_FILES.map((p) => ({ path: p, text: readFileSync(join(root, p), 'utf8') }))));
+    await sh(['git', '-C', join(root, '.core'), '-c', 'core.hooksPath=/dev/null', 'checkout', '-q', '--detach', pin], root);
+  }
 }
 
 export const cargoCheck: Check = {
@@ -673,7 +692,7 @@ async function ensureCoreCheckout(root: string, rev: string, opts: Options): Pro
   await git('checkout', '-q', '--detach', rev);
   // --ignore-scripts: core's `prepare` installs its own Rust tooling into the checkout and wires
   // its git hooks, neither of which the Sync checks use.
-  const install = await sh(['bun', 'install', '--frozen-lockfile', '--ignore-scripts'], dir);
+  const install = await sh(['bun', 'install', '--frozen-lockfile', '--ignore-scripts'], dir, undefined, true);
   if (install.code !== 0) throw new Error(`bun install in .core failed:\n${lastLines(install.stdout + install.stderr, 15).join('\n')}`);
   return dir;
 }
@@ -701,7 +720,7 @@ export const tauriConfigCheck: Check = {
   name: 'tauri config',
   run: async (ctx) => {
     await ctx.coreCheckout();
-    const r = await sh(['bun', 'scripts/gen-sync-tauri-conf.ts', '--check'], ctx.root);
+    const r = await sh(['bun', 'scripts/gen-sync-tauri-conf.ts', '--check'], ctx.root, undefined, true);
     return outcome(tauriConfigCheck.name, r.code === 0, lastLines(r.code === 0 ? r.stdout : r.stderr || r.stdout, 30));
   },
 };
@@ -723,7 +742,7 @@ const extensionsEnv = (ctx: Ctx) => ({ NODESPACE_EXTENSIONS: join(ctx.root, 'app
 export const frontendBuildCheck: Check = {
   name: 'frontend build',
   run: async (ctx) => {
-    const r = await sh(['bun', 'run', 'build'], await desktopApp(ctx), extensionsEnv(ctx));
+    const r = await sh(['bun', 'run', 'build'], await desktopApp(ctx), extensionsEnv(ctx), true);
     return outcome(frontendBuildCheck.name, r.code === 0, r.code === 0 ? ['built'] : lastLines(r.stdout + r.stderr, 30));
   },
 };
@@ -732,7 +751,7 @@ export const svelteCheck: Check = {
   name: 'svelte-check',
   run: async (ctx) => {
     await desktopApp(ctx);
-    const r = await sh(['bun', 'scripts/svelte-check-sync-frontend.ts'], ctx.root);
+    const r = await sh(['bun', 'scripts/svelte-check-sync-frontend.ts'], ctx.root, undefined, true);
     return outcome(svelteCheck.name, r.code === 0, r.code === 0 ? ['no type errors'] : summarizeSvelteCheck(r.stdout + r.stderr, ctx.opts.maxErrors));
   },
 };
@@ -742,7 +761,7 @@ export const syncFrontendTestsCheck: Check = {
   run: async (ctx) => {
     // Core's vitest picks the Sync test files up through NODESPACE_EXTENSIONS; the filter is
     // the Sync directory's absolute path, so only those run.
-    const r = await sh(['bunx', 'vitest', 'run', join(ctx.root, 'app/frontend')], await desktopApp(ctx), extensionsEnv(ctx));
+    const r = await sh(['bunx', 'vitest', 'run', join(ctx.root, 'app/frontend')], await desktopApp(ctx), extensionsEnv(ctx), true);
     const out = r.stdout + r.stderr;
     return outcome(syncFrontendTestsCheck.name, r.code === 0, r.code === 0 ? lastLines(out.match(/^\s*Tests\s.*$/m)?.[0] ?? 'passed', 1) : lastLines(out, 30));
   },

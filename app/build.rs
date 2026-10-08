@@ -6,8 +6,8 @@ use std::path::PathBuf;
 /// (scripts/fetch-core-artifacts.ts), so there is no workspace build output to compare with.
 const EXTERNAL_BIN_NAMES: &[&str] = &["nodespaced"];
 
-// MIRRORS core's `sync_external_bin_staging` in
-// packages/desktop-app/src-tauri/build.rs (registered in canary/mirrors.json). Core's copy
+// MIRRORS core's `sync_external_bin_staging` and the order of its `main` in
+// packages/desktop-app/src-tauri/build.rs (registered in canary/mirrors.json: the whole file). Core's copy
 // is private to its app crate, so the loop is repeated here with this app's sidecar list;
 // the reconciliation itself is core's exported `nodespace_app_build::sync_stale_sidecar`.
 // Without it `tauri_build::build()` overwrites a fresh `target/<profile>/nodespaced` with a

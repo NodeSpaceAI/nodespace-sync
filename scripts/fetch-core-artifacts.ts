@@ -17,9 +17,13 @@
  * (core main, as the canary and local builds use) is refused unless `--release` names the
  * release to take the artifacts from; that is a local-build convenience and prints a warning,
  * since the artifacts are then not those of the pin. A release build uses the tag.
+ *
+ * `--allow-other-release` is required for that (the build script passes it for debug builds
+ * only). The checksums come from the same release page as the files: they catch a corrupt or
+ * truncated download, not a tampered release.
  */
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 
 export const CORE_RELEASES = 'https://github.com/NodeSpaceAI/nodespace-core/releases/download';
@@ -84,7 +88,7 @@ function tagAtHead(core: string): string | null {
 }
 
 async function download(url: string): Promise<Uint8Array> {
-  const response = await fetch(url, { redirect: 'follow' });
+  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(300_000) });
   if (!response.ok) throw new Error(`GET ${url}: ${response.status} ${response.statusText}`);
   return new Uint8Array(await response.arrayBuffer());
 }
@@ -104,6 +108,9 @@ if (import.meta.main) {
     const triple = flag(args, '--target') ?? hostTriple();
     const { tag, atPin } = chooseRelease(flag(args, '--release'), tagAtHead(core));
     if (!atPin) {
+      if (!args.includes('--allow-other-release')) {
+        throw new Error(`${tag} is not the pinned core revision; pass --allow-other-release for a local build`);
+      }
       console.warn(`warning: taking the CLI and skill installer from ${tag}, which is not the pinned core revision; fine for a local build, never for a release`);
     }
     const base = `${CORE_RELEASES}/${tag}`;

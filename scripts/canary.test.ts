@@ -18,6 +18,7 @@ import {
   parseLsRemote,
   parseManifest,
   renderCargoErrors,
+  scrubCredentials,
   summarizeCargoTest,
   summarizeSvelteCheck,
   runCanary,
@@ -462,5 +463,19 @@ describe('app check summaries', () => {
       "../../../app/frontend/index.ts 18:7: Type 'number' is not assignable to type 'string'.",
     ]);
     expect(summarizeSvelteCheck('boom', 5)[0]).toContain('no ERROR lines');
+  });
+});
+
+describe('scrubCredentials', () => {
+  test('drops the core token and the git header config, keeps the rest', () => {
+    const env = scrubCredentials({
+      CORE_REPO_PAT: 'x',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'http.extraheader',
+      GIT_CONFIG_VALUE_0: 'AUTHORIZATION: basic abc',
+      PATH: '/bin',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    });
+    expect(Object.keys(env).sort()).toEqual(['GIT_CONFIG_GLOBAL', 'PATH']);
   });
 });

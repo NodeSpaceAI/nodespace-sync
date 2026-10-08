@@ -8,6 +8,8 @@ import extensions, { SYNC_EXTENSION_ID } from './index';
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 
+const callsAtImport = mockInvoke.mock.calls.length;
+
 async function loadSection() {
   const { default: Section } = await extensions[0].settingsSections![0].load();
   return Section;
@@ -16,11 +18,16 @@ async function loadSection() {
 describe('the Sync frontend extension', () => {
   beforeEach(() => mockInvoke.mockReset());
 
-  it('registers one extension with one settings section and calls nothing at import time', () => {
+  it('registers one extension with one settings section', () => {
     expect(extensions).toHaveLength(1);
     expect(extensions[0].id).toBe(SYNC_EXTENSION_ID);
     expect(extensions[0].settingsSections?.map((s) => s.id)).toEqual(['sync']);
-    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it('calls nothing at import time', () => {
+    // Counted at module scope, right after the entry was imported and before any beforeEach
+    // reset; an invoke made while importing would also fail the file (the mock is not built yet).
+    expect(callsAtImport).toBe(0);
   });
 
   it('its section shows the status the Sync plugin reports', async () => {

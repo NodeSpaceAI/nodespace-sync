@@ -77,6 +77,7 @@ if (import.meta.main) {
   const file = join(appDir, CONFIG_NAME);
   writeFileSync(file, JSON.stringify(config, null, 2));
   if (process.env.SYNC_CHECK_KEEP) console.log(file);
+  let code = 1;
   try {
     const p = Bun.spawnSync(['bunx', 'svelte-check', '--tsconfig', CONFIG_NAME, '--threshold', 'warning'], {
       cwd: appDir,
@@ -84,8 +85,10 @@ if (import.meta.main) {
       stderr: 'inherit',
       env: { ...process.env, BROWSERSLIST_IGNORE_OLD_DATA: '1' },
     });
-    process.exit(p.exitCode ?? 1);
+    code = p.exitCode ?? 1;
   } finally {
+    // process.exit() inside the try would skip this: exit after it.
     rmSync(file, { force: true });
   }
+  process.exit(code);
 }
