@@ -66,7 +66,8 @@ function svelteAliases(app: string) {
   return aliases;
 }
 
-export async function buildHarness(outDir: string): Promise<void> {
+/** `bridge`: 'mock' (default, the browser simulation) or 'switch' (web mode: the HTTP bridge, or the mock with ?bridge=mock). */
+export async function buildHarness(outDir: string, options: { bridge?: 'mock' | 'switch' } = {}): Promise<void> {
   const app = coreApp();
   const esm = async (id: string) => import(pathToFileURL(Bun.resolveSync(id, app)).href);
   const { build } = await esm('vite');
@@ -91,8 +92,8 @@ export async function buildHarness(outDir: string): Promise<void> {
         ...svelteAliases(app),
         { find: '$lib', replacement: join(app, 'src/lib') },
         { find: '@nodespace/extension-api/ui', replacement: join(app, 'src/lib/extension-api/ui.ts') },
-        { find: '@tauri-apps/api/core', replacement: join(HARNESS, 'tauri-mock.ts') },
-        { find: '@tauri-apps/api/event', replacement: join(HARNESS, 'tauri-mock.ts') },
+        { find: '@tauri-apps/api/core', replacement: join(HARNESS, options.bridge === 'switch' ? 'bridge.ts' : 'tauri-mock.ts') },
+        { find: '@tauri-apps/api/event', replacement: join(HARNESS, options.bridge === 'switch' ? 'bridge.ts' : 'tauri-mock.ts') },
         { find: '@core-app-css', replacement: join(app, 'src/app.css') }
       ]
     },

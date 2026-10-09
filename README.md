@@ -73,6 +73,9 @@ bun run test:ui-browser
 Screenshots go to `$UI_BROWSER_SCREENS` (default `<tmpdir>/nodespace-sync-ui-browser/screens`, with an
 `index.md`), never into the repo. It is not part of `bun test` (the file is not named `*.test.ts`).
 
+To use the same components against a real daemon from your own browser (SSH-only machine), see
+[`scripts/web-harness/README.md`](scripts/web-harness/README.md) (`bun run web-harness`).
+
 ## Dev/test session shortcut
 
 `NODESPACED_SYNC_ACCESS_TOKEN` starts a debug daemon's session from a pre-acquired access token

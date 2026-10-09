@@ -3743,6 +3743,18 @@ mod tests {
         assert_eq!(on.workspace_name, "Acme");
     }
 
+    /// A daemon nobody has signed in to reports DISCONNECTED with no detail, which the app reads as
+    /// signed out; a detail there would read as "the daemon is not answering" and hide the Sign in button.
+    #[tokio::test]
+    async fn a_fresh_daemon_reports_disconnected_without_a_detail() {
+        let (svc, _dir) = make_test_svc().await;
+        let boot = svc.status_rx.borrow().clone();
+        assert_eq!(boot.state, PbState::Disconnected as i32);
+        assert_eq!(boot.detail, "");
+        assert!(boot.user_email.is_empty());
+        assert_eq!(boot.reason, PbReason::Unspecified as i32);
+    }
+
     /// S6: SignOut drops the in-memory token, wipes the persisted refresh
     /// token from the keychain (so a restart won't auto-resume), clears the
     /// surfaced identity, signals the live connection to tear down, and reflects

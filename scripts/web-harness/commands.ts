@@ -1,0 +1,227 @@
+// The plugin's commands (app/plugin/src), re-implemented over the daemon's gRPC for a browser. Each
+// handler returns what the Tauri command returns (same JSON shape, snake_case fields) and refuses with
+// the message string the plugin would reject with. A command the plugin registers and this table lacks,
+// or the reverse, fails scripts/web-harness/commands-agree.test.ts.
+import type { DaemonLink } from './daemon';
+import { GrpcStatus } from './daemon';
+
+/** What a command reports as its failure: Tauri rejects with this string. */
+export class CommandError extends Error {}
+
+export interface Surface {
+  states: Record<string, number>;
+  reasons: Record<string, number>;
+}
+
+type ArgType = 'string' | 'boolean' | 'number';
+interface Command {
+  /** The argument keys the frontend sends (Tauri maps camelCase keys to the Rust parameters) and their types. */
+  args: Record<string, ArgType>;
+  run(ctx: Ctx, args: Record<string, any>): Promise<unknown>;
+}
+export interface Ctx {
+  daemon: DaemonLink;
+  surface: Surface;
+  /** Makes sure the status and conflict relays are running (subscribe_status / subscribe_conflicts). */
+  ensureRelays(): void;
+}
+
+const NAMES = ['Ok', 'Cancelled', 'Unknown', 'InvalidArgument', 'DeadlineExceeded', 'NotFound', 'AlreadyExists', 'PermissionDenied', 'ResourceExhausted', 'FailedPrecondition', 'Aborted', 'OutOfRange', 'Unimplemented', 'Internal', 'Unavailable', 'DataLoss', 'Unauthenticated'];
+const codeName = (code: number) => NAMES[code] ?? `Code${code}`;
+const isDeadline = (e: unknown) => e instanceof GrpcStatus && e.code === 4;
+
+/** people.rs `refusal`: the daemon's message, or a generic line naming the code. */
+const refusal = (e: GrpcStatus) => (e.details.trim() ? e.details.trim() : `The request was refused (${codeName(e.code)}).`);
+
+/** people.rs `call`: a refusal or a timeout becomes the user-facing string. */
+async function people<T>(ctx: Ctx, method: string, request: object = {}): Promise<T> {
+  try {
+    return await ctx.daemon.call<T>(method, request, 15_000);
+  } catch (e) {
+    if (isDeadline(e)) throw new CommandError('The request timed out. Try again.');
+    if (e instanceof GrpcStatus) throw new CommandError(refusal(e));
+    throw new CommandError(String((e as Error)?.message ?? e));
+  }
+}
+
+/** commands.rs: `<Rpc> failed: <message>` or `<Rpc> timed out`. */
+async function timed<T>(ctx: Ctx, method: string, request: object, ms: number, label = method): Promise<T> {
+  try {
+    return await ctx.daemon.call<T>(method, request, ms);
+  } catch (e) {
+    if (isDeadline(e)) throw new CommandError(`${label} timed out`);
+    if (e instanceof GrpcStatus) throw new CommandError(`${label} failed: ${e.details}`);
+    throw new CommandError(`${label} failed: ${String((e as Error)?.message ?? e)}`);
+  }
+}
+
+export function toStatus(surface: Surface, event: any) {
+  const stateName = typeof event.state === 'string' && event.state in surface.states ? event.state : 'UNKNOWN';
+  const reasonName = typeof event.reason === 'string' && event.reason in surface.reasons ? event.reason : 'UNKNOWN';
+  return {
+    state: surface.states[stateName] ?? event.state,
+    state_name: stateName,
+    detail: event.detail ?? '',
+    reason: surface.reasons[reasonName] ?? event.reason,
+    reason_name: reasonName,
+    user_email: event.userEmail ?? '',
+    first_sync: event.firstSync ? { workspace_name: event.firstSync.workspaceName ?? '', node_count: Number(event.firstSync.nodeCount ?? 0) } : null
+  };
+}
+
+export function disconnectedStatus(surface: Surface, detail: string) {
+  return toStatus(surface, { state: 'DISCONNECTED', detail, userEmail: '', firstSync: null, reason: 'REASON_UNSPECIFIED' });
+}
+
+export function toConflict(n: any) {
+  const cause = n.cause === 'OCC' || n.cause === 'DELETE_WINS' || n.cause === 'RLS' ? n.cause : 'UNSPECIFIED';
+  return { node_id: n.nodeId ?? '', cause, detected_at: n.detectedAt ?? '' };
+}
+
+const chatSync = (info: any) => ({
+  value: info.value === 'ON' ? 'on' : info.value === 'OFF' ? 'off' : 'unread',
+  upload_count: Number(info.uploadCount ?? 0),
+  private_collection_ready: Boolean(info.privateCollectionReady),
+  workspace_name: info.workspaceName ?? ''
+});
+
+async function signOut(ctx: Ctx) {
+  try {
+    await ctx.daemon.call('SignOut', {}, 5_000);
+  } catch (e) {
+    if (isDeadline(e)) throw new CommandError('SignOut timed out');
+    if (e instanceof GrpcStatus) throw new CommandError(`SignOut failed: status: ${codeName(e.code)}, message: "${e.details}"`);
+    throw new CommandError(`SignOut failed: ${String((e as Error)?.message ?? e)}`);
+  }
+  return null;
+}
+
+export const COMMANDS: Record<string, Command> = {
+  current_status: {
+    args: {},
+    // The first event of a status watch, or null when none arrives within 2 seconds.
+    run: (ctx) =>
+      new Promise((resolve, reject) => {
+        let done = false;
+        const finish = (fn: () => void) => { if (!done) { done = true; clearTimeout(timer); stream.cancel(); fn(); } };
+        let timer: ReturnType<typeof setTimeout>;
+        timer = setTimeout(() => finish(() => resolve(null)), 2_000);
+        let stream: { cancel(): void } = { cancel() {} };
+        try {
+          stream = ctx.daemon.watch('WatchSyncStatus', (e) => finish(() => resolve(toStatus(ctx.surface, e))), (err) =>
+            finish(() => (err ? reject(new CommandError(`WatchSyncStatus failed: ${err.message}`)) : resolve(null)))
+          );
+        } catch (e) {
+          finish(() => reject(new CommandError(`WatchSyncStatus failed: ${String((e as Error)?.message ?? e)}`)));
+        }
+      })
+  },
+  subscribe_status: { args: {}, run: async (ctx) => { ctx.ensureRelays(); return null; } },
+  subscribe_conflicts: { args: {}, run: async (ctx) => { ctx.ensureRelays(); return null; } },
+  sign_in: { args: {}, run: async (ctx) => (await timed<any>(ctx, 'InitiateOAuth', {}, 10_000)).attemptId },
+  cancel_sign_in: { args: {}, run: async (ctx) => Boolean((await timed<any>(ctx, 'CancelSignIn', {}, 10_000)).wasInProgress) },
+  sign_out: { args: {}, run: (ctx) => signOut(ctx) },
+  sign_out_and_unbind: {
+    args: {},
+    run: async (ctx) => {
+      await timed(ctx, 'BindTenant', {}, 10_000, 'BindTenant (unbind)');
+      return signOut(ctx);
+    }
+  },
+  list_people: {
+    args: {},
+    run: async (ctx) =>
+      (await people<any>(ctx, 'ListPeople')).people.map((p: any) => ({ email: p.email, role: p.role, status: p.status, claimed: Boolean(p.claimed) }))
+  },
+  list_tenant_members: {
+    args: {},
+    run: async (ctx) =>
+      (await people<any>(ctx, 'ListTenantMembers')).members.map((m: any) => ({ person_id: m.personId, email: m.email, role: m.role, status: m.status }))
+  },
+  add_person: {
+    args: { email: 'string', role: 'string' },
+    run: async (ctx, a) => {
+      const r = await people<any>(ctx, 'AddPerson', { email: a.email, role: a.role });
+      return { outcome: r.outcome, email: r.email, role: r.role, person_node_id: r.personNodeId };
+    }
+  },
+  remove_person: {
+    args: { email: 'string' },
+    run: async (ctx, a) => {
+      const r = await people<any>(ctx, 'RemovePerson', { email: a.email });
+      return { outcome: r.outcome, email: r.email, person_node_id: r.personNodeId };
+    }
+  },
+  set_person_role: {
+    args: { personId: 'string', role: 'string' },
+    run: async (ctx, a) => {
+      await people(ctx, 'SetPersonRole', { personId: a.personId, role: a.role });
+      return null;
+    }
+  },
+  list_workspaces: {
+    args: {},
+    run: async (ctx) => {
+      const [rows, identity] = await Promise.allSettled([people<any>(ctx, 'ListWorkspaces'), people<any>(ctx, 'GetIdentity')]);
+      if (rows.status === 'rejected') throw rows.reason;
+      const bound = identity.status === 'fulfilled' ? identity.value.personNodeId ?? '' : '';
+      return rows.value.workspaces.map((w: any) => ({
+        tenant_schema: w.tenantSchema,
+        display_name: w.displayName,
+        person_node_id: w.personNodeId,
+        role: w.role,
+        status: w.status,
+        source: w.source,
+        current: bound !== '' && w.personNodeId === bound,
+        database_id: w.databaseId,
+        active: Boolean(w.active)
+      }));
+    }
+  },
+  get_chat_sync: { args: {}, run: async (ctx) => chatSync(await people(ctx, 'GetChatSync')) },
+  set_chat_sync: {
+    args: { enabled: 'boolean', confirmedUploadCount: 'number' },
+    run: async (ctx, a) => chatSync(await people(ctx, 'SetChatSync', { enabled: a.enabled, confirmedUploadCount: String(a.confirmedUploadCount) }))
+  },
+  switch_workspace: {
+    args: { databaseId: 'string' },
+    run: async (ctx, a) => {
+      if (a.databaseId.trim() === '') throw new CommandError('This workspace has no database on this device yet. Sign in to it first.');
+      await people(ctx, 'ActivateDatabase', { databaseId: a.databaseId });
+      return null;
+    }
+  },
+  confirm_first_sync: {
+    args: {},
+    run: async (ctx) => {
+      await timed(ctx, 'ConfirmFirstSync', {}, 10_000);
+      return null;
+    }
+  },
+  // The real command runs the uninstaller as administrator through osascript. A browser must never
+  // trigger that: the report is the plugin's own "failed" shape, which the UI shows as text.
+  uninstall_sync: {
+    args: {},
+    run: async () => ({
+      outcome: 'failed',
+      signed_out: false,
+      sign_out_error: null,
+      detail: 'Uninstalling is not available in web mode. Run the uninstaller from the installed app.'
+    })
+  }
+};
+
+/** Validates the JSON arguments against the command's declared keys and types (strict: no extra keys). */
+export function checkArgs(command: Command, args: unknown): Record<string, any> {
+  if (args === undefined || args === null) args = {};
+  if (typeof args !== 'object' || Array.isArray(args)) throw new CommandError('the arguments must be a JSON object');
+  const given = Object.keys(args as object).sort().join(',');
+  const wanted = Object.keys(command.args).sort().join(',');
+  if (given !== wanted) throw new CommandError(`invalid args: got [${given}], expected [${wanted}]`);
+  for (const [key, type] of Object.entries(command.args)) {
+    const v = (args as any)[key];
+    const ok = type === 'number' ? Number.isSafeInteger(v) && v >= 0 : typeof v === type;
+    if (!ok) throw new CommandError(`invalid args: ${key} must be ${type === 'number' ? 'a non-negative integer' : `a ${type}`}`);
+  }
+  return args as Record<string, any>;
+}
