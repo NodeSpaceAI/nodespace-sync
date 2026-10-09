@@ -756,6 +756,27 @@ impl Applied {
     }
 }
 
+/// Does this change concern the Sync extension's own scaffolding: a schema it
+/// registers, or the text core files under it? Every install creates these itself
+/// (the text under a random id of its own), so a pull never creates, overwrites or
+/// deletes them, and so never journals a conflict against the local copy. Judged by
+/// the change alone, with no store read: the schema by its id, its text by the
+/// scaffolding content, an edge by either end.
+pub(crate) fn is_extension_local(change: &RemoteApply) -> bool {
+    use nodespace_sync::device_local::{is_extension_schema_id, is_extension_schema_text};
+    match change {
+        RemoteApply::NodeUpsert { node } => {
+            is_extension_schema_id(&node.id)
+                || (node.node_type == "text" && is_extension_schema_text(&node.content))
+        }
+        RemoteApply::NodeDelete { id } => is_extension_schema_id(id),
+        RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
+            is_extension_schema_id(&rel.in_node) || is_extension_schema_id(&rel.out_node)
+        }
+        RemoteApply::RelDeleteById { .. } => false,
+    }
+}
+
 /// Apply one remote change. `Err(())` = hard failure, returned only when a
 /// **node** upsert/delete fails — so the reconnect replay can stop advancing the
 /// cursor past an unapplied row (a failed row is retried next reconnect, never
@@ -772,6 +793,12 @@ pub async fn apply_change(
     // cursor may advance past it.
     if change.touches_device_local_state() {
         debug!(id = %change.id(), "apply: skipped, the settings node and its edges stay on the device");
+        return Ok(Applied::no_node(true));
+    }
+    // The extension's own schemas and what is filed under them are created by every
+    // install itself; the cloud copy never replaces or removes the local one.
+    if is_extension_local(&change) {
+        debug!(id = %change.id(), "apply: skipped, the extension's own schema stays on the device");
         return Ok(Applied::no_node(true));
     }
     // An AI chat, anything under one and any edge touching one stays out of the
@@ -1187,7 +1214,9 @@ pub async fn apply_cold_rel_sweep_batched(
     let mut rest: Vec<&RemoteApply> = Vec::new();
     // An edge on the settings node is skipped by `apply_change`; the per-row path
     // is where that rule lives.
-    if rel_applies.iter().any(|c| c.touches_device_local_state()) {
+    if rel_applies.iter().any(|c| c.touches_device_local_state())
+        || rel_applies.iter().any(is_extension_local)
+    {
         return ColdRelSweep::FellBack;
     }
     for change in rel_applies {
@@ -2222,6 +2251,11 @@ pub async fn apply_node_upserts_batched(
         .iter()
         .any(|c| !matches!(c, RemoteApply::NodeUpsert { .. }) || c.touches_device_local_state())
     {
+        return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
+    // So does a page carrying the extension's own scaffolding, which `apply_change`
+    // skips.
+    if page.iter().any(is_extension_local) {
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
     // A page carrying an AI chat takes the per-row path, where `apply_change` settles
@@ -5183,6 +5217,97 @@ mod tests {
             assert_eq!(after.properties, before.properties, "{change:?}");
         }
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+    }
+
+    /// A newer cloud copy of the extension's own schema, or of the text filed under
+    /// it, never replaces the local one, however the change arrives, and a page
+    /// carrying them still applies the ordinary rows around them.
+    #[tokio::test]
+    async fn a_pull_never_replaces_the_extensions_own_schema_or_its_text() {
+        let (ns, _dir) = bound_settings_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let schema_id = nodespace_sync::device_local::EXTENSION_SCHEMA_IDS[0];
+        let schema = ns.get_node(schema_id).await.unwrap().unwrap();
+        let text = ns.get_children(schema_id).await.unwrap().remove(0);
+
+        let newer = |node: &nodespace_core::Node| {
+            upsert(
+                &node.id,
+                node.version + 10,
+                &node.content,
+                "2999-01-01T00:00:00+00:00",
+                9,
+            )
+        };
+        for node in [&schema, &text] {
+            let applied = apply_change(&ns, &pe, &oc, newer(node)).await.unwrap();
+            assert!(applied.durable && applied.local_version.is_none() && !applied.converged);
+            let after = ns.get_node(&node.id).await.unwrap().unwrap();
+            assert_eq!(after.content, node.content, "{}", node.id);
+            assert_eq!(after.version, node.version, "{}", node.id);
+        }
+
+        // The first device's copy of the text, under an id this device never had (the
+        // text gets a random id per install), is not created here; nor is a delete of
+        // the schema, or an edge onto it, applied.
+        let foreign = "00000000-0000-4000-8000-0000000d0008";
+        let foreign_text = upsert(
+            foreign,
+            2,
+            "Schema for sync-database-settings",
+            "2999-01-01T00:00:00+00:00",
+            11,
+        );
+        apply_change(&ns, &pe, &oc, foreign_text.clone())
+            .await
+            .unwrap();
+        assert!(ns.get_node(foreign).await.unwrap().is_none());
+        for change in [
+            RemoteApply::NodeDelete {
+                id: schema_id.to_string(),
+            },
+            rel_change(schema_id, foreign, "has_child"),
+            rel_change(
+                "c0000000-0000-0000-0000-000000000001",
+                schema_id,
+                "member_of",
+            ),
+        ] {
+            let applied = apply_change(&ns, &pe, &oc, change).await.unwrap();
+            assert!(applied.durable && applied.local_version.is_none());
+        }
+        assert!(ns.get_node(schema_id).await.unwrap().is_some());
+        assert!(ns
+            .get_children(schema_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|c| c.id != foreign));
+
+        let ordinary = "00000000-0000-4000-8000-0000000d0009";
+        let page = vec![
+            newer(&schema),
+            newer(&text),
+            foreign_text,
+            upsert(
+                ordinary,
+                1,
+                "an ordinary row",
+                "2026-07-20T10:00:00+00:00",
+                10,
+            ),
+        ];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        assert_eq!(
+            ns.get_node(&text.id).await.unwrap().unwrap().content,
+            text.content
+        );
+        assert_eq!(
+            ns.get_node(ordinary).await.unwrap().unwrap().content,
+            "an ordinary row"
+        );
     }
 
     /// The batched replay paths skip the settings node too, and still apply the

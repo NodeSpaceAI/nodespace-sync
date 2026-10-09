@@ -44,13 +44,17 @@ use crate::chat_policy::bare;
 /// chain is treated as unclassifiable, which withholds: a cycle must not loop.
 const MAX_ANCESTRY_DEPTH: usize = 128;
 
-/// Is `node` the root of a built-in item core seeds into every install? Core stamps
-/// each seeded schema, skill, play, query and native tool with a `_seed` object, and
-/// ships its schemas with `isCore: true`; nothing a person writes carries either.
+/// Is `node` the root of a built-in item every install creates identically? Core
+/// stamps each seeded schema, skill, play, query and native tool with a `_seed`
+/// object, and ships its schemas with `isCore: true`; nothing a person writes carries
+/// either. The schemas of the Sync extension itself count too (by their fixed id).
 pub fn is_built_in_root(node: &Node) -> bool {
     node.properties.get("_seed").is_some_and(Value::is_object)
         || (node.node_type == "schema"
             && node.properties.get("isCore").and_then(Value::as_bool) == Some(true))
+        // The schemas the Sync extension registers itself are created identically on
+        // every install, so they are built in for the same reason.
+        || (node.node_type == "schema" && crate::device_local::is_extension_schema_id(&node.id))
 }
 
 /// What the gate concluded about a node.
@@ -397,6 +401,20 @@ mod tests {
         .await
         .expect("move to the top level");
         assert!(!gate.withholds_node(&child).await);
+    }
+
+    #[test]
+    fn the_extensions_own_schema_is_built_in_but_a_look_alike_is_not() {
+        let mut own = Node::new("schema".into(), "sync-database-settings".into(), json!({}));
+        own.id = "sync-database-settings".into();
+        assert!(is_built_in_root(&own));
+        // Same id on a node that is not a schema, and another schema, are the person's.
+        let mut text = Node::new("text".into(), "x".into(), json!({}));
+        text.id = "sync-database-settings".into();
+        assert!(!is_built_in_root(&text));
+        let mut other = Node::new("schema".into(), "mine".into(), json!({}));
+        other.id = "my-own-schema".into();
+        assert!(!is_built_in_root(&other));
     }
 
     #[tokio::test]

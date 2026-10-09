@@ -660,6 +660,13 @@ mod tests {
 
     /// The registry mirror: set, read back from the entry's extension keys, and
     /// removed again with `None`.
+    #[test]
+    fn the_settings_schema_is_one_of_the_extensions_device_local_schemas() {
+        assert!(nodespace_sync::device_local::is_extension_schema_id(
+            SYNC_SETTINGS_TYPE
+        ));
+    }
+
     #[tokio::test]
     async fn the_registry_mirror_sets_and_clears_the_binding() {
         let dir = tempfile::tempdir().unwrap();

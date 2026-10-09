@@ -2820,6 +2820,43 @@ mod tests {
         }
     }
 
+    /// The extension's own schema and the text filed under it are created by every
+    /// install: the sweep never sends them.
+    #[tokio::test]
+    async fn push_sweep_never_sends_the_extensions_own_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        // `local_node_with_edits` enables sync, which creates the extension's schema.
+        let (ns, own) = local_node_with_edits(dir.path(), &[]).await;
+        let schema_id = nodespace_sync::device_local::EXTENSION_SCHEMA_IDS[0];
+        let text = ns.get_children(schema_id).await.unwrap().remove(0);
+
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(_, _, body)| body.contains(&own)),
+            "the person's own node is pushed: {requests:?}"
+        );
+        for local in [schema_id, text.id.as_str()] {
+            assert!(
+                requests
+                    .iter()
+                    .all(|(_, path, body)| !body.contains(local) && !path.contains(local)),
+                "{local} stays on the device: {requests:?}"
+            );
+        }
+    }
+
     /// Cloud body for a `23505` duplicate-PK on the atomic node insert.
     const DUPLICATE_PK: &str = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
 
