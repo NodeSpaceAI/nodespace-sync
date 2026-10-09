@@ -322,7 +322,7 @@ describe('the People section', () => {
     expect((await screen.findByTestId('people-notice')).textContent).toBe('bound@example.com was removed.');
   });
 
-  it('a role change asks first and then calls set_person_role with the person id from the roster', async () => {
+  it('a role change asks first and then calls set_person_role with the person id of the list row', async () => {
     plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
     render(PeopleSection);
     await screen.findAllByTestId('people-row');

@@ -188,8 +188,8 @@
     confirming = null;
     // Act only if the row is still offered this action in the list as it is now.
     if (view.kind !== 'ready') return;
-    // The same person: same address AND same person id as when the confirmation opened.
-    const current = view.rows.find((r) => r.email === pending.row.email && r.personId === pending.row.personId);
+    // The same person in the same role: same address, person id and role as when the confirmation opened.
+    const current = view.rows.find((r) => r.email === pending.row.email && r.personId === pending.row.personId && r.role === pending.row.role);
     if (!current) return;
     const offered = rowActions(view.viewer, current);
     if (pending.kind === 'remove' ? !offered.remove : !offered.changeRole) return;
@@ -275,7 +275,7 @@
       <p class="text-destructive m-0 text-sm" role="alert" data-testid="people-load-failed">{view.message}</p>
     {:else}
       <ul class="m-0 list-none p-0" data-testid="people-list">
-        {#each view.rows as row (row.email || row.personId)}
+        {#each view.rows as row, i (`${row.email}|${row.personId ?? ''}|${row.email || row.personId ? '' : i}`)}
           {@const actions = rowActions(view.viewer, row)}
           <li
             class="border-border grid grid-cols-[minmax(0,1fr)_4rem_11rem] items-center gap-x-3 gap-y-2 border-b py-2 text-sm last:border-b-0 {row.status === 'removed' ? 'opacity-60' : ''}"
