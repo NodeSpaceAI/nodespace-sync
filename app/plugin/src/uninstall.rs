@@ -19,6 +19,15 @@ use crate::commands;
 /// `scripts/build-sync-pkg.sh`).
 pub const SCRIPT_NAME: &str = "uninstall-sync.sh";
 
+/// The script's exit status for "there was nothing of Sync to remove" (`NOTHING_TO_REMOVE_EXIT`
+/// in `scripts/uninstall-sync.sh`; a test pins the two together). `0` is a completed removal and
+/// `1` is "found, but some of it was left".
+pub const NOTHING_TO_REMOVE_STATUS: i32 = 3;
+
+/// What the person is told when the script found nothing to remove.
+pub const NOTHING_TO_REMOVE_TEXT: &str =
+    "There is no NodeSpace Sync on this Mac, so nothing was removed.";
+
 /// The program that shows the system password prompt and runs the script as administrator.
 const OSASCRIPT: &str = "/usr/bin/osascript";
 
@@ -29,6 +38,8 @@ pub enum RunResult {
     Completed,
     /// The person declined the password prompt; the script did not run.
     Cancelled,
+    /// The script ran and found no Sync app and no package receipt: nothing was removed.
+    NothingToRemove,
     /// The script did not run or exited non-zero; the text is what it (or the system) said.
     Failed(String),
 }
@@ -42,7 +53,7 @@ pub trait AdminRunner: Send + Sync {
 /// How the uninstall ended, as the frontend receives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UninstallReport {
-    /// `removed`, `cancelled` or `failed`.
+    /// `removed`, `cancelled`, `nothing_to_remove` or `failed`.
     pub outcome: &'static str,
     /// Whether the daemon's sign-out succeeded before the script ran.
     pub signed_out: bool,
@@ -102,6 +113,31 @@ pub fn check_trusted(script: &Path) -> Result<(), String> {
     }
 }
 
+/// The exit status `osascript` reports for a failed `do shell script`: the number in
+/// parentheses that ends the error text, e.g. `... execution error: ... (3)`. `None` when the
+/// text does not end that way.
+pub fn script_status_of(stderr: &str) -> Option<i32> {
+    let last = stderr.trim().lines().last()?.trim();
+    let inner = last.strip_suffix(')')?;
+    inner.rsplit_once('(')?.1.trim().parse().ok()
+}
+
+/// How a failed `osascript` run reads, from its error text and its own exit status.
+pub fn classify_failure(stderr: &str, osascript_exit: Option<i32>) -> RunResult {
+    // AppleScript error -128: the person pressed Cancel in the password prompt.
+    if stderr.contains("(-128)") || stderr.contains("User canceled") {
+        RunResult::Cancelled
+    } else if script_status_of(stderr) == Some(NOTHING_TO_REMOVE_STATUS) {
+        RunResult::NothingToRemove
+    } else {
+        RunResult::Failed(format!(
+            "{} (exit status {}). The uninstall may be partly done; run it again or see the Sync help.",
+            if stderr.is_empty() { "The uninstaller did not finish" } else { stderr },
+            osascript_exit.map_or("unknown".to_string(), |c| c.to_string())
+        ))
+    }
+}
+
 /// The real runner: `/usr/bin/osascript -e 'do shell script ... with administrator privileges'`.
 pub struct OsascriptRunner;
 
@@ -115,19 +151,10 @@ impl AdminRunner for OsascriptRunner {
             .output()
         {
             Ok(out) if out.status.success() => RunResult::Completed,
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                // AppleScript error -128: the person pressed Cancel in the password prompt.
-                if stderr.contains("(-128)") || stderr.contains("User canceled") {
-                    RunResult::Cancelled
-                } else {
-                    RunResult::Failed(format!(
-                        "{} (exit status {}). The uninstall may be partly done; run it again or see the Sync help.",
-                        if stderr.is_empty() { "The uninstaller did not finish" } else { &stderr },
-                        out.status.code().map_or("unknown".to_string(), |c| c.to_string())
-                    ))
-                }
-            }
+            Ok(out) => classify_failure(
+                String::from_utf8_lossy(&out.stderr).trim(),
+                out.status.code(),
+            ),
             Err(error) => RunResult::Failed(format!("could not start {OSASCRIPT}: {error}")),
         }
     }
@@ -157,6 +184,7 @@ pub async fn perform(
     let (outcome, detail) = match runner.run_as_admin(script) {
         RunResult::Completed => ("removed", String::new()),
         RunResult::Cancelled => ("cancelled", String::new()),
+        RunResult::NothingToRemove => ("nothing_to_remove", NOTHING_TO_REMOVE_TEXT.to_string()),
         RunResult::Failed(text) => ("failed", text),
     };
     UninstallReport {

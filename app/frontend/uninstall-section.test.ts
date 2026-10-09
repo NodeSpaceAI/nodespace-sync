@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen } from '@nodespace/extension-api/testing';
 import UninstallSection from './uninstall-section.svelte';
-import { UNINSTALL_DONE_TEXT, UNINSTALL_KEEPS } from './uninstall';
+import { UNINSTALL_DONE_TEXT, UNINSTALL_KEEPS, UNINSTALL_NOTHING_TEXT } from './uninstall';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -43,5 +43,15 @@ describe('the uninstall section', () => {
 
     expect((await screen.findByTestId('uninstall-done')).textContent).toBe(UNINSTALL_DONE_TEXT);
     expect(calls()).toEqual([[COMMAND]]);
+  });
+
+  it('says nothing was removed, and not that Sync was removed, when there was nothing to remove', async () => {
+    mockInvoke.mockResolvedValue({ outcome: 'nothing_to_remove', signed_out: true, sign_out_error: null, detail: UNINSTALL_NOTHING_TEXT });
+    render(UninstallSection);
+    await fireEvent.click(screen.getByRole('button', { name: 'Uninstall NodeSpace Sync...' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Uninstall' }));
+
+    expect((await screen.findByTestId('uninstall-nothing')).textContent).toBe(UNINSTALL_NOTHING_TEXT);
+    expect(screen.queryByTestId('uninstall-done')).toBeNull();
   });
 });

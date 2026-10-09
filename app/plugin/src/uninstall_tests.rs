@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::uninstall::{
-    check_trusted, osascript_args, perform, AdminRunner, RunResult, SCRIPT_NAME,
+    check_trusted, classify_failure, osascript_args, perform, script_status_of, AdminRunner,
+    RunResult, NOTHING_TO_REMOVE_STATUS, NOTHING_TO_REMOVE_TEXT, SCRIPT_NAME,
 };
 
 /// Records every script it is asked to run (and what happened before it) and answers `result`.
@@ -165,6 +166,82 @@ async fn a_script_that_fails_reports_what_it_said_and_keeps_the_app_open() {
         "Warning: not removed without administrator rights: the app"
     );
     assert!(!report.should_quit());
+}
+
+#[tokio::test]
+async fn a_script_that_found_nothing_to_remove_says_so_and_is_not_reported_as_removed() {
+    let (_dir, script) = script_file();
+    let (runner, _) = Recording::new(RunResult::NothingToRemove);
+    let report = perform(async { Ok(()) }, &script, &runner).await;
+
+    assert_eq!(report.outcome, "nothing_to_remove");
+    assert_eq!(report.detail, NOTHING_TO_REMOVE_TEXT);
+    assert!(
+        !report.should_quit(),
+        "nothing was removed: the app stays open"
+    );
+}
+
+#[test]
+fn osascripts_error_text_ends_with_the_scripts_exit_status() {
+    assert_eq!(
+        script_status_of("0:80: execution error: nothing here (3)"),
+        Some(3)
+    );
+    assert_eq!(
+        script_status_of("a\nexecution error: left items (1)\n"),
+        Some(1)
+    );
+    assert_eq!(script_status_of("User canceled. (-128)"), Some(-128));
+    assert_eq!(
+        script_status_of("script (a) said this (3)"),
+        Some(3),
+        "the LAST parentheses"
+    );
+    assert_eq!(script_status_of("no number at the end"), None);
+    assert_eq!(script_status_of("a (not a number)"), None);
+    assert_eq!(script_status_of(""), None);
+}
+
+#[test]
+fn a_failed_run_is_told_apart_by_the_scripts_status() {
+    let nothing = format!("execution error: x ({NOTHING_TO_REMOVE_STATUS})");
+    assert_eq!(
+        classify_failure(&nothing, Some(1)),
+        RunResult::NothingToRemove
+    );
+    assert_eq!(
+        classify_failure("User canceled. (-128)", Some(1)),
+        RunResult::Cancelled
+    );
+    // Cancel is recognised by its number alone as well as by its words.
+    assert_eq!(
+        classify_failure("execution error: (-128)", Some(1)),
+        RunResult::Cancelled
+    );
+    // Status 1 ("found, but some of it was left") is a failure with the script's own text.
+    match classify_failure(
+        "Warning: not removed without administrator rights (1)",
+        Some(1),
+    ) {
+        RunResult::Failed(text) => {
+            assert!(text.contains("not removed without administrator rights"))
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    // Text that only mentions the number is not the status.
+    assert!(matches!(
+        classify_failure("exit 3 happened (1)", Some(1)),
+        RunResult::Failed(_)
+    ));
+}
+
+#[test]
+fn the_status_the_plugin_reads_is_the_one_the_script_exits_with() {
+    let script = include_str!("../../../scripts/uninstall-sync.sh");
+    assert!(script.contains(&format!(
+        "NOTHING_TO_REMOVE_EXIT={NOTHING_TO_REMOVE_STATUS}\n"
+    )));
 }
 
 #[tokio::test]
