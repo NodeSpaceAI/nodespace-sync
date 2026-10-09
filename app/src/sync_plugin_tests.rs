@@ -159,11 +159,22 @@ fn the_sync_commands_are_granted_to_the_main_window_only() {
     assert!(commands.contains(&"list_workspaces"), "{commands:?}");
     for command in commands {
         let name = format!("plugin:nodespace-sync|{command}");
-        let reached = invoke(&main, &name).expect_err("no daemon link: the command's own error");
-        assert!(
-            reached.contains("not connected"),
-            "{name} from main should reach the command, got: {reached}"
-        );
+        if command == "uninstall_sync" {
+            // It needs the bundled uninstaller, which a test app has no resource directory
+            // for, so it stops before signing out or showing any administrator prompt.
+            let reached = invoke(&main, &name).expect_err("no resources: the command's own error");
+            assert!(
+                reached.contains("could not locate the app's resources"),
+                "{name} from main should reach the command, got: {reached}"
+            );
+        } else {
+            let reached =
+                invoke(&main, &name).expect_err("no daemon link: the command's own error");
+            assert!(
+                reached.contains("not connected"),
+                "{name} from main should reach the command, got: {reached}"
+            );
+        }
         let refused =
             invoke(&other, &name).expect_err("the Sync capability names only the main window");
         assert!(

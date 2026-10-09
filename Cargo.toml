@@ -18,8 +18,9 @@ publish = false
 [features]
 default = []
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# F_FULLFSYNC for the conflict journal's durability flush.
+[target.'cfg(unix)'.dependencies]
+# F_FULLFSYNC (macOS) and the errno constants the conflict journal's durability flush
+# classifies (every unix), so the crate must not lean on libc arriving transitively.
 libc = "0.2"
 
 [dependencies]
