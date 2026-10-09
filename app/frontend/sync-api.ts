@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SyncStatus, Workspace } from './account';
 import type { AddableRole, AddedPerson, Member, PersonEntry } from './people';
+import type { UninstallReport } from './uninstall';
 import type { ConflictEvent } from './workspace-state';
 
 const PLUGIN = 'plugin:nodespace-sync';
@@ -41,6 +42,8 @@ export const removePerson = (email: string) => invoke<{ outcome: string; email: 
 export const setPersonRole = (personId: string, role: AddableRole) => invoke<void>(`${PLUGIN}|set_person_role`, { personId, role });
 /** The person's go-ahead for the first push of a freshly bound workspace. */
 export const confirmFirstSync = () => invoke<void>(`${PLUGIN}|confirm_first_sync`);
+/** Signs out, then removes NodeSpace Sync with the bundled script (asks for the administrator password). Call it only after the person confirmed. */
+export const uninstallSync = () => invoke<UninstallReport>(`${PLUGIN}|uninstall_sync`);
 /** Idempotent: starts the plugin's forwarder of the daemon's conflict notifications as `sync:conflict` events. */
 export const subscribeConflicts = () => invoke<void>(`${PLUGIN}|subscribe_conflicts`);
 

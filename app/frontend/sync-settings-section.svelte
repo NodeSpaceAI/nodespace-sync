@@ -1,10 +1,11 @@
 <!--
   The Sync settings section: the account card under a heading. The People section sits below it
-  (it renders for the owner and tenant admins only); the workspace-state screens are contributed separately.
+  (it renders for the owner and tenant admins only), then the uninstall command; the workspace-state screens are contributed separately.
 -->
 <script lang="ts">
   import AccountCard from './account-card.svelte';
   import PeopleSection from './people-section.svelte';
+  import UninstallSection from './uninstall-section.svelte';
 
   // A settings section is mounted with `{ navigate }` (core's SettingsSectionContribution
   // props). This section links nowhere, so it reads none of them; the declaration keeps its
@@ -19,4 +20,5 @@
   </p>
   <AccountCard />
   <PeopleSection />
+  <UninstallSection />
 </div>
