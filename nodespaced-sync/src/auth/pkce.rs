@@ -133,14 +133,49 @@ impl Pkce {
     }
 }
 
+/// Debug builds only: a fixed sign-in port, so a developer reaching this machine over
+/// `ssh -L <port>:127.0.0.1:<port>` can let their own browser's redirect to
+/// `http://127.0.0.1:<port>/cb` reach the daemon. Release builds do not read the variable.
+#[cfg(debug_assertions)]
+const LOOPBACK_PORT_ENV: &str = "NODESPACED_SYNC_LOOPBACK_PORT";
+
+/// The fixed port the environment asks for, if any. An empty value means "not set"; anything
+/// that is not a port from 1024 up is an error (never silently ignored: the person would
+/// otherwise sign in on a port the tunnel does not forward).
+#[cfg(debug_assertions)]
+fn fixed_port_from_env(raw: Option<&str>) -> Result<Option<u16>> {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.parse::<u16>() {
+        Ok(port) if port >= 1024 => Ok(Some(port)),
+        _ => bail!("{LOOPBACK_PORT_ENV} must be a port number from 1024 to 65535, got '{raw}'"),
+    }
+}
+
 /// Bind the callback listener: an ephemeral port on `127.0.0.1` only — never a
-/// fixed port (a fixed set cannot carry concurrent attempts and is guessable by
-/// a page probing for it), never a wildcard address (the callback carries a
-/// single-use code).
+/// wildcard address (the callback carries a single-use code). Release builds always
+/// use an ephemeral port (a fixed set cannot carry concurrent attempts and is guessable
+/// by a page probing for it); a debug build honours `NODESPACED_SYNC_LOOPBACK_PORT`.
 async fn bind_callback_listener() -> Result<(TcpListener, u16)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
+    #[cfg(debug_assertions)]
+    let fixed = fixed_port_from_env(std::env::var(LOOPBACK_PORT_ENV).ok().as_deref())?;
+    #[cfg(not(debug_assertions))]
+    let fixed = None;
+    bind_callback_listener_on(fixed).await
+}
+
+async fn bind_callback_listener_on(fixed: Option<u16>) -> Result<(TcpListener, u16)> {
+    let port = fixed.unwrap_or(0);
+    let listener = TcpListener::bind(("127.0.0.1", port))
         .await
-        .context("bind localhost callback listener")?;
+        .map_err(|e| match fixed {
+            Some(port) if e.kind() == std::io::ErrorKind::AddrInUse => anyhow!(
+                "the sign-in port {port} on 127.0.0.1 is already in use (another sign-in attempt, or another program); free it or pick another port"
+            ),
+            Some(port) => anyhow!("could not bind the sign-in port {port} on 127.0.0.1: {e}"),
+            None => anyhow::Error::new(e).context("bind localhost callback listener"),
+        })?;
     let port = listener.local_addr()?.port();
     Ok((listener, port))
 }
@@ -607,7 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn callback_listener_binds_loopback_on_an_ephemeral_port() {
-        let (listener, port) = bind_callback_listener().await.unwrap();
+        let (listener, port) = bind_callback_listener_on(None).await.unwrap();
         let addr = listener.local_addr().unwrap();
         assert!(addr.ip().is_loopback(), "bound to {addr}, not loopback");
         assert_eq!(addr.ip().to_string(), "127.0.0.1");
@@ -620,10 +655,45 @@ mod tests {
         let mut ports = std::collections::HashSet::new();
         let mut held = Vec::new();
         for _ in 0..8 {
-            let (l, p) = bind_callback_listener().await.unwrap();
+            let (l, p) = bind_callback_listener_on(None).await.unwrap();
             assert!(ports.insert(p));
             held.push(l);
         }
+    }
+
+    #[test]
+    fn the_fixed_port_setting_is_parsed_strictly() {
+        assert_eq!(fixed_port_from_env(None).unwrap(), None);
+        assert_eq!(fixed_port_from_env(Some("")).unwrap(), None);
+        assert_eq!(fixed_port_from_env(Some(" 47200 ")).unwrap(), Some(47200));
+        for bad in ["0", "80", "1023", "65536", "abc", "-1", "47200x"] {
+            let err = fixed_port_from_env(Some(bad)).expect_err(bad);
+            assert!(err.to_string().contains(LOOPBACK_PORT_ENV), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fixed_port_is_bound_on_loopback_and_a_taken_one_is_refused_clearly() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (l, bound) = bind_callback_listener_on(Some(port)).await.unwrap();
+        assert_eq!(bound, port);
+        assert_eq!(l.local_addr().unwrap().ip().to_string(), "127.0.0.1");
+        let err = bind_callback_listener_on(Some(port))
+            .await
+            .expect_err("taken");
+        let text = err.to_string();
+        assert!(
+            text.contains("is already in use (another sign-in attempt")
+                && text.contains(&port.to_string()),
+            "{text}"
+        );
+        drop(l);
+        assert!(
+            bind_callback_listener_on(Some(port)).await.is_ok(),
+            "free again once released"
+        );
     }
 
     #[tokio::test]
