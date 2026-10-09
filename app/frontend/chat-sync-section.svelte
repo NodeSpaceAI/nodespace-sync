@@ -1,0 +1,101 @@
+<!--
+  "Sync AI chats" (ADR-085 section 4): one setting per person per workspace, off by default.
+  While it is off, AI chats never leave this Mac. Turning it on shows how many chats will be
+  uploaded and asks for confirmation first; the flow is in chat-sync.ts. The daemon holds the
+  setting in the person's own row in the workspace. The section renders nothing when there is
+  no signed-in workspace to read it from.
+-->
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { Button, Card, CardContent, CardHeader } from '@nodespace/extension-api/ui';
+  import {
+    CHAT_SYNC_CANCEL,
+    CHAT_SYNC_CONFIRM,
+    CHAT_SYNC_OFF_NOTE,
+    CHAT_SYNC_RETRY,
+    CHAT_SYNC_TITLE,
+    CHAT_SYNC_TURN_OFF,
+    CHAT_SYNC_TURN_ON,
+    cancelTurnOn,
+    confirmTurnOn,
+    describeChatSync,
+    initialChatSyncState,
+    onChatSyncRead,
+    parseChatSync,
+    requestTurnOn,
+    turnOff,
+    uploadConfirmation,
+    type ChatSyncState
+  } from './chat-sync';
+  import { getChatSync, setChatSync } from './sync-api';
+
+  let state = $state<ChatSyncState>(initialChatSyncState);
+
+  async function read() {
+    let info = null;
+    try {
+      info = parseChatSync(await getChatSync());
+    } catch {
+      info = null;
+    }
+    state = onChatSyncRead(state, info);
+  }
+
+  onMount(read);
+
+  async function confirm() {
+    const current = state;
+    state = await confirmTurnOn(state, setChatSync, () => {
+      if (current.kind === 'confirming') state = { kind: 'saving', info: current.info };
+    });
+    // A refused confirmation may mean the number changed: read again so the person sees it.
+    if (state.kind === 'failed') await read();
+  }
+
+  // The number shown is the one the daemon will check: read it fresh when the person asks.
+  async function turnOn() {
+    await read();
+    state = requestTurnOn(state);
+  }
+
+  async function off() {
+    const current = state;
+    state = await turnOff(state, setChatSync, () => {
+      if (current.kind === 'ready' || current.kind === 'failed') state = { kind: 'saving', info: current.info };
+    });
+    // A refused or timed-out turn-off may still have been applied: read it again.
+    if (state.kind === 'failed') await read();
+  }
+</script>
+
+{#if state.kind !== 'hidden'}
+  <Card class="mb-4 gap-0 rounded-lg py-0" data-testid="chat-sync" data-state={state.kind} data-value={state.info.value}>
+    <CardHeader class="p-5 pb-2">
+      <h3 class="text-foreground m-0 text-[0.9375rem] font-semibold">{CHAT_SYNC_TITLE}</h3>
+    </CardHeader>
+    <CardContent class="p-5 pt-0">
+      <p class="text-foreground m-0 mb-3 text-sm leading-relaxed" data-testid="chat-sync-text">{describeChatSync(state.info)}</p>
+      {#if state.kind === 'confirming'}
+        <div role="group" aria-label={CHAT_SYNC_TITLE} data-testid="chat-sync-confirm">
+          <p class="text-foreground m-0 mb-3 text-sm leading-relaxed" data-testid="chat-sync-upload">{uploadConfirmation(state.info)}</p>
+          <div class="flex gap-2">
+            <Button size="sm" onclick={confirm}>{CHAT_SYNC_CONFIRM}</Button>
+            <Button variant="outline" size="sm" onclick={() => (state = cancelTurnOn(state))}>{CHAT_SYNC_CANCEL}</Button>
+          </div>
+        </div>
+      {:else}
+        {#if state.kind === 'failed'}
+          <p class="text-destructive m-0 mb-3 text-sm leading-relaxed" role="alert" data-testid="chat-sync-failed">{state.message}</p>
+        {/if}
+        {#if state.info.value === 'off'}
+          <Button variant="outline" size="sm" disabled={state.kind === 'saving'} onclick={turnOn}>{CHAT_SYNC_TURN_ON}</Button>
+        {:else if state.info.value === 'on'}
+          <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed">{CHAT_SYNC_OFF_NOTE}</p>
+          <Button variant="outline" size="sm" disabled={state.kind === 'saving'} onclick={off}>{CHAT_SYNC_TURN_OFF}</Button>
+        {:else}
+          <Button variant="outline" size="sm" disabled={state.kind === 'saving'} onclick={read}>{CHAT_SYNC_RETRY}</Button>
+        {/if}
+      {/if}
+    </CardContent>
+  </Card>
+{/if}

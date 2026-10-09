@@ -11,13 +11,15 @@
 //! `people.rs`), `list_workspaces` (the person's workspaces from discovery, with the one this
 //! device is bound to marked; see `workspaces.rs`), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
 //! workspace) and `uninstall_sync` (signs out, then runs the bundled uninstall script as administrator; see
-//! `uninstall.rs`) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
+//! `uninstall.rs`), `get_chat_sync` and `set_chat_sync` (the "Sync AI chats" setting; see
+//! `chat_sync.rs`) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
 //! `sync:conflict` events).
 //!
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
 //! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs
 //! when core rebuilds that channel.
 
+mod chat_sync;
 mod commands;
 mod link;
 mod people;
@@ -54,6 +56,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             people::remove_person,
             people::set_person_role,
             workspaces::list_workspaces,
+            chat_sync::get_chat_sync,
+            chat_sync::set_chat_sync,
             commands::confirm_first_sync,
             commands::subscribe_conflicts,
             uninstall::uninstall_sync,
@@ -61,6 +65,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .build()
 }
 
+#[cfg(test)]
+mod chat_sync_tests;
 #[cfg(test)]
 mod people_tests;
 #[cfg(test)]

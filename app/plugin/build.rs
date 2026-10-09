@@ -14,6 +14,8 @@ const COMMANDS: &[&str] = &[
     "remove_person",
     "set_person_role",
     "list_workspaces",
+    "get_chat_sync",
+    "set_chat_sync",
     "confirm_first_sync",
     "subscribe_conflicts",
     "uninstall_sync",
