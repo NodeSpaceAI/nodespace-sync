@@ -40,6 +40,8 @@ The rig needs no local patches against current main of the sync and cloud repos.
 
 - One rig per machine: ports 55300-55305 and `$E2E` are fixed. `up` fetches `@grpc/grpc-js` from the npm registry once; wrangler telemetry is disabled.
 - Step 5 only proves the confirmation gate for the nodes the database already holds at bind time; BLOCKED means a step timed out on a capability a named PR adds, so read the detail before trusting it.
-- `E2E_TENANT` and `DAEMON_RUST_LOG` override the workspace name and the daemon log filter.
+- `E2E_TENANT` (the full schema name, default `tenant_wsa`, as `/provision` takes it) and `DAEMON_RUST_LOG` override the workspace and the daemon log filter. `provision.sh <tenant_schema> <owner_uuid> [display_name]` applies the display name as the schema comment, like `/provision`'s `display_name`.
 
 - Step 1b runs the cloud repo's own `verify-tenant.ts` and `apply-tenant-migrations.ts --execute` against the scratch workspace (needs `bun` and the cloud checkout). The stub database grants default function privileges to `anon` only in schema `public`, like Supabase, otherwise the verify gate reports anon access.
+- Steps 6b, 10e and 17 prove the push policies end to end: core's seeded built-in items (and an edit of one) never reach the cloud, chat-family nodes of every kind (`ai-chat-native`, `ai-chat-pty`, messages, notes filed under a chat, and their deletes) leave no row, tombstone or edge, and the final sweep finds no chat-family or `_seed` row in the workspace. The database's own chat backstop refuses a chat row even when inserted directly.
+- Sync's own `sync-database-settings` schema node is a normal schema node and does travel; the rig expects exactly that one schema row.

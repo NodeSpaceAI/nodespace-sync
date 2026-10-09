@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 
 const [syncRepo, bin] = [process.argv[2], process.argv[3]];
 if (!syncRepo || !bin) { console.error("usage: bun scenario.ts <sync-repo-dir> <nodespaced-binary>"); process.exit(2); }
-const WS = process.env.E2E_TENANT ?? "wsa", SCHEMA = `tenant_${WS}`;
+const SCHEMA = process.env.E2E_TENANT ?? "tenant_wsa", WS_NAME = "E2E Workspace A"; // the full schema name, as /provision takes it
 const O = { id: "00000000-0000-4000-8000-0000000000a1", email: "o@example.test" };
 const M = { id: "00000000-0000-4000-8000-0000000000b1", email: "m@example.test" };
 const DEFAULT_COLLECTION = "c0000000-0000-0000-0000-000000000001";
@@ -36,7 +36,7 @@ await step("0", "rig is up (Postgres, PostgREST, fake Supabase, Worker)", "rig",
 });
 
 await step("1", "operator provisions workspace A with owner O", "rig", async () => {
-  await $`RESET=1 ${import.meta.dir}/provision.sh ${WS} ${O.id}`.quiet();
+  await $`RESET=1 ${import.meta.dir}/provision.sh ${SCHEMA} ${O.id} ${WS_NAME}`.quiet();
   const [r] = await q(`select count(*)::int n from ${SCHEMA}.provisioning_owner where supabase_uid = $1`, [O.id]);
   const [c] = await q(`select count(*)::int n from ${SCHEMA}.nodes where id = $1`, [DEFAULT_COLLECTION]);
   if (r.n !== 1) throw new Error("provisioning_owner not seeded");
@@ -103,6 +103,28 @@ await step("6a", "what the first-sync prompt counts", "sync", async () => {
   // the database held ONE user-created node at bind time: anything above that is system content
   const seedLike = n > 10; // a fresh home should show a handful (its person node and sync's own settings schema), not core's ~300 built-ins
   return `prompt said ${n} nodes; the database held 1 user-created node (made after the prompt) and ${local ? "CountNodes=" + JSON.stringify(local) : "no CountNodes"}; cloud grew ${cloudBefore} -> ${cloudAfter}; top cloud types ${JSON.stringify(types)}; prompt still counts core's built-in content: ${seedLike}`;
+});
+
+await step("6b", "built-in items never reach the cloud: none of core's seeded schemas/skills/plays is pushed, and an edit of one stays on the device", "sync", async () => {
+  const found: { id: string; type: string }[] = [];
+  for (const t of ["schema", "skill", "play"]) {
+    const r = await dO.client.call("node", "QueryNodesSimple", { nodeType: t, limit: 25 }).catch(() => null);
+    for (const n of r?.nodes ?? []) if (String(n.properties).includes("_seed")) found.push({ id: n.id, type: t });
+  }
+  if (!found.length) throw new Error("the daemon holds no seeded built-in items to test against");
+  const list = () => found.map((f) => `'${f.id}'`).join(","); // uuids from the daemon
+  const before = await q(`select id from ${SCHEMA}.nodes where id in (${list()})`);
+  if (before.length) throw new Error(`built-in items reached the cloud on first sync: ${JSON.stringify(before)}`);
+  const pick = found[0];
+  let edit = "edit refused locally";
+  try { await dO.client.call("node", "UpdateNode", { nodeId: pick.id, content: "built-in edited by the rig" }); edit = "edited"; } catch (e: any) { edit += ` (${String(e.message).slice(0, 80)})`; }
+  const ctl = await dO.client.call("node", "CreateNode", { nodeType: "text", content: "control beside the built-in edit" });
+  await until("control note in the cloud", async () => cloudNode(ctl.nodeId), 25000);
+  await sleep(6000);
+  const after = await q(`select id from ${SCHEMA}.nodes where id in (${list()})`);
+  const seeded = await q(`select id from ${SCHEMA}.nodes where properties::text like '%_seed%'`);
+  if (after.length || seeded.length) throw new Error(`a built-in item reached the cloud: by id=${JSON.stringify(after)} by _seed=${JSON.stringify(seeded)}`);
+  return `${found.length} seeded items checked (${[...new Set(found.map((f) => f.type))].join(",")}), none in the cloud before or after; ${pick.type} ${pick.id.slice(0, 8)} ${edit}; the control note reached the cloud`;
 });
 
 await step("7", "O adds member M with AddPerson (database add_person)", "sync", async () => {
@@ -172,6 +194,30 @@ await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an A
   const leaked = await q(`select id from ${SCHEMA}.nodes where content like '%private%chat%' or content like '%private message%'`);
   if (rows.length || edges.length || leaked.length) throw new Error(`a chat reached the cloud: nodes=${JSON.stringify(rows)} edges=${JSON.stringify(edges)} by content=${JSON.stringify(leaked)}`);
   return `chat ${chat.nodeId.slice(0, 8)}, its message and the note under it stayed on M's device; the control note ${control.nodeId.slice(0, 8)} reached the cloud`;
+});
+
+await step("10e", "chat family beyond the first chat: an ai-chat-pty chat with a note filed under it, an ai-chat-native chat with a message, then both chats deleted: nothing (no row, no tombstone, no edge) reaches the cloud", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const pty = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-pty", content: "pty chat of M", properties: JSON.stringify({ agent: "e2e" }) });
+  const under = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "private pty note filed under the chat", parentId: pty.nodeId });
+  const nat = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "second native chat of M", properties: JSON.stringify({ agent: "e2e" }) });
+  const msg = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-message", content: "a private second message", parentId: nat.nodeId });
+  const control = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "control note beside the chats" });
+  await until("control note in the cloud", async () => cloudNode(control.nodeId), 25000);
+  await sleep(6000);
+  await dM.client.call("node", "DeleteNode", { nodeId: under.nodeId }); // a delete of a chat child must not be sent either
+  await dM.client.call("node", "DeleteNode", { nodeId: msg.nodeId });
+  await dM.client.call("node", "DeleteNode", { nodeId: pty.nodeId });
+  await dM.client.call("node", "DeleteNode", { nodeId: nat.nodeId });
+  const control2 = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "control note after the chat deletes" });
+  await until("second control note in the cloud", async () => cloudNode(control2.nodeId), 25000);
+  await sleep(6000);
+  const idList = [pty.nodeId, under.nodeId, nat.nodeId, msg.nodeId].map((i) => `'${i}'`).join(","); // uuids from the daemon
+  const rows = await q(`select id, node_type, is_deleted from ${SCHEMA}.nodes where id in (${idList})`);
+  const edges = await q(`select in_node, out_node from ${SCHEMA}.relationships where in_node in (${idList}) or out_node in (${idList})`);
+  const fam = await q(`select id, node_type from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%'`);
+  if (rows.length || edges.length || fam.length) throw new Error(`chat data reached the cloud: nodes/tombstones=${JSON.stringify(rows)} edges=${JSON.stringify(edges)} chat-family rows=${JSON.stringify(fam)}`);
+  return `pty chat ${pty.nodeId.slice(0, 8)} + note, native chat ${nat.nodeId.slice(0, 8)} + message, and all four deletes never reached the cloud (no rows, tombstones or edges; no ai-chat* row anywhere); both control notes did`;
 });
 
 const shared = async (label: string) => { // a fresh open node made by O and pulled by M, so each conflict starts settled
@@ -298,6 +344,13 @@ await step("16b", "sync resumes by itself (suspended-state poll, every 5 minutes
   const fresh = await dO.client.call("node", "CreateNode", { nodeType: "text", content: "written after resume" });
   await until("fresh write", async () => cloudNode(fresh.nodeId), 30000);
   return `held write landed ${Math.round((Date.now() - reactivatedAt) / 1000)}s after reactivation; a fresh write lands too`;
+});
+await step("17", "after the whole run the cloud holds no chat-family row and no built-in (seeded) row", "cloud", async () => {
+  const fam = await q(`select id, node_type from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%'`);
+  const seeded = await q(`select id, node_type from ${SCHEMA}.nodes where properties::text like '%_seed%'`);
+  if (fam.length || seeded.length) throw new Error(`chat-family=${JSON.stringify(fam)} seeded=${JSON.stringify(seeded)}`);
+  const [n] = await q(`select count(*)::int n from ${SCHEMA}.nodes`);
+  return `0 chat-family rows, 0 seeded rows among ${n.n} cloud nodes`;
 });
 }
 
