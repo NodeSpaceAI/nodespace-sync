@@ -144,7 +144,7 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(t.run().status).toBe(0);
     const before = t.log().length;
     const again = t.run();
-    expect(again.status).toBe(0);
+    expect(again.status).toBe(3); // nothing of Sync is left: the distinct "nothing to remove" status
     expect(read(join(t.me, '.nodespace/database/nodespace.db'))).toBe('precious');
     // nothing of Sync is left to stop or forget the second time
     expect(t.log().slice(before).some((c) => c.includes('bootout') || c.includes('--forget'))).toBe(false);
@@ -153,12 +153,27 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
   test('removes the app only when it declares sync: over core nothing of the app, daemon or service is touched', () => {
     const t = setup({ root: true, app: 'community', receipt: false });
     const r = t.run();
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(3);
     expect(r.out).toContain('is not NodeSpace Sync');
+    expect(r.out).toContain('nothing was removed');
     expect(existsSync(join(t.root, 'Applications/NodeSpace.app'))).toBe(true);
     expect(existsSync(join(t.root, 'usr/local/bin/nodespaced'))).toBe(true);
     expect(existsSync(join(t.root, 'Library/LaunchAgents/app.nodespace.daemon.plist'))).toBe(true);
     expect(t.log().some((c) => c.includes('bootout'))).toBe(false);
+  });
+
+  test('with no Sync app and no receipt it says nothing was removed, exits 3 and does not claim the usual closing lines', () => {
+    const t = setup({ root: true, app: 'none', receipt: false });
+    const r = t.run();
+    expect(r.status).toBe(3);
+    expect(r.out).toContain('There is no NodeSpace Sync on this Mac, so nothing was removed.');
+    expect(r.out).not.toContain('go back to the free NodeSpace');
+  });
+
+  test('a run that removed something never exits 3 (with the receipt but no app, and with the app)', () => {
+    expect(setup({ root: true, app: 'none', receipt: true }).run().status).toBe(0);
+    expect(setup({ root: true }).run().status).toBe(0);
+    expect(setup({ root: false }).run().status).toBe(1); // Sync found but left: still 1
   });
 
   test('with the receipt but the app already gone, it still finishes the job (a partial run is retried)', () => {

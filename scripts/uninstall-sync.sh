@@ -27,6 +27,11 @@
 # receipt on the Mac there is nothing of Sync to remove, and the script only clears the
 # keychain items. Every step is idempotent, so running it again is safe.
 #
+# Exit status
+#   0  Sync was found and everything was removed
+#   1  Sync was found and some of it was left (no administrator rights)
+#   3  there was nothing of Sync to remove (NOTHING_TO_REMOVE_EXIT below; the app reads it)
+#
 # Test seam (tests set these; the app and a person do not): NS_TEST_ROOT prefixes every system
 # path, NS_TEST_BIN is searched first for the tools below, NS_TEST_USERS (one per line) lists the user
 # homes to treat as the Mac's users.
@@ -60,6 +65,7 @@ APP="${ROOT}/Applications/NodeSpace.app"
 SYSTEM_PLIST="${ROOT}/Library/LaunchAgents/app.nodespace.daemon.plist"
 SYSTEM_DAEMON="${ROOT}/usr/local/bin/nodespaced"
 CORE_DOWNLOAD="https://github.com/NodeSpaceAI/nodespace-core/releases/latest"
+NOTHING_TO_REMOVE_EXIT=3
 
 tool() { if [[ -n "${NS_TEST_BIN:-}" && -x "${NS_TEST_BIN}/$1" ]]; then echo "${NS_TEST_BIN}/$1"; else echo "$2"; fi; }
 LAUNCHCTL="$(tool launchctl /bin/launchctl)"
@@ -202,6 +208,10 @@ if [[ "${SYNC_PRESENT}" == 1 ]]; then
 fi
 
 say ""
+if [[ "${SYNC_PRESENT}" == 0 ]]; then
+    say "There is no NodeSpace Sync on this Mac, so nothing was removed."
+    exit "${NOTHING_TO_REMOVE_EXIT}"
+fi
 if [[ -n "${LEFT}" ]]; then
     warn "not removed without administrator rights: ${LEFT}. Run this script again with sudo."
 fi

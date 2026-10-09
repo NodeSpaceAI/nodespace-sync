@@ -8,6 +8,7 @@
   import { Button, Card, CardContent, CardHeader } from '@nodespace/extension-api/ui';
   import {
     UNINSTALL_CANCELLED_TEXT,
+    UNINSTALL_NOTHING_TEXT,
     UNINSTALL_CANCEL_BUTTON,
     UNINSTALL_CONFIRM_BUTTON,
     UNINSTALL_CONFIRM_TITLE,
@@ -66,6 +67,8 @@
         <p class="text-foreground m-0 mb-3 text-sm leading-relaxed" role="status" data-testid="uninstall-done">{UNINSTALL_DONE_TEXT}</p>
       {:else if state.kind === 'cancelled'}
         <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed" role="status" data-testid="uninstall-cancelled">{UNINSTALL_CANCELLED_TEXT}</p>
+      {:else if state.kind === 'nothing'}
+        <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed" role="status" data-testid="uninstall-nothing">{UNINSTALL_NOTHING_TEXT}</p>
       {:else if state.kind === 'failed'}
         <p class="text-destructive m-0 mb-3 text-sm leading-relaxed" role="alert" data-testid="uninstall-failed">{state.message}</p>
       {/if}

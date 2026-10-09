@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   UNINSTALL_DATABASE_NOTE,
   UNINSTALL_KEEPS,
+  UNINSTALL_NOTHING_TEXT,
   UNINSTALL_LABEL,
   UNINSTALL_REMOVES,
   confirmUninstall,
@@ -75,6 +76,11 @@ describe('the uninstall flow', () => {
 
   it('a declined password prompt is not a failure', () => {
     expect(stateOfReport(report('cancelled'))).toEqual({ kind: 'cancelled' });
+  });
+
+  it('a run that found nothing to remove is neither removed nor a failure', () => {
+    expect(stateOfReport(report('nothing_to_remove', UNINSTALL_NOTHING_TEXT))).toEqual({ kind: 'nothing' });
+    expect(UNINSTALL_NOTHING_TEXT).toContain('nothing was removed');
   });
 
   it('a failed run shows what the script said', () => {

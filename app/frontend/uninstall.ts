@@ -28,9 +28,12 @@ export const UNINSTALL_DONE_TEXT =
 export const UNINSTALL_CANCELLED_TEXT =
   'The administrator password was not entered, so nothing was removed. You were signed out; sign in again from this page.';
 
+export const UNINSTALL_NOTHING_TEXT =
+  'There is no NodeSpace Sync on this Mac, so nothing was removed.';
+
 /** The plugin's `uninstall_sync` reply (`UninstallReport` in app/plugin/src/uninstall.rs). */
 export type UninstallReport = {
-  outcome: 'removed' | 'cancelled' | 'failed';
+  outcome: 'removed' | 'cancelled' | 'nothing_to_remove' | 'failed';
   signed_out: boolean;
   sign_out_error: string | null;
   detail: string;
@@ -42,6 +45,7 @@ export type UninstallState =
   | { kind: 'running' }
   | { kind: 'removed' }
   | { kind: 'cancelled' }
+  | { kind: 'nothing' }
   | { kind: 'failed'; message: string };
 
 export const initialUninstallState: UninstallState = { kind: 'idle' };
@@ -60,6 +64,7 @@ export function declineUninstall(state: UninstallState): UninstallState {
 export function stateOfReport(report: UninstallReport): UninstallState {
   if (report.outcome === 'removed') return { kind: 'removed' };
   if (report.outcome === 'cancelled') return { kind: 'cancelled' };
+  if (report.outcome === 'nothing_to_remove') return { kind: 'nothing' };
   return {
     kind: 'failed',
     message: report.detail || 'The uninstall did not complete. It may be partly done.'
