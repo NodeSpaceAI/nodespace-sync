@@ -13,6 +13,7 @@ import listWorkspacesFixture from '../../app/frontend/fixtures/list-workspaces.j
 
 declare const __REGISTERED__: string[];
 declare const __STATES__: Record<string, number>;
+declare const __REASONS__: Record<string, number>;
 declare const __EVENTS__: { status: string; conflict: string };
 
 /** The argument keys each command takes (the plugin's `person_id` arrives as `personId`). */
@@ -24,7 +25,7 @@ type Args = Record<string, unknown> | undefined;
 type Handler = (args: Args) => unknown | Promise<unknown>;
 type Listener = (event: { payload: unknown }) => void;
 
-export const SIGNED_OUT: SyncStatus = { state: __STATES__.AUTH_REQUIRED, state_name: 'AUTH_REQUIRED', detail: '', user_email: '' };
+export const SIGNED_OUT: SyncStatus = { state: __STATES__.AUTH_REQUIRED, state_name: 'AUTH_REQUIRED', detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: '' };
 
 const listeners = new Map<string, Set<Listener>>();
 const calls: { command: string; args: Args }[] = [];
@@ -47,7 +48,10 @@ export function emit(event: string, payload: unknown) {
 function setStatus(next: Partial<SyncStatus>) {
   const name = next.state_name ?? status.state_name;
   if (!(name in __STATES__)) throw new Error(`${name} is not a daemon state`);
-  status = { ...status, ...next, state_name: name, state: __STATES__[name] };
+  // A report carries the reason it names and none otherwise: a reason never lingers into the next report.
+  const reasonName = next.reason_name ?? 'REASON_UNSPECIFIED';
+  if (!(reasonName in __REASONS__)) throw new Error(`${reasonName} is not a daemon reason`);
+  status = { ...status, ...next, state_name: name, state: __STATES__[name], reason_name: reasonName, reason: __REASONS__[reasonName] };
   emit(__EVENTS__.status, status);
 }
 

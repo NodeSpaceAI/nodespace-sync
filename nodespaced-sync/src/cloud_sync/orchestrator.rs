@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::auth::{AuthState, RefreshOutcome, TokenEntry};
+use crate::pb::sync_status_event::Reason as PbReason;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::SyncStatusEvent;
 
@@ -239,11 +240,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     ) {
                         warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
                     }
-                    let _ = status_tx.send(SyncStatusEvent {
-                        state: PbState::AuthRequired as i32,
-                        detail: "refresh failed — awaiting re-sign-in".into(),
-                        ..Default::default()
-                    });
+                    let _ = status_tx.send(session_expired_event());
                     wait_or_cancel(&cancel, backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_CAP);
                     continue;
@@ -277,12 +274,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 Gate::Removed => TerminalState::Removed,
                 _ => TerminalState::Suspended,
             };
-            let (state, detail) = terminal_pill(terminal);
+            let (state, detail, reason) = terminal_pill(terminal);
             let user_email = jwt_email(&token.access_token).unwrap_or_default();
             let _ = handles.user_email_tx.send(user_email.clone());
             let _ = status_tx.send(SyncStatusEvent {
                 state: state as i32,
                 detail,
+                reason: reason as i32,
                 user_email,
                 ..Default::default()
             });
@@ -1038,12 +1036,31 @@ where
     }
 }
 
+/// The status after the saved sign-in was rejected: the app offers "Sign in again".
+/// The text is for display; the app acts on the reason.
+fn session_expired_event() -> SyncStatusEvent {
+    SyncStatusEvent {
+        state: PbState::AuthRequired as i32,
+        detail: "refresh failed — awaiting re-sign-in".into(),
+        reason: PbReason::SessionExpired as i32,
+        ..Default::default()
+    }
+}
+
 /// The pill state and copy for a state that stops the session. The app pairs the
 /// removed state with its "Sign out and unbind" action.
-fn terminal_pill(state: TerminalState) -> (PbState, String) {
+fn terminal_pill(state: TerminalState) -> (PbState, String, PbReason) {
     match state {
-        TerminalState::Removed => (PbState::Evicted, REMOVED_MESSAGE.to_string()),
-        TerminalState::Suspended => (PbState::SubscriptionExpired, SUSPENDED_MESSAGE.to_string()),
+        TerminalState::Removed => (
+            PbState::Evicted,
+            REMOVED_MESSAGE.to_string(),
+            PbReason::Removed,
+        ),
+        TerminalState::Suspended => (
+            PbState::SubscriptionExpired,
+            SUSPENDED_MESSAGE.to_string(),
+            PbReason::Suspended,
+        ),
     }
 }
 
@@ -2515,14 +2532,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_refresh_carries_the_session_expired_reason() {
+        let ev = session_expired_event();
+        assert_eq!(ev.state, PbState::AuthRequired as i32);
+        assert_eq!(ev.reason, PbReason::SessionExpired as i32);
+    }
+
+    #[test]
     fn terminal_pill_maps_state_to_the_documented_copy() {
         // Removal → EVICTED with the removed copy (the app adds "Sign out and unbind").
-        let (state, detail) = terminal_pill(TerminalState::Removed);
+        let (state, detail, reason) = terminal_pill(TerminalState::Removed);
         assert_eq!(state, PbState::Evicted);
+        assert_eq!(reason, PbReason::Removed);
         assert_eq!(detail, "You have been removed from this workspace.");
         // Suspension → the state the app shows as the suspended message.
-        let (state, detail) = terminal_pill(TerminalState::Suspended);
+        let (state, detail, reason) = terminal_pill(TerminalState::Suspended);
         assert_eq!(state, PbState::SubscriptionExpired);
+        assert_eq!(reason, PbReason::Suspended);
         assert_eq!(
             detail,
             "Sync is suspended. Please contact your admin or owner."

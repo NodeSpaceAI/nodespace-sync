@@ -224,7 +224,8 @@ message SyncStatusEvent {
     AWAITING_FIRST_SYNC_CONFIRMATION = 10;
   }
   State state = 1;
-  // Free-form context, e.g. error message or current LIVE SELECT cursor.
+  // Free-form context, e.g. error message or current LIVE SELECT cursor. It is
+  // text for display only: the app never branches on it, it reads `reason`.
   string detail = 2;
   // Email of the signed-in user, decoded from the session JWT. Empty when
   // signed out / not yet authenticated. Lets the UI show a "signed in as
@@ -233,6 +234,26 @@ message SyncStatusEvent {
   string user_email = 3;
   // Set only with AWAITING_FIRST_SYNC_CONFIRMATION.
   FirstSyncPrompt first_sync = 4;
+
+  // Why the state is what it is, for the states whose cause the app has to tell
+  // apart. The wording of `detail` may change; this value is what the app acts on.
+  // REASON_UNSPECIFIED for every other report.
+  enum Reason {
+    REASON_UNSPECIFIED  = 0;
+    // With EVICTED: the person was removed from the workspace.
+    REMOVED             = 1;
+    // With SUBSCRIPTION_EXPIRED: the workspace is suspended.
+    SUSPENDED           = 2;
+    // With AUTH_REQUIRED: the saved sign-in was rejected; sign in again.
+    SESSION_EXPIRED     = 3;
+    // With ERROR: the browser sign-in did not finish (closed browser, timeout, network).
+    SIGN_IN_FAILED      = 4;
+    // With ERROR: the bind_identity outcomes that refuse the bind.
+    BIND_UID_CONFLICT   = 5;
+    BIND_PERSON_CONFLICT = 6;
+    BIND_REFUSED        = 7;
+  }
+  Reason reason = 5;
 }
 
 message WatchConflictsRequest {}

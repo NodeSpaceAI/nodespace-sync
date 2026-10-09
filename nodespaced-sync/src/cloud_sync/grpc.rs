@@ -34,6 +34,7 @@ use tracing::{debug, error, info, warn};
 use crate::auth::{refresh_if_due, Pkce, RefreshConfig, RefreshOutcome, TokenEntry};
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
+use crate::pb::sync_status_event::Reason as PbReason;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
@@ -1058,6 +1059,17 @@ impl CloudSyncSvc {
     }
 }
 
+/// The status for a browser sign-in that did not finish (closed browser, timeout,
+/// network). The text is for display; the app acts on the reason.
+fn pkce_failed_event(e: &anyhow::Error) -> SyncStatusEvent {
+    SyncStatusEvent {
+        state: PbState::Error as i32,
+        detail: format!("PKCE failed: {e}"),
+        reason: PbReason::SignInFailed as i32,
+        ..Default::default()
+    }
+}
+
 /// One browser sign-in attempt, resolved up front by
 /// [`CloudSyncSvc::begin_signin`] and run in the background.
 ///
@@ -1120,11 +1132,7 @@ impl SigninTask {
                 }
                 Err(e) => {
                     error!(error = %e, "PKCE failed");
-                    let _ = self.status_tx.send(SyncStatusEvent {
-                        state: PbState::Error as i32,
-                        detail: format!("PKCE failed: {e}"),
-                        ..Default::default()
-                    });
+                    let _ = self.status_tx.send(pkce_failed_event(&e));
                 }
             },
             _ => info!(attempt = %self.attempt_id, "sign-in cancelled; nothing was changed"),
@@ -1159,10 +1167,13 @@ impl SigninTask {
         // The browser wait can last minutes; everything below acts on the state as
         // it is NOW, under the same lock `activate` and `SignOut` hold.
         let _transition = self.transition_lock.lock().await;
-        let refuse = |status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>, msg: String| {
+        let refuse = |status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>,
+                      msg: String,
+                      reason: PbReason| {
             let _ = status_tx.send(SyncStatusEvent {
                 state: PbState::Error as i32,
                 detail: msg.clone(),
+                reason: reason as i32,
                 ..Default::default()
             });
             anyhow!(msg)
@@ -1179,6 +1190,7 @@ impl SigninTask {
                 "The active database changed while the browser sign-in was open. \
                  Nothing was changed; sign in again."
                     .into(),
+                PbReason::Unspecified,
             ));
         }
         // Re-read the binding from the database itself, never from a snapshot.
@@ -1202,6 +1214,7 @@ impl SigninTask {
                 return Err(refuse(
                     &self.status_tx,
                     format!("Could not open the database: {e:#}"),
+                    PbReason::Unspecified,
                 ))
             }
         };
@@ -1218,6 +1231,7 @@ impl SigninTask {
                     "This database is bound to workspace {cur_schema}, but the sign-in chose \
                      workspace {workspace}. Nothing was changed."
                 ),
+                PbReason::Unspecified,
             ));
         }
 
@@ -1233,15 +1247,20 @@ impl SigninTask {
         };
         match bind_workspace(&ctx, &outcome.jwt, &workspace, None).await {
             Ok(BindResult::Bound(_)) => {}
-            Ok(BindResult::Failed { text, .. }) => {
+            Ok(BindResult::Failed { outcome, text }) => {
                 self.stop_session_after_failed_bind().await;
-                return Err(refuse(&self.status_tx, text.to_string()));
+                return Err(refuse(
+                    &self.status_tx,
+                    text.to_string(),
+                    outcome.status_reason(),
+                ));
             }
             Err(e) => {
                 self.stop_session_after_failed_bind().await;
                 return Err(refuse(
                     &self.status_tx,
                     format!("Could not bind workspace {workspace}: {e:#}"),
+                    PbReason::Unspecified,
                 ));
             }
         }
@@ -5296,18 +5315,21 @@ mod tests {
 
     #[tokio::test]
     async fn failing_outcomes_unbind_push_nothing_and_show_the_exact_text() {
-        for (body, text) in [
+        for (body, text, expected_reason) in [
             (
                 r#"{"outcome":"uid_conflict","reason":"internal detail one"}"#,
                 "This account is already linked to another person in this workspace.",
+                PbReason::BindUidConflict,
             ),
             (
                 r#"{"outcome":"person_conflict","reason":"internal detail two"}"#,
                 "This person is already linked to another account.",
+                PbReason::BindPersonConflict,
             ),
             (
                 r#"{"outcome":"refused","reason":"internal detail three"}"#,
                 "This account cannot join this workspace. Contact your admin or owner.",
+                PbReason::BindRefused,
             ),
         ] {
             let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
@@ -5321,9 +5343,38 @@ mod tests {
             let ev = svc.status_rx.borrow().clone();
             assert_eq!(ev.state, PbState::Error as i32, "{body}");
             assert_eq!(ev.detail, text, "the database's own reason is never shown");
+            assert_eq!(
+                ev.reason, expected_reason as i32,
+                "the app acts on the typed reason, not the text: {body}"
+            );
             assert_eq!(pg.rpc_calls("bind_identity").len(), 1, "{body}");
             assert_nothing_bound(&svc, &pg, "tenant_acme").await;
         }
+    }
+
+    #[test]
+    fn a_sign_in_that_did_not_finish_carries_its_typed_reason() {
+        let ev = pkce_failed_event(&anyhow!("PKCE callback timed out"));
+        assert_eq!(ev.state, PbState::Error as i32);
+        assert_eq!(ev.reason, PbReason::SignInFailed as i32);
+        assert!(
+            ev.detail.starts_with("PKCE failed"),
+            "the text stays for display"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_refusals_of_a_sign_in_carry_no_reason() {
+        // A database bound to another workspace: an error the app shows as text only.
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta")
+            .await
+            .expect_err("a second workspace is refused");
+        let ev = svc.status_rx.borrow().clone();
+        assert_eq!(ev.state, PbState::Error as i32);
+        assert_eq!(ev.reason, PbReason::Unspecified as i32);
     }
 
     #[tokio::test]

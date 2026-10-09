@@ -30,7 +30,7 @@ import {
   type ConflictEvent
 } from './workspace-state';
 
-const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', user_email: 'me@example.com', ...extra });
+const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: 'me@example.com', ...extra });
 const awaiting = (name = 'Acme', count = 42) => status('AWAITING_FIRST_SYNC_CONFIRMATION', { first_sync: { workspace_name: name, node_count: count } });
 
 describe('the first-sync prompt of a status', () => {
@@ -125,19 +125,19 @@ describe('the first-sync dialog state', () => {
 
 describe('the removed and suspended notices', () => {
   it('removed uses the daemon text, or the docs text when it sent none', () => {
-    expect(noticeOf(status('EVICTED', { detail: 'custom removed text' }))).toMatchObject({ kind: 'removed', message: 'custom removed text' });
-    expect(noticeOf(status('EVICTED'))).toMatchObject({ kind: 'removed', message: 'You have been removed from this workspace.' });
+    expect(noticeOf(status('EVICTED', { reason_name: 'REMOVED', detail: 'custom removed text' }))).toMatchObject({ kind: 'removed', message: 'custom removed text' });
+    expect(noticeOf(status('EVICTED', { reason_name: 'REMOVED' }))).toMatchObject({ kind: 'removed', message: 'You have been removed from this workspace.' });
     expect(REMOVED_MESSAGE).toBe('You have been removed from this workspace.');
   });
 
   it('suspended uses the daemon text, or the docs text when it sent none', () => {
-    expect(noticeOf(status('SUBSCRIPTION_EXPIRED', { detail: SUSPENDED_MESSAGE }))).toMatchObject({ kind: 'suspended', message: 'Sync is suspended. Please contact your admin or owner.' });
-    expect(noticeOf(status('SUBSCRIPTION_EXPIRED'))).toMatchObject({ kind: 'suspended', message: SUSPENDED_MESSAGE });
+    expect(noticeOf(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED', detail: SUSPENDED_MESSAGE }))).toMatchObject({ kind: 'suspended', message: 'Sync is suspended. Please contact your admin or owner.' });
+    expect(noticeOf(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED' }))).toMatchObject({ kind: 'suspended', message: SUSPENDED_MESSAGE });
   });
 
   it('says the local database keeps working while suspended', () => {
-    expect(noticeOf(status('SUBSCRIPTION_EXPIRED'))?.note).toContain('Your local database keeps working.');
-    expect(noticeOf(status('SUBSCRIPTION_EXPIRED'))?.note).toContain('resumes by itself');
+    expect(noticeOf(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED' }))?.note).toContain('Your local database keeps working.');
+    expect(noticeOf(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED' }))?.note).toContain('resumes by itself');
   });
 
   it('clears when the status returns to active, and shows for no other state', () => {

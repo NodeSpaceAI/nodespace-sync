@@ -31,7 +31,11 @@ export function pluginSurface() {
   const states: Record<string, number> = {};
   for (const m of block.matchAll(/^\s*([A-Z_]+)\s*=\s*(\d+);/gm)) states[m[1]] = Number(m[2]);
   if (!states.AUTH_REQUIRED) throw new Error('could not read the daemon states from the proto');
-  return { commands, states, events: { status: event('STATUS_EVENT'), conflict: event('CONFLICT_EVENT') } };
+  const reasonBlock = proto.split('enum Reason {')[1]?.split('}')[0] ?? '';
+  const reasons: Record<string, number> = {};
+  for (const m of reasonBlock.matchAll(/^\s*([A-Z_]+)\s*=\s*(\d+);/gm)) reasons[m[1]] = Number(m[2]);
+  if (reasons.REASON_UNSPECIFIED !== 0) throw new Error('could not read the daemon reasons from the proto');
+  return { commands, states, reasons, events: { status: event('STATUS_EVENT'), conflict: event('CONFLICT_EVENT') } };
 }
 
 /**
@@ -81,7 +85,7 @@ export async function buildHarness(outDir: string): Promise<void> {
     plugins: [
       svelte({ configFile: false, preprocess: vitePreprocess() })
     ],
-    define: { __REGISTERED__: JSON.stringify(surface.commands), __EVENTS__: JSON.stringify(surface.events), __STATES__: JSON.stringify(surface.states) },
+    define: { __REGISTERED__: JSON.stringify(surface.commands), __EVENTS__: JSON.stringify(surface.events), __STATES__: JSON.stringify(surface.states), __REASONS__: JSON.stringify(surface.reasons) },
     resolve: {
       alias: [
         ...svelteAliases(app),
