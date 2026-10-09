@@ -23,6 +23,13 @@ service CloudSyncService {
   // other. Auth state is observed via WatchSyncStatus.
   rpc InitiateOAuth (InitiateOAuthRequest) returns (InitiateOAuthResponse);
 
+  // Cancel the browser sign-in in progress: closes the loopback listener, ends the
+  // pending task and puts the status stream back to what it was before the attempt
+  // began. A sign-in that is already binding the workspace is not interrupted (the
+  // call then reports that nothing was in progress). Idempotent: with no sign-in in
+  // progress it changes nothing and sends no status event.
+  rpc CancelSignIn (CancelSignInRequest) returns (CancelSignInResponse);
+
   // One-shot bulk-stamp migration of pre-existing local nodes into
   // a Sync collection. Progress events stream until done or error.
   rpc InitiateMigration (MigrationRequest) returns (stream MigrationProgressEvent);
@@ -162,6 +169,13 @@ message InitiateOAuthResponse {
   // Opaque ID for correlating this auth attempt with WatchSyncStatus
   // events if/when we surface per-attempt state.
   string attempt_id = 1;
+}
+
+message CancelSignInRequest {}
+
+message CancelSignInResponse {
+  // Whether a sign-in was in progress and was cancelled.
+  bool was_in_progress = 1;
 }
 
 message MigrationRequest {

@@ -48,6 +48,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::current_status,
             commands::subscribe_status,
             commands::sign_in,
+            commands::cancel_sign_in,
             commands::sign_out,
             commands::sign_out_and_unbind,
             people::list_people,

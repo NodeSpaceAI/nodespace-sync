@@ -93,6 +93,33 @@ describe('the Sync account card', () => {
     await screen.findByTestId('account-signed-out');
   });
 
+  it('Cancel asks the daemon to cancel the sign-in, and only Cancel does', async () => {
+    plugin(status('AUTH_REQUIRED', { detail: 'signed out' }));
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    await screen.findByTestId('account-signing-in');
+    expect(calls('cancel_sign_in')).toHaveLength(0);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    await screen.findByTestId('account-signed-out');
+    expect(calls('cancel_sign_in')).toEqual([[`${P}cancel_sign_in`]]);
+  });
+
+  it('a Cancel the daemon refuses is reported while the card stops waiting', async () => {
+    plugin(status('AUTH_REQUIRED'), {
+      [`${P}cancel_sign_in`]: () => {
+        throw 'CancelSignIn failed: the daemon is not running.';
+      }
+    });
+    render(AccountCard);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+    await fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+
+    await screen.findByTestId('account-signed-out');
+    expect((await screen.findByTestId('account-action-error')).textContent).toContain('the daemon is not running');
+  });
+
   it('Cancel works while the daemon reports the browser sign-in too', async () => {
     plugin(status('AUTH_REQUIRED'));
     render(AccountCard);

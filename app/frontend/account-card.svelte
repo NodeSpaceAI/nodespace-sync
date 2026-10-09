@@ -30,6 +30,7 @@
   } from './account';
   import {
     currentStatus,
+    cancelSignIn,
     failureText,
     listWorkspaces,
     onStatus,
@@ -121,8 +122,13 @@
     }
   }
 
-  function stopWaiting() {
+  async function stopWaiting() {
     account = onSignInEnded(account, null);
+    try {
+      await cancelSignIn();
+    } catch (error) {
+      actionError = failureText(error);
+    }
   }
 
   async function run(action: () => Promise<void>) {
@@ -188,6 +194,9 @@
         {SIGN_IN_EXPLANATION}
       </p>
       <div class="mt-3"><Button size="sm" onclick={startSignIn}>Sign in</Button></div>
+      {#if actionError}
+        <p class="text-destructive m-0 mt-2 text-sm" role="alert" data-testid="account-action-error">{actionError}</p>
+      {/if}
     {:else if view.kind === 'signing-in'}
       <p class="text-foreground m-0 text-sm font-medium" role="status" data-testid="account-signing-in">
         Waiting for you to sign in in your browser…
@@ -197,9 +206,7 @@
       </p>
       <div class="mt-3 flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onclick={stopWaiting}>Cancel</Button>
-        <span class="text-muted-foreground text-xs">
-          Cancel stops waiting here; a sign-in you finish later still signs you in.
-        </span>
+        <span class="text-muted-foreground text-xs">Cancel ends this sign-in; nothing is changed.</span>
       </div>
     {:else if view.kind === 'sign-in-failed'}
       <p class="text-destructive m-0 text-sm font-medium" role="alert" data-testid="account-sign-in-failed">

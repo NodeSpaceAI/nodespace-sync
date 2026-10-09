@@ -37,16 +37,17 @@ use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
-    BindTenantRequest, BindTenantResponse, ChatSyncInfo, ConfirmFirstSyncRequest,
-    ConfirmFirstSyncResponse, ConflictNotification, GetChatSyncRequest, GetIdentityRequest,
-    GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest,
-    LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse, ListPeopleRequest,
-    ListPeopleResponse, ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
-    ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
-    PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
-    RemovePersonResponse, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
-    SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
-    TriggerSyncResponse, WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
+    BindTenantRequest, BindTenantResponse, CancelSignInRequest, CancelSignInResponse, ChatSyncInfo,
+    ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification, GetChatSyncRequest,
+    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse,
+    LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse,
+    ListPeopleRequest, ListPeopleResponse, ListTenantMembersRequest, ListTenantMembersResponse,
+    ListWorkspacesRequest, ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent,
+    MigrationRequest, PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest,
+    RemovePersonRequest, RemovePersonResponse, SetChatSyncRequest, SetMemberRequest,
+    SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember,
+    TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest, WatchSyncStatusRequest,
+    WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -227,9 +228,22 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         // Resolved synchronously (before opening a browser) so an unavailable
         // configuration or a stale target fails fast as an RPC error instead of
         // only surfacing later via the status stream.
-        let task = self.begin_signin().await?;
-        tokio::spawn(task.run(req.user_hint));
+        self.start_signin(
+            attempt_id.clone(),
+            req.user_hint,
+            crate::auth::pkce::open_system_browser,
+        )
+        .await?;
         Ok(Response::new(InitiateOAuthResponse { attempt_id }))
+    }
+
+    async fn cancel_sign_in(
+        &self,
+        _req: Request<CancelSignInRequest>,
+    ) -> Result<Response<CancelSignInResponse>, Status> {
+        let was_in_progress = self.signin.cancel(&self.status_tx).await;
+        info!(was_in_progress, "CancelSignIn");
+        Ok(Response::new(CancelSignInResponse { was_in_progress }))
     }
 
     type InitiateMigrationStream = std::pin::Pin<
@@ -1067,35 +1081,53 @@ pub(crate) struct SigninTask {
     /// Where a freshly bound database waits for the person's first-sync
     /// confirmation instead of starting to sync.
     first_sync: FirstSyncGate,
+    /// The slot `CancelSignIn` takes this attempt out of, and this attempt's id in it.
+    signin: super::signin_cancel::SigninSlot,
+    attempt_id: String,
+    /// Fired by `CancelSignIn` (or a newer attempt): ends the browser step and
+    /// drops the loopback listener.
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 impl SigninTask {
-    /// Drive the whole attempt: browser, code exchange, bind, sync.
-    async fn run(self, user_hint: String) {
-        let _ = self.status_tx.send(SyncStatusEvent {
-            state: PbState::Authenticating as i32,
-            detail: "opening the browser to sign in".into(),
-            ..Default::default()
-        });
+    /// Drive the whole attempt: browser, code exchange, bind, sync. `open` shows
+    /// the sign-in page (the system browser, or a test's stand-in).
+    ///
+    /// The browser step can be cancelled; the bind after it cannot. The attempt
+    /// takes itself out of the slot when the browser step ends, and an attempt
+    /// that finds it was cancelled meanwhile drops whatever the step produced.
+    async fn run<F>(self, user_hint: String, open: F)
+    where
+        F: FnOnce(&str) -> anyhow::Result<()>,
+    {
         let pkce = Pkce {
             worker_url: self.worker_url.clone(),
             user_hint,
             timeout: Duration::from_secs(300),
         };
-        match pkce.run().await {
-            Ok(outcome) => {
-                if let Err(e) = self.complete(outcome).await {
-                    error!(error = %e, "sign-in could not be completed");
+        let browser = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => None,
+            result = pkce.run_with(open) => Some(result),
+        };
+        let live = self.signin.finish(&self.attempt_id).await;
+        match browser {
+            Some(result) if live => match result {
+                Ok(outcome) => {
+                    if let Err(e) = self.complete(outcome).await {
+                        error!(error = %e, "sign-in could not be completed");
+                    }
                 }
-            }
-            Err(e) => {
-                error!(error = %e, "PKCE failed");
-                let _ = self.status_tx.send(SyncStatusEvent {
-                    state: PbState::Error as i32,
-                    detail: format!("PKCE failed: {e}"),
-                    ..Default::default()
-                });
-            }
+                Err(e) => {
+                    error!(error = %e, "PKCE failed");
+                    let _ = self.status_tx.send(SyncStatusEvent {
+                        state: PbState::Error as i32,
+                        detail: format!("PKCE failed: {e}"),
+                        ..Default::default()
+                    });
+                }
+            },
+            _ => info!(attempt = %self.attempt_id, "sign-in cancelled; nothing was changed"),
         }
     }
 
@@ -1291,7 +1323,28 @@ impl CloudSyncSvc {
             active: self.active.clone(),
             default_db_id: self.default_db_id.clone(),
             first_sync: self.first_sync.clone(),
+            signin: self.signin.clone(),
+            attempt_id: String::new(),
+            cancel: tokio_util::sync::CancellationToken::new(),
         })
+    }
+
+    /// Resolve a sign-in, record it as the one in progress (a newer attempt
+    /// replaces an older one) and run it in the background.
+    pub(crate) async fn start_signin<F>(
+        &self,
+        attempt_id: String,
+        user_hint: String,
+        open: F,
+    ) -> Result<(), Status>
+    where
+        F: FnOnce(&str) -> anyhow::Result<()> + Send + 'static,
+    {
+        let mut task = self.begin_signin().await?;
+        task.cancel = self.signin.register(&attempt_id, &self.status_tx).await;
+        task.attempt_id = attempt_id;
+        tokio::spawn(task.run(user_hint, open));
+        Ok(())
     }
 }
 
@@ -1788,6 +1841,7 @@ mod tests {
         rpcs.sort();
         let mut expected = vec![
             "InitiateOAuth",
+            "CancelSignIn",
             "InitiateMigration",
             "WatchSyncStatus",
             "WatchConflicts",
@@ -4543,6 +4597,222 @@ mod tests {
         })
         .await?;
         task.complete(outcome).await
+    }
+
+    // ── cancelling a sign-in in progress ────────────────────────────
+
+    /// Start a sign-in whose "browser" only reports the callback port, so the
+    /// attempt waits on its loopback listener. Returns the port.
+    async fn start_waiting_signin(svc: &CloudSyncSvc, attempt: &str) -> u16 {
+        use crate::auth::fake_worker::parse_authorize;
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        svc.start_signin(attempt.to_string(), String::new(), move |url| {
+            let _ = tx.send(parse_authorize(url).redirect_uri);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let redirect = rx.await.expect("the attempt opened its sign-in page");
+        redirect
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|r| r.strip_suffix("/cb"))
+            .and_then(|p| p.parse().ok())
+            .expect("loopback redirect uri")
+    }
+
+    async fn port_open(port: u16) -> bool {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+    }
+
+    /// The listener is gone shortly after a cancel (the task drops it on its own thread).
+    async fn port_closes(port: u16) -> bool {
+        for _ in 0..100 {
+            if !port_open(port).await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    async fn cancel(svc: &CloudSyncSvc) -> bool {
+        svc.cancel_sign_in(Request::new(CancelSignInRequest {}))
+            .await
+            .unwrap()
+            .into_inner()
+            .was_in_progress
+    }
+
+    fn status_state(svc: &CloudSyncSvc) -> i32 {
+        svc.status_tx.borrow().state
+    }
+
+    #[tokio::test]
+    async fn cancel_sign_in_closes_the_listener_and_restores_the_status() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let before = svc.status_tx.borrow().clone();
+
+        let port = start_waiting_signin(&svc, "a1").await;
+        assert!(port_open(port).await, "the listener is up while waiting");
+        assert_eq!(status_state(&svc), PbState::Authenticating as i32);
+
+        assert!(cancel(&svc).await, "a sign-in was in progress");
+
+        assert!(port_closes(port).await, "no listener is left behind");
+        assert_eq!(
+            *svc.status_tx.borrow(),
+            before,
+            "the status is back to what it was"
+        );
+        // The database is untouched: nothing bound, no token exchange happened.
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(worker.token_requests().is_empty());
+        // A redirect that arrives late reaches nothing.
+        assert!(!port_open(port).await, "a late redirect has nowhere to go");
+    }
+
+    #[tokio::test]
+    async fn cancel_sign_in_with_nothing_in_progress_changes_nothing() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let mut rx = svc.status_rx.clone();
+        rx.mark_unchanged();
+        let before = svc.status_tx.borrow().clone();
+
+        assert!(!cancel(&svc).await);
+        assert!(!cancel(&svc).await, "idempotent");
+
+        assert!(!rx.has_changed().unwrap(), "no status event is sent");
+        assert_eq!(*svc.status_tx.borrow(), before);
+    }
+
+    #[tokio::test]
+    async fn cancel_sign_in_twice_cancels_once_and_a_new_attempt_can_start() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+
+        let first = start_waiting_signin(&svc, "a1").await;
+        assert!(cancel(&svc).await);
+        assert!(!cancel(&svc).await, "the second cancel finds nothing");
+        assert!(port_closes(first).await);
+
+        let second = start_waiting_signin(&svc, "a2").await;
+        assert!(
+            port_open(second).await,
+            "a fresh attempt works after a cancel"
+        );
+        assert!(cancel(&svc).await);
+        assert!(port_closes(second).await);
+    }
+
+    #[tokio::test]
+    async fn a_newer_sign_in_replaces_the_older_one_and_cancel_restores_the_original_status() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let before = svc.status_tx.borrow().clone();
+
+        let first = start_waiting_signin(&svc, "a1").await;
+        let second = start_waiting_signin(&svc, "a2").await;
+
+        assert!(
+            port_closes(first).await,
+            "the older attempt's listener is closed"
+        );
+        assert!(port_open(second).await);
+        assert!(cancel(&svc).await);
+        assert!(port_closes(second).await);
+        assert_eq!(
+            *svc.status_tx.borrow(),
+            before,
+            "the status goes back to before the FIRST attempt, not to the older attempt's report"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_lands_as_the_browser_step_ends_binds_nothing() {
+        use crate::auth::fake_worker::{browser_redirect, parse_authorize};
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let w = worker.clone();
+        svc.start_signin("a1".into(), String::new(), move |url| {
+            let a = parse_authorize(url);
+            let code = w.issue_code(&a.challenge, "tenant_acme");
+            tokio::spawn(async move {
+                browser_redirect(&a.redirect_uri, &format!("code={code}&state={}", a.state)).await;
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        // The cancel holds the slot until the task has its code and is waiting for it.
+        let w = worker.clone();
+        let landed = svc
+            .signin
+            .cancel_while_a_task_waits(&svc.status_tx, async move {
+                for _ in 0..250 {
+                    if !w.token_requests().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            })
+            .await;
+        assert!(landed);
+        // The task finished its browser step, found the attempt gone and dropped the code.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        assert!(crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .is_none());
+        assert_ne!(status_state(&svc), PbState::Error as i32);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_the_browser_step_does_not_undo_a_completed_sign_in() {
+        use crate::auth::fake_worker::{browser_redirect, parse_authorize};
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        let w = worker.clone();
+        svc.start_signin("a1".into(), String::new(), move |url| {
+            let a = parse_authorize(url);
+            let code = w.issue_code(&a.challenge, "tenant_acme");
+            tokio::spawn(async move {
+                browser_redirect(&a.redirect_uri, &format!("code={code}&state={}", a.state)).await;
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let mut bound = false;
+        for _ in 0..250 {
+            if crate::sync_settings::get_bound_tenant(&ns)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                bound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(bound, "the sign-in completed");
+
+        assert!(!cancel(&svc).await, "nothing is in progress any more");
+        let (schema, _) = crate::sync_settings::get_bound_tenant(&ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(schema, "tenant_acme");
     }
 
     /// The NodeService the manager serves for `db_id` (in these tests the service's
