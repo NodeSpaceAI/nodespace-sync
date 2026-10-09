@@ -102,7 +102,7 @@ impl From<SyncStatusEvent> for SyncStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Conflict {
     pub node_id: String,
-    /// `OCC`, `DELETE_WINS`, `RLS`, or `UNSPECIFIED` for a cause this plugin does not know.
+    /// `OCC`, `DELETE_WINS`, `RLS`, `UNSYNCED_AT_REMOVAL`, or `UNSPECIFIED` for a cause this plugin does not know.
     pub cause: String,
     /// RFC 3339 detection time.
     pub detected_at: String,
@@ -114,6 +114,7 @@ impl From<ConflictNotification> for Conflict {
             Ok(Cause::Occ) => "OCC",
             Ok(Cause::DeleteWins) => "DELETE_WINS",
             Ok(Cause::Rls) => "RLS",
+            Ok(Cause::UnsyncedAtRemoval) => "UNSYNCED_AT_REMOVAL",
             _ => "UNSPECIFIED",
         };
         Self {

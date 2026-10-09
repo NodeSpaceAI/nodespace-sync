@@ -173,7 +173,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     ));
     set_process_journal(journal.clone());
     let conflicts = ConflictHandling::new(
-        journal,
+        journal.clone(),
         Arc::new(DaemonLocalResolver {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
@@ -267,6 +267,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             &token.access_token,
             &sync_service_local,
             &handles.sync_state,
+            &journal,
         )
         .await;
         if gate != Gate::Proceed {

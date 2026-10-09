@@ -121,6 +121,7 @@ pub fn conflict_notice_to_pb(
         ConflictCause::Occ => PbCause::Occ,
         ConflictCause::DeleteWins => PbCause::DeleteWins,
         ConflictCause::Rls => PbCause::Rls,
+        ConflictCause::UnsyncedAtRemoval => PbCause::UnsyncedAtRemoval,
     };
     ConflictNotification {
         node_id: n.node_id.clone(),
@@ -976,11 +977,17 @@ impl CloudSyncSvc {
                  Nothing was changed."
             )));
         }
+        let journal = super::apply::journal_for_user(
+            &self.state_root,
+            &self.config.user_id,
+            &self.conflict_tx,
+        );
         let ctx = BindContext {
             manager: &self.manager,
             db_id: &db_id,
             ns: &ns,
             sync_state: &sync_state,
+            journal: &journal,
             base_url: &self.config.base_url,
             anon_key: &self.config.anon_key,
         };
@@ -1069,7 +1076,12 @@ impl CloudSyncSvc {
                 .await?
                 .node_service_grpc
                 .node_service();
-            super::status::complete_pending_wipe(&ns, &sync_state).await?;
+            let journal = super::apply::journal_for_user(
+                &self.state_root,
+                &self.config.user_id,
+                &self.conflict_tx,
+            );
+            super::status::complete_pending_wipe(&ns, &sync_state, &journal).await?;
         }
         let ns = super::write_tenant_binding(&self.manager, db_id, "", "", false).await?;
         crate::sync_settings::set_auth_status(&ns, crate::sync_settings::AUTH_LOCAL).await?;
@@ -1471,11 +1483,17 @@ impl SigninTask {
         // Discovery, the local bind and `bind_identity`, in that order. Nothing is
         // stored until the bind succeeds, and nothing is pushed by it.
         let bind = {
+            let journal = super::apply::journal_for_user(
+                &self.handles.state_root,
+                &self.config.user_id,
+                &self.handles.conflict_tx,
+            );
             let ctx = BindContext {
                 manager: &self.manager,
                 db_id: &self.db_id,
                 ns: &db_ns,
                 sync_state: &self.handles.sync_state,
+                journal: &journal,
                 base_url: &self.config.base_url,
                 anon_key: &self.config.anon_key,
             };
@@ -7704,5 +7722,9 @@ mod tests {
         assert_eq!(wire(ConflictCause::Occ), Cause::Occ as i32);
         assert_eq!(wire(ConflictCause::DeleteWins), Cause::DeleteWins as i32);
         assert_eq!(wire(ConflictCause::Rls), Cause::Rls as i32);
+        assert_eq!(
+            wire(ConflictCause::UnsyncedAtRemoval),
+            Cause::UnsyncedAtRemoval as i32
+        );
     }
 }

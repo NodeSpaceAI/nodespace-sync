@@ -200,6 +200,28 @@ fn current_journal() -> Option<Arc<ConflictJournal>> {
     })
 }
 
+/// The conflict journal of `user_id` for a caller that has no orchestrator session at
+/// hand (an unbind or a bind finishing a removal wipe): the process-wide one when it
+/// is this user's file, so every writer shares one rotation and duplicate book,
+/// otherwise a handle on the same file.
+pub(super) fn journal_for_user(
+    state_root: &std::path::Path,
+    user_id: &str,
+    notices: &tokio::sync::broadcast::Sender<nodespace_sync::conflict_journal::ConflictNotice>,
+) -> Arc<ConflictJournal> {
+    let path = ConflictJournal::path_for(state_root, user_id);
+    if let Some(j) = current_journal() {
+        if j.path() == path {
+            return j;
+        }
+    }
+    Arc::new(ConflictJournal::for_user(
+        state_root,
+        user_id,
+        notices.clone(),
+    ))
+}
+
 /// Run `fut` with `journal` as the current task's conflict journal (tests).
 #[cfg(test)]
 pub(super) async fn with_task_journal<F: Future>(

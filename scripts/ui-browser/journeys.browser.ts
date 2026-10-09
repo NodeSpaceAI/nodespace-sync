@@ -19,6 +19,7 @@ import { BIND_FAILURES, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_WAIT_MS, SIGN_IN_EXPLANAT
 import {
   CONFLICT_TEXT,
   CONFLICT_TEXT_MANY,
+  UNSYNCED_TEXT_MANY,
   DELETED_TEXT,
   FIRST_SYNC_NOT_NOW_NOTE,
   FIRST_SYNC_TITLE,
@@ -605,6 +606,19 @@ describe('workspace states', () => {
     await shot(s.page, 'conflict', 'Burst merged into one toast');
     await btn(toast, 'Dismiss').click();
     await gone(toast);
+    await finish(s);
+  });
+
+  test('notes saved at removal show their own line with the count and the place', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const toast = s.page.getByTestId('conflict-toast');
+    await mock(s.page, 'emitConflict', { node_id: 'u1', cause: 'UNSYNCED_AT_REMOVAL', detected_at: '2026-10-09T10:00:00Z' });
+    await mock(s.page, 'emitConflict', { node_id: 'u2', cause: 'UNSYNCED_AT_REMOVAL', detected_at: '2026-10-09T10:00:01Z' });
+    await text(toast, UNSYNCED_TEXT_MANY(2));
+    await text(toast, 'They are saved on this device.');
+    expect(await s.page.getByTestId('conflict-toast').count()).toBe(1);
+    await shot(s.page, 'conflict', 'Notes saved at removal');
     await finish(s);
   });
 

@@ -275,6 +275,8 @@ pub(crate) struct BindContext<'a> {
     pub db_id: &'a str,
     pub ns: &'a Arc<NodeService>,
     pub sync_state: &'a Arc<Mutex<SyncStateManager>>,
+    /// Where the person's unsynced notes are saved when a removal wipe is finished.
+    pub journal: &'a Arc<nodespace_sync::conflict_journal::ConflictJournal>,
     pub base_url: &'a str,
     pub anon_key: &'a str,
 }
@@ -423,7 +425,7 @@ pub(crate) async fn bind_workspace(
     let row = pick_row(&rows, workspace)?;
     // A removal whose wipe was cut short is finished before anything is bound again:
     // the bind below must not strand leftovers or run on a half-wiped database.
-    super::status::complete_pending_wipe(ctx.ns, ctx.sync_state)
+    super::status::complete_pending_wipe(ctx.ns, ctx.sync_state, ctx.journal)
         .await
         .context("finish the removal wipe before binding again")?;
     // A finished removal is lifted only by a bind the cloud accepts as active (below).

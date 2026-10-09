@@ -74,7 +74,7 @@ export function disconnectedStatus(surface: Surface, detail: string) {
 }
 
 export function toConflict(n: any) {
-  const cause = n.cause === 'OCC' || n.cause === 'DELETE_WINS' || n.cause === 'RLS' ? n.cause : 'UNSPECIFIED';
+  const cause = n.cause === 'OCC' || n.cause === 'DELETE_WINS' || n.cause === 'RLS' || n.cause === 'UNSYNCED_AT_REMOVAL' ? n.cause : 'UNSPECIFIED';
   return { node_id: n.nodeId ?? '', cause, detected_at: n.detectedAt ?? '' };
 }
 
