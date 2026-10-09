@@ -1,0 +1,617 @@
+// Browser-level journeys for the Sync UI (run with `bun run test:ui-browser`, see the README).
+//
+// The real Svelte components from app/frontend, mounted with core's real UI primitives in
+// headless Chromium, over the mocked Tauri bridge (tauri-mock.ts). Each journey drives the fake
+// daemon the way the plugin's `sync:status` / `sync:conflict` events would, takes screenshots
+// into a scratch directory (never the repo) and asserts what a person sees: visible text,
+// disabled states, and that a destructive action does nothing before its confirmation.
+//
+// Not named *.test.ts on purpose: it needs a core checkout and a Chromium, so a plain
+// `bun test` must not pick it up.
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { pathToFileURL } from 'url';
+import { buildHarness, coreApp, pluginSurface, serve } from './harness';
+import { invokedCommands } from '../lib/plugin-commands';
+import { BIND_FAILURES, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_WAIT_MS, SIGN_IN_EXPLANATION, SIGN_IN_TIMED_OUT } from '../../app/frontend/account';
+import {
+  CONFLICT_TEXT,
+  CONFLICT_TEXT_MANY,
+  DELETED_TEXT,
+  FIRST_SYNC_NOT_NOW_NOTE,
+  FIRST_SYNC_TITLE,
+  REMOVED_MESSAGE,
+  REMOVED_NOTE,
+  SUSPENDED_MESSAGE,
+  SUSPENDED_NOTE
+} from '../../app/frontend/workspace-state';
+import { ADD_EXPLANATION, INVALID_EMAIL, NOT_SIGNED_IN_NOTE, removeConfirmation, roleConfirmation } from '../../app/frontend/people';
+import { UNINSTALL_CANCELLED_TEXT, UNINSTALL_DONE_TEXT, UNINSTALL_NOTHING_TEXT } from '../../app/frontend/uninstall';
+
+const WORK = process.env.UI_BROWSER_DIR ?? join(tmpdir(), 'nodespace-sync-ui-browser');
+export const SCREENS = process.env.UI_BROWSER_SCREENS ?? join(WORK, 'screens');
+// Chromium goes to a scratch cache, never to the user's real one.
+process.env.PLAYWRIGHT_BROWSERS_PATH ??= join(WORK, 'pw-browsers');
+
+const OWNER = 'olivia@acme.test';
+const ADMIN = 'adam@acme.test';
+const MEMBER = 'mia@acme.test';
+const NEWBIE = 'nina@acme.test';
+const GONE = 'gus@acme.test';
+
+const roster = [
+  { person_id: 'p-owner', email: OWNER, role: 'owner', status: 'active' },
+  { person_id: 'p-admin', email: ADMIN, role: 'tenant_admin', status: 'active' },
+  { person_id: 'p-member', email: MEMBER, role: 'member', status: 'active' }
+];
+const peopleList = [
+  { email: ADMIN, role: 'tenant_admin', status: 'active', claimed: true },
+  { email: MEMBER, role: 'member', status: 'active', claimed: true },
+  { email: NEWBIE, role: 'member', status: 'active', claimed: false },
+  { email: GONE, role: 'member', status: 'removed', claimed: true }
+];
+
+// Playwright is resolved from the core checkout at run time, so its types are not imported.
+type Page = any;
+type Locator = any;
+type BrowserContext = any;
+let browser: any;
+let server: { url: string; stop: () => void };
+const shots: { file: string; journey: string; caption: string }[] = [];
+let shotNumber = 0;
+
+beforeAll(async () => {
+  rmSync(SCREENS, { recursive: true, force: true });
+  mkdirSync(SCREENS, { recursive: true });
+  const dist = join(WORK, 'dist');
+  await buildHarness(dist);
+  server = serve(dist);
+  // Playwright comes from the core checkout's node_modules, like the rest of the toolchain.
+  const playwright = await import(pathToFileURL(Bun.resolveSync('playwright', coreApp())).href);
+  browser = await playwright.chromium.launch();
+}, 180_000);
+
+afterAll(async () => {
+  await browser?.close();
+  server?.stop();
+  const lines = ['# Sync UI screenshots', '', ...shots.map((s) => `- ${s.file}  (${s.journey}) ${s.caption}`)];
+  writeFileSync(join(SCREENS, 'index.md'), lines.join('\n') + '\n');
+});
+
+type Session = { page: Page; context: BrowserContext; problems: string[] };
+
+/** Opens the harness. `seen` stores the first-launch flag so that dialog does not cover the page. */
+async function open(opts: { seen?: boolean; viewport?: { width: number; height: number } } = {}): Promise<Session> {
+  const context = await browser.newContext({ viewport: opts.viewport ?? { width: 1100, height: 900 } });
+  const page = await context.newPage();
+  const problems: string[] = [];
+  page.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
+  page.on('console', (m) => {
+    if (m.type() === 'error') problems.push(`console.error: ${m.text()}`);
+  });
+  if (opts.seen !== false) await page.addInitScript((key) => localStorage.setItem(key, '1'), FIRST_LAUNCH_SEEN_KEY);
+  await page.goto(server.url);
+  await page.waitForSelector('body[data-ready="true"]');
+  return { page, context, problems };
+}
+
+const mock = <T = unknown>(page: Page, call: string, ...args: unknown[]) =>
+  page.evaluate(([c, a]) => (window as any).__mock[c as string](...(a as unknown[])), [call, args] as const) as Promise<T>;
+const status = (page: Page, s: Record<string, unknown>) => mock(page, 'setStatus', s);
+const calls = async (page: Page, command?: string) =>
+  (await mock<{ command: string; args: Record<string, unknown> | undefined }[]>(page, 'calls')).filter((c) => !command || c.command === command);
+
+async function shot(page: Page, journey: string, caption: string) {
+  shotNumber += 1;
+  const file = `${String(shotNumber).padStart(2, '0')}-${journey}-${caption.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}.png`;
+  await page.screenshot({ path: join(SCREENS, file) });
+  shots.push({ file, journey, caption });
+}
+
+const T = 5000;
+const visible = (l: Locator) => l.waitFor({ state: 'visible', timeout: T });
+const gone = (l: Locator) => l.waitFor({ state: 'hidden', timeout: T });
+async function text(l: Locator, expected: string | RegExp) {
+  await visible(l);
+  const actual = (await l.innerText()).replace(/\s+/g, ' ').trim();
+  if (typeof expected === 'string') expect(actual).toContain(expected);
+  else expect(actual).toMatch(expected);
+}
+const btn = (scope: Page | Locator, name: string | RegExp) => scope.getByRole('button', { name, exact: typeof name === 'string' });
+
+async function finish(s: Session) {
+  expect(s.problems).toEqual([]);
+  await s.context.close();
+}
+
+/** A bound owner/admin/member session: seeds the roster and the workspace role, then reports CONNECTED. */
+async function connectAs(s: Session, email: string, role: 'owner' | 'tenant_admin' | 'member') {
+  const workspaces = await mock<any[]>(s.page, 'workspacesFixture');
+  await mock(s.page, 'seed', {
+    workspaces: workspaces.map((w) => ({ ...w, role: w.current ? role : w.role })),
+    members: roster,
+    people: peopleList
+  });
+  await status(s.page, { state_name: 'CONNECTED', user_email: email, detail: '' });
+}
+
+describe('first launch and sign-in', () => {
+  test('the first-launch prompt explains sign-in, Not now keeps the local database, Sign in starts the browser flow', async () => {
+    const s = await open({ seen: false });
+    const prompt = s.page.getByTestId('first-launch-prompt');
+    await text(prompt, 'Sign in to sync');
+    await text(prompt, SIGN_IN_EXPLANATION);
+    expect(await btn(prompt, 'Sign in').isEnabled()).toBe(true);
+    // The explanation names no password: the browser page lists the providers.
+    expect(await prompt.locator('input').count()).toBe(0);
+    await shot(s.page, 'signed-out', 'First-launch prompt');
+    await btn(prompt, 'Not now').click();
+    await gone(prompt);
+    expect(await calls(s.page, 'sign_in')).toHaveLength(0);
+    await finish(s);
+
+    const again = await open({ seen: false });
+    await btn(again.page.getByTestId('first-launch-prompt'), 'Sign in').click();
+    await gone(again.page.getByTestId('first-launch-prompt'));
+    expect(await calls(again.page, 'sign_in')).toHaveLength(1);
+    await text(again.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+    await finish(again);
+  });
+
+  test('the account card: signed out, signing in, cancel, then bound with the workspace name and role', async () => {
+    const s = await open();
+    const card = s.page.getByTestId('sync-account-card');
+    await text(s.page.getByTestId('account-signed-out'), 'Not signed in. Your local database is in use.');
+    await text(s.page.getByTestId('account-explanation'), SIGN_IN_EXPLANATION);
+    expect(await s.page.locator('input[type=password]').count()).toBe(0);
+    await shot(s.page, 'signed-out', 'Account card');
+
+    await btn(card, 'Sign in').click();
+    await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+    expect(await calls(s.page, 'sign_in')).toHaveLength(1);
+    expect(await btn(card, 'Cancel').isEnabled()).toBe(true);
+    await shot(s.page, 'sign-in', 'Waiting for the browser');
+    await btn(card, 'Cancel').click();
+    await visible(s.page.getByTestId('account-signed-out'));
+
+    // The sign-in finishes: the workspace line and the role come from list_workspaces.
+    await btn(card, 'Sign in').click();
+    await mock(s.page, 'seed', {
+      workspaces: (await mock<any[]>(s.page, 'workspacesFixture')).map((w) => ({ ...w, role: w.current ? 'owner' : w.role })),
+      members: roster,
+      people: peopleList
+    });
+    await status(s.page, { state_name: 'CONNECTED', user_email: OWNER, detail: '' });
+    await text(s.page.getByTestId('account-email'), OWNER);
+    await text(s.page.getByTestId('account-workspace'), 'Acme Inc');
+    await text(s.page.getByTestId('account-role'), 'Owner');
+    await text(s.page.getByTestId('account-status'), 'Connected');
+    // Only the bound workspace is named, not the person's other one.
+    expect(await card.innerText()).not.toContain('Other Co');
+    await shot(s.page, 'bound', 'Signed in, workspace and role');
+    await finish(s);
+  });
+
+  test('sign-in failures: a browser sign-in that failed, each bind refusal, and an expired sign-in', async () => {
+    const s = await open();
+    const card = s.page.getByTestId('sync-account-card');
+    // The plugin cannot start the sign-in.
+    await mock(s.page, 'reject', 'sign_in', 'The daemon is not running.');
+    await btn(card, 'Sign in').click();
+    await text(s.page.getByTestId('account-sign-in-failed'), 'The daemon is not running.');
+    await shot(s.page, 'sign-in', 'Sign-in could not start');
+    await mock(s.page, 'reject', 'sign_in', null);
+    for (const [outcome, message] of Object.entries(BIND_FAILURES)) {
+      await status(s.page, { state_name: 'ERROR', detail: message, user_email: '' });
+      const failed = s.page.getByTestId('account-bind-failed');
+      await text(failed, message);
+      expect(await failed.getAttribute('data-outcome')).toBe(outcome);
+      expect(await btn(card, 'Try again').isEnabled()).toBe(true);
+    }
+    await shot(s.page, 'sign-in', 'Bind refused');
+    await status(s.page, { state_name: 'AUTH_REQUIRED', detail: 'refresh failed: invalid_grant', user_email: '' });
+    await text(s.page.getByTestId('account-sign-in-again'), 'Your sign-in has expired.');
+    await btn(card, 'Sign in again').waitFor({ timeout: T });
+    await shot(s.page, 'sign-in', 'Sign-in expired');
+    await finish(s);
+  });
+
+  test('a sign-in the daemon never ends stops being awaited', async () => {
+    const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+    const page = await context.newPage();
+    await page.clock.install();
+    await page.addInitScript((key) => localStorage.setItem(key, '1'), FIRST_LAUNCH_SEEN_KEY);
+    await page.goto(server.url);
+    await page.waitForSelector('body[data-ready="true"]');
+    await btn(page.getByTestId('sync-account-card'), 'Sign in').click();
+    await visible(page.getByTestId('account-signing-in'));
+    await page.clock.fastForward(SIGN_IN_WAIT_MS + 1000);
+    await text(page.getByTestId('account-sign-in-failed'), SIGN_IN_TIMED_OUT);
+    await context.close();
+  });
+});
+
+describe('first sync', () => {
+  test('nothing is shared until the person confirms; the dialog names the workspace and the node count', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    await status(s.page, {
+      state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION',
+      user_email: OWNER,
+      detail: '',
+      first_sync: { workspace_name: 'Acme Inc', node_count: 2431 }
+    });
+    const dialog = s.page.getByTestId('first-sync-dialog');
+    await text(dialog, FIRST_SYNC_TITLE);
+    await text(s.page.getByTestId('first-sync-description'), '"Acme Inc"');
+    await text(s.page.getByTestId('first-sync-description'), '2,431 nodes');
+    await text(s.page.getByTestId('first-sync-description'), 'None of your content is shared until you confirm.');
+    await text(s.page.getByTestId('first-sync-not-now-note'), FIRST_SYNC_NOT_NOW_NOTE);
+    expect(await btn(dialog, 'Confirm and start syncing').isEnabled()).toBe(true);
+    expect(await calls(s.page, 'confirm_first_sync')).toHaveLength(0);
+    await shot(s.page, 'first-sync', 'Confirmation with node count');
+
+    // Not now: nothing confirmed, the card keeps a way back.
+    await btn(dialog, 'Not now').click();
+    await gone(dialog);
+    expect(await calls(s.page, 'confirm_first_sync')).toHaveLength(0);
+    await text(s.page.getByTestId('account-status'), 'Waiting for you to confirm the first sync');
+    await shot(s.page, 'first-sync', 'After Not now, card waits');
+    await btn(s.page.getByTestId('sync-account-card'), 'Review and confirm').click();
+    await visible(dialog);
+
+    // Confirm: both buttons are disabled while it is sent, and it is sent once.
+    await mock(s.page, 'hold', 'confirm_first_sync');
+    await btn(dialog, 'Confirm and start syncing').click();
+    const confirming = btn(dialog, 'Confirming…');
+    await visible(confirming);
+    expect(await confirming.isDisabled()).toBe(true);
+    expect(await btn(dialog, 'Not now').isDisabled()).toBe(true);
+    await shot(s.page, 'first-sync', 'Confirming');
+    await mock(s.page, 'release', 'confirm_first_sync');
+    await gone(dialog);
+    expect(await calls(s.page, 'confirm_first_sync')).toHaveLength(1);
+    await text(s.page.getByTestId('account-status'), 'Syncing');
+    await finish(s);
+  });
+
+  test('a refused confirmation keeps the dialog open with the reason', async () => {
+    const s = await open();
+    await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, first_sync: { workspace_name: 'Acme Inc', node_count: 1 } });
+    const dialog = s.page.getByTestId('first-sync-dialog');
+    await text(s.page.getByTestId('first-sync-description'), '1 node of your own content');
+    await mock(s.page, 'reject', 'confirm_first_sync', 'The daemon refused: not bound.');
+    await btn(dialog, 'Confirm and start syncing').click();
+    await text(s.page.getByTestId('first-sync-error'), 'The daemon refused: not bound.');
+    expect(await btn(dialog, 'Confirm and start syncing').isEnabled()).toBe(true);
+    await shot(s.page, 'first-sync', 'Confirmation refused');
+    await finish(s);
+  });
+});
+
+describe('people', () => {
+  test('the owner sees every control; add validates the address; remove and role change need their confirmation', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    await text(s.page.getByTestId('people-explanation'), ADD_EXPLANATION);
+    const row = (email: string) => section.locator(`[data-testid=people-row][data-email="${email}"]`);
+    expect(await section.locator('[data-testid=people-row]').count()).toBe(5);
+    // The owner's own row offers nothing; the unclaimed person has no role control yet.
+    expect(await row(OWNER).getByRole('button').count()).toBe(0);
+    await text(row(OWNER), '(you)');
+    // Layout (found by this simulation): "(you)" is set apart from the address, and the section
+    // does not touch the card below it.
+    const gap = await row(OWNER).evaluate((li: HTMLElement) => {
+      const label = li.firstElementChild as HTMLElement;
+      const you = label.querySelector('span') as HTMLElement;
+      const range = document.createRange();
+      range.setStart(label.firstChild!, 0);
+      range.setEnd(label.firstChild!, label.firstChild!.textContent!.length);
+      return you.getBoundingClientRect().left - range.getBoundingClientRect().right;
+    });
+    expect(gap).toBeGreaterThanOrEqual(3);
+    const below = await section.evaluate((el: HTMLElement) => {
+      const card = document.querySelector('[data-testid=sync-uninstall]') as HTMLElement;
+      return card.getBoundingClientRect().top - el.getBoundingClientRect().bottom;
+    });
+    expect(below).toBeGreaterThanOrEqual(12);
+    await text(row(NEWBIE), 'Added, not signed in yet');
+    await text(row(NEWBIE), NOT_SIGNED_IN_NOTE);
+    expect(await btn(row(NEWBIE), 'Make admin').count()).toBe(0);
+    await text(row(GONE), 'Removed');
+    await visible(btn(row(GONE), 'Add again'));
+    await text(row(ADMIN), 'Admin');
+    await visible(btn(row(ADMIN), 'Make member'));
+    await visible(btn(row(MEMBER), 'Make admin'));
+    await shot(s.page, 'people', 'Owner view');
+
+    // Add: a bad address is refused here and never reaches the plugin.
+    const email = s.page.locator('#people-email');
+    await email.fill('not-an-address');
+    await btn(section, 'Add person').click();
+    await text(s.page.getByTestId('people-email-error'), INVALID_EMAIL);
+    expect(await calls(s.page, 'add_person')).toHaveLength(0);
+    await email.fill('  New.Hire@Acme.test ');
+    await s.page.locator('#people-role').selectOption('tenant_admin');
+    await btn(section, 'Add person').click();
+    await text(s.page.getByTestId('people-notice'), 'new.hire@acme.test was added.');
+    expect(await calls(s.page, 'add_person')).toEqual([{ command: 'add_person', args: { email: 'new.hire@acme.test', role: 'tenant_admin' } }]);
+    await visible(row('new.hire@acme.test'));
+    expect(await email.inputValue()).toBe('');
+    await shot(s.page, 'people', 'Person added');
+
+    // Remove: the confirmation comes first, Cancel does nothing, the plugin is called after Remove.
+    await btn(row(MEMBER), 'Remove').click();
+    await text(s.page.getByTestId('people-confirm-text'), removeConfirmation(MEMBER));
+    expect(await calls(s.page, 'remove_person')).toHaveLength(0);
+    await shot(s.page, 'people', 'Remove asks first');
+    await btn(s.page.getByTestId('people-confirm'), 'Cancel').click();
+    await gone(s.page.getByTestId('people-confirm'));
+    expect(await calls(s.page, 'remove_person')).toHaveLength(0);
+    await btn(row(MEMBER), 'Remove').click();
+    await btn(s.page.getByTestId('people-confirm'), 'Remove').click();
+    await text(s.page.getByTestId('people-notice'), `${MEMBER} was removed.`);
+    expect(await calls(s.page, 'remove_person')).toEqual([{ command: 'remove_person', args: { email: MEMBER } }]);
+    expect(await row(MEMBER).getAttribute('data-status')).toBe('removed');
+    await shot(s.page, 'people', 'Person removed');
+
+    // Role change: also confirmed first, keyed by the person id from the roster.
+    await btn(row(ADMIN), 'Make member').click();
+    await text(s.page.getByTestId('people-confirm-text'), roleConfirmation(ADMIN, 'member'));
+    expect(await calls(s.page, 'set_person_role')).toHaveLength(0);
+    await btn(s.page.getByTestId('people-confirm'), 'Change role').click();
+    await text(s.page.getByTestId('people-notice'), `${ADMIN} is now a member.`);
+    expect(await calls(s.page, 'set_person_role')).toEqual([{ command: 'set_person_role', args: { personId: 'p-admin', role: 'member' } }]);
+    await finish(s);
+  });
+
+  test('a role change the database refuses shows its own text and changes nothing', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    // The database turns it down (for instance the viewer's role changed since the list was read).
+    await mock(s.page, 'reject', 'set_person_role', 'permission denied: only the owner can change roles');
+    await btn(section.locator(`[data-email="${MEMBER}"]`), 'Make admin').click();
+    await btn(s.page.getByTestId('people-confirm'), 'Change role').click();
+    await text(s.page.getByTestId('people-error'), 'permission denied: only the owner can change roles');
+    expect(await section.locator(`[data-email="${MEMBER}"]`).getAttribute('data-role')).toBe('member');
+    await shot(s.page, 'people', 'Role change refused by the database');
+    await finish(s);
+  });
+
+  test('an admin cannot change roles, add admins or touch other admins; a member sees no People section', async () => {
+    const s = await open();
+    await connectAs(s, ADMIN, 'tenant_admin');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    expect(await section.getAttribute('data-viewer')).toBe('tenant_admin');
+    await visible(section.locator(`[data-email="${MEMBER}"]`));
+    expect(await section.getByRole('button', { name: /Make (admin|member)/ }).count()).toBe(0);
+    // Only the member role is offered when adding: there is no role select at all.
+    expect(await s.page.getByTestId('people-role-select').count()).toBe(0);
+    const row = (email: string) => section.locator(`[data-testid=people-row][data-email="${email}"]`);
+    expect(await row(OWNER).getByRole('button').count()).toBe(0);
+    expect(await row(ADMIN).getByRole('button').count()).toBe(0);
+    await visible(btn(row(MEMBER), 'Remove'));
+    expect(await calls(s.page, 'set_person_role')).toHaveLength(0);
+    await shot(s.page, 'people', 'Admin view, no role controls');
+    await finish(s);
+
+    const m = await open();
+    await connectAs(m, MEMBER, 'member');
+    await text(m.page.getByTestId('account-status'), 'Connected');
+    // The roster read has finished once the card names the role; only then is "absent" meaningful.
+    await text(m.page.getByTestId('account-role'), 'Member');
+    await m.page.waitForFunction(() => (window as any).__mock.calls().some((c: any) => c.command === 'list_tenant_members'));
+    expect(await m.page.getByTestId('people-section').count()).toBe(0);
+    // A plain member never asks for the list.
+    expect(await calls(m.page, 'list_people')).toHaveLength(0);
+    await shot(m.page, 'people', 'Member view, no People section');
+    await finish(m);
+  });
+
+  test('while an action is in flight every People control is disabled', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    await mock(s.page, 'hold', 'add_person');
+    await s.page.locator('#people-email').fill('slow@acme.test');
+    await btn(section, 'Add person').click();
+    await s.page.waitForFunction(() => (window as any).__mock.calls().some((c: any) => c.command === 'add_person'));
+    expect(await btn(section, 'Add person').isDisabled()).toBe(true);
+    expect(await s.page.locator('#people-email').isDisabled()).toBe(true);
+    for (const b of await section.locator('[data-testid=people-row] button').all()) expect(await b.isDisabled()).toBe(true);
+    await mock(s.page, 'release', 'add_person');
+    await text(s.page.getByTestId('people-notice'), 'slow@acme.test was added.');
+    await finish(s);
+  });
+});
+
+describe('workspace states', () => {
+  test('a conflict becomes one merged toast that can be dismissed and hides itself', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const toast = s.page.getByTestId('conflict-toast');
+    expect(await toast.count()).toBe(0);
+    await mock(s.page, 'emitConflict', { node_id: 'n1', cause: 'OCC', detected_at: '2026-10-09T10:00:00Z' });
+    await text(toast, CONFLICT_TEXT);
+    await shot(s.page, 'conflict', 'One conflict');
+    await mock(s.page, 'emitConflict', { node_id: 'n2', cause: 'OCC', detected_at: '2026-10-09T10:00:01Z' });
+    await mock(s.page, 'emitConflict', { node_id: 'n3', cause: 'DELETE_WINS', detected_at: '2026-10-09T10:00:02Z' });
+    await text(toast, CONFLICT_TEXT_MANY(2));
+    await text(toast, DELETED_TEXT);
+    expect(await s.page.getByTestId('conflict-toast').count()).toBe(1);
+    await shot(s.page, 'conflict', 'Burst merged into one toast');
+    await btn(toast, 'Dismiss').click();
+    await gone(toast);
+    await finish(s);
+  });
+
+  test('the conflict toast hides itself after its burst has been quiet', async () => {
+    const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+    const page = await context.newPage();
+    await page.clock.install();
+    await page.addInitScript((key) => localStorage.setItem(key, '1'), FIRST_LAUNCH_SEEN_KEY);
+    await page.goto(server.url);
+    await page.waitForSelector('body[data-ready="true"]');
+    await mock(page, 'emitConflict', { node_id: 'n1', cause: 'RLS', detected_at: 'x' });
+    await visible(page.getByTestId('conflict-toast'));
+    await page.clock.fastForward(9000);
+    await gone(page.getByTestId('conflict-toast'));
+    await context.close();
+  });
+
+  test('suspended: a dismissible notice, the card says Suspended, and it clears when the workspace is active', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    await visible(s.page.getByTestId('people-section'));
+    await status(s.page, { state_name: 'SUBSCRIPTION_EXPIRED', detail: SUSPENDED_MESSAGE });
+    const notice = s.page.getByTestId('workspace-notice');
+    await text(s.page.getByTestId('workspace-notice-message'), SUSPENDED_MESSAGE);
+    await text(s.page.getByTestId('workspace-notice-note'), SUSPENDED_NOTE);
+    expect(await notice.getAttribute('data-kind')).toBe('suspended');
+    await text(s.page.getByTestId('account-status'), 'Suspended');
+    await gone(s.page.getByTestId('people-section'));
+    await shot(s.page, 'suspended', 'Notice and card');
+    await btn(notice, 'Dismiss').click();
+    await gone(notice);
+    await text(s.page.getByTestId('account-status'), 'Suspended');
+    await status(s.page, { state_name: 'CONNECTED', detail: '' });
+    await text(s.page.getByTestId('account-status'), 'Connected');
+    expect(await notice.count()).toBe(0);
+    await finish(s);
+  });
+
+  test('removed: the notice says so, the card offers the unbind only after a confirmation', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    await visible(s.page.getByTestId('people-section'));
+    await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE });
+    const notice = s.page.getByTestId('workspace-notice');
+    await text(s.page.getByTestId('workspace-notice-message'), REMOVED_MESSAGE);
+    await text(s.page.getByTestId('workspace-notice-note'), REMOVED_NOTE);
+    expect(await notice.getAttribute('data-kind')).toBe('removed');
+    await text(s.page.getByTestId('account-status'), 'Removed from the workspace');
+    await gone(s.page.getByTestId('people-section'));
+    await shot(s.page, 'removed', 'Notice and card');
+
+    const card = s.page.getByTestId('sync-account-card');
+    await btn(card, 'Sign out and unbind').click();
+    await text(s.page.getByTestId('unbind-confirm-text'), 'This disconnects this database from the workspace.');
+    expect(await calls(s.page, 'sign_out_and_unbind')).toHaveLength(0);
+    await shot(s.page, 'removed', 'Unbind asks first');
+    await btn(card, 'Cancel').click();
+    expect(await calls(s.page, 'sign_out_and_unbind')).toHaveLength(0);
+    await btn(card, 'Sign out and unbind').click();
+    await btn(card.getByRole('group'), 'Sign out and unbind').click();
+    await visible(s.page.getByTestId('account-signed-out'));
+    expect(await calls(s.page, 'sign_out_and_unbind')).toHaveLength(1);
+    expect(await notice.count()).toBe(0);
+    await finish(s);
+  });
+
+  test('a daemon that does not answer shows the card as unavailable and says the local database works', async () => {
+    const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
+    const page = await context.newPage();
+    await page.addInitScript((key) => localStorage.setItem(key, '1'), FIRST_LAUNCH_SEEN_KEY);
+    await page.addInitScript(() => {
+      (window as any).__mockPreset = { reject: { current_status: 'connection refused' } };
+    });
+    await page.goto(server.url);
+    await page.waitForSelector('body[data-ready="true"]');
+    await text(page.getByTestId('account-unavailable'), 'Sync is not responding. Your local database works as usual.');
+    await text(page.getByTestId('account-unavailable-detail'), 'connection refused');
+    await shot(page, 'unavailable', 'Daemon not responding');
+    await context.close();
+  });
+});
+
+describe('uninstall', () => {
+  test('nothing is removed before the confirmation; Cancel changes nothing; Uninstall runs once and reports', async () => {
+    const s = await open();
+    const card = s.page.getByTestId('sync-uninstall');
+    await text(card, 'Remove NodeSpace Sync');
+    await btn(card, 'Uninstall NodeSpace Sync...').click();
+    const confirm = s.page.getByTestId('uninstall-confirm');
+    await text(confirm, 'Uninstall NodeSpace Sync?');
+    await text(s.page.getByTestId('uninstall-removes'), 'Your saved sign-ins for every workspace');
+    await text(s.page.getByTestId('uninstall-keeps'), '~/.nodespace');
+    await text(s.page.getByTestId('uninstall-database-note'), 'cannot be opened by the free NodeSpace');
+    await text(confirm, 'macOS asks for your administrator password.');
+    expect(await calls(s.page, 'uninstall_sync')).toHaveLength(0);
+    await shot(s.page, 'uninstall', 'Confirmation');
+    await btn(confirm, 'Cancel').click();
+    await gone(confirm);
+    expect(await calls(s.page, 'uninstall_sync')).toHaveLength(0);
+
+    await btn(card, 'Uninstall NodeSpace Sync...').click();
+    await mock(s.page, 'hold', 'uninstall_sync');
+    await btn(confirm, 'Uninstall').click();
+    await s.page.waitForFunction(() => (window as any).__mock.calls().some((c: any) => c.command === 'uninstall_sync'));
+    expect(await btn(confirm, 'Uninstall').isDisabled()).toBe(true);
+    expect(await btn(confirm, 'Cancel').isDisabled()).toBe(true);
+    await shot(s.page, 'uninstall', 'Running');
+    await mock(s.page, 'release', 'uninstall_sync');
+    await text(s.page.getByTestId('uninstall-done'), UNINSTALL_DONE_TEXT);
+    expect(await calls(s.page, 'uninstall_sync')).toHaveLength(1);
+    expect(await btn(card, 'Uninstall NodeSpace Sync...').count()).toBe(0);
+    await shot(s.page, 'uninstall', 'Done');
+    await finish(s);
+  });
+
+  test('a cancelled password prompt, nothing to remove and a failure each read plainly', async () => {
+    const cases: [Record<string, unknown>, string, string][] = [
+      [{ outcome: 'cancelled', signed_out: true, sign_out_error: null, detail: '' }, 'uninstall-cancelled', UNINSTALL_CANCELLED_TEXT],
+      [{ outcome: 'nothing_to_remove', signed_out: false, sign_out_error: null, detail: '' }, 'uninstall-nothing', UNINSTALL_NOTHING_TEXT],
+      [{ outcome: 'failed', signed_out: true, sign_out_error: null, detail: 'The removal script exited with status 1.' }, 'uninstall-failed', 'The removal script exited with status 1.']
+    ];
+    for (const [report, id, expected] of cases) {
+      const s = await open();
+      await mock(s.page, 'seed', { uninstall: report });
+      await btn(s.page.getByTestId('sync-uninstall'), 'Uninstall NodeSpace Sync...').click();
+      await btn(s.page.getByTestId('uninstall-confirm'), 'Uninstall').click();
+      await text(s.page.getByTestId(id), expected);
+      // Anything but a completed removal leaves the command available.
+      await visible(btn(s.page.getByTestId('sync-uninstall'), 'Uninstall NodeSpace Sync...'));
+      await shot(s.page, 'uninstall', String(report.outcome));
+      await finish(s);
+    }
+  });
+});
+
+describe('the mock bridge cannot drift from the plugin', () => {
+  const surface = pluginSurface();
+
+  test('the simulation has a default handler for every registered command and for nothing else', async () => {
+    const s = await open();
+    const handled = await mock<string[]>(s.page, 'registeredHandlers');
+    expect([...handled].sort()).toEqual([...surface.commands].sort());
+    await finish(s);
+  });
+
+  test('every command the journeys called is one the plugin registers, and the frontend names no other', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const used = new Set((await calls(s.page)).map((c) => c.command));
+    for (const name of used) expect(surface.commands).toContain(name);
+    await finish(s);
+    const sources = ['account', 'people', 'sync-api', 'uninstall', 'workspace-state'].map((f) =>
+      readFileSync(join(import.meta.dir, `../../app/frontend/${f}.ts`), 'utf8')
+    );
+    for (const name of sources.flatMap(invokedCommands)) expect(surface.commands).toContain(name);
+  });
+
+  test('a command the plugin does not register fails the way Tauri fails', async () => {
+    const s = await open();
+    expect(await mock(s.page, 'invokeRaw', 'plugin:nodespace-sync|no_such_command')).toBe('Command no_such_command not found');
+    expect(await mock(s.page, 'invokeRaw', 'plugin:nodespace-sync|current_status')).toMatchObject({ state_name: 'AUTH_REQUIRED' });
+    // The call above is recorded; the journeys-wide check below would catch a stray name as well.
+    await finish(s);
+  });
+});

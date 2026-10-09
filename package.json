@@ -13,7 +13,8 @@
     "gen:tauri-conf": "bun run scripts/gen-sync-tauri-conf.ts",
     "check:core-lock": "bun run scripts/check-core-lock-alignment.ts",
     "check:app-frontend": "bun run scripts/check-sync-frontend-imports.ts && bun run scripts/svelte-check-sync-frontend.ts",
-    "fetch:core-artifacts": "bun run scripts/fetch-core-artifacts.ts"
+    "fetch:core-artifacts": "bun run scripts/fetch-core-artifacts.ts",
+    "test:ui-browser": "bun test ./scripts/ui-browser/journeys.browser.ts"
   },
   "devDependencies": {
     "bun-types": "latest"

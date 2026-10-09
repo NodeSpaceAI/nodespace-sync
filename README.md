@@ -42,6 +42,37 @@ skill installer come from the release named by `CORE_RELEASE` while the pin is n
 `app/tauri.overlay.json`): `bun run gen:tauri-conf` after a core bump. The nightly canary
 (`bun run canary`, see `CLAUDE.md`) runs these checks against the next core revision.
 
+## Browser simulation of the Sync UI
+
+`bun run test:ui-browser` renders the real Sync Svelte components (`app/frontend`) in headless Chromium and
+walks the user journeys with screenshots: signed out, sign-in, bound workspace and role, the first-sync
+confirmation, People (add, remove, role change, refusals), conflict toast, suspended, removed, uninstall.
+It asserts visible text, disabled states and that a destructive action does nothing before its
+confirmation.
+
+It does not start the app, the daemon or Tauri. The components are mounted in a minimal harness page
+(`scripts/ui-browser/`) from the extension's own default export, with core's real UI primitives
+(`@nodespace/extension-api/ui`) and core's Tailwind theme, over a mocked Tauri bridge
+(`tauri-mock.ts`) that holds a small fake daemon. The mock refuses any command the plugin does not
+register (the list is read from `app/plugin/build.rs`, the event names from `commands.rs`, the daemon
+states from the proto), and a test requires a default handler for every registered command and for
+nothing else, so command, event and state names cannot drift from the plugin (argument and reply shapes are checked only against the frontend's own types and the shared fixture). `list_workspaces` replies with the shared fixture in
+`app/frontend/fixtures/`. Hosting the extension inside core's full app is not done: it needs the Tauri
+shell and a running daemon.
+
+Needs the pinned core checkout at `.core` (see "The desktop app"; or `NODESPACE_CORE_DIR=<path>`) with
+`bun install --ignore-scripts` run in it. Core's `playwright` is used; install its Chromium into a scratch
+cache, not your real one:
+
+```bash
+export PLAYWRIGHT_BROWSERS_PATH="${TMPDIR:-/tmp}/nodespace-sync-ui-browser/pw-browsers"   # also the default when unset
+(cd .core && node node_modules/playwright/cli.js install chromium)
+bun run test:ui-browser
+```
+
+Screenshots go to `$UI_BROWSER_SCREENS` (default `<tmpdir>/nodespace-sync-ui-browser/screens`, with an
+`index.md`), never into the repo. It is not part of `bun test` (the file is not named `*.test.ts`).
+
 ## Dev/test session shortcut
 
 `NODESPACED_SYNC_ACCESS_TOKEN` starts a debug daemon's session from a pre-acquired access token
