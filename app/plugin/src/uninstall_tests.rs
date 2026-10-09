@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::uninstall::{
     check_trusted, classify_failure, osascript_args, perform, script_status_of, AdminRunner,
-    RunResult, NOTHING_TO_REMOVE_STATUS, NOTHING_TO_REMOVE_TEXT, SCRIPT_NAME,
+    RunResult, UninstallReport, NOTHING_TO_REMOVE_STATUS, NOTHING_TO_REMOVE_TEXT, SCRIPT_NAME,
 };
 
 /// Records every script it is asked to run (and what happened before it) and answers `result`.
@@ -234,6 +234,29 @@ fn a_failed_run_is_told_apart_by_the_scripts_status() {
         classify_failure("exit 3 happened (1)", Some(1)),
         RunResult::Failed(_)
     ));
+}
+
+#[test]
+fn a_script_that_left_something_is_a_failure_carrying_the_named_step_never_a_removal() {
+    let text = "execution error: could not remove /Applications/NodeSpace.app\n\
+                NodeSpace Sync was NOT completely removed. (1)";
+    match classify_failure(text, Some(1)) {
+        RunResult::Failed(detail) => {
+            assert!(detail.contains("could not remove /Applications/NodeSpace.app"));
+            assert!(detail.contains("NOT completely removed"));
+        }
+        other => panic!("exit 1 must be a failure, got {other:?}"),
+    }
+    let report = UninstallReport {
+        outcome: "failed",
+        signed_out: true,
+        sign_out_error: None,
+        detail: String::new(),
+    };
+    assert!(
+        !report.should_quit(),
+        "a failed uninstall keeps the app open"
+    );
 }
 
 #[test]

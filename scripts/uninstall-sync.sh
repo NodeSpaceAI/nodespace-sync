@@ -29,8 +29,10 @@
 #
 # Exit status
 #   0  Sync was found and everything was removed
-#   1  Sync was found and some of it was left (no administrator rights)
-#   3  there was nothing of Sync to remove (NOTHING_TO_REMOVE_EXIT below; the app reads it)
+#   1  Sync was found and a step failed or some of it was left (e.g. no administrator rights);
+#      the output names each failing step and each leftover
+#   3  there was nothing of Sync to remove: no Sync app, package receipt, daemon binary or
+#      LaunchAgent registration (NOTHING_TO_REMOVE_EXIT below; the app reads it)
 #
 # Test seam (tests set these; the app and a person do not): NS_TEST_ROOT prefixes every system
 # path, NS_TEST_BIN is searched first for the tools below, NS_TEST_USERS (one per line) lists the user
@@ -122,20 +124,66 @@ user_homes() {
 home_uid() { "${STAT}" -f %u "$1" 2>/dev/null || true; }
 
 # ---------------------------------------------------------------------------
-# Is there anything of Sync on this Mac? Its app declares sync, or its receipt is recorded.
+# Is there anything of Sync on this Mac? Its app declares sync, or its receipt is recorded, or
+# (the app having been moved to the Trash or removed by hand) its daemon binary or LaunchAgent
+# registration is still in place. A NodeSpace app that declares another product (core's) with no
+# Sync receipt means the daemon and registration belong to that product: they are left alone.
 # ---------------------------------------------------------------------------
 APP_PRODUCT=""
 [[ -d "${APP}" ]] && APP_PRODUCT="$("${PLUTIL}" -extract NodeSpaceProduct raw -o - "${APP}/Contents/Info.plist" 2>/dev/null || true)"
 HAS_RECEIPT=0
 "${PKGUTIL}" --pkg-info "${PKG_ID}" >/dev/null 2>&1 && HAS_RECEIPT=1
 
+# True when the path exists at all (a dangling symlink counts).
+exists() { [[ -e "$1" || -L "$1" ]]; }
+
+# True when the plist is Sync's registration: it runs a program named nodespaced.
+is_sync_plist() {
+    local program
+    program="$("${PLUTIL}" -extract ProgramArguments.0 raw -o - "$1" 2>/dev/null || true)"
+    [[ "$(basename "${program:-}")" == "nodespaced" ]]
+}
+
+# Sync's daemon binaries and registrations still on this Mac (machine-wide and per user).
+sync_leftovers_exist() {
+    exists "${SYSTEM_DAEMON}" && return 0
+    exists "${SYSTEM_PLIST}" && return 0
+    local home
+    while IFS= read -r home; do
+        [[ -n "${home}" ]] || continue
+        exists "${home}/.nodespace/bin/nodespaced" && return 0
+        [[ -f "${home}/Library/LaunchAgents/app.nodespace.daemon.plist" ]] \
+            && is_sync_plist "${home}/Library/LaunchAgents/app.nodespace.daemon.plist" && return 0
+    done < <(user_homes)
+    return 1
+}
+
 SYNC_PRESENT=0
 if [[ "${APP_PRODUCT}" == "sync" || "${HAS_RECEIPT}" == 1 ]]; then
+    SYNC_PRESENT=1
+elif [[ ! -d "${APP}" ]] && sync_leftovers_exist; then
     SYNC_PRESENT=1
 fi
 if [[ -d "${APP}" && "${APP_PRODUCT}" != "sync" && "${HAS_RECEIPT}" == 0 ]]; then
     say "The NodeSpace app on this Mac is not NodeSpace Sync, so its app, daemon and background service are left as they are."
 fi
+
+# Steps that failed, named for the closing report (a step that cannot be done must never read as
+# a removal).
+FAILED=()
+fail_step() { FAILED+=("$1"); warn "could not $1"; }
+
+# Removes one file; reports it removed, or names the step when rm failed. (The closing check
+# below also looks at what is actually still there, whatever a step reported.)
+remove_file() {
+    local label="$1" path="$2"
+    exists "${path}" || return 0
+    if rm -f "${path}"; then
+        say "Removed ${label}"
+    else
+        fail_step "remove ${label}"
+    fi
+}
 
 # ---------------------------------------------------------------------------
 # Stop the shared launchd job for every user (ignored when it is not loaded).
@@ -176,15 +224,13 @@ if [[ "${SYNC_PRESENT}" == 1 ]]; then
     while IFS= read -r home; do
         [[ -n "${home}" ]] || continue
         plist="${home}/Library/LaunchAgents/app.nodespace.daemon.plist"
-        if [[ -f "${plist}" ]]; then
-            program="$("${PLUTIL}" -extract ProgramArguments.0 raw -o - "${plist}" 2>/dev/null || true)"
-            if [[ "$(basename "${program:-}")" == "nodespaced" ]]; then
-                rm -f "${plist}" && say "Removed ${plist}"
-            fi
+        if [[ -f "${plist}" ]] && is_sync_plist "${plist}"; then
+            remove_file "${plist}" "${plist}"
         fi
-        rm -f "${home}/.nodespace/bin/nodespaced"
+        remove_file "${home}/.nodespace/bin/nodespaced" "${home}/.nodespace/bin/nodespaced"
         rmdir "${home}/.nodespace/bin" 2>/dev/null || true
-        rm -f "${home}/.nodespace/daemon.sock" "${home}/.nodespace/daemon.lock"
+        remove_file "${home}/.nodespace/daemon.sock" "${home}/.nodespace/daemon.sock"
+        remove_file "${home}/.nodespace/daemon.lock" "${home}/.nodespace/daemon.lock"
     done < <(user_homes)
 fi
 
@@ -194,16 +240,33 @@ fi
 LEFT=""
 if [[ "${SYNC_PRESENT}" == 1 ]]; then
     if [[ "${IS_ROOT}" == 1 ]]; then
-        rm -f "${SYSTEM_PLIST}" && say "Removed ${SYSTEM_PLIST#"${ROOT}"}"
-        rm -f "${SYSTEM_DAEMON}" && say "Removed ${SYSTEM_DAEMON#"${ROOT}"}"
+        remove_file "${SYSTEM_PLIST#"${ROOT}"}" "${SYSTEM_PLIST}"
+        remove_file "${SYSTEM_DAEMON#"${ROOT}"}" "${SYSTEM_DAEMON}"
         if [[ "${APP_PRODUCT}" == "sync" ]]; then
-            rm -rf "${APP}" && say "Removed /Applications/NodeSpace.app"
+            if rm -rf "${APP}"; then
+                say "Removed /Applications/NodeSpace.app"
+            else
+                fail_step "remove /Applications/NodeSpace.app"
+            fi
         fi
         if [[ "${HAS_RECEIPT}" == 1 ]]; then
-            "${PKGUTIL}" --forget "${PKG_ID}" >/dev/null 2>&1 || warn "could not forget the package receipt ${PKG_ID}"
+            if "${PKGUTIL}" --forget "${PKG_ID}" >/dev/null 2>&1 \
+                && ! "${PKGUTIL}" --pkg-info "${PKG_ID}" >/dev/null 2>&1; then
+                say "Forgot the package receipt ${PKG_ID}"
+            else
+                fail_step "forget the package receipt ${PKG_ID}"
+            fi
         fi
     else
-        LEFT="the app, ${SYSTEM_DAEMON#"${ROOT}"}, ${SYSTEM_PLIST#"${ROOT}"} and the package receipt"
+        # Without administrator rights the machine-wide pieces that exist are left.
+        pieces=()
+        [[ "${APP_PRODUCT}" == "sync" ]] && pieces+=("the app")
+        exists "${SYSTEM_DAEMON}" && pieces+=("${SYSTEM_DAEMON#"${ROOT}"}")
+        exists "${SYSTEM_PLIST}" && pieces+=("${SYSTEM_PLIST#"${ROOT}"}")
+        [[ "${HAS_RECEIPT}" == 1 ]] && pieces+=("the package receipt")
+        if [[ ${#pieces[@]} -gt 0 ]]; then
+            LEFT="$(IFS=,; printf '%s' "${pieces[*]}" | sed 's/,/, /g')"
+        fi
     fi
 fi
 
@@ -212,11 +275,38 @@ if [[ "${SYNC_PRESENT}" == 0 ]]; then
     say "There is no NodeSpace Sync on this Mac, so nothing was removed."
     exit "${NOTHING_TO_REMOVE_EXIT}"
 fi
-if [[ -n "${LEFT}" ]]; then
-    warn "not removed without administrator rights: ${LEFT}. Run this script again with sudo."
+
+# Check what is actually still there, whatever each step reported.
+if [[ "${IS_ROOT}" == 1 ]]; then
+    [[ "${APP_PRODUCT}" != "sync" ]] || ! exists "${APP}" || LEFT="${LEFT:+${LEFT}, }the app"
+    ! exists "${SYSTEM_DAEMON}" || LEFT="${LEFT:+${LEFT}, }${SYSTEM_DAEMON#"${ROOT}"}"
+    ! exists "${SYSTEM_PLIST}" || LEFT="${LEFT:+${LEFT}, }${SYSTEM_PLIST#"${ROOT}"}"
+    [[ "${HAS_RECEIPT}" == 0 ]] || ! "${PKGUTIL}" --pkg-info "${PKG_ID}" >/dev/null 2>&1 || LEFT="${LEFT:+${LEFT}, }the package receipt"
+fi
+while IFS= read -r home; do
+    [[ -n "${home}" ]] || continue
+    ! exists "${home}/.nodespace/bin/nodespaced" || LEFT="${LEFT:+${LEFT}, }${home}/.nodespace/bin/nodespaced"
+    plist="${home}/Library/LaunchAgents/app.nodespace.daemon.plist"
+    if [[ -f "${plist}" ]] && is_sync_plist "${plist}"; then
+        LEFT="${LEFT:+${LEFT}, }${plist}"
+    fi
+done < <(user_homes)
+
+if [[ ${#FAILED[@]} -gt 0 || -n "${LEFT}" ]]; then
+    if [[ ${#FAILED[@]} -gt 0 ]]; then
+        warn "failed steps: $(IFS=';'; printf '%s' "${FAILED[*]}" | sed 's/;/; /g')."
+    fi
+    if [[ -n "${LEFT}" ]]; then
+        if [[ "${IS_ROOT}" == 1 ]]; then
+            warn "left on this Mac: ${LEFT}."
+        else
+            warn "not removed without administrator rights: ${LEFT}. Run this script again with sudo."
+        fi
+    fi
+    warn "NodeSpace Sync was NOT completely removed."
+    exit 1
 fi
 say "Your databases and everything else under ~/.nodespace stay on this Mac, and /usr/local/bin/nodespace (the NodeSpace command) is unchanged."
 say "Databases that were connected to NodeSpace Sync cannot be opened by the free NodeSpace until you reinstall NodeSpace Sync or export their content from it."
 say "To go back to the free NodeSpace, download it from ${CORE_DOWNLOAD}"
-
-[[ -z "${LEFT}" ]]
+exit 0
