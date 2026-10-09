@@ -2178,7 +2178,8 @@ mod tests {
         db.bind().await;
         db.add("ws-parent", "text").await;
         db.synced("ws-parent").await;
-        db.add("theirs", "text").await;
+        db.add_with("theirs", "text the cloud has", serde_json::json!({}))
+            .await;
         db.synced("theirs").await;
         db.add_with(
             "mine",
@@ -2219,7 +2220,7 @@ mod tests {
         assert!(n.removed_at <= n.saved_at && n.created_at <= n.modified_at);
         // Privacy: nothing the cloud holds is on this device's journal.
         let raw = std::fs::read_to_string(db.journal.path()).unwrap();
-        assert!(!raw.contains("content of theirs") && !raw.contains("content of ws-parent"));
+        assert!(!raw.contains("text the cloud has") && !raw.contains("content of ws-parent"));
         assert_eq!(raw.lines().count(), 1);
         // One notice, with the new cause, per saved note.
         let notice = notices.try_recv().unwrap();

@@ -724,6 +724,10 @@ impl ConflictJournal {
     /// current). The caller holds `self.io`.
     fn unsynced_fingerprints_locked(&self) -> HashSet<String> {
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        // A journal file that was removed under a running daemon makes the cache stale.
+        if !self.path.exists() && !self.rotated_path().exists() {
+            b.unsynced_seen = None;
+        }
         if b.unsynced_seen.is_none() {
             let mut seen = HashSet::new();
             for path in [self.rotated_path(), self.path.clone()] {
