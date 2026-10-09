@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sync UI simulation</title>
+  </head>
+  <body class="bg-background text-foreground">
+    <!-- A stand-in for core's shell: the settings pane, the overlay anchor and the modal slot. -->
+    <div class="relative min-h-screen p-8" id="shell">
+      <div id="overlay" style="position: absolute; top: 8px; right: 12px; z-index: 10"></div>
+      <div id="settings"></div>
+      <div id="labs"></div>
+    </div>
+    <div id="modals"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

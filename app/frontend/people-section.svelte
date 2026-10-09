@@ -203,7 +203,7 @@
 </script>
 
 {#if view.kind === 'ready' || view.kind === 'failed'}
-  <section class="mt-6" data-testid="people-section" data-viewer={view.viewer}>
+  <section class="mt-6 mb-6" data-testid="people-section" data-viewer={view.viewer}>
     <h3 class="text-foreground m-0 mb-1 text-[0.9375rem] font-semibold">People</h3>
     <p class="text-muted-foreground m-0 mb-4 text-sm leading-relaxed" data-testid="people-explanation">
       {ADD_EXPLANATION}
@@ -284,7 +284,7 @@
             data-role={row.role}
           >
             <span class="text-foreground min-w-[180px] flex-1 break-all">
-              {row.email}{#if row.isViewer}<span class="text-muted-foreground"> (you)</span>{/if}
+              {row.email}{#if row.isViewer}<span class="text-muted-foreground ml-1">(you)</span>{/if}
             </span>
             <span class="text-foreground w-16" data-testid="people-row-role">{roleName(row.role)}</span>
             <span class="text-muted-foreground w-44 text-xs" data-testid="people-row-status">

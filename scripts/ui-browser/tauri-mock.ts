@@ -1,0 +1,187 @@
+// The Tauri bridge for the browser simulation: stands in for `@tauri-apps/api/core` (invoke) and
+// `@tauri-apps/api/event` (listen), and holds a small fake daemon behind the plugin's commands.
+//
+// Drift guards: a call to a command the plugin does not register fails the way Tauri does
+// ("Command <name> not found"), `__REGISTERED__` being the plugin's own build.rs COMMANDS list;
+// the journeys test also requires a default handler for every registered command and nothing
+// else. The list_workspaces reply is the shared fixture the plugin crate's own test pins.
+import type { SyncStatus, Workspace } from '../../app/frontend/account';
+import type { AddedPerson, Member, PersonEntry } from '../../app/frontend/people';
+import type { ConflictEvent } from '../../app/frontend/workspace-state';
+import type { UninstallReport } from '../../app/frontend/uninstall';
+import listWorkspacesFixture from '../../app/frontend/fixtures/list-workspaces.json';
+
+declare const __REGISTERED__: string[];
+declare const __STATES__: Record<string, number>;
+declare const __EVENTS__: { status: string; conflict: string };
+
+const PREFIX = 'plugin:nodespace-sync|';
+
+type Args = Record<string, unknown> | undefined;
+type Handler = (args: Args) => unknown | Promise<unknown>;
+type Listener = (event: { payload: unknown }) => void;
+
+export const SIGNED_OUT: SyncStatus = { state: __STATES__.AUTH_REQUIRED, state_name: 'AUTH_REQUIRED', detail: '', user_email: '' };
+
+const listeners = new Map<string, Set<Listener>>();
+const calls: { command: string; args: Args }[] = [];
+const rejections = new Map<string, string>();
+const holds = new Map<string, { promise: Promise<void>; release: () => void }>();
+
+let status: SyncStatus = { ...SIGNED_OUT };
+let workspaces: Workspace[] = structuredClone(listWorkspacesFixture) as Workspace[];
+let members: Member[] = [];
+let people: PersonEntry[] = [];
+let uninstallReport: UninstallReport = { outcome: 'removed', signed_out: true, sign_out_error: null, detail: '' };
+
+export function emit(event: string, payload: unknown) {
+  for (const l of listeners.get(event) ?? []) l({ payload });
+}
+
+/** A status event as the plugin forwards it: `state` is the proto number of `state_name`. */
+function setStatus(next: Partial<SyncStatus>) {
+  const name = next.state_name ?? status.state_name;
+  if (!(name in __STATES__)) throw new Error(`${name} is not a daemon state`);
+  status = { ...status, ...next, state_name: name, state: __STATES__[name] };
+  emit(__EVENTS__.status, status);
+}
+
+const viewerRole = () => members.find((m) => m.status === 'active' && m.email === status.user_email)?.role ?? null;
+
+/** The daemon's refusal, as the plugin hands it to the frontend: the message alone. */
+const refuse = (message: string) => Promise.reject(message);
+
+const handlers: Record<string, Handler> = {
+  current_status: () => status,
+  subscribe_status: () => undefined,
+  subscribe_conflicts: () => undefined,
+  sign_in: () => {
+    // The daemon reports AUTHENTICATING once the browser sign-in starts.
+    setStatus({ state_name: 'AUTHENTICATING', detail: '', user_email: '' });
+    return 'attempt-1';
+  },
+  sign_out: () => {
+    setStatus({ ...SIGNED_OUT });
+  },
+  sign_out_and_unbind: () => {
+    setStatus({ ...SIGNED_OUT });
+  },
+  list_workspaces: () => workspaces,
+  list_tenant_members: () => members,
+  list_people: () => {
+    const role = viewerRole();
+    return role === 'owner' || role === 'tenant_admin' ? people : refuse('permission denied: only the owner or an admin can list people');
+  },
+  add_person: (args) => {
+    const role = viewerRole();
+    if (role !== 'owner' && role !== 'tenant_admin') return refuse('permission denied: members cannot add people');
+    const email = String(args?.email);
+    const asked = String(args?.role);
+    if (asked === 'tenant_admin' && role !== 'owner') return refuse('permission denied: only the owner can add an admin');
+    if (people.some((p) => p.email === email && p.status === 'active')) return refuse('This person is already in the workspace.');
+    people = people.filter((p) => p.email !== email).concat({ email, role: asked, status: 'active', claimed: false });
+    const added: AddedPerson = { outcome: 'added', email, role: asked, person_node_id: `p-${email}` };
+    return added;
+  },
+  remove_person: (args) => {
+    const role = viewerRole();
+    if (role !== 'owner' && role !== 'tenant_admin') return refuse('permission denied: members cannot remove people');
+    const email = String(args?.email);
+    people = people.map((p) => (p.email === email ? { ...p, status: 'removed' } : p));
+    members = members.map((m) => (m.email === email ? { ...m, status: 'removed' } : m));
+    return { outcome: 'removed', email };
+  },
+  set_person_role: (args) => {
+    if (viewerRole() !== 'owner') return refuse('permission denied: only the owner can change roles');
+    const id = String(args?.personId);
+    const next = String(args?.role);
+    members = members.map((m) => (m.person_id === id ? { ...m, role: next } : m));
+    people = people.map((p) => (members.find((m) => m.person_id === id)?.email === p.email ? { ...p, role: next } : p));
+  },
+  confirm_first_sync: () => {
+    setStatus({ state_name: 'SYNCING', detail: '', first_sync: null });
+  },
+  uninstall_sync: () => uninstallReport
+};
+
+export async function invoke<T>(command: string, args?: Args): Promise<T> {
+  if (!command.startsWith(PREFIX)) throw `Command ${command} not found`;
+  const name = command.slice(PREFIX.length);
+  calls.push({ command: name, args });
+  // Tauri's own answer to a command the plugin does not register.
+  if (!__REGISTERED__.includes(name)) throw `Command ${name} not found`;
+  const held = holds.get(name);
+  if (held) {
+    holds.delete(name);
+    await held.promise;
+  }
+  const rejection = rejections.get(name);
+  if (rejection !== undefined) throw rejection;
+  const handler = handlers[name];
+  if (!handler) throw `The simulation has no handler for ${name}`;
+  return (await handler(args)) as T;
+}
+
+export async function listen(event: string, handler: Listener): Promise<() => void> {
+  if (event !== __EVENTS__.status && event !== __EVENTS__.conflict) throw `The plugin emits no event named ${event}`;
+  if (!listeners.has(event)) listeners.set(event, new Set());
+  listeners.get(event)!.add(handler);
+  return () => listeners.get(event)?.delete(handler);
+}
+
+/** Replaces the page's tauri internals for components that read them directly (none today). */
+export function convertFileSrc(path: string) {
+  return path;
+}
+
+/** What the journeys test drives. */
+const control = {
+  workspacesFixture: () => structuredClone(listWorkspacesFixture),
+  /** A raw invoke from the page, for the drift checks; a failure comes back as its text. */
+  invokeRaw: (command: string) => invoke(command).catch((e) => String(e)),
+  registeredHandlers: () => Object.keys(handlers),
+  reset() {
+    listeners.forEach((set) => set.clear());
+    calls.length = 0;
+    rejections.clear();
+    holds.clear();
+    status = { ...SIGNED_OUT };
+    workspaces = structuredClone(listWorkspacesFixture) as Workspace[];
+    members = [];
+    people = [];
+    uninstallReport = { outcome: 'removed', signed_out: true, sign_out_error: null, detail: '' };
+  },
+  /** Merges onto the current status and emits it, as the plugin's forwarder does. */
+  setStatus,
+  seed(data: { workspaces?: Workspace[]; members?: Member[]; people?: PersonEntry[]; uninstall?: UninstallReport }) {
+    if (data.workspaces) workspaces = data.workspaces;
+    if (data.members) members = data.members;
+    if (data.people) people = data.people;
+    if (data.uninstall) uninstallReport = data.uninstall;
+  },
+  emitConflict: (event: ConflictEvent) => emit(__EVENTS__.conflict, event),
+  /** The next call of `command` fails with `message` until cleared (message null). */
+  reject(command: string, message: string | null) {
+    if (message === null) rejections.delete(command);
+    else rejections.set(command, message);
+  },
+  /** The next call of `command` waits until `release(command)`. */
+  hold(command: string) {
+    let release = () => {};
+    const promise = new Promise<void>((resolve) => (release = resolve));
+    holds.set(command, { promise, release });
+    holdReleases.set(command, release);
+  },
+  release(command: string) {
+    holdReleases.get(command)?.();
+    holdReleases.delete(command);
+  },
+  calls: () => calls.map((c) => ({ command: c.command, args: c.args })),
+  clearCalls: () => void (calls.length = 0)
+};
+const holdReleases = new Map<string, () => void>();
+
+// A journey that needs the very first read to fail sets this before the page loads.
+for (const [command, message] of Object.entries((window as any).__mockPreset?.reject ?? {})) rejections.set(command, String(message));
+
+(window as unknown as { __mock: typeof control }).__mock = control;
