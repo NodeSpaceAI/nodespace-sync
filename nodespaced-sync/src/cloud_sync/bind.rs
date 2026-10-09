@@ -843,6 +843,27 @@ mod tests {
             "only the ordinary note is shared"
         );
         state.lock().await.set_sync_ai_chats(true);
+        state
+            .lock()
+            .await
+            .chat_sync_setting()
+            .set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        assert_eq!(
+            count_nodes_to_share(&ns, &state).await.unwrap(),
+            base + 1,
+            "on, but no chat was created here (they are not recorded): still not shared"
+        );
+        {
+            let st = state.lock().await;
+            let cell = st.chat_sync_setting();
+            for id in [
+                chat,
+                "cccccccc-0000-0000-0000-000000000002",
+                "cccccccc-0000-0000-0000-000000000003",
+            ] {
+                cell.record_created_here(id);
+            }
+        }
         assert!(
             count_nodes_to_share(&ns, &state).await.unwrap() >= base + 3,
             "with chat sync on the chat and the note under it are shared too"

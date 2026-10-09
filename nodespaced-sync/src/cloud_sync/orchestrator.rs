@@ -203,6 +203,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
 
         // --- Step 1 — token or wait ---
         if handles.current_token().await.is_none() {
+            // Signed out: nothing read under the old session stands.
+            super::chat_sync::begin_session(&handles.sync_state).await;
             let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
                 reason: crate::auth::ReauthReason::NeverAuthenticated,
             });
@@ -361,6 +363,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // The AI-chat gate of this database (ADR-085): off until the person turns chat
         // sync on, and read from the Sync-owned state, never from core. Every request the
         // push paths send and every change the pull paths apply passes it.
+        // Whatever an earlier connection (or an earlier identity on this database) read is
+        // forgotten: this connection's gates start unread and open only on its own read.
+        super::chat_sync::begin_session(&handles.sync_state).await;
         let chat_gate = ChatGate::new(
             handles.sync_state.lock().await.chat_sync_setting(),
             node_service.clone(),
@@ -473,6 +478,26 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 }
             })
         };
+
+        // The AI-chat policy task (ADR-085 §4): reads the member's "Sync AI chats" row
+        // when the session connects and every minute after, publishes it to every chat
+        // gate (an unreadable row blocks chats), keeps the private collection, and on a
+        // change to ON fetches the cloud's chats and kicks the push sweep. It stops with
+        // the iteration, like the other per-connection tasks.
+        let chat_policy = tokio::spawn(
+            super::chat_sync::ChatPolicyTask {
+                config: config.clone(),
+                sync_state: handles.sync_state.clone(),
+                local: sync_service_local.clone(),
+                gate: chat_gate.clone(),
+                echo: echo.clone(),
+                token_rx: token_rx.clone(),
+                hub: handles.chat_policy.clone(),
+                sweep_kick: handles.enable_sync_tx.clone(),
+                cancel: cancel.clone(),
+            }
+            .run(),
+        );
 
         // Per-iteration cancellation for the Supabase sync service, distinct from
         // the orchestrator-SESSION-wide `cancel` (shared across every iteration —
@@ -926,6 +951,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         startup_sweep.abort();
         gap_catch_up_task.abort();
         push_gate.abort();
+        chat_policy.abort();
         // Await the aborted sweep before the next iteration spawns a replacement
         // (C1). `abort` only flags cancellation at the next poll, so a sweep
         // parked mid-HTTP could otherwise complete one more cloud write
@@ -942,6 +968,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let _ = startup_sweep.await;
         let _ = gap_catch_up_task.await;
         let _ = push_gate.await;
+        let _ = chat_policy.await;
         let uptime = iter_start.elapsed();
 
         if cancel.is_cancelled() {
@@ -1263,11 +1290,22 @@ impl PushSweepContext {
 
         // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
         // hold is skipped (same gate the migration push uses).
-        let all = self
+        let mut all = self
             .node_service
             .query_nodes(NodeFilter::default())
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
+        // A listing of every node leaves out a chat's messages, so they are read by
+        // type; the chat gate below decides which of them may go.
+        {
+            let listed: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
+            all.extend(
+                nodespace_sync::chat_sync::chat_family_nodes(&self.node_service)
+                    .await?
+                    .into_iter()
+                    .filter(|n| !listed.contains(&n.id)),
+            );
+        }
         // A member's local seeded person is never pushed (the member binds the
         // workspace person node instead), so it is not a candidate either.
         let seed = self
@@ -1299,7 +1337,9 @@ impl PushSweepContext {
         // unsynced candidates only so the ancestry walk is not repeated for the whole
         // snapshot. The writer refuses these too; filtering here keeps them out of the
         // retry, poison and conflict bookkeeping.
-        if !gate.allows_chats() {
+        // Judged even with chat sync on: only a chat created in this database and filed
+        // for the member's private collection is a candidate (ADR-085 §5).
+        {
             let mut permitted = Vec::with_capacity(unsynced.len());
             for id in unsynced {
                 match by_id.get(&id) {
@@ -5202,7 +5242,21 @@ mod tests {
     fn gate_for(ns: &Arc<NodeService>, on: bool) -> ChatGate {
         let setting = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
         setting.set_read(Some(on));
+        if on {
+            admit_the_chats(&setting);
+        }
         ChatGate::new(setting, ns.clone())
+    }
+
+    const PRIVATE_COLLECTION: &str = "eeeeeeee-0000-0000-0000-00000000000a";
+
+    /// The state an ON setting needs before a chat is admitted: the private collection
+    /// is known and the chat graph was created in this database.
+    fn admit_the_chats(setting: &nodespace_sync::chat_policy::ChatSyncSetting) {
+        setting.set_private_collection(Some(PRIVATE_COLLECTION));
+        for id in [CHAT_ID, CHAT_MSG, CHAT_NOTE] {
+            setting.record_created_here(id);
+        }
     }
 
     /// Run the connect-heal sweep over the chat graph with the sweep's own gate and the
@@ -5300,6 +5354,38 @@ mod tests {
         );
     }
 
+    /// With chat sync ON the sweep's own candidate filter still holds a chat this database
+    /// did not create back, even if the writer's gate would let it through: each layer
+    /// applies the admission rule alone (ADR-085 §5).
+    #[tokio::test]
+    async fn with_chat_sync_on_the_sweeps_filter_alone_holds_a_foreign_chat_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = local_graph_with_a_chat(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(accepting_cloud()).await;
+        let (mut ctx, _state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        // The writer's gate admits the chat graph; the sweep's gate is on but admits none.
+        ctx.writer = ctx.writer.clone().with_chat_gate(gate_for(&ns, true));
+        let unadmitted = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
+        unadmitted.set_read(Some(true));
+        unadmitted.set_private_collection(Some(PRIVATE_COLLECTION));
+        ctx.chat_gate = ChatGate::new(unadmitted, ns.clone());
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        let inserts: Vec<SeenRequest> = requests
+            .iter()
+            .filter(|(_, p, _)| p.starts_with("/rest/v1/rpc/insert_node_with_member_of"))
+            .cloned()
+            .collect();
+        assert_eq!(mentions_a_chat(&inserts), Vec::<String>::new());
+        assert!(
+            requests.iter().any(|(_, _, b)| b.contains(ORDINARY_NOTE)),
+            "the ordinary graph is still swept"
+        );
+    }
+
     /// The stored setting, not a test knob, is what turns chat sync on: the database's
     /// state cell drives the gate the sweep reads.
     #[tokio::test]
@@ -5313,15 +5399,78 @@ mod tests {
         ctx.writer = ctx.writer.clone().with_chat_gate(gate.clone());
         ctx.chat_gate = gate;
         sync_state.lock().await.set_sync_ai_chats(true);
+        admit_the_chats(&sync_state.lock().await.chat_sync_setting());
 
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
             .await
             .unwrap();
 
         let requests = seen.lock().unwrap().clone();
+        let chat_insert = requests
+            .iter()
+            .find(|(_, p, b)| {
+                p.starts_with("/rest/v1/rpc/insert_node_with_member_of") && b.contains(CHAT_ID)
+            })
+            .unwrap_or_else(|| {
+                panic!("the chat is swept when the person turned chat sync on: {requests:?}")
+            });
+        let body: serde_json::Value = serde_json::from_str(&chat_insert.2).unwrap();
+        assert_eq!(
+            body["p_collection_id"], PRIVATE_COLLECTION,
+            "filed into the private collection"
+        );
+        for part in [CHAT_MSG, CHAT_NOTE] {
+            let insert = requests
+                .iter()
+                .find(|(_, p, b)| {
+                    p.starts_with("/rest/v1/rpc/insert_node_with_member_of") && b.contains(part)
+                })
+                .unwrap_or_else(|| panic!("{part} under the chat is swept too: {requests:?}"));
+            let body: serde_json::Value = serde_json::from_str(&insert.2).unwrap();
+            assert_eq!(body["p_collection_id"], PRIVATE_COLLECTION, "{part}");
+        }
+        for (_, p, b) in &requests {
+            if p.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                && b.contains("ordinary note")
+            {
+                let body: serde_json::Value = serde_json::from_str(b).unwrap();
+                assert_ne!(
+                    body["p_collection_id"], PRIVATE_COLLECTION,
+                    "an ordinary note is not filed privately"
+                );
+            }
+        }
+    }
+
+    /// Chat sync on is not enough for a chat the cloud sent (never created here): the
+    /// sweep leaves it out.
+    #[tokio::test]
+    async fn the_sweep_never_sends_a_chat_this_database_did_not_create_even_when_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = local_graph_with_a_chat(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(accepting_cloud()).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let gate = ChatGate::new(sync_state.lock().await.chat_sync_setting(), ns.clone());
+        ctx.writer = ctx.writer.clone().with_chat_gate(gate.clone());
+        ctx.chat_gate = gate;
+        sync_state.lock().await.set_sync_ai_chats(true);
+        // The collection is known, but the chat graph was never recorded as created here.
+        sync_state
+            .lock()
+            .await
+            .chat_sync_setting()
+            .set_private_collection(Some(PRIVATE_COLLECTION));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(mentions_a_chat(&requests), Vec::<String>::new());
         assert!(
-            requests.iter().any(|(_, _, b)| b.contains(CHAT_ID)),
-            "the chat is swept when the person turned chat sync on: {requests:?}"
+            requests.iter().any(|(_, _, b)| b.contains(ORDINARY_NOTE)),
+            "the ordinary graph is still swept"
         );
     }
 
@@ -5510,6 +5659,8 @@ mod tests {
             schema: "tenant_test".to_string(),
             signout_rx: watch::channel(0u64).1,
             enable_sync_rx: watch::channel(0u64).1,
+            enable_sync_tx: watch::channel(0u64).0,
+            chat_policy: super::super::ChatPolicyHub::default(),
             user_email_tx: watch::channel(String::new()).0,
             state_root: dir.path().to_path_buf(),
             conflict_tx: nodespace_sync::conflict_journal::notice_channel(),

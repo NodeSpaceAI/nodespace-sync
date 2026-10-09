@@ -136,6 +136,22 @@ pub struct SyncStateData {
     #[serde(default)]
     pub chat_child_ids: Vec<String>,
 
+    /// Ids of chats (and rows under them) created in THIS database: the only ones a
+    /// device first-uploads (ADR-085 §5). Ids only. Cleared when the workspace is left.
+    #[serde(default)]
+    pub created_here_chat_ids: Vec<String>,
+
+    /// The member's private collection in the bound workspace (ADR-085 §2): where their
+    /// chats are filed on first upload. Cleared when the workspace is left.
+    #[serde(default)]
+    pub private_collection_id: Option<String>,
+
+    /// Ids of chats the pull applied from the cloud. Unlike the two sets above this
+    /// survives an unbind: the local copies stay, and they must never be taken for chats
+    /// this database created.
+    #[serde(default)]
+    pub received_chat_ids: Vec<String>,
+
     /// The Supabase uid (`sub`) that `bound_person_id` was bound for. Lets the
     /// identity-bind step detect when a *different* user signs in on a device that
     /// resumed a prior user's persisted session: if the signed-in uid differs from
@@ -193,10 +209,11 @@ pub struct SyncStateData {
     #[serde(default)]
     pub local_uid: Option<String>,
 
-    /// The person's "Sync AI chats" choice for this database's workspace (ADR-085
-    /// §4). `None` (never set) and `false` both mean off; only an explicit `true`
-    /// lets a chat cross the wire. A stored value that is not a boolean reads as
-    /// `None`, so a damaged setting blocks chats instead of failing the whole load.
+    /// The last "Sync AI chats" value read from the cloud (ADR-085 §4), kept to show
+    /// the setting before the next read. It is a CACHE FOR DISPLAY ONLY: the cloud row is
+    /// the source of truth, and at start the gate is unread (blocking) whatever this
+    /// holds; only a successful cloud read lets a chat cross the wire. A stored value
+    /// that is not a boolean reads as `None`.
     #[serde(default, deserialize_with = "lenient_bool")]
     pub sync_ai_chats: Option<bool>,
 }
@@ -361,10 +378,16 @@ impl SyncStateManager {
             SyncStateData::default()
         };
 
-        let state_chat_choice = state.sync_ai_chats;
+        let own_collection = state
+            .bound_person_id
+            .as_deref()
+            .map(crate::chat_sync::private_collection_id);
         let chat_ids = crate::chat_policy::ChatIdSnapshot {
             known: state.known_chat_ids.clone(),
             cloud_children: state.chat_child_ids.clone(),
+            created_here: state.created_here_chat_ids.clone(),
+            received: state.received_chat_ids.clone(),
+            private_collection: state.private_collection_id.clone(),
         };
         Ok(Self {
             file_path,
@@ -383,9 +406,11 @@ impl SyncStateManager {
             failed_live_apply_floor: None,
             failed_live_apply_generation: 0,
             chat_setting: {
+                // Unread until the cloud row is read (fail-closed): the cached value in
+                // the state file never lets a chat out on its own.
                 let setting = ChatSyncSetting::unknown();
-                setting.set_read(state_chat_choice);
                 setting.load_ids(chat_ids);
+                setting.set_own_collection(own_collection.as_deref());
                 setting
             },
         })
@@ -404,6 +429,9 @@ impl SyncStateManager {
             Some((version, ids)) => {
                 self.state.known_chat_ids = ids.known;
                 self.state.chat_child_ids = ids.cloud_children;
+                self.state.created_here_chat_ids = ids.created_here;
+                self.state.received_chat_ids = ids.received;
+                self.state.private_collection_id = ids.private_collection;
                 Some(version)
             }
             None => None,
@@ -823,6 +851,12 @@ impl SyncStateManager {
     /// the cached binding belongs to the current user or a previous one.
     pub fn set_bound_person_id(&mut self, person_node_id: &str, uid: &str) {
         self.state.bound_person_id = Some(person_node_id.to_string());
+        let own = crate::chat_sync::private_collection_id(person_node_id);
+        self.chat_setting.set_own_collection(Some(&own));
+        // A private collection recorded for another person is not this person's.
+        if self.chat_setting.private_collection().as_deref() != Some(own.as_str()) {
+            self.chat_setting.set_private_collection(None);
+        }
         self.state.local_person_id = Some(person_node_id.to_string());
         self.state.local_uid = Some(uid.to_string());
         self.state.bound_uid = Some(uid.to_string());
@@ -841,6 +875,7 @@ impl SyncStateManager {
     /// the previous user's PersonNode. Caller persists via `save`.
     pub fn clear_bound_person_id(&mut self) {
         self.state.bound_person_id = None;
+        self.chat_setting.set_own_collection(None);
         self.state.bound_uid = None;
     }
 
@@ -991,11 +1026,14 @@ impl SyncStateManager {
         self.state.bound_at = None;
         self.state.workspace_terminal = None;
         self.state.removal_at = None;
-        // The choice belongs to the workspace being left; the next one starts off.
+        // The choice belongs to the workspace being left; the next one starts unread
+        // (blocking) and is read from that workspace's cloud row.
         self.state.sync_ai_chats = None;
-        self.chat_setting.set_read(None);
+        self.chat_setting.set_unreadable();
         self.state.known_chat_ids.clear();
         self.state.chat_child_ids.clear();
+        self.state.created_here_chat_ids.clear();
+        self.state.private_collection_id = None;
         self.chat_setting.clear_known();
         // The map and cursors describe the old workspace; the next one starts clean.
         self.reset_workspace_data();
@@ -1008,15 +1046,23 @@ impl SyncStateManager {
         self.chat_setting.clone()
     }
 
-    /// The stored choice: `None` when never set. Off unless `Some(true)`.
+    /// The last value read from the cloud, for display: `None` when never read. Not what
+    /// the gates use (they use the shared cell, which only a cloud read sets).
     pub fn sync_ai_chats(&self) -> Option<bool> {
         self.state.sync_ai_chats
     }
 
-    /// Record the choice and publish it to every gate. Caller persists via `save`.
+    /// Record a value READ FROM THE CLOUD (or just written to it) and publish it to every
+    /// gate. Caller persists via `save`.
     pub fn set_sync_ai_chats(&mut self, on: bool) {
         self.state.sync_ai_chats = Some(on);
         self.chat_setting.set_read(Some(on));
+    }
+
+    /// The cloud value could not be read: every gate blocks chats until it can be. The
+    /// cached display value is kept. Caller persists via `save` if it wants the ids saved.
+    pub fn set_sync_ai_chats_unreadable(&mut self) {
+        self.chat_setting.set_unreadable();
     }
 
     // ── Pending cloud deletes ─────────────────────────────────────────────────
@@ -2231,15 +2277,76 @@ mod tests {
             .is_empty());
     }
 
-    /// The setting is OFF for a database that never set it, and only an explicit,
-    /// saved `true` turns it on and survives a restart.
+    /// The record of chats created here and the private collection ride the state file
+    /// and a restart, and leaving the workspace forgets both.
     #[test]
-    fn sync_ai_chats_is_off_by_default_and_on_only_when_set_and_saved() {
+    fn created_here_ids_and_the_private_collection_survive_a_restart_and_an_unbind_clears_them() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let cell = mgr.chat_sync_setting();
+        assert!(cell.record_created_here("chat-1"));
+        assert!(!cell.record_created_here("chat-1"), "recorded once");
+        cell.set_private_collection(Some("coll-1"));
+        mgr.save().unwrap();
+        // Recorded after the save: owed to the next one.
+        cell.record_created_here("chat-2");
+
+        let first = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(first.data().created_here_chat_ids, ["chat-1"]);
+        assert_eq!(
+            first.data().private_collection_id.as_deref(),
+            Some("coll-1")
+        );
+        let restarted = first.chat_sync_setting();
+        assert!(restarted.is_created_here("chat-1"));
+        assert!(!restarted.is_created_here("chat-2"), "not yet saved");
+        assert_eq!(restarted.private_collection().as_deref(), Some("coll-1"));
+
+        mgr.clear_workspace_binding();
+        mgr.save().unwrap();
+        assert!(
+            !cell.is_created_here("chat-1"),
+            "the shared cell is cleared"
+        );
+        assert_eq!(cell.private_collection(), None);
+        let after = SyncStateManager::load(path).unwrap();
+        assert!(after.data().created_here_chat_ids.is_empty());
+        assert_eq!(after.data().private_collection_id, None);
+    }
+
+    /// A private collection recorded for one person is dropped when another person binds,
+    /// and kept when the same person binds again.
+    #[test]
+    fn a_private_collection_belongs_to_the_person_who_bound() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.set_bound_person_id("person-a", "uid-a");
+        let a = crate::chat_sync::private_collection_id("person-a");
+        mgr.chat_sync_setting().set_private_collection(Some(&a));
+        mgr.set_bound_person_id("person-a", "uid-a");
+        assert_eq!(
+            mgr.chat_sync_setting().private_collection().as_deref(),
+            Some(a.as_str())
+        );
+        mgr.set_bound_person_id("person-b", "uid-b");
+        assert_eq!(mgr.chat_sync_setting().private_collection(), None);
+        assert_eq!(
+            mgr.chat_sync_setting().own_collection().as_deref(),
+            Some(crate::chat_sync::private_collection_id("person-b").as_str())
+        );
+    }
+
+    /// The setting is unread (blocking) for a database that never read it; a value read
+    /// from the cloud turns it on, and a restart forgets that: the cache is for display.
+    #[test]
+    fn sync_ai_chats_is_unread_by_default_and_a_restart_never_turns_it_on() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("s.json");
         let mut mgr = SyncStateManager::load(path.clone()).unwrap();
         assert_eq!(mgr.sync_ai_chats(), None);
-        assert_eq!(mgr.chat_sync_setting().state(), SettingState::Off);
+        // Never read from the cloud: unread, which blocks exactly like off.
+        assert_eq!(mgr.chat_sync_setting().state(), SettingState::Unknown);
         assert!(!mgr.chat_sync_setting().is_on());
 
         // A gate built BEFORE the change sees it at once: the cell is shared.
@@ -2248,9 +2355,12 @@ mod tests {
         assert!(cell.is_on());
         mgr.save().unwrap();
 
+        // The cached value is kept for display, but a restart does NOT turn chat sync on:
+        // only a read of the cloud row does.
         let reloaded = SyncStateManager::load(path.clone()).unwrap();
         assert_eq!(reloaded.sync_ai_chats(), Some(true));
-        assert!(reloaded.chat_sync_setting().is_on());
+        assert!(!reloaded.chat_sync_setting().is_on());
+        assert_eq!(reloaded.chat_sync_setting().state(), SettingState::Unknown);
 
         let mut off = reloaded;
         off.set_sync_ai_chats(false);
@@ -2301,6 +2411,11 @@ mod tests {
         mgr.clear_workspace_binding();
         assert_eq!(mgr.sync_ai_chats(), None);
         assert!(!cell.is_on(), "gates built earlier see the reset");
+        assert_eq!(
+            cell.state(),
+            SettingState::Unknown,
+            "unread until the new workspace's row is read"
+        );
     }
 
     // ── mark_synced ───────────────────────────────────────────────────────────

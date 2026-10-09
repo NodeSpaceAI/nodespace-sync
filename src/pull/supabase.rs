@@ -155,6 +155,30 @@ impl RemoteApply {
         }
     }
 
+    /// Does this change concern the member's private collection (`own`, when known): the
+    /// row itself, or an edge with it at either end? A node row that carries a
+    /// `sync-collection` field group counts too, whatever its id. That group is what a
+    /// private collection is built from; a local store that does not register the
+    /// sync-collection type cannot hold it, so such a row is never applied (the owner's
+    /// chats are filed into the collection in the cloud only). An id-only edge delete
+    /// names no endpoint and never matches here.
+    pub fn concerns_private_collection(&self, own: Option<&str>) -> bool {
+        match self {
+            RemoteApply::NodeUpsert { node } => {
+                own == Some(node.id.as_str())
+                    || node
+                        .properties
+                        .as_object()
+                        .is_some_and(|p| p.contains_key("sync-collection"))
+            }
+            RemoteApply::NodeDelete { id } => own == Some(id.as_str()),
+            RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
+                own.is_some_and(|c| rel.in_node == c || rel.out_node == c)
+            }
+            RemoteApply::RelDeleteById { .. } => false,
+        }
+    }
+
     /// Bare node/edge id this change targets (for logging + echo keying).
     pub fn id(&self) -> &str {
         match self {

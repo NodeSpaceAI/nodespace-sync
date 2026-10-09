@@ -546,15 +546,17 @@ impl PostgrestWriter {
     }
 
     /// Refuse a request that names a chat. `what` is the id reported in the error.
-    async fn permit(&self, subject: Subject<'_>, what: &str) -> Result<()> {
-        match self.chat_gate.judge(subject).await {
-            Judgement::Permitted => match match subject {
+    /// Returns whether the subject is an admitted chat (or under one), which belongs in
+    /// the member's private collection.
+    async fn permit(&self, subject: Subject<'_>, what: &str) -> Result<bool> {
+        match self.chat_gate.judge_detail(subject).await {
+            (Judgement::Permitted, in_private) => match match subject {
                 Subject::Node { id, .. } | Subject::Id(id) => {
                     self.built_in_gate.judge_node(id).await
                 }
                 Subject::Edge { from, to } => self.built_in_gate.judge_edge(from, to).await,
             } {
-                BuiltInVerdict::Clear => Ok(()),
+                BuiltInVerdict::Clear => Ok(in_private),
                 BuiltInVerdict::BuiltIn => Err(anyhow::Error::new(BuiltInWithheld {
                     id: what.to_string(),
                 })),
@@ -562,30 +564,41 @@ impl PostgrestWriter {
                     id: what.to_string(),
                 })),
             },
-            Judgement::Chat => Err(anyhow::Error::new(ChatWithheld {
+            (Judgement::Chat, _) => Err(anyhow::Error::new(ChatWithheld {
                 id: what.to_string(),
             })),
-            Judgement::CouldNotClassify => Err(anyhow::Error::new(ChatNotClassified {
+            (Judgement::CouldNotClassify, _) => Err(anyhow::Error::new(ChatNotClassified {
                 id: what.to_string(),
             })),
         }
     }
 
-    /// Gate for a request carrying a node row (its `id` and `node_type`).
-    async fn permit_node_row(&self, row: &Value) -> Result<()> {
+    /// Gate for a request carrying a node row (its `id` and `node_type`). Returns the
+    /// collection the row must be filed into when it is an admitted chat.
+    async fn permit_node_row(&self, row: &Value) -> Result<Option<String>> {
         let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
         let node_type = row.get("node_type").and_then(Value::as_str);
-        self.permit(Subject::Node { id, node_type }, id).await
+        if self.permit(Subject::Node { id, node_type }, id).await? {
+            // The gate admits a chat only while the private collection is known; a
+            // collection that vanished in between withholds the chat.
+            return match self.chat_gate.private_collection() {
+                Some(c) => Ok(Some(c)),
+                None => Err(anyhow::Error::new(ChatWithheld { id: id.to_string() })),
+            };
+        }
+        Ok(None)
     }
 
     /// Gate for a request that names one id.
     async fn permit_id(&self, id: &str) -> Result<()> {
-        self.permit(Subject::Id(id), id).await
+        self.permit(Subject::Id(id), id).await.map(|_| ())
     }
 
     /// Gate for a request that names an edge by its endpoints.
     async fn permit_edge(&self, from: &str, to: &str) -> Result<()> {
-        self.permit(Subject::Edge { from, to }, from).await
+        self.permit(Subject::Edge { from, to }, from)
+            .await
+            .map(|_| ())
     }
 
     fn auth(&self, req: reqwest::RequestBuilder, jwt: &str) -> reqwest::RequestBuilder {
@@ -734,12 +747,23 @@ impl PostgrestWriter {
         collection_id: &str,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
-        let collection_id = super::landing_collection(Some(collection_id));
         let id = require_id(node)?;
-        self.permit_node_row(node).await?;
+        // An admitted AI chat (or something under one) is filed into its creator's
+        // private collection whatever collection the caller named (ADR-085 §2): no other
+        // collection may hold its first copy.
+        let private = self.permit_node_row(node).await?;
+        let collection_id = match private.as_deref() {
+            Some(private) => private,
+            None => super::landing_collection(Some(collection_id)),
+        };
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
         let (mut status, mut body) = self.call_insert_node_with_member_of(jwt, &args).await?;
-        if is_fk_violation(status, &body) && fk_violation_names_collection(&body, collection_id) {
+        // A missing default collection is seeded; a missing private collection is not (a
+        // placeholder would be an open collection holding a chat), the push fails instead.
+        if private.is_none()
+            && is_fk_violation(status, &body)
+            && fk_violation_names_collection(&body, collection_id)
+        {
             warn!(
                 collection = collection_id,
                 "atomic node insert: collection row missing in cloud — seeding it and retrying once"
@@ -759,8 +783,13 @@ impl PostgrestWriter {
             // own `nodes` row is not yet in cloud, seed it and retry once — so the
             // 23505 re-push branch reaches the same steady state as the first-push
             // path instead of dropping the membership.
-            self.ensure_member_of_healing_collection(jwt, id, collection_id)
-                .await?;
+            if private.is_some() {
+                // Never seed a placeholder for a private collection (see above).
+                self.ensure_member_of(jwt, id, collection_id, None).await?;
+            } else {
+                self.ensure_member_of_healing_collection(jwt, id, collection_id)
+                    .await?;
+            }
             // No echo entry: the `nodes` row was NOT written, so there is no
             // Realtime round-trip of ours to suppress. Recording `version` here
             // would claim a cloud write that never happened, which both swallows a
@@ -2572,21 +2601,102 @@ mod tests {
         );
     }
 
-    /// With chat sync on the same chat is sent, and its machine-bound properties are
-    /// still stripped by the schema's `local_only` flag (the row builder), not by name.
-    #[tokio::test]
-    async fn with_chat_sync_on_a_chat_is_sent() {
+    /// A gate with chat sync on and the member's private collection known.
+    fn on_gate(created_here: &[&str]) -> ChatGate {
         let setting = crate::chat_policy::ChatSyncSetting::unknown();
         setting.set_read(Some(true));
-        let (writer, requests) =
-            recording_writer(ChatGate::by_type_only().with_setting(setting)).await;
+        setting.set_private_collection(Some(PRIVATE));
+        for id in created_here {
+            setting.record_created_here(id);
+        }
+        ChatGate::by_type_only().with_setting(setting)
+    }
+
+    const PRIVATE: &str = "eeeeeeee-0000-0000-0000-00000000000a";
+
+    /// With chat sync on, a chat created in this database is sent, FILED INTO THE
+    /// MEMBER'S PRIVATE COLLECTION whatever collection the caller named, and its
+    /// machine-bound properties are still stripped by the schema's `local_only` flag
+    /// (the row builder), not by name.
+    #[tokio::test]
+    async fn with_chat_sync_on_a_chat_created_here_is_sent_into_the_private_collection() {
+        let gate = on_gate(&["chat-1"]);
+        gate.note_chat("chat-1");
+        let (writer, requests) = recording_writer(gate).await;
         let _ = writer
             .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
             .await;
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the chat reached the cloud");
+        let body: Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(
-            requests.lock().unwrap().len(),
-            1,
-            "the chat reached the cloud"
+            body["p_collection_id"], PRIVATE,
+            "filed into the private collection, not the one the caller named"
+        );
+    }
+
+    /// With chat sync on, a chat this database did not create (it came from the cloud)
+    /// is still refused before any request, and so is a created one when the private
+    /// collection is not known.
+    #[tokio::test]
+    async fn with_chat_sync_on_a_foreign_chat_or_no_private_collection_sends_nothing() {
+        // On, but not created here.
+        let (writer, requests) = recording_writer(on_gate(&[])).await;
+        writer.chat_gate().note_chat("chat-1");
+        let e = writer
+            .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "{e:#}");
+        // Created here, but no private collection.
+        let gate = on_gate(&["chat-1"]);
+        gate.setting().set_private_collection(None);
+        let (writer, requests2) = recording_writer(gate).await;
+        let e = writer
+            .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "{e:#}");
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(requests2.lock().unwrap().is_empty());
+    }
+
+    /// A private collection that is missing in the cloud is never seeded as a
+    /// placeholder (an open collection would end up holding a chat): the push fails.
+    #[tokio::test]
+    async fn a_missing_private_collection_is_not_seeded_as_a_placeholder() {
+        use crate::push::test_server;
+        let gate = on_gate(&["chat-1"]);
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.ends_with("/rpc/insert_node_with_member_of") {
+                (
+                    409,
+                    format!(
+                        r#"{{"code":"23503","message":"insert or update on table \"relationships\" violates foreign key constraint","details":"Key (in_node)=({PRIVATE}) is not present in table \"nodes\"."}}"#
+                    ),
+                )
+            } else {
+                (201, String::new())
+            }
+        });
+        let (base, seen, _requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_chat_gate(gate);
+        let out = writer
+            .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
+            .await;
+        assert!(
+            !matches!(out, Ok(InsertNodeOutcome::Inserted { .. })),
+            "{out:?}"
+        );
+        let paths = seen.lock().unwrap().clone();
+        assert_eq!(
+            paths,
+            vec!["/rest/v1/rpc/insert_node_with_member_of".to_string()],
+            "no placeholder collection was written and no retry made: {paths:?}"
         );
     }
 

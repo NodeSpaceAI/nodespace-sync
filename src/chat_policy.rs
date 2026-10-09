@@ -73,6 +73,14 @@ fn schema_chat_types() -> &'static HashSet<String> {
     })
 }
 
+/// Every node type of the chat family known from the core schemas, sorted: the base, its
+/// subtypes and the message type. For listing local chats by type.
+pub fn chat_family_types() -> Vec<String> {
+    let mut v: Vec<String> = schema_chat_types().iter().cloned().collect();
+    v.sort();
+    v
+}
+
 /// The chat family among `ids`, given each type's `extends` parent: the base, the
 /// message type, and every type whose `extends` chain reaches the base.
 fn chat_family_from_extends<'a>(
@@ -130,6 +138,22 @@ struct IdSets {
     /// case). Nothing local shows it, so the live check cannot confirm or clear it; it
     /// ends when an edge from a clear parent arrives.
     cloud_children: HashSet<String>,
+    /// Ids of chats (and what sits under them) that were created in THIS database: the
+    /// only ones a device first-uploads (ADR-085 §5). A chat received from the cloud is
+    /// never recorded, so it can only return to the cloud from the database where it
+    /// was created, under its creator's setting.
+    created_here: HashSet<String>,
+    /// Ids of chats the pull applied from the cloud. Kept across an unbind (the local
+    /// copies stay), so a chat that came from a workspace can never be taken for one this
+    /// database created, whatever happens to the sync marks.
+    received: HashSet<String>,
+    /// The member's private collection in the workspace, once known (ADR-085 §2). A chat
+    /// is filed into it on its first push; with none known no chat can cross.
+    private_collection: Option<String>,
+    /// The id the member's private collection has (or will have) in the workspace, derived
+    /// from the bound person. Not persisted: it is recomputed from the bound person. The
+    /// pull leaves this one collection, and the edges on it, out of the local store.
+    own_collection: Option<String>,
 }
 
 /// The state one database's gates share: the setting, and the classified ids.
@@ -148,6 +172,9 @@ struct SettingCell {
 pub struct ChatIdSnapshot {
     pub known: Vec<String>,
     pub cloud_children: Vec<String>,
+    pub created_here: Vec<String>,
+    pub received: Vec<String>,
+    pub private_collection: Option<String>,
 }
 
 /// The shared, cheap-to-clone cell holding the setting and the classified chat ids. One
@@ -182,6 +209,11 @@ impl ChatSyncSetting {
         if let Ok(mut ids) = self.0.ids.lock() {
             ids.known.extend(snapshot.known);
             ids.cloud_children.extend(snapshot.cloud_children);
+            ids.created_here.extend(snapshot.created_here);
+            ids.received.extend(snapshot.received);
+            if snapshot.private_collection.is_some() {
+                ids.private_collection = snapshot.private_collection;
+            }
         }
     }
 
@@ -240,7 +272,104 @@ impl ChatSyncSetting {
         self.with_ids(|s| {
             s.known.clear();
             s.cloud_children.clear();
+            s.created_here.clear();
+            s.private_collection = None;
             ((), true)
+        });
+    }
+
+    /// Record `id` as created in this database (a chat, or something under one). Returns
+    /// whether it was new.
+    pub fn record_created_here(&self, id: &str) -> bool {
+        self.with_ids(|s| {
+            // A chat that came from the cloud is never one this database created.
+            if s.received.contains(bare(id)) {
+                return (false, false);
+            }
+            let new = s.created_here.insert(bare(id).to_string());
+            (new, new)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Note that the pull applied `id` from the cloud: it can never be recorded as created
+    /// here. A chat this database already created and uploaded comes back through the pull
+    /// as its own echo (the switch-on fetch reads it again); that stays its own.
+    pub fn record_received(&self, id: &str) {
+        self.with_ids(|s| {
+            let id = bare(id);
+            if s.created_here.contains(id) {
+                return ((), false);
+            }
+            let new = s.received.insert(id.to_string());
+            ((), new)
+        });
+    }
+
+    /// Did the pull apply `id` from the cloud?
+    pub fn is_received(&self, id: &str) -> bool {
+        self.0
+            .ids
+            .lock()
+            .map(|s| s.received.contains(bare(id)))
+            .unwrap_or(true)
+    }
+
+    /// Was `id` created in this database? A poisoned lock answers no (fail-closed: the
+    /// chat is then not admitted to the wire).
+    pub fn is_created_here(&self, id: &str) -> bool {
+        self.0
+            .ids
+            .lock()
+            .map(|s| s.created_here.contains(bare(id)))
+            .unwrap_or(false)
+    }
+
+    /// Every id recorded as created here, sorted.
+    pub fn created_here_ids(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .0
+            .ids
+            .lock()
+            .map(|s| s.created_here.iter().cloned().collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// The member's private collection, when known.
+    pub fn private_collection(&self) -> Option<String> {
+        self.0
+            .ids
+            .lock()
+            .ok()
+            .and_then(|s| s.private_collection.clone())
+    }
+
+    /// Record the id the member's private collection has in the workspace (`None` when no
+    /// person is bound). Derived, not persisted, and not a claim that it exists.
+    pub fn set_own_collection(&self, id: Option<&str>) {
+        if let Ok(mut ids) = self.0.ids.lock() {
+            ids.own_collection = id.map(str::to_string);
+        }
+    }
+
+    /// The id the member's private collection has (or will have), when a person is bound.
+    pub fn own_collection(&self) -> Option<String> {
+        self.0
+            .ids
+            .lock()
+            .ok()
+            .and_then(|s| s.own_collection.clone())
+    }
+
+    /// Record the member's private collection (`None` forgets it).
+    pub fn set_private_collection(&self, id: Option<&str>) {
+        self.with_ids(|s| {
+            let new = id.map(str::to_string);
+            let changed = s.private_collection != new;
+            s.private_collection = new;
+            ((), changed)
         });
     }
 
@@ -262,6 +391,9 @@ impl ChatSyncSetting {
             ChatIdSnapshot {
                 known: sorted(&ids.known),
                 cloud_children: sorted(&ids.cloud_children),
+                created_here: sorted(&ids.created_here),
+                received: sorted(&ids.received),
+                private_collection: ids.private_collection.clone(),
             },
         ))
     }
@@ -458,11 +590,17 @@ impl ChatGate {
         self.remember(bare(id));
     }
 
-    /// THE predicate. May this node, edge or id cross the wire, in either direction?
+    /// THE predicate. May this node, edge or id be SENT to the cloud?
     ///
-    /// `true` when the person switched chat sync on; otherwise `true` only for a subject
-    /// that is provably not a chat and not under one. A chat, a chat descendant, an edge
-    /// with such an end, and anything the local store cannot classify are all `false`.
+    /// Chat sync off or unreadable: `true` only for a subject that is provably not a chat
+    /// and not under one; a chat, a chat descendant, an edge with such an end, and
+    /// anything the local store cannot classify are all `false`.
+    ///
+    /// Chat sync on: a chat still crosses only when it was created in this database and
+    /// the member's private collection is known (ADR-085 §5, §2); a chat received from
+    /// the cloud, or one this database cannot show it created, is withheld. The pull side
+    /// asks the setting alone (`allows_chats`): a cloud change to a chat lands once chat
+    /// sync is on.
     pub async fn permits(&self, subject: Subject<'_>) -> bool {
         self.judge(subject).await == Judgement::Permitted
     }
@@ -470,25 +608,97 @@ impl ChatGate {
     /// [`Self::permits`] with the reason spelled out: a refusal is either a chat (final)
     /// or a failure to classify (the local store could not answer; ask again later).
     pub async fn judge(&self, subject: Subject<'_>) -> Judgement {
-        if self.allows_chats() {
-            return Judgement::Permitted;
-        }
+        self.judge_detail(subject).await.0
+    }
+
+    /// [`Self::judge`], plus whether the subject is a chat (or under one) that is
+    /// admitted to the wire and therefore must be filed into the member's private
+    /// collection on its first push.
+    pub async fn judge_detail(&self, subject: Subject<'_>) -> (Judgement, bool) {
+        let on = self.allows_chats();
         match subject {
-            Subject::Node { id, node_type } => self.classify(bare(id), node_type).await.into(),
-            Subject::Id(id) => self.classify(bare(id), None).await.into(),
+            Subject::Node { id, node_type } => {
+                let id = bare(id);
+                let verdict = self.classify(id, node_type).await;
+                self.verdict_to_judgement(verdict, id, on)
+            }
+            Subject::Id(id) => {
+                let id = bare(id);
+                let verdict = self.classify(id, None).await;
+                self.verdict_to_judgement(verdict, id, on)
+            }
             Subject::Edge { from, to } => {
                 // Both ends are judged: a chat at either end is final even when the
                 // other end could not be classified.
-                let a = self.classify(bare(from), None).await;
-                let b = self.classify(bare(to), None).await;
-                if a == Verdict::Chat || b == Verdict::Chat {
-                    Judgement::Chat
-                } else if a == Verdict::Unknown || b == Verdict::Unknown {
-                    Judgement::CouldNotClassify
+                let (from, to) = (bare(from), bare(to));
+                let a = self.classify(from, None).await;
+                let b = self.classify(to, None).await;
+                let ja = self.verdict_to_judgement(a, from, on);
+                let jb = self.verdict_to_judgement(b, to, on);
+                if ja.0 == Judgement::Chat || jb.0 == Judgement::Chat {
+                    (Judgement::Chat, false)
+                } else if ja.0 == Judgement::CouldNotClassify || jb.0 == Judgement::CouldNotClassify
+                {
+                    (Judgement::CouldNotClassify, false)
                 } else {
-                    Judgement::Permitted
+                    (Judgement::Permitted, ja.1 || jb.1)
                 }
             }
+        }
+    }
+
+    /// One id's verdict as a judgement. With chat sync off a chat is final; with it on a
+    /// chat passes only if this database created it and the private collection is known.
+    fn verdict_to_judgement(&self, verdict: Verdict, id: &str, on: bool) -> (Judgement, bool) {
+        match verdict {
+            Verdict::Clear => (Judgement::Permitted, false),
+            Verdict::Unknown => (Judgement::CouldNotClassify, false),
+            Verdict::Chat => {
+                if on
+                    && self.setting.is_created_here(id)
+                    && self.setting.private_collection().is_some()
+                {
+                    (Judgement::Permitted, true)
+                } else {
+                    (Judgement::Chat, false)
+                }
+            }
+        }
+    }
+
+    /// The id the member's private collection has (or will have) in the workspace.
+    pub fn own_private_collection_id(&self) -> Option<String> {
+        self.setting.own_collection()
+    }
+
+    /// The member's private collection, when known: where an admitted chat is filed.
+    pub fn private_collection(&self) -> Option<String> {
+        self.setting.private_collection()
+    }
+
+    /// The pull is about to apply a node of `node_type` while chat sync is on: if it is a
+    /// chat-family row it is a chat that came from the cloud.
+    pub fn note_received_if_chat(&self, id: &str, node_type: &str) {
+        if is_chat_family_type(node_type) {
+            self.setting.record_received(id);
+        }
+    }
+
+    /// Record `id` as created in this database when the gate has just classified it as a
+    /// chat or something under one (no lookup), and report whether it was newly recorded. For
+    /// the live event path, which judges the event first.
+    pub fn note_created_here_if_chat(&self, id: &str) -> bool {
+        let id = bare(id);
+        self.knows(id) && self.setting.record_created_here(id)
+    }
+
+    /// Record a node as created in this database when it is a chat or sits under one. A
+    /// store that cannot answer records nothing (a later connect-time sweep covers it).
+    /// Called for local creations only; a node the pull applied is never recorded.
+    pub async fn record_created_here(&self, id: &str, node_type: Option<&str>) {
+        let id = bare(id);
+        if self.classify(id, node_type).await == Verdict::Chat {
+            self.setting.record_created_here(id);
         }
     }
 
@@ -530,12 +740,11 @@ impl ChatGate {
     /// held back only by its own type, so a pass over many siblings classifies the
     /// parent once instead of walking every child's ancestry again.
     pub fn permits_child_of_clear_parent(&self, child: &Node) -> bool {
-        if self.allows_chats() {
-            return true;
-        }
         if is_chat_family_type(&child.node_type) {
             self.remember(&child.id);
-            return false;
+            return self.allows_chats()
+                && self.setting.is_created_here(&child.id)
+                && self.setting.private_collection().is_some();
         }
         true
     }
@@ -789,19 +998,149 @@ mod tests {
         );
     }
 
+    /// Chat sync on is not enough: a chat crosses only when it was created in this
+    /// database AND the member's private collection is known (ADR-085 §2, §5).
     #[tokio::test]
-    async fn the_setting_on_lets_everything_through() {
+    async fn the_setting_on_admits_only_a_chat_created_here_with_a_private_collection() {
         let setting = ChatSyncSetting::unknown();
         let gate = ChatGate::by_type_only().with_setting(setting.clone());
         let chat = Subject::Node {
             id: "c1",
             node_type: Some("ai-chat-pty"),
         };
+        // Unread, then off: withheld.
         assert!(!gate.permits(chat).await);
-        setting.set_read(Some(true));
-        assert!(gate.permits(chat).await);
         setting.set_read(Some(false));
         assert!(!gate.permits(chat).await);
+        // On, but the chat was not created here (it came from the cloud): withheld, and
+        // final, not a failure to classify.
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("coll-1"));
+        assert_eq!(gate.judge(chat).await, Judgement::Chat);
+        // Created here, but no private collection to file it into: withheld.
+        gate.record_created_here("c1", Some("ai-chat-pty")).await;
+        assert!(setting.is_created_here("c1"));
+        setting.set_private_collection(None);
+        assert!(!gate.permits(chat).await);
+        // Created here and the collection is known: admitted, and it is to be filed
+        // into the private collection.
+        setting.set_private_collection(Some("coll-1"));
+        assert_eq!(gate.judge_detail(chat).await, (Judgement::Permitted, true));
+        assert_eq!(gate.private_collection().as_deref(), Some("coll-1"));
+        // An ordinary node needs neither and is not filed privately.
+        let note = Subject::Node {
+            id: "n1",
+            node_type: Some("text"),
+        };
+        assert_eq!(gate.judge_detail(note).await, (Judgement::Permitted, false));
+        // Off again, or unreadable again: withheld.
+        setting.set_read(Some(false));
+        assert!(!gate.permits(chat).await);
+        setting.set_read(Some(true));
+        setting.set_unreadable();
+        assert!(!gate.permits(chat).await);
+    }
+
+    /// An edge with a chat end crosses only when that chat is admitted; the other end
+    /// may be an ordinary node (the private collection, a page).
+    #[tokio::test]
+    async fn an_edge_crosses_with_an_admitted_chat_and_not_with_a_foreign_one() {
+        let setting = ChatSyncSetting::unknown();
+        let gate = ChatGate::by_type_only().with_setting(setting.clone());
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("coll-1"));
+        gate.record_created_here("mine", Some("ai-chat-native"))
+            .await;
+        gate.note_chat("theirs"); // seen as a chat, never created here
+        let edge = |from, to| Subject::Edge { from, to };
+        assert!(gate.permits(edge("page-1", "mine")).await);
+        assert!(gate.permits(edge("mine", "coll-1")).await);
+        assert!(!gate.permits(edge("page-1", "theirs")).await);
+        assert!(!gate.permits(edge("mine", "theirs")).await);
+        assert!(gate.permits(edge("page-1", "page-2")).await);
+    }
+
+    /// The child-of-a-clear-parent shortcut (migration, edge passes) applies the same
+    /// admission to a chat-typed child.
+    #[tokio::test]
+    async fn a_chat_typed_child_of_a_clear_parent_needs_admission_too() {
+        let setting = ChatSyncSetting::unknown();
+        let gate = ChatGate::by_type_only().with_setting(setting.clone());
+        let chat = Node::new(
+            "ai-chat-native".to_string(),
+            "a chat".to_string(),
+            serde_json::json!({}),
+        );
+        let note = Node::new(
+            "text".to_string(),
+            "a note".to_string(),
+            serde_json::json!({}),
+        );
+        assert!(gate.permits_child_of_clear_parent(&note));
+        assert!(!gate.permits_child_of_clear_parent(&chat));
+        setting.set_read(Some(true));
+        assert!(
+            !gate.permits_child_of_clear_parent(&chat),
+            "on, but not created here"
+        );
+        setting.record_created_here(&chat.id);
+        assert!(
+            !gate.permits_child_of_clear_parent(&chat),
+            "created here, but no private collection"
+        );
+        setting.set_private_collection(Some("coll-1"));
+        assert!(gate.permits_child_of_clear_parent(&chat));
+        assert!(gate.permits_child_of_clear_parent(&note));
+    }
+
+    /// A chat the pull applied is never recorded as created here, before or after an
+    /// unbind; a chat this database created stays its own when the pull reads it back.
+    #[tokio::test]
+    async fn a_received_chat_is_never_taken_for_one_created_here() {
+        let setting = ChatSyncSetting::unknown();
+        let gate = ChatGate::by_type_only().with_setting(setting.clone());
+        gate.note_received_if_chat("theirs", "ai-chat-native");
+        gate.note_received_if_chat("note", "text");
+        assert!(setting.is_received("theirs"));
+        assert!(!setting.is_received("note"), "only chat-family rows");
+        assert!(!setting.record_created_here("theirs"));
+        assert!(!setting.is_created_here("theirs"));
+        // The unbind forgets what was created here, not what was received.
+        setting.record_created_here("mine");
+        setting.clear_known();
+        assert!(setting.is_received("theirs"));
+        // Our own upload read back by the switch-on fetch stays ours.
+        setting.record_created_here("mine");
+        gate.note_received_if_chat("mine", "ai-chat-native");
+        assert!(setting.is_created_here("mine"));
+        assert!(!setting.is_received("mine"));
+    }
+
+    /// The live event path records a creation after it has classified the node, and only
+    /// what the gate saw to be a chat.
+    #[tokio::test]
+    async fn only_a_node_the_gate_saw_to_be_a_chat_is_recorded_as_created_here() {
+        let setting = ChatSyncSetting::unknown();
+        let gate = ChatGate::by_type_only().with_setting(setting.clone());
+        // Not yet classified: nothing to record.
+        gate.note_created_here_if_chat("c1");
+        assert!(!setting.is_created_here("c1"));
+        let _ = gate
+            .permits(Subject::Node {
+                id: "c1",
+                node_type: Some("ai-chat-native"),
+            })
+            .await;
+        let _ = gate
+            .permits(Subject::Node {
+                id: "n1",
+                node_type: Some("text"),
+            })
+            .await;
+        gate.note_created_here_if_chat("c1");
+        gate.note_created_here_if_chat("n1");
+        assert!(setting.is_created_here("c1"));
+        assert!(!setting.is_created_here("n1"));
     }
 
     /// A local store with a native chat holding a message and a note (with a sub-note),
@@ -838,7 +1177,8 @@ mod tests {
         assert!(gate.permits(edge(PAGE, PAGE_NOTE)).await);
     }
 
-    /// Turning the setting on opens the same graph; turning it off closes it again.
+    /// Turning the setting on opens the part of the graph this database created (and only
+    /// that part); turning it off closes it again.
     #[tokio::test]
     async fn the_same_graph_opens_and_closes_with_the_setting() {
         let (_dir, ns) = graph().await;
@@ -846,6 +1186,14 @@ mod tests {
         let gate = ChatGate::new(setting.clone(), ns);
         assert!(!gate.permits(Subject::Id(CHAT_SUBNOTE)).await);
         setting.set_read(Some(true));
+        setting.set_private_collection(Some("coll-1"));
+        // On, but nothing was created here: still closed.
+        assert!(!gate.permits(Subject::Id(CHAT_SUBNOTE)).await);
+        assert!(!gate.permits(Subject::Id(CHAT)).await);
+        // The chat and what is under it were created here.
+        for id in [CHAT, MSG, CHAT_NOTE, CHAT_SUBNOTE] {
+            gate.record_created_here(id, None).await;
+        }
         assert!(gate.permits(Subject::Id(CHAT_SUBNOTE)).await);
         assert!(gate.permits(Subject::Id(CHAT)).await);
         setting.set_read(Some(false));
@@ -916,11 +1264,12 @@ mod tests {
                 .await,
             "by edge"
         );
-        // Turning chat sync on is the only way through, and it needs no read.
+        // Even with chat sync on, a node the store cannot classify does not cross.
         let on = ChatSyncSetting::unknown();
         on.set_read(Some(true));
+        on.set_private_collection(Some("coll-1"));
         assert!(
-            ChatGate::with_unreadable_store(on)
+            !ChatGate::with_unreadable_store(on)
                 .permits(Subject::Id("n-1"))
                 .await
         );
