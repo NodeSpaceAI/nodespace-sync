@@ -263,10 +263,24 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
         // it (created here, private collection known). Descendants never travel, so a
         // chat below an ordinary root needs no handling.
         match self.chats.chat_gate(&self.guarded_db_id).await {
-            Some(chats) if chats.permits(Subject::Id(root)).await => {}
-            _ => {
-                debug!(
-                    "subtree access gate: not asking the tenant about a node that is, or may be, an AI chat"
+            Some(chats) => {
+                if !chats.permits(Subject::Id(root)).await {
+                    // The whole subtree goes with the root. Pin every id as a chat now,
+                    // while the ancestry is still readable: once the cascade has run the
+                    // descendants are gone from the store, and their delete events would
+                    // otherwise classify as ordinary nodes and be pushed by id.
+                    for id in node_ids {
+                        chats.note_chat(id);
+                    }
+                    debug!(
+                        "subtree access gate: not asking the tenant about an AI chat (or a node that cannot be classified)"
+                    );
+                    return SubtreeAccessDecision::Allowed;
+                }
+            }
+            None => {
+                warn!(
+                    "subtree access gate: the AI-chat policy of the guarded database could not be obtained — allowing the delete without asking the tenant"
                 );
                 return SubtreeAccessDecision::Allowed;
             }
@@ -1031,6 +1045,30 @@ mod tests {
             let (decision, sent) =
                 delete_with(Some(ChatGate::new(s, ns.clone())), NATIVE_CHAT).await;
             assert!(!sent && decision == SubtreeAccessDecision::Allowed);
+        }
+    }
+
+    /// The cascade removes a chat's descendants from the store, so their later delete
+    /// events can no longer be classified by ancestry. The gate pins them as chats first.
+    #[tokio::test]
+    async fn a_chat_delete_pins_its_descendants_before_they_vanish() {
+        let (_dir, ns) = graph_with_chats().await;
+        let gate = ChatGate::new(setting(Some(false)), ns.clone());
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", REFUSAL)).await;
+        let access = SyncSubtreeAccessGate {
+            chats: Arc::new(FixedChats(Some(gate.clone()))),
+            ..signed_in_gate(format!("http://{addr}")).await
+        };
+        let subtree = ids(&[NATIVE_CHAT, NATIVE_MSG, NATIVE_NOTE]);
+        assert_eq!(
+            access.check_subtree_access(&subtree).await,
+            SubtreeAccessDecision::Allowed
+        );
+        let version = ns.get_node(NATIVE_CHAT).await.unwrap().unwrap().version;
+        ns.delete_node(NATIVE_CHAT, version).await.unwrap();
+        assert!(ns.get_node(NATIVE_NOTE).await.unwrap().is_none());
+        for id in [NATIVE_CHAT, NATIVE_MSG, NATIVE_NOTE] {
+            assert!(!gate.permits(Subject::Id(id)).await, "{id} would be pushed");
         }
     }
 
