@@ -4,9 +4,9 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import {
-  OPTIONAL_SECRETS, OPTIONAL_VARS, REPO, REQUIRED_SECRETS, REQUIRED_VARS,
+  DEFAULT_RELEASES_REPO, OPTIONAL_SECRETS, OPTIONAL_VARS, REPO, REQUIRED_SECRETS, REQUIRED_VARS,
   checkAnonKey, checkConfig, checkCoreRelease, checkIdentities, checkNames, checkNonEmpty, checkP12,
-  checkReleaseConfig, checkScripts, checkWorkflow, loadSources, parseTags, type Finding,
+  checkReleaseConfig, checkReleasesRepoInfo, checkReleasesRepoName, checkScripts, checkWorkflow, loadSources, parseTags, type Finding,
 } from './release-preflight';
 
 const src = loadSources();
@@ -35,10 +35,12 @@ describe('names', () => {
     expect(failed(f)).toEqual(['secret.APPLE_ID']);
     expect(f.find((x) => x.id === 'secret.CORE_REPO_PAT')?.level).toBe('warn');
   });
-  test('required variables are the two release values; the three others are optional', () => {
+  test('required variables are the two release values; the others are optional', () => {
     expect(failed(checkNames('variable', new Set()))).toEqual(['variable.SYNC_SUPABASE_URL', 'variable.SYNC_ANON_KEY']);
     expect(failed(checkNames('variable', new Set(REQUIRED_VARS)))).toEqual([]);
-    expect(OPTIONAL_VARS).toEqual(['SYNC_HOST', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY']);
+    expect(OPTIONAL_VARS).toEqual(['SYNC_HOST', 'RELEASES_REPO', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY']);
+    // the publishing token is required, by name
+    expect(failed(checkNames('secret', new Set(REQUIRED_SECRETS.filter((n) => n !== 'RELEASES_REPO_PAT'))))).toEqual(['secret.RELEASES_REPO_PAT']);
   });
   test('an unreadable listing is a warning, not a pass and not a failure', () => {
     expect(levels(checkNames('secret', null))).toEqual(['warn']);
@@ -87,6 +89,28 @@ describe('values (shape only)', () => {
     expect(checkReleaseConfig({ ...good, SYNC_SUPABASE_URL: 'http://x.co' }).some((f) => f.level === 'fail')).toBe(true);
     expect(checkReleaseConfig({ ...good, SYNC_ANON_KEY: '' }).some((f) => f.level === 'fail')).toBe(true);
     expect(checkReleaseConfig({ ...good, SYNC_HOST: 'https://sync.nodespace.ai' }).some((f) => f.level === 'fail')).toBe(true);
+  });
+});
+
+describe('the public releases repository', () => {
+  test('the name defaults, and only a GitHub owner/name passes', () => {
+    expect(DEFAULT_RELEASES_REPO).toBe('NodeSpaceAI/nodespace-sync-releases');
+    expect(checkReleasesRepoName(undefined).level).toBe('ok');
+    expect(checkReleasesRepoName('  ').level).toBe('ok');
+    expect(checkReleasesRepoName('acme/my--repo.v2').level).toBe('ok');
+    for (const bad of ['owner', 'https://evil.example/x', 'a/b/c', 'a b/c', '-a/b', 'a--b/c', 'a-/b', 'a/..', 'a/b?x']) {
+      expect(checkReleasesRepoName(bad).level).toBe('fail');
+    }
+  });
+  test('the repository must exist, be public and (with the token) be writable', () => {
+    const r = 'a/b';
+    expect(failed(checkReleasesRepoInfo(r, { private: false, permissions: { push: true } }, true))).toEqual([]);
+    expect(failed(checkReleasesRepoInfo(r, { private: false }, false))).toEqual([]);
+    expect(failed(checkReleasesRepoInfo(r, { private: true, permissions: { push: true } }, true))).toEqual(['releases-repo.public']);
+    expect(failed(checkReleasesRepoInfo(r, { private: false, permissions: { push: false } }, true))).toEqual(['releases-repo.push']);
+    expect(failed(checkReleasesRepoInfo(r, { permissions: { push: true } }, true))).toEqual(['releases-repo.public']);
+    expect(failed(checkReleasesRepoInfo(r, 'missing', true))).toEqual(['releases-repo.exists']);
+    expect(levels(checkReleasesRepoInfo(r, null, true))).toEqual(['warn']);
   });
 });
 
@@ -155,6 +179,24 @@ describe('workflow invariants break when the workflow does', () => {
     expect(ids(mutate(/secrets\.APPLE_ID\b/g, 'secrets.APPLE_IDD'))).toContain('workflow.names');
     expect(ids(mutate(/secrets\.APPLE_ID\b/g, 'secrets.APPLE_IDD'))).toContain('workflow.unused');
     expect(ids(mutate(/vars\.SYNC_ANON_KEY/g, 'vars.NOPE'))).toContain('workflow.unused');
+  });
+  test('the publish step: present, after the signing run, with the token, published as latest', () => {
+    const real = 'run: bash scripts/build-sync-pkg.sh\n';
+    expect(ids(mutate('gh release create', 'gh release view'))).toEqual(['workflow.publish']);
+    expect(ids(mutate('secrets.RELEASES_REPO_PAT }}\n        run: |\n          set -euo pipefail\n          pkg=', 'secrets.CORE_REPO_PAT }}\n        run: |\n          set -euo pipefail\n          pkg='))).toEqual(['workflow.publish']);
+    expect(ids(mutate('--repo "$RELEASES_REPO" --title', '--repo "NodeSpaceAI/nodespace-sync" --title'))).toEqual(['workflow.publish']);
+    expect(ids(mutate('--latest', '--draft'))).toEqual(['workflow.publish']);
+    expect(ids(mutate('--latest', '--prerelease --latest'))).toEqual(['workflow.publish']);
+    expect(ids(mutate('"$out/NodeSpace-Sync.pkg" "$out/NodeSpace-Sync.pkg.sha256"', '"$out/NodeSpace-Sync.pkg"'))).toEqual(['workflow.publish']);
+    // a mention in a comment is not a publish step
+    expect(ids(mutate('gh release create', 'gh release view') + '\n# gh release create --latest\n')).toEqual(['workflow.publish']);
+    expect(wf).toContain(real);
+    // published before the package is built and signed
+    const at = wf.indexOf('      - name: Publish the installer');
+    const publishStep = wf.slice(at);
+    const moved = wf.slice(0, at).replace('      - name: Build, sign and notarize', publishStep + '\n      - name: Build, sign and notarize');
+    expect(moved).not.toBe(wf);
+    expect(ids(moved)).toEqual(['workflow.publish']);
   });
   test('the preflight after the certificates, the dry run after the signing run, an Intel runner', () => {
     expect(ids(mutate('bun scripts/release-preflight.ts --env', 'true'))).toEqual(['workflow.preflight-first']);

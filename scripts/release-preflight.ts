@@ -35,12 +35,15 @@ export const REQUIRED_SECRETS = [
   'APPLE_ID',
   'APPLE_PASSWORD',
   'APPLE_TEAM_ID',
+  'RELEASES_REPO_PAT',
 ];
 /** Secrets with a working fallback (core is public today). */
 export const OPTIONAL_SECRETS = ['CORE_REPO_PAT'];
 export const REQUIRED_VARS = ['SYNC_SUPABASE_URL', 'SYNC_ANON_KEY'];
 /** Variables with a default in the workflow or the scripts. */
-export const OPTIONAL_VARS = ['SYNC_HOST', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY'];
+export const OPTIONAL_VARS = ['SYNC_HOST', 'RELEASES_REPO', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY'];
+/** The public repository the installer is published to when the RELEASES_REPO variable is unset. */
+export const DEFAULT_RELEASES_REPO = 'NodeSpaceAI/nodespace-sync-releases';
 
 export type Level = 'ok' | 'warn' | 'fail';
 export interface Finding {
@@ -146,6 +149,46 @@ export function checkReleaseConfig(env: Record<string, string | undefined>): Fin
     .map((l) => fail('release-config', l.replace(/^error: /, '')));
 }
 
+// ── The public releases repository (where the installer is published) ─────────────────────────
+
+/** A GitHub `owner/name`; the same shape the Worker accepts for its RELEASES_REPO. */
+export const RELEASES_REPO_RE = /^(?!-)(?![^/]*--)[A-Za-z0-9-]{1,39}(?<!-)\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
+
+export function checkReleasesRepoName(value: string | undefined): Finding {
+  const repo = value && value.trim() ? value : DEFAULT_RELEASES_REPO;
+  return RELEASES_REPO_RE.test(repo)
+    ? ok('releases-repo.name', `the releases repository is ${repo}`)
+    : fail('releases-repo.name', 'RELEASES_REPO must be a GitHub owner/name');
+}
+
+/** What `gh api repos/<repo>` answered: null when it could not be read at all, 'missing' for a 404. */
+export type RepoInfo = { private?: boolean; permissions?: { push?: boolean } } | 'missing' | null;
+
+/**
+ * The repository must exist and be public (the installer is downloaded by anyone through the
+ * Worker's redirect). `canPush` is only checked when the answer came from the publishing token.
+ */
+export function checkReleasesRepoInfo(repo: string, info: RepoInfo, withToken: boolean): Finding[] {
+  if (info === null) return [warn('releases-repo.exists', `could not read ${repo} (gh api failed); check the name and your gh login`)];
+  if (info === 'missing') return [fail('releases-repo.exists', `${repo} does not exist (or the token cannot see it): create the public repository first`)];
+  const out: Finding[] = [info.private === false ? ok('releases-repo.public', `${repo} exists and is public`) : fail('releases-repo.public', `${repo} is not public: the installer would not be downloadable`)];
+  if (withToken) out.push(info.permissions?.push === true ? ok('releases-repo.push', 'RELEASES_REPO_PAT can write to the releases repository') : fail('releases-repo.push', 'RELEASES_REPO_PAT cannot write to the releases repository (needs Contents: read and write on it)'));
+  return out;
+}
+
+function ghRepoInfo(repo: string, token?: string): RepoInfo {
+  const env = token ? { ...process.env, GH_TOKEN: token } : process.env;
+  const p = Bun.spawnSync(['gh', 'api', `repos/${repo}`, '--jq', '{private: .private, permissions: .permissions}'], { stdout: 'pipe', stderr: 'pipe', env });
+  if (p.exitCode === 0) {
+    try {
+      return JSON.parse(p.stdout.toString());
+    } catch {
+      return null;
+    }
+  }
+  return /HTTP 404|Not Found/.test(p.stderr.toString()) ? 'missing' : null;
+}
+
 // ── Core release at the pin ────────────────────────────────────────────────────────────────
 
 /** `git ls-remote --tags` output to tag -> commit (the peeled commit for an annotated tag). */
@@ -243,6 +286,12 @@ export function checkWorkflow(wfRaw: string, tauriMinMacos: string): Finding[] {
   const dry = wf.search(/run:\s*bash scripts\/build-sync-pkg\.sh --dry-run\s*$/m);
   const real = wf.search(/run:\s*bash scripts\/build-sync-pkg\.sh\s*$/m);
   out.push(dry >= 0 && real >= 0 && dry < real ? ok('workflow.dry-run-first', 'the package dry run precedes the signing run') : fail('workflow.dry-run-first', 'a `build-sync-pkg.sh --dry-run` step must precede the signing run, so assembly problems surface before notarization'));
+  // Publication: after the signing run, to the public releases repository, with the publishing token,
+  // as a published (non-draft, non-prerelease) release so that releases/latest finds it.
+  const publish = wf.search(/gh release create/);
+  const create = publish >= 0 ? wf.slice(publish) : '';
+  const publishOk = publish > real && real >= 0 && /GH_TOKEN:\s*\$\{\{\s*secrets\.RELEASES_REPO_PAT\s*\}\}/.test(wf) && /--repo "\$RELEASES_REPO"/.test(create) && /--latest/.test(create) && !/--draft|--prerelease/.test(create) && /"\$out\/NodeSpace-Sync\.pkg\.sha256"/.test(create);
+  out.push(publishOk ? ok('workflow.publish', 'the signed package and its SHA-256 are published to the releases repository after the signing run') : fail('workflow.publish', 'a `gh release create` step must follow the signing run, use RELEASES_REPO_PAT and --repo "$RELEASES_REPO", publish NodeSpace-Sync.pkg and its .sha256 with --latest, and not be a draft or prerelease'));
   return out;
 }
 
@@ -325,10 +374,18 @@ export function run(argv: string[], env: Record<string, string | undefined> = pr
   if (envMode) {
     findings.push(checkP12('APPLE_CERTIFICATE', env.APPLE_CERTIFICATE), checkNonEmpty('APPLE_CERTIFICATE_PASSWORD', env.APPLE_CERTIFICATE_PASSWORD));
     findings.push(checkP12('APPLE_INSTALLER_CERTIFICATE', env.APPLE_INSTALLER_CERTIFICATE), checkNonEmpty('APPLE_INSTALLER_CERTIFICATE_PASSWORD', env.APPLE_INSTALLER_CERTIFICATE_PASSWORD));
-    for (const n of ['APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID']) findings.push(checkNonEmpty(n, env[n]));
+    for (const n of ['APPLE_ID', 'APPLE_PASSWORD', 'APPLE_TEAM_ID', 'RELEASES_REPO_PAT']) findings.push(checkNonEmpty(n, env[n]));
     findings.push(...checkIdentities(env), checkAnonKey(env.SYNC_ANON_KEY), ...checkReleaseConfig(env));
   } else if (!offline) {
     findings.push(...checkNames('secret', listNames('secret')), ...checkNames('variable', listNames('variable')));
+  }
+
+  const repoName = checkReleasesRepoName(env.RELEASES_REPO);
+  findings.push(repoName);
+  if (!offline && repoName.level === 'ok') {
+    const repo = env.RELEASES_REPO?.trim() || DEFAULT_RELEASES_REPO;
+    // Read-only: one GET of the repository, with the publishing token inside the workflow.
+    findings.push(...checkReleasesRepoInfo(repo, ghRepoInfo(repo, envMode ? env.RELEASES_REPO_PAT : undefined), envMode));
   }
 
   if (!offline && cfg.pin) {
