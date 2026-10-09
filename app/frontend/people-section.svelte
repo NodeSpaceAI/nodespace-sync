@@ -277,20 +277,20 @@
         {#each view.rows as row (row.email)}
           {@const actions = rowActions(view.viewer, row)}
           <li
-            class="border-border flex flex-wrap items-center gap-x-3 gap-y-1 border-b py-2 text-sm last:border-b-0 {row.status === 'removed' ? 'opacity-60' : ''}"
+            class="border-border grid grid-cols-[minmax(0,1fr)_4rem_11rem] items-center gap-x-3 gap-y-2 border-b py-2 text-sm last:border-b-0 {row.status === 'removed' ? 'opacity-60' : ''}"
             data-testid="people-row"
             data-email={row.email}
             data-status={row.status}
             data-role={row.role}
           >
-            <span class="text-foreground min-w-[180px] flex-1 break-all">
+            <span class="text-foreground break-all">
               {row.email}{#if row.isViewer}<span class="text-muted-foreground ml-1">(you)</span>{/if}
             </span>
-            <span class="text-foreground w-16" data-testid="people-row-role">{roleName(row.role)}</span>
-            <span class="text-muted-foreground w-44 text-xs" data-testid="people-row-status">
+            <span class="text-foreground" data-testid="people-row-role">{roleName(row.role)}</span>
+            <span class="text-muted-foreground text-xs" data-testid="people-row-status">
               {row.status === 'removed' ? 'Removed' : row.claimed ? 'Active, signed in' : 'Added, not signed in yet'}
             </span>
-            <span class="flex flex-wrap items-center gap-2">
+            <span class="col-span-full flex flex-wrap items-center justify-end gap-2 empty:hidden" data-testid="people-row-actions">
               {#if actions.changeRole}
                 <Button
                   variant="outline"

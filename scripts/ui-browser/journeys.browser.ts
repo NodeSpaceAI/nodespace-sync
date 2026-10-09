@@ -15,7 +15,7 @@ import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { buildHarness, coreApp, pluginSurface, serve } from './harness';
 import { invokedCommands } from '../lib/plugin-commands';
-import { BIND_FAILURES, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_WAIT_MS, SIGN_IN_EXPLANATION, SIGN_IN_TIMED_OUT } from '../../app/frontend/account';
+import { BIND_FAILURES, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_WAIT_MS, SIGN_IN_EXPLANATION, SIGN_IN_TIMED_OUT, UNBIND_CONFIRM_TEXT } from '../../app/frontend/account';
 import {
   CONFLICT_TEXT,
   CONFLICT_TEXT_MANY,
@@ -121,6 +121,28 @@ async function text(l: Locator, expected: string | RegExp) {
 }
 const btn = (scope: Page | Locator, name: string | RegExp) => scope.getByRole('button', { name, exact: typeof name === 'string' });
 
+/**
+ * A consent dialog opens with neither choice pre-focused (issue 623): the focused element is the
+ * dialog itself, and the secondary button does not look like the primary one.
+ */
+async function expectConsentFocus(page: Page, dialog: Locator, secondary: string, primary: string) {
+  // Focus settles a tick after the dialog opens.
+  await page.waitForFunction(() => document.activeElement?.tagName !== 'BODY', null, { timeout: T }).catch(() => undefined);
+  const focused = await page.evaluate(() => {
+    const el = document.activeElement as HTMLElement | null;
+    return { tag: el?.tagName ?? '', slot: el?.getAttribute('data-slot') ?? '', testid: el?.getAttribute('data-testid') ?? '' };
+  });
+  expect(focused.tag).not.toBe('BUTTON');
+  expect(focused.slot).toBe('dialog-content');
+  expect(await dialog.getAttribute('data-testid')).toBe(focused.testid);
+  const fill = (l: Locator) => l.evaluate((b: HTMLElement) => getComputedStyle(b).backgroundColor);
+  expect(await fill(btn(dialog, secondary))).not.toBe(await fill(btn(dialog, primary)));
+  // Tab reaches the buttons in order, so the keyboard path is intact.
+  await page.keyboard.press('Tab');
+  const first = await page.evaluate(() => document.activeElement?.textContent?.trim());
+  expect([secondary, 'Close']).toContain(first);
+}
+
 async function finish(s: Session) {
   expect(s.problems).toEqual([]);
   await s.context.close();
@@ -147,6 +169,7 @@ describe('first launch and sign-in', () => {
     // The explanation names no password: the browser page lists the providers.
     expect(await prompt.locator('input').count()).toBe(0);
     await shot(s.page, 'signed-out', 'First-launch prompt');
+    await expectConsentFocus(s.page, prompt, 'Not now', 'Sign in');
     await btn(prompt, 'Not now').click();
     await gone(prompt);
     expect(await calls(s.page, 'sign_in')).toHaveLength(0);
@@ -252,6 +275,7 @@ describe('first sync', () => {
     expect(await btn(dialog, 'Confirm and start syncing').isEnabled()).toBe(true);
     expect(await calls(s.page, 'confirm_first_sync')).toHaveLength(0);
     await shot(s.page, 'first-sync', 'Confirmation with node count');
+    await expectConsentFocus(s.page, dialog, 'Not now', 'Confirm and start syncing');
 
     // Not now: nothing confirmed, the card keeps a way back.
     await btn(dialog, 'Not now').click();
@@ -327,6 +351,19 @@ describe('people', () => {
     await text(row(ADMIN), 'Admin');
     await visible(btn(row(ADMIN), 'Make member'));
     await visible(btn(row(MEMBER), 'Make admin'));
+    // Layout (issue 622): the role and status columns start at the same x on every row, whether or
+    // not the row has a second line of controls, and the controls end at the same right edge.
+    const columns = await section.locator('[data-testid=people-row]').evaluateAll((rows: HTMLElement[]) =>
+      rows.map((r) => {
+        const left = (id: string) => Math.round((r.querySelector(`[data-testid=${id}]`) as HTMLElement).getBoundingClientRect().left);
+        const actions = r.querySelector('[data-testid=people-row-actions]') as HTMLElement;
+        return { role: left('people-row-role'), status: left('people-row-status'), actionsRight: Math.round(actions.getBoundingClientRect().right), hasControls: actions.children.length > 0 };
+      })
+    );
+    expect(columns).toHaveLength(5);
+    expect(new Set(columns.map((c) => c.role)).size).toBe(1);
+    expect(new Set(columns.map((c) => c.status)).size).toBe(1);
+    expect(new Set(columns.filter((c) => c.hasControls).map((c) => c.actionsRight)).size).toBe(1);
     await shot(s.page, 'people', 'Owner view');
 
     // Add: a bad address is refused here and never reaches the plugin.
@@ -513,6 +550,49 @@ describe('workspace states', () => {
     await visible(s.page.getByTestId('account-signed-out'));
     expect(await calls(s.page, 'sign_out_and_unbind')).toHaveLength(1);
     expect(await notice.count()).toBe(0);
+    await finish(s);
+  });
+
+  test('removed: the notice asks the same confirmation as the card before it unbinds (issue 623)', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE });
+    const notice = s.page.getByTestId('workspace-notice');
+    await visible(notice);
+    // One click does not call the plugin: it asks, in the card's words, and focus moves to the question.
+    await btn(notice, 'Sign out and unbind').click();
+    const confirm = notice.getByTestId('unbind-confirm');
+    await text(confirm.getByTestId('unbind-confirm-text'), UNBIND_CONFIRM_TEXT);
+    expect(await calls(s.page, 'sign_out_and_unbind')).toHaveLength(0);
+    expect(await s.page.evaluate(() => document.activeElement?.getAttribute('data-testid'))).toBe('unbind-confirm');
+    await shot(s.page, 'removed', 'Notice unbind asks first');
+    await btn(confirm, 'Cancel').click();
+    await gone(confirm);
+    expect(await calls(s.page, 'sign_out_and_unbind')).toHaveLength(0);
+    await visible(btn(notice, 'Sign out and unbind'));
+    await btn(notice, 'Sign out and unbind').click();
+    await btn(notice.getByRole('group'), 'Sign out and unbind').click();
+    await visible(s.page.getByTestId('account-signed-out'));
+    expect(await calls(s.page, 'sign_out_and_unbind')).toHaveLength(1);
+    expect(await notice.count()).toBe(0);
+    await finish(s);
+  });
+
+  test('removed or suspended: the card drops the role and does not repeat the notice message (issue 623)', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    await text(s.page.getByTestId('account-role'), 'Owner');
+    for (const [state, message] of [['SUBSCRIPTION_EXPIRED', SUSPENDED_MESSAGE], ['EVICTED', REMOVED_MESSAGE]] as const) {
+      await status(s.page, { state_name: state, detail: message });
+      await visible(s.page.getByTestId('workspace-notice'));
+      await text(s.page.getByTestId('account-workspace'), 'Acme Inc');
+      expect(await s.page.getByTestId('account-role').count()).toBe(0);
+      expect(await s.page.getByTestId('account-stopped-message').count()).toBe(0);
+      // The message is on the page once: in the notice.
+      expect(await s.page.getByText(message, { exact: true }).count()).toBe(1);
+      await status(s.page, { state_name: 'CONNECTED', detail: '' });
+      await text(s.page.getByTestId('account-role'), 'Owner');
+    }
     await finish(s);
   });
 

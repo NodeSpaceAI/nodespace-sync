@@ -63,6 +63,13 @@ describe('the workspace-state notices', () => {
       expect(screen.getByTestId('workspace-notice-message').getAttribute('role')).toBe('alert');
       expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
 
+      // It asks first, with the account card's words, and calls nothing until confirmed.
+      await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
+      expect(screen.getByTestId('unbind-confirm-text').textContent?.replace(/\s+/g, ' ')).toContain('stay on this device');
+      expect(calls('sign_out_and_unbind')).toHaveLength(0);
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(calls('sign_out_and_unbind')).toHaveLength(0);
+      await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
       await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
       await waitFor(() => expect(calls('sign_out_and_unbind')).toHaveLength(1));
     });
@@ -79,6 +86,7 @@ describe('the workspace-state notices', () => {
       plugin(status('EVICTED'), { [`${P}sign_out_and_unbind`]: () => { throw 'BindTenant (unbind) failed: x'; } });
       render(StateNotices);
       await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
 
       expect((await screen.findByTestId('workspace-notice-error')).textContent).toContain('failed: x');
       expect((screen.getByRole('button', { name: 'Sign out and unbind' }) as HTMLButtonElement).disabled).toBe(false);
@@ -88,6 +96,7 @@ describe('the workspace-state notices', () => {
       plugin(status('EVICTED'), { [`${P}sign_out_and_unbind`]: () => { throw 'BindTenant (unbind) failed: x'; } });
       render(StateNotices);
       await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
       await screen.findByTestId('workspace-notice-error');
 
       emitStatus(status('CONNECTED'));

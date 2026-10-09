@@ -10,6 +10,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Button, Dialog } from '@nodespace/extension-api/ui';
+  import { focusNoButton } from './dialog-focus';
   import {
     FIRST_SYNC_NOT_NOW_NOTE,
     FIRST_SYNC_TITLE,
@@ -28,6 +29,7 @@
 
   let state = $state<FirstSyncState>(initialFirstSync);
   let loaded = false;
+  const keepButtonsUnfocused = (event: Event) => focusNoButton(event, 'first-sync-dialog');
 
   const open = $derived(firstSyncDialogOpen(state));
 
@@ -75,7 +77,7 @@
 </script>
 
 <Dialog.Root {open} onOpenChange={(next: boolean) => !next && (state = firstSyncOnDismiss(state))}>
-  <Dialog.Content class="sm:max-w-md" data-testid="first-sync-dialog">
+  <Dialog.Content class="outline-none sm:max-w-md" data-testid="first-sync-dialog" onOpenAutoFocus={keepButtonsUnfocused}>
     <Dialog.Header>
       <Dialog.Title>{FIRST_SYNC_TITLE}</Dialog.Title>
       <Dialog.Description data-testid="first-sync-description">

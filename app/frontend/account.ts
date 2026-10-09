@@ -52,6 +52,9 @@ export function bindFailureOf(detail: string): BindFailure | null {
 }
 
 /** First-launch and signed-out explanation (ADR-084 section 2, ADR-096 section 5). */
+export const UNBIND_CONFIRM_TEXT =
+  'This disconnects this database from the workspace. The database and your local-only AI chats stay on this device.';
+
 export const SIGN_IN_EXPLANATION =
   'Syncing needs a NodeSpace account. Your workspace owner or admin adds your email address in the app, then you sign in with the account you use for it. Until then you can keep using your local database; nothing leaves this device.';
 

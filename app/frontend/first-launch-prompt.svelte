@@ -8,11 +8,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Button, Dialog } from '@nodespace/extension-api/ui';
+  import { focusNoButton } from './dialog-focus';
   import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, viewOfStatus, type SyncStatus } from './account';
   import { currentStatus, onStatus, signIn, subscribeStatus } from './sync-api';
 
   let open = $state(false);
   let failure = $state('');
+  const keepButtonsUnfocused = (event: Event) => focusNoButton(event, 'first-launch-prompt');
 
   function seen(): boolean {
     try {
@@ -84,7 +86,7 @@
 </script>
 
 <Dialog.Root bind:open onOpenChange={(next: boolean) => !next && remember()}>
-  <Dialog.Content class="sm:max-w-md" data-testid="first-launch-prompt">
+  <Dialog.Content class="outline-none sm:max-w-md" data-testid="first-launch-prompt" onOpenAutoFocus={keepButtonsUnfocused}>
     <Dialog.Header>
       <Dialog.Title>Sign in to sync</Dialog.Title>
       <Dialog.Description>{SIGN_IN_EXPLANATION}</Dialog.Description>

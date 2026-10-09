@@ -1,7 +1,7 @@
 <!--
   The ambient workspace-state notices, a chrome contribution to the `app-shell-overlay` slot: the
   removed and suspended states from the daemon's status stream (never polled here), and the
-  conflict toast. Removed carries "Sign out and unbind". Suspended says the local database keeps
+  conflict toast. Removed carries "Sign out and unbind", which asks the same confirmation as the account card. Suspended says the local database keeps
   working and that Sync checks again by itself, and clears when the status returns to active.
   The conflict toast merges a burst into one toast. What is shown is decided by
   workspace-state.ts; this file renders it.
@@ -19,6 +19,7 @@
     toastLines,
     type ConflictToaster
   } from './workspace-state';
+  import UnbindConfirm from './unbind-confirm.svelte';
   import type { SyncStatus } from './account';
   import {
     currentStatus,
@@ -34,6 +35,7 @@
   let suspendedDismissed = $state(false);
   let toaster = $state<ConflictToaster>(initialToaster);
   let busy = $state(false);
+  let confirmingUnbind = $state(false);
   let actionError = $state('');
   let loaded = false;
   let hideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -49,6 +51,7 @@
     // A dismissed suspended notice returns with the next suspension, and the unbind error goes with the state.
     if (kind !== 'suspended') suspendedDismissed = false;
     if (!kind) actionError = '';
+    if (kind !== 'removed') confirmingUnbind = false;
   }
 
   onMount(() => {
@@ -93,6 +96,7 @@
     actionError = '';
     try {
       await signOutAndUnbind();
+      confirmingUnbind = false;
     } catch (error) {
       actionError = failureText(error);
     } finally {
@@ -114,13 +118,17 @@
         {notice.message}
       </p>
       <p class="text-muted-foreground m-0 mt-1 text-xs leading-relaxed" data-testid="workspace-notice-note">{notice.note}</p>
-      <div class="mt-2 flex gap-2">
-        {#if notice.kind === 'removed'}
-          <Button size="sm" disabled={busy} onclick={unbind}>Sign out and unbind</Button>
-        {:else}
-          <Button variant="outline" size="sm" onclick={() => (suspendedDismissed = true)}>Dismiss</Button>
-        {/if}
-      </div>
+      {#if notice.kind === 'removed' && confirmingUnbind}
+        <UnbindConfirm {busy} onconfirm={unbind} oncancel={() => (confirmingUnbind = false)} />
+      {:else}
+        <div class="mt-2 flex gap-2">
+          {#if notice.kind === 'removed'}
+            <Button size="sm" disabled={busy} onclick={() => (confirmingUnbind = true)}>Sign out and unbind</Button>
+          {:else}
+            <Button variant="outline" size="sm" onclick={() => (suspendedDismissed = true)}>Dismiss</Button>
+          {/if}
+        </div>
+      {/if}
       {#if actionError}
         <p class="text-destructive m-0 mt-2 text-xs" role="alert" data-testid="workspace-notice-error">{actionError}</p>
       {/if}

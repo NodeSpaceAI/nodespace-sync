@@ -251,11 +251,13 @@ describe('the Sync account card', () => {
     expect((await screen.findByTestId('account-action-error')).textContent).toContain('registry locked');
   });
 
-  it('a removed person gets Sign out and unbind as the action, with the daemon message', async () => {
+  it('a removed person gets Sign out and unbind as the action; the card shows no role and leaves the message to the notice', async () => {
     plugin(status('EVICTED', { user_email: 'me@example.com', detail: 'You have been removed from this workspace.' }));
     render(AccountCard);
 
-    expect((await screen.findByTestId('account-stopped-message')).textContent).toBe('You have been removed from this workspace.');
+    await screen.findByTestId('account-status');
+    expect(screen.queryByTestId('account-stopped-message')).toBeNull();
+    expect(screen.queryByTestId('account-role')).toBeNull();
     expect(screen.getByTestId('account-status').textContent?.trim()).toBe('Removed from the workspace');
     // Plain sign out stays as the fallback when the unbind cannot run (the session is dead).
     expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy();
