@@ -756,6 +756,39 @@ impl Applied {
     }
 }
 
+/// Does this change concern the Sync extension's own scaffolding: a schema it
+/// registers, or anything filed beneath one? Every install creates these itself, so
+/// a pull never overwrites or deletes the local copy (and so never journals a
+/// conflict against it). A node that is not in the local store is judged by its id
+/// alone. A failed local read is not a statement either way, so it is not skipped.
+pub(crate) async fn is_extension_local(ns: &Arc<NodeService>, change: &RemoteApply) -> bool {
+    use nodespace_sync::built_in_policy::{BuiltInGate, Verdict};
+    use nodespace_sync::device_local::is_extension_schema_id;
+    let gate = BuiltInGate::new(ns.clone());
+    let node_local = |id: String| {
+        let gate = gate.clone();
+        async move { is_extension_schema_id(&id) || gate.judge_node(&id).await == Verdict::BuiltIn }
+    };
+    match change {
+        RemoteApply::NodeUpsert { node } => node_local(node.id.clone()).await,
+        RemoteApply::NodeDelete { id } => node_local(id.clone()).await,
+        RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
+            node_local(rel.in_node.clone()).await || node_local(rel.out_node.clone()).await
+        }
+        RemoteApply::RelDeleteById { .. } => false,
+    }
+}
+
+/// Is any change in `changes` extension scaffolding (see [`is_extension_local`])?
+async fn any_extension_local(ns: &Arc<NodeService>, changes: &[RemoteApply]) -> bool {
+    for c in changes {
+        if is_extension_local(ns, c).await {
+            return true;
+        }
+    }
+    false
+}
+
 /// Apply one remote change. `Err(())` = hard failure, returned only when a
 /// **node** upsert/delete fails — so the reconnect replay can stop advancing the
 /// cursor past an unapplied row (a failed row is retried next reconnect, never
@@ -772,6 +805,12 @@ pub async fn apply_change(
     // cursor may advance past it.
     if change.touches_device_local_state() {
         debug!(id = %change.id(), "apply: skipped, the settings node and its edges stay on the device");
+        return Ok(Applied::no_node(true));
+    }
+    // The extension's own schemas and what is filed under them are created by every
+    // install itself; the cloud copy never replaces or removes the local one.
+    if is_extension_local(ns, &change).await {
+        debug!(id = %change.id(), "apply: skipped, the extension's own schema stays on the device");
         return Ok(Applied::no_node(true));
     }
     // An AI chat, anything under one and any edge touching one stays out of the
@@ -1187,7 +1226,9 @@ pub async fn apply_cold_rel_sweep_batched(
     let mut rest: Vec<&RemoteApply> = Vec::new();
     // An edge on the settings node is skipped by `apply_change`; the per-row path
     // is where that rule lives.
-    if rel_applies.iter().any(|c| c.touches_device_local_state()) {
+    if rel_applies.iter().any(|c| c.touches_device_local_state())
+        || any_extension_local(ns, rel_applies).await
+    {
         return ColdRelSweep::FellBack;
     }
     for change in rel_applies {
@@ -2222,6 +2263,11 @@ pub async fn apply_node_upserts_batched(
         .iter()
         .any(|c| !matches!(c, RemoteApply::NodeUpsert { .. }) || c.touches_device_local_state())
     {
+        return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
+    // So does a page carrying the extension's own scaffolding, which `apply_change`
+    // skips.
+    if any_extension_local(ns, page).await {
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
     // A page carrying an AI chat takes the per-row path, where `apply_change` settles
@@ -5183,6 +5229,59 @@ mod tests {
             assert_eq!(after.properties, before.properties, "{change:?}");
         }
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+    }
+
+    /// A newer cloud copy of the extension's own schema, or of the text filed under
+    /// it, never replaces the local one, however the change arrives, and a page
+    /// carrying them still applies the ordinary rows around them.
+    #[tokio::test]
+    async fn a_pull_never_replaces_the_extensions_own_schema_or_its_text() {
+        let (ns, _dir) = bound_settings_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let schema_id = nodespace_sync::device_local::EXTENSION_SCHEMA_IDS[0];
+        let schema = ns.get_node(schema_id).await.unwrap().unwrap();
+        let text = ns.get_children(schema_id).await.unwrap().remove(0);
+
+        let newer = |node: &nodespace_core::Node| {
+            upsert(
+                &node.id,
+                node.version + 10,
+                "the cloud copy",
+                "2999-01-01T00:00:00+00:00",
+                9,
+            )
+        };
+        for node in [&schema, &text] {
+            let applied = apply_change(&ns, &pe, &oc, newer(node)).await.unwrap();
+            assert!(applied.durable && applied.local_version.is_none() && !applied.converged);
+            let after = ns.get_node(&node.id).await.unwrap().unwrap();
+            assert_eq!(after.content, node.content, "{}", node.id);
+            assert_eq!(after.version, node.version, "{}", node.id);
+        }
+
+        let ordinary = "00000000-0000-4000-8000-0000000d0009";
+        let page = vec![
+            newer(&schema),
+            newer(&text),
+            upsert(
+                ordinary,
+                1,
+                "an ordinary row",
+                "2026-07-20T10:00:00+00:00",
+                10,
+            ),
+        ];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+        assert!(!out.halted);
+        assert_eq!(
+            ns.get_node(&text.id).await.unwrap().unwrap().content,
+            text.content
+        );
+        assert_eq!(
+            ns.get_node(ordinary).await.unwrap().unwrap().content,
+            "an ordinary row"
+        );
     }
 
     /// The batched replay paths skip the settings node too, and still apply the
