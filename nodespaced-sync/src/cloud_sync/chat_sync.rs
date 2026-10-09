@@ -231,6 +231,9 @@ impl ChatPolicyTask {
             self.echo.clone(),
         )
         .with_chat_gate(self.gate.clone())
+        .with_built_in_gate(nodespace_sync::built_in_policy::BuiltInGate::new(
+            self.local.clone(),
+        ))
     }
 
     /// Read the member's row and publish the value to every gate. Any failure leaves
