@@ -504,13 +504,30 @@ pub async fn record_local_chats(
     // this looks at it, so it is never taken for one created here.
     let apply_gate = sync_state.lock().await.apply_gate();
     let _applying = apply_gate.lock().await;
-    let candidates: Vec<String> = chat_family_nodes(ns)
-        .await?
-        .into_iter()
-        .map(|n| n.id)
-        .collect();
+    let setting = sync_state.lock().await.chat_sync_setting();
+    // The chat roots, and what is under each; a chat the pull applied from the cloud (and
+    // everything under it) is left out whatever its sync marks say.
+    let mut candidates: Vec<String> = Vec::new();
+    for node in chat_family_nodes(ns).await? {
+        if node.node_type == AI_CHAT_MESSAGE {
+            continue;
+        }
+        if setting.is_received(&node.id) {
+            continue;
+        }
+        candidates.push(node.id.clone());
+        let below = ns
+            .get_descendants(&node.id)
+            .await
+            .map_err(|e| anyhow!("read the rows under chat {}: {e}", node.id))?;
+        candidates.extend(
+            below
+                .into_iter()
+                .filter(|n| !setting.is_received(&n.id))
+                .map(|n| n.id),
+        );
+    }
     let st = sync_state.lock().await;
-    let setting = st.chat_sync_setting();
     let mut recorded = 0;
     for id in candidates {
         if st.get_node_state(&id).is_none() && setting.record_created_here(&id) {
@@ -899,6 +916,45 @@ mod tests {
         assert!(!cell.is_created_here(PAGE), "an ordinary page");
         // Idempotent.
         assert_eq!(record_local_chats(&ns, &state).await.unwrap(), 0);
+    }
+
+    /// A chat that came from the cloud is not taken for one created here after an unbind
+    /// wipes the sync marks and the database is bound again, nor is what is under it.
+    #[tokio::test]
+    async fn a_pulled_chat_is_never_admitted_after_an_unbind_and_a_new_bind() {
+        let (dir, ns) = local_store().await;
+        put(&ns, CHAT, "ai-chat-native", "Theirs", None).await;
+        put(&ns, MSG, "ai-chat-message", "hello", Some(CHAT)).await;
+        let own = "cccccccc-0000-0000-0000-0000000000f4";
+        put(&ns, own, "ai-chat-native", "Mine", None).await;
+        // An ordinary note filed under the chat that came from the cloud.
+        let under = "cccccccc-0000-0000-0000-0000000000f5";
+        put(&ns, under, "text", "a note under theirs", Some(CHAT)).await;
+        let state = state_for(dir.path()).await;
+        {
+            let mut st = state.lock().await;
+            let gate = ChatGate::by_type_only().with_setting(st.chat_sync_setting());
+            // The pull applied the first chat (and its message) while chat sync was on.
+            gate.note_received_if_chat(CHAT, "ai-chat-native");
+            gate.note_received_if_chat(MSG, "ai-chat-message");
+            st.mark_synced(CHAT, 1);
+            st.clear_workspace_binding(); // the unbind: marks and created-here are forgotten
+        }
+        record_local_chats(&ns, &state).await.unwrap();
+        let cell = state.lock().await.chat_sync_setting();
+        assert!(!cell.is_created_here(CHAT) && !cell.is_created_here(MSG));
+        assert!(!cell.is_created_here(under), "nor what is filed under it");
+        assert!(
+            cell.is_created_here(own),
+            "a chat made here is still recorded"
+        );
+        let ids: Vec<String> = uploadable_chats(&ns, &state)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, [own]);
     }
 
     /// What a first upload would send: chat roots created here and not yet in the cloud.

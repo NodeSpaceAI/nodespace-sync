@@ -465,9 +465,9 @@ impl ChatPolicyTask {
             if state == SettingState::On && previous != SettingState::On {
                 switch_on_owed = true;
             }
-            if state != SettingState::Unknown {
-                previous = state;
-            }
+            // An unreadable pass counts: chat changes from the cloud were dropped while the
+            // setting could not be read, so coming back to on owes the fetch again.
+            previous = state;
             let mut retry = read == Read::Unreadable;
 
             // The private collection is created for every member at their first
@@ -1325,6 +1325,45 @@ mod tests {
                 "nothing buffered (on={on})"
             );
         }
+    }
+
+    /// A chat the pull applies while chat sync is on is noted as received, on the per-row
+    /// path and in a batched page, so it can never be taken for one created here.
+    #[tokio::test]
+    async fn a_chat_the_pull_applies_is_noted_as_received() {
+        use super::super::apply::apply_node_upserts_batched;
+        let f = fixture(cloud_with_pref("[]")).await;
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        let chat = |id: &str| -> RemoteApply {
+            RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "node_type": "ai-chat-native", "content": "c",
+                        "properties": {"agent": "e2e"}, "version": 1, "sync_seq": 1,
+                        "is_deleted": false
+                    }))
+                    .unwrap(),
+                ),
+            }
+        };
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let cache: OrderCache = Arc::new(Mutex::new(
+            EdgeCache::persistent(&f.task.sync_state)
+                .await
+                .with_chat_gate(f.task.gate.clone()),
+        ));
+        let (one, two) = (
+            "dddddddd-0000-0000-0000-0000000000d1",
+            "dddddddd-0000-0000-0000-0000000000d2",
+        );
+        apply_change(&f.task.local, &pending, &cache, chat(one))
+            .await
+            .unwrap();
+        let _burst = f.task.local.begin_batch_emit();
+        apply_node_upserts_batched(&f.task.local, &pending, &cache, &[chat(two)]).await;
+        let cell = f.task.gate.setting();
+        assert!(cell.is_received(one) && cell.is_received(two));
+        assert!(!cell.record_created_here(one));
     }
 
     /// With chat sync off nothing is fetched and the sweep is not kicked.

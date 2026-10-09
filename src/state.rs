@@ -146,6 +146,12 @@ pub struct SyncStateData {
     #[serde(default)]
     pub private_collection_id: Option<String>,
 
+    /// Ids of chats the pull applied from the cloud. Unlike the two sets above this
+    /// survives an unbind: the local copies stay, and they must never be taken for chats
+    /// this database created.
+    #[serde(default)]
+    pub received_chat_ids: Vec<String>,
+
     /// The Supabase uid (`sub`) that `bound_person_id` was bound for. Lets the
     /// identity-bind step detect when a *different* user signs in on a device that
     /// resumed a prior user's persisted session: if the signed-in uid differs from
@@ -380,6 +386,7 @@ impl SyncStateManager {
             known: state.known_chat_ids.clone(),
             cloud_children: state.chat_child_ids.clone(),
             created_here: state.created_here_chat_ids.clone(),
+            received: state.received_chat_ids.clone(),
             private_collection: state.private_collection_id.clone(),
         };
         Ok(Self {
@@ -423,6 +430,7 @@ impl SyncStateManager {
                 self.state.known_chat_ids = ids.known;
                 self.state.chat_child_ids = ids.cloud_children;
                 self.state.created_here_chat_ids = ids.created_here;
+                self.state.received_chat_ids = ids.received;
                 self.state.private_collection_id = ids.private_collection;
                 Some(version)
             }

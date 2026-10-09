@@ -143,6 +143,10 @@ struct IdSets {
     /// never recorded, so it can only return to the cloud from the database where it
     /// was created, under its creator's setting.
     created_here: HashSet<String>,
+    /// Ids of chats the pull applied from the cloud. Kept across an unbind (the local
+    /// copies stay), so a chat that came from a workspace can never be taken for one this
+    /// database created, whatever happens to the sync marks.
+    received: HashSet<String>,
     /// The member's private collection in the workspace, once known (ADR-085 §2). A chat
     /// is filed into it on its first push; with none known no chat can cross.
     private_collection: Option<String>,
@@ -169,6 +173,7 @@ pub struct ChatIdSnapshot {
     pub known: Vec<String>,
     pub cloud_children: Vec<String>,
     pub created_here: Vec<String>,
+    pub received: Vec<String>,
     pub private_collection: Option<String>,
 }
 
@@ -205,6 +210,7 @@ impl ChatSyncSetting {
             ids.known.extend(snapshot.known);
             ids.cloud_children.extend(snapshot.cloud_children);
             ids.created_here.extend(snapshot.created_here);
+            ids.received.extend(snapshot.received);
             if snapshot.private_collection.is_some() {
                 ids.private_collection = snapshot.private_collection;
             }
@@ -276,10 +282,37 @@ impl ChatSyncSetting {
     /// whether it was new.
     pub fn record_created_here(&self, id: &str) -> bool {
         self.with_ids(|s| {
+            // A chat that came from the cloud is never one this database created.
+            if s.received.contains(bare(id)) {
+                return (false, false);
+            }
             let new = s.created_here.insert(bare(id).to_string());
             (new, new)
         })
         .unwrap_or(false)
+    }
+
+    /// Note that the pull applied `id` from the cloud: it can never be recorded as created
+    /// here. A chat this database already created and uploaded comes back through the pull
+    /// as its own echo (the switch-on fetch reads it again); that stays its own.
+    pub fn record_received(&self, id: &str) {
+        self.with_ids(|s| {
+            let id = bare(id);
+            if s.created_here.contains(id) {
+                return ((), false);
+            }
+            let new = s.received.insert(id.to_string());
+            ((), new)
+        });
+    }
+
+    /// Did the pull apply `id` from the cloud?
+    pub fn is_received(&self, id: &str) -> bool {
+        self.0
+            .ids
+            .lock()
+            .map(|s| s.received.contains(bare(id)))
+            .unwrap_or(true)
     }
 
     /// Was `id` created in this database? A poisoned lock answers no (fail-closed: the
@@ -359,6 +392,7 @@ impl ChatSyncSetting {
                 known: sorted(&ids.known),
                 cloud_children: sorted(&ids.cloud_children),
                 created_here: sorted(&ids.created_here),
+                received: sorted(&ids.received),
                 private_collection: ids.private_collection.clone(),
             },
         ))
@@ -640,6 +674,14 @@ impl ChatGate {
     /// The member's private collection, when known: where an admitted chat is filed.
     pub fn private_collection(&self) -> Option<String> {
         self.setting.private_collection()
+    }
+
+    /// The pull is about to apply a node of `node_type` while chat sync is on: if it is a
+    /// chat-family row it is a chat that came from the cloud.
+    pub fn note_received_if_chat(&self, id: &str, node_type: &str) {
+        if is_chat_family_type(node_type) {
+            self.setting.record_received(id);
+        }
     }
 
     /// Record `id` as created in this database when the gate has just classified it as a
@@ -1049,6 +1091,29 @@ mod tests {
         setting.set_private_collection(Some("coll-1"));
         assert!(gate.permits_child_of_clear_parent(&chat));
         assert!(gate.permits_child_of_clear_parent(&note));
+    }
+
+    /// A chat the pull applied is never recorded as created here, before or after an
+    /// unbind; a chat this database created stays its own when the pull reads it back.
+    #[tokio::test]
+    async fn a_received_chat_is_never_taken_for_one_created_here() {
+        let setting = ChatSyncSetting::unknown();
+        let gate = ChatGate::by_type_only().with_setting(setting.clone());
+        gate.note_received_if_chat("theirs", "ai-chat-native");
+        gate.note_received_if_chat("note", "text");
+        assert!(setting.is_received("theirs"));
+        assert!(!setting.is_received("note"), "only chat-family rows");
+        assert!(!setting.record_created_here("theirs"));
+        assert!(!setting.is_created_here("theirs"));
+        // The unbind forgets what was created here, not what was received.
+        setting.record_created_here("mine");
+        setting.clear_known();
+        assert!(setting.is_received("theirs"));
+        // Our own upload read back by the switch-on fetch stays ours.
+        setting.record_created_here("mine");
+        gate.note_received_if_chat("mine", "ai-chat-native");
+        assert!(setting.is_created_here("mine"));
+        assert!(!setting.is_received("mine"));
     }
 
     /// The live event path records a creation after it has classified the node, and only

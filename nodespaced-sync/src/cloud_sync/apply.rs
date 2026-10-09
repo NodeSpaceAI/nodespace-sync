@@ -652,6 +652,11 @@ async fn withheld_from_pull(order_cache: &OrderCache, change: &RemoteApply) -> b
         }
     }
     if gate.allows_chats() {
+        // A chat the pull is about to apply came from the cloud: it can never be one this
+        // database created.
+        if let RemoteApply::NodeUpsert { node } = change {
+            gate.note_received_if_chat(&node.id, &node.node_type);
+        }
         return false;
     }
     let permitted = match change {
@@ -2223,6 +2228,13 @@ pub async fn apply_node_upserts_batched(
     // the chat without effect and applies the rest as usual (ADR-085 §3). So does a page
     // carrying the member's private collection, which `apply_change` leaves out.
     let gate = order_cache.lock().await.chat_gate.clone();
+    if gate.allows_chats() {
+        for c in page {
+            if let RemoteApply::NodeUpsert { node } = c {
+                gate.note_received_if_chat(&node.id, &node.node_type);
+            }
+        }
+    }
     if page.iter().any(|c| is_private_collection_change(&gate, c)) {
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
