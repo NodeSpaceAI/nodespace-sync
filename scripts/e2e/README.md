@@ -8,7 +8,7 @@ pre-push gate and nothing contacts Supabase, Cloudflare or Google. All keys are 
 | Database | Real Postgres 16 (scratch cluster) loaded with the cloud repo's canonical `db/tenant-schema.sql` and `db/global/*.sql`, plus stubs for `auth.users`, `auth.identities`, `auth.uid()` |
 | REST | Real PostgREST (`brew install postgrest`) |
 | Auth, Realtime | **Stand-ins**: `fake-supabase.ts` (GoTrue-lite: authorize with an instant fake Google, `/token` for `pkce` and `refresh_token`, `/user`; a Phoenix-channels Realtime shim fed by Postgres NOTIFY, RLS applied per subscriber) |
-| Worker | The real `cloud-worker/` (Rust/WASM) run by `wrangler dev --local` (local KV, R2, rate limits) |
+| Worker | The real `cloud-worker/` (Rust/WASM) run by `wrangler dev --local` (local KV, rate limits) |
 | Daemon | The real `nodespaced` debug build, scratch socket and `NODESPACE_HOME`, no model; `open` on its PATH is a shim that only records the sign-in URL |
 | Browser | `browser.ts` follows the Worker's pages with a cookie jar and submits the provider click and the picker |
 | Driver | `lib.ts` / `scenario.ts` over gRPC (`@grpc/grpc-js`, installed under `$E2E/drv`, not in this repo) |

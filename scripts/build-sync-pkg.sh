@@ -11,8 +11,9 @@
 #                                                        KeepAlive { SuccessfulExit = false }, and the
 #                                                        three NODESPACED_SYNC_* variables
 #
-# The operator uploads the finished .pkg by hand to the private R2 bucket as NodeSpace-Sync.pkg
-# and bumps SYNC_LATEST_VERSION (operations/cloud-operations.md).
+# The release workflow publishes the finished .pkg as NodeSpace-Sync.pkg (with its SHA-256) to the
+# public releases repository; a manual build is published the same way by hand. The operator then
+# sets SYNC_LATEST_VERSION on the Worker (operations/cloud-operations.md).
 #
 # Usage (repo root):
 #   SYNC_SUPABASE_URL=https://<ref>.supabase.co SYNC_ANON_KEY=<publishable key> \
@@ -231,6 +232,7 @@ fi
 echo ""
 echo "Package ready: $FINAL_PKG"
 if [ "$DRY_RUN" != 1 ]; then
-    echo "Upload it by hand as NodeSpace-Sync.pkg (operations/cloud-operations.md), then bump SYNC_LATEST_VERSION to $PKG_VERSION:"
-    echo "  bunx wrangler r2 object put nodespace-sync-releases/NodeSpace-Sync.pkg --file \"$FINAL_PKG\""
+    echo "Publish it as NodeSpace-Sync.pkg (with NodeSpace-Sync.pkg.sha256) in a release v$PKG_VERSION of the public"
+    echo "releases repository (the release workflow does this), then set SYNC_LATEST_VERSION to $PKG_VERSION on the Worker"
+    echo "(operations/cloud-operations.md)."
 fi

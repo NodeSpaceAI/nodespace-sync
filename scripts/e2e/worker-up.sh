@@ -1,6 +1,6 @@
 #!/bin/bash
 # worker-up.sh: run the REAL cloud Worker (cloud-worker/, Rust/WASM) locally with
-# `wrangler dev --local` (miniflare: local KV + R2 + rate-limit bindings, no Cloudflare account).
+# `wrangler dev --local` (miniflare: local KV + rate-limit bindings, no Cloudflare account).
 # Needs: wrangler (cached npx copy or on PATH), worker-build + the wasm32 target (cargo).
 # The Worker's Supabase URL points at the local fake Supabase (fake-supabase.ts); all secrets are
 # throwaway test values written to the git-ignored cloud-worker/.dev.vars. wrangler.toml itself is not
