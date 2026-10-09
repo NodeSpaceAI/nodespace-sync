@@ -1099,6 +1099,24 @@ pub(super) async fn drop_journaled_subtree(
     root_at: Option<i64>,
     bypass_gate: bool,
 ) -> JournaledDrop {
+    if bypass_gate {
+        return drop_journaled_subtree_inner(ns, root_id, journaled, root_at, true).await;
+    }
+    // Each node's own gate check is a tenant round trip: a stalled tenant must cost one
+    // timeout for the whole cascade, not one per node.
+    SyncSubtreeAccessGate::bounded_cascade(|| {
+        drop_journaled_subtree_inner(ns, root_id, journaled, root_at, false)
+    })
+    .await
+}
+
+async fn drop_journaled_subtree_inner(
+    ns: &Arc<NodeService>,
+    root_id: &str,
+    journaled: &nodespace_sync::conflict_handling::Journaled,
+    root_at: Option<i64>,
+    bypass_gate: bool,
+) -> JournaledDrop {
     // A local AI chat under the root leaves it first, so neither the delete nor a
     // later pass takes a chat that exists only on this device (ADR-085 §3).
     if !super::apply::move_chats_to_root(ns, root_id).await {
@@ -1113,6 +1131,20 @@ pub(super) async fn drop_journaled_subtree(
         Some(v) => Some(v),
         None => ns.get_node(root_id).await.ok().flatten().map(|n| n.version),
     };
+    // Check the root BEFORE touching any descendant: the loop below reaches it last,
+    // and by then the descendants would be deleted (journaled) around a root that is
+    // being kept, leaving it hollowed out. The root is re-checked at its turn too.
+    match ns.get_node(root_id).await {
+        Ok(Some(root)) if root_baseline.is_some_and(|at| root.version > at) => {
+            warn!(node_id = %root_id, "conflict drop: the root changed after it was journaled — keeping the whole subtree");
+            return JournaledDrop::Held;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(node_id = %root_id, error = %e, "conflict drop: cannot read the root before deleting its subtree — keeping it");
+            return JournaledDrop::Failed;
+        }
+    }
     let mut dropped = 0usize;
     for id in order.iter().rev() {
         #[cfg(test)]

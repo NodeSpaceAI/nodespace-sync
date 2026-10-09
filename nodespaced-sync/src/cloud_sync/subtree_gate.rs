@@ -83,6 +83,13 @@ tokio::task_local! {
     /// instance reads the same task-local, so the exemption is keyed to the *call*, not to
     /// which database's gate happens to be answering it.
     static RECONCILE_WIPE_IN_PROGRESS: ();
+
+    /// Set for the duration of a node-by-node cascade (see
+    /// [`SyncSubtreeAccessGate::bounded_cascade`]). The first check in the scope that cannot
+    /// reach the tenant sets it; every later check in the same scope then allows without
+    /// calling out, so a stalled tenant costs one timeout for the whole cascade instead of one
+    /// per node.
+    static CASCADE_TENANT_UNREACHABLE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 /// Answers core's pre-delete readability question from the bound cloud tenant.
@@ -151,6 +158,24 @@ impl SyncSubtreeAccessGate {
     {
         RECONCILE_WIPE_IN_PROGRESS.scope((), f()).await
     }
+
+    /// Run `f` — a cascade that deletes a subtree one node at a time, each delete asking the
+    /// gate — so that the cost of an unreachable tenant is bounded.
+    ///
+    /// The gate fails open when it cannot reach the tenant, but each check waits out its own
+    /// [`CHECK_TIMEOUT`] first; a large subtree on a stalled tenant would otherwise cost that
+    /// timeout once per node. Within this scope the first unreachable answer is remembered and
+    /// the remaining checks allow immediately (the tenant's RLS still enforces on push). Real
+    /// answers, refusals included, are unaffected.
+    pub async fn bounded_cascade<F, Fut, T>(f: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        CASCADE_TENANT_UNREACHABLE
+            .scope(Default::default(), f())
+            .await
+    }
 }
 
 #[async_trait]
@@ -165,6 +190,16 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
             debug!(
                 "subtree access gate: bypassed for the membership-reconcile lost-collection wipe"
             );
+            return SubtreeAccessDecision::Allowed;
+        }
+
+        // A cascade that already found the tenant unreachable does not wait out another
+        // timeout for every remaining node (see `bounded_cascade`).
+        if CASCADE_TENANT_UNREACHABLE
+            .try_with(|unreachable| unreachable.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            debug!("subtree access gate: the tenant was unreachable earlier in this cascade — allowing the delete");
             return SubtreeAccessDecision::Allowed;
         }
 
@@ -219,6 +254,9 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
                 // Fail open: the tenant's RLS still refuses the push, so an unreachable cloud
                 // must not hold the user's local delete hostage.
                 warn!(error = %e, "subtree access gate: could not reach the tenant — allowing the delete (tenant RLS still enforces on push)");
+                let _ = CASCADE_TENANT_UNREACHABLE.try_with(|unreachable| {
+                    unreachable.store(true, std::sync::atomic::Ordering::SeqCst)
+                });
                 return SubtreeAccessDecision::Allowed;
             }
         };
