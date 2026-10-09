@@ -224,7 +224,9 @@ fn load_protected(file: &Path, now: i64) -> Protected {
 /// Flush `file` all the way to the storage device. On macOS `fsync` (what
 /// `sync_data` calls) only hands the data to the drive, whose cache can still lose it
 /// on power failure; `F_FULLFSYNC` asks the drive to flush too. Falls back to a plain
-/// `sync_data` where the filesystem does not support it.
+/// `sync_data` ONLY where the filesystem does not support it (`ENOTSUP`/`ENOTTY`/
+/// `EINVAL`); any other failure is an error, because the caller deletes the node
+/// right after this returns.
 fn flush_to_disk(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -233,16 +235,45 @@ fn flush_to_disk(file: &std::fs::File) -> std::io::Result<()> {
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
             return Ok(());
         }
+        let err = std::io::Error::last_os_error();
+        if !fs_sync_unsupported(&err) {
+            return Err(err);
+        }
     }
     file.sync_data()
 }
 
-/// Make a directory-entry change (a rename, a new file) durable. Best effort: not
-/// every filesystem supports syncing a directory handle.
-fn sync_dir(dir: Option<&Path>) {
-    if let Some(d) = dir.and_then(|d| std::fs::File::open(d).ok()) {
-        let _ = d.sync_all();
+/// Does `err` (from `F_FULLFSYNC` or a directory sync) mean "this filesystem cannot do
+/// that" rather than "the flush failed"?
+#[cfg(unix)]
+fn fs_sync_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(e) if e == libc::ENOTSUP || e == libc::ENOTTY || e == libc::EINVAL
+    )
+}
+
+/// A directory sync that failed only because the filesystem cannot do it is fine.
+#[cfg(unix)]
+fn tolerate_unsupported(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if fs_sync_unsupported(&e) => Ok(()),
+        other => other,
     }
+}
+
+/// Make a directory-entry change (a rename, a new file) durable. A failure is an
+/// error: the entry may not survive power loss. Only "this filesystem cannot sync a
+/// directory" (`EINVAL`/`ENOTSUP`/`ENOTTY`) is tolerated, and nothing is attempted off Unix
+/// (a directory cannot be opened as a file there).
+fn sync_dir(dir: Option<&Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(d) = dir {
+        tolerate_unsupported(std::fs::File::open(d).and_then(|f| f.sync_all()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// The append-only local journal. Cheap to share behind an `Arc`.
@@ -355,7 +386,7 @@ impl ConflictJournal {
         let file = Self::protected_file(&self.path);
         if book.protected.is_empty() {
             match std::fs::remove_file(&file) {
-                Ok(()) => sync_dir(file.parent()),
+                Ok(()) => sync_dir(file.parent())?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -378,7 +409,7 @@ impl ConflictJournal {
         f.write_all(&serde_json::to_vec(&groups).map_err(std::io::Error::other)?)?;
         flush_to_disk(&f)?;
         std::fs::rename(&tmp, &file)?;
-        sync_dir(file.parent());
+        sync_dir(file.parent())?;
         Ok(())
     }
 
@@ -540,7 +571,7 @@ impl ConflictJournal {
             std::fs::rename(&self.path, self.rotated_path())?;
             self.book.lock().unwrap_or_else(|p| p.into_inner()).epoch += 1;
             // Make the rename itself durable.
-            sync_dir(self.path.parent());
+            sync_dir(self.path.parent())?;
         }
         let created = !self.path.exists();
         let mut file = std::fs::OpenOptions::new()
@@ -557,7 +588,7 @@ impl ConflictJournal {
         if created {
             // A new file's directory entry is its own write: without this a power
             // loss can lose the whole file though its data was flushed.
-            sync_dir(self.path.parent());
+            sync_dir(self.path.parent())?;
         }
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
         if b.last.len() >= MAX_REMEMBERED {
@@ -982,5 +1013,41 @@ mod tests {
         let b = j.book.lock().unwrap();
         assert!(!b.is_protected("gone"), "expired");
         assert!(b.is_protected("kept"), "still held");
+    }
+
+    /// A directory whose entry change cannot be made durable is an error, not a
+    /// silent success: the record's file may not survive power loss.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_sync_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(sync_dir(Some(dir.path())).is_ok());
+        assert!(sync_dir(None).is_ok());
+        assert!(sync_dir(Some(&dir.path().join("gone"))).is_err());
+    }
+
+    /// Only "this filesystem has no F_FULLFSYNC" may fall back to a plain sync.
+    #[test]
+    fn only_an_unsupported_fullfsync_falls_back() {
+        for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
+            assert!(fs_sync_unsupported(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        // The directory sync tolerates exactly the same set.
+        #[cfg(unix)]
+        {
+            for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
+                assert!(tolerate_unsupported(Err(std::io::Error::from_raw_os_error(code))).is_ok());
+            }
+            assert!(
+                tolerate_unsupported(Err(std::io::Error::from_raw_os_error(libc::EIO))).is_err()
+            );
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EBADF] {
+            assert!(!fs_sync_unsupported(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
     }
 }

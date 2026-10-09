@@ -243,7 +243,13 @@ pub(super) fn has_user_data(content: &str, properties: &serde_json::Value) -> bo
             _ => true,
         }
     }
-    !content.is_empty() || props_have_data(properties)
+    // `_seed` is the seeder's provenance flag (which seed, which config version), not
+    // anything a person typed.
+    let typed = match properties {
+        serde_json::Value::Object(m) => m.iter().any(|(k, v)| k != "_seed" && props_have_data(v)),
+        other => props_have_data(other),
+    };
+    !content.is_empty() || typed
 }
 
 /// Every local descendant of `root_id` (`has_child`), parents before children,
@@ -6496,5 +6502,197 @@ mod tests {
                 "{how}: its message stays with it"
             );
         }
+    }
+
+    /// The ROOT edited inside the journaling window is not on disk, so the tombstone
+    /// is held BEFORE any descendant goes: the whole subtree is kept, not a hollowed
+    /// root. Per-row and batched.
+    #[tokio::test]
+    async fn a_root_edit_in_the_journaling_window_keeps_the_whole_subtree() {
+        for batched in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, child, grandchild) = tree(&ns).await;
+            let (ns2, root2) = (ns.clone(), root.clone());
+            let hook: PassHook = Arc::new(move |pass| {
+                let (ns, root) = (ns2.clone(), root2.clone());
+                Box::pin(async move {
+                    if pass != 1 {
+                        return;
+                    }
+                    let v = ns.get_node(&root).await.unwrap().unwrap().version;
+                    ns.update_node(
+                        &root,
+                        v,
+                        NodeUpdate {
+                            content: Some("root, edited in the window".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                })
+            });
+            let held = AFTER_JOURNAL_PASS
+                .scope(hook, async {
+                    with_task_journal(journal.clone(), async {
+                        if batched {
+                            apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(&root, 4, 10)])
+                                .await
+                                .halted
+                        } else {
+                            apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                                .await
+                                .is_err()
+                        }
+                    })
+                    .await
+                })
+                .await;
+            assert!(held, "batched={batched}: the tombstone is held back");
+            for id in [&root, &child, &grandchild] {
+                assert!(
+                    ns.get_node(id).await.unwrap().is_some(),
+                    "batched={batched}: {id} must be kept"
+                );
+            }
+            assert_eq!(
+                ns.get_node(&root).await.unwrap().unwrap().content,
+                "root, edited in the window",
+                "batched={batched}"
+            );
+        }
+    }
+
+    /// The tombstone's node-by-node delete still goes through the access gate (only
+    /// the lost-collection wipe and the conflict drop bypass it): a tenant that
+    /// refuses keeps the node, and the tombstone is retried.
+    #[tokio::test]
+    async fn a_tombstone_delete_is_still_gated() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+        for batched in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+            let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+            ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
+            local_text(&ns, JID, "kept by the gate").await;
+
+            let held = with_task_journal(journal.clone(), async {
+                if batched {
+                    apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(JID, 4, 10)])
+                        .await
+                        .halted
+                } else {
+                    apply_change(&ns, &pe, &oc, tombstone(JID, 4, 10))
+                        .await
+                        .is_err()
+                }
+            })
+            .await;
+            assert!(
+                held,
+                "batched={batched}: a refused delete holds the tombstone"
+            );
+            assert!(
+                ns.get_node(JID).await.unwrap().is_some(),
+                "batched={batched}: the gate kept the node"
+            );
+        }
+    }
+
+    /// A tenant that drops the first check and then refuses must still refuse: an
+    /// unreachable answer earlier in the cascade does not switch the gate off for the
+    /// rest of it (unreachable allows only the node it happened on).
+    #[tokio::test]
+    async fn a_refusal_after_an_unreachable_answer_still_denies() {
+        use crate::cloud_sync::subtree_gate::test_support::signed_in_gate;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // First connection: hang up. Every later one: the RPC's own refusal.
+            if let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let resp = resp.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
+        let (root, child, _grandchild) = tree(&ns).await;
+
+        let held = with_task_journal(journal.clone(), async {
+            apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                .await
+                .is_err()
+        })
+        .await;
+
+        assert!(held, "the later refusal holds the tombstone");
+        assert!(ns.get_node(&child).await.unwrap().is_some(), "child kept");
+        assert!(ns.get_node(&root).await.unwrap().is_some(), "root kept");
+    }
+
+    /// The virtual-date exemption of the forced write's snapshot guard is for a date
+    /// node only: a text node whose content merely equals its id, at version 1, has
+    /// moved past snapshot 0 and is left alone.
+    #[tokio::test]
+    async fn the_virtual_date_exemption_does_not_cover_other_node_types() {
+        let (ns, _dir) = test_ns().await;
+        let id = "00000000-0000-4000-8000-0000000000f1";
+        ns.create_node(Node::new_with_id(
+            id.into(),
+            "text".into(),
+            id.into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let cloud = Node::new_with_id(
+            id.into(),
+            "text".into(),
+            "cloud text".into(),
+            serde_json::json!({}),
+        );
+        let r = apply_node_upsert_forced(&ns, id, &cloud, 5, Some(0))
+            .await
+            .unwrap();
+        assert!(matches!(r, UpsertApplied::LocalRetained), "{r:?}");
+        assert_eq!(ns.get_node(id).await.unwrap().unwrap().content, id);
+    }
+
+    /// The seeder's provenance flag is not something a person typed.
+    #[test]
+    fn a_seed_flag_alone_is_not_user_data() {
+        let seed = serde_json::json!({"_seed": {"key": "k", "config_version": "v"}});
+        assert!(!has_user_data("", &seed));
+        assert!(has_user_data("typed", &seed));
+        let with_field = serde_json::json!({"_seed": {"key": "k"}, "custom:status": "done"});
+        assert!(has_user_data("", &with_field));
+        assert!(has_user_data(
+            "",
+            &serde_json::json!({"task": {"status": "open"}})
+        ));
     }
 }

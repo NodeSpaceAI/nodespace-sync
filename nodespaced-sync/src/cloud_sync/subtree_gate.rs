@@ -77,12 +77,22 @@ const SQLSTATE_UNBOUND_IDENTITY: &str = "28000";
 /// promptly instead of freezing the UI behind the default (much longer) client timeout.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Budget for the remaining checks of a cascade after one could not reach the tenant.
+const CASCADE_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
+
 tokio::task_local! {
     /// Set only for the duration of the membership-reconcile lost-collection wipe's own
     /// delete calls (see [`SyncSubtreeAccessGate::bypass_for_reconcile_wipe`]). Every gate
     /// instance reads the same task-local, so the exemption is keyed to the *call*, not to
     /// which database's gate happens to be answering it.
     static RECONCILE_WIPE_IN_PROGRESS: ();
+
+    /// Set for the duration of a node-by-node cascade (see
+    /// [`SyncSubtreeAccessGate::bounded_cascade`]). The first check in the scope that cannot
+    /// reach the tenant sets it; later checks still ask, but with a short timeout, so a
+    /// stalled tenant costs one full timeout plus a second per node, and a refusal that
+    /// arrives later is still honoured.
+    static CASCADE_TENANT_UNREACHABLE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 /// Answers core's pre-delete readability question from the bound cloud tenant.
@@ -112,6 +122,8 @@ pub struct SyncSubtreeAccessGate {
     /// for this id rather than for whichever session happens to be live.
     guarded_db_id: String,
     http: reqwest::Client,
+    /// Used for the rest of a cascade once one check could not reach the tenant.
+    http_after_failure: reqwest::Client,
 }
 
 impl SyncSubtreeAccessGate {
@@ -125,6 +137,9 @@ impl SyncSubtreeAccessGate {
         guarded_db_id: String,
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder().timeout(CHECK_TIMEOUT).build()?;
+        let http_after_failure = reqwest::Client::builder()
+            .timeout(CASCADE_RETRY_TIMEOUT)
+            .build()?;
         Ok(Self {
             base_url: config.base_url.clone(),
             anon_key: config.anon_key.clone(),
@@ -132,6 +147,7 @@ impl SyncSubtreeAccessGate {
             active_schema,
             guarded_db_id,
             http,
+            http_after_failure,
         })
     }
 
@@ -150,6 +166,24 @@ impl SyncSubtreeAccessGate {
         Fut: std::future::Future<Output = T>,
     {
         RECONCILE_WIPE_IN_PROGRESS.scope((), f()).await
+    }
+
+    /// Run `f` — a cascade that deletes a subtree one node at a time, each delete asking the
+    /// gate — so that the cost of an unreachable tenant is bounded.
+    ///
+    /// The gate fails open when it cannot reach the tenant, but each check waits out its own
+    /// [`CHECK_TIMEOUT`] first; a large subtree on a stalled tenant would otherwise cost that
+    /// timeout once per node. Within this scope the first unreachable answer is remembered and
+    /// the remaining checks wait only [`CASCADE_RETRY_TIMEOUT`]. They still ask, so real
+    /// answers, refusals included, stay effective.
+    pub async fn bounded_cascade<F, Fut, T>(f: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        CASCADE_TENANT_UNREACHABLE
+            .scope(Default::default(), f())
+            .await
     }
 }
 
@@ -202,9 +236,20 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
             return SubtreeAccessDecision::Allowed;
         };
 
+        // Before this change an unreachable tenant already allowed per node, each waiting out
+        // the full timeout. After one unreachable answer in a cascade the remaining checks
+        // still ask (a refusal stays effective) but only wait `CASCADE_RETRY_TIMEOUT`.
+        let http = if CASCADE_TENANT_UNREACHABLE
+            .try_with(|u| u.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            &self.http_after_failure
+        } else {
+            &self.http
+        };
         let args = serde_json::json!({ "p_root": root });
         let (status, body) = match call_membership_rpc(
-            &self.http,
+            http,
             &self.base_url,
             &self.anon_key,
             &schema,
@@ -219,6 +264,9 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
                 // Fail open: the tenant's RLS still refuses the push, so an unreachable cloud
                 // must not hold the user's local delete hostage.
                 warn!(error = %e, "subtree access gate: could not reach the tenant — allowing the delete (tenant RLS still enforces on push)");
+                let _ = CASCADE_TENANT_UNREACHABLE.try_with(|unreachable| {
+                    unreachable.store(true, std::sync::atomic::Ordering::SeqCst)
+                });
                 return SubtreeAccessDecision::Allowed;
             }
         };

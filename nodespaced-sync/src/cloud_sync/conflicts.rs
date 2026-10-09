@@ -1204,4 +1204,25 @@ mod tests {
             "the older cloud version must not be written over the newer pull"
         );
     }
+
+    /// The conflict drop is exempt from the access gate (a refused edit is exactly
+    /// when it runs): a tenant that refuses every delete is never asked.
+    #[tokio::test]
+    async fn a_conflict_drop_bypasses_the_access_gate() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        let journaled = journaled_now(&ns, &[CHILD]).await;
+        let v = ns.get_node(ID).await.unwrap().unwrap().version;
+
+        assert!(r.drop_local(ID, Some(v), &journaled).await.unwrap());
+        assert!(ns.get_node(ID).await.unwrap().is_none());
+        assert!(req_rx.try_recv().is_err(), "the gate must not be asked");
+    }
 }
