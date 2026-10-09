@@ -1264,7 +1264,18 @@ impl CloudSyncSvc {
             self.token_store.clone(),
             self.active_schema_handle(),
             self.default_db_id.clone(),
+            self.chat_gate_source(),
         )
+    }
+
+    /// Where a subtree access gate reads the AI-chat policy of its database from.
+    fn chat_gate_source(&self) -> Arc<dyn subtree_gate::ChatGateSource> {
+        Arc::new(subtree_gate::DaemonChatGates {
+            default_db_id: self.default_db_id.clone(),
+            default_node_service: self.node_service.clone(),
+            default_sync_state: self.sync_state.clone(),
+            manager: self.manager.clone(),
+        })
     }
 
     /// Builds a gate per database, for core's open-time hook — so a delete routed to a
@@ -1283,6 +1294,7 @@ impl CloudSyncSvc {
         let config = self.config.clone();
         let token_store = self.token_store.clone();
         let active_schema = self.active_schema_handle();
+        let chats = self.chat_gate_source();
 
         Arc::new(move |db_id: &str| {
             match SyncSubtreeAccessGate::new(
@@ -1290,6 +1302,7 @@ impl CloudSyncSvc {
                 token_store.clone(),
                 active_schema.clone(),
                 db_id.to_string(),
+                chats.clone(),
             ) {
                 Ok(gate) => Arc::new(gate) as Arc<dyn SubtreeAccessGate>,
                 Err(e) => {

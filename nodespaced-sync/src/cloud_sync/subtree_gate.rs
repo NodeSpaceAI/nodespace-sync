@@ -38,7 +38,9 @@ use async_trait::async_trait;
 use nodespace_core::services::node_service::access_gate::{
     SubtreeAccessDecision, SubtreeAccessGate,
 };
+use nodespace_sync::chat_policy::{ChatGate, Subject};
 use nodespace_sync::pull::membership::call_membership_rpc;
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 use super::{ActiveSchema, SyncConfig};
@@ -95,6 +97,49 @@ tokio::task_local! {
     static CASCADE_TENANT_UNREACHABLE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
+/// Where the access gate gets the AI-chat policy of the database it guards.
+///
+/// The gate is built when a database is opened, before any sign-in, and core hands it ids
+/// only, so it cannot hold a [`ChatGate`] itself: the setting lives in the database's sync
+/// state and the classification needs its local store. It asks for them at check time.
+/// `None` means the policy could not be obtained, which the gate treats as "might be a chat".
+#[async_trait]
+pub trait ChatGateSource: Send + Sync {
+    async fn chat_gate(&self, db_id: &str) -> Option<ChatGate>;
+}
+
+/// The daemon's [`ChatGateSource`]: the boot database's live setting cell and local store,
+/// and for any other database a gate over its local store with the setting unread, so a
+/// chat there is never named (chat sync is off, fail-closed, unless proven otherwise).
+pub struct DaemonChatGates {
+    pub default_db_id: String,
+    pub default_node_service: Arc<nodespace_core::services::node_service::NodeService>,
+    pub default_sync_state: Arc<tokio::sync::Mutex<nodespace_sync::state::SyncStateManager>>,
+    pub manager: Arc<nodespace_daemon::DatabaseManager>,
+}
+
+#[async_trait]
+impl ChatGateSource for DaemonChatGates {
+    async fn chat_gate(&self, db_id: &str) -> Option<ChatGate> {
+        if db_id == self.default_db_id {
+            let setting = self.default_sync_state.lock().await.chat_sync_setting();
+            return Some(ChatGate::new(setting, self.default_node_service.clone()));
+        }
+        let id = self.manager.resolve_database_id(Some(db_id)).await.ok()?;
+        let ns = self
+            .manager
+            .get_or_open(&id)
+            .await
+            .ok()?
+            .node_service_grpc
+            .node_service();
+        Some(ChatGate::new(
+            nodespace_sync::chat_policy::ChatSyncSetting::unknown(),
+            ns,
+        ))
+    }
+}
+
 /// Answers core's pre-delete readability question from the bound cloud tenant.
 ///
 /// Resolves the acting JWT from the shared [`TokenStore`], exactly the way the service's
@@ -121,6 +166,8 @@ pub struct SyncSubtreeAccessGate {
     /// meaningful against that database's own tenant, so the schema is resolved
     /// for this id rather than for whichever session happens to be live.
     guarded_db_id: String,
+    /// The AI-chat policy of the guarded database (ADR-085 section 3).
+    chats: Arc<dyn ChatGateSource>,
     http: reqwest::Client,
     /// Used for the rest of a cascade once one check could not reach the tenant.
     http_after_failure: reqwest::Client,
@@ -135,6 +182,7 @@ impl SyncSubtreeAccessGate {
         token_store: TokenStore,
         active_schema: ActiveSchema,
         guarded_db_id: String,
+        chats: Arc<dyn ChatGateSource>,
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder().timeout(CHECK_TIMEOUT).build()?;
         let http_after_failure = reqwest::Client::builder()
@@ -146,6 +194,7 @@ impl SyncSubtreeAccessGate {
             token_store,
             active_schema,
             guarded_db_id,
+            chats,
             http,
             http_after_failure,
         })
@@ -207,6 +256,35 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
         let Some(root) = node_ids.first() else {
             return SubtreeAccessDecision::Allowed;
         };
+        // A chat never leaves the device while chat sync is off or unreadable, and not even
+        // its id (ADR-085 section 3): the root is the one id this check sends, so a root
+        // that is a chat, sits under one, or cannot be classified is allowed here without
+        // any request. With chat sync on, a chat is named only when the writer would send
+        // it (created here, private collection known). Descendants never travel, so a
+        // chat below an ordinary root needs no handling.
+        match self.chats.chat_gate(&self.guarded_db_id).await {
+            Some(chats) => {
+                if !chats.permits(Subject::Id(root)).await {
+                    // The whole subtree goes with the root. Pin every id as a chat now,
+                    // while the ancestry is still readable: once the cascade has run the
+                    // descendants are gone from the store, and their delete events would
+                    // otherwise classify as ordinary nodes and be pushed by id.
+                    for id in node_ids {
+                        chats.note_chat(id);
+                    }
+                    debug!(
+                        "subtree access gate: not asking the tenant about an AI chat (or a node that cannot be classified)"
+                    );
+                    return SubtreeAccessDecision::Allowed;
+                }
+            }
+            None => {
+                warn!(
+                    "subtree access gate: the AI-chat policy of the guarded database could not be obtained — allowing the delete without asking the tenant"
+                );
+                return SubtreeAccessDecision::Allowed;
+            }
+        }
         // No usable Sync session (community path, signed out, or not yet signed in): there is no
         // actor to evaluate the tenant predicate against, so behave like core's default gate.
         //
@@ -399,6 +477,21 @@ pub(crate) mod test_support {
         )
     }
 
+    /// A chat source over a fixed gate (`None`: the policy cannot be obtained).
+    pub(crate) struct FixedChats(pub(crate) Option<ChatGate>);
+
+    #[async_trait]
+    impl ChatGateSource for FixedChats {
+        async fn chat_gate(&self, _db_id: &str) -> Option<ChatGate> {
+            self.0.clone()
+        }
+    }
+
+    /// A source whose gate judges by type only: every id of these tests is an ordinary node.
+    pub(crate) fn ordinary_nodes() -> Arc<dyn ChatGateSource> {
+        Arc::new(FixedChats(Some(ChatGate::by_type_only())))
+    }
+
     pub(crate) fn test_config(base_url: String) -> SyncConfig {
         SyncConfig {
             base_url,
@@ -427,6 +520,7 @@ pub(crate) mod test_support {
             token_store,
             ActiveSchema::for_test("tenant_demo".into()),
             "db-default".into(),
+            ordinary_nodes(),
         )
         .unwrap()
     }
@@ -450,6 +544,7 @@ pub(crate) mod test_support {
             token_store,
             active_schema,
             "db-default".into(),
+            ordinary_nodes(),
         )
         .unwrap()
     }
@@ -512,6 +607,7 @@ mod tests {
             token_store,
             ActiveSchema::for_test("tenant_demo".into()),
             "db-default".into(),
+            ordinary_nodes(),
         )
         .unwrap();
 
@@ -760,6 +856,7 @@ mod tests {
             TokenStore::new(),
             ActiveSchema::for_test("tenant_demo".into()),
             "db-default".into(),
+            ordinary_nodes(),
         )
         .unwrap();
 
@@ -818,6 +915,172 @@ mod tests {
                 .contains("accept-profile: tenant_demo"),
             "the check resolves against the active tenant schema; got:\n{req}"
         );
+    }
+
+    const PAGE: &str = "bbbbbbbb-0000-0000-0000-000000000001";
+    const NATIVE_CHAT: &str = "cccccccc-0000-0000-0000-000000000001";
+    const NATIVE_MSG: &str = "cccccccc-0000-0000-0000-000000000002";
+    const NATIVE_NOTE: &str = "cccccccc-0000-0000-0000-000000000003";
+    const PTY_CHAT: &str = "cccccccc-0000-0000-0000-000000000011";
+    const PTY_NOTE: &str = "cccccccc-0000-0000-0000-000000000012";
+    const PRIVATE_COLLECTION: &str = "eeeeeeee-0000-0000-0000-00000000000a";
+    const REFUSAL: &str = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+
+    /// A local store holding an ordinary page, a native chat (a message and a note under
+    /// it) and a pty chat (a note under it; a pty chat has no messages).
+    async fn graph_with_chats() -> (tempfile::TempDir, Arc<nodespace_core::NodeService>) {
+        use nodespace_core::{CreateNodeParams, InsertPositionOwned, NodeService, SqliteStore};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = Arc::new(NodeService::new(&mut store).await.unwrap());
+        for (id, ty, parent) in [
+            (PAGE, "text", None),
+            (NATIVE_CHAT, "ai-chat-native", Some(PAGE)),
+            (NATIVE_MSG, "ai-chat-message", Some(NATIVE_CHAT)),
+            (NATIVE_NOTE, "text", Some(NATIVE_CHAT)),
+            (PTY_CHAT, "ai-chat-pty", Some(PAGE)),
+            (PTY_NOTE, "text", Some(PTY_CHAT)),
+        ] {
+            ns.create_node_with_parent(CreateNodeParams {
+                id: Some(id.to_string()),
+                node_type: ty.to_string(),
+                content: "private words".to_string(),
+                parent_id: parent.map(str::to_string),
+                position: InsertPositionOwned::End,
+                properties: if ty.starts_with("ai-chat-") && ty != "ai-chat-message" {
+                    serde_json::json!({ "agent": "nodespace" })
+                } else {
+                    serde_json::json!({})
+                },
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        }
+        (dir, ns)
+    }
+
+    /// A signed-in gate over `chats`, pointed at a mock armed with the RPC's refusal.
+    /// Returns the decision for deleting `root` and whether any request arrived.
+    async fn delete_with(chats: Option<ChatGate>, root: &str) -> (SubtreeAccessDecision, bool) {
+        let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", REFUSAL)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        let gate = SyncSubtreeAccessGate {
+            chats: Arc::new(FixedChats(chats)),
+            ..gate
+        };
+        let decision = gate.check_subtree_access(&ids(&[root, "descendant"])).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (decision, req_rx.try_recv().is_ok())
+    }
+
+    fn setting(read: Option<bool>) -> nodespace_sync::chat_policy::ChatSyncSetting {
+        let s = nodespace_sync::chat_policy::ChatSyncSetting::unknown();
+        s.set_read(read);
+        s
+    }
+
+    const EVERY_CHAT_ROOT: [&str; 5] = [NATIVE_CHAT, NATIVE_MSG, NATIVE_NOTE, PTY_CHAT, PTY_NOTE];
+
+    /// Chat sync off, or never read: deleting any native or pty chat, a message under one,
+    /// or a note filed under one sends no request, so no id leaves the device.
+    #[tokio::test]
+    async fn a_chat_delete_sends_nothing_while_chat_sync_is_off_or_unread() {
+        let (_dir, ns) = graph_with_chats().await;
+        for read in [Some(false), None] {
+            for root in EVERY_CHAT_ROOT {
+                let gate = ChatGate::new(setting(read), ns.clone());
+                let (decision, sent) = delete_with(Some(gate), root).await;
+                assert!(
+                    !sent,
+                    "{root} was named to the workspace (setting {read:?})"
+                );
+                assert_eq!(decision, SubtreeAccessDecision::Allowed);
+            }
+        }
+    }
+
+    /// A chat whose type is not (or no longer) readable from the store is still not named:
+    /// a node that was seen to be a chat stays one after it is gone, and a store that
+    /// cannot be read at all means the policy cannot be obtained.
+    #[tokio::test]
+    async fn an_unobtainable_policy_or_an_already_removed_chat_sends_nothing() {
+        let (_dir, ns) = graph_with_chats().await;
+        let (decision, sent) = delete_with(None, PAGE).await;
+        assert!(!sent && decision == SubtreeAccessDecision::Allowed);
+
+        let gate = ChatGate::new(setting(Some(false)), ns.clone());
+        gate.note_chat(NATIVE_CHAT);
+        let version = ns.get_node(NATIVE_CHAT).await.unwrap().unwrap().version;
+        ns.delete_node(NATIVE_CHAT, version).await.unwrap();
+        assert!(ns.get_node(NATIVE_CHAT).await.unwrap().is_none());
+        let (decision, sent) = delete_with(Some(gate), NATIVE_CHAT).await;
+        assert!(!sent && decision == SubtreeAccessDecision::Allowed);
+    }
+
+    /// Chat sync on: a chat this database created is checked like any node (the writer
+    /// would send it anyway); one it did not create (received from the cloud) is not named.
+    #[tokio::test]
+    async fn with_chat_sync_on_only_an_admitted_chat_is_named() {
+        let (_dir, ns) = graph_with_chats().await;
+
+        let admitted = setting(Some(true));
+        admitted.set_private_collection(Some(PRIVATE_COLLECTION));
+        for id in [NATIVE_CHAT, NATIVE_MSG, PTY_CHAT] {
+            admitted.record_created_here(id);
+        }
+        for root in [NATIVE_CHAT, NATIVE_MSG, PTY_CHAT] {
+            let (decision, sent) =
+                delete_with(Some(ChatGate::new(admitted.clone(), ns.clone())), root).await;
+            assert!(sent, "an admitted chat ({root}) is checked like any node");
+            assert!(matches!(decision, SubtreeAccessDecision::Denied { .. }));
+        }
+
+        // Received from the cloud / not created here / no private collection: withheld.
+        let not_created = setting(Some(true));
+        not_created.set_private_collection(Some(PRIVATE_COLLECTION));
+        let no_collection = setting(Some(true));
+        no_collection.record_created_here(NATIVE_CHAT);
+        for s in [not_created, no_collection] {
+            let (decision, sent) =
+                delete_with(Some(ChatGate::new(s, ns.clone())), NATIVE_CHAT).await;
+            assert!(!sent && decision == SubtreeAccessDecision::Allowed);
+        }
+    }
+
+    /// The cascade removes a chat's descendants from the store, so their later delete
+    /// events can no longer be classified by ancestry. The gate pins them as chats first.
+    #[tokio::test]
+    async fn a_chat_delete_pins_its_descendants_before_they_vanish() {
+        let (_dir, ns) = graph_with_chats().await;
+        let gate = ChatGate::new(setting(Some(false)), ns.clone());
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", REFUSAL)).await;
+        let access = SyncSubtreeAccessGate {
+            chats: Arc::new(FixedChats(Some(gate.clone()))),
+            ..signed_in_gate(format!("http://{addr}")).await
+        };
+        let subtree = ids(&[NATIVE_CHAT, NATIVE_MSG, NATIVE_NOTE]);
+        assert_eq!(
+            access.check_subtree_access(&subtree).await,
+            SubtreeAccessDecision::Allowed
+        );
+        let version = ns.get_node(NATIVE_CHAT).await.unwrap().unwrap().version;
+        ns.delete_node(NATIVE_CHAT, version).await.unwrap();
+        assert!(ns.get_node(NATIVE_NOTE).await.unwrap().is_none());
+        for id in [NATIVE_CHAT, NATIVE_MSG, NATIVE_NOTE] {
+            assert!(!gate.permits(Subject::Id(id)).await, "{id} would be pushed");
+        }
+    }
+
+    /// The control: an ordinary page is still checked with the setting off, so the skip is
+    /// not a blanket one.
+    #[tokio::test]
+    async fn an_ordinary_delete_is_still_checked_while_chat_sync_is_off() {
+        let (_dir, ns) = graph_with_chats().await;
+        let (decision, sent) =
+            delete_with(Some(ChatGate::new(setting(Some(false)), ns)), PAGE).await;
+        assert!(sent, "an ordinary node must still be checked");
+        assert!(matches!(decision, SubtreeAccessDecision::Denied { .. }));
     }
 
     /// The scalar decode tolerates PostgREST's renderings and rejects anything that isn't a
