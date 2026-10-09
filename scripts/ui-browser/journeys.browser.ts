@@ -48,10 +48,11 @@ const roster = [
   { person_id: 'p-member', email: MEMBER, role: 'member', status: 'active' }
 ];
 const peopleList = [
-  { email: ADMIN, role: 'tenant_admin', status: 'active', claimed: true },
-  { email: MEMBER, role: 'member', status: 'active', claimed: true },
-  { email: NEWBIE, role: 'member', status: 'active', claimed: false },
-  { email: GONE, role: 'member', status: 'removed', claimed: true }
+  { email: OWNER, role: 'owner', status: 'active', claimed: true, person_node_id: 'p-owner' },
+  { email: ADMIN, role: 'tenant_admin', status: 'active', claimed: true, person_node_id: 'p-admin' },
+  { email: MEMBER, role: 'member', status: 'active', claimed: true, person_node_id: 'p-member' },
+  { email: NEWBIE, role: 'member', status: 'active', claimed: false, person_node_id: 'p-newbie' },
+  { email: GONE, role: 'member', status: 'removed', claimed: true, person_node_id: 'p-gone' }
 ];
 
 // Playwright is resolved from the core checkout at run time, so its types are not imported.
@@ -482,6 +483,27 @@ describe('people', () => {
     await btn(s.page.getByTestId('people-confirm'), 'Change role').click();
     await text(s.page.getByTestId('people-notice'), `${ADMIN} is now a member.`);
     expect(await calls(s.page, 'set_person_role')).toEqual([{ command: 'set_person_role', args: { personId: 'p-admin', role: 'member' } }]);
+    await finish(s);
+  });
+
+  test('adding a removed person again shows the role chosen now, and the role change is keyed by the id of that row', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    const row = (email: string) => section.locator(`[data-testid=people-row][data-email="${email}"]`);
+    // The owner is a row of the list itself and offers nothing.
+    expect(await section.locator('[data-testid=people-row]').first().getAttribute('data-role')).toBe('owner');
+    await btn(row(GONE), 'Add again').click();
+    await s.page.locator('#people-role').selectOption('tenant_admin');
+    await btn(section, 'Add person').click();
+    await text(s.page.getByTestId('people-notice'), `${GONE} was added again.`);
+    expect(await row(GONE).getAttribute('data-role')).toBe('tenant_admin');
+    // Signed in before, so the role control is offered at once, and it sends the id the list gave.
+    await btn(row(GONE), 'Make member').click();
+    await btn(s.page.getByTestId('people-confirm'), 'Change role').click();
+    await text(s.page.getByTestId('people-notice'), `${GONE} is now a member.`);
+    expect(await calls(s.page, 'set_person_role')).toEqual([{ command: 'set_person_role', args: { personId: 'p-gone', role: 'member' } }]);
     await finish(s);
   });
 

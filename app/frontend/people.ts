@@ -14,10 +14,13 @@ export type Role = 'owner' | 'tenant_admin' | 'member';
 /** The roles an address can be added with. */
 export type AddableRole = 'member' | 'tenant_admin';
 
-/** One entry of the plugin's `list_people`: an address the owner or an admin added. */
-export type PersonEntry = { email: string; role: string; status: string; claimed: boolean };
+/**
+ * One entry of the plugin's `list_people`: the owner (first) and every address the owner or an admin
+ * added. `person_node_id` is the key of a role change; empty when the cloud predates the column.
+ */
+export type PersonEntry = { email: string; role: string; status: string; claimed: boolean; person_node_id: string };
 
-/** One entry of the plugin's `list_tenant_members`: the roster, the only place a person id exists. */
+/** One entry of the plugin's `list_tenant_members`: the roster, read for the viewer's own role. */
 export type Member = { person_id: string; email: string; role: string; status: string };
 
 /** The plugin's `add_person` reply. */
@@ -87,16 +90,15 @@ export function addableRoles(role: Role | null): AddableRole[] {
 // ─── The rows ────────────────────────────────────────────────────────────────────────────
 
 export type PersonRow = {
+  /** Empty for an owner whose address the database does not know. */
   email: string;
   /** The role as the database gave it; an unknown role string is kept for display. */
   role: Role | string;
   status: 'active' | 'removed' | 'other';
   /** Whether the person signed in and bound the workspace. */
   claimed: boolean;
-  /** The person node id a role change needs; `null` until the person has signed in. */
+  /** The person node id from the same `list_people` row; `null` when the cloud sent none. Never looked up by address. */
   personId: string | null;
-  /** Whether the address is in the people list (the owner and members who signed in before the list existed are not). */
-  listed: boolean;
   /** The signed-in person's own row. */
   isViewer: boolean;
 };
@@ -104,39 +106,23 @@ export type PersonRow = {
 const lower = (s: string) => s.trim().toLowerCase();
 
 /**
- * The people list as rows. `list_people` has the addresses, status and claimed flag but no person
- * id and no owner; the roster has the ids, the owner and every bound member. A row takes its id from
- * the roster by address; the roster's owner and any bound member missing from the list are added
- * (not `listed`, so they cannot be removed by address). Removed people come last, as the database sorts them.
+ * The people list as rows, one per `list_people` entry and nothing else: the owner is the first entry,
+ * the id of a row is the id of its own entry (no join by address). Order as the database sorts: owner,
+ * admins, members, the removed.
  */
-export function buildRows(people: readonly PersonEntry[], members: readonly Member[], signedInEmail: string): PersonRow[] {
+export function buildRows(people: readonly PersonEntry[], signedInEmail: string): PersonRow[] {
   const me = lower(signedInEmail);
-  const byEmail = new Map<string, Member>();
-  for (const m of members) if (m.email && m.status === 'active') byEmail.set(lower(m.email), m);
-
-  const rows: PersonRow[] = [];
-  const seen = new Set<string>();
-  for (const p of people) {
-    const email = lower(p.email);
-    seen.add(email);
-    const member = byEmail.get(email);
-    rows.push({
+  const rows: PersonRow[] = people.map((p) => {
+    const email = lower(p.email ?? '');
+    return {
       email,
-      // The roster's role is the bound identity's current one, the list's the entry's or the same identity's.
       role: normalizeRole(p.role) ?? p.role,
       status: p.status === 'removed' ? 'removed' : p.status === 'active' ? 'active' : 'other',
       claimed: p.claimed,
-      personId: p.status === 'removed' ? null : (member?.person_id ?? null),
-      listed: true,
-      isViewer: email === me
-    });
-  }
-  for (const m of members) {
-    const email = lower(m.email);
-    if (!email || m.status !== 'active' || seen.has(email)) continue;
-    rows.push({ email, role: normalizeRole(m.role) ?? m.role, status: 'active', claimed: true, personId: m.person_id, listed: false, isViewer: email === me });
-  }
-  // Stable: owner first, then admins, then members, then the removed.
+      personId: p.person_node_id ? p.person_node_id : null,
+      isViewer: email !== '' && email === me
+    };
+  });
   const rank = (r: PersonRow) => (r.status === 'removed' ? 3 : r.role === 'owner' ? 0 : r.role === 'tenant_admin' ? 1 : 2);
   return rows
     .map((r, i) => [r, i] as const)
@@ -162,10 +148,12 @@ export function otherRole(role: Role | string): AddableRole {
 }
 
 export const NOT_SIGNED_IN_NOTE = 'The role can be changed after this person has signed in.';
+export const NO_ID_NOTE = 'The role cannot be changed until the workspace is updated.';
 
 /**
  * The controls of a row. A tenant admin gets none on a tenant admin row; nobody gets any on the
- * owner's row or on their own; only the owner changes roles, and only for a person who has signed in.
+ * owner's row or on their own; only the owner changes roles, and only for a person who has signed in
+ * and whose row carries its person node id.
  */
 export function rowActions(viewer: Role | null, row: PersonRow): RowActions {
   const rights = rightsOf(viewer);
@@ -174,13 +162,13 @@ export function rowActions(viewer: Role | null, row: PersonRow): RowActions {
   if (row.status === 'other') return NONE;
   const adminRow = row.role === 'tenant_admin';
   const mayTouch = !adminRow || viewer === 'owner';
-  if (row.status === 'removed') return { ...NONE, readd: mayTouch };
-  const changeRole = rights.canChangeRole && row.personId !== null;
+  if (row.status === 'removed') return { ...NONE, readd: mayTouch && row.email !== '' };
+  const changeRole = rights.canChangeRole && row.claimed && row.personId !== null;
   return {
-    remove: mayTouch && row.listed,
+    remove: mayTouch && row.email !== '',
     readd: false,
     changeRole,
-    roleChangeNote: rights.canChangeRole && row.personId === null ? NOT_SIGNED_IN_NOTE : null
+    roleChangeNote: !rights.canChangeRole || changeRole ? null : !row.claimed ? NOT_SIGNED_IN_NOTE : NO_ID_NOTE
   };
 }
 
@@ -258,7 +246,7 @@ export function composeView(signedInEmail: string, members: Loaded<readonly Memb
   if (!rightsOf(viewer).visible || viewer === null) return { kind: 'hidden' };
   if (people === null) return { kind: 'loading' };
   if (!people.ok) return { kind: 'failed', viewer, message: people.message };
-  return { kind: 'ready', viewer, rows: buildRows(people.value, members.value, signedInEmail) };
+  return { kind: 'ready', viewer, rows: buildRows(people.value, signedInEmail) };
 }
 
 /** What the section remembers besides the view. */

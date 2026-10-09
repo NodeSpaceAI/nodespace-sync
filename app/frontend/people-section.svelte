@@ -188,10 +188,11 @@
     confirming = null;
     // Act only if the row is still offered this action in the list as it is now.
     if (view.kind !== 'ready') return;
-    const current = view.rows.find((r) => r.email === pending.row.email);
+    // The same person: same address AND same person id as when the confirmation opened.
+    const current = view.rows.find((r) => r.email === pending.row.email && r.personId === pending.row.personId);
     if (!current) return;
     const offered = rowActions(view.viewer, current);
-    if (pending.kind === 'remove' ? !offered.remove : !offered.changeRole || current.personId !== pending.row.personId) return;
+    if (pending.kind === 'remove' ? !offered.remove : !offered.changeRole) return;
     if (pending.kind === 'remove') {
       await act('remove', pending.row.email, () => removePerson(pending.row.email), () => REMOVED_NOTICE(pending.row.email));
     } else if (pending.to && pending.row.personId) {
@@ -274,7 +275,7 @@
       <p class="text-destructive m-0 text-sm" role="alert" data-testid="people-load-failed">{view.message}</p>
     {:else}
       <ul class="m-0 list-none p-0" data-testid="people-list">
-        {#each view.rows as row (row.email)}
+        {#each view.rows as row (row.email || row.personId)}
           {@const actions = rowActions(view.viewer, row)}
           <li
             class="border-border grid grid-cols-[minmax(0,1fr)_4rem_11rem] items-center gap-x-3 gap-y-2 border-b py-2 text-sm last:border-b-0 {row.status === 'removed' ? 'opacity-60' : ''}"
@@ -284,7 +285,7 @@
             data-role={row.role}
           >
             <span class="text-foreground break-all">
-              {row.email}{#if row.isViewer}<span class="text-muted-foreground ml-1">(you)</span>{/if}
+              {row.email || 'Workspace owner'}{#if row.isViewer}<span class="text-muted-foreground ml-1">(you)</span>{/if}
             </span>
             <span class="text-foreground" data-testid="people-row-role">{roleName(row.role)}</span>
             <span class="text-muted-foreground text-xs" data-testid="people-row-status">

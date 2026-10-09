@@ -100,6 +100,7 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                             role: "tenant_admin".into(),
                             status: "active".into(),
                             claimed: true,
+                            person_node_id: "p-a".into(),
                         }],
                     }
                 ))
@@ -197,7 +198,7 @@ fn connected() -> (Arc<Fake>, tauri::AppHandle<MockRuntime>) {
 }
 
 #[tokio::test]
-async fn list_people_returns_the_entries_without_a_person_id() {
+async fn list_people_carries_the_person_node_id_of_each_entry() {
     let (_fake, app) = connected();
     let people = people::list_people(app).await.unwrap();
     assert_eq!(
@@ -207,6 +208,7 @@ async fn list_people_returns_the_entries_without_a_person_id() {
             role: "tenant_admin".into(),
             status: "active".into(),
             claimed: true,
+            person_node_id: "p-a".into(),
         }]
     );
 }

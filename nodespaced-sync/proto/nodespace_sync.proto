@@ -497,6 +497,9 @@ message PersonEntry {
   string role = 2;      // owner | tenant_admin | member
   string status = 3;    // active | removed
   bool claimed = 4;     // the person has bound (signed in)
+  // The person node id: the key of SetPersonRole. Empty when the cloud predates the
+  // fifth column. The workspace owner is the first row (its email may be empty).
+  string person_node_id = 5;
 }
 message ListPeopleResponse {
   repeated PersonEntry people = 1;

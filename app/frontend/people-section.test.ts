@@ -20,7 +20,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 const P = 'plugin:nodespace-sync|';
 const connected = (email: string): SyncStatus => ({ state: 6, state_name: 'CONNECTED', detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: email });
 const member = (over: Partial<Member>): Member => ({ person_id: 'id', email: 'x@example.com', role: 'member', status: 'active', ...over });
-const entry = (over: Partial<PersonEntry>): PersonEntry => ({ email: 'x@example.com', role: 'member', status: 'active', claimed: true, ...over });
+const entry = (over: Partial<PersonEntry>): PersonEntry => ({ email: 'x@example.com', role: 'member', status: 'active', claimed: true, person_node_id: `pid-${over.email ?? 'x@example.com'}`, ...over });
 
 type World = { me: string; roster: Member[]; people: PersonEntry[]; overrides?: Record<string, (args?: unknown) => unknown> };
 
@@ -77,10 +77,11 @@ const OWNER = member({ person_id: 'p-owner', email: 'owner@example.com', role: '
 const ADMIN = member({ person_id: 'p-admin', email: 'admin@example.com', role: 'tenant_admin' });
 const BOUND = member({ person_id: 'p-bound', email: 'bound@example.com' });
 const LIST = [
-  entry({ email: 'admin@example.com', role: 'tenant_admin' }),
-  entry({ email: 'bound@example.com' }),
-  entry({ email: 'waiting@example.com', claimed: false }),
-  entry({ email: 'gone@example.com', status: 'removed' })
+  entry({ email: 'owner@example.com', role: 'owner', person_node_id: 'p-owner' }),
+  entry({ email: 'admin@example.com', role: 'tenant_admin', person_node_id: 'p-admin' }),
+  entry({ email: 'bound@example.com', person_node_id: 'p-bound' }),
+  entry({ email: 'waiting@example.com', claimed: false, person_node_id: 'p-waiting' }),
+  entry({ email: 'gone@example.com', status: 'removed', person_node_id: 'p-gone' })
 ];
 const ROSTER = [OWNER, ADMIN, BOUND];
 
@@ -165,6 +166,37 @@ describe('the People section', () => {
     expect(within(rowFor('waiting@example.com')).getByTestId('people-role-note').textContent).toContain('after this person has signed in');
     // Nobody removes the owner, and the owner does not remove themself.
     expect(within(rowFor('owner@example.com')).queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it('a role change sends the person id of the list row, not an id the roster carries for the same address', async () => {
+    // The roster deliberately disagrees: only the list's own id may be sent.
+    const roster = [OWNER, ADMIN, member({ person_id: 'WRONG-roster-id', email: 'bound@example.com' })];
+    plugin({ me: 'owner@example.com', roster, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Make admin' }));
+    await fireEvent.click(within(screen.getByTestId('people-confirm') as HTMLElement).getByRole('button', { name: 'Change role' }));
+    await waitFor(() => expect(calls('set_person_role')).toHaveLength(1));
+    expect(calls('set_person_role')[0][1]).toEqual({ personId: 'p-bound', role: 'tenant_admin' });
+  });
+
+  it('the owner row comes first from the list, shows Owner and has no controls even for the owner', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    const rows = await screen.findAllByTestId('people-row');
+    expect(rows[0].getAttribute('data-email')).toBe('owner@example.com');
+    expect(within(rows[0]).getByTestId('people-row-role').textContent).toBe('Owner');
+    expect(within(rows[0]).queryAllByRole('button')).toHaveLength(0);
+    expect(within(rows[0]).queryByTestId('people-role-note')).toBeNull();
+  });
+
+  it('a cloud that sends no person id offers no role change at all', async () => {
+    const old = LIST.map(({ person_node_id: _id, ...rest }) => rest as unknown as PersonEntry);
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: old });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    expect(screen.queryByRole('button', { name: /make admin|make member/i })).toBeNull();
+    expect(within(rowFor('bound@example.com')).getByTestId('people-role-note')).toBeTruthy();
   });
 
   it('lists email, role and status, with removed people dimmed and offered Add again', async () => {
