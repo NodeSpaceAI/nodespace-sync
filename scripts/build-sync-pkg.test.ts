@@ -183,13 +183,27 @@ exec /usr/bin/productbuild "\${args[@]}"`;
     const b = build([], {
       PATH: `${shim}:/usr/bin:/bin:/usr/sbin:/sbin`,
       SHIM_LOG: log,
-      APPLE_SIGNING_IDENTITY: 'Developer ID Application: Test (TEAM)',
-      APPLE_INSTALLER_IDENTITY: 'Developer ID Installer: Test (TEAM)',
+      APPLE_SIGNING_IDENTITY: 'Developer ID Application: Test (ABCDE12345)',
+      APPLE_INSTALLER_IDENTITY: 'Developer ID Installer: Test (ABCDE12345)',
       SKIP_NOTARIZATION: '1',
       ...extra,
     });
     return { b, calls: read(log).split('\n').filter(Boolean) };
   }
+
+  test('refuses an identity of the wrong kind or a team that is not the notarization team, before assembling', () => {
+    for (const [extra, msg] of [
+      [{ APPLE_SIGNING_IDENTITY: 'Developer ID Installer: Test (ABCDE12345)' }, 'APPLE_SIGNING_IDENTITY must look like'],
+      [{ APPLE_INSTALLER_IDENTITY: 'Developer ID Application: Test (ABCDE12345)' }, 'APPLE_INSTALLER_IDENTITY must look like'],
+      [{ APPLE_SIGNING_IDENTITY: 'Test (ABCDE12345)' }, 'APPLE_SIGNING_IDENTITY must look like'],
+      [{ APPLE_TEAM_ID: 'ZZZZZ99999' }, 'names a team that is not APPLE_TEAM_ID'],
+    ] as [Record<string, string>, string][]) {
+      const { b } = signed({ APPLE_ID: 'a@b.c', APPLE_PASSWORD: 'x', APPLE_TEAM_ID: 'ABCDE12345', ...extra });
+      expect(b.r.status).not.toBe(0);
+      expect(b.r.err).toContain(msg);
+      expect(b.pkgs).toEqual([]);
+    }
+  });
 
   test('signs every executable in the payload, including the Contents/MacOS sidecars, then the app', () => {
     const { b, calls } = signed();
