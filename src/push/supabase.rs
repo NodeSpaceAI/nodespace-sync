@@ -48,8 +48,8 @@ use crate::conflict_handling::{ConflictHandling, LocalAction};
 use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{
-    ChatWithheld, FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome,
-    COL_IN_NODE, COL_OUT_NODE,
+    ChatNotClassified, ChatWithheld, FkViolation, InsertNodeOutcome, MemberPermission,
+    PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -386,6 +386,15 @@ pub async fn retry_pending_deletes(
                     "pending delete retry: an AI chat's delete is never sent"
                 );
                 cleared.push(node_id.clone());
+            }
+            // The local store could not say whether this is a chat. Not final, so the
+            // delete stays queued and is asked again on the next drain; the ones
+            // behind it are not held up by it.
+            Err(e) if e.downcast_ref::<ChatNotClassified>().is_some() => {
+                warn!(
+                    node_id,
+                    "pending delete retry: could not classify against the local store — the outbox keeps it for the next drain"
+                );
             }
             Err(e) => {
                 warn!(node_id, error = %e, "pending delete retry failed — the outbox keeps it for the next drain");
@@ -3243,6 +3252,62 @@ mod tests {
             "no request names the chat: {sent:?}"
         );
         assert_eq!(sent.len(), 1, "only the ordinary delete was sent");
+    }
+
+    /// A delete the local store could not classify is not a chat's: nothing is sent, but
+    /// it is queued and kept (not dropped as a chat's is), and the drain goes on to the
+    /// entry behind it. Once the store answers, the delete is sent.
+    #[tokio::test]
+    async fn an_unclassifiable_delete_is_kept_and_retried() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.") {
+                (200, r#"[{"id":"x","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        let blind = crate::chat_policy::ChatGate::with_unreadable_store(
+            crate::chat_policy::ChatSyncSetting::unknown(),
+        );
+        consumer.writer = consumer.writer.clone().with_chat_gate(blind.clone());
+
+        consumer
+            .handle_node_delete("n-blind".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            ["n-blind"],
+            "an unclassifiable delete is queued for another try"
+        );
+
+        // A known chat ahead of it leaves the outbox; the blind one stays.
+        blind.note_chat("chat-1");
+        state.lock().await.mark_pending_delete("chat-1");
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1
+        );
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            ["n-blind"],
+            "the chat entry is dropped, the unclassifiable one is kept"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+
+        // The store answers again (a gate that can classify): the delete goes out.
+        let sighted = crate::chat_policy::ChatGate::by_type_only();
+        let writer = consumer.writer.clone().with_chat_gate(sighted);
+        assert_eq!(retry_pending_deletes(&writer, "jwt", &state).await, 1);
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// A delete that lands — or that comes back zero-row (already absent, or

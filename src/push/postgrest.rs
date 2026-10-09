@@ -34,7 +34,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::chat_policy::{ChatGate, Subject};
+use crate::chat_policy::{ChatGate, Judgement, Subject};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 
 /// SQLSTATE PostgreSQL raises when an INSERT violates an RLS `WITH CHECK` policy.
@@ -419,6 +419,8 @@ pub struct PostgrestWriter {
 /// A request was not sent because it names an AI chat (or something under one) while
 /// chat sync is off. Carries the id only, never content. Callers filter chats out
 /// before they reach the writer; this error is the backstop that holds when one did not.
+/// Final: a retry gives the same answer. A subject the local store could not classify is
+/// [`ChatNotClassified`] instead, which is retried.
 #[derive(Debug)]
 pub struct ChatWithheld {
     pub id: String,
@@ -435,6 +437,27 @@ impl std::fmt::Display for ChatWithheld {
 }
 
 impl std::error::Error for ChatWithheld {}
+
+/// A request was not sent because the local store could not say whether it names an AI
+/// chat (or something under one) while chat sync is off. Withheld like a chat, but not
+/// final: the question can be answered later, so a caller that owes the request a retry
+/// (a queued delete) keeps it.
+#[derive(Debug)]
+pub struct ChatNotClassified {
+    pub id: String,
+}
+
+impl std::fmt::Display for ChatNotClassified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "request withheld: could not tell whether {} is an AI chat or under one, and chat sync is off",
+            self.id
+        )
+    }
+}
+
+impl std::error::Error for ChatNotClassified {}
 
 impl PostgrestWriter {
     pub fn new(config: PostgrestConfig, echo: Arc<EchoGuard>) -> Self {
@@ -465,12 +488,14 @@ impl PostgrestWriter {
 
     /// Refuse a request that names a chat. `what` is the id reported in the error.
     async fn permit(&self, subject: Subject<'_>, what: &str) -> Result<()> {
-        if self.chat_gate.permits(subject).await {
-            Ok(())
-        } else {
-            Err(anyhow::Error::new(ChatWithheld {
+        match self.chat_gate.judge(subject).await {
+            Judgement::Permitted => Ok(()),
+            Judgement::Chat => Err(anyhow::Error::new(ChatWithheld {
                 id: what.to_string(),
-            }))
+            })),
+            Judgement::CouldNotClassify => Err(anyhow::Error::new(ChatNotClassified {
+                id: what.to_string(),
+            })),
         }
     }
 
@@ -2392,6 +2417,23 @@ mod tests {
 
     fn is_withheld(err: &anyhow::Error) -> bool {
         err.downcast_ref::<ChatWithheld>().is_some()
+    }
+
+    /// A subject the local store cannot classify is refused as `ChatNotClassified`, not
+    /// as a chat: the two are told apart so the first is retried and the second is not.
+    #[tokio::test]
+    async fn a_failure_to_classify_is_not_reported_as_a_chat() {
+        let blind = ChatGate::with_unreadable_store(crate::chat_policy::ChatSyncSetting::unknown());
+        blind.note_chat("chat-1");
+        let (writer, requests) = recording_writer(blind).await;
+        let e = writer.delete_node("jwt", "n-1").await.unwrap_err();
+        assert!(
+            e.downcast_ref::<ChatNotClassified>().is_some() && !is_withheld(&e),
+            "{e:#}"
+        );
+        let e = writer.delete_node("jwt", "chat-1").await.unwrap_err();
+        assert!(is_withheld(&e), "{e:#}");
+        assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
     }
 
     /// EVERY writer method that names a chat refuses before a request is made: the
