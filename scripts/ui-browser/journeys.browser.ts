@@ -214,8 +214,8 @@ describe('first launch and sign-in', () => {
     await text(s.page.getByTestId('account-workspace'), 'Acme Inc');
     await text(s.page.getByTestId('account-role'), 'Owner');
     await text(s.page.getByTestId('account-status'), 'Connected');
-    // Only the bound workspace is named, not the person's other one.
-    expect(await card.innerText()).not.toContain('Other Co');
+    // The workspace line names the bound workspace only; the other one is offered below it.
+    expect(await s.page.getByTestId('account-workspace').innerText()).not.toContain('Other Co');
     await shot(s.page, 'bound', 'Signed in, workspace and role');
     await finish(s);
   });
@@ -241,6 +241,50 @@ describe('first launch and sign-in', () => {
     await text(s.page.getByTestId('account-sign-in-again'), 'Your sign-in has expired.');
     await btn(card, 'Sign in again').waitFor({ timeout: T });
     await shot(s.page, 'sign-in', 'Sign-in expired');
+    await finish(s);
+  });
+
+  test('a second workspace: Sign in starts a browser sign-in, Switch activates its database, and unbind says it signs out the others', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const card = s.page.getByTestId('sync-account-card');
+    const others = s.page.getByTestId('account-workspaces');
+    // No database for the other workspace here yet: the card offers a browser sign-in.
+    const row = others.getByTestId('account-workspace-row');
+    expect(await row.count()).toBe(1);
+    await text(row, 'Other Co');
+    await shot(s.page, 'workspaces', 'Another workspace, not signed in yet');
+    await btn(row, 'Sign in').click();
+    expect(await calls(s.page, 'sign_in')).toHaveLength(1);
+    // The daemon reports the browser sign-in as it does for any other: the card waits, with Cancel.
+    await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+    await shot(s.page, 'workspaces', 'Second workspace: waiting for the browser');
+    // Cancel ends the second-workspace attempt in the daemon too, and the first workspace is back.
+    await btn(card, 'Cancel').click();
+    expect(await calls(s.page, 'cancel_sign_in')).toHaveLength(1);
+    await text(s.page.getByTestId('account-workspace'), 'Acme Inc');
+    await text(s.page.getByTestId('account-status'), 'Connected');
+
+    // Signed in to it here earlier: its database is on this device, so Switch activates it.
+    const fixture = await mock<any[]>(s.page, 'workspacesFixture');
+    await mock(s.page, 'seed', {
+      workspaces: fixture.map((w) => (w.current ? { ...w, role: 'owner' } : { ...w, database_id: 'db-other' })),
+      members: roster,
+      people: peopleList
+    });
+    await status(s.page, { state_name: 'CONNECTED', user_email: OWNER, detail: '' });
+    await btn(s.page.getByTestId('account-workspace-row'), 'Switch').click();
+    await visible(s.page.getByTestId('account-workspace').filter({ hasText: 'Other Co' }));
+    const switched = await calls(s.page, 'switch_workspace');
+    expect(switched).toHaveLength(1);
+    expect(switched[0].args).toEqual({ databaseId: 'db-other' });
+    await text(s.page.getByTestId('account-workspaces'), 'Acme Inc');
+    await shot(s.page, 'workspaces', 'Switched to the other workspace');
+
+    // Unbinding is device-wide: the confirmation says the other workspaces are signed out too.
+    await btn(card, 'Sign out and unbind').click();
+    await text(s.page.getByTestId('unbind-confirm-text'), 'You are also signed out of your other workspaces here');
+    await btn(card, 'Cancel').click();
     await finish(s);
   });
 

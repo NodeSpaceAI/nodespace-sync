@@ -223,6 +223,92 @@ describe('the Sync account card', () => {
     expect(screen.getByTestId('account-status').textContent?.trim()).toBe('Syncing');
   });
 
+  describe('a person in two workspaces', () => {
+    const two: Workspace[] = [
+      { ...workspaces[0], database_id: 'db-acme', active: true },
+      { ...workspaces[1], database_id: 'db-other', active: false }
+    ];
+    const rows = (overrides: Partial<Workspace>[] = []) => two.map((w, i) => ({ ...w, ...(overrides[i] ?? {}) }));
+
+    it('shows the other workspace next to the current one', async () => {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }), { [`${P}list_workspaces`]: () => rows() });
+      render(AccountCard);
+
+      await waitFor(() => expect(screen.getByTestId('account-workspace').textContent).toBe('Acme Inc'));
+      const list = await screen.findAllByTestId('account-workspace-row');
+      expect(list).toHaveLength(1);
+      expect(list[0].textContent).toContain('Other Co');
+      expect(list[0].getAttribute('data-schema')).toBe('tenant_other');
+    });
+
+    it('Switch activates the database of that workspace and reads the workspaces again', async () => {
+      let reads = 0;
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+        [`${P}list_workspaces`]: () => {
+          reads += 1;
+          return reads === 1 ? rows() : rows([{ current: false, active: false }, { current: true, active: true }]);
+        }
+      });
+      render(AccountCard);
+      await fireEvent.click(await screen.findByRole('button', { name: 'Switch' }));
+
+      await waitFor(() => expect(calls('switch_workspace')).toHaveLength(1));
+      expect(calls('switch_workspace')[0]).toEqual([`${P}switch_workspace`, { databaseId: 'db-other' }]);
+      await waitFor(() => expect(screen.getByTestId('account-workspace').textContent).toBe('Other Co'));
+      // The workspace left behind is now the one offered.
+      expect(screen.getByTestId('account-workspace-row').textContent).toContain('Acme Inc');
+    });
+
+    it('a workspace with no database on this device is entered through the browser sign-in', async () => {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+        [`${P}list_workspaces`]: () => rows([{}, { database_id: '' }])
+      });
+      render(AccountCard);
+      const row = await screen.findByTestId('account-workspace-row');
+      expect(row.querySelector('button')?.textContent?.trim()).toBe('Sign in');
+      await fireEvent.click(row.querySelector('button')!);
+
+      await waitFor(() => expect(calls('sign_in')).toHaveLength(1));
+      expect(calls('switch_workspace')).toHaveLength(0);
+      // The first session keeps reporting while the browser is open: the card waits, with Cancel.
+      await screen.findByTestId('account-signing-in');
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    });
+
+    it('a workspace the person was removed from has no action', async () => {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+        [`${P}list_workspaces`]: () => rows([{}, { status: 'removed' }])
+      });
+      render(AccountCard);
+      const row = await screen.findByTestId('account-workspace-row');
+
+      expect(row.textContent).toContain('Removed');
+      expect(row.querySelector('button')).toBeNull();
+    });
+
+    it('a refused switch is shown and the card stays where it was', async () => {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }), {
+        [`${P}list_workspaces`]: () => rows(),
+        [`${P}switch_workspace`]: () => {
+          throw 'unknown database db-other';
+        }
+      });
+      render(AccountCard);
+      await fireEvent.click(await screen.findByRole('button', { name: 'Switch' }));
+
+      expect((await screen.findByTestId('account-action-error')).textContent).toContain('unknown database');
+      expect(screen.getByTestId('account-workspace').textContent).toBe('Acme Inc');
+    });
+
+    it('shows no list for a person in one workspace', async () => {
+      plugin(status('CONNECTED', { user_email: 'me@example.com' }), { [`${P}list_workspaces`]: () => [rows()[0]] });
+      render(AccountCard);
+
+      await waitFor(() => expect(screen.getByTestId('account-workspace').textContent).toBe('Acme Inc'));
+      expect(screen.queryByTestId('account-workspaces')).toBeNull();
+    });
+  });
+
   it('Sign in again appears after a rejected refresh, with the database still in use', async () => {
     plugin(status('AUTH_REQUIRED', { detail: 'refresh failed — awaiting re-sign-in', reason_name: 'SESSION_EXPIRED' }));
     render(AccountCard);
@@ -264,6 +350,7 @@ describe('the Sync account card', () => {
 
     expect(calls('sign_out_and_unbind')).toHaveLength(0);
     expect(screen.getByTestId('unbind-confirm-text').textContent?.replace(/\s+/g, ' ')).toContain('stay on this device');
+    expect(screen.getByTestId('unbind-confirm-text').textContent).toContain('signed out of your other workspaces');
     await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
     await waitFor(() => expect(calls('sign_out_and_unbind')).toHaveLength(1));
   });

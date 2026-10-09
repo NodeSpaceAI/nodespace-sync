@@ -31,6 +31,8 @@ export const signOut = () => invoke<void>(`${PLUGIN}|sign_out`);
 export const signOutAndUnbind = () => invoke<void>(`${PLUGIN}|sign_out_and_unbind`);
 /** The person's workspaces from the daemon's discovery. */
 export const listWorkspaces = () => invoke<Workspace[]>(`${PLUGIN}|list_workspaces`);
+/** Makes the database of a workspace the person already signed in to on this device the active one. */
+export const switchWorkspace = (databaseId: string) => invoke<void>(`${PLUGIN}|switch_workspace`, { databaseId });
 
 // The People commands (ADR-096 section 5). A refused call rejects with the daemon's message
 // alone: the database's own text, shown to the person as it is.

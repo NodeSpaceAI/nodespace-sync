@@ -31,6 +31,10 @@ export type Workspace = {
   source: string;
   /** Whether this device's database is bound to this workspace (the plugin compares the bound person with the row's). */
   current: boolean;
+  /** The database on this device bound to this workspace; empty until the person signed in to it here. */
+  database_id: string;
+  /** Whether that database is the active one (the one that syncs). */
+  active: boolean;
 };
 
 // ─── The typed reason ────────────────────────────────────────────────────────────────────
@@ -84,7 +88,7 @@ export function bindFailureOf(status: Pick<SyncStatus, 'reason_name'>): BindFail
 
 /** What "Sign out and unbind" does, asked before it runs (ADR-096 section 7). */
 export const UNBIND_CONFIRM_TEXT =
-  'This disconnects this database from the workspace. The database and your local-only AI chats stay on this device.';
+  'This disconnects this database from the workspace. The database and your local-only AI chats stay on this device. You are also signed out of your other workspaces here; sign in again to use them.';
 
 /** First-launch and signed-out explanation (ADR-084 section 2, ADR-096 section 5). */
 export const SIGN_IN_EXPLANATION =
@@ -142,6 +146,9 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
       return { kind: 'signed-in', email, health: 'connected', detail };
     case 'ERROR': {
       const outcome = bindFailureOf(status);
+      // A failure reported with a session (a second workspace that could not be bound while the
+      // first keeps syncing) is a problem of that session, not a signed-out sign-in.
+      if (email && outcome) return { kind: 'signed-in', email, health: 'problem', detail };
       if (outcome) return { kind: 'bind-failed', outcome, message: detail || BIND_FAILURES[outcome] };
       if (status.reason_name === 'SIGN_IN_FAILED') return { kind: 'sign-in-failed', message: SIGN_IN_FAILED_FALLBACK };
       // Any other error while nobody is signed in is a sign-in that could not finish (the
@@ -165,15 +172,19 @@ export type AccountState = {
   unreachable: string | null;
   /** A browser sign-in the person started and the daemon has not finished. */
   attempt: boolean;
+  /** The attempt began while a session was live (a second workspace): that session's own events do not end it. */
+  fromSession: boolean;
   /** A local failure to start or finish the attempt, shown until the next try. */
   error: string | null;
   /** The status the person cancelled waiting on: the progress view is not shown for that very event. */
   cancelledOn: SyncStatus | null;
 };
 
-export const initialAccountState: AccountState = { loaded: false, status: null, unreachable: null, attempt: false, error: null, cancelledOn: null };
+export const initialAccountState: AccountState = { loaded: false, status: null, unreachable: null, attempt: false, fromSession: false, error: null, cancelledOn: null };
 
 /** The states that end a pending attempt: it either succeeded or failed on the daemon's side. */
+/** What a second-workspace attempt produces: its confirmation screen, a refusal, or the workspace stopping. */
+const ATTEMPT_RESULT = new Set(['ERROR', 'EVICTED', 'SUBSCRIPTION_EXPIRED', 'AWAITING_FIRST_SYNC_CONFIRMATION']);
 const ENDS_ATTEMPT = new Set(['ERROR', 'SYNCING', 'CONNECTED', 'EVICTED', 'SUBSCRIPTION_EXPIRED', 'AWAITING_FIRST_SYNC_CONFIRMATION']);
 
 export function onStatusRead(state: AccountState, status: SyncStatus | null): AccountState {
@@ -187,16 +198,20 @@ export function onStatusFailed(state: AccountState, reason: string): AccountStat
 }
 
 export function onStatusEvent(state: AccountState, status: SyncStatus): AccountState {
-  const ended = ENDS_ATTEMPT.has(status.state_name) || status.user_email !== '';
-  return { ...state, loaded: true, status, unreachable: null, attempt: ended ? false : state.attempt, error: ended ? null : state.error };
+  // An attempt started on a live session (the daemon stamps that session's email on every event)
+  // ends only on what the attempt itself produces; the first workspace's SYNCING and CONNECTED do not.
+  const ended = state.attempt && state.fromSession
+    ? ATTEMPT_RESULT.has(status.state_name) || status.state_name === 'AUTH_REQUIRED'
+    : ENDS_ATTEMPT.has(status.state_name) || status.user_email !== '';
+  return { ...state, loaded: true, status, unreachable: null, attempt: ended ? false : state.attempt, fromSession: ended ? false : state.fromSession, error: ended ? null : state.error };
 }
 
 export function onSignInStarted(state: AccountState): AccountState {
-  return { ...state, attempt: true, error: null, cancelledOn: null };
+  return { ...state, attempt: true, fromSession: (state.status?.user_email ?? '') !== '', error: null, cancelledOn: null };
 }
 
 export function onSignInEnded(state: AccountState, error: string | null): AccountState {
-  return { ...state, attempt: false, error, cancelledOn: error === null ? state.status : null };
+  return { ...state, attempt: false, fromSession: false, error, cancelledOn: error === null ? state.status : null };
 }
 
 /** The one view the card renders. A pending attempt hides the idle states the daemon keeps reporting. */
@@ -208,6 +223,8 @@ export function viewOf(state: AccountState): AccountView {
   if (state.attempt && ['signed-out', 'sign-in-again', 'signing-in', 'sign-in-failed', 'bind-failed'].includes(view.kind)) {
     return { kind: 'signing-in' };
   }
+  // A second workspace's browser sign-in: the first session keeps reporting, the card waits with Cancel.
+  if (state.attempt && state.fromSession && view.kind === 'signed-in') return { kind: 'signing-in' };
   // Cancelled while the daemon was reporting the browser sign-in: that report is not shown again.
   if (view.kind === 'signing-in' && !state.attempt && state.cancelledOn === state.status) return { kind: 'signed-out' };
   return view;
@@ -232,6 +249,27 @@ export function boundWorkspace(rows: readonly Workspace[]): Workspace | null {
   const current = rows.filter((w) => w.current);
   return current.length === 1 ? current[0] : null;
 }
+
+/** What the account card offers for a workspace other than the one this device is on. */
+export type WorkspaceAction =
+  /** Its database is on this device: make it the active one. */
+  | 'switch'
+  /** No database for it here yet: the browser sign-in creates one. */
+  | 'sign-in'
+  /** The workspace has stopped for this person (removed or suspended): nothing to switch to. */
+  | 'none';
+
+/** The workspaces the person can move to: every row but the one this device's database is bound to. */
+export function otherWorkspaces(rows: readonly Workspace[]): Workspace[] {
+  return rows.filter((w) => !w.current);
+}
+
+export function workspaceAction(workspace: Workspace): WorkspaceAction {
+  if (workspace.status !== 'active') return 'none';
+  return workspace.database_id ? 'switch' : 'sign-in';
+}
+
+export const WORKSPACE_STATUS_LABELS: Record<string, string> = { removed: 'Removed', suspended: 'Suspended' };
 
 export const HEALTH_LABELS: Record<Health, string> = {
   connecting: 'Connecting',

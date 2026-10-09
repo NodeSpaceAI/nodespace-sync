@@ -6,7 +6,9 @@
     "role": "tenant_admin",
     "status": "active",
     "source": "bound",
-    "current": true
+    "current": true,
+    "database_id": "db-acme",
+    "active": true
   },
   {
     "tenant_schema": "tenant_other",
@@ -15,6 +17,8 @@
     "role": "member",
     "status": "active",
     "source": "bound",
-    "current": false
+    "current": false,
+    "database_id": "",
+    "active": false
   }
 ]

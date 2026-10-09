@@ -9,7 +9,8 @@
 //! ADR-096, started by the daemon), sign-out, and sign-out-and-unbind, plus the People commands
 //! (`list_people`, `list_tenant_members`, `add_person`, `remove_person`, `set_person_role`; see
 //! `people.rs`), `list_workspaces` (the person's workspaces from discovery, with the one this
-//! device is bound to marked; see `workspaces.rs`), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
+//! device is bound to marked; see `workspaces.rs`), `switch_workspace` (activates the database of another
+//! workspace the person already signed in to here), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
 //! workspace) and `uninstall_sync` (signs out, then runs the bundled uninstall script as administrator; see
 //! `uninstall.rs`), `get_chat_sync` and `set_chat_sync` (the "Sync AI chats" setting; see
 //! `chat_sync.rs`) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
@@ -59,6 +60,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             workspaces::list_workspaces,
             chat_sync::get_chat_sync,
             chat_sync::set_chat_sync,
+            workspaces::switch_workspace,
             commands::confirm_first_sync,
             commands::subscribe_conflicts,
             uninstall::uninstall_sync,

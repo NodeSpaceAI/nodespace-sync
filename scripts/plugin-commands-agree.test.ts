@@ -47,6 +47,12 @@ describe('the frontend and the plugin agree on the command names', () => {
     expect(registered).toContain('list_workspaces');
   });
 
+  test('the frontend wraps the workspace switch command', () => {
+    const all = frontendSources().flatMap(([, s]) => invokedCommands(s));
+    expect(all).toContain('switch_workspace');
+    expect(registered).toContain('switch_workspace');
+  });
+
   test('the scanner reads both spellings and the registered list', () => {
     expect(invokedCommands("invoke(`${PLUGIN}|a_b`); invoke('plugin:nodespace-sync|c')")).toEqual(['a_b', 'c']);
     expect(registeredCommands('const COMMANDS: &[&str] = &[\n    "x_y",\n    "z",\n];')).toEqual(['x_y', 'z']);

@@ -16,6 +16,7 @@
     SIGN_IN_EXPLANATION,
     SIGN_IN_TIMED_OUT,
     SIGN_IN_WAIT_MS,
+    WORKSPACE_STATUS_LABELS,
     boundWorkspace,
     initialAccountState,
     onSignInEnded,
@@ -23,8 +24,10 @@
     onStatusEvent,
     onStatusFailed,
     onStatusRead,
+    otherWorkspaces,
     roleLabel,
     viewOf,
+    workspaceAction,
     type AccountState,
     type Workspace
   } from './account';
@@ -37,13 +40,16 @@
     signIn,
     signOut,
     signOutAndUnbind,
-    subscribeStatus
+    subscribeStatus,
+    switchWorkspace
   } from './sync-api';
   import UnbindConfirm from './unbind-confirm.svelte';
   import { REVIEW_FIRST_SYNC_EVENT } from './workspace-state';
 
   let account = $state<AccountState>(initialAccountState);
-  let workspace = $state<Workspace | null>(null);
+  let workspaces = $state<Workspace[]>([]);
+  // Bumped to read the workspaces again after an action that changes them.
+  let workspacesStamp = $state(0);
   let busy = $state(false);
   let confirmingUnbind = $state(false);
   let actionError = $state('');
@@ -51,6 +57,8 @@
 
   const view = $derived(viewOf(account));
   const attempting = $derived(account.attempt);
+  const workspace = $derived(boundWorkspace(workspaces));
+  const others = $derived(otherWorkspaces(workspaces));
   const signedInEmail = $derived(
     view.kind === 'signed-in' || view.kind === 'workspace-stopped' || view.kind === 'first-sync-pending'
       ? view.email
@@ -83,22 +91,25 @@
     };
   });
 
-  // The workspace line is read when a session appears and cleared when it goes.
+  // The workspace rows are read when a session appears, when the daemon's state moves (a sign-in
+  // to another workspace, a switch) and after an action here; they are cleared when the session goes.
   $effect(() => {
+    void workspacesStamp;
+    void account.status?.state_name;
     if (signedInEmail) {
       let current = true;
       listWorkspaces()
         .then((rows) => {
-          if (current) workspace = boundWorkspace(rows);
+          if (current) workspaces = Array.isArray(rows) ? rows : [];
         })
         .catch(() => {
-          if (current) workspace = null;
+          if (current) workspaces = [];
         });
       return () => {
         current = false;
       };
     }
-    workspace = null;
+    workspaces = [];
   });
 
   // A sign-in the daemon never ends (it times out itself after five minutes) stops being awaited.
@@ -120,6 +131,16 @@
     } catch (error) {
       account = onSignInEnded(account, failureText(error));
     }
+  }
+
+  async function switchTo(databaseId: string) {
+    await run(async () => {
+      try {
+        await switchWorkspace(databaseId);
+      } finally {
+        workspacesStamp += 1;
+      }
+    });
   }
 
   async function stopWaiting() {
@@ -162,8 +183,8 @@
     </div>
     {#if !primaryUnbind}
       <p class="text-muted-foreground m-0 mt-2 text-xs leading-relaxed">
-        Sign out stops syncing on this device. Sign out and unbind also disconnects this database from the
-        workspace. Either way the database stays here.
+        Sign out stops syncing on this device for all your workspaces. Sign out and unbind also disconnects this
+        database from its workspace. Either way the databases stay here.
       </p>
     {/if}
   {/if}
@@ -257,6 +278,29 @@
       </dl>
       {#if view.kind === 'signed-in' && view.health === 'problem' && view.detail}
         <p class="text-destructive m-0 mt-2 text-sm" data-testid="account-problem">{view.detail}</p>
+      {/if}
+      {#if others.length > 0}
+        <div class="mt-4" data-testid="account-workspaces">
+          <h4 class="text-foreground m-0 mb-1 text-sm font-medium">Your other workspaces</h4>
+          <ul class="m-0 list-none p-0">
+            {#each others as other (other.tenant_schema)}
+              {@const action = workspaceAction(other)}
+              <li class="flex items-center justify-between gap-2 py-1 text-sm" data-testid="account-workspace-row" data-schema={other.tenant_schema}>
+                <span class="text-foreground">
+                  {other.display_name}
+                  <span class="text-muted-foreground text-xs">
+                    {roleLabel(other.role)}{WORKSPACE_STATUS_LABELS[other.status] ? `, ${WORKSPACE_STATUS_LABELS[other.status]}` : ''}
+                  </span>
+                </span>
+                {#if action === 'switch'}
+                  <Button variant="outline" size="sm" disabled={busy || attempting} onclick={() => switchTo(other.database_id)}>Switch</Button>
+                {:else if action === 'sign-in'}
+                  <Button variant="outline" size="sm" disabled={busy || attempting} onclick={startSignIn}>Sign in</Button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </div>
       {/if}
       {#if view.kind === 'first-sync-pending'}
         <div class="mt-3">

@@ -213,7 +213,7 @@ in short:
   service environment), the update source (the one Sync host) and the plugin. `app/plugin/`
   (`tauri-plugin-nodespace-sync`, `links` key) holds the Sync commands (`current_status`,
   `subscribe_status`, `sign_in`, `cancel_sign_in`, `sign_out`, `sign_out_and_unbind`, and the People commands `list_people`,
-  `list_tenant_members`, `add_person`, `remove_person`, `set_person_role` in `app/plugin/src/people.rs`, `list_workspaces` in `app/plugin/src/workspaces.rs` (discovery rows, the one this database is bound to marked `current`), plus `confirm_first_sync` and `subscribe_conflicts`, the latter forwarding the daemon's `WatchConflicts` as `sync:conflict` events), generated from the daemon's own proto file. The app crate grants
+  `list_tenant_members`, `add_person`, `remove_person`, `set_person_role` in `app/plugin/src/people.rs`, `list_workspaces` in `app/plugin/src/workspaces.rs` (discovery rows, the one this database is bound to marked `current`, each with the local database that carries it) and `switch_workspace` (activates that database), plus `confirm_first_sync` and `subscribe_conflicts`, the latter forwarding the daemon's `WatchConflicts` as `sync:conflict` events), generated from the daemon's own proto file. The app crate grants
   them through its own capability file (`app/capabilities/sync-window.json`) and depends directly on
   every plugin crate a capability names; a test fails when one is missing.
 - **Frontend.** Core's frontend is built in the pinned core checkout `.core/` with

@@ -407,6 +407,11 @@ message WorkspaceInfo {
   string role = 4;    // owner | tenant_admin | member
   string status = 5;  // active | suspended | removed
   string source = 6;  // bound | entry | owner
+  // The local database on this machine that is bound to this workspace (a workspace
+  // has at most one per machine, ADR-053); empty when there is none yet.
+  string database_id = 7;
+  // Whether that database is the active one (the one that syncs).
+  bool active = 8;
 }
 message ListWorkspacesResponse {
   // Every workspace the caller has a row for, removed and suspended included.

@@ -5,6 +5,7 @@
 //   /__e2e/user     control: POST {id,email} picks the account the next authorize signs in as
 //   /__e2e/delay     control: POST {dev,ms} holds that device's REST writes for ms (a stale push); ms=0 clears
 //   /__e2e/ttl       control: POST {seconds} sets the lifetime of the access tokens issued from now on (default 3600)
+//   /__e2e/logouts  control: GET the query strings of the /auth/v1/logout calls so far (the daemon must send scope=local)
 //   /__e2e/partition control: POST {dev,on} makes REST/realtime for that device (anon-key `dev` claim) fail (503), to simulate being offline
 // NOT real Supabase: no email flows, no rate limits, no real Google. Local use only; never contacts the internet.
 import { createHash, createHmac, randomBytes } from "node:crypto";
@@ -27,6 +28,7 @@ const devOf = (req: Request) => devFromKey(req.headers.get("apikey") ?? "");
 const codes = new Map<string, { user: User; challenge: string }>();
 const refresh = new Map<string, User>();
 
+const logouts: string[] = []; // query strings of the logout calls
 let ttl = 3600; // access-token lifetime in seconds; /__e2e/ttl shortens it so the daemon's in-session refresh path runs often
 const s256 = (v: string) => createHash("sha256").update(v).digest("base64url");
 function session(u: User) {
@@ -121,7 +123,8 @@ Bun.serve({
       return json({ error: "unsupported_grant_type" }, 400);
     }
     if (p === "/auth/v1/user") { const c = claims(req); return c ? json({ id: c.sub, email: c.email, aud: "authenticated" }) : json({ msg: "invalid JWT" }, 401); }
-    if (p === "/auth/v1/logout") return new Response(null, { status: 204 });
+    if (p === "/__e2e/logouts") return json(logouts);
+    if (p === "/auth/v1/logout") { logouts.push(url.search); return new Response(null, { status: 204 }); }
     if (p.startsWith("/rest/v1/") && partitioned.has(devOf(req))) return json({ message: "e2e partition" }, 503);
     if (p.startsWith("/rest/v1/")) {
       if (req.method !== "GET" && delays.has(devOf(req))) await new Promise((r) => setTimeout(r, delays.get(devOf(req))));

@@ -12,9 +12,11 @@ import {
   onStatusEvent,
   onStatusFailed,
   onStatusRead,
+  otherWorkspaces,
   roleLabel,
   viewOf,
   viewOfStatus,
+  workspaceAction,
   type SyncStatus,
   type Workspace
 } from './account';
@@ -246,6 +248,8 @@ describe('the workspace line', () => {
     status: 'active',
     source: 'bound',
     current: false,
+    database_id: '',
+    active: false,
     ...over
   });
 
@@ -265,5 +269,65 @@ describe('the workspace line', () => {
     expect(roleLabel('tenant_admin')).toBe('Admin');
     expect(roleLabel('member')).toBe('Member');
     expect(roleLabel('guest')).toBe('guest');
+  });
+});
+
+describe('moving between workspaces', () => {
+  const ws = (tenant_schema: string, extra: Partial<Workspace> = {}) => ({
+    tenant_schema,
+    display_name: tenant_schema,
+    person_node_id: 'p',
+    role: 'member',
+    status: 'active',
+    source: 'bound',
+    current: false,
+    database_id: '',
+    active: false,
+    ...extra
+  }) as Workspace;
+
+  it('lists every workspace but the one this device is on', () => {
+    const rows = [ws('a', { current: true, database_id: 'db-a' }), ws('b', { database_id: 'db-b' }), ws('c')];
+    expect(otherWorkspaces(rows).map((w) => w.tenant_schema)).toEqual(['b', 'c']);
+    expect(otherWorkspaces([ws('a')]).map((w) => w.tenant_schema)).toEqual(['a']);
+  });
+
+  it('switches to a workspace whose database is here and signs in to one that has none', () => {
+    expect(workspaceAction(ws('b', { database_id: 'db-b' }))).toBe('switch');
+    expect(workspaceAction(ws('c'))).toBe('sign-in');
+  });
+
+  it('offers nothing for a workspace that has stopped for the person', () => {
+    expect(workspaceAction(ws('b', { database_id: 'db-b', status: 'removed' }))).toBe('none');
+    expect(workspaceAction(ws('c', { status: 'suspended' }))).toBe('none');
+  });
+});
+
+describe('a bind failure that arrives with a session', () => {
+  it('is a problem of the signed-in session, not a signed-out sign-in', () => {
+    const view = viewOfStatus(status('ERROR', { user_email: 'me@example.com', detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' }));
+    expect(view).toEqual({ kind: 'signed-in', email: 'me@example.com', health: 'problem', detail: BIND_FAILURES.refused });
+    expect(viewOfStatus(status('ERROR', { detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' })).kind).toBe('bind-failed');
+  });
+});
+
+describe('a second workspace sign-in on a live session', () => {
+  const live = (name: string, extra: Partial<SyncStatus> = {}) => status(name, { user_email: 'me@example.com', ...extra });
+  const started = () => onSignInStarted(onStatusRead(initialAccountState, live('CONNECTED')));
+
+  it('keeps waiting, with the progress view, while the first session keeps reporting', () => {
+    let state = onStatusEvent(started(), live('AUTHENTICATING'));
+    state = onStatusEvent(state, live('SYNCING'));
+    state = onStatusEvent(state, live('CONNECTED'));
+    expect(state.attempt).toBe(true);
+    expect(viewOf(state)).toEqual({ kind: 'signing-in' });
+  });
+
+  it('ends on the confirmation screen, a refusal, or Cancel', () => {
+    expect(onStatusEvent(started(), live('AWAITING_FIRST_SYNC_CONFIRMATION')).attempt).toBe(false);
+    expect(onStatusEvent(started(), live('ERROR', { reason_name: 'BIND_REFUSED' })).attempt).toBe(false);
+    const cancelled = onSignInEnded(started(), null);
+    expect(cancelled.attempt).toBe(false);
+    expect(viewOf(onStatusEvent(cancelled, live('CONNECTED'))).kind).toBe('signed-in');
   });
 });

@@ -19,8 +19,8 @@ use tonic::{Request, Response, Status};
 use tower::service_fn;
 
 use crate::pb::{
-    GetIdentityRequest, GetIdentityResponse, ListWorkspacesRequest, ListWorkspacesResponse,
-    WorkspaceInfo,
+    ActivateDatabaseRequest, ActivateDatabaseResponse, GetIdentityRequest, GetIdentityResponse,
+    ListWorkspacesRequest, ListWorkspacesResponse, WorkspaceInfo,
 };
 use crate::workspaces;
 
@@ -33,6 +33,10 @@ struct Fake {
     refuse_list: Mutex<Option<Status>>,
     /// Whether `GetIdentity` fails.
     identity_fails: Mutex<bool>,
+    /// The ids `ActivateDatabase` was called with, in order.
+    activated: Mutex<Vec<String>>,
+    /// The refusal `ActivateDatabase` answers with, when set.
+    refuse_activate: Mutex<Option<Status>>,
 }
 
 #[derive(Clone)]
@@ -107,6 +111,36 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                     }))
                 }
             ),
+            "/nodespace.sync.v1.CloudSyncService/ActivateDatabase" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::UnaryService<ActivateDatabaseRequest> for Svc {
+                    type Response = ActivateDatabaseResponse;
+                    type Future = BoxFuture<Response<ActivateDatabaseResponse>, Status>;
+                    fn call(&mut self, request: Request<ActivateDatabaseRequest>) -> Self::Future {
+                        let f = self.0.clone();
+                        Box::pin(async move {
+                            f.activated
+                                .lock()
+                                .unwrap()
+                                .push(request.into_inner().database_id);
+                            if let Some(status) = f.refuse_activate.lock().unwrap().clone() {
+                                return Err(status);
+                            }
+                            Ok(Response::new(ActivateDatabaseResponse {
+                                synced: true,
+                                schema: "tenant_b".into(),
+                            }))
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
             other => {
                 let other = other.to_string();
                 Box::pin(async move {
@@ -149,6 +183,8 @@ fn row(schema: &str, name: &str, person: &str, source: &str) -> WorkspaceInfo {
         role: "tenant_admin".into(),
         status: "active".into(),
         source: source.into(),
+        database_id: String::new(),
+        active: false,
     }
 }
 
@@ -159,7 +195,11 @@ fn row(schema: &str, name: &str, person: &str, source: &str) -> WorkspaceInfo {
 async fn the_rows_reach_the_frontend_as_the_fixture_its_tests_use() {
     let (fake, app) = connected();
     *fake.rows.lock().unwrap() = vec![
-        row("tenant_acme", "Acme Inc", "p1", "bound"),
+        WorkspaceInfo {
+            database_id: "db-acme".into(),
+            active: true,
+            ..row("tenant_acme", "Acme Inc", "p1", "bound")
+        },
         WorkspaceInfo {
             role: "member".into(),
             ..row("tenant_other", "Other Co", "p9", "bound")
@@ -229,4 +269,59 @@ async fn list_workspaces_fails_cleanly_before_the_daemon_is_connected() {
         workspaces::list_workspaces(app.handle().clone()).await,
         Err("the Sync daemon is not connected yet".to_string())
     );
+}
+
+#[tokio::test]
+async fn each_row_carries_the_local_database_of_its_workspace() {
+    let (fake, app) = connected();
+    *fake.rows.lock().unwrap() = vec![
+        WorkspaceInfo {
+            database_id: "db-a".into(),
+            active: true,
+            ..row("tenant_a", "Alpha", "pa", "bound")
+        },
+        WorkspaceInfo {
+            database_id: "db-b".into(),
+            ..row("tenant_b", "Beta", "pb", "bound")
+        },
+        row("tenant_c", "Gamma", "", "entry"),
+    ];
+    let rows = workspaces::list_workspaces(app).await.unwrap();
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|w| (w.database_id.as_str(), w.active))
+        .collect();
+    assert_eq!(seen, vec![("db-a", true), ("db-b", false), ("", false)]);
+}
+
+#[tokio::test]
+async fn switching_activates_the_database_of_the_workspace() {
+    let (fake, app) = connected();
+    workspaces::switch_workspace(app, "db-b".into())
+        .await
+        .unwrap();
+    assert_eq!(*fake.activated.lock().unwrap(), vec!["db-b".to_string()]);
+}
+
+#[tokio::test]
+async fn switching_to_a_workspace_without_a_database_is_refused_and_never_deactivates_sync() {
+    let (fake, app) = connected();
+    for id in ["", "   "] {
+        let err = workspaces::switch_workspace(app.clone(), id.into())
+            .await
+            .unwrap_err();
+        assert!(err.contains("Sign in to it first"), "{err}");
+    }
+    // An empty id would reach the daemon as "deactivate": it must never be sent.
+    assert!(fake.activated.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_switch_comes_back_as_the_daemons_message_alone() {
+    let (fake, app) = connected();
+    *fake.refuse_activate.lock().unwrap() = Some(Status::not_found("unknown database db-x"));
+    let err = workspaces::switch_workspace(app, "db-x".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err, "unknown database db-x");
 }

@@ -4,7 +4,8 @@
 // is not in the build under test: the detail names the owner). BLOCKED is never silent success.
 import { Blocked, Daemon, asRole, env, pg, q, results, sleep, step, table, until } from "./lib.ts";
 import { $ } from "bun";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+const E2E = process.env.E2E ?? "/private/tmp/e2e";
 
 const [syncRepo, bin] = [process.argv[2], process.argv[3]];
 if (!syncRepo || !bin) { console.error("usage: bun scenario.ts <sync-repo-dir> <nodespaced-binary>"); process.exit(2); }
@@ -607,6 +608,81 @@ await step("19", "gdpr_erase_person (service-run) on a bound person who authored
   for (const d of [dO, dM]) await until(`${d.name} applies the tombstones`, async () => { for (const id of [...authored, pp]) if (!(await gone(d, id))) return false; return true; }, 120000, 2000);
   if ((await content(dM, control.nodeId)) !== "M's own note, must survive the erasure of P") throw new Error("M's own note is gone");
   return `P's ${authored.length} notes and person node erased: each left an id-only tombstone with a higher version (no content, properties or creator); no identity, allowed_emails entry or edge left; a workspace user cannot run it; both devices (O and M) removed the notes locally and M kept its own note`;
+});
+// ---- a second workspace on the same device (sign-in, switch, cancel, device-local sign-out) ----
+const B_SCHEMA = "tenant_wsb", B_NAME = "E2E Workspace B";
+const workspaces = async (d: Daemon) => (await d.client.call("sync", "ListWorkspaces")).workspaces as any[];
+const rowOf = (rows: any[], schema: string) => rows.find((w) => w.tenantSchema === schema);
+let dbA = "", dbB = "", bNode = "";
+const syncing = ["CONNECTED", "SYNCING"];
+
+await step("20", "second workspace: O (also owner of workspace B) cancels one second-workspace sign-in, then completes another: a new database is created and bound to B while workspace A's database goes local and keeps its data in the cloud", "sync", async () => {
+  await $`RESET=1 ${import.meta.dir}/provision.sh ${B_SCHEMA} ${O.id} ${B_NAME}`.quiet();
+  await dO.state(...syncing);
+  const before = rowOf(await workspaces(dO), SCHEMA);
+  if (!before?.databaseId || !before.active) throw new Error(`workspace A is not the active database before: ${JSON.stringify(before)}`);
+  dbA = before.databaseId;
+  const [a0] = await q(`select count(*)::int n from ${SCHEMA}.nodes`);
+  // CancelSignIn must end a second-workspace sign-in and leave workspace A running.
+  await fetch(`${env("SUPA_URL")}/__e2e/user`, { method: "POST", body: JSON.stringify(O) });
+  dO.markNow();
+  await dO.client.call("sync", "InitiateOAuth", { userHint: O.email });
+  await until("the sign-in is reported", async () => dO.statuses.find((x, i) => i >= dO.mark && x.state === "AUTHENTICATING"), 15000);
+  const cancelled = await dO.client.call("sync", "CancelSignIn");
+  if (!cancelled.wasInProgress) throw new Error("CancelSignIn did not find the second-workspace attempt");
+  await until("workspace A's status is back", async () => syncing.includes(dO.lastState()), 15000);
+  rmSync(`${E2E}/open-o.url`, { force: true });
+  const afterCancel = await workspaces(dO);
+  if (afterCancel.length !== 2 || rowOf(afterCancel, B_SCHEMA).databaseId) throw new Error(`a cancelled sign-in left a database: ${JSON.stringify(afterCancel)}`);
+  // The real sign-in for B.
+  const b = await dO.signIn(O, B_SCHEMA);
+  if (b.final !== "callback") throw new Error(`browser ended on a page, not the app: ${page(b)}`);
+  const s = await until("B's first-sync confirmation", async () => dO.statuses.find((x, i) => i >= dO.mark && ["AWAITING_FIRST_SYNC_CONFIRMATION", "ERROR"].includes(x.state)), 60000);
+  if (s.state === "ERROR") throw new Error("daemon reported ERROR: " + s.detail);
+  if (s.firstSync?.workspaceName !== B_NAME) throw new Error(`the confirmation names ${JSON.stringify(s.firstSync)}, not ${B_NAME}`);
+  const rows = await workspaces(dO), a = rowOf(rows, SCHEMA), bb = rowOf(rows, B_SCHEMA);
+  if (!bb?.databaseId || !bb.active || bb.databaseId === dbA) throw new Error(`B is not on its own active database: ${JSON.stringify(rows)}`);
+  if (a.databaseId !== dbA || a.active) throw new Error(`A's database is wrong after the second sign-in: ${JSON.stringify(a)}`);
+  dbB = bb.databaseId;
+  const [a1] = await q(`select count(*)::int n from ${SCHEMA}.nodes`);
+  const idB = (await q(`select role, status from ${B_SCHEMA}.auth_identities where supabase_uid = $1`, [O.id]))[0];
+  if (a1.n !== a0.n) throw new Error(`workspace A's cloud rows changed: ${a0.n} -> ${a1.n}`);
+  if (idB?.role !== "owner" || idB.status !== "active") throw new Error(`cloud identity for O in B: ${JSON.stringify(idB)}`);
+  return `cancel found the attempt and A kept syncing; B bound on a new database ${dbB.slice(0, 8)} (A's is ${dbA.slice(0, 8)}, now inactive); the confirmation names "${B_NAME}"; A's ${a1.n} cloud rows untouched`;
+});
+
+await step("20b", "second workspace: a note made while B is active reaches B only; Switch (ActivateDatabase) back to A syncs A again and A's note lands in A only; switching to B and back loses nothing", "sync", async () => {
+  dO.markNow();
+  await dO.client.call("sync", "ConfirmFirstSync");
+  const n = await dO.client.call("node", "CreateNode", { nodeType: "text", content: "note in B" }, dbB); bNode = n.nodeId; // routed to B's database: the node service serves the default (A's) one otherwise
+  const inB = await until("the note in B's cloud", async () => (await q(`select id from ${B_SCHEMA}.nodes where id = $1`, [bNode]))[0], 60000);
+  if (!inB || (await q(`select id from ${SCHEMA}.nodes where id = $1`, [bNode]))[0]) throw new Error("the note did not reach exactly workspace B");
+  const toA = await dO.client.call("sync", "ActivateDatabase", { databaseId: dbA });
+  if (!toA.synced || toA.schema !== SCHEMA) throw new Error(`switch to A answered ${JSON.stringify(toA)}`);
+  dO.markNow(); await dO.state(...syncing);
+  const nA = await dO.client.call("node", "CreateNode", { nodeType: "text", content: "note in A after switching back" }, dbA);
+  await until("the note in A's cloud", async () => (await q(`select id from ${SCHEMA}.nodes where id = $1`, [nA.nodeId]))[0], 60000);
+  if ((await q(`select id from ${B_SCHEMA}.nodes where id = $1`, [nA.nodeId]))[0]) throw new Error("A's note reached workspace B");
+  const toB = await dO.client.call("sync", "ActivateDatabase", { databaseId: dbB });
+  if (!toB.synced || toB.schema !== B_SCHEMA) throw new Error(`switch to B answered ${JSON.stringify(toB)}`);
+  dO.markNow(); await dO.state(...syncing);
+  const back = await dO.client.call("sync", "ActivateDatabase", { databaseId: dbA });
+  if (back.schema !== SCHEMA) throw new Error(`switch back answered ${JSON.stringify(back)}`);
+  const rows = await workspaces(dO);
+  if (!rowOf(rows, SCHEMA).active || rowOf(rows, B_SCHEMA).active) throw new Error(`active flags after switching: ${JSON.stringify(rows)}`);
+  return `B's note reached B only (${bNode.slice(0, 8)}), A's reached A only (${nA.nodeId.slice(0, 8)}); A -> B -> A switches answered synced=true with the right schema`;
+});
+
+await step("20c", "second workspace: sign-out is device-local (scope=local logout at the auth server, never global) and ends the session of both workspaces", "sync", async () => {
+  dO.markNow();
+  await dO.client.call("sync", "SignOut");
+  await dO.state("AUTH_REQUIRED");
+  const logouts = (await (await fetch(`${env("SUPA_URL")}/__e2e/logouts`)).json()) as string[];
+  if (!logouts.length) throw new Error("the daemon never called the logout endpoint");
+  const bad = logouts.filter((l) => !/scope=local/.test(l));
+  if (bad.length) throw new Error(`a logout was not device-local: ${JSON.stringify(logouts)}`);
+  for (const t of [SCHEMA, B_SCHEMA]) await $`security delete-generic-password -s nodespace.${t}`.quiet().nothrow(); // the rig's own keychain items, if the sandbox allowed the write
+  return `${logouts.length} logout call(s), all ${logouts[0]}; status AUTH_REQUIRED`;
 });
 }
 
