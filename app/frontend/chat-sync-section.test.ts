@@ -145,7 +145,7 @@ describe('the Sync AI chats section', () => {
     await waitFor(() => expect(screen.queryByTestId('chat-sync')).toBeNull());
   });
 
-  it('does not read again for a status report that changes neither the state nor the person', async () => {
+  it('does not read again for a status report that changes neither the person nor whether they are signed in', async () => {
     daemon(reply('off'));
     render(ChatSyncSection);
     await screen.findByTestId('chat-sync');
@@ -154,6 +154,7 @@ describe('the Sync AI chats section', () => {
     emit(status);
     await waitFor(() => expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2));
     emit({ ...status, detail: 'still connected' });
+    emit({ ...status, state: 5, state_name: 'SYNCING' });
     emit(status);
     await new Promise((r) => setTimeout(r, 30));
     expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2);

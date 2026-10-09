@@ -398,6 +398,7 @@ await step("13b", "M creates an AI chat right after the removal (it can never sy
   return `${mAiChat.slice(0, 8)} is local and unsynced`;
 });
 
+dM.markNow(); // statuses from here on: only the removal's EVICTED counts
 await step("14", "M's daemon applies the removed state: wipes workspace data, keeps the local AI chat (detected on the first rejected write, well before the 5-minute timer)", "sync", async () => {
   await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M writes after removal" }).catch(() => {});
   const t0 = Date.now();
@@ -407,7 +408,7 @@ await step("14", "M's daemon applies the removed state: wipes workspace data, ke
   if (!wiped) throw new Blocked(`M still holds the workspace node 7 minutes after removal; last status ${dM.lastState()} "${dM.statuses.at(-1)?.detail}"`, "sync (removal wipe)");
   const chat = await dM.client.call("node", "GetNode", { nodeId: mAiChat }).then(() => true, () => false);
   if (!chat) throw new Error("the local AI chat was wiped");
-  const evicted = await until("M evicted status", async () => (dM.statuses.find((x) => x.state === "EVICTED") ?? null), 30000).catch(() => null);
+  const evicted = await until("M evicted status", async () => (dM.statuses.slice(dM.mark).find((x) => x.state === "EVICTED") ?? null), 30000).catch(() => null);
   if (!evicted) throw new Error("no EVICTED status was reported");
   if (evicted.reason !== "REMOVED") throw new Error(`the evicted state carried reason ${evicted.reason}, expected REMOVED (detail "${evicted.detail}")`);
   const sts = [...new Set(dM.statuses.map((x) => `${x.state}${x.reason && x.reason !== "REASON_UNSPECIFIED" ? "/" + x.reason : ""}${x.detail ? ":" + x.detail : ""}`))].slice(-3);
