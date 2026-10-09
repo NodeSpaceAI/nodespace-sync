@@ -32,6 +32,8 @@ const rejections = new Map<string, string>();
 const holds = new Map<string, { promise: Promise<void>; release: () => void }>();
 
 let status: SyncStatus = { ...SIGNED_OUT };
+/** The status before the browser sign-in in progress began (what a cancel restores). */
+let beforeSignIn: SyncStatus | null = null;
 let workspaces: Workspace[] = structuredClone(listWorkspacesFixture) as Workspace[];
 let members: Member[] = [];
 let people: PersonEntry[] = [];
@@ -60,8 +62,17 @@ const handlers: Record<string, Handler> = {
   subscribe_conflicts: () => undefined,
   sign_in: () => {
     // The daemon reports AUTHENTICATING once the browser sign-in starts.
+    beforeSignIn = { ...status };
     setStatus({ state_name: 'AUTHENTICATING', detail: '', user_email: '' });
     return 'attempt-1';
+  },
+  cancel_sign_in: () => {
+    // The daemon puts the status back to what it was before the attempt; with none in progress it changes nothing.
+    if (status.state_name !== 'AUTHENTICATING' || !beforeSignIn) return false;
+    const prior = beforeSignIn;
+    beforeSignIn = null;
+    setStatus(prior);
+    return true;
   },
   sign_out: () => {
     setStatus({ ...SIGNED_OUT });

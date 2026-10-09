@@ -91,18 +91,6 @@ pub fn is_valid_tenant_schema(schema: &str) -> bool {
 }
 
 impl Pkce {
-    /// Run the flow, opening the system browser (or, when it cannot be opened,
-    /// announcing the URL for a developer in a terminal).
-    pub async fn run(&self) -> Result<PkceOutcome> {
-        self.run_with(|authorize| {
-            if let Err(e) = webbrowser_open(authorize) {
-                announce_manual_signin_url(authorize, &e);
-            }
-            Ok(())
-        })
-        .await
-    }
-
     /// The flow with an injectable "open the browser" step, so a test can play the
     /// Worker's sign-in pages against the real loopback listener.
     pub(crate) async fn run_with<F>(&self, open: F) -> Result<PkceOutcome>
@@ -358,6 +346,15 @@ fn random_b64(n: usize) -> String {
     let mut bytes = vec![0u8; n];
     rand::thread_rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Open the system browser on `authorize`; when it cannot be opened, announce the
+/// URL for a developer in a terminal. Never fails the attempt.
+pub(crate) fn open_system_browser(authorize: &str) -> Result<()> {
+    if let Err(e) = webbrowser_open(authorize) {
+        announce_manual_signin_url(authorize, &e);
+    }
+    Ok(())
 }
 
 fn webbrowser_open(url: &str) -> Result<()> {

@@ -6,6 +6,7 @@ const COMMANDS: &[&str] = &[
     "current_status",
     "subscribe_status",
     "sign_in",
+    "cancel_sign_in",
     "sign_out",
     "sign_out_and_unbind",
     "list_people",

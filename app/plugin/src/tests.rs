@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -28,9 +28,10 @@ use crate::commands::{
 use crate::pb::conflict_notification::Cause;
 use crate::pb::sync_status_event::State;
 use crate::pb::{
-    BindTenantRequest, BindTenantResponse, ConfirmFirstSyncRequest, ConfirmFirstSyncResponse,
-    ConflictNotification, InitiateOAuthRequest, InitiateOAuthResponse, SignOutRequest,
-    SignOutResponse, SyncStatusEvent, WatchConflictsRequest, WatchSyncStatusRequest,
+    BindTenantRequest, BindTenantResponse, CancelSignInRequest, CancelSignInResponse,
+    ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification, InitiateOAuthRequest,
+    InitiateOAuthResponse, SignOutRequest, SignOutResponse, SyncStatusEvent, WatchConflictsRequest,
+    WatchSyncStatusRequest,
 };
 
 type EventStream = Pin<Box<dyn Stream<Item = Result<SyncStatusEvent, Status>> + Send>>;
@@ -58,6 +59,10 @@ struct Fake {
     initiate_result: Mutex<Option<Status>>,
     /// The requests `InitiateOAuth` received.
     initiate_requests: Mutex<Vec<InitiateOAuthRequest>>,
+    /// The refusal `CancelSignIn` answers with, and the answer when it does not refuse.
+    cancel_result: Mutex<Option<Status>>,
+    cancel_was_in_progress: AtomicBool,
+    cancel_requests: Mutex<Vec<CancelSignInRequest>>,
     /// The refusal `BindTenant` answers with; unset means it succeeds.
     bind_result: Mutex<Option<Status>>,
     /// The requests `BindTenant` received.
@@ -151,6 +156,37 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                             match fake.sign_out_result.lock().unwrap().clone() {
                                 Some(status) => Err(status),
                                 None => Ok(Response::new(SignOutResponse {})),
+                            }
+                        })
+                    }
+                }
+                Box::pin(async move {
+                    Ok(
+                        tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                            .unary(Svc(fake), request)
+                            .await,
+                    )
+                })
+            }
+            "/nodespace.sync.v1.CloudSyncService/CancelSignIn" => {
+                struct Svc(Arc<Fake>);
+                impl tonic::server::UnaryService<CancelSignInRequest> for Svc {
+                    type Response = CancelSignInResponse;
+                    type Future = BoxFuture<Response<CancelSignInResponse>, Status>;
+                    fn call(&mut self, request: Request<CancelSignInRequest>) -> Self::Future {
+                        let fake = self.0.clone();
+                        Box::pin(async move {
+                            fake.cancel_requests
+                                .lock()
+                                .unwrap()
+                                .push(request.into_inner());
+                            match fake.cancel_result.lock().unwrap().clone() {
+                                Some(status) => Err(status),
+                                None => Ok(Response::new(CancelSignInResponse {
+                                    was_in_progress: fake
+                                        .cancel_was_in_progress
+                                        .load(Ordering::SeqCst),
+                                })),
                             }
                         })
                     }
@@ -414,6 +450,10 @@ async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
         Err(not_connected.into())
     );
     assert_eq!(
+        commands::cancel_sign_in(handle.clone()).await,
+        Err(not_connected.into())
+    );
+    assert_eq!(
         commands::sign_out(handle.clone()).await,
         Err(not_connected.into())
     );
@@ -542,6 +582,37 @@ async fn sign_in_reports_a_daemon_error() {
 
     assert!(
         error.contains("InitiateOAuth failed") && error.contains("no sync host"),
+        "{error}"
+    );
+}
+
+// ─── cancel_sign_in ──────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn cancel_sign_in_asks_the_daemon_to_cancel_and_reports_whether_one_was_running() {
+    let fake = Arc::new(Fake::default());
+    let app = app_connected_to(&fake);
+
+    // Nothing in progress: the call succeeds and says so.
+    assert_eq!(commands::cancel_sign_in(app.clone()).await, Ok(false));
+    fake.cancel_was_in_progress.store(true, Ordering::SeqCst);
+    assert_eq!(commands::cancel_sign_in(app).await, Ok(true));
+    assert_eq!(
+        *fake.cancel_requests.lock().unwrap(),
+        vec![CancelSignInRequest::default(); 2]
+    );
+}
+
+#[tokio::test]
+async fn cancel_sign_in_reports_a_daemon_error() {
+    let fake = Arc::new(Fake::default());
+    *fake.cancel_result.lock().unwrap() = Some(Status::internal("boom"));
+    let app = app_connected_to(&fake);
+
+    let error = commands::cancel_sign_in(app).await.unwrap_err();
+
+    assert!(
+        error.contains("CancelSignIn failed") && error.contains("boom"),
         "{error}"
     );
 }

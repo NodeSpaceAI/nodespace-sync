@@ -24,6 +24,8 @@ export const currentStatus = () => invoke<SyncStatus | null>(`${PLUGIN}|current_
 export const subscribeStatus = () => invoke<void>(`${PLUGIN}|subscribe_status`);
 /** Starts the browser sign-in. Resolves with the attempt id once the daemon started it. */
 export const signIn = () => invoke<string>(`${PLUGIN}|sign_in`);
+/** Cancels the browser sign-in in progress (the daemon closes its listener); resolves with whether one was running. Safe with none. */
+export const cancelSignIn = () => invoke<boolean>(`${PLUGIN}|cancel_sign_in`);
 export const signOut = () => invoke<void>(`${PLUGIN}|sign_out`);
 /** Unbinds the active database from its workspace, then signs out; the database stays. */
 export const signOutAndUnbind = () => invoke<void>(`${PLUGIN}|sign_out_and_unbind`);

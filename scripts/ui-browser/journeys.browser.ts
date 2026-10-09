@@ -198,6 +198,8 @@ describe('first launch and sign-in', () => {
     await shot(s.page, 'sign-in', 'Waiting for the browser');
     await btn(card, 'Cancel').click();
     await visible(s.page.getByTestId('account-signed-out'));
+    // Cancel reaches the daemon, which is what closes its listener.
+    expect(await calls(s.page, 'cancel_sign_in')).toHaveLength(1);
 
     // The sign-in finishes: the workspace line and the role come from list_workspaces.
     await btn(card, 'Sign in').click();
@@ -238,6 +240,38 @@ describe('first launch and sign-in', () => {
     await text(s.page.getByTestId('account-sign-in-again'), 'Your sign-in has expired.');
     await btn(card, 'Sign in again').waitFor({ timeout: T });
     await shot(s.page, 'sign-in', 'Sign-in expired');
+    await finish(s);
+  });
+
+  test('Cancel ends the sign-in in the daemon, the card goes back to signed out, and a new sign-in starts a fresh attempt', async () => {
+    const s = await open();
+    const card = s.page.getByTestId('sync-account-card');
+    await btn(card, 'Sign in').click();
+    await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+    // The card tells the person what Cancel does.
+    await text(card, 'Cancel ends this sign-in if it has not finished yet.');
+    expect(await calls(s.page, 'cancel_sign_in')).toHaveLength(0);
+
+    await btn(card, 'Cancel').click();
+    await visible(s.page.getByTestId('account-signed-out'));
+    expect(await calls(s.page, 'cancel_sign_in')).toHaveLength(1);
+    expect(await s.page.getByTestId('account-action-error').count()).toBe(0);
+    await shot(s.page, 'sign-in', 'Sign-in cancelled');
+
+    await btn(card, 'Sign in').click();
+    await visible(s.page.getByTestId('account-signing-in'));
+    expect(await calls(s.page, 'sign_in')).toHaveLength(2);
+    await finish(s);
+  });
+
+  test('a Cancel the daemon cannot take is reported, and the card still stops waiting', async () => {
+    const s = await open();
+    const card = s.page.getByTestId('sync-account-card');
+    await btn(card, 'Sign in').click();
+    await visible(s.page.getByTestId('account-signing-in'));
+    await mock(s.page, 'reject', 'cancel_sign_in', 'CancelSignIn failed: the daemon is not running.');
+    await btn(card, 'Cancel').click();
+    await text(s.page.getByTestId('account-action-error'), 'CancelSignIn failed: the daemon is not running.');
     await finish(s);
   });
 

@@ -33,6 +33,7 @@ mod grpc;
 mod identity;
 mod orchestrator;
 mod reconnect;
+mod signin_cancel;
 mod status;
 mod subtree_gate;
 
@@ -389,6 +390,8 @@ pub struct CloudSyncSvc {
     transition_lock: Arc<Mutex<()>>,
     /// The parked launch of a first sync the person has not confirmed yet.
     first_sync: FirstSyncGate,
+    /// The browser sign-in in progress, which `CancelSignIn` stops.
+    signin: signin_cancel::SigninSlot,
 }
 
 /// The database whose cloud-sync session is live (ADR-053 single-active sync).
@@ -653,6 +656,7 @@ impl CloudSyncSvc {
             state_root,
             transition_lock: Arc::new(Mutex::new(())),
             first_sync,
+            signin: signin_cancel::SigninSlot::default(),
         }
     }
 

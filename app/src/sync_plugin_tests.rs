@@ -146,9 +146,13 @@ fn is_acl_refusal(reply: &Result<serde_json::Value, String>) -> bool {
 #[test]
 fn only_the_acl_refusal_wording_counts_as_a_refusal() {
     let err = |t: &str| Err::<serde_json::Value, String>(t.to_string());
-    assert!(is_acl_refusal(&err("plugin:x|y not allowed on window \"other\"")));
+    assert!(is_acl_refusal(&err(
+        "plugin:x|y not allowed on window \"other\""
+    )));
     assert!(!is_acl_refusal(&err("not connected")));
-    assert!(!is_acl_refusal(&err("could not locate the app's resources: no such file")));
+    assert!(!is_acl_refusal(&err(
+        "could not locate the app's resources: no such file"
+    )));
     assert!(!is_acl_refusal(&Ok(serde_json::json!(null))));
 }
 

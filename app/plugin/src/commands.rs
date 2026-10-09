@@ -13,8 +13,9 @@ use crate::pb::cloud_sync_service_client::CloudSyncServiceClient;
 use crate::pb::conflict_notification::Cause;
 use crate::pb::sync_status_event::State;
 use crate::pb::{
-    BindTenantRequest, ConfirmFirstSyncRequest, ConflictNotification, InitiateOAuthRequest,
-    SignOutRequest, SyncStatusEvent, WatchConflictsRequest, WatchSyncStatusRequest,
+    BindTenantRequest, CancelSignInRequest, ConfirmFirstSyncRequest, ConflictNotification,
+    InitiateOAuthRequest, SignOutRequest, SyncStatusEvent, WatchConflictsRequest,
+    WatchSyncStatusRequest,
 };
 
 /// The event the status subscription emits, one per change the daemon reports.
@@ -185,6 +186,25 @@ pub async fn sign_in<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
         Ok(Ok(response)) => Ok(response.into_inner().attempt_id),
         Ok(Err(status)) => Err(format!("InitiateOAuth failed: {}", status.message())),
         Err(_elapsed) => Err("InitiateOAuth timed out".to_string()),
+    }
+}
+
+/// Cancels the browser sign-in in progress: the daemon closes its loopback listener, ends the
+/// pending attempt and puts the status back to what it was before. Safe to call when nothing is
+/// in progress (nothing changes). Returns whether a sign-in was in progress and was cancelled.
+#[tauri::command]
+pub async fn cancel_sign_in<R: Runtime>(app: AppHandle<R>) -> Result<bool, String> {
+    let channel = link(&app)?.channel().await;
+    let mut client = CloudSyncServiceClient::new(channel);
+    match tokio::time::timeout(
+        SIGN_IN_TIMEOUT,
+        client.cancel_sign_in(CancelSignInRequest::default()),
+    )
+    .await
+    {
+        Ok(Ok(response)) => Ok(response.into_inner().was_in_progress),
+        Ok(Err(status)) => Err(format!("CancelSignIn failed: {}", status.message())),
+        Err(_elapsed) => Err("CancelSignIn timed out".to_string()),
     }
 }
 
