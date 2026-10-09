@@ -27,8 +27,7 @@ set -uo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SYNC=$(cd "$SCRIPT_DIR/.." && pwd)
 ENV_FILE="${NS_ENV_FILE:-$SYNC/../.env}"
-REF="${NS_SUPABASE_REF:-vorydxpabgkmikbhwdse}"
-URL="https://$REF.supabase.co"
+. "$SCRIPT_DIR/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
 BIN="$SYNC/target/debug/nodespaced"
 DB_A=/tmp/cd-a/db; DB_B=/tmp/cd-b/db

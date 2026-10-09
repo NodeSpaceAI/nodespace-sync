@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, Notify};
 /// (`/token` happy-path returns access-only); when it's `None` the
 /// refresh path can't run and the orchestrator must escalate to
 /// `ReauthRequired` on expiry.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenEntry {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -23,6 +23,20 @@ pub struct TokenEntry {
     /// the Worker returns (or estimated from the JWT `exp` claim if
     /// the Worker omits `expires_in`).
     pub expires_at: DateTime<Utc>,
+}
+
+// Hand-written so neither token can reach a log line through `{:?}`.
+impl std::fmt::Debug for TokenEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenEntry")
+            .field("access_token", &"<redacted>")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 impl TokenEntry {
@@ -127,6 +141,17 @@ mod tests {
             refresh_token: refresh.map(|s| s.to_string()),
             expires_at,
         }
+    }
+
+    #[test]
+    fn the_debug_output_never_shows_either_token() {
+        let mut e = entry(Utc::now(), Some("refresh-secret"));
+        e.access_token = "access-secret".into();
+        let shown = format!("{e:?}");
+        assert!(
+            !shown.contains("access-secret") && !shown.contains("refresh-secret"),
+            "{shown}"
+        );
     }
 
     #[test]

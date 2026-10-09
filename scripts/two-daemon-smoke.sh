@@ -12,7 +12,7 @@
 set -uo pipefail
 
 SYNC=/Users/mayanktomar/nodespace/sync
-REF=vorydxpabgkmikbhwdse; URL="https://$REF.supabase.co"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
 SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
 BIN="$SYNC/target/debug/nodespaced"
 SMOKE="$SYNC/target/debug/examples/propagation_smoke"
