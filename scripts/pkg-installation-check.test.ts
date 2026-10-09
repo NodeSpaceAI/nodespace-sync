@@ -115,6 +115,13 @@ describe('the installation check', () => {
     }
   });
 
+  test('P1 uses the same app-executable pattern as preinstall', () => {
+    const pre = read(join(RES, 'preinstall'));
+    const pattern = pre.match(/pgrep"\}" -f '([^']+)'/)?.[1] ?? pre.match(/PGREP\}" -f '([^']+)'/)?.[1];
+    expect(pattern).toBeDefined();
+    expect(TEMPLATE).toContain(`'${pattern!.replace(/\\/g, '\\\\')}'`);
+  });
+
   test('the template restricts the target to Apple Silicon and the startup disk, and fills only its two placeholders', () => {
     expect(TEMPLATE).toMatch(/<options [^>]*hostArchitectures="arm64"/);
     expect(TEMPLATE).toMatch(/<options [^>]*rootVolumeOnly="true"/);

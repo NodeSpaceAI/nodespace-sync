@@ -49,7 +49,10 @@ APP="${VOL}/Applications/NodeSpace.app"
 refuse() { echo "$1" >&2; exit 1; }
 
 # --- P1: a NodeSpace app is running -------------------------------------------------------
-if "${PGREP}" -f '^/Applications/NodeSpace\.app/Contents/MacOS/NodeSpace( |$)' >/dev/null 2>&1; then
+# The app's executable is nodespace-app in core's bundle and nodespace-sync-app in Sync's (the
+# Cargo bin name, not the product name); the pattern must not match the sidecars (nodespaced,
+# nodespace, nodespace-skill-installer). scripts/pkg-preinstall.test.ts holds the names.
+if "${PGREP}" -f '^/Applications/NodeSpace\.app/Contents/MacOS/nodespace-(sync-)?app( |$)' >/dev/null 2>&1; then
     refuse "Quit NodeSpace, then run the installer again."
 fi
 
