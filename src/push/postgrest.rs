@@ -547,12 +547,13 @@ impl PostgrestWriter {
 
     /// Refuse a request that names a chat. `what` is the id reported in the error.
     async fn permit(&self, subject: Subject<'_>, what: &str) -> Result<()> {
-        let built_in = match subject {
-            Subject::Node { id, .. } | Subject::Id(id) => self.built_in_gate.judge_node(id).await,
-            Subject::Edge { from, to } => self.built_in_gate.judge_edge(from, to).await,
-        };
         match self.chat_gate.judge(subject).await {
-            Judgement::Permitted => match built_in {
+            Judgement::Permitted => match match subject {
+                Subject::Node { id, .. } | Subject::Id(id) => {
+                    self.built_in_gate.judge_node(id).await
+                }
+                Subject::Edge { from, to } => self.built_in_gate.judge_edge(from, to).await,
+            } {
                 BuiltInVerdict::Clear => Ok(()),
                 BuiltInVerdict::BuiltIn => Err(anyhow::Error::new(BuiltInWithheld {
                     id: what.to_string(),

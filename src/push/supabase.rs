@@ -1109,8 +1109,16 @@ where
         // and nothing else would rediscover it (the node is gone locally): park it in
         // the outbox, which asks again once the store answers. A built-in item's delete
         // reaching the cloud is a harmless no-op (the cloud holds none).
-        if let DomainEvent::NodeDeleted { id, .. } = &envelope.event {
-            if self.built_in_gate.judge_node(id).await == BuiltInVerdict::Unknown {
+        // Only for a delete that is the person's own event and that the chat policy
+        // permits: a chat's unclassified delete is deliberately never queued (a retry
+        // could not tell it from an ordinary node), and a cloud-originated delete is
+        // never echoed back.
+        if let DomainEvent::NodeDeleted { id, node_type } = &envelope.event {
+            if !EchoGuard::is_own_event(envelope.metadata.source_client_id.as_deref())
+                && !self.withheld_by_chat_policy(&envelope.event).await
+                && self.built_in_gate.judge_node(id).await == BuiltInVerdict::Unknown
+            {
+                let _ = node_type;
                 warn!(
                     node_id = %id,
                     "supabase push skip delete: the local store could not be read, queued for retry"
@@ -5389,6 +5397,46 @@ mod tests {
 
     // ── A delete withheld because the store was unreadable is queued and retried ──
 
+    /// A delete the cloud itself raised (an echo) is never queued, whatever the store says.
+    #[tokio::test]
+    async fn an_echoed_delete_is_not_queued_when_the_store_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(tombstone_script("n-1"), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.built_in_gate = BuiltInGate::with_unreadable_store();
+        let mut ev = env_delete("n-1");
+        ev.metadata.source_client_id = Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string());
+        consumer.handle_event(ev).await.unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A delete the chat policy cannot classify is the chat design's call (never queued: a
+    /// retry could not tell a chat from an ordinary node), whatever the built-in gate says.
+    #[tokio::test]
+    async fn an_unclassifiable_chat_delete_is_not_queued_by_the_built_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(tombstone_script("n-1"), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.built_in_gate = BuiltInGate::with_unreadable_store();
+        consumer.writer = consumer.writer.clone().with_chat_gate(
+            crate::chat_policy::ChatGate::with_unreadable_store(
+                crate::chat_policy::ChatSyncSetting::unknown(),
+            ),
+        );
+        consumer.handle_event(env_delete("n-1")).await.unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
     /// A script that tombstones `id` and refuses everything else.
     fn tombstone_script(id: &str) -> Arc<crate::push::test_server::Script> {
         let prefix = format!("/rest/v1/nodes?id=eq.{id}");
@@ -5444,8 +5492,9 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "sent exactly once");
     }
 
-    /// The same queued delete, when the node turns out to be built in, leaves the outbox
-    /// unsent.
+    /// The same queued delete, when the node is still there and turns out to be built in,
+    /// leaves the outbox unsent. (If the node is already gone locally and was never seen
+    /// as built in, the delete is sent; the cloud holds no such row, so it is a no-op.)
     #[tokio::test]
     async fn a_queued_delete_of_a_built_in_item_is_dropped_unsent() {
         use crate::built_in_policy::test_support::{put, seed};

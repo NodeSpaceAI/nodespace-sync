@@ -262,8 +262,15 @@ async fn push_children_edges_skipping(
     }
     // Neither is a built-in item (or a parent the local store could not classify): the
     // cloud holds no built-ins, so an edge from or to one would fail its foreign key.
-    if writer.built_in_gate().judge_node(parent_id).await != BuiltInVerdict::Clear {
-        return Ok(0);
+    match writer.built_in_gate().judge_node(parent_id).await {
+        BuiltInVerdict::Clear => {}
+        BuiltInVerdict::BuiltIn => return Ok(0),
+        // Not a decision to skip quietly: the caller logs it and the pass is retried.
+        BuiltInVerdict::Unknown => {
+            return Err(anyhow!(
+                "could not read the local store to classify {parent_id}; its edges are not pushed"
+            ))
+        }
     }
     let children = ns
         .get_children(parent_id)
@@ -1052,11 +1059,11 @@ mod tests {
         let blind = writer
             .clone()
             .with_built_in_gate(BuiltInGate::with_unreadable_store());
-        assert_eq!(
+        assert!(
             push_children_edges(&ns, &blind, "jwt", &page, true)
                 .await
-                .unwrap(),
-            0
+                .is_err(),
+            "an unreadable store is an error to retry, not a quiet skip"
         );
 
         let sent = requests.lock().unwrap();

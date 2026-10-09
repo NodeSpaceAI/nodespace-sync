@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use std::collections::HashSet;
 
+use crate::built_in_policy::Verdict as BuiltInVerdict;
 use crate::migration::push::{
     is_migratable_id, is_unclassified_ai_chat_rejection, push_children_edges_except, push_node,
     NodePushOutcome,
@@ -265,9 +266,21 @@ impl MigrationPlan {
                 not_migratable += 1;
             } else if !writer.chat_gate().permits_node(&n).await {
                 chats_kept_on_device += 1;
-            } else if writer.built_in_gate().withholds_node(&n.id).await {
-                built_in_kept_on_device += 1;
             } else {
+                match writer.built_in_gate().judge_node(&n.id).await {
+                    BuiltInVerdict::Clear => {}
+                    BuiltInVerdict::BuiltIn => {
+                        built_in_kept_on_device += 1;
+                        continue;
+                    }
+                    // Never silently leave a person's node out of the migration.
+                    BuiltInVerdict::Unknown => {
+                        bail!(
+                            "migration: could not read the local store to classify {}",
+                            n.id
+                        )
+                    }
+                }
                 nodes.push(n);
             }
         }
