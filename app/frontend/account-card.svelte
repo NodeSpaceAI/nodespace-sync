@@ -38,6 +38,7 @@
     signOutAndUnbind,
     subscribeStatus
   } from './sync-api';
+  import UnbindConfirm from './unbind-confirm.svelte';
   import { REVIEW_FIRST_SYNC_EVENT } from './workspace-state';
 
   let account = $state<AccountState>(initialAccountState);
@@ -45,7 +46,6 @@
   let busy = $state(false);
   let confirmingUnbind = $state(false);
   let actionError = $state('');
-  let confirmBox = $state<HTMLElement | null>(null);
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
 
   const view = $derived(viewOf(account));
@@ -111,10 +111,6 @@
     return () => clearTimeout(waitTimer);
   });
 
-  $effect(() => {
-    if (confirmingUnbind) confirmBox?.focus();
-  });
-
   async function startSignIn() {
     actionError = '';
     account = onSignInStarted(account);
@@ -145,20 +141,7 @@
 
 {#snippet signOutControls(primaryUnbind: boolean)}
   {#if confirmingUnbind}
-    <div class="mt-3" role="group" aria-label="Confirm sign out and unbind" tabindex="-1" bind:this={confirmBox}>
-      <p class="text-foreground m-0 mb-2 text-sm leading-relaxed" data-testid="unbind-confirm-text">
-        This disconnects this database from the workspace. The database and your local-only AI chats stay on
-        this device.
-      </p>
-      <div class="flex gap-2">
-        <Button variant="destructive" size="sm" disabled={busy} onclick={() => run(signOutAndUnbind)}>
-          Sign out and unbind
-        </Button>
-        <Button variant="outline" size="sm" disabled={busy} onclick={() => (confirmingUnbind = false)}>
-          Cancel
-        </Button>
-      </div>
-    </div>
+    <UnbindConfirm {busy} onconfirm={() => run(signOutAndUnbind)} oncancel={() => (confirmingUnbind = false)} />
   {:else}
     <div class="mt-3 flex flex-wrap gap-2">
       <Button variant="outline" size="sm" disabled={busy} onclick={() => run(signOut)}>Sign out</Button>
@@ -247,6 +230,8 @@
         {#if workspace}
           <dt class="text-muted-foreground">Workspace</dt>
           <dd class="text-foreground m-0" data-testid="account-workspace">{workspace.display_name}</dd>
+        {/if}
+        {#if workspace && view.kind !== 'workspace-stopped'}
           <dt class="text-muted-foreground">Role</dt>
           <dd class="text-foreground m-0" data-testid="account-role">{roleLabel(workspace.role)}</dd>
         {/if}
@@ -265,8 +250,6 @@
       </dl>
       {#if view.kind === 'signed-in' && view.health === 'problem' && view.detail}
         <p class="text-destructive m-0 mt-2 text-sm" data-testid="account-problem">{view.detail}</p>
-      {:else if view.kind === 'workspace-stopped' && view.message}
-        <p class="text-muted-foreground m-0 mt-2 text-sm" data-testid="account-stopped-message">{view.message}</p>
       {/if}
       {#if view.kind === 'first-sync-pending'}
         <div class="mt-3">
