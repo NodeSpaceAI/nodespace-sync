@@ -104,6 +104,7 @@ if [ "$DRY_RUN" != 1 ]; then
     if [ "${SKIP_NOTARIZATION:-0}" != 1 ]; then
         : "${APPLE_ID:?APPLE_ID must be set (or SKIP_NOTARIZATION=1)}" "${APPLE_PASSWORD:?APPLE_PASSWORD must be set}" "${APPLE_TEAM_ID:?APPLE_TEAM_ID must be set}"
     fi
+    ns_check_identities || exit 1
 fi
 ns_resolve_release_config || exit 1
 echo "    host    : $NS_HOST"

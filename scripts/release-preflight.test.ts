@@ -1,0 +1,230 @@
+// scripts/release-preflight.ts: each check is a pure function, so each is given a good input and
+// the broken inputs that must fail. Nothing here calls gh, git or the network.
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import {
+  OPTIONAL_SECRETS, OPTIONAL_VARS, REPO, REQUIRED_SECRETS, REQUIRED_VARS,
+  checkAnonKey, checkConfig, checkCoreRelease, checkIdentities, checkNames, checkNonEmpty, checkP12,
+  checkReleaseConfig, checkScripts, checkWorkflow, loadSources, parseTags, type Finding,
+} from './release-preflight';
+
+const src = loadSources();
+const levels = (f: Finding[]) => f.map((x) => x.level);
+const failed = (f: Finding[]) => f.filter((x) => x.level === 'fail').map((x) => x.id);
+const b64 = (n: number, first = 0x30) => Buffer.from([first, ...new Array(n).fill(7)]).toString('base64');
+const jwt = (role: string) => `h.${Buffer.from(JSON.stringify({ role })).toString('base64url')}.s`;
+
+describe('the repository as committed passes every offline invariant', () => {
+  const cfg = checkConfig(src);
+  test('config, workflow and scripts', () => {
+    expect(failed(cfg.findings)).toEqual([]);
+    expect(failed(checkWorkflow(src.workflow, cfg.minMacos))).toEqual([]);
+    expect(failed(checkScripts(src))).toEqual([]);
+  });
+});
+
+describe('names', () => {
+  test('all present is ok; a missing required name fails and names it; a missing optional name only warns', () => {
+    const all = new Set([...REQUIRED_SECRETS, ...OPTIONAL_SECRETS]);
+    expect(failed(checkNames('secret', all))).toEqual([]);
+    const missing = new Set(all);
+    missing.delete('APPLE_ID');
+    missing.delete('CORE_REPO_PAT');
+    const f = checkNames('secret', missing);
+    expect(failed(f)).toEqual(['secret.APPLE_ID']);
+    expect(f.find((x) => x.id === 'secret.CORE_REPO_PAT')?.level).toBe('warn');
+  });
+  test('required variables are the two release values; the three others are optional', () => {
+    expect(failed(checkNames('variable', new Set()))).toEqual(['variable.SYNC_SUPABASE_URL', 'variable.SYNC_ANON_KEY']);
+    expect(failed(checkNames('variable', new Set(REQUIRED_VARS)))).toEqual([]);
+    expect(OPTIONAL_VARS).toEqual(['SYNC_HOST', 'APPLE_SIGNING_IDENTITY', 'APPLE_INSTALLER_IDENTITY']);
+  });
+  test('an unreadable listing is a warning, not a pass and not a failure', () => {
+    expect(levels(checkNames('secret', null))).toEqual(['warn']);
+  });
+});
+
+describe('values (shape only)', () => {
+  test('a .p12 secret must be base64 of an ASN.1 file of plausible size', () => {
+    expect(checkP12('X', b64(900)).level).toBe('ok');
+    expect(checkP12('X', undefined).level).toBe('fail');
+    expect(checkP12('X', b64(10)).level).toBe('fail'); // too small
+    expect(checkP12('X', b64(900, 0x20)).level).toBe('fail'); // not a DER sequence
+    expect(checkP12('X', 'not base64 !!').level).toBe('fail');
+  });
+  test('an empty value fails, whitespace included', () => {
+    expect(checkNonEmpty('N', 'x').level).toBe('ok');
+    expect(checkNonEmpty('N', '').level).toBe('fail');
+    expect(checkNonEmpty('N', '  \n').level).toBe('fail');
+  });
+  test('the anon key must not be a service-role JWT or a secret key', () => {
+    expect(checkAnonKey(jwt('anon')).level).toBe('ok');
+    expect(checkAnonKey('sb_publishable_abc').level).toBe('ok');
+    expect(checkAnonKey(jwt('service_role')).level).toBe('fail');
+    expect(checkAnonKey('sb_secret_abc').level).toBe('fail');
+    expect(checkAnonKey('a.!!!.c').level).toBe('fail');
+    expect(checkAnonKey('').level).toBe('fail');
+    expect(checkAnonKey('opaque').level).toBe('warn');
+  });
+  test('a failing key message never contains the key', () => {
+    const k = jwt('service_role');
+    expect(checkAnonKey(k).message).not.toContain(k);
+    expect(checkAnonKey('sb_secret_topsecret').message).not.toContain('topsecret');
+  });
+  test('identities: right kind, the shape, and the notarization team', () => {
+    const good = { APPLE_SIGNING_IDENTITY: 'Developer ID Application: N (ABCDE12345)', APPLE_INSTALLER_IDENTITY: 'Developer ID Installer: N (ABCDE12345)', APPLE_TEAM_ID: 'ABCDE12345' };
+    expect(failed(checkIdentities(good))).toEqual([]);
+    expect(failed(checkIdentities({ ...good, APPLE_TEAM_ID: 'ZZZZZ99999' }))).toEqual(['identity.APPLE_SIGNING_IDENTITY', 'identity.APPLE_INSTALLER_IDENTITY']);
+    expect(failed(checkIdentities({ ...good, APPLE_SIGNING_IDENTITY: good.APPLE_INSTALLER_IDENTITY }))).toEqual(['identity.APPLE_SIGNING_IDENTITY']);
+    expect(failed(checkIdentities({ ...good, APPLE_INSTALLER_IDENTITY: '' }))).toEqual(['identity.APPLE_INSTALLER_IDENTITY']);
+    expect(failed(checkIdentities({ ...good, APPLE_SIGNING_IDENTITY: 'Developer ID Application: N' }))).toEqual(['identity.APPLE_SIGNING_IDENTITY']);
+  });
+  test('the release configuration goes through the build\'s own validation', () => {
+    const good = { SYNC_SUPABASE_URL: 'https://abcdef.supabase.co', SYNC_ANON_KEY: 'sb_publishable_x' };
+    expect(failed(checkReleaseConfig(good))).toEqual([]);
+    expect(checkReleaseConfig({ ...good, SYNC_SUPABASE_URL: 'http://x.co' }).some((f) => f.level === 'fail')).toBe(true);
+    expect(checkReleaseConfig({ ...good, SYNC_ANON_KEY: '' }).some((f) => f.level === 'fail')).toBe(true);
+    expect(checkReleaseConfig({ ...good, SYNC_HOST: 'https://sync.nodespace.ai' }).some((f) => f.level === 'fail')).toBe(true);
+  });
+});
+
+describe('the core release at the pin', () => {
+  const pin = '4f29efea3cd84df3628a1daae4707dddb16a0e1f';
+  const lsRemote = [
+    `a1c0783b4000000000000000000000000000000a\trefs/tags/v0.3.4`,
+    `1111111111111111111111111111111111111111\trefs/tags/v0.3.5`,
+    `${pin}\trefs/tags/v0.3.5^{}`, // annotated: the peeled commit wins
+    `2222222222222222222222222222222222222222\trefs/tags/models-v2`,
+  ].join('\n');
+  test('parses tags, preferring the peeled commit, ignoring non-release tags', () => {
+    const t = parseTags(lsRemote);
+    expect(t.get('v0.3.5')).toBe(pin);
+    expect(t.has('models-v2')).toBe(false);
+  });
+  test('ok when a release tag is the pin', () => {
+    expect(checkCoreRelease(pin, parseTags(lsRemote)).level).toBe('ok');
+  });
+  test('fails, naming the newest tag, when no tag is the pin', () => {
+    const f = checkCoreRelease(pin, parseTags(`a1c0783b4000000000000000000000000000000a\trefs/tags/v0.3.4\n`));
+    expect(f.level).toBe('fail');
+    expect(f.message).toContain('v0.3.4');
+    expect(f.message).toContain('pin bump');
+  });
+  test('the newest tag is compared numerically (v0.3.10 is newer than v0.3.9)', () => {
+    const f = checkCoreRelease(pin, parseTags(`bbbb${'0'.repeat(36)}\trefs/tags/v0.3.10\naaaa${'0'.repeat(36)}\trefs/tags/v0.3.9\n`));
+    expect(f.message).toContain('newest tag: v0.3.10');
+  });
+});
+
+describe('workflow invariants break when the workflow does', () => {
+  const wf = src.workflow;
+  const cfg = checkConfig(src);
+  const ids = (t: string) => failed(checkWorkflow(t, cfg.minMacos));
+  const mutate = (from: string | RegExp, to: string) => {
+    const t = wf.replace(from, to);
+    expect(t).not.toBe(wf); // the mutation must apply
+    return t;
+  };
+  test('a hardcoded signing identity', () => {
+    expect(ids(mutate(/APPLE_SIGNING_IDENTITY: .*/, 'APPLE_SIGNING_IDENTITY: "Developer ID Application: X (ABCDE12345)"'))).toEqual(['workflow.APPLE_SIGNING_IDENTITY']);
+    expect(ids(mutate(/APPLE_INSTALLER_IDENTITY: .*/, 'APPLE_INSTALLER_IDENTITY: "Developer ID Installer: X (ABCDE12345)"'))).toEqual(['workflow.APPLE_INSTALLER_IDENTITY']);
+  });
+  test('a deployment target that differs from the bundle minimum, or none', () => {
+    expect(ids(mutate('MACOSX_DEPLOYMENT_TARGET: "14.0"', 'MACOSX_DEPLOYMENT_TARGET: "15.0"'))).toEqual(['workflow.deployment-target']);
+    expect(ids(mutate(/\s+MACOSX_DEPLOYMENT_TARGET: "14.0"/, ''))).toEqual(['workflow.deployment-target']);
+  });
+  test('a core checkout without tags', () => {
+    expect(ids(mutate('fetch-tags: true', 'fetch-tags: false'))).toEqual(['workflow.core-tags']);
+  });
+  test('a floating Rust toolchain', () => {
+    expect(ids(mutate('toolchain: ${{ steps.toolchain.outputs.channel }}', 'toolchain: stable'))).toEqual(['workflow.toolchain']);
+  });
+  test('a model bundled without the checksum', () => {
+    expect(ids(mutate('bun run scripts/download-models.ts --bundle --verify-only', 'true'))).toEqual(['workflow.model-sha']);
+  });
+  test('a trigger other than manual dispatch', () => {
+    expect(ids(mutate('  workflow_dispatch:', '  workflow_dispatch:\n  push:\n    branches: [main]')).includes('workflow.trigger')).toBe(true);
+  });
+  test('an unknown secret or variable reference, and a required one that is dropped', () => {
+    expect(ids(mutate(/secrets\.APPLE_ID\b/g, 'secrets.APPLE_IDD'))).toContain('workflow.names');
+    expect(ids(mutate(/secrets\.APPLE_ID\b/g, 'secrets.APPLE_IDD'))).toContain('workflow.unused');
+    expect(ids(mutate(/vars\.SYNC_ANON_KEY/g, 'vars.NOPE'))).toContain('workflow.unused');
+  });
+  test('the preflight after the certificates, the dry run after the signing run, an Intel runner', () => {
+    expect(ids(mutate('bun scripts/release-preflight.ts --env', 'true'))).toEqual(['workflow.preflight-first']);
+    expect(ids(mutate('build-sync-pkg.sh --dry-run', 'true'))).toEqual(['workflow.dry-run-first']);
+    expect(ids(mutate('runs-on: macos-14', 'runs-on: ubuntu-latest'))).toEqual(['workflow.runner']);
+  });
+});
+
+describe('script invariants break when the scripts do', () => {
+  const ids = (o: Partial<typeof src>) => failed(checkScripts({ ...src, ...o }));
+  const mutate = (text: string, from: string | RegExp, to: string) => {
+    const t = text.replace(from, to);
+    expect(t).not.toBe(text);
+    return t;
+  };
+  test('signing without the hardened runtime or the timestamp', () => {
+    expect(ids({ pkgLib: mutate(src.pkgLib, /--options runtime --timestamp --sign/g, '--sign') })).toEqual(['scripts.hardened-runtime']);
+    // one call of three is enough to leave a binary unhardened
+    expect(ids({ pkgLib: mutate(src.pkgLib, /--options runtime --timestamp --sign/, '--timestamp --sign') })).toEqual(['scripts.hardened-runtime']);
+    expect(ids({ pkgLib: mutate(src.pkgLib, /--options runtime --timestamp --sign/, '--options runtime --sign') })).toEqual(['scripts.hardened-runtime']);
+  });
+  test('a package signed without the installer identity or without a timestamp', () => {
+    expect(ids({ buildPkg: mutate(src.buildPkg, '--sign "$APPLE_INSTALLER_IDENTITY" --timestamp', '--timestamp') })).toEqual(['scripts.productbuild']);
+    expect(ids({ buildPkg: mutate(src.buildPkg, '--sign "$APPLE_INSTALLER_IDENTITY" --timestamp', '--sign "$APPLE_INSTALLER_IDENTITY"') })).toEqual(['scripts.productbuild']);
+  });
+  test('notarization without waiting, stapling or the Gatekeeper check', () => {
+    for (const piece of ['--wait', 'xcrun stapler staple', 'spctl --assess --type install']) {
+      expect(ids({ buildPkg: src.buildPkg.split(piece).join('x') })).toEqual(['scripts.notarize']);
+    }
+  });
+  test('a hardcoded certificate identity in a script', () => {
+    expect(ids({ buildPkg: src.buildPkg + '\nIDENT="Developer ID Application: Someone (ABCDE12345)"\n' })).toEqual(['scripts.no-identity-literal']);
+    // a comment may show the shape
+    expect(ids({ buildPkg: src.buildPkg + '\n# e.g. "Developer ID Application: Someone (ABCDE12345)"\n' })).toEqual([]);
+  });
+  test('an app build that does not unset the signing environment', () => {
+    expect(ids({ buildApp: mutate(src.buildApp, /^unset .*APPLE_SIGNING_IDENTITY.*$/m, ':') })).toEqual(['scripts.app-unsigned']);
+  });
+});
+
+describe('tauri configuration invariants', () => {
+  const conf = JSON.parse(src.tauriConf);
+  const run = (c: unknown, extra: Partial<typeof src> = {}) => failed(checkConfig({ ...src, tauriConf: JSON.stringify(c), ...extra }).findings);
+  const clone = () => JSON.parse(JSON.stringify(conf));
+  test('the identifier, sidecars, resources, version and pin', () => {
+    expect(run({ ...clone(), identifier: 'com.nodespace.sync' })).toEqual(['tauri.identifier']);
+    const noBin = clone();
+    noBin.bundle.externalBin = ['binaries/nodespaced'];
+    expect(run(noBin)).toEqual(['tauri.external-bin']);
+    const noRes = clone();
+    noRes.bundle.resources = ['resources/skill/**/*'];
+    expect(run(noRes)).toEqual(['tauri.resources']);
+    expect(run({ ...clone(), version: '9.9.9' })).toEqual(['version']);
+    const noMin = clone();
+    delete noMin.bundle.macOS.minimumSystemVersion;
+    expect(run(noMin)).toEqual(['tauri.min-macos']);
+    const split = src.manifests.map((m, i) => (i === 0 ? { ...m, text: m.text.replace(/rev = "[0-9a-f]{40}"/, 'rev = "' + '0'.repeat(40) + '"') } : m));
+    expect(run(clone(), { manifests: split })).toEqual(['pin']);
+  });
+  test('an entitlements path that does not exist', () => {
+    const c = clone();
+    c.bundle.macOS.entitlements = 'Entitlements.plist';
+    expect(run(c, { appFileExists: () => false })).toEqual(['tauri.entitlements']);
+    expect(run(c, { appFileExists: () => true })).toEqual([]);
+  });
+});
+
+test('the workflow is valid YAML with the steps in the order the invariants assume', () => {
+  const y: any = (Bun as any).YAML.parse(src.workflow);
+  const names: string[] = y.jobs['build-sync-pkg-macos'].steps.map((s: any) => s.name);
+  expect(names.length).toBeGreaterThan(10);
+  expect(typeof y.jobs['build-sync-pkg-macos'].env.APPLE_SIGNING_IDENTITY).toBe('string');
+  expect(() => (Bun as any).YAML.parse(src.workflow.replace(/APPLE_SIGNING_IDENTITY: "(.*)"/, 'APPLE_SIGNING_IDENTITY: $1'))).toThrow();
+});
+
+test('the checked-in files are the ones loadSources reads', () => {
+  expect(src.workflow).toBe(readFileSync(join(REPO, '.github/workflows/release.yml'), 'utf8'));
+});

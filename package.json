@@ -10,6 +10,8 @@
     "hooks:install": "bun run scripts/install-git-hooks.ts",
     "prepare": "bun run scripts/install-git-hooks.ts",
     "build:app": "bash scripts/build-sync-app.sh",
+    "release:preflight": "bun run scripts/release-preflight.ts",
+    "pkg:dry-run": "bash scripts/build-sync-pkg.sh --dry-run",
     "gen:tauri-conf": "bun run scripts/gen-sync-tauri-conf.ts",
     "check:core-lock": "bun run scripts/check-core-lock-alignment.ts",
     "check:app-frontend": "bun run scripts/check-sync-frontend-imports.ts && bun run scripts/svelte-check-sync-frontend.ts",

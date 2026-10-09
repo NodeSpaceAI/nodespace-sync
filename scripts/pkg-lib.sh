@@ -67,6 +67,27 @@ ns_resolve_release_config() {
     NS_HOST="$host"
 }
 
+# Refuses a signing identity that is not a Developer ID certificate name of the right kind, and
+# one whose team differs from APPLE_TEAM_ID (notarization rejects the mismatch after a long
+# wait). Names the variable, never a secret: the identities are certificate names.
+ns_check_identities() {
+    local app="${APPLE_SIGNING_IDENTITY:-}" inst="${APPLE_INSTALLER_IDENTITY:-}" team="${APPLE_TEAM_ID:-}" bad=0 t
+    local re='^Developer ID (Application|Installer): .+ \(([A-Z0-9]{10})\)$'
+    if ! [[ "$app" =~ $re ]] || [ "${BASH_REMATCH[1]}" != Application ]; then
+        echo "error: APPLE_SIGNING_IDENTITY must look like \"Developer ID Application: Name (TEAMID)\"" >&2; bad=1
+    else
+        t="${BASH_REMATCH[2]}"
+        [ -z "$team" ] || [ "$t" = "$team" ] || { echo "error: APPLE_SIGNING_IDENTITY names team $t but APPLE_TEAM_ID is $team" >&2; bad=1; }
+    fi
+    if ! [[ "$inst" =~ $re ]] || [ "${BASH_REMATCH[1]}" != Installer ]; then
+        echo "error: APPLE_INSTALLER_IDENTITY must look like \"Developer ID Installer: Name (TEAMID)\"" >&2; bad=1
+    else
+        t="${BASH_REMATCH[2]}"
+        [ -z "$team" ] || [ "$t" = "$team" ] || { echo "error: APPLE_INSTALLER_IDENTITY names team $t but APPLE_TEAM_ID is $team" >&2; bad=1; }
+    fi
+    [ "$bad" = 0 ]
+}
+
 # ── Templates ──────────────────────────────────────────────────────────────────────────────
 # Escapes a value for XML text.
 ns_xml_escape() {
