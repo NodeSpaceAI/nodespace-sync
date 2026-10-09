@@ -767,6 +767,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 role: json_str(p, "role"),
                 status: json_str(p, "status"),
                 claimed: p.get("claimed").and_then(|v| v.as_bool()).unwrap_or(false),
+                // Absent (a cloud that predates the column) or null decodes as empty.
+                person_node_id: json_str(p, "person_node_id"),
             })
             .collect();
         Ok(Response::new(ListPeopleResponse { people }))
@@ -3568,8 +3570,9 @@ mod tests {
     #[tokio::test]
     async fn list_people_maps_rows_and_refuses_plain_members() {
         let rows = serde_json::json!([
-            {"email": "o@x.com", "role": "owner", "status": "active", "claimed": true},
-            {"email": "m@x.com", "role": "member", "status": "removed", "claimed": false}
+            {"email": "o@x.com", "role": "owner", "status": "active", "claimed": true, "person_node_id": "p-o"},
+            {"email": "m@x.com", "role": "member", "status": "removed", "claimed": false, "person_node_id": "p-m"},
+            {"email": "old@x.com", "role": "member", "status": "active", "claimed": false}
         ])
         .to_string();
         let (svc, _d, rx) = people_svc("200 OK", rows).await;
@@ -3578,8 +3581,12 @@ mod tests {
             .await
             .expect("list_people succeeds")
             .into_inner();
-        assert_eq!(resp.people.len(), 2);
+        assert_eq!(resp.people.len(), 3);
         assert_eq!(resp.people[0].email, "o@x.com");
+        assert_eq!(resp.people[0].person_node_id, "p-o");
+        assert_eq!(resp.people[1].person_node_id, "p-m");
+        // A 4-column row (a cloud that predates the column) decodes with an empty id.
+        assert_eq!(resp.people[2].person_node_id, "");
         assert_eq!(resp.people[0].role, "owner");
         assert!(resp.people[0].claimed);
         assert_eq!(resp.people[1].status, "removed");

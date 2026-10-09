@@ -6,6 +6,7 @@ import {
   ADD_EXPLANATION,
   ALREADY_IN_WORKSPACE,
   INVALID_EMAIL,
+  NO_ID_NOTE,
   NOT_SIGNED_IN_NOTE,
   REMOVED_NOTICE,
   ROLE_CHANGED_NOTICE,
@@ -35,14 +36,13 @@ import {
 } from './people';
 
 const member = (over: Partial<Member>): Member => ({ person_id: 'id', email: 'x@example.com', role: 'member', status: 'active', ...over });
-const entry = (over: Partial<PersonEntry>): PersonEntry => ({ email: 'x@example.com', role: 'member', status: 'active', claimed: true, ...over });
+const entry = (over: Partial<PersonEntry>): PersonEntry => ({ email: 'x@example.com', role: 'member', status: 'active', claimed: true, person_node_id: `pid-${over.email ?? 'x@example.com'}`, ...over });
 const row = (over: Partial<PersonRow>): PersonRow => ({
   email: 'x@example.com',
   role: 'member',
   status: 'active',
   claimed: true,
   personId: 'pid',
-  listed: true,
   isViewer: false,
   ...over
 });
@@ -105,42 +105,52 @@ describe('what each role may do in the section', () => {
 
 describe('rows', () => {
   const people = [
-    entry({ email: 'Admin@Example.com', role: 'tenant_admin' }),
-    entry({ email: 'bound@example.com' }),
-    entry({ email: 'waiting@example.com', claimed: false }),
-    entry({ email: 'gone@example.com', status: 'removed' })
+    entry({ email: 'Admin@Example.com', role: 'tenant_admin', person_node_id: 'p-admin' }),
+    entry({ email: 'bound@example.com', person_node_id: 'p-bound' }),
+    entry({ email: 'waiting@example.com', claimed: false, person_node_id: 'p-waiting' }),
+    entry({ email: 'gone@example.com', status: 'removed', person_node_id: 'p-gone' }),
+    entry({ email: 'boss@example.com', role: 'owner', person_node_id: 'p-owner' }),
+    entry({ email: 'old@example.com', person_node_id: '' })
   ];
-  const roster = [
-    member({ person_id: 'p-owner', email: 'boss@example.com', role: 'owner' }),
-    member({ person_id: 'p-admin', email: 'admin@example.com', role: 'tenant_admin' }),
-    member({ person_id: 'p-bound', email: 'bound@example.com' }),
-    member({ person_id: 'p-legacy', email: 'legacy@example.com' })
-  ];
-  const rows = buildRows(people, roster, 'boss@example.com');
+  const rows = buildRows(people, 'boss@example.com');
   const by = (email: string) => rows.find((r) => r.email === email)!;
 
-  it('takes the person id from the roster by address, and has none for a person who has not signed in', () => {
+  it('takes each id from its own list entry, never by address', () => {
     expect(by('bound@example.com').personId).toBe('p-bound');
     expect(by('admin@example.com').personId).toBe('p-admin');
-    expect(by('waiting@example.com').personId).toBeNull();
+    expect(by('waiting@example.com').personId).toBe('p-waiting');
+    expect(by('gone@example.com').personId).toBe('p-gone');
   });
 
-  it('adds the owner and members the list does not carry, marked as not listed', () => {
-    expect(by('boss@example.com')).toMatchObject({ role: 'owner', listed: false, isViewer: true, personId: 'p-owner' });
-    expect(by('legacy@example.com')).toMatchObject({ listed: false, claimed: true, personId: 'p-legacy' });
-    expect(by('bound@example.com').listed).toBe(true);
+  it('an entry without an id (a cloud that predates the column) has none', () => {
+    expect(by('old@example.com').personId).toBeNull();
+    expect(buildRows([{ email: 'a@example.com', role: 'member', status: 'active', claimed: true } as PersonEntry], '')[0].personId).toBeNull();
   });
 
-  it('keeps removed people, with no person id, last; owner first then admins', () => {
+  it('the roster is not consulted: the rows are exactly the list entries', () => {
+    expect(rows).toHaveLength(people.length);
+  });
+
+  it('shows the owner entry first, marked as the viewer when it is them', () => {
+    expect(rows[0]).toMatchObject({ email: 'boss@example.com', role: 'owner', isViewer: true, personId: 'p-owner' });
+  });
+
+  it('an owner without an address is never the viewer and has no remove or Add again', () => {
+    const [owner] = buildRows([entry({ email: '', role: 'owner', person_node_id: 'p-o' })], '');
+    expect(owner).toMatchObject({ email: '', isViewer: false });
+    expect(rowActions('owner', owner)).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
+  });
+
+  it('keeps removed people last; owner first then admins', () => {
     expect(rows.map((r) => r.email)).toEqual([
       'boss@example.com',
       'admin@example.com',
       'bound@example.com',
       'waiting@example.com',
-      'legacy@example.com',
+      'old@example.com',
       'gone@example.com'
     ]);
-    expect(by('gone@example.com')).toMatchObject({ status: 'removed', personId: null });
+    expect(by('gone@example.com')).toMatchObject({ status: 'removed' });
   });
 
   it('marks only the viewer as the viewer', () => {
@@ -155,14 +165,14 @@ describe('the controls of a row, per viewer role', () => {
   it('the owner removes and re-roles members and admins, but never the owner or themselves', () => {
     expect(rowActions(owner, row({}))).toMatchObject({ remove: true, changeRole: true, readd: false });
     expect(rowActions(owner, row({ role: 'tenant_admin' }))).toMatchObject({ remove: true, changeRole: true });
-    expect(rowActions(owner, row({ role: 'owner', listed: false }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
+    expect(rowActions(owner, row({ role: 'owner' }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
     expect(rowActions(owner, row({ isViewer: true }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
   });
 
   it('a tenant admin removes plain members and nothing else: no controls on an admin row, never a role change', () => {
     expect(rowActions(admin, row({}))).toEqual({ remove: true, readd: false, changeRole: false, roleChangeNote: null });
     expect(rowActions(admin, row({ role: 'tenant_admin' }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
-    expect(rowActions(admin, row({ role: 'owner', listed: false }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
+    expect(rowActions(admin, row({ role: 'owner' }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
     expect(rowActions(admin, row({ isViewer: true, role: 'tenant_admin' }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
   });
 
@@ -182,14 +192,20 @@ describe('the controls of a row, per viewer role', () => {
   });
 
   it('a role change needs a person who has signed in; the owner is told why when there is none', () => {
-    const waiting = row({ claimed: false, personId: null });
+    const waiting = row({ claimed: false });
     expect(rowActions(owner, waiting)).toEqual({ remove: true, readd: false, changeRole: false, roleChangeNote: NOT_SIGNED_IN_NOTE });
     // An admin is not told anything about role changes: they have none.
     expect(rowActions(admin, waiting).roleChangeNote).toBeNull();
   });
 
-  it('a member the list does not carry cannot be removed by address', () => {
-    expect(rowActions(owner, row({ listed: false }))).toMatchObject({ remove: false, changeRole: true });
+  it('a row without an address can be neither removed nor added again (remove is keyed by address)', () => {
+    expect(rowActions(owner, row({ email: '' }))).toMatchObject({ remove: false, readd: false });
+    expect(rowActions(owner, row({ email: '', status: 'removed' }))).toMatchObject({ remove: false, readd: false });
+  });
+
+  it('a claimed row whose entry carries no id offers no role change and says why', () => {
+    expect(rowActions(owner, row({ personId: null }))).toEqual({ remove: true, readd: false, changeRole: false, roleChangeNote: NO_ID_NOTE });
+    expect(rowActions(admin, row({ personId: null })).roleChangeNote).toBeNull();
   });
 
   it('the role change goes to the other of member and admin', () => {
@@ -236,7 +252,7 @@ describe('the view out of the two reads', () => {
   });
   it('is ready with rows for an owner', () => {
     const roster = [member({ email: 'o@example.com', role: 'owner' })];
-    const view = composeView('o@example.com', ok(roster), ok([entry({ email: 'm@example.com' })]));
+    const view = composeView('o@example.com', ok(roster), ok([entry({ email: 'o@example.com', role: 'owner' }), entry({ email: 'm@example.com' })]));
     expect(view.kind).toBe('ready');
     if (view.kind === 'ready') {
       expect(view.viewer).toBe('owner');
@@ -320,7 +336,7 @@ describe('review hardening', () => {
     expect(rowActions('tenant_admin', row({ status: 'other' }))).toEqual({ remove: false, readd: false, changeRole: false, roleChangeNote: null });
   });
   it('a differently spelled admin role is still an admin row for a tenant admin', () => {
-    const rows = buildRows([entry({ email: 'a@example.com', role: 'Tenant-Admin' })], [], 'x@example.com');
+    const rows = buildRows([entry({ email: 'a@example.com', role: 'Tenant-Admin' })], 'x@example.com');
     expect(rows[0].role).toBe('tenant_admin');
     expect(rowActions('tenant_admin', rows[0]).remove).toBe(false);
   });

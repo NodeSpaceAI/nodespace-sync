@@ -121,8 +121,11 @@ const handlers: Record<string, Handler> = {
     const asked = String(args?.role);
     if (asked === 'tenant_admin' && role !== 'owner') return refuse('permission denied: only the owner can add an admin');
     if (people.some((p) => p.email === email && p.status === 'active')) return refuse('This person is already in the workspace.');
-    people = people.filter((p) => p.email !== email).concat({ email, role: asked, status: 'active', claimed: false });
-    const added: AddedPerson = { outcome: 'added', email, role: asked, person_node_id: `p-${email}` };
+    // A removed address keeps its person node id and takes the role chosen now (cloud: add_person on a removed address).
+    const before = people.find((p) => p.email === email);
+    const id = before?.person_node_id || `p-${email}`;
+    people = people.filter((p) => p.email !== email).concat({ email, role: asked, status: 'active', claimed: before?.claimed ?? false, person_node_id: id });
+    const added: AddedPerson = { outcome: before ? 'reactivated' : 'added', email, role: asked, person_node_id: id };
     return added;
   },
   remove_person: (args) => {
@@ -131,14 +134,18 @@ const handlers: Record<string, Handler> = {
     const email = String(args?.email);
     people = people.map((p) => (p.email === email ? { ...p, status: 'removed' } : p));
     members = members.map((m) => (m.email === email ? { ...m, status: 'removed' } : m));
-    return { outcome: 'removed', email, person_node_id: members.find((m) => m.email === email)?.person_id ?? '' };
+    return { outcome: 'removed', email, person_node_id: people.find((p) => p.email === email)?.person_node_id ?? '' };
   },
   set_person_role: (args) => {
     if (viewerRole() !== 'owner') return refuse('permission denied: only the owner can change roles');
     const id = String(args?.personId);
     const next = String(args?.role);
+    // Keyed by the person node id of the list row, like the database; an unclaimed person has no identity row.
+    const target = people.find((p) => p.person_node_id === id);
+    if (!target || !target.claimed || target.status !== 'active') return refuse('no tenant identity for that person');
+    if (target.role === 'owner') return refuse('permission denied: the owner role cannot be changed here');
     members = members.map((m) => (m.person_id === id ? { ...m, role: next } : m));
-    people = people.map((p) => (members.find((m) => m.person_id === id)?.email === p.email ? { ...p, role: next } : p));
+    people = people.map((p) => (p.person_node_id === id ? { ...p, role: next } : p));
   },
   get_chat_sync: () => (signedIn() ? chatSyncReply() : refuse(NOT_SIGNED_IN)),
   set_chat_sync: (args) => {

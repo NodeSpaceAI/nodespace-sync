@@ -29,6 +29,8 @@ let oNode = "", mAiChat = "", mHasNode = false;
 let m10c: string[] = [];          // the chat, message and note M made while "Sync AI chats" was off (step 10c)
 let uploadedChats: string[] = []; // every chat-family row M's daemon is expected to have uploaded (steps 10g to 10j)
 
+const personOf = async (uid: string) => (await q(`select person_node_id from ${SCHEMA}.auth_identities where supabase_uid = $1`, [uid]))[0]?.person_node_id as string;
+
 async function main() {
 await step("0", "rig is up (Postgres, PostgREST, fake Supabase, Worker)", "rig", async () => {
   for (const d of ["o", "m"]) { await partition(d, false); await delay(d, 0); }
@@ -134,11 +136,16 @@ await step("6b", "built-in items never reach the cloud: none of core's seeded sc
 await step("7", "O adds member M with AddPerson (database add_person)", "sync", async () => {
   const r = await dO.client.call("sync", "AddPerson", { email: M.email.toUpperCase(), role: "member" });
   const p = await dO.client.call("sync", "ListPeople");
-  const ae = await q(`select email, role, status from ${SCHEMA}.allowed_emails`);
+  const ae = await q(`select email, role, status, person_node_id from ${SCHEMA}.allowed_emails`);
   if (r.outcome !== "added" || r.email !== M.email) throw new Error(`AddPerson answered ${JSON.stringify(r)}`);
   const mrow = p.people.find((x: any) => x.email === M.email);
   if (!mrow || mrow.role !== "member" || mrow.claimed) throw new Error(`ListPeople: ${JSON.stringify(p.people)}`);
-  return `outcome=${r.outcome} email=${r.email}; ListPeople=${p.people.map((x: any) => `${x.email}:${x.role}:${x.status}:claimed=${x.claimed}`).join(", ")}; allowed_emails=${JSON.stringify(ae)}`;
+  // The fifth column: every row carries its person node id (M has not signed in, yet it has one) and the owner is the first row.
+  if (!mrow.personNodeId || mrow.personNodeId !== r.personNodeId || mrow.personNodeId !== ae.find((x: any) => x.email === M.email)?.person_node_id) throw new Error(`ListPeople person id for M: ${JSON.stringify(mrow)} vs AddPerson ${r.personNodeId} vs allowed_emails ${JSON.stringify(ae)}`);
+  const orow = p.people[0], oident = (await q(`select person_node_id from ${SCHEMA}.auth_identities where supabase_uid = $1`, [O.id]))[0];
+  if (orow?.role !== "owner" || !orow.claimed || orow.personNodeId !== oident?.person_node_id) throw new Error(`ListPeople has no owner row first with O's person id: ${JSON.stringify(p.people)} vs ${JSON.stringify(oident)}`);
+  if (p.people.filter((x: any) => x.role === "owner").length !== 1) throw new Error(`ListPeople does not have exactly one owner row: ${JSON.stringify(p.people)}`);
+  return `outcome=${r.outcome} email=${r.email}; ListPeople=${p.people.map((x: any) => `${x.email}:${x.role}:${x.status}:claimed=${x.claimed}:id=${String(x.personNodeId).slice(0, 8)}`).join(", ")}; allowed_emails=${JSON.stringify(ae)}`;
 });
 
 await step("8", "daemon M starts (second scratch home and socket)", "sync", async () => { await dM.start(); return dM.sock; });
@@ -387,6 +394,9 @@ await step("13", "M edits, then O removes M (RemovePerson): cloud marks M remove
   const r = await dO.client.call("sync", "RemovePerson", { email: M.email });
   const row = (await q(`select role, status from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0];
   if (r.outcome !== "removed" || row?.status !== "removed") throw new Error(`expected removed, got outcome=${r.outcome} identity=${JSON.stringify(row)}`);
+  // Removal keeps the person: the same row, with the same person node id, now `removed`.
+  const gone = (await dO.client.call("sync", "ListPeople")).people.find((x: any) => x.email === M.email);
+  if (gone?.status !== "removed" || !gone.personNodeId || gone.personNodeId !== r.personNodeId) throw new Error(`ListPeople after removal: ${JSON.stringify(gone)} vs RemovePerson ${r.personNodeId}`);
   return `outcome=${r.outcome}; cloud identity ${JSON.stringify(row)}; M's note stays in the cloud`;
 });
 
@@ -418,8 +428,11 @@ await step("14", "M's daemon applies the removed state: wipes workspace data, ke
 
 await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, clean rebind, no data resurrection", "sync", async () => {
   const wipedNote = await dM.client.call("node", "GetNode", { nodeId: mNote }).then(() => false, () => true);
-  const a = await dO.client.call("sync", "AddPerson", { email: M.email, role: "member" });
-  const row0 = (await q(`select status from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0];
+  // Re-adding with a DIFFERENT role: the role chosen now is what the roster shows at once, before M signs in again.
+  const a = await dO.client.call("sync", "AddPerson", { email: M.email, role: "tenant_admin" });
+  const row0 = (await q(`select status, role from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0];
+  const readded = (await dO.client.call("sync", "ListPeople")).people.find((x: any) => x.email === M.email);
+  if (a.outcome !== "reactivated" || readded?.role !== "tenant_admin" || row0?.role !== "tenant_admin" || row0?.status !== "removed") throw new Error(`re-add: AddPerson=${JSON.stringify(a)} ListPeople=${JSON.stringify(readded)} identity=${JSON.stringify(row0)}`);
   // "Sign out and unbind" lifts the sticky removed state (daemon contract), then M signs in again.
   await dM.client.call("sync", "SignOut");
   await dM.client.call("sync", "BindTenant", { tenantSchema: "" }).catch(() => {});
@@ -436,7 +449,13 @@ await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, cle
   if (tomb.n !== tombstonesBefore) throw new Error(`tombstones in the cloud changed ${tombstonesBefore} -> ${tomb.n}`);
   if (cnt.n < cloudCountBeforeRemoval) throw new Error(`cloud lost nodes: ${cloudCountBeforeRemoval} -> ${cnt.n}`);
   if (!chatLocal) throw new Error("the unsynced AI chat is gone after readmission");
-  return `AddPerson=${a.outcome}; identity ${row0?.status} -> ${row.status} (1 row); ${bound}; M's local copy of its own earlier note was wiped=${wipedNote}; cloud nodes ${cloudCountBeforeRemoval} -> ${cnt.n}, tombstones ${tomb.n} (unchanged), local AI chat kept (reached the cloud after readmission: ${!!chatCloud})`;
+  // The roster row (now claimed) carries the id SetPersonRole needs: demote back to member with it, no email join.
+  const mrow = (await dO.client.call("sync", "ListPeople")).people.find((x: any) => x.email === M.email);
+  if (!mrow?.claimed || mrow.role !== "tenant_admin" || mrow.personNodeId !== a.personNodeId || mrow.personNodeId !== (await personOf(M.id))) throw new Error(`ListPeople after readmission: ${JSON.stringify(mrow)} vs AddPerson ${a.personNodeId}`);
+  await dO.client.call("sync", "SetPersonRole", { personId: mrow.personNodeId, role: "member" });
+  const demoted = (await q(`select role from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0]?.role;
+  if (demoted !== "member") throw new Error(`SetPersonRole with the ListPeople id left M as ${demoted}`);
+  return `AddPerson=${a.outcome} as tenant_admin (roster showed it before sign-in, then SetPersonRole by the list's id -> ${demoted}); identity ${row0?.status} -> ${row.status} (1 row); ${bound}; M's local copy of its own earlier note was wiped=${wipedNote}; cloud nodes ${cloudCountBeforeRemoval} -> ${cnt.n}, tombstones ${tomb.n} (unchanged), local AI chat kept (reached the cloud after readmission: ${!!chatCloud})`;
 });
 
 
@@ -545,7 +564,6 @@ await step("17", "after the chat steps the cloud holds no built-in (seeded) row,
 });
 
 // ---- cloud: ownership transfer (operator-run) and GDPR erasure (service-run) ----
-const personOf = async (uid: string) => (await q(`select person_node_id from ${SCHEMA}.auth_identities where supabase_uid = $1`, [uid]))[0]?.person_node_id as string;
 const asUser = (uid: string, sql: string) => pg.begin(async (tx: any) => {
   await tx.unsafe("set local role authenticated");
   await tx.unsafe(`select set_config('request.jwt.claims', '${JSON.stringify({ sub: uid, role: "authenticated" })}', true)`);
@@ -573,7 +591,10 @@ await step("18", "cloud transfer_ownership refuses everyone but the operator, an
 
 await step("18b", "transfer_ownership, operator-run, to a tenant admin the owner promoted: M becomes the single owner, O a tenant admin who can no longer change roles of the owner", "cloud", async () => {
   const mp = await personOf(M.id);
-  await dO.client.call("sync", "SetPersonRole", { personId: mp, role: "tenant_admin" });
+  // The id comes from the list, not from a join by email; it must be the database's own.
+  const listed = (await dO.client.call("sync", "ListPeople")).people.find((x: any) => x.email === M.email);
+  if (listed?.personNodeId !== mp) throw new Error(`ListPeople id for M ${listed?.personNodeId} is not the database's ${mp}`);
+  await dO.client.call("sync", "SetPersonRole", { personId: listed.personNodeId, role: "tenant_admin" });
   const promoted = (await q(`select role from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0]?.role;
   if (promoted !== "tenant_admin") throw new Error(`M is ${promoted} after SetPersonRole`);
   await asRole("nodespace_operator", `select ${SCHEMA}.transfer_ownership('${mp}')`); // person node id from the database
@@ -586,6 +607,8 @@ await step("18b", "transfer_ownership, operator-run, to a tenant admin the owner
   if ((await q(`select role from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0]?.role !== "owner") throw new Error("M is no longer the owner");
   const people = await dM.client.call("sync", "ListPeople");
   const seen = Object.fromEntries(people.people.map((x: any) => [x.email, x.role]));
+  // After the transfer the owner row is M's, first, with M's person id. The former owner O has no allowed-email entry and the cloud's owner branch lists only owners, so O is absent from the roster (a cloud gap, reported); if a deployment lists O, it must be as tenant_admin.
+  if (people.people[0]?.email !== M.email || people.people[0].role !== "owner" || people.people[0].personNodeId !== mp || (O.email in seen && seen[O.email] !== "tenant_admin")) throw new Error(`ListPeople after the transfer: ${JSON.stringify(people.people)}`);
   return `owner is now M, O is tenant_admin, one owner; O's SetPersonRole on M refused ("${demote.slice(0, 90)}"); M's ListPeople=${JSON.stringify(seen)}`;
 });
 

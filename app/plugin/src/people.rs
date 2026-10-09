@@ -36,9 +36,11 @@ pub struct Person {
     pub status: String,
     /// Whether the person has signed in and bound the workspace.
     pub claimed: bool,
+    /// The person node id, the key of `set_person_role`; empty when the cloud predates it.
+    pub person_node_id: String,
 }
 
-/// One person of the workspace roster: the only place a person id is exposed.
+/// One person of the workspace roster (any active member may read it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Member {
     pub person_id: String,
@@ -98,7 +100,7 @@ pub(crate) fn refusal(status: &tonic::Status) -> String {
 }
 
 /// The workspace's people list (owner and tenant admins; the database refuses anyone else).
-/// It carries no person id and does not list the owner.
+/// The owner is the first row; every row carries its person node id.
 #[tauri::command]
 pub async fn list_people<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Person>, String> {
     let response = call(&app, "ListPeople", |mut c| async move {
@@ -114,13 +116,13 @@ pub async fn list_people<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Person>, S
             role: p.role,
             status: p.status,
             claimed: p.claimed,
+            person_node_id: p.person_node_id,
         })
         .collect())
 }
 
 /// The workspace roster with person ids (any active member may read it; removed people are
-/// not in it). The People section reads the viewer's own role and the ids a role change needs
-/// from it.
+/// not in it). The People section reads the viewer's own role from it.
 #[tauri::command]
 pub async fn list_tenant_members<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Member>, String> {
     let response = call(&app, "ListTenantMembers", |mut c| async move {
@@ -180,8 +182,8 @@ pub async fn remove_person<R: Runtime>(
 }
 
 /// Sets a bound person's role to `member` or `tenant_admin` (the owner only). The key is the
-/// person node id from the roster; a person who never signed in has none and the database
-/// answers "no tenant identity for that person".
+/// person node id of the `list_people` row; a person who never signed in has no identity row
+/// and the database answers "no tenant identity for that person".
 #[tauri::command]
 pub async fn set_person_role<R: Runtime>(
     app: AppHandle<R>,
