@@ -42,6 +42,7 @@ use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use crate::built_in_policy::BuiltInGate;
 use crate::chat_policy::Subject;
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::conflict_handling::{ConflictHandling, LocalAction};
@@ -878,6 +879,8 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// Raised when the database refuses a write (row-level security), so the owner of
     /// the session can re-read the person's workspace status. `None` raises nothing.
     rls_rejection: Option<Arc<Notify>>,
+    /// Keeps core's built-in items (and edges to them) off the wire (ADR-037).
+    built_in_gate: BuiltInGate,
     /// Suppresses the immediate re-push of a node that just lost LWW and was moved
     /// to the conflict journal, so a conflict resolution can't feed itself into a churn
     /// loop under a re-pull storm.
@@ -912,6 +915,8 @@ pub struct SupabasePushConsumerParams<F> {
     /// Where a losing write is recorded and how the local node is brought into line.
     pub conflicts: Option<ConflictHandling>,
     pub rls_rejection: Option<Arc<Notify>>,
+    /// Core's built-in items stay on the device; the live push drops their events.
+    pub built_in_gate: BuiltInGate,
 }
 
 impl<F, Fut> SupabasePushConsumer<F, Fut>
@@ -932,6 +937,7 @@ where
             sync_state,
             conflicts,
             rls_rejection,
+            built_in_gate,
         } = params;
         Self {
             rx,
@@ -946,6 +952,7 @@ where
             lost_lww_debounce: LostLwwDebounce::new(LOST_LWW_REPUSH_DEBOUNCE),
             conflicts,
             rls_rejection,
+            built_in_gate,
             last_delete_drain: Mutex::new(None),
             _phantom: PhantomData,
         }
@@ -1079,6 +1086,15 @@ where
             debug!("supabase push skip: an AI chat (or something under one) stays on the device");
             return Ok(());
         }
+        // Core's built-in items (seeded schemas, skills, plays, queries, native tools
+        // and the text filed under them) stay on the device (ADR-037), and so does any
+        // edge with one at either end: the cloud holds no built-ins, so the edge would
+        // fail its foreign key. Editing a seeded item, a seed reconcile after a core
+        // upgrade or a reset all raise events for these nodes.
+        if self.withheld_as_built_in(&envelope.event).await {
+            debug!("supabase push skip: a built-in item (or an edge to one) stays on the device");
+            return Ok(());
+        }
         // A member's local seeded person is never pushed: the member binds the
         // workspace person node `add_person` created, not this one.
         if let Some(state) = &self.sync_state {
@@ -1119,6 +1135,27 @@ where
             // and any content that DID land already went through its own
             // NodeUpdated/RelationshipCreated events, each pushed normally.
             DomainEvent::BackgroundImportFailed { .. } => Ok(()),
+        }
+    }
+
+    /// Does this domain event concern one of core's built-in items, something filed
+    /// under one, or an edge with such a node at either end?
+    async fn withheld_as_built_in(&self, event: &DomainEvent) -> bool {
+        let gate = &self.built_in_gate;
+        match event {
+            DomainEvent::NodeCreated { node_id, .. } | DomainEvent::NodeUpdated { node_id, .. } => {
+                gate.withholds_node(node_id).await
+            }
+            DomainEvent::NodeDeleted { id, .. } => gate.withholds_node(id).await,
+            DomainEvent::RelationshipCreated { relationship }
+            | DomainEvent::RelationshipUpdated { relationship } => {
+                gate.withholds_edge(&relationship.from_id, &relationship.to_id)
+                    .await
+            }
+            DomainEvent::RelationshipDeleted { from_id, to_id, .. } => {
+                gate.withholds_edge(from_id, to_id).await
+            }
+            DomainEvent::BackgroundImportFailed { .. } => false,
         }
     }
 
@@ -2214,6 +2251,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            built_in_gate: BuiltInGate::default(),
         });
         let handle = tokio::spawn(consumer.run());
 
@@ -2454,6 +2492,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            built_in_gate: BuiltInGate::default(),
         });
         let handle = tokio::spawn(consumer.run());
 
@@ -2565,6 +2604,7 @@ mod tests {
             sync_state,
             conflicts,
             rls_rejection,
+            built_in_gate: BuiltInGate::default(),
         })
     }
 
@@ -4931,6 +4971,19 @@ mod tests {
         CancellationToken,
         tokio::task::JoinHandle<()>,
     ) {
+        gated_consumer(base_url, gate, BuiltInGate::default())
+    }
+
+    /// A running live consumer over both gates, and the bus to drive it with.
+    fn gated_consumer(
+        base_url: &str,
+        gate: crate::chat_policy::ChatGate,
+        built_in_gate: BuiltInGate,
+    ) -> (
+        broadcast::Sender<EventEnvelope>,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (event_tx, event_rx) = broadcast::channel::<EventEnvelope>(32);
         let (_token_tx, token_rx) = watch::channel("jwt".to_string());
         let (_gate_tx, gate_rx) = watch::channel(true);
@@ -4952,6 +5005,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            built_in_gate,
         });
         (event_tx, cancel, tokio::spawn(consumer.run()))
     }
@@ -5153,6 +5207,75 @@ mod tests {
             settle(&connections).await > 0,
             "a note under a page still syncs"
         );
+        cancel.cancel();
+        let _ = handle.await;
+    }
+    // ── Core's built-in items never leave the device (ADR-037) ───────────────────
+
+    /// Editing a seeded item, the text filed under it, deleting it, or relating a
+    /// person's own node to it raises live events that send nothing; the person's own
+    /// node still goes out right after, so the silence is the policy's.
+    #[tokio::test]
+    async fn the_live_consumer_sends_nothing_for_a_built_in_item() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        let root = put(&ns, "text", "seeded skill", None, seed()).await;
+        let child = put(&ns, "text", "guidance", Some(&root), json!({})).await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        let (base, connections) = counting_cloud().await;
+        let (tx, cancel, handle) = gated_consumer(
+            &base,
+            crate::chat_policy::ChatGate::by_type_only(),
+            BuiltInGate::new(ns),
+        );
+        for ev in [
+            env_upsert(&root),
+            env_upsert(&child),
+            env_upsert(&format!("node:{root}")),
+            env_of(DomainEvent::RelationshipCreated {
+                relationship: rel("e1", &own, &root, "extends"),
+            }),
+            env_of(DomainEvent::RelationshipUpdated {
+                relationship: rel("e2", &root, &child, "has_child"),
+            }),
+            env_of(DomainEvent::RelationshipDeleted {
+                id: "e1".into(),
+                from_id: own.clone(),
+                to_id: root.clone(),
+                relationship_type: "extends".into(),
+            }),
+            env_delete(&root),
+        ] {
+            tx.send(ev).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no bytes leave the device for a built-in item"
+        );
+        tx.send(env_upsert(&own)).unwrap();
+        assert!(
+            settle(&connections).await > 0,
+            "the person's own node still syncs"
+        );
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    /// A local store that cannot be read withholds rather than guesses.
+    #[tokio::test]
+    async fn the_live_consumer_withholds_when_the_store_cannot_be_read() {
+        let (base, connections) = counting_cloud().await;
+        let (tx, cancel, handle) = gated_consumer(
+            &base,
+            crate::chat_policy::ChatGate::by_type_only(),
+            BuiltInGate::with_unreadable_store(),
+        );
+        tx.send(env_upsert("n-1")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
         cancel.cancel();
         let _ = handle.await;
     }

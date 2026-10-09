@@ -200,14 +200,7 @@ pub(crate) fn is_pushable(id: &str, seed: Option<&str>) -> bool {
     is_migratable_id(id) && seed != Some(id)
 }
 
-/// Is `node` the root of a built-in item core seeds into every install? Core stamps
-/// each seeded schema, skill, play, query and native tool with a `_seed` object, and
-/// ships its schemas with `isCore: true`; nothing a person writes carries either.
-pub(crate) fn is_built_in_root(node: &Node) -> bool {
-    node.properties.get("_seed").is_some_and(Value::is_object)
-        || (node.node_type == "schema"
-            && node.properties.get("isCore").and_then(Value::as_bool) == Some(true))
-}
+pub(crate) use nodespace_sync::built_in_policy::is_built_in_root;
 
 /// The ids of core's built-in content in `all`: every seeded root plus everything
 /// filed beneath it (a seeded item's guidance text carries no marker of its own and

@@ -243,7 +243,7 @@ impl std::fmt::Debug for ChatGate {
 }
 
 /// Strip core's `node:` prefix from an id.
-fn bare(id: &str) -> &str {
+pub(crate) fn bare(id: &str) -> &str {
     id.strip_prefix("node:").unwrap_or(id)
 }
 

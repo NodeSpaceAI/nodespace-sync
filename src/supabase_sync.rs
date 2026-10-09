@@ -35,6 +35,7 @@ use tracing::{info, warn};
 
 use crate::auth::refresh::run_refresh_loop;
 use crate::auth::supabase::SupabaseSession;
+use crate::built_in_policy::BuiltInGate;
 use crate::chat_policy::ChatGate;
 use crate::conflict::CloudTimeCache;
 use crate::conflict_handling::ConflictHandling;
@@ -126,6 +127,9 @@ where
     /// The database's AI-chat gate (ADR-085). The push writer is built with it, so
     /// every request the live push sends passes the chat policy first.
     pub chat_gate: ChatGate,
+    /// The database's built-in item gate: a live push of one of core's built-in
+    /// items (or an edge to one) is dropped before it is sent (ADR-037).
+    pub built_in_gate: BuiltInGate,
 }
 
 /// Orchestrator handle. Construct via [`SupabaseSyncService::new`], drive with
@@ -190,6 +194,7 @@ where
             conflicts,
             rls_rejection,
             chat_gate,
+            built_in_gate,
         } = config;
 
         info!(schema = %realtime.schema, "supabase sync service: starting");
@@ -237,6 +242,7 @@ where
             sync_state,
             conflicts,
             rls_rejection,
+            built_in_gate,
         });
 
         // In-service JWT-refresh loop: only for the internal bus, and only when a
@@ -383,6 +389,7 @@ mod tests {
             conflicts: None,
             rls_rejection: None,
             chat_gate: ChatGate::by_type_only(),
+            built_in_gate: BuiltInGate::default(),
         })
     }
 
@@ -422,6 +429,7 @@ mod tests {
             conflicts: None,
             rls_rejection: None,
             chat_gate: ChatGate::by_type_only(),
+            built_in_gate: BuiltInGate::default(),
         });
         let mut status = svc.subscribe_status();
         let handle = tokio::spawn(svc.run());
