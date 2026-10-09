@@ -14,6 +14,7 @@ const M = { id: "00000000-0000-4000-8000-0000000000b1", email: "m@example.test" 
 const DEFAULT_COLLECTION = "c0000000-0000-0000-0000-000000000001";
 const cloudNode = async (id: string) => (await q(`select id, content, version, is_deleted from ${SCHEMA}.nodes where id = $1`, [id]))[0];
 const post = (path: string, body: object) => fetch(`${env("SUPA_URL")}/__e2e/${path}`, { method: "POST", body: JSON.stringify(body) });
+const ttl = (seconds: number) => post("ttl", { seconds }); // access-token lifetime for tokens issued from now on
 const partition = (dev: string, on: boolean) => post("partition", { dev, on });
 const delay = (dev: string, ms: number) => post("delay", { dev, ms });
 const content = async (d: Daemon, id: string) => (await d.client.call("node", "GetNode", { nodeId: id }).catch(() => null))?.nodeData?.content;
@@ -397,14 +398,17 @@ await step("13b", "M creates an AI chat right after the removal (it can never sy
   return `${mAiChat.slice(0, 8)} is local and unsynced`;
 });
 
-await step("14", "M's daemon applies the removed state: wipes workspace data, keeps the local AI chat (detected within 5 minutes or on a rejected write)", "sync", async () => {
+await step("14", "M's daemon applies the removed state: wipes workspace data, keeps the local AI chat (detected on the first rejected write, well before the 5-minute timer)", "sync", async () => {
   await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M writes after removal" }).catch(() => {});
+  const t0 = Date.now();
   const wiped = await until("M wipe", async () => dM.client.call("node", "GetNode", { nodeId: oNode }).then(() => null, (e: any) => (e.grpc?.code === 5 ? true : null)), 7 * 60000, 3000).catch(() => false);
+  const secs = Math.round((Date.now() - t0) / 1000);
+  if (wiped && secs > 150) throw new Error(`the wipe took ${secs}s after M's rejected write: that is the 5-minute timer, not the rejected-write detection`);
   if (!wiped) throw new Blocked(`M still holds the workspace node 7 minutes after removal; last status ${dM.lastState()} "${dM.statuses.at(-1)?.detail}"`, "sync (removal wipe)");
   const chat = await dM.client.call("node", "GetNode", { nodeId: mAiChat }).then(() => true, () => false);
   if (!chat) throw new Error("the local AI chat was wiped");
   const sts = [...new Set(dM.statuses.map((x) => `${x.state}${x.detail ? ":" + x.detail : ""}`))].slice(-3);
-  return `workspace node gone, local AI chat kept; M statuses: ${JSON.stringify(sts)}`;
+  return `workspace node gone ${secs}s after M's first rejected write, local AI chat kept; M statuses: ${JSON.stringify(sts)}`;
 });
 
 await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, clean rebind, no data resurrection", "sync", async () => {
@@ -414,6 +418,7 @@ await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, cle
   // "Sign out and unbind" lifts the sticky removed state (daemon contract), then M signs in again.
   await dM.client.call("sync", "SignOut");
   await dM.client.call("sync", "BindTenant", { tenantSchema: "" }).catch(() => {});
+  await ttl(240); // M's new session refreshes about every 2 minutes (the daemon wakes 2 minutes before expiry; it refuses lifetimes of 180 s or less): step 14c relies on it
   const bound = await bindAs(dM, M, "M (readmitted)");
   const row = (await q(`select role, status from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0];
   const idents = (await q(`select count(*)::int n from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0].n;
@@ -429,6 +434,35 @@ await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, cle
   return `AddPerson=${a.outcome}; identity ${row0?.status} -> ${row.status} (1 row); ${bound}; M's local copy of its own earlier note was wiped=${wipedNote}; cloud nodes ${cloudCountBeforeRemoval} -> ${cnt.n}, tombstones ${tomb.n} (unchanged), local AI chat kept (reached the cloud after readmission: ${!!chatCloud})`;
 });
 
+
+await step("14c", "removal is also detected on the token-refresh path: with no write from M, a member removed while connected is wiped within about a refresh cycle (access tokens last 240 s here), long before the 5-minute reconcile", "sync", async () => {
+  if (!(await content(dM, oNode))) throw new Blocked("M did not catch up after readmission (step 14b)", "sync");
+  dM.markNow(); // only statuses after the removal count
+  const t0 = Date.now();
+  const r = await dO.client.call("sync", "RemovePerson", { email: M.email });
+  if (r.outcome !== "removed") throw new Error(`RemovePerson answered ${JSON.stringify(r)}`);
+  const wiped = await until("M wipe on the refresh path", async () => dM.client.call("node", "GetNode", { nodeId: oNode }).then(() => null, (e: any) => (e.grpc?.code === 5 ? true : null)), 4 * 60000, 2000).catch(() => false);
+  const secs = Math.round((Date.now() - t0) / 1000);
+  if (!wiped) throw new Error(`M still holds the workspace node ${secs}s after its removal (last status ${dM.lastState()} "${dM.statuses.at(-1)?.detail}")`);
+  if (secs > 150) throw new Error(`the wipe took ${secs}s: that is more likely the 5-minute reconcile than the refresh path (about 2 minutes)`);
+  if (!(await dM.client.call("node", "GetNode", { nodeId: mAiChat }).then(() => true, () => false))) throw new Error("the local AI chat was wiped");
+  const evicted = dM.statuses.slice(dM.mark).some((x) => x.state === "EVICTED");
+  if (!evicted) throw new Error("no EVICTED status was reported");
+  return `wiped ${secs}s after the removal with no write from M; local AI chat kept; EVICTED reported`;
+});
+
+await step("14d", "M is re-added and signs in again (token lifetime back to the default): readmitted, catches up", "sync", async () => {
+  await ttl(3600);
+  const a = await dO.client.call("sync", "AddPerson", { email: M.email, role: "member" });
+  await dM.client.call("sync", "SignOut");
+  await dM.client.call("sync", "BindTenant", { tenantSchema: "" }).catch(() => {});
+  const bound = await bindAs(dM, M, "M (readmitted again)");
+  await until("M catches up", async () => (await content(dM, oNode)) != null, 120000, 2000);
+  const row = (await q(`select role, status from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0];
+  if (row?.status !== "active") throw new Error(`cloud identity ${JSON.stringify(row)}`);
+  return `AddPerson=${a.outcome}; ${bound}; M holds the workspace node again`;
+});
+
 // Can O's identity write in the workspace right now, as the database sees it (RLS helper under the authenticated role)?
 const dbCanWrite = async () => (await pg.begin(async (tx) => {
   await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: O.id, role: "authenticated" })}, true)`;
@@ -436,6 +470,7 @@ const dbCanWrite = async () => (await pg.begin(async (tx) => {
   return await tx.unsafe(`select ${SCHEMA}.user_can_write_node('${DEFAULT_COLLECTION}', '${O.id}'::uuid) as ok`);
 }))[0].ok as boolean;
 let suspendedNode = "";
+const suspendedAt = Date.now(); dO.markNow(); // statuses from here on: the daemon may report the suspension as soon as its first write is refused
 await step("15a", "operator suspends the workspace (role nodespace_operator): the database refuses active members' writes", "cloud", async () => {
   const before = await dbCanWrite();
   await asRole("nodespace_operator", `select ${SCHEMA}.suspend_tenant()`);
@@ -450,8 +485,7 @@ await step("15a", "operator suspends the workspace (role nodespace_operator): th
   return `workspace_state=${st.status}; write gate before=${before} during=${during}; O's write stayed local; operator role cannot read tables`;
 });
 
-const suspendedAt = Date.now(); dO.markNow();
-await step("15b", "daemon reports the suspended state and stops pushing (detected within 5 minutes)", "sync", async () => {
+await step("15b", "daemon reports the suspended state and stops pushing (on the first refused write, or within 5 minutes)", "sync", async () => {
   const seen = await until("suspended state", async () => (dO.statuses.slice(dO.mark).find((x) => x.state === "SUBSCRIPTION_EXPIRED" || /suspend/i.test(x.detail ?? "")) ?? null), 7 * 60000, 3000).catch(() => null);
   if (seen) return `state=${seen.state} "${seen.detail}" after ${Math.round((Date.now() - suspendedAt) / 1000)}s`;
   throw new Blocked(`the cloud refuses the writes but, 7 minutes later, the daemon still reports "${dO.lastState()}"`, "sync (suspension)");
@@ -470,7 +504,7 @@ await step("16b", "sync resumes by itself (suspended-state poll, every 5 minutes
   await until("fresh write", async () => cloudNode(fresh.nodeId), 30000);
   return `held write landed ${Math.round((Date.now() - reactivatedAt) / 1000)}s after reactivation; a fresh write lands too`;
 });
-await step("17", "after the whole run the cloud holds no built-in (seeded) row, and the only chat-family rows are the ones M uploaded with chat sync on, each M's own and in M's private collection", "cloud", async () => {
+await step("17", "after the chat steps the cloud holds no built-in (seeded) row, and the only chat-family rows are the ones M uploaded with chat sync on, each M's own and in M's private collection", "cloud", async () => {
   const fam = await q(`select id, node_type, created_by::text, is_deleted from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%'`);
   const seeded = await q(`select id, node_type from ${SCHEMA}.nodes where properties::text like '%\\_seed%'`);
   const unexpected = fam.filter((r: any) => !uploadedChats.includes(r.id) && r.id !== cloudOnlyChat);
@@ -481,6 +515,91 @@ await step("17", "after the whole run the cloud holds no built-in (seeded) row, 
   if (unexpected.length || foreign.length || seeded.length || unfiled.length || privateOk !== uploadedChats.length) throw new Error(`unexpected chat rows=${JSON.stringify(unexpected)} not M's=${JSON.stringify(foreign)} seeded=${JSON.stringify(seeded)} uploaded but absent=${JSON.stringify(unfiled)} filed privately ${privateOk}/${uploadedChats.length}`);
   const [n] = await q(`select count(*)::int n from ${SCHEMA}.nodes`);
   return `${fam.length} chat-family rows, all M's (${uploadedChats.length} uploaded with chat sync on, filed in the private collection, plus the one the laptop made), 0 seeded rows among ${n.n} cloud nodes`;
+});
+
+// ---- cloud: ownership transfer (operator-run) and GDPR erasure (service-run) ----
+const personOf = async (uid: string) => (await q(`select person_node_id from ${SCHEMA}.auth_identities where supabase_uid = $1`, [uid]))[0]?.person_node_id as string;
+const asUser = (uid: string, sql: string) => pg.begin(async (tx: any) => {
+  await tx.unsafe("set local role authenticated");
+  await tx.unsafe(`select set_config('request.jwt.claims', '${JSON.stringify({ sub: uid, role: "authenticated" })}', true)`);
+  return await tx.unsafe(sql);
+});
+const refused = async (fn: () => Promise<unknown>) => { try { await fn(); return ""; } catch (e: any) { return String(e?.message ?? e); } };
+const owners = async () => (await q(`select supabase_uid::text uid, role from ${SCHEMA}.auth_identities where role = 'owner'`)).map((r: any) => r.uid);
+
+await step("18", "cloud transfer_ownership refuses everyone but the operator, and the operator only for a tenant admin: a user session (even the owner's), an operator session carrying a user JWT, a plain member, the current owner and an unknown person all fail and the owner stays", "cloud", async () => {
+  const mp = await personOf(M.id), op = await personOf(O.id);
+  const tr = (p: string) => `select ${SCHEMA}.transfer_ownership('${p}')`; // person node ids from the database
+  const byUser = await refused(() => asUser(O.id, tr(mp)));
+  const byMember = await refused(() => asUser(M.id, tr(mp)));
+  const withJwt = await refused(() => asRole("nodespace_operator", `select set_config('request.jwt.claims', '${JSON.stringify({ sub: O.id, role: "authenticated" })}', true); ${tr(mp)}`));
+  const notAdmin = await refused(() => asRole("nodespace_operator", tr(mp)));
+  const alreadyOwner = await refused(() => asRole("nodespace_operator", tr(op)));
+  const unknown = await refused(() => asRole("nodespace_operator", tr("00000000-0000-4000-8000-00000000dead")));
+  const cases = { byUser, byMember, withJwt, notAdmin, alreadyOwner, unknown } as Record<string, string>;
+  const want: Record<string, RegExp> = { byUser: /permission denied/i, byMember: /permission denied/i, withJwt: /operator action/i, notAdmin: /must be a tenant admin/i, alreadyOwner: /already the owner/i, unknown: /no tenant identity/i };
+  for (const k of Object.keys(want)) if (!want[k].test(cases[k])) throw new Error(`${k}: expected ${want[k]}, got "${cases[k].slice(0, 160)}"`);
+  const own = await owners();
+  if (own.length !== 1 || own[0] !== O.id) throw new Error(`the owner changed: ${JSON.stringify(own)}`);
+  return `all six refused as expected (${Object.entries(cases).map(([k, v]) => `${k}: ${v.slice(0, 50)}`).join("; ")}); owner is still O`;
+});
+
+await step("18b", "transfer_ownership, operator-run, to a tenant admin the owner promoted: M becomes the single owner, O a tenant admin who can no longer change roles of the owner", "cloud", async () => {
+  const mp = await personOf(M.id);
+  await dO.client.call("sync", "SetPersonRole", { personId: mp, role: "tenant_admin" });
+  const promoted = (await q(`select role from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0]?.role;
+  if (promoted !== "tenant_admin") throw new Error(`M is ${promoted} after SetPersonRole`);
+  await asRole("nodespace_operator", `select ${SCHEMA}.transfer_ownership('${mp}')`); // person node id from the database
+  const roles = await q(`select supabase_uid::text uid, role, status from ${SCHEMA}.auth_identities where supabase_uid in ($1, $2) order by role`, [O.id, M.id]);
+  const byUid = Object.fromEntries(roles.map((r: any) => [r.uid, r]));
+  const own = await owners();
+  if (byUid[M.id]?.role !== "owner" || byUid[O.id]?.role !== "tenant_admin" || own.length !== 1) throw new Error(`roles after transfer: ${JSON.stringify(roles)} owners=${JSON.stringify(own)}`);
+  const demote = await dO.client.call("sync", "SetPersonRole", { personId: mp, role: "member" }).then(() => "", (e: any) => String(e.message));
+  if (!/only the workspace owner may change a role/i.test(demote)) throw new Error(`the former owner's role change on the new owner was not refused for the right reason: "${demote}"`);
+  if ((await q(`select role from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0]?.role !== "owner") throw new Error("M is no longer the owner");
+  const people = await dM.client.call("sync", "ListPeople");
+  const seen = Object.fromEntries(people.people.map((x: any) => [x.email, x.role]));
+  return `owner is now M, O is tenant_admin, one owner; O's SetPersonRole on M refused ("${demote.slice(0, 90)}"); M's ListPeople=${JSON.stringify(seen)}`;
+});
+
+const P = { id: "00000000-0000-4000-8000-0000000000c1", email: "p@example.test" };
+await step("19", "gdpr_erase_person (service-run) on a bound person who authored content: the authored nodes and the person node leave id-only tombstones, nothing of the person is left, and BOTH devices apply them", "cloud+sync", async () => {
+  // P: a third member, added in the app, who "signed in" on a device we do not run (the database rows bind_identity would write), and wrote notes
+  const added = await dM.client.call("sync", "AddPerson", { email: P.email, role: "member" }); // M is the owner now
+  if (added.outcome !== "added") throw new Error(`AddPerson answered ${JSON.stringify(added)}`);
+  const [ent] = await q(`select person_node_id from ${SCHEMA}.allowed_emails where email = $1`, [P.email]);
+  const pp = ent.person_node_id as string;
+  await pg.begin(async (tx: any) => {
+    await tx.unsafe(`insert into auth.users(id,email,email_confirmed_at) values ($1,$2,now()) on conflict (id) do nothing`, [P.id, P.email]);
+    await tx.unsafe(`insert into ${SCHEMA}.auth_identities (person_node_id, supabase_uid, status, role) values ($1, $2::uuid, 'active', 'member')`, [pp, P.id]);
+    await tx.unsafe(`update ${SCHEMA}.allowed_emails set claimed_by = $2::uuid where email = $1`, [P.email, P.id]);
+  });
+  const authored: string[] = [];
+  for (const text of ["P's note one", "P's note two"]) {
+    const id = crypto.randomUUID(); authored.push(id);
+    await pg.begin(async (tx: any) => {
+      await tx.unsafe(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'text', $2, '{}'::jsonb, 1, $3::uuid)`, [id, text, P.id]);
+      await tx.unsafe(`insert into ${SCHEMA}.relationships (id, in_node, out_node, relationship_type) values ($1::uuid, $2, $3, 'member_of')`, [crypto.randomUUID(), DEFAULT_COLLECTION, id]);
+    });
+  }
+  for (const d of [dO, dM]) for (const id of authored) await until(`${d.name} receives P's note`, async () => (await content(d, id)) != null, 90000, 1000);
+  const control = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M's own note, must survive the erasure of P" });
+  await until("control in the cloud", async () => cloudNode(control.nodeId), 25000);
+  const erased = [...authored, pp];
+  const versions = Object.fromEntries((await q(`select id, version from ${SCHEMA}.nodes where id in (${idsIn(erased)})`)).map((r: any) => [r.id, r.version]));
+  const byUser = await refused(() => asUser(M.id, `select ${SCHEMA}.gdpr_erase_person('${pp}')`)); // person node id from the database
+  if (!/permission denied|erasure runs only/i.test(byUser)) throw new Error(`a workspace user could run the erasure: "${byUser}"`);
+  await q(`select ${SCHEMA}.gdpr_erase_person($1)`, [pp]);
+  const rows = await q(`select id, content, properties::text props, created_by::text cb, is_deleted, version from ${SCHEMA}.nodes where id in (${idsIn(erased)})`);
+  const live = rows.filter((r: any) => !r.is_deleted), notBare = rows.filter((r: any) => r.is_deleted && (r.content !== "" || r.props !== "{}" || r.cb !== null));
+  const notBumped = rows.filter((r: any) => !(r.version > versions[r.id]));
+  const [left] = await q(`select (select count(*)::int from ${SCHEMA}.nodes where created_by = $1) a, (select count(*)::int from ${SCHEMA}.auth_identities where supabase_uid = $1) b, (select count(*)::int from ${SCHEMA}.allowed_emails where person_node_id = $2 or claimed_by = $1) c, (select count(*)::int from ${SCHEMA}.relationships where in_node in (${idsIn(erased)}) or out_node in (${idsIn(erased)})) d`, [P.id, pp]);
+  if (rows.length !== erased.length || live.length || notBare.length || notBumped.length) throw new Error(`tombstones: ${rows.length}/${erased.length} rows, live=${live.length}, not id-only=${JSON.stringify(notBare.slice(0, 2))}, version not bumped=${notBumped.length}`);
+  if (left.a || left.b || left.c || left.d) throw new Error(`left behind: nodes by P=${left.a}, identity=${left.b}, allowed_emails=${left.c}, edges=${left.d}`);
+  const gone = (d: Daemon, id: string) => d.client.call("node", "GetNode", { nodeId: id }).then(() => false, (e: any) => e.grpc?.code === 5);
+  for (const d of [dO, dM]) await until(`${d.name} applies the tombstones`, async () => { for (const id of [...authored, pp]) if (!(await gone(d, id))) return false; return true; }, 120000, 2000);
+  if ((await content(dM, control.nodeId)) !== "M's own note, must survive the erasure of P") throw new Error("M's own note is gone");
+  return `P's ${authored.length} notes and person node erased: each left an id-only tombstone with a higher version (no content, properties or creator); no identity, allowed_emails entry or edge left; a workspace user cannot run it; both devices (O and M) removed the notes locally and M kept its own note`;
 });
 }
 
