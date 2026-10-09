@@ -22,7 +22,9 @@
 //!   walking the `has_child` ancestry of the node it was handed.
 //!
 //! A live push that cannot read the local store withholds (fail closed): the push
-//! sweep delivers the node later if it turns out to be the person's own.
+//! sweep delivers an upsert later if it turns out to be the person's own. A delete
+//! withheld that way is not queued (the node is gone locally, so nothing rediscovers
+//! it); that needs a store read error at that very instant.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -126,6 +128,12 @@ impl BuiltInGate {
         }
     }
 
+    fn forget(&self, id: &str) {
+        if let Ok(mut known) = self.known.lock() {
+            known.remove(id);
+        }
+    }
+
     fn knows(&self, id: &str) -> bool {
         self.known.lock().map(|k| k.contains(id)).unwrap_or(true)
     }
@@ -146,8 +154,15 @@ impl BuiltInGate {
         let Some(local) = &self.local else {
             return Verdict::Clear;
         };
+        // A remembered id is authoritative only once the node is gone (the delete of a
+        // built-in node already removed locally). While it still exists it is
+        // reclassified, so a node moved out from under a built-in root is released.
         if self.knows(id) {
-            return Verdict::BuiltIn;
+            match local.node(id).await {
+                Ok(None) => return Verdict::BuiltIn,
+                Err(()) => return Verdict::Unknown,
+                Ok(Some(_)) => self.forget(id),
+            }
         }
         match local.node(id).await {
             Ok(Some(node)) if is_built_in_root(&node) => {
@@ -164,7 +179,7 @@ impl BuiltInGate {
             match local.parent(&current).await {
                 Ok(None) => return Verdict::Clear,
                 Ok(Some(parent)) => {
-                    if self.knows(&parent.id) || is_built_in_root(&parent) {
+                    if is_built_in_root(&parent) {
                         self.remember(id);
                         self.remember(&parent.id);
                         return Verdict::BuiltIn;
@@ -292,6 +307,27 @@ mod tests {
                 .withholds_node("ffffffff-0000-0000-0000-000000000000")
                 .await
         );
+    }
+
+    /// A node moved out from under a built-in root is the person's own again: its
+    /// events (a delete included) go out.
+    #[tokio::test]
+    async fn a_node_moved_out_of_a_built_in_subtree_is_released() {
+        let (_dir, ns) = local_store().await;
+        let root = put(&ns, "text", "seeded item", None, seed()).await;
+        let child = put(&ns, "text", "filed under it", Some(&root), json!({})).await;
+        let gate = BuiltInGate::new(ns.clone());
+        assert!(gate.withholds_node(&child).await);
+        let node = ns.get_node(&child).await.unwrap().unwrap();
+        ns.move_node(
+            &child,
+            node.version,
+            None,
+            nodespace_core::services::InsertPosition::End,
+        )
+        .await
+        .expect("move to the top level");
+        assert!(!gate.withholds_node(&child).await);
     }
 
     #[tokio::test]
