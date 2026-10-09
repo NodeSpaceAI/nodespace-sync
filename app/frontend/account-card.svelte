@@ -293,7 +293,7 @@
                   </span>
                 </span>
                 {#if action === 'switch'}
-                  <Button variant="outline" size="sm" disabled={busy} onclick={() => switchTo(other.database_id)}>Switch</Button>
+                  <Button variant="outline" size="sm" disabled={busy || attempting} onclick={() => switchTo(other.database_id)}>Switch</Button>
                 {:else if action === 'sign-in'}
                   <Button variant="outline" size="sm" disabled={busy || attempting} onclick={startSignIn}>Sign in</Button>
                 {/if}

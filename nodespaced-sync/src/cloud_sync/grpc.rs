@@ -1322,7 +1322,8 @@ impl SigninTask {
         {
             if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
                 while let Ok(Some(entry)) = entries.next_entry().await {
-                    if entry.file_name().to_string_lossy().starts_with(stem) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name == stem || name.starts_with(&format!("{stem}.")) {
                         files.push(entry.path());
                     }
                 }
@@ -1347,9 +1348,9 @@ impl SigninTask {
     /// Bind the workspace the token response names, keep the session and ask for
     /// the first-sync confirmation. Returns the bound workspace.
     ///
-    /// - A database already bound to a DIFFERENT workspace is refused before any
-    ///   token or keychain write: the daemon binds the named workspace and no other,
-    ///   and never rebinds a database behind the person's back.
+    /// - The database is chosen first (`signin_target`): the sign-in's own when it is
+    ///   unbound or bound to the workspace, the one that already carries the workspace,
+    ///   or a new empty one. The daemon never rebinds a database behind the person's back.
     /// - The bind itself (`bind.rs`): discovery with the person's own session, the
     ///   local bind (no landing collection), then `bind_identity`. A failing
     ///   outcome unbinds again, stores nothing and shows its exact text.
@@ -1497,6 +1498,17 @@ impl SigninTask {
                 self.discard_created(created.take()).await;
                 if outgoing.is_none() {
                     self.stop_session_after_failed_bind().await;
+                } else {
+                    // The first workspace keeps syncing: the failure is reported on its
+                    // signed-in session, not as a signed-out sign-in.
+                    let _ = self.status_tx.send(SyncStatusEvent {
+                        state: PbState::Error as i32,
+                        detail: msg.clone(),
+                        reason: reason as i32,
+                        user_email: self.handles.user_email_tx.borrow().clone(),
+                        ..Default::default()
+                    });
+                    return Err(anyhow!(msg));
                 }
                 return Err(refuse(&self.status_tx, msg, reason));
             }
@@ -5379,6 +5391,8 @@ mod tests {
         // Back to the first workspace, from the second one's database.
         browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         assert_eq!(database_count(&svc).await, 2, "nothing was created");
+        // The boot database's bind record lives in the service's own shared sync state.
+        assert!(svc.sync_state.lock().await.bound_person_id().is_some());
         assert_eq!(
             active_database(&svc).await.as_deref(),
             Some(svc.default_db_id.as_str())
@@ -5424,6 +5438,8 @@ mod tests {
     ) {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let (svc, dir, pg) = svc_for_worker(&worker, "").await;
+        // A watcher of the signed-in email, as the app's status stream is in production.
+        let _email_rx = svc.user_email_tx.subscribe();
         browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let before = svc.token_store.current().await.unwrap().access_token;
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
@@ -5480,6 +5496,10 @@ mod tests {
             &svc.config.user_id
         )
         .is_none());
+        // The failure is shown on the still-signed-in first session.
+        let shown = svc.status_rx.borrow().clone();
+        assert_eq!(shown.state, PbState::Error as i32);
+        assert!(!shown.user_email.is_empty(), "{shown:?}");
         svc.deactivate_locked().await;
     }
 

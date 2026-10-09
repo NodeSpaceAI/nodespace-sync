@@ -146,6 +146,9 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
       return { kind: 'signed-in', email, health: 'connected', detail };
     case 'ERROR': {
       const outcome = bindFailureOf(status);
+      // A failure reported with a session (a second workspace that could not be bound while the
+      // first keeps syncing) is a problem of that session, not a signed-out sign-in.
+      if (email && outcome) return { kind: 'signed-in', email, health: 'problem', detail };
       if (outcome) return { kind: 'bind-failed', outcome, message: detail || BIND_FAILURES[outcome] };
       if (status.reason_name === 'SIGN_IN_FAILED') return { kind: 'sign-in-failed', message: SIGN_IN_FAILED_FALLBACK };
       // Any other error while nobody is signed in is a sign-in that could not finish (the

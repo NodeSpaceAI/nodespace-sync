@@ -300,3 +300,11 @@ describe('moving between workspaces', () => {
     expect(workspaceAction(ws('c', { status: 'suspended' }))).toBe('none');
   });
 });
+
+describe('a bind failure that arrives with a session', () => {
+  it('is a problem of the signed-in session, not a signed-out sign-in', () => {
+    const view = viewOfStatus(status('ERROR', { user_email: 'me@example.com', detail: BIND_FAILURES.refused }));
+    expect(view).toEqual({ kind: 'signed-in', email: 'me@example.com', health: 'problem', detail: BIND_FAILURES.refused });
+    expect(viewOfStatus(status('ERROR', { detail: BIND_FAILURES.refused })).kind).toBe('bind-failed');
+  });
+});
