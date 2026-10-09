@@ -5705,6 +5705,14 @@ mod tests {
         // The wake must land inside the proactive window or `refresh_if_due`
         // would skip the refresh and the loop would spin on the floor.
         assert!(WAKE_BEFORE_EXPIRY < margin);
+        // A token expiring exactly at the wake lead is due under the daemon's threshold.
+        let now = Utc::now();
+        let entry = TokenEntry {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            expires_at: now + WAKE_BEFORE_EXPIRY,
+        };
+        assert!(entry.is_due_for_refresh(crate::auth::refresh::proactive_threshold(), now));
         // And the rig's 240 s tokens must outlive the margin.
         assert!(ChronoDuration::seconds(240) > margin);
     }
@@ -5724,7 +5732,7 @@ mod tests {
             in_session_refresh_delay(ts("2026-06-16T09:00:00+00:00"), now),
             IN_SESSION_MIN_SLEEP
         );
-        // Token expiring inside the 2-min wake margin ⇒ floored too.
+        // Token expiring inside the wake lead ⇒ floored too.
         assert_eq!(
             in_session_refresh_delay(ts("2026-06-16T10:01:00+00:00"), now),
             IN_SESSION_MIN_SLEEP

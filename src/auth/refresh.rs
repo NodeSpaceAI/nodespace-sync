@@ -97,8 +97,8 @@ pub async fn run_refresh_loop(
 ///
 /// **The pre-emptive [`next_refresh_delay`] sleep happens once per cycle, BEFORE
 /// the refresh.** A *failed* refresh retries on the backoff alone (an inner loop)
-/// — it must NOT re-wait the full pre-emptive margin, or the retry lands a whole
-/// margin-less lifetime later, well past the token's expiry, defeating the before-expiry design.
+/// — it must NOT re-wait the full pre-emptive margin, or the retry lands a full
+/// lifetime later, well past the token's expiry, defeating the before-expiry design.
 async fn refresh_loop<F, Fut>(
     mut do_refresh: F,
     mut session: SupabaseSession,
