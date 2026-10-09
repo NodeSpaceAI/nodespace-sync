@@ -225,23 +225,58 @@ const PRODUCTION_WORKER_HOST: &str = "sync.nodespace.ai";
 /// an explicit non-production ref for that reason.
 #[cfg(debug_assertions)]
 pub fn refuse_production_target(supabase_url: &str, worker_host: &str) -> anyhow::Result<()> {
-    if supabase_url
-        .to_ascii_lowercase()
-        .contains(PRODUCTION_SUPABASE_REF)
-    {
-        anyhow::bail!(
+    let url_refused = || {
+        anyhow::anyhow!(
             "NODESPACED_SYNC_ACCESS_TOKEN is refused: NODESPACED_SYNC_SUPABASE_URL names the production project"
-        );
-    }
-    let host = worker_host.trim().to_ascii_lowercase();
-    let host = host.split("://").last().unwrap_or("");
-    let host = host.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
-    if host == PRODUCTION_WORKER_HOST || host.ends_with(&format!(".{PRODUCTION_WORKER_HOST}")) {
-        anyhow::bail!(
+        )
+    };
+    let host_refused = || {
+        anyhow::anyhow!(
             "NODESPACED_SYNC_ACCESS_TOKEN is refused: NODESPACED_SYNC_HOST is the production host"
-        );
+        )
+    };
+    // The raw text first, then the host as the HTTP client will resolve it (the `url`
+    // crate percent-decodes and IDNA-maps it, so `%76orydx...` or fullwidth letters fold
+    // to the ASCII ref). Text that does not parse as a URL is refused: fail closed.
+    let supabase_url = supabase_url.trim();
+    if !supabase_url.is_empty() {
+        if supabase_url
+            .to_ascii_lowercase()
+            .contains(PRODUCTION_SUPABASE_REF)
+        {
+            return Err(url_refused());
+        }
+        let parsed = url::Url::parse(supabase_url).map_err(|_| {
+            anyhow::anyhow!(
+                "NODESPACED_SYNC_ACCESS_TOKEN is refused: NODESPACED_SYNC_SUPABASE_URL does not parse"
+            )
+        })?;
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        if host.contains(PRODUCTION_SUPABASE_REF) {
+            return Err(url_refused());
+        }
+    }
+    let worker_host = worker_host.trim();
+    if !worker_host.is_empty() {
+        let as_url = if worker_host.contains("://") {
+            worker_host.to_string()
+        } else {
+            format!("https://{worker_host}")
+        };
+        let parsed = url::Url::parse(&as_url).map_err(|_| {
+            anyhow::anyhow!(
+                "NODESPACED_SYNC_ACCESS_TOKEN is refused: NODESPACED_SYNC_HOST does not parse"
+            )
+        })?;
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .trim_end_matches('.')
+            .to_string();
+        if host == PRODUCTION_WORKER_HOST || host.ends_with(&format!(".{PRODUCTION_WORKER_HOST}")) {
+            return Err(host_refused());
+        }
     }
     Ok(())
 }
@@ -1439,12 +1474,25 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     fn with_token(url: &str, host: &str) -> SyncConfig {
         let mut c = cfg_with(url, "k", host);
         c.access_token = "eyJ.secret.token".into();
         c
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn an_unparseable_target_is_refused_when_a_token_is_set() {
+        assert!(with_token("https://exa mple.supabase.co", "")
+            .dev_token_refusal()
+            .is_some());
+        assert!(with_token("https://abcdef.supabase.co", "ho st")
+            .dev_token_refusal()
+            .is_some());
+    }
+
+    #[cfg(debug_assertions)]
     #[test]
     fn the_dev_token_is_refused_for_the_production_project_in_every_url_form() {
         for url in [
@@ -1453,12 +1501,15 @@ mod tests {
             "https://db.vorydxpabgkmikbhwdse.supabase.co:443",
             "https://user@vorydxpabgkmikbhwdse.supabase.co",
             "http://vorydxpabgkmikbhwdse.supabase.co",
+            "https://%76orydxpabgkmikbhwdse.supabase.co",
+            "https://\u{ff56}orydxpabgkmikbhwdse.supabase.co",
         ] {
             let c = with_token(url, "");
             assert!(c.dev_token_refusal().is_some(), "{url} must be refused");
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn the_dev_token_is_refused_for_the_production_host_in_every_form() {
         for host in [
@@ -1470,12 +1521,16 @@ mod tests {
             "https://sync.nodespace.ai/path",
             "u@sync.nodespace.ai",
             "x.sync.nodespace.ai",
+            "%73ync.nodespace.ai",
+            "\u{ff53}ync.nodespace.ai",
+            "sync.nodespace.ai%2e",
         ] {
             let c = with_token("https://abcdef.supabase.co", host);
             assert!(c.dev_token_refusal().is_some(), "{host} must be refused");
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn the_dev_token_is_allowed_for_a_non_production_target_or_when_unset() {
         for (url, host) in [
@@ -1502,6 +1557,7 @@ mod tests {
         assert!(c.dev_token_refusal().is_none());
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn the_debug_output_of_the_config_never_shows_the_token() {
         let c = with_token("https://abcdef.supabase.co", "");
