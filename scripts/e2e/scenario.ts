@@ -24,6 +24,8 @@ const journalRecords = (d: Daemon) => {
 const page = (b: { status: number; text: string }) => `${b.status} ${b.text.replace(/<style[\s\S]*?<\/style>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200)}`;
 const dO = new Daemon("o", syncRepo, bin), dM = new Daemon("m", syncRepo, bin);
 let oNode = "", mAiChat = "", mHasNode = false;
+let m10c: string[] = [];          // the chat, message and note M made while "Sync AI chats" was off (step 10c)
+let uploadedChats: string[] = []; // every chat-family row M's daemon is expected to have uploaded (steps 10g to 10j)
 
 async function main() {
 await step("0", "rig is up (Postgres, PostgREST, fake Supabase, Worker)", "rig", async () => {
@@ -188,6 +190,7 @@ await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an A
   await until("control note in the cloud", async () => cloudNode(control.nodeId), 25000);
   await sleep(8000); // longer than a push round trip: a stalled push would not prove the policy
   const ids = [chat.nodeId, msg.nodeId, under.nodeId];
+  m10c = ids;
   const idList = ids.map((i) => `'${i}'`).join(","); // uuids from the daemon
   const rows = await q(`select id, node_type from ${SCHEMA}.nodes where id in (${idList})`);
   const edges = await q(`select in_node, out_node from ${SCHEMA}.relationships where in_node in (${idList}) or out_node in (${idList})`);
@@ -218,6 +221,128 @@ await step("10e", "chat family beyond the first chat: an ai-chat-pty chat with a
   const fam = await q(`select id, node_type from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%'`);
   if (rows.length || edges.length || fam.length) throw new Error(`chat data reached the cloud: nodes/tombstones=${JSON.stringify(rows)} edges=${JSON.stringify(edges)} chat-family rows=${JSON.stringify(fam)}`);
   return `pty chat ${pty.nodeId.slice(0, 8)} + note, native chat ${nat.nodeId.slice(0, 8)} + message, and all four deletes never reached the cloud (no rows, tombstones or edges; no ai-chat* row anywhere); both control notes did`;
+});
+
+
+// ---- "Sync AI chats" (ADR-085): off by default, on with a confirmed count, off again, and fail-closed on an unreadable row ----
+const idsIn = (ids: string[]) => ids.map((i) => `'${i}'`).join(","); // uuids from the daemon
+const cloudRows = (ids: string[]) => q(`select id, node_type, created_by::text, is_deleted, version from ${SCHEMA}.nodes where id in (${idsIn(ids)})`);
+const memberOfPrivate = async (ids: string[]) => (await q(`select out_node from ${SCHEMA}.relationships r where relationship_type = 'member_of' and out_node in (${idsIn(ids)}) and ${SCHEMA}.is_private_collection_of(r.in_node, $1::uuid)`, [M.id])).map((r: any) => r.out_node);
+const chatSyncOf = (d: Daemon) => d.client.call("sync", "GetChatSync");
+const prefRow = async () => (await q(`select sync_ai_chats from ${SCHEMA}.member_sync_preferences where supabase_uid = $1`, [M.id]))[0];
+// what the database lets a given workspace user read: RLS as the authenticated role with that user's claims
+const readableBy = (uid: string, ids: string[]) => pg.begin(async (tx: any) => {
+  await tx.unsafe("set local role authenticated");
+  await tx.unsafe(`select set_config('request.jwt.claims', '${JSON.stringify({ sub: uid, role: "authenticated" })}', true)`);
+  return (await tx.unsafe(`select id from ${SCHEMA}.nodes where id in (${idsIn(ids)})`)).map((r: any) => r.id);
+});
+let privateCollection = "", cloudOnlyChat = "";
+
+await step("10f", "'Sync AI chats' is off by default for M: the private collection exists, the preference row does not say on, turning on needs the confirmed count, and the cloud's own chat (written while off) is not pulled", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const info = await until("M's setting read from the workspace", async () => { const i = await chatSyncOf(dM); return i.value === "OFF" && i.privateCollectionReady ? i : null; }, 90000, 1000);
+  const [pc] = await q(`select n.id from ${SCHEMA}.nodes n join ${SCHEMA}.auth_identities a on a.person_node_id = n.properties->'sync-collection'->>'owner_person_id' where a.supabase_uid = $1 and n.node_type = 'collection'`, [M.id]);
+  if (!pc) throw new Error("no private collection for M in the workspace");
+  privateCollection = pc.id;
+  const [ok] = await q(`select ${SCHEMA}.is_private_collection_of($1, $2::uuid) as ok`, [privateCollection, M.id]);
+  if (!ok.ok) throw new Error("the cloud does not accept M's collection as a private collection of M");
+  const pref = await prefRow();
+  if (pref && pref.sync_ai_chats) throw new Error("the preference row says on before M switched it on");
+  // a chat of M's written to the cloud by another of M's devices while this one has chat sync off: the pull must not apply it
+  cloudOnlyChat = crypto.randomUUID();
+  await pg.begin(async (tx: any) => {
+    await tx.unsafe("set local session_replication_role = replica");
+    await tx.unsafe(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'ai-chat-native', 'chat from M''s laptop', '{"agent":"e2e"}'::jsonb, 1, $2::uuid)`, [cloudOnlyChat, M.id]);
+    await tx.unsafe(`insert into ${SCHEMA}.relationships (id, in_node, out_node, relationship_type) values ($1::uuid, $2, $3, 'member_of')`, [crypto.randomUUID(), privateCollection, cloudOnlyChat]);
+  });
+  await sleep(4000);
+  if (await content(dM, cloudOnlyChat)) throw new Error("M applied a chat from the cloud while chat sync was off");
+  let refusal = "";
+  await dM.client.call("sync", "SetChatSync", { enabled: true, confirmedUploadCount: "0" }).catch((e: any) => { refusal = `${e.grpc?.code} ${e.grpc?.details}`; });
+  if (!refusal.startsWith("9 ")) throw new Error(`turning on without the confirmed count was not refused with FAILED_PRECONDITION: "${refusal}"`);
+  if ((await prefRow())?.sync_ai_chats) throw new Error("the refused call wrote the preference row");
+  const nowChats = await q(`select id from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%' and id <> $1`, [cloudOnlyChat]);
+  if (nowChats.length) throw new Error(`chat rows in the cloud while off: ${JSON.stringify(nowChats)}`);
+  return `value=${info.value}, upload count=${info.uploadCount}, private collection ${privateCollection.slice(0, 8)} accepted by is_private_collection_of; refusal "${refusal}"`;
+});
+
+await step("10g", "M turns 'Sync AI chats' on with the confirmed count: the row is written, the chat made while off (with its message and note) is uploaded into M's private collection and no other member can read it, the cloud's chat from M's laptop is fetched, a new chat is filed privately too", "sync", async () => {
+  if (!privateCollection || !m10c.length) throw new Blocked("steps 10c/10f did not run", "sync");
+  const before = await chatSyncOf(dM);
+  const on = await dM.client.call("sync", "SetChatSync", { enabled: true, confirmedUploadCount: before.uploadCount });
+  if (on.value !== "ON") throw new Error(`SetChatSync answered ${on.value}`);
+  if (!(await prefRow())?.sync_ai_chats) throw new Error("no preference row with sync_ai_chats = true");
+  await until("the old chat, its message and note in the cloud", async () => (await cloudRows(m10c)).length === 3, 120000, 1000);
+  const rows = await cloudRows(m10c);
+  if (rows.some((r: any) => r.created_by !== M.id || r.is_deleted)) throw new Error(`rows: ${JSON.stringify(rows)}`);
+  const filed = await memberOfPrivate(m10c);
+  if (filed.length !== 3) throw new Error(`only ${filed.length} of 3 rows have a member_of edge to M's private collection: ${JSON.stringify(filed)}`);
+  const others = await readableBy(O.id, m10c);
+  if (others.length) throw new Error(`the owner O can read ${JSON.stringify(others)}`);
+  // the collection row itself (its name and owner id, no chat content) is visible to the workspace: a collection's own row is outside its restriction in the cloud's access model
+  const collectionSeenByO = (await readableBy(O.id, [privateCollection])).length === 1;
+  const own = await readableBy(M.id, m10c);
+  if (own.length !== 3) throw new Error(`M reads ${own.length} of its 3 rows`);
+  await until("the cloud's chat from M's laptop on M", async () => (await content(dM, cloudOnlyChat)) === "chat from M's laptop", 90000, 1000);
+  const fresh = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "new chat made while on", properties: JSON.stringify({ agent: "e2e" }) });
+  const freshMsg = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-message", content: "a message made while on", parentId: fresh.nodeId });
+  await until("the new chat and message in the cloud", async () => (await cloudRows([fresh.nodeId, freshMsg.nodeId])).length === 2, 60000, 1000);
+  const freshFiled = await memberOfPrivate([fresh.nodeId, freshMsg.nodeId]);
+  if (freshFiled.length !== 2) throw new Error(`the new chat is not filed privately: ${JSON.stringify(freshFiled)}`);
+  const stray = (await q(`select r.in_node from ${SCHEMA}.relationships r where r.relationship_type = 'member_of' and r.out_node in (${idsIn([...m10c, fresh.nodeId, freshMsg.nodeId])}) and r.in_node <> $1`, [privateCollection]));
+  if (stray.length) throw new Error(`a chat row is also filed in another collection: ${JSON.stringify(stray)}`);
+  uploadedChats = [...m10c, fresh.nodeId, freshMsg.nodeId];
+  return `uploaded ${before.uploadCount} chat(s) on confirmation; 3 old + 2 new rows filed only in the private collection; O reads none of the chat rows; M reads its own; the laptop's chat was fetched; the collection's own row is readable by O: ${collectionSeenByO}`;
+});
+
+let offChat = "", offVersion = 0;
+await step("10h", "M turns it off: a new chat and an edit of an uploaded chat stay on the device, nothing already in the cloud is deleted", "sync", async () => {
+  if (!uploadedChats.length) throw new Blocked("step 10g did not upload", "sync");
+  const off = await dM.client.call("sync", "SetChatSync", { enabled: false, confirmedUploadCount: "0" });
+  if (off.value !== "OFF") throw new Error(`SetChatSync answered ${off.value}`);
+  if ((await prefRow())?.sync_ai_chats !== false) throw new Error("the preference row does not say off");
+  const uploaded = m10c[0];
+  offVersion = (await cloudRows([uploaded]))[0].version;
+  const c = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "chat made while off again", properties: JSON.stringify({ agent: "e2e" }) });
+  offChat = c.nodeId;
+  await dM.client.call("node", "UpdateNode", { nodeId: uploaded, content: "edited while off" });
+  const control = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "control note while chat sync is off" });
+  await until("control note in the cloud", async () => cloudNode(control.nodeId), 25000);
+  await sleep(8000);
+  if ((await cloudRows([offChat])).length) throw new Error("a chat made while off reached the cloud");
+  const after = (await cloudRows([uploaded]))[0];
+  if (after.version !== offVersion) throw new Error(`the cloud copy of an uploaded chat changed while off: v${offVersion} -> v${after.version}`);
+  const kept = await cloudRows(uploadedChats);
+  if (kept.length !== uploadedChats.length || kept.some((r: any) => r.is_deleted)) throw new Error(`rows removed or tombstoned: ${JSON.stringify(kept)}`);
+  return `off written; the new chat and the edit stayed local (cloud v${after.version} unchanged); ${kept.length} uploaded rows still live in the cloud`;
+});
+
+await step("10i", "an unreadable setting blocks chats: with the preference table unreadable M's daemon reports it as not read and sends nothing; once readable again the chat made meanwhile is uploaded", "sync", async () => {
+  if (!offChat) throw new Blocked("step 10h did not run", "sync");
+  const before = await chatSyncOf(dM);
+  const on = await dM.client.call("sync", "SetChatSync", { enabled: true, confirmedUploadCount: before.uploadCount });
+  if (on.value !== "ON") throw new Error(`SetChatSync answered ${on.value}`);
+  await until("the chat made while off uploaded on switch-on", async () => (await cloudRows([offChat])).length === 1, 120000, 1000);
+  uploadedChats.push(offChat);
+  await q(`revoke select on ${SCHEMA}.member_sync_preferences from authenticated`);
+  let blocked = "";
+  try {
+    await until("the daemon reports the setting as not read", async () => (await chatSyncOf(dM)).value === "UNREAD", 150000, 2000);
+    const c = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "chat made while the setting is unreadable", properties: JSON.stringify({ agent: "e2e" }) });
+    const control = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "control note while the setting is unreadable" });
+    await until("control note in the cloud", async () => cloudNode(control.nodeId), 25000);
+    await sleep(10000);
+    if ((await cloudRows([c.nodeId])).length) throw new Error("a chat reached the cloud while the setting was unreadable");
+    blocked = c.nodeId;
+  } finally {
+    await q(`grant select on ${SCHEMA}.member_sync_preferences to authenticated`);
+  }
+  await until("the setting read again", async () => (await chatSyncOf(dM)).value === "ON", 150000, 2000);
+  await until("the chat uploaded once the setting is readable", async () => (await cloudRows([blocked])).length === 1, 120000, 1000);
+  uploadedChats.push(blocked);
+  const off = await dM.client.call("sync", "SetChatSync", { enabled: false, confirmedUploadCount: "0" });
+  if (off.value !== "OFF") throw new Error(`SetChatSync answered ${off.value}`);
+  return `UNREAD while the table was unreadable, nothing sent; ON again after the grant, the held chat went; left OFF`;
 });
 
 const shared = async (label: string) => { // a fresh open node made by O and pulled by M, so each conflict starts settled
@@ -345,12 +470,17 @@ await step("16b", "sync resumes by itself (suspended-state poll, every 5 minutes
   await until("fresh write", async () => cloudNode(fresh.nodeId), 30000);
   return `held write landed ${Math.round((Date.now() - reactivatedAt) / 1000)}s after reactivation; a fresh write lands too`;
 });
-await step("17", "after the whole run the cloud holds no chat-family row and no built-in (seeded) row", "cloud", async () => {
-  const fam = await q(`select id, node_type from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%'`);
+await step("17", "after the whole run the cloud holds no built-in (seeded) row, and the only chat-family rows are the ones M uploaded with chat sync on, each M's own and in M's private collection", "cloud", async () => {
+  const fam = await q(`select id, node_type, created_by::text, is_deleted from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%'`);
   const seeded = await q(`select id, node_type from ${SCHEMA}.nodes where properties::text like '%\\_seed%'`);
-  if (fam.length || seeded.length) throw new Error(`chat-family=${JSON.stringify(fam)} seeded=${JSON.stringify(seeded)}`);
+  const unexpected = fam.filter((r: any) => !uploadedChats.includes(r.id) && r.id !== cloudOnlyChat);
+  const foreign = fam.filter((r: any) => r.created_by !== M.id);
+  const present = uploadedChats.length ? (await cloudRows(uploadedChats)).map((r: any) => r.id) : []; // the note under a chat is not chat-family typed
+  const unfiled = uploadedChats.filter((id) => !present.includes(id));
+  const privateOk = uploadedChats.length ? (await memberOfPrivate(uploadedChats)).length : 0;
+  if (unexpected.length || foreign.length || seeded.length || unfiled.length || privateOk !== uploadedChats.length) throw new Error(`unexpected chat rows=${JSON.stringify(unexpected)} not M's=${JSON.stringify(foreign)} seeded=${JSON.stringify(seeded)} uploaded but absent=${JSON.stringify(unfiled)} filed privately ${privateOk}/${uploadedChats.length}`);
   const [n] = await q(`select count(*)::int n from ${SCHEMA}.nodes`);
-  return `0 chat-family rows, 0 seeded rows among ${n.n} cloud nodes`;
+  return `${fam.length} chat-family rows, all M's (${uploadedChats.length} uploaded with chat sync on, filed in the private collection, plus the one the laptop made), 0 seeded rows among ${n.n} cloud nodes`;
 });
 }
 
