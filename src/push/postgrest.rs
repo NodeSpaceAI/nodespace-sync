@@ -186,11 +186,15 @@ pub fn is_rls_rejection(status: u16, body: &str) -> bool {
     body.contains(SQLSTATE_RLS_VIOLATION)
 }
 
-/// Is this `42501` body the row-level-security POLICY refusal ("new row violates
-/// row-level security policy ...") rather than a plain privilege error ("permission
-/// denied for ...")? Only the former says anything about this person's access.
+/// Is this `42501` body a refusal of THIS PERSON's access rather than a plain privilege
+/// error ("permission denied for ...", a missed GRANT)? Two texts say it: the
+/// row-level-security policy refusal ("new row violates row-level security policy ...")
+/// and the refusals `insert_node_with_member_of` raises itself, which is how a removed or
+/// suspended member's insert is turned away ("not authorized to add nodes to collection
+/// ...", "... to add a person to collection ...", "... to insert a person node ...").
 pub fn is_policy_refusal(body: &str) -> bool {
-    body.to_ascii_lowercase().contains("row-level security")
+    let body = body.to_ascii_lowercase();
+    body.contains("row-level security") || body.contains("not authorized to ")
 }
 
 /// Classify an INSERT response. Success (2xx) → `Applied` at the version we
@@ -1861,6 +1865,29 @@ mod tests {
         assert!(!is_rls_rejection(200, "{}"));
         assert!(!is_rls_rejection(409, r#"{"code":"23505"}"#)); // unique violation, not RLS
         assert!(!is_rls_rejection(403, r#"{"code":"23505"}"#));
+    }
+
+    #[test]
+    fn policy_refusal_covers_the_rls_text_and_the_rpcs_own_refusals_but_not_a_missed_grant() {
+        assert!(is_policy_refusal(
+            r#"{"code":"42501","message":"new row violates row-level security policy for table \"nodes\""}"#
+        ));
+        for text in [
+            "not authorized to add nodes to collection c0000000-0000-0000-0000-000000000001",
+            "not authorized to add a person to collection c1",
+            "not authorized to insert a person node via insert_node_with_member_of",
+        ] {
+            assert!(
+                is_policy_refusal(&format!(r#"{{"code":"42501","message":"{text}"}}"#)),
+                "{text}"
+            );
+        }
+        assert!(!is_policy_refusal(
+            r#"{"code":"42501","message":"permission denied for function insert_node_with_member_of"}"#
+        ));
+        assert!(!is_policy_refusal(
+            r#"{"code":"42501","message":"permission denied for schema tenant_x"}"#
+        ));
     }
 
     #[test]
