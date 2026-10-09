@@ -8,12 +8,12 @@ export const UNINSTALL_CONFIRM_TITLE = 'Uninstall NodeSpace Sync?';
 
 /** What is removed, one item per line of the confirmation. */
 export const UNINSTALL_REMOVES = [
-  'The NodeSpace Sync app and its background service.',
-  'Your saved sign-ins for every workspace on this Mac. You are signed out first.'
+  'The NodeSpace Sync app, its background service and its daemon, for every user on this Mac.',
+  'Your saved sign-ins for every workspace, from your account. You are signed out first.'
 ];
 /** What is kept, one item per line of the confirmation. */
 export const UNINSTALL_KEEPS = [
-  'Everything under ~/.nodespace: your databases, models and local-only AI chats.',
+  'Your databases, models and local-only AI chats under ~/.nodespace (only the daemon\'s own runtime files there are removed).',
   'The nodespace command-line tool.'
 ];
 export const UNINSTALL_DATABASE_NOTE =
@@ -62,7 +62,7 @@ export function stateOfReport(report: UninstallReport): UninstallState {
   if (report.outcome === 'cancelled') return { kind: 'cancelled' };
   return {
     kind: 'failed',
-    message: report.detail || 'The uninstall did not complete. Nothing more was removed.'
+    message: report.detail || 'The uninstall did not complete. It may be partly done.'
   };
 }
 

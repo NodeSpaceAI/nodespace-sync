@@ -13,7 +13,7 @@ tauri = "2"
 # Same tonic and prost as the daemon and as core's app library (one version in the lock).
 tonic = "0.12"
 prost = "0.13"
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
 tokio-stream = "0.1"
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"

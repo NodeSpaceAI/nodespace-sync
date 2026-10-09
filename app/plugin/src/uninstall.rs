@@ -70,11 +70,46 @@ pub fn osascript_args(script: &Path) -> Vec<String> {
     ]
 }
 
+/// Whether `script` may be run as root: it and every directory up to and including its `.app`
+/// bundle must be owned by root and writable by neither group nor others, so nobody else can
+/// swap it between the password prompt and the run. A script outside an `.app` is refused.
+pub fn check_trusted(script: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut current = Some(script);
+    let mut found_bundle = false;
+    while let Some(path) = current {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{} is not owned by root or can be changed by others, so it was not run as administrator.",
+                path.display()
+            ));
+        }
+        if path.extension().is_some_and(|e| e == "app") {
+            found_bundle = true;
+            break;
+        }
+        current = path.parent();
+    }
+    if found_bundle {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is not inside an installed NodeSpace app, so it was not run as administrator.",
+            script.display()
+        ))
+    }
+}
+
 /// The real runner: `/usr/bin/osascript -e 'do shell script ... with administrator privileges'`.
 pub struct OsascriptRunner;
 
 impl AdminRunner for OsascriptRunner {
     fn run_as_admin(&self, script: &Path) -> RunResult {
+        if let Err(reason) = check_trusted(script) {
+            return RunResult::Failed(reason);
+        }
         match Command::new(OSASCRIPT)
             .args(osascript_args(script))
             .output()
@@ -86,7 +121,11 @@ impl AdminRunner for OsascriptRunner {
                 if stderr.contains("(-128)") || stderr.contains("User canceled") {
                     RunResult::Cancelled
                 } else {
-                    RunResult::Failed(stderr)
+                    RunResult::Failed(format!(
+                        "{} (exit status {}). The uninstall may be partly done; run it again or see the Sync help.",
+                        if stderr.is_empty() { "The uninstaller did not finish" } else { &stderr },
+                        out.status.code().map_or("unknown".to_string(), |c| c.to_string())
+                    ))
                 }
             }
             Err(error) => RunResult::Failed(format!("could not start {OSASCRIPT}: {error}")),
@@ -97,33 +136,45 @@ impl AdminRunner for OsascriptRunner {
 /// The whole flow, with its two effects injected: `sign_out` is the daemon's sign-out and
 /// `runner` runs the script. The sign-out is best effort (the script clears every workspace's
 /// saved sign-in itself, even offline), so its failure is reported but never stops the uninstall.
-/// A script that is not there is a failure before anything is run.
+/// A script that is not there is a failure before anything, the sign-out included, is done.
 pub async fn perform(
     sign_out: impl Future<Output = Result<(), String>>,
     script: &Path,
     runner: &dyn AdminRunner,
 ) -> UninstallReport {
+    if !script.is_file() {
+        return UninstallReport {
+            outcome: "failed",
+            signed_out: false,
+            sign_out_error: None,
+            detail: format!("The uninstaller was not found at {}.", script.display()),
+        };
+    }
     let (signed_out, sign_out_error) = match sign_out.await {
         Ok(()) => (true, None),
         Err(error) => (false, Some(error)),
     };
-    let (outcome, detail) = if !script.is_file() {
-        (
-            "failed",
-            format!("The uninstaller was not found at {}.", script.display()),
-        )
-    } else {
-        match runner.run_as_admin(script) {
-            RunResult::Completed => ("removed", String::new()),
-            RunResult::Cancelled => ("cancelled", String::new()),
-            RunResult::Failed(text) => ("failed", text),
-        }
+    let (outcome, detail) = match runner.run_as_admin(script) {
+        RunResult::Completed => ("removed", String::new()),
+        RunResult::Cancelled => ("cancelled", String::new()),
+        RunResult::Failed(text) => ("failed", text),
     };
     UninstallReport {
         outcome,
         signed_out,
         sign_out_error,
         detail,
+    }
+}
+
+/// [`OsascriptRunner`] on a blocking thread (the prompt can stay open for minutes).
+struct BlockingRunner;
+
+impl AdminRunner for BlockingRunner {
+    fn run_as_admin(&self, script: &Path) -> RunResult {
+        // `perform` is async and this is called inside it, so hand the wait to tokio's
+        // blocking-aware section instead of stalling the worker.
+        tokio::task::block_in_place(|| OsascriptRunner.run_as_admin(script))
     }
 }
 
@@ -145,10 +196,11 @@ const QUIT_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
 pub async fn uninstall_sync<R: Runtime>(app: AppHandle<R>) -> Result<UninstallReport, String> {
     let script = script_path(&app)?;
     let sign_out_app = app.clone();
+    // The runner blocks while the password prompt is open: keep it off the async workers.
     let report = perform(
         async move { commands::sign_out(sign_out_app).await },
         &script,
-        &OsascriptRunner,
+        &BlockingRunner,
     )
     .await;
     if report.should_quit() {

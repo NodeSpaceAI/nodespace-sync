@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::uninstall::{osascript_args, perform, AdminRunner, RunResult, SCRIPT_NAME};
+use crate::uninstall::{
+    check_trusted, osascript_args, perform, AdminRunner, RunResult, SCRIPT_NAME,
+};
 
 /// Records every script it is asked to run (and what happened before it) and answers `result`.
 struct Recording {
@@ -172,6 +174,7 @@ async fn a_missing_script_fails_before_anything_is_run() {
     let report = perform(async { Ok(()) }, missing, &runner).await;
 
     assert!(runner.calls.lock().unwrap().is_empty());
+    assert!(!report.signed_out, "a missing script signs nobody out");
     assert_eq!(report.outcome, "failed");
     assert!(report.detail.contains("uninstall-sync.sh"));
     assert!(!report.should_quit());
@@ -181,4 +184,28 @@ async fn a_missing_script_fails_before_anything_is_run() {
 fn the_script_name_is_the_one_the_installer_copies_into_the_bundle() {
     let build_script = include_str!("../../../scripts/build-sync-pkg.sh");
     assert!(build_script.contains(&format!("Contents/Resources/{SCRIPT_NAME}")));
+}
+
+// ─── the script must not be swappable ────────────────────────────────────────────────────
+
+#[test]
+fn a_script_the_current_user_owns_is_not_run_as_administrator() {
+    // Not root-owned (unless the suite runs as root, which it never does).
+    let (_dir, script) = script_file();
+    assert!(check_trusted(&script)
+        .unwrap_err()
+        .contains("not owned by root"));
+}
+
+#[test]
+fn a_script_outside_an_app_bundle_is_refused() {
+    // /bin/sh is root-owned and not group/world-writable, but is in no .app.
+    assert!(check_trusted(Path::new("/bin/sh"))
+        .unwrap_err()
+        .contains("not inside an installed NodeSpace app"));
+}
+
+#[test]
+fn a_missing_script_cannot_be_inspected() {
+    assert!(check_trusted(Path::new("/nonexistent/x.app/s.sh")).is_err());
 }
