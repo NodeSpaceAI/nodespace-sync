@@ -31,6 +31,15 @@ pub fn is_extension_schema_id(id: &str) -> bool {
     EXTENSION_SCHEMA_IDS.contains(&id)
 }
 
+/// Is `content` the text core files under a schema node when it creates the schema
+/// ("Schema for <name>") for one of the extension's schemas? That text gets a random
+/// id on every install, so a cloud copy of it is recognised by its content.
+pub fn is_extension_schema_text(content: &str) -> bool {
+    content
+        .strip_prefix("Schema for ")
+        .is_some_and(is_extension_schema_id)
+}
+
 /// Does an edge belong on the device only? True for a `has_role` edge, and for
 /// any edge with the settings singleton at either end.
 pub fn is_device_local_edge(from_id: &str, to_id: &str, relationship_type: &str) -> bool {
@@ -47,6 +56,11 @@ mod tests {
         assert!(!is_extension_schema_id("database-settings"));
         assert!(!is_extension_schema_id("task"));
         assert!(!is_extension_schema_id(""));
+        assert!(is_extension_schema_text(
+            "Schema for sync-database-settings"
+        ));
+        assert!(!is_extension_schema_text("Schema for task"));
+        assert!(!is_extension_schema_text("sync-database-settings"));
     }
 
     #[test]

@@ -757,36 +757,24 @@ impl Applied {
 }
 
 /// Does this change concern the Sync extension's own scaffolding: a schema it
-/// registers, or anything filed beneath one? Every install creates these itself, so
-/// a pull never overwrites or deletes the local copy (and so never journals a
-/// conflict against it). A node that is not in the local store is judged by its id
-/// alone. A failed local read is not a statement either way, so it is not skipped.
-pub(crate) async fn is_extension_local(ns: &Arc<NodeService>, change: &RemoteApply) -> bool {
-    use nodespace_sync::built_in_policy::{BuiltInGate, Verdict};
-    use nodespace_sync::device_local::is_extension_schema_id;
-    let gate = BuiltInGate::new(ns.clone());
-    let node_local = |id: String| {
-        let gate = gate.clone();
-        async move { is_extension_schema_id(&id) || gate.judge_node(&id).await == Verdict::BuiltIn }
-    };
+/// registers, or the text core files under it? Every install creates these itself
+/// (the text under a random id of its own), so a pull never creates, overwrites or
+/// deletes them, and so never journals a conflict against the local copy. Judged by
+/// the change alone, with no store read: the schema by its id, its text by the
+/// scaffolding content, an edge by either end.
+pub(crate) fn is_extension_local(change: &RemoteApply) -> bool {
+    use nodespace_sync::device_local::{is_extension_schema_id, is_extension_schema_text};
     match change {
-        RemoteApply::NodeUpsert { node } => node_local(node.id.clone()).await,
-        RemoteApply::NodeDelete { id } => node_local(id.clone()).await,
+        RemoteApply::NodeUpsert { node } => {
+            is_extension_schema_id(&node.id)
+                || (node.node_type == "text" && is_extension_schema_text(&node.content))
+        }
+        RemoteApply::NodeDelete { id } => is_extension_schema_id(id),
         RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
-            node_local(rel.in_node.clone()).await || node_local(rel.out_node.clone()).await
+            is_extension_schema_id(&rel.in_node) || is_extension_schema_id(&rel.out_node)
         }
         RemoteApply::RelDeleteById { .. } => false,
     }
-}
-
-/// Is any change in `changes` extension scaffolding (see [`is_extension_local`])?
-async fn any_extension_local(ns: &Arc<NodeService>, changes: &[RemoteApply]) -> bool {
-    for c in changes {
-        if is_extension_local(ns, c).await {
-            return true;
-        }
-    }
-    false
 }
 
 /// Apply one remote change. `Err(())` = hard failure, returned only when a
@@ -809,7 +797,7 @@ pub async fn apply_change(
     }
     // The extension's own schemas and what is filed under them are created by every
     // install itself; the cloud copy never replaces or removes the local one.
-    if is_extension_local(ns, &change).await {
+    if is_extension_local(&change) {
         debug!(id = %change.id(), "apply: skipped, the extension's own schema stays on the device");
         return Ok(Applied::no_node(true));
     }
@@ -1227,7 +1215,7 @@ pub async fn apply_cold_rel_sweep_batched(
     // An edge on the settings node is skipped by `apply_change`; the per-row path
     // is where that rule lives.
     if rel_applies.iter().any(|c| c.touches_device_local_state())
-        || any_extension_local(ns, rel_applies).await
+        || rel_applies.iter().any(is_extension_local)
     {
         return ColdRelSweep::FellBack;
     }
@@ -2267,7 +2255,7 @@ pub async fn apply_node_upserts_batched(
     }
     // So does a page carrying the extension's own scaffolding, which `apply_change`
     // skips.
-    if any_extension_local(ns, page).await {
+    if page.iter().any(is_extension_local) {
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
     // A page carrying an AI chat takes the per-row path, where `apply_change` settles
@@ -5247,7 +5235,7 @@ mod tests {
             upsert(
                 &node.id,
                 node.version + 10,
-                "the cloud copy",
+                &node.content,
                 "2999-01-01T00:00:00+00:00",
                 9,
             )
@@ -5260,10 +5248,48 @@ mod tests {
             assert_eq!(after.version, node.version, "{}", node.id);
         }
 
+        // The first device's copy of the text, under an id this device never had (the
+        // text gets a random id per install), is not created here; nor is a delete of
+        // the schema, or an edge onto it, applied.
+        let foreign = "00000000-0000-4000-8000-0000000d0008";
+        let foreign_text = upsert(
+            foreign,
+            2,
+            "Schema for sync-database-settings",
+            "2999-01-01T00:00:00+00:00",
+            11,
+        );
+        apply_change(&ns, &pe, &oc, foreign_text.clone())
+            .await
+            .unwrap();
+        assert!(ns.get_node(foreign).await.unwrap().is_none());
+        for change in [
+            RemoteApply::NodeDelete {
+                id: schema_id.to_string(),
+            },
+            rel_change(schema_id, foreign, "has_child"),
+            rel_change(
+                "c0000000-0000-0000-0000-000000000001",
+                schema_id,
+                "member_of",
+            ),
+        ] {
+            let applied = apply_change(&ns, &pe, &oc, change).await.unwrap();
+            assert!(applied.durable && applied.local_version.is_none());
+        }
+        assert!(ns.get_node(schema_id).await.unwrap().is_some());
+        assert!(ns
+            .get_children(schema_id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|c| c.id != foreign));
+
         let ordinary = "00000000-0000-4000-8000-0000000d0009";
         let page = vec![
             newer(&schema),
             newer(&text),
+            foreign_text,
             upsert(
                 ordinary,
                 1,
