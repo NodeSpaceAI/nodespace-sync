@@ -30,8 +30,7 @@ use crate::chat_policy::{chat_family_types, is_chat_family_type, AI_CHAT_MESSAGE
 use crate::postgrest_filter::in_filter;
 use crate::pull::replay::{replay_nodes_by_ids, NODE_SELECT, REL_SELECT};
 use crate::pull::supabase::{RemoteApply, SupabaseNode, SupabaseRelationship};
-use crate::push::postgrest::{InsertNodeOutcome, PostgrestWriter};
-use crate::push::DEFAULT_COLLECTION_ID;
+use crate::push::postgrest::{PostgrestWriter, WriteOutcome, SQLSTATE_UNIQUE_VIOLATION};
 use crate::state::SyncStateManager;
 
 /// Bound on every request of this module.
@@ -265,9 +264,8 @@ pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
 
 /// Create the member's private collection in the cloud, or find it, and return its id.
 ///
-/// The insert goes through the same atomic RPC every node uses; the cloud's
-/// `auto_admin_on_restrict` trigger makes the inserting member the collection's admin in
-/// the same transaction. An existing row (this member's other device made it first) is
+/// It is a plain row insert; the cloud's `auto_admin_on_restrict` trigger makes the
+/// inserting member the collection's admin in the same statement. An existing row (this member's other device made it first) is
 /// accepted when it is live; a tombstoned one is an error (nothing here resurrects it).
 pub async fn ensure_private_collection(
     writer: &PostgrestWriter,
@@ -279,35 +277,37 @@ pub async fn ensure_private_collection(
 ) -> Result<String> {
     let row = private_collection_row(person_node_id, owner_name);
     let id = private_collection_id(person_node_id);
-    match writer
-        .insert_node_with_member_of(jwt, &row, DEFAULT_COLLECTION_ID, 1)
-        .await?
-    {
-        InsertNodeOutcome::Inserted { .. } => {}
-        InsertNodeOutcome::AlreadyPresent => {
-            // Found: accept it only if this member authored it, it names this person and
-            // it is live. The cloud's chat rule requires the author to be the owner; a row
-            // under this id written by someone else is never used.
-            let found = reader
-                .collection_row(jwt, &id)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
-            match found {
-                Some(c)
-                    if !c.is_deleted
-                        && c.created_by.as_deref() == Some(uid)
-                        && c.owner_person_id.as_deref() == Some(person_node_id) => {}
-                Some(c) if c.is_deleted => {
-                    bail!("the private collection {id} was deleted in the workspace")
-                }
-                Some(_) => bail!(
-                    "the collection {id} was not authored by this member or names another owner"
-                ),
-                None => bail!("the private collection {id} exists but cannot be read"),
-            }
-        }
-        InsertNodeOutcome::RlsRejected | InsertNodeOutcome::PermissionDenied => {
+    // A plain row insert, not the atomic insert-into-a-collection: that would file the
+    // collection into the workspace's open default collection and make its name and owner
+    // readable by every member. The cloud's own trigger makes the author its admin.
+    let existing = match writer.insert_node(jwt, &row, 1).await {
+        Ok(WriteOutcome::Applied { .. }) => false,
+        Ok(WriteOutcome::NotApplied) => {
             bail!("the workspace refused to create the private collection")
+        }
+        Err(e) if e.to_string().contains(SQLSTATE_UNIQUE_VIOLATION) => true,
+        Err(e) => return Err(e),
+    };
+    if existing {
+        // Found: accept it only if this member authored it, it names this person and it
+        // is live. The cloud's chat rule requires the author to be the owner; a row under
+        // this id written by someone else is never used.
+        let found = reader
+            .collection_row(jwt, &id)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        match found {
+            Some(c)
+                if !c.is_deleted
+                    && c.created_by.as_deref() == Some(uid)
+                    && c.owner_person_id.as_deref() == Some(person_node_id) => {}
+            Some(c) if c.is_deleted => {
+                bail!("the private collection {id} was deleted in the workspace")
+            }
+            Some(_) => {
+                bail!("the collection {id} was not authored by this member or names another owner")
+            }
+            None => bail!("the private collection {id} exists but cannot be read"),
         }
     }
     Ok(id)
@@ -747,17 +747,24 @@ mod tests {
         assert_eq!(id, private_collection_id("person-a"));
         let seen = requests.lock().unwrap();
         assert_eq!(seen.len(), 1);
-        assert!(seen[0].head.contains("/rpc/insert_node_with_member_of"));
+        assert!(
+            seen[0].head.starts_with("POST /rest/v1/nodes"),
+            "{}",
+            seen[0].head
+        );
         let body: Value = serde_json::from_str(&seen[0].body).unwrap();
-        assert_eq!(body["p_collection_id"], DEFAULT_COLLECTION_ID);
-        assert_eq!(body["p_node"]["id"], id);
-        assert_eq!(body["p_node"]["node_type"], "collection");
+        assert!(
+            !seen[0].body.contains(crate::push::DEFAULT_COLLECTION_ID),
+            "the collection is not filed into the open default collection"
+        );
+        assert_eq!(body["id"], id);
+        assert_eq!(body["node_type"], "collection");
         assert_eq!(
-            body["p_node"]["properties"]["collection"]["restrictedToMembers"],
+            body["properties"]["collection"]["restrictedToMembers"],
             true
         );
         assert_eq!(
-            body["p_node"]["properties"]["sync-collection"]["owner_person_id"],
+            body["properties"]["sync-collection"]["owner_person_id"],
             "person-a"
         );
     }
@@ -783,10 +790,10 @@ mod tests {
         ] {
             let body = found.clone();
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
-                if path.contains("insert_node_with_member_of") {
-                    (409, unique.to_string())
-                } else if path.starts_with("/rest/v1/nodes") {
+                if path.starts_with("/rest/v1/nodes") && path.contains("id=eq.") {
                     (200, body.clone())
+                } else if path.starts_with("/rest/v1/nodes") {
+                    (409, unique.to_string())
                 } else {
                     (201, String::new())
                 }

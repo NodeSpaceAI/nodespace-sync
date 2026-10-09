@@ -853,12 +853,21 @@ mod tests {
             f.task.gate.private_collection().as_deref(),
             Some(expected.as_str())
         );
-        let inserts = requests_to(&f.seen, "insert_node_with_member_of");
+        let inserts: Vec<_> = requests_to(&f.seen, "/rest/v1/nodes")
+            .into_iter()
+            .filter(|r| r.0 == "POST")
+            .collect();
         assert_eq!(inserts.len(), 1);
         assert!(inserts[0].2.contains(&expected));
         // Saved with the sync state, and not created again.
         f.task.ensure_collection().await.unwrap();
-        assert_eq!(requests_to(&f.seen, "insert_node_with_member_of").len(), 1);
+        assert_eq!(
+            requests_to(&f.seen, "/rest/v1/nodes")
+                .iter()
+                .filter(|r| r.0 == "POST")
+                .count(),
+            1
+        );
         let st = f.task.sync_state.lock().await;
         assert_eq!(
             st.data().private_collection_id.as_deref(),
@@ -905,7 +914,7 @@ mod tests {
             .collect();
         let coll = order
             .iter()
-            .position(|r| r.contains("insert_node_with_member_of"))
+            .position(|r| r.starts_with("POST /rest/v1/nodes"))
             .expect("the collection was created");
         let pref = order
             .iter()
