@@ -5500,6 +5500,48 @@ mod tests {
         let shown = svc.status_rx.borrow().clone();
         assert_eq!(shown.state, PbState::Error as i32);
         assert!(!shown.user_email.is_empty(), "{shown:?}");
+        assert_eq!(
+            shown.reason,
+            PbReason::BindRefused as i32,
+            "the typed reason is set on this path too: {shown:?}"
+        );
+        svc.deactivate_locked().await;
+    }
+
+    /// Cancelling a sign-in for a second workspace ends the browser step and touches
+    /// nothing: no database is created, the first workspace keeps its session and status.
+    #[tokio::test]
+    async fn cancel_sign_in_cancels_a_second_workspace_sign_in_and_leaves_the_first_alone() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let before = svc.status_tx.borrow().clone();
+        let token = svc.token_store.current().await.unwrap().access_token;
+        let databases = database_count(&svc).await;
+
+        let port = start_waiting_signin(&svc, "second").await;
+        assert!(port_open(port).await);
+        assert!(
+            cancel(&svc).await,
+            "the second-workspace attempt was in progress"
+        );
+
+        assert!(port_closes(port).await, "no listener is left behind");
+        assert_eq!(
+            database_count(&svc).await,
+            databases,
+            "no database was created"
+        );
+        assert_eq!(
+            *svc.status_tx.borrow(),
+            before,
+            "the first workspace's status is back"
+        );
+        assert_eq!(svc.token_store.current().await.unwrap().access_token, token);
+        assert_eq!(
+            active_database(&svc).await.as_deref(),
+            Some(svc.default_db_id.as_str())
+        );
         svc.deactivate_locked().await;
     }
 
@@ -6041,13 +6083,23 @@ mod tests {
 
     #[tokio::test]
     async fn other_refusals_of_a_sign_in_carry_no_reason() {
-        // A database bound to another workspace: an error the app shows as text only.
+        // The active database changed while the browser was open: an error the app shows as text only.
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
-        let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
-        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
-        browser_sign_in(&svc, &worker, "tenant_beta")
+        let (svc, dir, _pg) = svc_for_worker(&worker, "").await;
+        let task = svc.begin_signin().await.unwrap();
+        let other = svc
+            .manager
+            .create("B".into(), Some(dir.path().join("b.db")))
             .await
-            .expect_err("a second workspace is refused");
+            .unwrap();
+        svc.activate(other.id.to_string()).await.unwrap();
+        let outcome = crate::auth::pkce::PkceOutcome {
+            jwt: "j".into(),
+            refresh_token: Some("r".into()),
+            expires_in: Some(3600),
+            workspace: "tenant_acme".into(),
+        };
+        task.complete(outcome).await.expect_err("target changed");
         let ev = svc.status_rx.borrow().clone();
         assert_eq!(ev.state, PbState::Error as i32);
         assert_eq!(ev.reason, PbReason::Unspecified as i32);

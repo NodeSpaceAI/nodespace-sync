@@ -22,7 +22,8 @@ const ARG_KEYS: Record<string, string> = {
   add_person: 'email,role',
   remove_person: 'email',
   set_person_role: 'personId,role',
-  set_chat_sync: 'confirmedUploadCount,enabled'
+  set_chat_sync: 'confirmedUploadCount,enabled',
+  switch_workspace: 'databaseId'
 };
 
 const PREFIX = 'plugin:nodespace-sync|';
@@ -99,6 +100,14 @@ const handlers: Record<string, Handler> = {
     setStatus({ ...SIGNED_OUT });
   },
   list_workspaces: () => workspaces,
+  switch_workspace: (args) => {
+    // The daemon activates that workspace's database: it becomes the one this device is bound to.
+    const id = String(args?.databaseId ?? '');
+    if (!id) return refuse('switch_workspace needs the id of a database');
+    const target = workspaces.find((w) => w.database_id === id);
+    if (!target) return refuse('unknown database');
+    workspaces = workspaces.map((w) => ({ ...w, current: w === target, active: w === target }));
+  },
   list_tenant_members: () => members,
   list_people: () => {
     const role = viewerRole();

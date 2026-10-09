@@ -18,7 +18,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 const P = 'plugin:nodespace-sync|';
-const connected = (email: string): SyncStatus => ({ state: 6, state_name: 'CONNECTED', detail: '', user_email: email });
+const connected = (email: string): SyncStatus => ({ state: 6, state_name: 'CONNECTED', detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: email });
 const member = (over: Partial<Member>): Member => ({ person_id: 'id', email: 'x@example.com', role: 'member', status: 'active', ...over });
 const entry = (over: Partial<PersonEntry>): PersonEntry => ({ email: 'x@example.com', role: 'member', status: 'active', claimed: true, ...over });
 
@@ -348,7 +348,7 @@ describe('the People section', () => {
     plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
     render(PeopleSection);
     await screen.findAllByTestId('people-row');
-    emit({ state: 4, state_name: 'AUTH_REQUIRED', detail: 'signed out', user_email: '' });
+    emit({ state: 4, state_name: 'AUTH_REQUIRED', detail: 'signed out', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: '' });
     await waitFor(() => expect(screen.queryByTestId('people-section')).toBeNull());
   });
 

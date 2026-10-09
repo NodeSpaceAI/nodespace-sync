@@ -248,6 +248,8 @@ describe('the workspace line', () => {
     status: 'active',
     source: 'bound',
     current: false,
+    database_id: '',
+    active: false,
     ...over
   });
 
@@ -303,8 +305,8 @@ describe('moving between workspaces', () => {
 
 describe('a bind failure that arrives with a session', () => {
   it('is a problem of the signed-in session, not a signed-out sign-in', () => {
-    const view = viewOfStatus(status('ERROR', { user_email: 'me@example.com', detail: BIND_FAILURES.refused }));
+    const view = viewOfStatus(status('ERROR', { user_email: 'me@example.com', detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' }));
     expect(view).toEqual({ kind: 'signed-in', email: 'me@example.com', health: 'problem', detail: BIND_FAILURES.refused });
-    expect(viewOfStatus(status('ERROR', { detail: BIND_FAILURES.refused })).kind).toBe('bind-failed');
+    expect(viewOfStatus(status('ERROR', { detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' })).kind).toBe('bind-failed');
   });
 });
