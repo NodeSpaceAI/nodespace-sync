@@ -29,11 +29,9 @@
 //!
 //! ## What's deferred
 //!
-//! - **Proactive scheduler task** ("wake T-3min before expiry").
-//!   The primitive is here; the loop that calls it isn't, because
-//!   that loop *is* the reconnect loop. Same code path —
-//!   reconnect tick → `refresh_if_due` → continue / Hold. Wiring
-//!   lands with the reconnect loop.
+//! - **Proactive scheduler task.** Done: the orchestrator's in-session
+//!   token refresh task wakes one minute inside the margin window
+//!   ([`refresh::REFRESH_MARGIN`], 3 minutes) and calls `refresh_if_due`.
 //! - **Worker-side refresh-token issuance.** The current Worker
 //!   `/token` happy-path doesn't return a `refresh_token` (verified
 //!   in `pkce::TokenResponse` — only `access_token` is decoded). The

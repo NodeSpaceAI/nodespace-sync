@@ -204,7 +204,8 @@ pub async fn call_membership_rpc(
 }
 
 /// Registry membership status for a tenant (ADR-066). This is the control-plane
-/// status carried on `platform.auth_links` and surfaced to the client through the
+/// status carried on each tenant schema's `auth_identities` registry (there is no
+/// separate cross-tenant membership table) and surfaced to the client through the
 /// `my_tenant_memberships()` SECURITY DEFINER RPC. It is the **authoritative**
 /// disambiguator between a real access change and a transient outage — the daemon
 /// keys terminal sync states on this, never on guessing from RLS-empty reads or a
@@ -310,8 +311,8 @@ impl TenantMembership {
 }
 
 /// The caller's tenant memberships, via `POST /rest/v1/rpc/my_tenant_memberships`
-/// (ADR-066 discovery). This is a **control-plane** RPC (SECURITY DEFINER over
-/// `platform.auth_links`), so it resolves in the `public` schema — NOT a tenant
+/// (ADR-066 discovery). This is a **control-plane** RPC (SECURITY DEFINER; it scans each
+/// tenant schema's `auth_identities`), so it resolves in the `public` schema — NOT a tenant
 /// schema — and returns exactly this JWT's own tenant rows.
 ///
 /// The row decode is deliberately tolerant (optional fields + column-name aliases)

@@ -22,10 +22,21 @@ use tracing::{info, warn};
 
 use super::supabase::{refresh_session, SupabaseSession};
 
-/// Refresh this long *before* the token actually expires, so a refresh (and, for
-/// the realtime socket, a leave+join) completes while the old token is still
-/// valid. 15 min before a 60-min token ⇒ refresh at ~T+45m.
-const REFRESH_MARGIN: Duration = Duration::from_secs(15 * 60);
+/// THE refresh margin: how long before an access token expires the daemon
+/// refreshes it. Every refresh path derives from this one value: the daemon's
+/// proactive threshold (`RefreshConfig::proactive_threshold`), its in-session
+/// wake lead (`WAKE_BEFORE_EXPIRY`, one minute inside this window so the wake
+/// is always due), and this library loop's schedule.
+///
+/// Three minutes is what the architecture documents state ("refreshes about 3
+/// minutes before expiry"). The margin is also a floor on token lifetimes: a
+/// token that lives no longer than the margin would be due the moment it is
+/// issued and cause a refresh storm, so the daemon treats a refresh response
+/// with `expires_in <= REFRESH_MARGIN` as a reason to sign in again. The e2e
+/// rig issues 240 s tokens, which stays above this floor; do not raise the
+/// margin to 240 s or more without changing the rig. For a 60-minute token the
+/// refresh happens at about T+57m.
+pub const REFRESH_MARGIN: Duration = Duration::from_secs(3 * 60);
 /// Never schedule a refresh sooner than this, even for an oddly short token —
 /// guards against a busy refresh loop.
 const MIN_REFRESH_DELAY: Duration = Duration::from_secs(30);
@@ -86,8 +97,8 @@ pub async fn run_refresh_loop(
 ///
 /// **The pre-emptive [`next_refresh_delay`] sleep happens once per cycle, BEFORE
 /// the refresh.** A *failed* refresh retries on the backoff alone (an inner loop)
-/// — it must NOT re-wait the full pre-emptive margin, or the retry lands ~45 min
-/// later, well past the token's expiry, defeating the before-expiry design.
+/// — it must NOT re-wait the full pre-emptive margin, or the retry lands a whole
+/// margin-less lifetime later, well past the token's expiry, defeating the before-expiry design.
 async fn refresh_loop<F, Fut>(
     mut do_refresh: F,
     mut session: SupabaseSession,
@@ -150,14 +161,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn standard_hour_token_refreshes_at_45_min() {
-        // 3600s lifetime − 15min margin = 2700s (45 min).
-        assert_eq!(next_refresh_delay(Some(3600)), Duration::from_secs(2700));
+    fn standard_hour_token_refreshes_at_57_min() {
+        // 3600s lifetime − 3min margin = 3420s (57 min).
+        assert_eq!(next_refresh_delay(Some(3600)), Duration::from_secs(3420));
+    }
+
+    #[test]
+    fn margin_boundaries_of_the_schedule() {
+        let m = REFRESH_MARGIN.as_secs() as i64;
+        // Exactly one margin plus the floor: the delay is exactly the floor.
+        let floor = MIN_REFRESH_DELAY.as_secs() as i64;
+        assert_eq!(next_refresh_delay(Some(m + floor)), MIN_REFRESH_DELAY);
+        // One second more than that is one second above the floor.
+        assert_eq!(
+            next_refresh_delay(Some(m + floor + 1)),
+            MIN_REFRESH_DELAY + Duration::from_secs(1)
+        );
+        // The rig's 240 s token: refreshes 60 s in (240 - 180), above the floor.
+        assert_eq!(next_refresh_delay(Some(240)), Duration::from_secs(60));
+        // A token exactly the margin long is floored, never zero.
+        assert_eq!(next_refresh_delay(Some(m)), MIN_REFRESH_DELAY);
+    }
+
+    #[test]
+    fn the_margin_is_three_minutes() {
+        assert_eq!(REFRESH_MARGIN, Duration::from_secs(180));
     }
 
     #[test]
     fn missing_expires_in_assumes_one_hour() {
-        assert_eq!(next_refresh_delay(None), Duration::from_secs(2700));
+        assert_eq!(next_refresh_delay(None), Duration::from_secs(3420));
     }
 
     #[test]
@@ -187,7 +220,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let expires_in = 14_400; // 4h ⇒ margin = 13_500s
+        let expires_in = 14_400; // 4h ⇒ pre-emptive sleep = 14_400 - REFRESH_MARGIN
         let margin = next_refresh_delay(Some(expires_in));
         let attempts = Arc::new(AtomicUsize::new(0));
         let (tx, mut rx) = watch::channel(String::new());

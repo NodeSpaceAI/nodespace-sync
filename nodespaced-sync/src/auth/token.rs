@@ -43,8 +43,8 @@ impl TokenEntry {
     /// `true` if the entry expires within `threshold` of now (or has
     /// already expired). Used by the proactive refresh path to decide
     /// "are we close enough to renewal that we should pre-emptively
-    /// refresh?" — typical caller passes `Duration::seconds(180)`
-    /// to match's T-3min spec.
+    /// refresh?" — typical caller passes
+    /// [`crate::auth::refresh::proactive_threshold`] (3 minutes).
     pub fn is_due_for_refresh(&self, threshold: Duration, now: DateTime<Utc>) -> bool {
         self.expires_at <= now + threshold
     }
