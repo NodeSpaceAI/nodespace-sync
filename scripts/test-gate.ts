@@ -3,7 +3,7 @@
 /**
  * Local pre-push test gate (mirrors nodespace-core's ADR-047 gate).
  *
- * Runs the Rust test suite before code leaves the machine (the app crate only when core's
+ * Runs the Rust test suite and clippy (`-D warnings`, all targets) before code leaves the machine (the app crate only when core's
  * frontend checkout `.core/` is present; see test-gate-plan.ts). This repo has NO CI
  * runner for tests — this hook is the only gate. Sync defects live in
  * reconnect/replay/convergence paths where a regression doesn't crash, it
@@ -42,10 +42,11 @@ async function run(label: string, cmd: () => Promise<unknown>) {
   }
 }
 
-// `--workspace` covers the `nodespaced-sync` daemon, the app crate and the app plugin. The app
+// `--workspace` covers the `nodespaced-sync` daemon, the app crate and the app plugin, for the tests and for clippy. The app
 // crate needs core's built frontend in `.core/` to compile (see test-gate-plan.ts); without it
 // it is excluded, loudly, and the canary covers it.
 const plan = planGate(missingPrerequisites(fileURLToPath(new URL("..", import.meta.url))));
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);
 await run(`cargo ${plan.args.join(" ")}`, () => $`cargo ${plan.args}`);
+await run(`cargo ${plan.clippyArgs.join(" ")}`, () => $`cargo ${plan.clippyArgs}`);
 if (plan.notice) console.warn(`\n⚠ ${plan.notice}`);

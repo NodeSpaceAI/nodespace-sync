@@ -273,7 +273,8 @@ hook.
 ### Pre-Push Test Gate
 
 There is no CI runner for the Rust tests in this repo, so `.githooks/pre-push` — which runs
-`bun run scripts/test-gate.ts`, i.e. `cargo test --workspace` — is the only automated gate
+`bun run scripts/test-gate.ts`, i.e. `cargo test --workspace` and then
+`cargo clippy --workspace --all-targets -- -D warnings` — is the only automated gate
 standing between a local change and `main`.
 
 The gate runs `cargo test --workspace`, except that it excludes the app crate (`nodespace-sync-app`)
@@ -281,6 +282,9 @@ when core's icons and built frontend are missing from `.core/` (`scripts/test-ga
 without them `tauri::generate_context!()` cannot compile). It prints a `SKIPPED` line naming the
 missing paths, so the gap is never silent; the app crate's tests then run only in the canary
 (`bun run canary`, scheduled nightly and on a moved pin) or after you set up `.core/` as described in the app section above.
+Clippy (warnings denied, test code included) runs on the same set of packages: the daemon and the app
+plugin crate (`tauri-plugin-nodespace-sync`) do not read `.core/`, so they are linted in every tree, and
+only the app crate waits for `.core/`. The canary runs `cargo check`, not clippy.
 
 - The hooks are **tracked files in a tracked directory**. `.githooks/pre-push` exists the
   moment a working tree exists, including a tree created by `git worktree add`, which copies
@@ -298,7 +302,7 @@ missing paths, so the gap is never silent; the app crate's tests then run only i
   gate and no way to say so. That is why `bun install` is the first line of the Quick start.
 - Bypass with `git push --no-verify`, reserved for WIP Handoff Commits.
 
-Verify a tree is gated by watching for the `▶ cargo test --workspace` line on push, or by
+Verify a tree is gated by watching for the `▶ cargo test --workspace` and `▶ cargo clippy` lines on push, or by
 running `bun run hooks:install`, which reports the wiring it found.
 
 ### Code Quality

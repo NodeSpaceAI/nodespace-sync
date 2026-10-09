@@ -1,11 +1,16 @@
 /**
- * Decides what the pre-push gate's `cargo test` covers (scripts/test-gate.ts).
+ * Decides what the pre-push gate's `cargo test` and `cargo clippy` cover (scripts/test-gate.ts).
  *
  * The app crate (`nodespace-sync-app`) expands `tauri::generate_context!()`, which reads the
  * icons and the built frontend out of the git-ignored `.core/` checkout of core. Without them
  * the crate does not compile, so `cargo test --workspace` fails in a fresh worktree or a clone
  * that never built `.core/`. The app crate's tests and the frontend checks run in the canary,
  * which has `.core/`; the gate covers everything else and says what it left out.
+ *
+ * Clippy covers the same set with `--all-targets -- -D warnings`, so test code is linted too. The
+ * daemon and the plugin crate (`tauri-plugin-nodespace-sync`) do not read `.core/`, so they are
+ * linted in every tree; only the app crate waits for `.core/`. (The canary runs `cargo check`,
+ * not clippy, so nothing else would catch a lint in the plugin.)
  */
 
 import { existsSync } from "fs";
@@ -27,19 +32,25 @@ export const APP_PREREQUISITES = [
 // (`build.frontendDist` and every `bundle.icon`).
 
 export interface GatePlan {
-  /** Arguments after `cargo`. */
+  /** Arguments after `cargo` for the tests. */
   args: string[];
+  /** Arguments after `cargo` for the lint run: warnings are errors, test code included. */
+  clippyArgs: string[];
   /** One-line notice for the output, or null when nothing is skipped. */
   notice: string | null;
 }
 
 /** Pure: `missing` lists the app prerequisites that do not exist. */
 export function planGate(missing: string[]): GatePlan {
-  if (missing.length === 0) return { args: ["test", "--workspace"], notice: null };
+  const lint = ["--all-targets", "--", "-D", "warnings"];
+  if (missing.length === 0) {
+    return { args: ["test", "--workspace"], clippyArgs: ["clippy", "--workspace", ...lint], notice: null };
+  }
   return {
     args: ["test", "--workspace", "--exclude", APP_PACKAGE],
+    clippyArgs: ["clippy", "--workspace", "--exclude", APP_PACKAGE, ...lint],
     notice:
-      `SKIPPED ${APP_PACKAGE} tests: ${missing.join(", ")} not found (core checkout .core/ ` +
+      `SKIPPED ${APP_PACKAGE} tests and clippy: ${missing.join(", ")} not found (core checkout .core/ ` +
       `with its frontend built). They run in the canary (bun run canary); to run them ` +
       `here, set up .core/ as described in CLAUDE.md.`,
   };

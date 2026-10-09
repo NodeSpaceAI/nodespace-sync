@@ -28,6 +28,7 @@ import {
   SUSPENDED_NOTE
 } from '../../app/frontend/workspace-state';
 import { ADD_EXPLANATION, INVALID_EMAIL, NOT_SIGNED_IN_NOTE, removeConfirmation, roleConfirmation } from '../../app/frontend/people';
+import { CHAT_SYNC_OFF_NOTE, CHAT_SYNC_OFF_TEXT } from '../../app/frontend/chat-sync';
 import { UNINSTALL_CANCELLED_TEXT, UNINSTALL_DONE_TEXT, UNINSTALL_NOTHING_TEXT } from '../../app/frontend/uninstall';
 
 const WORK = process.env.UI_BROWSER_DIR ?? join(tmpdir(), 'nodespace-sync-ui-browser');
@@ -713,6 +714,65 @@ describe('uninstall', () => {
       await shot(s.page, 'uninstall', String(report.outcome));
       await finish(s);
     }
+  });
+});
+
+describe('Sync AI chats', () => {
+  const setCalls = (page: Page) => calls(page, 'set_chat_sync');
+
+  test('off by default; Turn on shows the count and needs the confirmation; Cancel sends nothing; confirming turns it on; Turn off turns it off again', async () => {
+    const s = await open();
+    // Signed out: the daemon refuses to read the setting, so the section is not shown; it appears when the sign-in finishes.
+    expect(await s.page.getByTestId('chat-sync').count()).toBe(0);
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('chat-sync');
+    await visible(section);
+    expect(await section.getAttribute('data-value')).toBe('off');
+    await text(s.page.getByTestId('chat-sync-text'), CHAT_SYNC_OFF_TEXT);
+    await shot(s.page, 'chat-sync', 'Off by default');
+
+    await btn(section, 'Turn on').click();
+    const confirm = s.page.getByTestId('chat-sync-confirm');
+    await text(s.page.getByTestId('chat-sync-upload'), '3 chats on this Mac will be uploaded to your private collection in Acme Inc');
+    expect(await setCalls(s.page)).toHaveLength(0);
+    await shot(s.page, 'chat-sync', 'Confirmation with the count');
+
+    await btn(confirm, 'Cancel').click();
+    await gone(confirm);
+    expect(await setCalls(s.page)).toHaveLength(0);
+    expect(await section.getAttribute('data-value')).toBe('off');
+
+    await btn(section, 'Turn on').click();
+    await btn(confirm, 'Upload and turn on').click();
+    await s.page.waitForFunction(() => document.querySelector('[data-testid=chat-sync]')?.getAttribute('data-value') === 'on');
+    // The number the person was shown is the number sent.
+    expect(await setCalls(s.page)).toEqual([{ command: 'set_chat_sync', args: { enabled: true, confirmedUploadCount: 3 } }]);
+    await text(s.page.getByTestId('chat-sync-text'), 'only you can read them');
+    await text(section, CHAT_SYNC_OFF_NOTE);
+    await shot(s.page, 'chat-sync', 'On');
+
+    await btn(section, 'Turn off').click();
+    await s.page.waitForFunction(() => document.querySelector('[data-testid=chat-sync]')?.getAttribute('data-value') === 'off');
+    expect((await setCalls(s.page)).at(-1)).toEqual({ command: 'set_chat_sync', args: { enabled: false, confirmedUploadCount: 0 } });
+    await text(s.page.getByTestId('chat-sync-text'), CHAT_SYNC_OFF_TEXT);
+    await shot(s.page, 'chat-sync', 'Off again');
+    await finish(s);
+  });
+
+  test('the daemon refuses a stale count: the dialog shows its message and the setting stays off', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('chat-sync');
+    await visible(section);
+    await btn(section, 'Turn on').click();
+    await text(s.page.getByTestId('chat-sync-upload'), '3 chats');
+    // A chat is made on this Mac after the person saw the number.
+    await mock(s.page, 'seed', { chatSync: { upload_count: 4 } });
+    await btn(s.page.getByTestId('chat-sync-confirm'), 'Upload and turn on').click();
+    await text(s.page.getByTestId('chat-sync-failed'), 'confirm the upload of 4 chats before turning on Sync AI chats');
+    expect(await section.getAttribute('data-value')).toBe('off');
+    await shot(s.page, 'chat-sync', 'Refused stale count');
+    await finish(s);
   });
 });
 

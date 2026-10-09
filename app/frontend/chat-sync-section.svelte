@@ -27,21 +27,53 @@
     uploadConfirmation,
     type ChatSyncState
   } from './chat-sync';
-  import { getChatSync, setChatSync } from './sync-api';
+  import { getChatSync, onStatus, setChatSync } from './sync-api';
 
   let state = $state<ChatSyncState>(initialChatSyncState);
 
+  // A read replaced by a newer one is dropped, so a slow answer never overwrites a fresh one.
+  let generation = 0;
+
   async function read() {
+    const mine = ++generation;
     let info = null;
     try {
       info = parseChatSync(await getChatSync());
     } catch {
       info = null;
     }
-    state = onChatSyncRead(state, info);
+    if (mine === generation) state = onChatSyncRead(state, info);
   }
 
-  onMount(read);
+  // The setting is readable only with a workspace session, and this section is mounted before
+  // sign-in finishes (the account card sits in the same pane): read again whenever the daemon
+  // reports a different person or a different signed-in-ness, so it appears on sign-in and goes
+  // on sign-out (not on every flap between SYNCING and CONNECTED).
+  onMount(() => {
+    void read();
+    let unlisten: (() => void) | undefined;
+    let gone = false;
+    let last = '';
+    (async () => {
+      try {
+        const stop = await onStatus((status) => {
+          const signedIn = !['AUTH_REQUIRED', 'AUTHENTICATING', 'DISCONNECTED'].includes(status.state_name);
+          const now = `${signedIn}|${status.user_email}`;
+          if (now === last) return;
+          last = now;
+          void read();
+        });
+        if (gone) stop();
+        else unlisten = stop;
+      } catch {
+        // No status stream: the section keeps what it read when it was shown.
+      }
+    })();
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  });
 
   async function confirm() {
     const current = state;

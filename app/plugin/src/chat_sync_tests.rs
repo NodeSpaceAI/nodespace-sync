@@ -38,6 +38,8 @@ impl tonic::server::NamedService for FakeService {
 }
 
 impl Fake {
+    // `tonic::Status` is the error type a gRPC handler returns, so it cannot be boxed here.
+    #[allow(clippy::result_large_err)]
     fn reply(&self, rpc: &str, args: String) -> Result<ChatSyncInfo, Status> {
         self.seen.lock().unwrap().push(format!("{rpc}:{args}"));
         if let Some(status) = self.refuse.lock().unwrap().clone() {
