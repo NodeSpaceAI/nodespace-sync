@@ -93,6 +93,10 @@ fn every_production_writer_is_built_with_the_chat_gate() {
                 window.contains(".with_chat_gate("),
                 "{file}: a PostgrestWriter is built without `.with_chat_gate(..)`"
             );
+            assert!(
+                window.contains(".with_built_in_gate("),
+                "{file}: a PostgrestWriter is built without `.with_built_in_gate(..)`"
+            );
             from = at + 1;
         }
     }

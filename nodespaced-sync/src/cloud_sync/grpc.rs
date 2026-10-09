@@ -320,7 +320,10 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             ),
             Arc::new(EchoGuard::new()),
         )
-        .with_chat_gate(chat_gate);
+        .with_chat_gate(chat_gate)
+        .with_built_in_gate(nodespace_sync::built_in_policy::BuiltInGate::new(
+            node_service.clone(),
+        ));
         // Per-RPC child of the daemon-shutdown token, NOT the daemon token itself.
         // A daemon shutdown still cancels it (parent → child), but it can also be
         // cancelled on its own — which is what lets a client disconnect stop this

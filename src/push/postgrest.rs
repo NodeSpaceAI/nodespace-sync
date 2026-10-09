@@ -34,6 +34,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tracing::{debug, warn};
 
+use crate::built_in_policy::{BuiltInGate, Verdict as BuiltInVerdict};
 use crate::chat_policy::{ChatGate, Judgement, Subject};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 
@@ -414,6 +415,12 @@ pub struct PostgrestWriter {
     /// writer starts with a gate that judges by node type alone; the daemon attaches
     /// the database's own gate with [`Self::with_chat_gate`].
     chat_gate: ChatGate,
+    /// Core's built-in items never leave the device (ADR-037). The live push and the
+    /// batch passes filter them out first; this is the last check, so a path that
+    /// reaches the writer directly cannot send one either. A writer starts with a gate
+    /// that classifies nothing; the daemon attaches the database's own with
+    /// [`Self::with_built_in_gate`].
+    built_in_gate: BuiltInGate,
 }
 
 /// A request was not sent because it names an AI chat (or something under one) while
@@ -459,6 +466,45 @@ impl std::fmt::Display for ChatNotClassified {
 
 impl std::error::Error for ChatNotClassified {}
 
+/// A request was not sent because it names one of core's built-in items (or an edge to
+/// one, or something filed under one). Final, like [`ChatWithheld`]. Carries the id only.
+#[derive(Debug)]
+pub struct BuiltInWithheld {
+    pub id: String,
+}
+
+impl std::fmt::Display for BuiltInWithheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "request withheld: {} is a built-in item (or an edge to one) and stays on the device",
+            self.id
+        )
+    }
+}
+
+impl std::error::Error for BuiltInWithheld {}
+
+/// A request was not sent because the local store could not say whether it names a
+/// built-in item. Withheld, but not final: a caller that owes the request a retry (a
+/// queued delete) keeps it for the next drain.
+#[derive(Debug)]
+pub struct BuiltInNotClassified {
+    pub id: String,
+}
+
+impl std::fmt::Display for BuiltInNotClassified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "request withheld: could not tell whether {} is a built-in item",
+            self.id
+        )
+    }
+}
+
+impl std::error::Error for BuiltInNotClassified {}
+
 impl PostgrestWriter {
     pub fn new(config: PostgrestConfig, echo: Arc<EchoGuard>) -> Self {
         let http = reqwest::Client::builder()
@@ -471,6 +517,7 @@ impl PostgrestWriter {
             config,
             echo,
             chat_gate: ChatGate::by_type_only(),
+            built_in_gate: BuiltInGate::default(),
         }
     }
 
@@ -481,6 +528,18 @@ impl PostgrestWriter {
         self
     }
 
+    /// Attach the database's built-in item gate (its local store). Every production
+    /// writer is built with one.
+    pub fn with_built_in_gate(mut self, gate: BuiltInGate) -> Self {
+        self.built_in_gate = gate;
+        self
+    }
+
+    /// The built-in gate this writer consults, for the callers that filter before they write.
+    pub fn built_in_gate(&self) -> &BuiltInGate {
+        &self.built_in_gate
+    }
+
     /// The gate this writer consults, for the callers that filter before they write.
     pub fn chat_gate(&self) -> &ChatGate {
         &self.chat_gate
@@ -489,7 +548,20 @@ impl PostgrestWriter {
     /// Refuse a request that names a chat. `what` is the id reported in the error.
     async fn permit(&self, subject: Subject<'_>, what: &str) -> Result<()> {
         match self.chat_gate.judge(subject).await {
-            Judgement::Permitted => Ok(()),
+            Judgement::Permitted => match match subject {
+                Subject::Node { id, .. } | Subject::Id(id) => {
+                    self.built_in_gate.judge_node(id).await
+                }
+                Subject::Edge { from, to } => self.built_in_gate.judge_edge(from, to).await,
+            } {
+                BuiltInVerdict::Clear => Ok(()),
+                BuiltInVerdict::BuiltIn => Err(anyhow::Error::new(BuiltInWithheld {
+                    id: what.to_string(),
+                })),
+                BuiltInVerdict::Unknown => Err(anyhow::Error::new(BuiltInNotClassified {
+                    id: what.to_string(),
+                })),
+            },
             Judgement::Chat => Err(anyhow::Error::new(ChatWithheld {
                 id: what.to_string(),
             })),
@@ -2558,6 +2630,55 @@ mod tests {
             .insert_node_with_member_of("jwt", &note, "c-1", 1)
             .await;
         assert_eq!(requests.lock().unwrap().len(), 1, "the note itself is sent");
+    }
+
+    // ── The built-in backstop (ADR-037) ──────────────────────────────────────────
+
+    /// The writer is the last check: a built-in item, an edge to one, or a subject the
+    /// local store cannot classify is refused before any request, whatever path called.
+    #[tokio::test]
+    async fn the_writer_refuses_a_built_in_item_before_any_request() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_dir, ns) = local_store().await;
+        let root = put(&ns, "text", "seeded", None, seed()).await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let writer = writer.with_built_in_gate(BuiltInGate::new(ns));
+        let withheld = |e: &anyhow::Error| e.downcast_ref::<BuiltInWithheld>().is_some();
+
+        let row = json!({"id": root, "node_type": "text", "content": "x", "version": 1});
+        let e = writer.insert_node("jwt", &row, 1).await.unwrap_err();
+        assert!(withheld(&e), "insert_node: {e:#}");
+        let e = writer
+            .update_node("jwt", &root, &json!({"content": "y"}), 1, 2)
+            .await
+            .unwrap_err();
+        assert!(withheld(&e), "update_node: {e:#}");
+        let e = writer.delete_node("jwt", &root).await.unwrap_err();
+        assert!(withheld(&e), "delete_node: {e:#}");
+        let edge =
+            json!({"id": "e", "in_node": own, "out_node": root, "relationship_type": "extends"});
+        let e = writer.insert_relationship("jwt", &edge).await.unwrap_err();
+        assert!(withheld(&e), "insert_relationship: {e:#}");
+        assert!(requests.lock().unwrap().is_empty(), "nothing was sent");
+
+        // The person's own node still goes out.
+        writer.delete_node("jwt", &own).await.expect("own node");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_writer_refuses_what_the_store_cannot_classify_as_not_final() {
+        let (writer, requests) = recording_writer(ChatGate::by_type_only()).await;
+        let writer = writer.with_built_in_gate(BuiltInGate::with_unreadable_store());
+        let e = writer.delete_node("jwt", "n-1").await.unwrap_err();
+        assert!(
+            e.downcast_ref::<BuiltInNotClassified>().is_some()
+                && e.downcast_ref::<BuiltInWithheld>().is_none(),
+            "{e:#}"
+        );
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     /// Source-level guard: every public method of the writer that sends a request

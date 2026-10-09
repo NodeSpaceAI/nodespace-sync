@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+use crate::built_in_policy::Verdict as BuiltInVerdict;
 use crate::chat_policy::Subject;
 use crate::push::postgrest::{
     CheckViolation, InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome,
@@ -259,6 +260,18 @@ async fn push_children_edges_skipping(
     if !writer.chat_gate().permits(Subject::Id(parent_id)).await {
         return Ok(0);
     }
+    // Neither is a built-in item (or a parent the local store could not classify): the
+    // cloud holds no built-ins, so an edge from or to one would fail its foreign key.
+    match writer.built_in_gate().judge_node(parent_id).await {
+        BuiltInVerdict::Clear => {}
+        BuiltInVerdict::BuiltIn => return Ok(0),
+        // Not a decision to skip quietly: the caller logs it and the pass is retried.
+        BuiltInVerdict::Unknown => {
+            return Err(anyhow!(
+                "could not read the local store to classify {parent_id}; its edges are not pushed"
+            ))
+        }
+    }
     let children = ns
         .get_children(parent_id)
         .await
@@ -302,12 +315,17 @@ async fn push_children_edges_skipping(
     // `position` is taken over the FULL sibling list before any skipped child is
     // filtered out, so the surviving siblings keep the order values they would
     // have had anyway.
+    // A person-owned parent can hold a built-in child (a custom item filed under a
+    // seeded one's sibling, a seed reconcile): that edge stays local, as the live push
+    // decides for the same edge.
     let owned: Vec<(usize, String)> = children
         .iter()
         .enumerate()
         .filter(|(_, child)| {
             !skip_children.contains(&child.id)
                 && writer.chat_gate().permits_child_of_clear_parent(child)
+                && writer.built_in_gate().judge_child_of_clear_parent(child)
+                    == BuiltInVerdict::Clear
         })
         .map(|(position, child)| (position, child.id.clone()))
         .collect();
@@ -1002,5 +1020,60 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.body.contains(CHAT)));
+    }
+
+    /// The sweep's edge pass: a person-owned parent whose child is a built-in item sends
+    /// the person's other edges and not that one; the built-in item's own pass sends
+    /// nothing; a parent the store cannot classify sends nothing and is not an error.
+    #[tokio::test]
+    async fn the_edge_pass_sends_no_edge_with_a_built_in_item_at_either_end() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::BuiltInGate;
+        use crate::chat_policy::test_support::local_store;
+        use crate::push::postgrest::PostgrestConfig;
+        use std::sync::Arc;
+
+        let (_dir, ns) = local_store().await;
+        let page = put(&ns, "text", "A page", None, json!({})).await;
+        let own = put(&ns, "text", "ordinary", Some(&page), json!({})).await;
+        let built_in = put(&ns, "text", "seeded", Some(&page), seed()).await;
+        let under = put(&ns, "text", "guidance", Some(&built_in), json!({})).await;
+
+        let (base, requests) = recording_cloud().await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        )
+        .with_built_in_gate(BuiltInGate::new(ns.clone()));
+
+        let n = push_children_edges(&ns, &writer, "jwt", &page, true)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "only the person's own child's edge");
+        assert_eq!(
+            push_children_edges(&ns, &writer, "jwt", &built_in, true)
+                .await
+                .unwrap(),
+            0
+        );
+        let blind = writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::with_unreadable_store());
+        assert!(
+            push_children_edges(&ns, &blind, "jwt", &page, true)
+                .await
+                .is_err(),
+            "an unreadable store is an error to retry, not a quiet skip"
+        );
+
+        let sent = requests.lock().unwrap();
+        for forbidden in [&built_in, &under] {
+            assert!(
+                sent.iter().all(|r| !r.body.contains(forbidden.as_str())
+                    && !r.head.contains(forbidden.as_str())),
+                "{forbidden} must not appear in any request"
+            );
+        }
+        assert!(sent.iter().any(|r| r.body.contains(own.as_str())));
     }
 }

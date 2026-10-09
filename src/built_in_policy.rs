@@ -21,10 +21,16 @@
 //! - the live push judges one event at a time through [`BuiltInGate::withholds`],
 //!   walking the `has_child` ancestry of the node it was handed.
 //!
+//! The writer asks the same gate again as its last check, so a path that reaches it
+//! directly (the sweep's writes, the one-time migration push) cannot send a built-in
+//! item either; the batch passes also leave such nodes and edges out before they get
+//! that far.
+//!
 //! A live push that cannot read the local store withholds (fail closed): the push
 //! sweep delivers an upsert later if it turns out to be the person's own. A delete
-//! withheld that way is not queued (the node is gone locally, so nothing rediscovers
-//! it); that needs a store read error at that very instant.
+//! withheld that way is queued in the pending-delete outbox (the node is gone locally,
+//! so nothing else would rediscover it) and re-asked on the next drain, which sends it
+//! once the store can answer and drops it if the node turns out to be built in.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -49,7 +55,7 @@ pub fn is_built_in_root(node: &Node) -> bool {
 
 /// What the gate concluded about a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
+pub enum Verdict {
     /// Not built in and nothing above it is.
     Clear,
     /// A built-in root, or filed beneath one.
@@ -65,6 +71,9 @@ enum Local {
     /// A store that fails every read, for the fail-closed tests.
     #[cfg(test)]
     Unreadable,
+    /// A real store that reads only while the flag is set.
+    #[cfg(test)]
+    Switchable(Arc<NodeService>, Arc<std::sync::atomic::AtomicBool>),
 }
 
 impl Local {
@@ -73,6 +82,14 @@ impl Local {
             Local::Store(ns) => ns.get_node(id).await.map_err(|_| ()),
             #[cfg(test)]
             Local::Unreadable => Err(()),
+            #[cfg(test)]
+            Local::Switchable(ns, readable) => {
+                if readable.load(std::sync::atomic::Ordering::SeqCst) {
+                    ns.get_node(id).await.map_err(|_| ())
+                } else {
+                    Err(())
+                }
+            }
         }
     }
 
@@ -81,6 +98,14 @@ impl Local {
             Local::Store(ns) => ns.get_parent(id).await.map_err(|_| ()),
             #[cfg(test)]
             Local::Unreadable => Err(()),
+            #[cfg(test)]
+            Local::Switchable(ns, readable) => {
+                if readable.load(std::sync::atomic::Ordering::SeqCst) {
+                    ns.get_parent(id).await.map_err(|_| ())
+                } else {
+                    Err(())
+                }
+            }
         }
     }
 }
@@ -122,6 +147,19 @@ impl BuiltInGate {
         }
     }
 
+    /// A gate over a real store that can be made unreadable and readable again.
+    #[cfg(test)]
+    pub(crate) fn with_switchable_store(
+        ns: Arc<NodeService>,
+    ) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let readable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = Self {
+            local: Some(Local::Switchable(ns, readable.clone())),
+            known: Arc::default(),
+        };
+        (gate, readable)
+    }
+
     fn remember(&self, id: &str) {
         if let Ok(mut known) = self.known.lock() {
             known.insert(id.to_string());
@@ -148,6 +186,37 @@ impl BuiltInGate {
     /// when either end is held back by [`Self::withholds_node`].
     pub async fn withholds_edge(&self, from: &str, to: &str) -> bool {
         self.withholds_node(from).await || self.withholds_node(to).await
+    }
+
+    /// The gate's verdict on node `id`, for the callers that tell a built-in item (final)
+    /// from a store that could not answer (retried later).
+    pub async fn judge_node(&self, id: &str) -> Verdict {
+        self.classify(bare(id)).await
+    }
+
+    /// The verdict on the edge between `from` and `to`: built in when either end is,
+    /// else unclassified when either end could not be read, else clear.
+    pub async fn judge_edge(&self, from: &str, to: &str) -> Verdict {
+        let (a, b) = (self.judge_node(from).await, self.judge_node(to).await);
+        if a == Verdict::BuiltIn || b == Verdict::BuiltIn {
+            Verdict::BuiltIn
+        } else if a == Verdict::Unknown || b == Verdict::Unknown {
+            Verdict::Unknown
+        } else {
+            Verdict::Clear
+        }
+    }
+
+    /// The verdict on `child`, a child of a parent already judged clear: it is built
+    /// in only if it is a built-in root itself, so a pass over many siblings does not
+    /// walk every child's ancestry again.
+    pub fn judge_child_of_clear_parent(&self, child: &Node) -> Verdict {
+        if self.local.is_some() && is_built_in_root(child) {
+            self.remember(&child.id);
+            Verdict::BuiltIn
+        } else {
+            Verdict::Clear
+        }
     }
 
     async fn classify(&self, id: &str) -> Verdict {

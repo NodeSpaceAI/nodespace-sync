@@ -42,15 +42,15 @@ use crate::state::SyncStateManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::built_in_policy::BuiltInGate;
+use crate::built_in_policy::{BuiltInGate, Verdict as BuiltInVerdict};
 use crate::chat_policy::Subject;
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
 use crate::conflict_handling::{ConflictHandling, LocalAction};
 use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{
-    ChatNotClassified, ChatWithheld, FkViolation, InsertNodeOutcome, MemberPermission,
-    PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
+    BuiltInNotClassified, BuiltInWithheld, ChatNotClassified, ChatWithheld, FkViolation,
+    InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -387,6 +387,22 @@ pub async fn retry_pending_deletes(
                     "pending delete retry: an AI chat's delete is never sent"
                 );
                 cleared.push(node_id.clone());
+            }
+            // A built-in item's delete is never sent (the cloud holds none).
+            Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
+                debug!(
+                    node_id,
+                    "pending delete retry: a built-in item's delete is never sent"
+                );
+                cleared.push(node_id.clone());
+            }
+            // The local store could not say whether this is a built-in item: kept for
+            // the next drain, like the chat case below.
+            Err(e) if e.downcast_ref::<BuiltInNotClassified>().is_some() => {
+                warn!(
+                    node_id,
+                    "pending delete retry: could not classify against the local store — the outbox keeps it for the next drain"
+                );
             }
             // The local store could not say whether this is a chat. Not final, so the
             // delete stays queued and is asked again on the next drain; the ones
@@ -1088,6 +1104,29 @@ where
             debug!("supabase push skip: the settings node and its edges stay on the device");
             return Ok(());
         }
+        // A delete whose node could not be classified because the local store is
+        // unreadable is owed to the cloud if the node turns out to be the person's own,
+        // and nothing else would rediscover it (the node is gone locally): park it in
+        // the outbox, which asks again once the store answers. A built-in item's delete
+        // reaching the cloud is a harmless no-op (the cloud holds none).
+        // Only for a delete that is the person's own event and that the chat policy
+        // permits: a chat's unclassified delete is deliberately never queued (a retry
+        // could not tell it from an ordinary node), and a cloud-originated delete is
+        // never echoed back.
+        if let DomainEvent::NodeDeleted { id, node_type } = &envelope.event {
+            if !EchoGuard::is_own_event(envelope.metadata.source_client_id.as_deref())
+                && !self.withheld_by_chat_policy(&envelope.event).await
+                && self.built_in_gate.judge_node(id).await == BuiltInVerdict::Unknown
+            {
+                let _ = node_type;
+                warn!(
+                    node_id = %id,
+                    "supabase push skip delete: the local store could not be read, queued for retry"
+                );
+                self.queue_delete_retry(id).await;
+                return Ok(());
+            }
+        }
         // An AI chat, anything under one, and any edge touching one stays on the
         // device unless the person switched chat sync on (ADR-085 §3). This is the
         // live path's candidate filter; the writer holds the same line again.
@@ -1788,6 +1827,21 @@ where
                     node_id,
                     "supabase push delete: withheld, an AI chat stays on the device"
                 );
+            }
+            // A built-in item's delete is never sent and owes the cloud nothing.
+            Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
+                debug!(
+                    node_id,
+                    "supabase push delete: withheld, a built-in item stays on the device"
+                );
+            }
+            // The store could not be read at the writer's check: owed, so queued.
+            Err(e) if e.downcast_ref::<BuiltInNotClassified>().is_some() => {
+                warn!(
+                    node_id,
+                    "supabase push delete: could not classify against the local store — queued for retry"
+                );
+                self.queue_delete_retry(&node_id).await;
             }
             // The local store could not say whether this is a chat. The node is gone
             // locally, so a retry could never classify it (a missing node reads as
@@ -5339,6 +5393,135 @@ mod tests {
         );
         cancel.cancel();
         let _ = handle.await;
+    }
+
+    // ── A delete withheld because the store was unreadable is queued and retried ──
+
+    /// A delete the cloud itself raised (an echo) is never queued, whatever the store says.
+    #[tokio::test]
+    async fn an_echoed_delete_is_not_queued_when_the_store_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(tombstone_script("n-1"), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.built_in_gate = BuiltInGate::with_unreadable_store();
+        let mut ev = env_delete("n-1");
+        ev.metadata.source_client_id = Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string());
+        consumer.handle_event(ev).await.unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A delete the chat policy cannot classify is the chat design's call (never queued: a
+    /// retry could not tell a chat from an ordinary node), whatever the built-in gate says.
+    #[tokio::test]
+    async fn an_unclassifiable_chat_delete_is_not_queued_by_the_built_in_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(tombstone_script("n-1"), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.built_in_gate = BuiltInGate::with_unreadable_store();
+        consumer.writer = consumer.writer.clone().with_chat_gate(
+            crate::chat_policy::ChatGate::with_unreadable_store(
+                crate::chat_policy::ChatSyncSetting::unknown(),
+            ),
+        );
+        consumer.handle_event(env_delete("n-1")).await.unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A script that tombstones `id` and refuses everything else.
+    fn tombstone_script(id: &str) -> Arc<crate::push::test_server::Script> {
+        let prefix = format!("/rest/v1/nodes?id=eq.{id}");
+        Arc::new(move |_, path| {
+            if path.starts_with(&prefix) {
+                (200, r#"[{"id":"x","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    /// The person's own node is deleted while the local store cannot be read: nothing
+    /// is sent then, the delete is parked in the outbox, and once the store answers the
+    /// drain sends it exactly once.
+    #[tokio::test]
+    async fn an_own_nodes_delete_withheld_for_an_unreadable_store_is_queued_and_sent_later() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let own = put(&ns, "text", "mine", None, json!({})).await;
+        let (gate, readable) = BuiltInGate::with_switchable_store(ns);
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(tombstone_script(&own), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.built_in_gate = gate.clone();
+        consumer.writer = consumer.writer.clone().with_built_in_gate(gate);
+
+        readable.store(false, std::sync::atomic::Ordering::SeqCst);
+        consumer.handle_event(env_delete(&own)).await.unwrap();
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent blind");
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            std::slice::from_ref(&own)
+        );
+        // Still unreadable: the drain keeps it and sends nothing.
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            0
+        );
+        assert_eq!(state.lock().await.pending_deletes().len(), 1);
+
+        readable.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1
+        );
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1, "sent exactly once");
+    }
+
+    /// The same queued delete, when the node is still there and turns out to be built in,
+    /// leaves the outbox unsent. (If the node is already gone locally and was never seen
+    /// as built in, the delete is sent; the cloud holds no such row, so it is a no-op.)
+    #[tokio::test]
+    async fn a_queued_delete_of_a_built_in_item_is_dropped_unsent() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let root = put(&ns, "text", "seeded", None, seed()).await;
+        let (gate, readable) = BuiltInGate::with_switchable_store(ns);
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(tombstone_script(&root), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.built_in_gate = gate.clone();
+        consumer.writer = consumer.writer.clone().with_built_in_gate(gate);
+
+        readable.store(false, std::sync::atomic::Ordering::SeqCst);
+        consumer.handle_event(env_delete(&root)).await.unwrap();
+        assert_eq!(state.lock().await.pending_deletes().len(), 1);
+        readable.store(true, std::sync::atomic::Ordering::SeqCst);
+        retry_pending_deletes(&consumer.writer, "jwt", &state).await;
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a built-in delete is never sent"
+        );
     }
 
     /// A local store that cannot be read withholds rather than guesses.
