@@ -515,6 +515,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             conflicts: Some(conflicts.clone()),
             rls_rejection: Some(rls_rejection.clone()),
             chat_gate: chat_gate.clone(),
+            built_in_gate: nodespace_sync::built_in_policy::BuiltInGate::new(node_service.clone()),
         });
 
         // Tracks whether the background startup catch-up (below) has finished. The

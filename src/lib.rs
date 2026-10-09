@@ -14,6 +14,7 @@
 //! See ADR-028 (Open-Core Repo Separation) and ADR-031 (Daemon-Client Architecture).
 
 pub mod auth;
+pub mod built_in_policy;
 pub mod chat_policy;
 pub mod conflict;
 pub mod conflict_handling;
