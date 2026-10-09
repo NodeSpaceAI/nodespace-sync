@@ -6081,6 +6081,117 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// A database whose person was removed (wipe done, state `Removed`), then signed
+    /// in again with the answer `bind_identity` gives now.
+    async fn readmit_after_removal(
+        outcome_body: &str,
+    ) -> (CloudSyncSvc, tempfile::TempDir, anyhow::Result<String>) {
+        readmit_after_removal_as(outcome_body, None).await
+    }
+
+    /// Same, with the database recorded as bound by `other_uid` (another account).
+    async fn readmit_after_removal_as(
+        outcome_body: &str,
+        other_uid: Option<&str>,
+    ) -> (CloudSyncSvc, tempfile::TempDir, anyhow::Result<String>) {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme", "person-ws-1")],
+            r#"{"outcome":"bound","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+        )
+        .await;
+        let (svc, dir, pg) = svc_for_worker_with(&worker, "", pg).await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        svc.deactivate_locked().await;
+        {
+            let mut st = svc.sync_state.lock().await;
+            st.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
+            st.set_workspace_terminal(WorkspaceTerminal::Removed);
+            if let Some(uid) = other_uid {
+                st.set_bound_person_id("person-ws-1", uid);
+            }
+            st.save().unwrap();
+        }
+        pg.rpc("bind_identity", "200 OK", outcome_body);
+        let result = browser_sign_in(&svc, &worker, "tenant_acme").await;
+        (svc, dir, result)
+    }
+
+    /// The owner added a removed person again and the person signs in, with no
+    /// sign-out and no restart: the removed marker is lifted, consent is asked for
+    /// again (the data was wiped) and the status is the confirmation screen.
+    #[tokio::test]
+    async fn a_removed_person_who_is_readded_and_signs_in_again_is_brought_back() {
+        for body in [
+            r#"{"outcome":"readmitted","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+            r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+        ] {
+            let (svc, _dir, result) = readmit_after_removal(body).await;
+            result.unwrap();
+            {
+                let st = svc.sync_state.lock().await;
+                assert_eq!(st.workspace_terminal(), None, "{body}");
+                assert_eq!(st.removal_at(), None, "{body}");
+            }
+            let reloaded = SyncStateManager::load(super::super::sync_state_path(
+                &svc.state_root,
+                &svc.config.user_id,
+                &svc.default_db_id,
+            ))
+            .unwrap();
+            assert_eq!(reloaded.workspace_terminal(), None, "persisted: {body}");
+            let ns = registry_ns(&svc, &svc.default_db_id).await;
+            assert!(
+                !crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
+                "the wiped data needs the first-sync confirmation again: {body}"
+            );
+            assert!(svc.first_sync.is_pending().await, "{body}");
+            svc.deactivate_locked().await;
+        }
+    }
+
+    /// A bind the cloud does not accept, or one that reports the person is still not
+    /// active, must never lift the removed marker.
+    #[tokio::test]
+    async fn a_still_removed_person_keeps_the_removed_marker_on_sign_in() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        for body in [
+            r#"{"outcome":"refused"}"#,
+            r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"removed","role":"member"}"#,
+            r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"suspended","role":"member"}"#,
+        ] {
+            let (svc, _dir, _result) = readmit_after_removal(body).await;
+            assert_eq!(
+                svc.sync_state.lock().await.workspace_terminal(),
+                Some(WorkspaceTerminal::Removed),
+                "{body}"
+            );
+            svc.deactivate_locked().await;
+        }
+    }
+
+    /// Another account that the cloud accepts does not lift a removal recorded for
+    /// the account this database was bound by: that needs the unbind.
+    #[tokio::test]
+    async fn another_account_does_not_lift_the_removal_of_the_bound_one() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let (svc, _dir, _r) = readmit_after_removal_as(
+            r#"{"outcome":"readmitted","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+            Some("some-other-account"),
+        )
+        .await;
+        assert_eq!(
+            svc.sync_state.lock().await.workspace_terminal(),
+            Some(WorkspaceTerminal::Removed)
+        );
+        svc.deactivate_locked().await;
+    }
+
     #[tokio::test]
     async fn failing_outcomes_unbind_push_nothing_and_show_the_exact_text() {
         for (body, text, expected_reason) in [

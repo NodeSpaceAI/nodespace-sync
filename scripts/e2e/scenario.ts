@@ -469,6 +469,25 @@ await step("14d", "M is re-added and signs in again (token lifetime back to the 
   return `AddPerson=${a.outcome}; ${bound}; M holds the workspace node again`;
 });
 
+// The real-world order: no sign-out, no unbind, no restart. The removed marker must not survive a bind the cloud accepts.
+await step("14e", "M is removed again, then re-added and just signs in again (no sign-out, no unbind, no restart): the removed state is lifted, the first-sync confirmation is asked again and M catches up", "sync", async () => {
+  if (!(await content(dM, oNode))) throw new Blocked("M did not catch up after readmission (step 14d)", "sync");
+  dM.markNow();
+  const r = await dO.client.call("sync", "RemovePerson", { email: M.email });
+  if (r.outcome !== "removed") throw new Error(`RemovePerson answered ${JSON.stringify(r)}`);
+  await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M writes after the second removal" }).catch(() => {});
+  const wiped = await until("M wipe", async () => dM.client.call("node", "GetNode", { nodeId: oNode }).then(() => null, (e: any) => (e.grpc?.code === 5 ? true : null)), 7 * 60000, 3000).catch(() => false);
+  if (!wiped) throw new Blocked(`M still holds the workspace node 7 minutes after removal; last status ${dM.lastState()}`, "sync (removal wipe)");
+  const evicted = await until("M evicted status", async () => (dM.statuses.slice(dM.mark).find((x) => x.state === "EVICTED") ?? null), 30000).catch(() => null);
+  if (!evicted) throw new Error("no EVICTED status was reported");
+  const a = await dO.client.call("sync", "AddPerson", { email: M.email, role: "member" });
+  const bound = await bindAs(dM, M, "M (re-added, plain sign-in)"); // no SignOut, no BindTenant("")
+  await until("M catches up", async () => (await content(dM, oNode)) != null, 120000, 2000);
+  const parked = dM.statuses.slice(dM.mark).find((x) => x.state === "EVICTED");
+  if (parked) throw new Error(`M was parked as EVICTED again after the sign-in: ${parked.detail}`);
+  return `AddPerson=${a.outcome}; ${bound}; M holds the workspace node again`;
+});
+
 // Can O's identity write in the workspace right now, as the database sees it (RLS helper under the authenticated role)?
 const dbCanWrite = async () => (await pg.begin(async (tx) => {
   await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: O.id, role: "authenticated" })}, true)`;
