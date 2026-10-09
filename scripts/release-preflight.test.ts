@@ -77,6 +77,7 @@ describe('values (shape only)', () => {
     expect(failed(checkIdentities(good))).toEqual([]);
     expect(failed(checkIdentities({ ...good, APPLE_TEAM_ID: 'ZZZZZ99999' }))).toEqual(['identity.APPLE_SIGNING_IDENTITY', 'identity.APPLE_INSTALLER_IDENTITY']);
     expect(failed(checkIdentities({ ...good, APPLE_SIGNING_IDENTITY: good.APPLE_INSTALLER_IDENTITY }))).toEqual(['identity.APPLE_SIGNING_IDENTITY']);
+    expect(failed(checkIdentities({ ...good, APPLE_SIGNING_IDENTITY: good.APPLE_SIGNING_IDENTITY + ' ' }))).toEqual(['identity.APPLE_SIGNING_IDENTITY']);
     expect(failed(checkIdentities({ ...good, APPLE_INSTALLER_IDENTITY: '' }))).toEqual(['identity.APPLE_INSTALLER_IDENTITY']);
     expect(failed(checkIdentities({ ...good, APPLE_SIGNING_IDENTITY: 'Developer ID Application: N' }))).toEqual(['identity.APPLE_SIGNING_IDENTITY']);
   });
@@ -143,6 +144,10 @@ describe('workflow invariants break when the workflow does', () => {
   test('a model bundled without the checksum', () => {
     expect(ids(mutate('bun run scripts/download-models.ts --bundle --verify-only', 'true'))).toEqual(['workflow.model-sha']);
   });
+  test('a check is not satisfied by a comment', () => {
+    expect(ids(mutate('bun run scripts/download-models.ts --bundle --verify-only', 'true') + '\n# download-models.ts --bundle --verify-only\n')).toEqual(['workflow.model-sha']);
+    expect(ids(mutate('fetch-tags: true', 'fetch-tags: false').replace('jobs:', '# fetch-tags: true\njobs:'))).toEqual(['workflow.core-tags']);
+  });
   test('a trigger other than manual dispatch', () => {
     expect(ids(mutate('  workflow_dispatch:', '  workflow_dispatch:\n  push:\n    branches: [main]')).includes('workflow.trigger')).toBe(true);
   });
@@ -155,6 +160,8 @@ describe('workflow invariants break when the workflow does', () => {
     expect(ids(mutate('bun scripts/release-preflight.ts --env', 'true'))).toEqual(['workflow.preflight-first']);
     expect(ids(mutate('build-sync-pkg.sh --dry-run', 'true'))).toEqual(['workflow.dry-run-first']);
     expect(ids(mutate('runs-on: macos-14', 'runs-on: ubuntu-latest'))).toEqual(['workflow.runner']);
+    expect(ids(mutate('runs-on: macos-14', 'runs-on: macos-14-large'))).toEqual(['workflow.runner']);
+    expect(ids(mutate('runs-on: macos-14', 'runs-on: macos-15-intel'))).toEqual(['workflow.runner']);
   });
 });
 

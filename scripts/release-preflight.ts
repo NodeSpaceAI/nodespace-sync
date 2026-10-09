@@ -96,7 +96,7 @@ export function checkAnonKey(key: string | undefined): Finding {
   if (parts.length === 3) {
     try {
       const role = JSON.parse(Buffer.from(parts[1], 'base64url').toString()).role;
-      if (role !== 'anon') return fail('anon-key', `SYNC_ANON_KEY is a JWT with role '${role}', expected 'anon' (a service-role key must never be baked into the installer)`);
+      if (role !== 'anon') return fail('anon-key', `SYNC_ANON_KEY is a JWT whose role is not 'anon' (a service-role key must never be baked into the installer)`);
       return ok('anon-key', 'SYNC_ANON_KEY is a JWT with role anon');
     } catch {
       return fail('anon-key', 'SYNC_ANON_KEY looks like a JWT but its payload cannot be read');
@@ -113,18 +113,18 @@ export function checkIdentities(env: Record<string, string | undefined>): Findin
     ['APPLE_SIGNING_IDENTITY', 'Developer ID Application: '],
     ['APPLE_INSTALLER_IDENTITY', 'Developer ID Installer: '],
   ];
-  const team = env.APPLE_TEAM_ID?.trim();
+  const team = env.APPLE_TEAM_ID;
   for (const [name, prefix] of specs) {
-    const v = env[name]?.trim();
-    if (!v) {
-      out.push(fail(`identity.${name}`, `${name} is empty or unset`));
+    const v = env[name];
+    if (!v || v !== v.trim()) {
+      out.push(fail(`identity.${name}`, `${name} is empty, unset or has leading/trailing whitespace`));
       continue;
     }
     const m = v.match(/^(Developer ID (?:Application|Installer)): .+ \(([A-Z0-9]{10})\)$/);
     if (!m || !v.startsWith(prefix)) {
       out.push(fail(`identity.${name}`, `${name} must look like "${prefix}Name (TEAMID)"`));
     } else if (team && m[2] !== team) {
-      out.push(fail(`identity.${name}`, `${name} names team ${m[2]} but APPLE_TEAM_ID is ${team}; notarization would reject the signature`));
+      out.push(fail(`identity.${name}`, `${name} names a team that is not APPLE_TEAM_ID; notarization would reject the signature`));
     } else {
       out.push(ok(`identity.${name}`, `${name} has the shape "${prefix}Name (TEAMID)"${team ? ' and the notarization team' : ''}`));
     }
@@ -212,7 +212,9 @@ export function loadSources(): Sources {
 
 const refs = (text: string, kind: 'secrets' | 'vars') => new Set([...text.matchAll(new RegExp(`\\b${kind}\\.([A-Z][A-Z0-9_]*)`, 'g'))].map((m) => m[1]));
 
-export function checkWorkflow(wf: string, tauriMinMacos: string): Finding[] {
+export function checkWorkflow(wfRaw: string, tauriMinMacos: string): Finding[] {
+  // Comments never count: a check satisfied by prose would be a false pass.
+  const wf = wfRaw.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
   const out: Finding[] = [];
   const knownSecrets = new Set([...REQUIRED_SECRETS, ...OPTIONAL_SECRETS]);
   const knownVars = new Set([...REQUIRED_VARS, ...OPTIONAL_VARS]);
@@ -230,11 +232,11 @@ export function checkWorkflow(wf: string, tauriMinMacos: string): Finding[] {
 
   const target = wf.match(/^\s+MACOSX_DEPLOYMENT_TARGET:\s*"?([0-9.]+)"?\s*$/m)?.[1];
   out.push(target === tauriMinMacos ? ok('workflow.deployment-target', `MACOSX_DEPLOYMENT_TARGET ${target} equals the bundle's minimum macOS`) : fail('workflow.deployment-target', `MACOSX_DEPLOYMENT_TARGET is ${target ?? 'unset'} but the bundle's minimumSystemVersion is ${tauriMinMacos}`));
-  out.push(/repository:\s*NodeSpaceAI\/nodespace-core[\s\S]*?fetch-tags:\s*true/.test(wf) ? ok('workflow.core-tags', 'the core checkout fetches tags (the release profile needs the tag at the pin)') : fail('workflow.core-tags', 'the core checkout must set fetch-depth: 0 and fetch-tags: true; without tags `git describe --exact-match` finds none'));
+  out.push(/repository:\s*NodeSpaceAI\/nodespace-core(?:(?!\n\s*- name:)[\s\S])*?fetch-depth:\s*0(?:(?!\n\s*- name:)[\s\S])*?fetch-tags:\s*true/.test(wf) ? ok('workflow.core-tags', 'the core checkout fetches tags (the release profile needs the tag at the pin)') : fail('workflow.core-tags', 'the core checkout must set fetch-depth: 0 and fetch-tags: true; without tags `git describe --exact-match` finds none'));
   out.push(/toolchain:\s*\$\{\{\s*steps\.toolchain\.outputs\.channel\s*\}\}/.test(wf) && wf.includes('.core/rust-toolchain.toml') ? ok('workflow.toolchain', "the Rust toolchain is core's pinned channel") : fail('workflow.toolchain', "the Rust toolchain must come from .core/rust-toolchain.toml (core's pin), not 'stable'"));
   out.push(wf.includes('download-models.ts --bundle --verify-only') ? ok('workflow.model-sha', "the staged model is verified with core's pinned SHA-256") : fail('workflow.model-sha', 'the embedding model is bundled without core\'s SHA-256 verification (download-models.ts --bundle --verify-only)'));
   out.push(/^on:\s*\n\s+workflow_dispatch:\s*$/m.test(wf) && !/^\s+(push|pull_request|pull_request_target|schedule|release):/m.test(wf) ? ok('workflow.trigger', 'the workflow runs on manual dispatch only') : fail('workflow.trigger', 'the workflow holds signing certificates and must only run on workflow_dispatch'));
-  out.push(/runs-on:\s*macos-(1[4-9]|latest)\b/.test(wf) ? ok('workflow.runner', 'runs on an Apple-Silicon macOS runner') : fail('workflow.runner', 'must run on macos-14 or newer (Apple Silicon)'));
+  out.push(/^\s+runs-on:\s*macos-(1[4-9]|latest)\s*(#.*)?$/m.test(wf) ? ok('workflow.runner', 'runs on an Apple-Silicon macOS runner') : fail('workflow.runner', 'must run on macos-14 or newer (Apple Silicon)'));
   const pre = wf.search(/run:\s*bun scripts\/release-preflight\.ts/);
   const certs = wf.indexOf('security create-keychain');
   out.push(pre >= 0 && certs >= 0 && pre < certs ? ok('workflow.preflight-first', 'the preflight runs before the certificates are imported') : fail('workflow.preflight-first', 'the preflight step must run before the certificate import'));
@@ -244,8 +246,10 @@ export function checkWorkflow(wf: string, tauriMinMacos: string): Finding[] {
   return out;
 }
 
-export function checkScripts(s: Pick<Sources, 'pkgLib' | 'buildPkg' | 'buildApp'>): Finding[] {
+export function checkScripts(raw: Pick<Sources, 'pkgLib' | 'buildPkg' | 'buildApp'>): Finding[] {
   const out: Finding[] = [];
+  const strip = (t: string) => t.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  const s = { pkgLib: strip(raw.pkgLib), buildPkg: strip(raw.buildPkg), buildApp: strip(raw.buildApp) };
   const sign = s.pkgLib.slice(s.pkgLib.indexOf('ns_sign_bundle()'));
   const calls = sign.split('\n').filter((l) => /\bcodesign --force\b/.test(l));
   const allHardened = calls.length >= 3 && calls.every((l) => l.includes('--options runtime') && l.includes('--timestamp'));

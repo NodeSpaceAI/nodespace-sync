@@ -77,13 +77,13 @@ ns_check_identities() {
         echo "error: APPLE_SIGNING_IDENTITY must look like \"Developer ID Application: Name (TEAMID)\"" >&2; bad=1
     else
         t="${BASH_REMATCH[2]}"
-        [ -z "$team" ] || [ "$t" = "$team" ] || { echo "error: APPLE_SIGNING_IDENTITY names team $t but APPLE_TEAM_ID is $team" >&2; bad=1; }
+        [ -z "$team" ] || [ "$t" = "$team" ] || { echo "error: APPLE_SIGNING_IDENTITY names a team that is not APPLE_TEAM_ID" >&2; bad=1; }
     fi
     if ! [[ "$inst" =~ $re ]] || [ "${BASH_REMATCH[1]}" != Installer ]; then
         echo "error: APPLE_INSTALLER_IDENTITY must look like \"Developer ID Installer: Name (TEAMID)\"" >&2; bad=1
     else
         t="${BASH_REMATCH[2]}"
-        [ -z "$team" ] || [ "$t" = "$team" ] || { echo "error: APPLE_INSTALLER_IDENTITY names team $t but APPLE_TEAM_ID is $team" >&2; bad=1; }
+        [ -z "$team" ] || [ "$t" = "$team" ] || { echo "error: APPLE_INSTALLER_IDENTITY names a team that is not APPLE_TEAM_ID" >&2; bad=1; }
     fi
     [ "$bad" = 0 ]
 }

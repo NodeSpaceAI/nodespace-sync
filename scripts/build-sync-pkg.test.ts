@@ -196,7 +196,7 @@ exec /usr/bin/productbuild "\${args[@]}"`;
       [{ APPLE_SIGNING_IDENTITY: 'Developer ID Installer: Test (ABCDE12345)' }, 'APPLE_SIGNING_IDENTITY must look like'],
       [{ APPLE_INSTALLER_IDENTITY: 'Developer ID Application: Test (ABCDE12345)' }, 'APPLE_INSTALLER_IDENTITY must look like'],
       [{ APPLE_SIGNING_IDENTITY: 'Test (ABCDE12345)' }, 'APPLE_SIGNING_IDENTITY must look like'],
-      [{ APPLE_TEAM_ID: 'ZZZZZ99999' }, 'names team ABCDE12345 but APPLE_TEAM_ID is ZZZZZ99999'],
+      [{ APPLE_TEAM_ID: 'ZZZZZ99999' }, 'names a team that is not APPLE_TEAM_ID'],
     ] as [Record<string, string>, string][]) {
       const { b } = signed({ APPLE_ID: 'a@b.c', APPLE_PASSWORD: 'x', APPLE_TEAM_ID: 'ABCDE12345', ...extra });
       expect(b.r.status).not.toBe(0);

@@ -88,7 +88,7 @@ jobs:
           [ -n "$rev" ] || { echo "::error::no core pin in Cargo.toml"; exit 1; }
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
-      - name: Check out core at the pin (private)
+      - name: Check out core at the pin
         uses: actions/checkout@v4
         with:
           repository: NodeSpaceAI/nodespace-core
@@ -106,7 +106,7 @@ jobs:
       - name: Read core's Rust toolchain pin
         id: toolchain
         run: |
-          channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' .core/rust-toolchain.toml | head -1)"
+          channel="$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' .core/rust-toolchain.toml | head -1)"
           [ -n "$channel" ] || { echo "::error::no channel in .core/rust-toolchain.toml"; exit 1; }
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
@@ -157,6 +157,10 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" "$(security list-keychains -d user | xargs)"
           security set-key-partition-list -S apple-tool:,apple:,codesign: \
             -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          # Fail here, not after the build, if the certificates are not the named identities.
+          identities="$(security find-identity -v "$KEYCHAIN_PATH")"
+          printf '%s\n' "$identities" | grep -qF "$APPLE_SIGNING_IDENTITY" || { echo "::error::the imported certificates do not provide the identity APPLE_SIGNING_IDENTITY"; exit 1; }
+          printf '%s\n' "$identities" | grep -qF "$APPLE_INSTALLER_IDENTITY" || { echo "::error::the imported certificates do not provide the identity APPLE_INSTALLER_IDENTITY"; exit 1; }
 
       - name: Build the Sync app (release)
         env:
