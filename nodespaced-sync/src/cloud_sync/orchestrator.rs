@@ -1504,9 +1504,13 @@ impl PushSweepContext {
                         // yet (an admin just added this person) or a child inserted
                         // ahead of its collection. The node stays unsynced and a later
                         // sweep retries it. The guard is shared with the live push.
+                        //
+                        // Never a person node: it is the identity (the owner's seeded
+                        // person, ADR-037) and is not content the database can refuse.
+                        let is_person = by_id.get(&id).is_some_and(|n| n.node_type == "person");
                         let repeated = match &self.conflicts {
-                            Some(c) => c.rls_insert_may_drop(&id).await,
-                            None => false,
+                            Some(c) if !is_person => c.rls_insert_may_drop(&id).await,
+                            _ => false,
                         };
                         if let (true, Some(conflicts), Some(node)) =
                             (repeated, &self.conflicts, by_id.get(&id))
@@ -6134,6 +6138,88 @@ mod tests {
                     .push((id.to_string(), LocalAction::DropLocal));
                 Ok(true)
             })
+        }
+    }
+
+    /// The owner's seeded person node: the cloud refuses every person through the node
+    /// RPC and, when it already holds the id (the sign-in bind created it), the sweep
+    /// must treat it as present: no insert attempt, no `rls` conflict, no drop. When
+    /// the cloud does not hold it, a repeated refusal still never drops the person.
+    #[tokio::test]
+    async fn push_sweep_never_inserts_or_drops_the_owners_person_node() {
+        for cloud_holds_it in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+            let person = ns
+                .query_nodes_by_type("person", false)
+                .await
+                .unwrap()
+                .remove(0)
+                .id;
+            let person_for_script = person.clone();
+            let script: Arc<CloudScript> = Arc::new(move |method, path| {
+                match method {
+                "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => (
+                    403,
+                    r#"{"code":"42501","message":"not authorized to insert a person node via insert_node_with_member_of"}"#
+                        .to_string(),
+                ),
+                "GET" if cloud_holds_it
+                    && path.starts_with("/rest/v1/nodes")
+                    && path.contains(&format!("id=eq.{person_for_script}")) =>
+                {
+                    (
+                        200,
+                        r#"[{"version":1,"modified_at":"2026-10-09T15:00:00+00:00","is_deleted":false,"relationships":[]}]"#
+                            .to_string(),
+                    )
+                }
+                _ => (200, "[]".to_string()),
+            }
+            });
+            let (base, seen) = spawn_scripted_cloud(script).await;
+            let (mut ctx, _state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            let journal = test_journal(dir.path());
+            let local = Arc::new(RecordingLocal {
+                active: true,
+                calls: Default::default(),
+            });
+            ctx.conflicts = Some(
+                ConflictHandling::new(journal.clone(), local.clone())
+                    .with_repeat_gap(std::time::Duration::ZERO),
+            );
+
+            for _ in 0..3 {
+                ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+
+            assert!(
+                local
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(n, _)| *n != person),
+                "the person is never dropped (cloud holds it: {cloud_holds_it})"
+            );
+            assert!(
+                journal.read_all().iter().all(|e| e.node_id != person),
+                "no conflict is journaled for the person (cloud holds it: {cloud_holds_it})"
+            );
+            assert!(ns.get_node(&person).await.unwrap().is_some());
+            if cloud_holds_it {
+                assert!(
+                    seen.lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, path, _)| path.starts_with("/rest/v1/rpc/"))
+                        .all(|(_, _, body)| !body.contains(&person)),
+                    "no insert is attempted for a person the cloud holds"
+                );
+            }
         }
     }
 

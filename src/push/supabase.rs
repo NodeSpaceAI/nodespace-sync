@@ -1735,6 +1735,11 @@ where
     /// rebase onto, so the local node is dropped like a lost-access subtree and the
     /// edit is journaled with cause `rls` (ADR-096 §7).
     async fn handle_rls_insert_rejected(&self, id: &str, push: &PushNode) {
+        // Never drop a person node: it is the identity (the owner's seeded person,
+        // ADR-037), not content the database can refuse.
+        if push.row.get("node_type").and_then(Value::as_str) == Some("person") {
+            return;
+        }
         if let Some(conflicts) = &self.conflicts {
             // The drop waits for a refusal that repeats well after the first one
             // (membership lag, a child ahead of its collection); the node stays
