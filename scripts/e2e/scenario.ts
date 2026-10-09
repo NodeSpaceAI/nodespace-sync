@@ -122,7 +122,7 @@ await step("6b", "built-in items never reach the cloud: none of core's seeded sc
   await until("control note in the cloud", async () => cloudNode(ctl.nodeId), 25000);
   await sleep(6000);
   const after = await q(`select id from ${SCHEMA}.nodes where id in (${list()})`);
-  const seeded = await q(`select id from ${SCHEMA}.nodes where properties::text like '%_seed%'`);
+  const seeded = await q(`select id from ${SCHEMA}.nodes where properties::text like '%\\_seed%'`);
   if (after.length || seeded.length) throw new Error(`a built-in item reached the cloud: by id=${JSON.stringify(after)} by _seed=${JSON.stringify(seeded)}`);
   return `${found.length} seeded items checked (${[...new Set(found.map((f) => f.type))].join(",")}), none in the cloud before or after; ${pick.type} ${pick.id.slice(0, 8)} ${edit}; the control note reached the cloud`;
 });
@@ -347,7 +347,7 @@ await step("16b", "sync resumes by itself (suspended-state poll, every 5 minutes
 });
 await step("17", "after the whole run the cloud holds no chat-family row and no built-in (seeded) row", "cloud", async () => {
   const fam = await q(`select id, node_type from ${SCHEMA}.nodes where lower(node_type) like 'ai-chat%'`);
-  const seeded = await q(`select id, node_type from ${SCHEMA}.nodes where properties::text like '%_seed%'`);
+  const seeded = await q(`select id, node_type from ${SCHEMA}.nodes where properties::text like '%\\_seed%'`);
   if (fam.length || seeded.length) throw new Error(`chat-family=${JSON.stringify(fam)} seeded=${JSON.stringify(seeded)}`);
   const [n] = await q(`select count(*)::int n from ${SCHEMA}.nodes`);
   return `0 chat-family rows, 0 seeded rows among ${n.n} cloud nodes`;

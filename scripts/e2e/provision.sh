@@ -9,7 +9,7 @@
 set -euo pipefail
 . "$(dirname "$0")/env.sh"
 S=$1; OWNER=$2; NAME=${3:-}
-case "$S" in tenant_*) ;; *) echo "provision.sh: the first argument is the full schema name (tenant_...), got $S" >&2; exit 2;; esac
+case "$S" in tenant_*[!a-z0-9_]*|tenant_) echo "provision.sh: bad schema name $S" >&2; exit 2;; tenant_*) ;; *) echo "provision.sh: the first argument is the full schema name (tenant_...), got $S" >&2; exit 2;; esac
 [ "${RESET:-0}" = 1 ] && psqlc -d postgres -c "DROP SCHEMA IF EXISTS $S CASCADE" >/dev/null 2>&1
 sed "s/__TENANT_SCHEMA__/$S/g" "$CLOUD_REPO/db/tenant-schema.sql" | psqlc -d postgres -f - 2>&1 | grep -v NOTICE || true
 # EXPOSE_SCHEMA_SQL, extracted verbatim from cloud-worker/src/management.rs
