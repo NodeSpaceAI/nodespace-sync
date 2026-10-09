@@ -160,12 +160,13 @@ fn the_sync_commands_are_granted_to_the_main_window_only() {
     for command in commands {
         let name = format!("plugin:nodespace-sync|{command}");
         if command == "uninstall_sync" {
-            // It always resolves with a report. Here the bundled uninstaller is not beside the
-            // test binary, so the report is `failed` before anything runs (nothing is signed
-            // out and no administrator prompt is shown).
-            let report = invoke(&main, &name).expect("uninstall_sync from main reaches the command");
-            assert_eq!(report["outcome"], "failed", "{name}: {report}");
-            assert_eq!(report["signed_out"], false, "{name}: {report}");
+            // It needs the bundled uninstaller, which a test app has no resource directory
+            // for, so it stops before signing out or showing any administrator prompt.
+            let reached = invoke(&main, &name).expect_err("no resources: the command's own error");
+            assert!(
+                reached.contains("could not locate the app's resources"),
+                "{name} from main should reach the command, got: {reached}"
+            );
         } else {
             let reached =
                 invoke(&main, &name).expect_err("no daemon link: the command's own error");
