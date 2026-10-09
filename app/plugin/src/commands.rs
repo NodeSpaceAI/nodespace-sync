@@ -11,7 +11,7 @@ use tokio_stream::StreamExt;
 use crate::link::DaemonLink;
 use crate::pb::cloud_sync_service_client::CloudSyncServiceClient;
 use crate::pb::conflict_notification::Cause;
-use crate::pb::sync_status_event::State;
+use crate::pb::sync_status_event::{Reason, State};
 use crate::pb::{
     BindTenantRequest, CancelSignInRequest, ConfirmFirstSyncRequest, ConflictNotification,
     InitiateOAuthRequest, SignOutRequest, SyncStatusEvent, WatchConflictsRequest,
@@ -50,7 +50,14 @@ pub struct SyncStatus {
     /// That state's name in the proto, such as `AUTH_REQUIRED`; `UNKNOWN` for a number this
     /// plugin does not know (a newer daemon).
     pub state_name: String,
+    /// The daemon's display text. The frontend shows it and never branches on it.
     pub detail: String,
+    /// The daemon's `SyncStatusEvent.Reason` number: why the state is what it is.
+    pub reason: i32,
+    /// That reason's name in the proto, such as `REMOVED` or `BIND_REFUSED`
+    /// (`REASON_UNSPECIFIED` when there is none); `UNKNOWN` for a number this plugin does
+    /// not know (a newer daemon). This is what the frontend acts on.
+    pub reason_name: String,
     /// Email of the signed-in user; empty when signed out.
     pub user_email: String,
     /// Present with `AWAITING_FIRST_SYNC_CONFIRMATION`: what the confirmation shows.
@@ -71,10 +78,16 @@ impl From<SyncStatusEvent> for SyncStatus {
             .map(|s| s.as_str_name())
             .unwrap_or("UNKNOWN")
             .to_string();
+        let reason_name = Reason::try_from(event.reason)
+            .map(|r| r.as_str_name())
+            .unwrap_or("UNKNOWN")
+            .to_string();
         Self {
             state: event.state,
             state_name,
             detail: event.detail,
+            reason: event.reason,
+            reason_name,
             user_email: event.user_email,
             first_sync: event.first_sync.map(|p| FirstSyncPrompt {
                 workspace_name: p.workspace_name,

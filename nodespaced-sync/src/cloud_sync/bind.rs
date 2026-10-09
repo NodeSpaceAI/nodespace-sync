@@ -89,6 +89,18 @@ impl Outcome {
         }
     }
 
+    /// The typed reason the status stream carries for a failing outcome; the app acts
+    /// on this, never on the text.
+    pub(crate) fn status_reason(self) -> crate::pb::sync_status_event::Reason {
+        use crate::pb::sync_status_event::Reason;
+        match self {
+            Self::Bound | Self::AlreadyBound | Self::Readmitted => Reason::Unspecified,
+            Self::UidConflict => Reason::BindUidConflict,
+            Self::PersonConflict => Reason::BindPersonConflict,
+            Self::Refused => Reason::BindRefused,
+        }
+    }
+
     pub(crate) fn to_pb(self) -> crate::pb::BindOutcome {
         use crate::pb::BindOutcome as Pb;
         match self {

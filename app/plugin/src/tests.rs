@@ -430,6 +430,48 @@ fn a_state_number_this_plugin_does_not_know_is_named_unknown() {
     assert_eq!((status.state, status.state_name.as_str()), (999, "UNKNOWN"));
 }
 
+#[test]
+fn every_status_reason_reaches_the_frontend_by_its_proto_name() {
+    use crate::pb::sync_status_event::Reason;
+    let mut seen = 0;
+    for number in 0..64 {
+        let Ok(reason) = Reason::try_from(number) else {
+            continue;
+        };
+        let status = SyncStatus::from(SyncStatusEvent {
+            reason: number,
+            ..Default::default()
+        });
+        assert_eq!(status.reason, number);
+        assert_eq!(status.reason_name, reason.as_str_name());
+        seen += 1;
+    }
+    assert!(seen >= 8, "the proto defines the reasons the frontend knows");
+    let removed = SyncStatus::from(SyncStatusEvent {
+        state: State::Evicted as i32,
+        detail: "any wording at all".into(),
+        reason: Reason::Removed as i32,
+        ..Default::default()
+    });
+    assert_eq!(removed.reason_name, "REMOVED");
+}
+
+#[test]
+fn a_status_reason_this_plugin_does_not_know_is_named_unknown() {
+    let status = SyncStatus::from(SyncStatusEvent {
+        reason: 999,
+        ..Default::default()
+    });
+    assert_eq!((status.reason, status.reason_name.as_str()), (999, "UNKNOWN"));
+}
+
+#[test]
+fn the_status_the_frontend_receives_has_a_reason_and_a_reason_name_field() {
+    let json = serde_json::to_value(SyncStatus::from(SyncStatusEvent::default())).unwrap();
+    assert_eq!(json["reason_name"], "REASON_UNSPECIFIED");
+    assert_eq!(json["reason"], 0);
+}
+
 // ─── Commands before the daemon link exists ──────────────────────────────────────────────
 
 #[tokio::test]
