@@ -6086,6 +6086,14 @@ mod tests {
     async fn readmit_after_removal(
         outcome_body: &str,
     ) -> (CloudSyncSvc, tempfile::TempDir, anyhow::Result<String>) {
+        readmit_after_removal_as(outcome_body, None).await
+    }
+
+    /// Same, with the database recorded as bound by `other_uid` (another account).
+    async fn readmit_after_removal_as(
+        outcome_body: &str,
+        other_uid: Option<&str>,
+    ) -> (CloudSyncSvc, tempfile::TempDir, anyhow::Result<String>) {
         use nodespace_sync::state::WorkspaceTerminal;
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let pg = postgrest_with(
@@ -6104,6 +6112,9 @@ mod tests {
             let mut st = svc.sync_state.lock().await;
             st.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
             st.set_workspace_terminal(WorkspaceTerminal::Removed);
+            if let Some(uid) = other_uid {
+                st.set_bound_person_id("person-ws-1", uid);
+            }
             st.save().unwrap();
         }
         pg.rpc("bind_identity", "200 OK", outcome_body);
@@ -6162,6 +6173,23 @@ mod tests {
             );
             svc.deactivate_locked().await;
         }
+    }
+
+    /// Another account that the cloud accepts does not lift a removal recorded for
+    /// the account this database was bound by: that needs the unbind.
+    #[tokio::test]
+    async fn another_account_does_not_lift_the_removal_of_the_bound_one() {
+        use nodespace_sync::state::WorkspaceTerminal;
+        let (svc, _dir, _r) = readmit_after_removal_as(
+            r#"{"outcome":"readmitted","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+            Some("some-other-account"),
+        )
+        .await;
+        assert_eq!(
+            svc.sync_state.lock().await.workspace_terminal(),
+            Some(WorkspaceTerminal::Removed)
+        );
+        svc.deactivate_locked().await;
     }
 
     #[tokio::test]

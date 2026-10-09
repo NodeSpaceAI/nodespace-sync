@@ -398,7 +398,7 @@ async fn roll_back(ctx: &BindContext<'_>) {
 /// an explicit `active` (or none, which the function sends for an active person) does;
 /// anything else keeps the marker.
 fn lifts_removal(status: Option<&str>) -> bool {
-    matches!(status, None | Some("active"))
+    status == Some("active")
 }
 
 /// Bind `ctx.db_id` to `workspace` with the person's own session `jwt`: discovery,
@@ -421,9 +421,6 @@ pub(crate) async fn bind_workspace(
         .await
         .context("workspace discovery")?;
     let row = pick_row(&rows, workspace)?;
-    let plan = plan(ctx, row, person_hint).await?;
-    let uid = jwt_subject(jwt).ok_or_else(|| anyhow!("the session token carries no user id"))?;
-
     // A removal whose wipe was cut short is finished before anything is bound again:
     // the bind below must not strand leftovers or run on a half-wiped database.
     super::status::complete_pending_wipe(ctx.ns, ctx.sync_state)
@@ -433,6 +430,9 @@ pub(crate) async fn bind_workspace(
     // The data is gone from this device, so the first sync is confirmed again.
     let was_removed = ctx.sync_state.lock().await.workspace_terminal()
         == Some(nodespace_sync::state::WorkspaceTerminal::Removed);
+
+    let plan = plan(ctx, row, person_hint).await?;
+    let uid = jwt_subject(jwt).ok_or_else(|| anyhow!("the session token carries no user id"))?;
 
     // Consent belongs to one account on one workspace: a database that was not
     // bound to this workspace by this same account has not confirmed its first sync
@@ -483,7 +483,9 @@ pub(crate) async fn bind_workspace(
     let saved = {
         let mut st = ctx.sync_state.lock().await;
         st.set_bound_person_id(&plan.person, &uid);
-        if was_removed && lifts_removal(result.status.as_deref()) {
+        let prior_removal_at = st.removal_at();
+        let lifted = was_removed && same_account && lifts_removal(result.status.as_deref());
+        if lifted {
             // The cloud takes this person as active again: the removal is over. The
             // gate still reads the person's row before any session runs, so a person
             // who is removed again is wiped again rather than resumed.
@@ -495,7 +497,12 @@ pub(crate) async fn bind_workspace(
             // version, so the sweep has nothing to send for it.
             st.mark_synced(&plan.person, version.max(0) as u64);
         }
-        st.save()
+        let r = st.save();
+        if r.is_err() && lifted {
+            st.set_workspace_terminal(nodespace_sync::state::WorkspaceTerminal::Removed);
+            st.restore_removal_at(prior_removal_at);
+        }
+        r
     };
     if let Err(e) = saved {
         // Without the record the member's seeded person would not stay protected.
