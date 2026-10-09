@@ -39,7 +39,7 @@ function nodespaceSyncInstallationCheck() {
         // command that cannot run, counts as "no".
         var ok = function (r) { return r === 0 || r === true; };
         // P1: a NodeSpace app is running.
-        if (ok(system.run('/usr/bin/pgrep', '-f', '^/Applications/NodeSpace\\.app/Contents/MacOS/NodeSpace( |$)'))) {
+        if (ok(system.run('/usr/bin/pgrep', '-f', '^/Applications/NodeSpace\\.app/Contents/MacOS/nodespace-(sync-)?app( |$)'))) {
             return refuse('NodeSpace is running', 'Quit NodeSpace, then run the installer again.');
         }
         // P2: the installing user has the nodespace-cli Homebrew formula's service loaded.

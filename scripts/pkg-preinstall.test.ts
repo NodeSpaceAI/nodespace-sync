@@ -3,11 +3,14 @@
 // these tests build a fixture "volume" whose app has executables that write a sentinel file if
 // they are ever run, and shims for pgrep and launchctl (the real ones are never called).
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { RES, cleanupAll, lib, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
 
 setDefaultTimeout(30_000);
+
+// The pgrep pattern for P1 (an extended regular expression over the full command line).
+const P1_PATTERN = '^/Applications/NodeSpace\\.app/Contents/MacOS/nodespace-(sync-)?app( |$)';
 afterAll(cleanupAll);
 
 const MSG = {
@@ -80,7 +83,21 @@ describe.skipIf(!onMac)('preinstall', () => {
   test('P1 matches the app executable only (not the sidecar daemon)', () => {
     const t = setup({ running: true });
     t.run();
-    expect(t.calls()[0]).toContain('/Applications/NodeSpace\\.app/Contents/MacOS/NodeSpace( |$)');
+    expect(t.calls()[0]).toContain(`pgrep -f ${P1_PATTERN}`);
+  });
+
+  test('P1 pattern matches the real app executables of core and Sync, and nothing else in the bundle', () => {
+    const re = new RegExp(P1_PATTERN);
+    const syncBin = readFileSync(join(import.meta.dir, '..', 'app', 'Cargo.toml'), 'utf8').match(/\[\[bin\]\]\s*name\s*=\s*"([^"]+)"/)?.[1];
+    expect(syncBin).toBe('nodespace-sync-app');
+    const dir = '/Applications/NodeSpace.app/Contents/MacOS/';
+    for (const exe of [syncBin!, 'nodespace-app']) {
+      expect(re.test(`${dir}${exe}`)).toBe(true);
+      expect(re.test(`${dir}${exe} --some-arg`)).toBe(true);
+    }
+    for (const side of ['nodespaced', 'nodespace', 'nodespace-skill-installer', 'NodeSpace', 'nodespace-app-helper']) {
+      expect(re.test(`${dir}${side}`)).toBe(false);
+    }
   });
 
   test('P2: the Homebrew formula service loaded for the user stops the install', () => {
