@@ -56,7 +56,8 @@ export const initialChatSyncState: ChatSyncState = { kind: 'hidden' };
 /** What a finished read shows: the section, or nothing when there is no usable reply. */
 export function onChatSyncRead(state: ChatSyncState, info: ChatSyncInfo | null): ChatSyncState {
   if (state.kind === 'saving' || state.kind === 'confirming') return state;
-  if (!info) return { kind: 'hidden' };
+  // A refusal stays on screen even when the read that follows it fails.
+  if (!info) return state.kind === 'failed' ? state : { kind: 'hidden' };
   // A refusal stays on screen while the fresh numbers replace the old ones.
   return state.kind === 'failed' ? { kind: 'failed', info, message: state.message } : { kind: 'ready', info };
 }

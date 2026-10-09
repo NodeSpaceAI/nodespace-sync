@@ -79,7 +79,6 @@ describe('the Sync AI chats section', () => {
 
   it('a refusal keeps the setting off, shows the daemon\'s message and reads the numbers again', async () => {
     let calls = 0;
-    daemon(reply('off', 3), () => new Error('confirm the upload of 4 chats before turning on Sync AI chats'));
     mockInvoke.mockImplementation(async (command: string) => {
       if (command === GET) return reply('off', ++calls === 1 ? 3 : 4);
       throw 'confirm the upload of 4 chats before turning on Sync AI chats';

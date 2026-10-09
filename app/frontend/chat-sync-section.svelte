@@ -52,11 +52,19 @@
     if (state.kind === 'failed') await read();
   }
 
+  // The number shown is the one the daemon will check: read it fresh when the person asks.
+  async function turnOn() {
+    await read();
+    state = requestTurnOn(state);
+  }
+
   async function off() {
     const current = state;
     state = await turnOff(state, setChatSync, () => {
       if (current.kind === 'ready' || current.kind === 'failed') state = { kind: 'saving', info: current.info };
     });
+    // A refused or timed-out turn-off may still have been applied: read it again.
+    if (state.kind === 'failed') await read();
   }
 </script>
 
@@ -80,7 +88,7 @@
           <p class="text-destructive m-0 mb-3 text-sm leading-relaxed" role="alert" data-testid="chat-sync-failed">{state.message}</p>
         {/if}
         {#if state.info.value === 'off'}
-          <Button variant="outline" size="sm" disabled={state.kind === 'saving'} onclick={() => (state = requestTurnOn(state))}>{CHAT_SYNC_TURN_ON}</Button>
+          <Button variant="outline" size="sm" disabled={state.kind === 'saving'} onclick={turnOn}>{CHAT_SYNC_TURN_ON}</Button>
         {:else if state.info.value === 'on'}
           <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed">{CHAT_SYNC_OFF_NOTE}</p>
           <Button variant="outline" size="sm" disabled={state.kind === 'saving'} onclick={off}>{CHAT_SYNC_TURN_OFF}</Button>

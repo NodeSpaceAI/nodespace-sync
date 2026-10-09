@@ -145,7 +145,9 @@ describe('reading again', () => {
     expect(onChatSyncRead(confirming, info('on'))).toBe(confirming);
   });
 
-  it('shows nothing when there is no reply', () => {
+  it('shows nothing when there is no reply, but keeps a refusal on screen', () => {
     expect(onChatSyncRead(ready('on'), null)).toEqual({ kind: 'hidden' });
+    const failed: ChatSyncState = { kind: 'failed', info: info('off'), message: 'no' };
+    expect(onChatSyncRead(failed, null)).toBe(failed);
   });
 });
