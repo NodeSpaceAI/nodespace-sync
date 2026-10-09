@@ -9,6 +9,7 @@ import type { SyncStatus, Workspace } from '../../app/frontend/account';
 import type { AddedPerson, Member, PersonEntry } from '../../app/frontend/people';
 import type { ConflictEvent } from '../../app/frontend/workspace-state';
 import type { UninstallReport } from '../../app/frontend/uninstall';
+import type { ChatSyncInfo } from '../../app/frontend/chat-sync';
 import listWorkspacesFixture from '../../app/frontend/fixtures/list-workspaces.json';
 
 declare const __REGISTERED__: string[];
@@ -17,7 +18,12 @@ declare const __REASONS__: Record<string, number>;
 declare const __EVENTS__: { status: string; conflict: string };
 
 /** The argument keys each command takes (the plugin's `person_id` arrives as `personId`). */
-const ARG_KEYS: Record<string, string> = { add_person: 'email,role', remove_person: 'email', set_person_role: 'personId,role' };
+const ARG_KEYS: Record<string, string> = {
+  add_person: 'email,role',
+  remove_person: 'email',
+  set_person_role: 'personId,role',
+  set_chat_sync: 'confirmedUploadCount,enabled'
+};
 
 const PREFIX = 'plugin:nodespace-sync|';
 
@@ -39,6 +45,9 @@ let workspaces: Workspace[] = structuredClone(listWorkspacesFixture) as Workspac
 let members: Member[] = [];
 let people: PersonEntry[] = [];
 let uninstallReport: UninstallReport = { outcome: 'removed', signed_out: true, sign_out_error: null, detail: '' };
+/** The "Sync AI chats" setting as the daemon holds it: off by default, with the chats on this device not yet in the workspace. */
+const CHAT_SYNC_DEFAULT: ChatSyncInfo = { value: 'off', upload_count: 3, private_collection_ready: true, workspace_name: '' };
+let chatSync: ChatSyncInfo = { ...CHAT_SYNC_DEFAULT };
 
 export function emit(event: string, payload: unknown) {
   for (const l of listeners.get(event) ?? []) l({ payload });
@@ -56,6 +65,11 @@ function setStatus(next: Partial<SyncStatus>) {
 }
 
 const viewerRole = () => members.find((m) => m.status === 'active' && m.email === status.user_email)?.role ?? null;
+
+/** Whether the daemon has a workspace session to read the AI chat setting from. */
+const signedIn = () => status.state_name !== 'AUTH_REQUIRED' && status.state_name !== 'AUTHENTICATING';
+const NOT_SIGNED_IN = 'the AI chat setting is available while you are signed in to a workspace';
+const chatSyncReply = (): ChatSyncInfo => ({ ...chatSync, workspace_name: workspaces.find((w) => w.current)?.display_name ?? '' });
 
 /** The daemon's refusal, as the plugin hands it to the frontend: the message alone. */
 const refuse = (message: string) => Promise.reject(message);
@@ -116,6 +130,22 @@ const handlers: Record<string, Handler> = {
     members = members.map((m) => (m.person_id === id ? { ...m, role: next } : m));
     people = people.map((p) => (members.find((m) => m.person_id === id)?.email === p.email ? { ...p, role: next } : p));
   },
+  get_chat_sync: () => (signedIn() ? chatSyncReply() : refuse(NOT_SIGNED_IN)),
+  set_chat_sync: (args) => {
+    if (!signedIn()) return refuse(NOT_SIGNED_IN);
+    if (args?.enabled === true) {
+      // Turning on needs the number of chats the person was shown to be the current one.
+      const count = chatSync.upload_count;
+      if (args.confirmedUploadCount !== count) {
+        return refuse(`confirm the upload of ${count} ${count === 1 ? 'chat' : 'chats'} before turning on Sync AI chats`);
+      }
+      // The chats on this device are uploaded: none are waiting any more.
+      chatSync = { ...chatSync, value: 'on', upload_count: 0 };
+    } else {
+      chatSync = { ...chatSync, value: 'off' };
+    }
+    return chatSyncReply();
+  },
   confirm_first_sync: () => {
     setStatus({ state_name: 'SYNCING', detail: '', first_sync: null });
   },
@@ -172,14 +202,16 @@ const control = {
     members = [];
     people = [];
     uninstallReport = { outcome: 'removed', signed_out: true, sign_out_error: null, detail: '' };
+    chatSync = { ...CHAT_SYNC_DEFAULT };
   },
   /** Merges onto the current status and emits it, as the plugin's forwarder does. */
   setStatus,
-  seed(data: { workspaces?: Workspace[]; members?: Member[]; people?: PersonEntry[]; uninstall?: UninstallReport }) {
+  seed(data: { workspaces?: Workspace[]; members?: Member[]; people?: PersonEntry[]; uninstall?: UninstallReport; chatSync?: Partial<ChatSyncInfo> }) {
     if (data.workspaces) workspaces = data.workspaces;
     if (data.members) members = data.members;
     if (data.people) people = data.people;
     if (data.uninstall) uninstallReport = data.uninstall;
+    if (data.chatSync) chatSync = { ...chatSync, ...data.chatSync };
   },
   emitConflict: (event: ConflictEvent) => emit(__EVENTS__.conflict, event),
   /** The next call of `command` fails with `message` until cleared (message null). */

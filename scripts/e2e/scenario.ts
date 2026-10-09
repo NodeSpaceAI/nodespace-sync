@@ -407,8 +407,11 @@ await step("14", "M's daemon applies the removed state: wipes workspace data, ke
   if (!wiped) throw new Blocked(`M still holds the workspace node 7 minutes after removal; last status ${dM.lastState()} "${dM.statuses.at(-1)?.detail}"`, "sync (removal wipe)");
   const chat = await dM.client.call("node", "GetNode", { nodeId: mAiChat }).then(() => true, () => false);
   if (!chat) throw new Error("the local AI chat was wiped");
-  const sts = [...new Set(dM.statuses.map((x) => `${x.state}${x.detail ? ":" + x.detail : ""}`))].slice(-3);
-  return `workspace node gone ${secs}s after M's first rejected write, local AI chat kept; M statuses: ${JSON.stringify(sts)}`;
+  const evicted = await until("M evicted status", async () => (dM.statuses.find((x) => x.state === "EVICTED") ?? null), 30000).catch(() => null);
+  if (!evicted) throw new Error("no EVICTED status was reported");
+  if (evicted.reason !== "REMOVED") throw new Error(`the evicted state carried reason ${evicted.reason}, expected REMOVED (detail "${evicted.detail}")`);
+  const sts = [...new Set(dM.statuses.map((x) => `${x.state}${x.reason && x.reason !== "REASON_UNSPECIFIED" ? "/" + x.reason : ""}${x.detail ? ":" + x.detail : ""}`))].slice(-3);
+  return `workspace node gone ${secs}s after M's first rejected write, local AI chat kept; EVICTED with reason ${evicted.reason}; M statuses: ${JSON.stringify(sts)}`;
 });
 
 await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, clean rebind, no data resurrection", "sync", async () => {
@@ -446,9 +449,10 @@ await step("14c", "removal is also detected on the token-refresh path: with no w
   if (!wiped) throw new Error(`M still holds the workspace node ${secs}s after its removal (last status ${dM.lastState()} "${dM.statuses.at(-1)?.detail}")`);
   if (secs > 150) throw new Error(`the wipe took ${secs}s: that is more likely the 5-minute reconcile than the refresh path (about 2 minutes)`);
   if (!(await dM.client.call("node", "GetNode", { nodeId: mAiChat }).then(() => true, () => false))) throw new Error("the local AI chat was wiped");
-  const evicted = dM.statuses.slice(dM.mark).some((x) => x.state === "EVICTED");
+  const evicted = dM.statuses.slice(dM.mark).find((x) => x.state === "EVICTED");
   if (!evicted) throw new Error("no EVICTED status was reported");
-  return `wiped ${secs}s after the removal with no write from M; local AI chat kept; EVICTED reported`;
+  if (evicted.reason !== "REMOVED") throw new Error(`the evicted state carried reason ${evicted.reason}, expected REMOVED (detail "${evicted.detail}")`);
+  return `wiped ${secs}s after the removal with no write from M; local AI chat kept; EVICTED reported with reason ${evicted.reason}`;
 });
 
 await step("14d", "M is re-added and signs in again (token lifetime back to the default): readmitted, catches up", "sync", async () => {
@@ -485,10 +489,12 @@ await step("15a", "operator suspends the workspace (role nodespace_operator): th
   return `workspace_state=${st.status}; write gate before=${before} during=${during}; O's write stayed local; operator role cannot read tables`;
 });
 
-await step("15b", "daemon reports the suspended state and stops pushing (on the first refused write, or within 5 minutes)", "sync", async () => {
-  const seen = await until("suspended state", async () => (dO.statuses.slice(dO.mark).find((x) => x.state === "SUBSCRIPTION_EXPIRED" || /suspend/i.test(x.detail ?? "")) ?? null), 7 * 60000, 3000).catch(() => null);
-  if (seen) return `state=${seen.state} "${seen.detail}" after ${Math.round((Date.now() - suspendedAt) / 1000)}s`;
-  throw new Blocked(`the cloud refuses the writes but, 7 minutes later, the daemon still reports "${dO.lastState()}"`, "sync (suspension)");
+await step("15b", "daemon reports the suspended state with the typed reason SUSPENDED and stops pushing (on the first refused write, or within 5 minutes)", "sync", async () => {
+  // The state and the typed reason are what the app acts on; the wording of the detail is never matched.
+  const seen = await until("suspended state", async () => (dO.statuses.slice(dO.mark).find((x) => x.state === "SUBSCRIPTION_EXPIRED") ?? null), 7 * 60000, 3000).catch(() => null);
+  if (!seen) throw new Blocked(`the cloud refuses the writes but, 7 minutes later, the daemon still reports "${dO.lastState()}"`, "sync (suspension)");
+  if (seen.reason !== "SUSPENDED") throw new Error(`the suspended state carried reason ${seen.reason}, expected SUSPENDED (detail "${seen.detail}")`);
+  return `state=${seen.state} reason=${seen.reason} "${seen.detail}" after ${Math.round((Date.now() - suspendedAt) / 1000)}s`;
 });
 
 let reactivatedAt = 0;

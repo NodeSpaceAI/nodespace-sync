@@ -4,10 +4,21 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import ChatSyncSection from './chat-sync-section.svelte';
+import type { SyncStatus } from './account';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 
+const noEmit = () => {};
+let emit: (status: SyncStatus) => void = noEmit;
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (_event: string, handler: (e: { payload: SyncStatus }) => void) => {
+    emit = (payload) => handler({ payload });
+    return () => {};
+  })
+}));
+
+const CONNECTED_A: SyncStatus = { state: 6, state_name: 'CONNECTED', detail: '', user_email: 'a@acme.test', reason: 0, reason_name: 'REASON_UNSPECIFIED' };
 const GET = 'plugin:nodespace-sync|get_chat_sync';
 const SET = 'plugin:nodespace-sync|set_chat_sync';
 const reply = (value: string, upload_count = 2) => ({ value, upload_count, private_collection_ready: true, workspace_name: 'Acme' });
@@ -31,9 +42,10 @@ describe('the Sync AI chats section', () => {
   beforeEach(() => {
     cleanup();
     mockInvoke.mockReset();
+    emit = noEmit;
   });
 
-  it('renders nothing when there is no signed-in workspace to read the setting from', async () => {
+  it('renders nothing when there is no signed-in workspace', async () => {
     mockInvoke.mockRejectedValue('the AI chat setting is available while you are signed in to a workspace');
     render(ChatSyncSection);
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith(GET));
@@ -108,5 +120,42 @@ describe('the Sync AI chats section', () => {
     expect((await screen.findByTestId('chat-sync-text')).textContent).toContain('could not be read');
     expect(screen.queryByRole('button', { name: 'Turn on' })).toBeNull();
     expect(sets()).toHaveLength(0);
+  });
+
+  it('appears when a sign-in finishes after the section was shown, and goes when the session ends', async () => {
+    let session = false;
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === GET) {
+        if (!session) throw 'the AI chat setting is available while you are signed in to a workspace';
+        return reply('off', 2);
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(ChatSyncSection);
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith(GET));
+    await waitFor(() => expect(emit).not.toBe(noEmit));
+    expect(screen.queryByTestId('chat-sync')).toBeNull();
+
+    session = true;
+    emit({ ...CONNECTED_A });
+    expect(await screen.findByTestId('chat-sync')).toBeTruthy();
+
+    session = false;
+    emit({ state: 1, state_name: 'AUTH_REQUIRED', detail: '', user_email: '', reason: 0, reason_name: 'REASON_UNSPECIFIED' });
+    await waitFor(() => expect(screen.queryByTestId('chat-sync')).toBeNull());
+  });
+
+  it('does not read again for a status report that changes neither the state nor the person', async () => {
+    daemon(reply('off'));
+    render(ChatSyncSection);
+    await screen.findByTestId('chat-sync');
+    await waitFor(() => expect(emit).not.toBe(noEmit));
+    const status = CONNECTED_A;
+    emit(status);
+    await waitFor(() => expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2));
+    emit({ ...status, detail: 'still connected' });
+    emit(status);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2);
   });
 });

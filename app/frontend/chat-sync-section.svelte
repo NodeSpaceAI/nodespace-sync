@@ -27,7 +27,7 @@
     uploadConfirmation,
     type ChatSyncState
   } from './chat-sync';
-  import { getChatSync, setChatSync } from './sync-api';
+  import { getChatSync, onStatus, setChatSync } from './sync-api';
 
   let state = $state<ChatSyncState>(initialChatSyncState);
 
@@ -41,7 +41,33 @@
     state = onChatSyncRead(state, info);
   }
 
-  onMount(read);
+  // The setting is readable only with a workspace session, and this section is mounted before
+  // sign-in finishes (the account card sits in the same pane): read again whenever the daemon
+  // reports a different state or person, so it appears on sign-in and goes on sign-out.
+  onMount(() => {
+    void read();
+    let unlisten: (() => void) | undefined;
+    let gone = false;
+    let last = '';
+    (async () => {
+      try {
+        const stop = await onStatus((status) => {
+          const now = `${status.state_name}|${status.user_email}`;
+          if (now === last) return;
+          last = now;
+          void read();
+        });
+        if (gone) stop();
+        else unlisten = stop;
+      } catch {
+        // No status stream: the section keeps what it read when it was shown.
+      }
+    })();
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  });
 
   async function confirm() {
     const current = state;
