@@ -655,11 +655,41 @@ export const mirrorsCheck: Check = {
 
 export const lastLines = (text: string, n: number): string[] => text.trim().split('\n').slice(-n);
 
+/**
+ * The first panic message of each failed test, from the `---- name stdout ----` blocks cargo
+ * prints under `failures:`. Both panic formats: the message on the lines after
+ * `panicked at file:line:col:` (Rust 1.73+), or inline as `panicked at 'msg', file:line`.
+ * Long messages are cut so one assertion cannot flood the summary.
+ */
+export function panicMessages(output: string, maxChars = 400): Map<string, string> {
+  const out = new Map<string, string>();
+  const blocks = output.split(/^---- (\S+) stdout ----$/m);
+  for (let i = 1; i + 1 < blocks.length; i += 2) {
+    const body = blocks[i + 1];
+    const m = /panicked at ([^\n]*?):?\n([\s\S]*?)(?:\nnote: run with|\n\n|\n---- |\nfailures:|$)/.exec(body);
+    let msg = m ? m[2].trim() : '';
+    if (!msg) {
+      const inline = /panicked at '([\s\S]*?)', [^\n]+/.exec(body);
+      msg = inline ? inline[1].trim() : '';
+    }
+    if (msg && !out.has(blocks[i])) out.set(blocks[i], msg.length > maxChars ? `${msg.slice(0, maxChars)}...` : msg);
+  }
+  return out;
+}
+
 /** Failed tests, and compiler errors, out of `cargo test` output (stdout and stderr together). */
 export function summarizeCargoTest(output: string, max: number): string[] {
   const out: string[] = [];
   const failed = [...output.matchAll(/^test (\S+) \.\.\. FAILED$/gm)].map((m) => m[1]);
-  if (failed.length) out.push(`${failed.length} failed test${failed.length === 1 ? '' : 's'}`, ...failed.slice(0, max).map((f) => `  ${f}`));
+  const why = panicMessages(output);
+  if (failed.length) {
+    out.push(`${failed.length} failed test${failed.length === 1 ? '' : 's'}`);
+    for (const f of failed.slice(0, max)) {
+      out.push(`  ${f}`);
+      const msg = why.get(f);
+      if (msg) out.push(...msg.split('\n').map((l) => `    ${l}`));
+    }
+  }
   const compile = [...output.matchAll(/^error(\[E\d+\])?: .+$/gm)].map((m) => m[0]).filter((l) => !/^error: (could not compile|test failed|aborting)/.test(l));
   if (compile.length) out.push(`${compile.length} compiler error${compile.length === 1 ? '' : 's'}`, ...compile.slice(0, max).map((c) => `  ${c}`));
   if (out.length === 0) out.push('cargo test failed with no failed test or compiler error (resolution or build script?)', ...lastLines(output, 20));

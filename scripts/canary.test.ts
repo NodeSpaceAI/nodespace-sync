@@ -20,6 +20,7 @@ import {
   renderCargoErrors,
   scrubCredentials,
   summarizeCargoTest,
+  panicMessages,
   summarizeSvelteCheck,
   runCanary,
   sha256,
@@ -443,6 +444,43 @@ describe('app check summaries', () => {
     expect(s[0]).toBe('2 failed tests');
     expect(s).toContain('  window_capability_tests::the_app_crate_depends_directly');
     expect(s.join('\n')).not.toContain('to rerun');
+  });
+  const WITH_PANICS = [
+    'running 2 tests',
+    'test t::one ... FAILED',
+    'test t::two ... FAILED',
+    '',
+    'failures:',
+    '',
+    '---- t::one stdout ----',
+    "thread 't::one' panicked at src/x.rs:10:9:",
+    'assertion failed: reached.contains("a")',
+    'got: could not locate',
+    'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace',
+    '',
+    '---- t::two stdout ----',
+    "thread 't::two' panicked at 'old style message', src/y.rs:3:5",
+    '',
+    'failures:',
+    '    t::one',
+    '    t::two',
+    '',
+    'test result: FAILED. 0 passed; 2 failed',
+  ].join('\n');
+  test('the first panic message of each failed test follows its name, both panic formats', () => {
+    const s = summarizeCargoTest(WITH_PANICS, 10);
+    expect(s).toEqual([
+      '2 failed tests',
+      '  t::one',
+      '    assertion failed: reached.contains("a")',
+      '    got: could not locate',
+      '  t::two',
+      '    old style message',
+    ]);
+  });
+  test('panic messages are cut at the cap and a test with no block gets none', () => {
+    expect(panicMessages(WITH_PANICS, 10).get('t::one')).toBe('assertion ...');
+    expect(panicMessages('test x ... FAILED').size).toBe(0);
   });
   test('compiler errors are listed and capped', () => {
     const out = 'error[E0432]: unresolved import `a`\nerror[E0599]: no method\nerror: could not compile `x` (lib) due to 2 previous errors';

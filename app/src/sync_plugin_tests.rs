@@ -137,9 +137,25 @@ fn invoke(window: &WebviewWindow<MockRuntime>, command: &str) -> Result<serde_js
         .map_err(|refusal| refusal.to_string())
 }
 
+/// Whether a reply is the capability ACL's refusal ("... not allowed ...") rather than a
+/// command's own result or error.
+fn is_acl_refusal(reply: &Result<serde_json::Value, String>) -> bool {
+    matches!(reply, Err(text) if text.contains("not allowed"))
+}
+
+#[test]
+fn only_the_acl_refusal_wording_counts_as_a_refusal() {
+    let err = |t: &str| Err::<serde_json::Value, String>(t.to_string());
+    assert!(is_acl_refusal(&err("plugin:x|y not allowed on window \"other\"")));
+    assert!(!is_acl_refusal(&err("not connected")));
+    assert!(!is_acl_refusal(&err("could not locate the app's resources: no such file")));
+    assert!(!is_acl_refusal(&Ok(serde_json::json!(null))));
+}
+
 /// Each Sync command reaches the plugin from the `main` window, and from no other window. With
 /// no daemon link the command answers with its own "not connected" error, which tells an
-/// allowed call (the command ran) from a refused one (the ACL said "not allowed").
+/// allowed call (the command ran, whatever it answered) from a refused one (the ACL said
+/// "not allowed").
 #[test]
 fn the_sync_commands_are_granted_to_the_main_window_only() {
     let app = app_with_the_sync_plugin();
@@ -159,27 +175,19 @@ fn the_sync_commands_are_granted_to_the_main_window_only() {
     assert!(commands.contains(&"list_workspaces"), "{commands:?}");
     for command in commands {
         let name = format!("plugin:nodespace-sync|{command}");
-        if command == "uninstall_sync" {
-            // It needs the bundled uninstaller, which a test app has no resource directory
-            // for, so it stops before signing out or showing any administrator prompt.
-            let reached = invoke(&main, &name).expect_err("no resources: the command's own error");
-            assert!(
-                reached.contains("could not locate the app's resources"),
-                "{name} from main should reach the command, got: {reached}"
-            );
-        } else {
-            let reached =
-                invoke(&main, &name).expect_err("no daemon link: the command's own error");
-            assert!(
-                reached.contains("not connected"),
-                "{name} from main should reach the command, got: {reached}"
-            );
-        }
-        let refused =
-            invoke(&other, &name).expect_err("the Sync capability names only the main window");
+        // Allowed means "the ACL did not refuse it": the command ran and failed (or succeeded)
+        // in its own way. What that way is depends on the platform (uninstall_sync needs a
+        // resource directory a test app lacks, and each OS words that error differently), so
+        // only the ACL's refusal wording is pinned, and only here, never the command's error.
+        let reached = invoke(&main, &name);
         assert!(
-            refused.contains("not allowed"),
-            "{name} from another window is refused by the ACL, got: {refused}"
+            !is_acl_refusal(&reached),
+            "{name} from main must not be refused by the ACL, got: {reached:?}"
+        );
+        let refused = invoke(&other, &name);
+        assert!(
+            is_acl_refusal(&refused),
+            "{name} from another window is refused by the ACL, got: {refused:?}"
         );
     }
 }
