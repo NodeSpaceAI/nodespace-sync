@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::state::{AuthState, ReauthReason};
 use crate::auth::token::{TokenEntry, TokenStore};
+use nodespace_sync::auth::refresh::REFRESH_MARGIN;
 use nodespace_sync::error::SyncErrorCategory;
 
 /// Where a refresh grant is redeemed. The daemon has one auth path: the grant is
@@ -45,7 +46,7 @@ pub enum RefreshBackend {
     Worker { worker_url: String },
 }
 
-/// Defaults match's spec: proactive threshold at T-3min before
+/// Defaults: proactive threshold at [`REFRESH_MARGIN`] (3 minutes) before
 /// expiry, request timeout 15s (same as the initial `/token`
 /// exchange in `pkce.rs`).
 #[derive(Debug, Clone)]
@@ -62,10 +63,16 @@ impl RefreshConfig {
             backend: RefreshBackend::Worker {
                 worker_url: worker_url.into(),
             },
-            proactive_threshold: Duration::minutes(3),
+            proactive_threshold: proactive_threshold(),
             request_timeout: std::time::Duration::from_secs(15),
         }
     }
+}
+
+/// The proactive threshold as a chrono duration: the library's single
+/// [`REFRESH_MARGIN`], so the daemon and the library loop can never disagree.
+pub fn proactive_threshold() -> Duration {
+    Duration::seconds(REFRESH_MARGIN.as_secs() as i64)
 }
 
 /// Outcome of a single refresh attempt — surfaced so callers (e.g.
@@ -558,6 +565,7 @@ mod tests {
         // (matching the initial /token exchange).
         let config = RefreshConfig::worker("http://example.invalid");
         assert_eq!(config.proactive_threshold, Duration::minutes(3));
+        assert_eq!(config.proactive_threshold, proactive_threshold());
         assert_eq!(config.request_timeout, std::time::Duration::from_secs(15));
     }
 
@@ -606,6 +614,25 @@ mod tests {
             }
             other => panic!("expected Reauth, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn lifetime_floor_is_exactly_the_refresh_margin() {
+        let t = proactive_threshold();
+        let margin = REFRESH_MARGIN.as_secs() as i64;
+        let resp = |n| RefreshResponse {
+            access_token: "j".into(),
+            refresh_token: Some("r".into()),
+            expires_in: Some(n),
+        };
+        // At the margin: refused. One second above: accepted. The e2e rig's 240 s
+        // tokens are accepted.
+        assert!(matches!(
+            token_entry_from_response(resp(margin), t),
+            Err(RefreshError::Reauth(_))
+        ));
+        assert!(token_entry_from_response(resp(margin + 1), t).is_ok());
+        assert!(token_entry_from_response(resp(240), t).is_ok());
     }
 
     #[test]

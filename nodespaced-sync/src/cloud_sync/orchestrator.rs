@@ -2221,9 +2221,12 @@ fn membership_key(collection: &str, member: &str) -> String {
 /// session survives past the access-token lifetime. Stops on cancel, a
 /// closed bus (sync service gone), a cleared store (logout), or a dead refresh
 /// token.
-/// Wake inside `refresh_if_due`'s 3-min proactive window so the refresh actually
-/// fires and the rotated token reaches the socket before expiry.
-const WAKE_BEFORE_EXPIRY: ChronoDuration = ChronoDuration::minutes(2);
+/// Wake one minute INSIDE `refresh_if_due`'s proactive window (the single
+/// library margin, `REFRESH_MARGIN`, 3 minutes) so the refresh actually fires
+/// and the rotated token reaches the socket before expiry: 2 minutes before
+/// expiry. Derived, not a second margin: it can never fall outside the window.
+const WAKE_BEFORE_EXPIRY: ChronoDuration =
+    ChronoDuration::seconds(nodespace_sync::auth::refresh::REFRESH_MARGIN.as_secs() as i64 - 60);
 /// Never sleep less than this — guards against a busy loop on an already-expired
 /// or oddly short token.
 const IN_SESSION_MIN_SLEEP: Duration = Duration::from_secs(30);
@@ -5695,6 +5698,26 @@ mod tests {
     }
 
     #[test]
+    fn wake_lead_sits_inside_the_refresh_margin() {
+        let margin =
+            ChronoDuration::from_std(nodespace_sync::auth::refresh::REFRESH_MARGIN).unwrap();
+        assert_eq!(WAKE_BEFORE_EXPIRY, ChronoDuration::minutes(2));
+        // The wake must land inside the proactive window or `refresh_if_due`
+        // would skip the refresh and the loop would spin on the floor.
+        assert!(WAKE_BEFORE_EXPIRY < margin);
+        // A token expiring exactly at the wake lead is due under the daemon's threshold.
+        let now = Utc::now();
+        let entry = TokenEntry {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            expires_at: now + WAKE_BEFORE_EXPIRY,
+        };
+        assert!(entry.is_due_for_refresh(crate::auth::refresh::proactive_threshold(), now));
+        // And the rig's 240 s tokens must outlive the margin.
+        assert!(ChronoDuration::seconds(240) > margin);
+    }
+
+    #[test]
     fn in_session_refresh_delay_floors_and_schedules() {
         let now = ts("2026-06-16T10:00:00+00:00");
         // 60-min token ⇒ wake 2 min before expiry = 58 min out.
@@ -5709,7 +5732,7 @@ mod tests {
             in_session_refresh_delay(ts("2026-06-16T09:00:00+00:00"), now),
             IN_SESSION_MIN_SLEEP
         );
-        // Token expiring inside the 2-min wake margin ⇒ floored too.
+        // Token expiring inside the wake lead ⇒ floored too.
         assert_eq!(
             in_session_refresh_delay(ts("2026-06-16T10:01:00+00:00"), now),
             IN_SESSION_MIN_SLEEP
