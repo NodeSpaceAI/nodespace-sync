@@ -131,6 +131,11 @@ pub struct SyncStateData {
     #[serde(default)]
     pub known_chat_ids: Vec<String>,
 
+    /// Ids the cloud files under a chat although the chat's edge never lands here (the
+    /// orphan case), kept for the same reason and cleared the same way.
+    #[serde(default)]
+    pub chat_child_ids: Vec<String>,
+
     /// The Supabase uid (`sub`) that `bound_person_id` was bound for. Lets the
     /// identity-bind step detect when a *different* user signs in on a device that
     /// resumed a prior user's persisted session: if the signed-in uid differs from
@@ -357,7 +362,10 @@ impl SyncStateManager {
         };
 
         let state_chat_choice = state.sync_ai_chats;
-        let known_chat_ids = state.known_chat_ids.clone();
+        let chat_ids = crate::chat_policy::ChatIdSnapshot {
+            known: state.known_chat_ids.clone(),
+            cloud_children: state.chat_child_ids.clone(),
+        };
         Ok(Self {
             file_path,
             conn,
@@ -377,7 +385,7 @@ impl SyncStateManager {
             chat_setting: {
                 let setting = ChatSyncSetting::unknown();
                 setting.set_read(state_chat_choice);
-                setting.load_known(known_chat_ids);
+                setting.load_ids(chat_ids);
                 setting
             },
         })
@@ -394,7 +402,8 @@ impl SyncStateManager {
         // Fold in the chat ids the gates noted since the last save.
         let known_version = match self.chat_setting.known_snapshot_if_changed() {
             Some((version, ids)) => {
-                self.state.known_chat_ids = ids;
+                self.state.known_chat_ids = ids.known;
+                self.state.chat_child_ids = ids.cloud_children;
                 Some(version)
             }
             None => None,
@@ -986,6 +995,7 @@ impl SyncStateManager {
         self.state.sync_ai_chats = None;
         self.chat_setting.set_read(None);
         self.state.known_chat_ids.clear();
+        self.state.chat_child_ids.clear();
         self.chat_setting.clear_known();
         // The map and cursors describe the old workspace; the next one starts clean.
         self.reset_workspace_data();
@@ -2193,15 +2203,18 @@ mod tests {
         let cell = mgr.chat_sync_setting();
         let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(cell.clone());
         gate.note_chat("chat-1");
+        gate.note_cloud_child_of_chat("orphan-1");
         mgr.save().unwrap();
         // Noted after the save: owed to the next one.
         gate.note_chat("chat-2");
 
         let first = SyncStateManager::load(path.clone()).unwrap();
         assert_eq!(first.data().known_chat_ids, ["chat-1"]);
+        assert_eq!(first.data().chat_child_ids, ["orphan-1"]);
         let restarted =
             crate::chat_policy::ChatGate::by_type_only().with_setting(first.chat_sync_setting());
         assert!(restarted.knows_chat("chat-1"), "survives the restart");
+        assert!(restarted.knows_chat("orphan-1"), "so does a cloud child");
         assert!(!restarted.knows_chat("chat-2"), "not yet saved");
 
         mgr.save().unwrap();

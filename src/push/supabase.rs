@@ -1752,6 +1752,15 @@ where
                     "supabase push delete: withheld, an AI chat stays on the device"
                 );
             }
+            // The local store could not say whether this is a chat. The node is gone
+            // locally, so a retry could never classify it (a missing node reads as
+            // clear) and would send a chat's delete. Fail closed: not sent, not queued.
+            Err(e) if e.downcast_ref::<ChatNotClassified>().is_some() => {
+                warn!(
+                    node_id,
+                    "supabase push delete: could not tell whether this is an AI chat — not sent and not queued"
+                );
+            }
             Err(e) => {
                 warn!(node_id, error = %e, "supabase push delete failed — queued for retry");
                 self.queue_delete_retry(&node_id).await;
@@ -3254,11 +3263,12 @@ mod tests {
         assert_eq!(sent.len(), 1, "only the ordinary delete was sent");
     }
 
-    /// A delete the local store could not classify is not a chat's: nothing is sent, but
-    /// it is queued and kept (not dropped as a chat's is), and the drain goes on to the
-    /// entry behind it. Once the store answers, the delete is sent.
+    /// A delete the local store could not classify is neither sent nor queued: the node
+    /// is gone locally, so a retry would read it as clear and could send a chat's
+    /// delete. An outbox entry that is blind at drain time stays (nothing is sent), and
+    /// one the store can answer for is sent; a known chat's entry leaves unsent.
     #[tokio::test]
-    async fn an_unclassifiable_delete_is_kept_and_retried() {
+    async fn an_unclassifiable_delete_is_not_sent_or_queued() {
         let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
             if path.starts_with("/rest/v1/nodes?id=eq.") {
                 (200, r#"[{"id":"x","version":4}]"#.to_string())
@@ -3282,31 +3292,33 @@ mod tests {
             .handle_node_delete("n-blind".to_string(), None)
             .await
             .unwrap();
-        assert_eq!(
-            state.lock().await.pending_deletes().to_vec(),
-            ["n-blind"],
-            "an unclassifiable delete is queued for another try"
+        assert!(
+            state.lock().await.pending_deletes().is_empty(),
+            "not queued: a retry could not classify a node that is gone"
         );
+        // A later drain on a store that answers must not send it.
+        let sighted = consumer
+            .writer
+            .clone()
+            .with_chat_gate(crate::chat_policy::ChatGate::by_type_only());
+        assert_eq!(retry_pending_deletes(&sighted, "jwt", &state).await, 0);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
 
-        // A known chat ahead of it leaves the outbox; the blind one stays.
+        // An entry already in the outbox: kept while the store is blind, behind a
+        // known chat's entry that leaves unsent.
         blind.note_chat("chat-1");
-        state.lock().await.mark_pending_delete("chat-1");
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_delete("n-q");
+            st.mark_pending_delete("chat-1");
+        }
         assert_eq!(
             retry_pending_deletes(&consumer.writer, "jwt", &state).await,
             1
         );
-        assert_eq!(
-            state.lock().await.pending_deletes().to_vec(),
-            ["n-blind"],
-            "the chat entry is dropped, the unclassifiable one is kept"
-        );
-        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
-
-        // The store answers again (a gate that can classify): the delete goes out.
-        let sighted = crate::chat_policy::ChatGate::by_type_only();
-        let writer = consumer.writer.clone().with_chat_gate(sighted);
-        assert_eq!(retry_pending_deletes(&writer, "jwt", &state).await, 1);
-        assert!(state.lock().await.pending_deletes().is_empty());
+        assert_eq!(state.lock().await.pending_deletes().to_vec(), ["n-q"]);
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(retry_pending_deletes(&sighted, "jwt", &state).await, 1);
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
