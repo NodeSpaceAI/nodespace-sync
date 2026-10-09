@@ -249,7 +249,7 @@ describe('first launch and sign-in', () => {
     await btn(card, 'Sign in').click();
     await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
     // The card tells the person what Cancel does.
-    await text(card, 'Cancel ends this sign-in; nothing is changed.');
+    await text(card, 'Cancel ends this sign-in if it has not finished yet.');
     expect(await calls(s.page, 'cancel_sign_in')).toHaveLength(0);
 
     await btn(card, 'Cancel').click();

@@ -206,7 +206,7 @@
       </p>
       <div class="mt-3 flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onclick={stopWaiting}>Cancel</Button>
-        <span class="text-muted-foreground text-xs">Cancel ends this sign-in; nothing is changed.</span>
+        <span class="text-muted-foreground text-xs">Cancel ends this sign-in if it has not finished yet.</span>
       </div>
     {:else if view.kind === 'sign-in-failed'}
       <p class="text-destructive m-0 text-sm font-medium" role="alert" data-testid="account-sign-in-failed">
