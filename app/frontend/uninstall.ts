@@ -1,0 +1,86 @@
+// "Uninstall NodeSpace Sync..." (ADR-084 section 6.1): the confirmation texts and the flow, free
+// of Svelte so they are tested alone. The flow calls the plugin's `uninstall_sync` only after
+// the person confirmed; the plugin signs out through the daemon and runs the bundled script
+// with administrator rights (the system password prompt).
+
+export const UNINSTALL_LABEL = 'Uninstall NodeSpace Sync...';
+export const UNINSTALL_CONFIRM_TITLE = 'Uninstall NodeSpace Sync?';
+
+/** What is removed, one item per line of the confirmation. */
+export const UNINSTALL_REMOVES = [
+  'The NodeSpace Sync app and its background service.',
+  'Your saved sign-ins for every workspace on this Mac. You are signed out first.'
+];
+/** What is kept, one item per line of the confirmation. */
+export const UNINSTALL_KEEPS = [
+  'Everything under ~/.nodespace: your databases, models and local-only AI chats.',
+  'The nodespace command-line tool.'
+];
+export const UNINSTALL_DATABASE_NOTE =
+  'Databases that were connected to NodeSpace Sync cannot be opened by the free NodeSpace until you reinstall NodeSpace Sync or export their content from it.';
+export const UNINSTALL_PASSWORD_NOTE =
+  'macOS asks for your administrator password. NodeSpace quits when the removal is done.';
+export const UNINSTALL_CONFIRM_BUTTON = 'Uninstall';
+export const UNINSTALL_CANCEL_BUTTON = 'Cancel';
+
+export const UNINSTALL_DONE_TEXT =
+  'NodeSpace Sync was removed. To go back to the free NodeSpace, download it from github.com/NodeSpaceAI/nodespace-core/releases/latest. NodeSpace is quitting.';
+export const UNINSTALL_CANCELLED_TEXT =
+  'The administrator password was not entered, so nothing was removed. You were signed out; sign in again from this page.';
+
+/** The plugin's `uninstall_sync` reply (`UninstallReport` in app/plugin/src/uninstall.rs). */
+export type UninstallReport = {
+  outcome: 'removed' | 'cancelled' | 'failed';
+  signed_out: boolean;
+  sign_out_error: string | null;
+  detail: string;
+};
+
+export type UninstallState =
+  | { kind: 'idle' }
+  | { kind: 'confirming' }
+  | { kind: 'running' }
+  | { kind: 'removed' }
+  | { kind: 'cancelled' }
+  | { kind: 'failed'; message: string };
+
+export const initialUninstallState: UninstallState = { kind: 'idle' };
+
+/** The command opens the confirmation; nothing runs yet. */
+export function requestUninstall(state: UninstallState): UninstallState {
+  return state.kind === 'running' ? state : { kind: 'confirming' };
+}
+
+/** Declining the confirmation changes nothing. */
+export function declineUninstall(state: UninstallState): UninstallState {
+  return state.kind === 'running' ? state : { kind: 'idle' };
+}
+
+/** How a finished run reads. */
+export function stateOfReport(report: UninstallReport): UninstallState {
+  if (report.outcome === 'removed') return { kind: 'removed' };
+  if (report.outcome === 'cancelled') return { kind: 'cancelled' };
+  return {
+    kind: 'failed',
+    message: report.detail || 'The uninstall did not complete. Nothing more was removed.'
+  };
+}
+
+/**
+ * Runs the uninstall after the confirmation. `run` is the plugin call; it is the only thing
+ * that removes anything, and it is called only from the `confirming` state, so a stray call
+ * (a second click, an unconfirmed state) does nothing. Returns the state to show.
+ */
+export async function confirmUninstall(
+  state: UninstallState,
+  run: () => Promise<UninstallReport>,
+  onRunning: () => void = () => {}
+): Promise<UninstallState> {
+  if (state.kind !== 'confirming') return state;
+  onRunning();
+  try {
+    return stateOfReport(await run());
+  } catch (error) {
+    return { kind: 'failed', message: typeof error === 'string' ? error : error instanceof Error ? error.message : String(error) };
+  }
+}

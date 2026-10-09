@@ -10,7 +10,8 @@
 //! (`list_people`, `list_tenant_members`, `add_person`, `remove_person`, `set_person_role`; see
 //! `people.rs`), `list_workspaces` (the person's workspaces from discovery, with the one this
 //! device is bound to marked; see `workspaces.rs`), `confirm_first_sync` (the person's go-ahead for the first push of a freshly bound
-//! workspace) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
+//! workspace) and `uninstall_sync` (signs out, then runs the bundled uninstall script as administrator; see
+//! `uninstall.rs`) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
 //! `sync:conflict` events).
 //!
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
@@ -20,6 +21,7 @@
 mod commands;
 mod link;
 mod people;
+mod uninstall;
 mod workspaces;
 
 pub mod pb {
@@ -54,6 +56,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             workspaces::list_workspaces,
             commands::confirm_first_sync,
             commands::subscribe_conflicts,
+            uninstall::uninstall_sync,
         ])
         .build()
 }
@@ -62,5 +65,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 mod people_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod uninstall_tests;
 #[cfg(test)]
 mod workspaces_tests;
