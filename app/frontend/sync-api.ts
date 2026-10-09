@@ -40,6 +40,11 @@ export const addPerson = (email: string, role: AddableRole) => invoke<AddedPerso
 export const removePerson = (email: string) => invoke<{ outcome: string; email: string }>(`${PLUGIN}|remove_person`, { email });
 /** Owner only (the database is the gate). Keyed by the person node id from the roster. */
 export const setPersonRole = (personId: string, role: AddableRole) => invoke<void>(`${PLUGIN}|set_person_role`, { personId, role });
+/** The "Sync AI chats" setting (ADR-085 section 4) and how many chats turning it on uploads first. */
+export const getChatSync = () => invoke<unknown>(`${PLUGIN}|get_chat_sync`);
+/** Turns it on (with the number of chats the person was shown and confirmed) or off. A refusal rejects with the daemon's message. */
+export const setChatSync = (enabled: boolean, confirmedUploadCount: number) =>
+  invoke<unknown>(`${PLUGIN}|set_chat_sync`, { enabled, confirmedUploadCount });
 /** The person's go-ahead for the first push of a freshly bound workspace. */
 export const confirmFirstSync = () => invoke<void>(`${PLUGIN}|confirm_first_sync`);
 /** Signs out, then removes NodeSpace Sync with the bundled script (asks for the administrator password). Call it only after the person confirmed. */

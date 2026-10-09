@@ -1,0 +1,136 @@
+// The "Sync AI chats" setting (ADR-085 section 4): the texts and the flow, free of Svelte so
+// they are tested alone. The setting lives in the person's own row in the workspace; the
+// daemon reads and writes it. The flow turns it on only after the person saw how many chats
+// will be uploaded and confirmed that number, and shows the daemon's own message when it
+// refuses.
+
+export const CHAT_SYNC_TITLE = 'Sync AI chats';
+export const CHAT_SYNC_OFF_TEXT =
+  'Off. Your AI chats stay on this Mac and are never sent to the workspace.';
+export const CHAT_SYNC_UNREAD_TEXT =
+  'Your setting could not be read from the workspace yet. Your AI chats stay on this Mac until it can be.';
+export const CHAT_SYNC_TURN_ON = 'Turn on';
+export const CHAT_SYNC_TURN_OFF = 'Turn off';
+export const CHAT_SYNC_CONFIRM = 'Upload and turn on';
+export const CHAT_SYNC_CANCEL = 'Cancel';
+export const CHAT_SYNC_RETRY = 'Try again';
+export const CHAT_SYNC_OFF_NOTE =
+  'Turning this off stops every AI chat upload from all of your devices. Chats already in the workspace stay there; nothing is deleted.';
+
+export type ChatSyncValue = 'unread' | 'off' | 'on';
+
+/** The plugin's `get_chat_sync` / `set_chat_sync` reply (`ChatSync` in app/plugin/src/chat_sync.rs). */
+export type ChatSyncInfo = {
+  value: ChatSyncValue;
+  upload_count: number;
+  private_collection_ready: boolean;
+  workspace_name: string;
+};
+
+/**
+ * Reads a plugin reply. Anything that is not the documented shape is `null` (the section then
+ * shows nothing), and an unknown value is never read as `on`.
+ */
+export function parseChatSync(reply: unknown): ChatSyncInfo | null {
+  if (typeof reply !== 'object' || reply === null) return null;
+  const r = reply as Record<string, unknown>;
+  if (r.value !== 'unread' && r.value !== 'off' && r.value !== 'on') return null;
+  if (typeof r.upload_count !== 'number' || !Number.isFinite(r.upload_count) || r.upload_count < 0) return null;
+  return {
+    value: r.value,
+    upload_count: r.upload_count,
+    private_collection_ready: r.private_collection_ready === true,
+    workspace_name: typeof r.workspace_name === 'string' ? r.workspace_name : ''
+  };
+}
+
+export type ChatSyncState =
+  | { kind: 'hidden' }
+  | { kind: 'ready'; info: ChatSyncInfo }
+  | { kind: 'confirming'; info: ChatSyncInfo }
+  | { kind: 'saving'; info: ChatSyncInfo }
+  | { kind: 'failed'; info: ChatSyncInfo; message: string };
+
+export const initialChatSyncState: ChatSyncState = { kind: 'hidden' };
+
+/** What a finished read shows: the section, or nothing when there is no usable reply. */
+export function onChatSyncRead(state: ChatSyncState, info: ChatSyncInfo | null): ChatSyncState {
+  if (state.kind === 'saving' || state.kind === 'confirming') return state;
+  if (!info) return { kind: 'hidden' };
+  // A refusal stays on screen while the fresh numbers replace the old ones.
+  return state.kind === 'failed' ? { kind: 'failed', info, message: state.message } : { kind: 'ready', info };
+}
+
+export function chatCountText(count: number): string {
+  return count === 1 ? '1 chat' : `${count} chats`;
+}
+
+/** The sentence under the setting, from its value. */
+export function describeChatSync(info: ChatSyncInfo): string {
+  if (info.value === 'off') return CHAT_SYNC_OFF_TEXT;
+  if (info.value === 'unread') return CHAT_SYNC_UNREAD_TEXT;
+  const where = info.workspace_name ? ` in ${info.workspace_name}` : ' in the workspace';
+  return `On. Your AI chats are saved to your private collection${where}, where only you can read them, and follow you to your other devices.`;
+}
+
+/** What the confirmation says before the first upload. */
+export function uploadConfirmation(info: ChatSyncInfo): string {
+  const where = info.workspace_name ? info.workspace_name : 'the workspace';
+  if (info.upload_count === 0) {
+    return `No AI chats on this Mac will be uploaded now. New chats you make from now on will be saved to your private collection in ${where}, where only you can read them.`;
+  }
+  return `${chatCountText(info.upload_count)} on this Mac will be uploaded to your private collection in ${where}, where only you can read them, and new chats will follow.`;
+}
+
+/** Turning on only opens the confirmation; nothing is sent. Only an off, readable setting can be turned on. */
+export function requestTurnOn(state: ChatSyncState): ChatSyncState {
+  if ((state.kind === 'ready' || state.kind === 'failed') && state.info.value === 'off') {
+    return { kind: 'confirming', info: state.info };
+  }
+  return state;
+}
+
+/** Declining the confirmation changes nothing. */
+export function cancelTurnOn(state: ChatSyncState): ChatSyncState {
+  return state.kind === 'confirming' ? { kind: 'ready', info: state.info } : state;
+}
+
+function messageOf(error: unknown): string {
+  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Turns the setting on after the confirmation, passing the number the person was shown. `set`
+ * is the plugin call and is called only from the `confirming` state, so a stray call does
+ * nothing. A refusal keeps the setting as it was and carries the daemon's message.
+ */
+export async function confirmTurnOn(
+  state: ChatSyncState,
+  set: (enabled: boolean, confirmedUploadCount: number) => Promise<unknown>,
+  onSaving: () => void = () => {}
+): Promise<ChatSyncState> {
+  if (state.kind !== 'confirming') return state;
+  onSaving();
+  try {
+    const next = parseChatSync(await set(true, state.info.upload_count));
+    return next && next.value === 'on' ? { kind: 'ready', info: next } : { kind: 'failed', info: state.info, message: 'The setting did not change.' };
+  } catch (error) {
+    return { kind: 'failed', info: state.info, message: messageOf(error) };
+  }
+}
+
+/** Turns the setting off. Only an `on` setting can be turned off; nothing else is sent. */
+export async function turnOff(
+  state: ChatSyncState,
+  set: (enabled: boolean, confirmedUploadCount: number) => Promise<unknown>,
+  onSaving: () => void = () => {}
+): Promise<ChatSyncState> {
+  if ((state.kind !== 'ready' && state.kind !== 'failed') || state.info.value !== 'on') return state;
+  onSaving();
+  try {
+    const next = parseChatSync(await set(false, 0));
+    return next && next.value === 'off' ? { kind: 'ready', info: next } : { kind: 'failed', info: state.info, message: 'The setting did not change.' };
+  } catch (error) {
+    return { kind: 'failed', info: state.info, message: messageOf(error) };
+  }
+}

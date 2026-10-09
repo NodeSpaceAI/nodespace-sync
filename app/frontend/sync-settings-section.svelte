@@ -1,9 +1,10 @@
 <!--
   The Sync settings section: the account card under a heading. The People section sits below it
-  (it renders for the owner and tenant admins only), then the uninstall command; the workspace-state screens are contributed separately.
+  (it renders for the owner and tenant admins only), then the Sync AI chats setting, then the uninstall command; the workspace-state screens are contributed separately.
 -->
 <script lang="ts">
   import AccountCard from './account-card.svelte';
+  import ChatSyncSection from './chat-sync-section.svelte';
   import PeopleSection from './people-section.svelte';
   import UninstallSection from './uninstall-section.svelte';
 
@@ -20,5 +21,6 @@
   </p>
   <AccountCard />
   <PeopleSection />
+  <ChatSyncSection />
   <UninstallSection />
 </div>
