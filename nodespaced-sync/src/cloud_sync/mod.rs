@@ -24,6 +24,7 @@
 
 mod apply;
 mod bind;
+mod chat_sync;
 mod conflicts;
 #[cfg(test)]
 mod fake_postgrest;
@@ -35,6 +36,7 @@ mod reconnect;
 mod status;
 mod subtree_gate;
 
+pub use chat_sync::{ChatPolicyHub, ChatSyncError, ChatSyncSnapshot};
 pub use first_sync::{FirstSyncGate, Launch};
 #[cfg(debug_assertions)]
 pub use orchestrator::AutoSignin;
@@ -308,6 +310,9 @@ pub struct CloudSyncSvc {
     /// reconnect. Same generation-counter shape as `signout_tx` so a bump that
     /// lands between loop iterations isn't lost.
     enable_sync_tx: watch::Sender<u64>,
+    /// The doorway to the live session's AI-chat policy task: the getter and setter of
+    /// the "Sync AI chats" setting go through it.
+    chat_policy: ChatPolicyHub,
     /// Current signed-in user's email (decoded from the JWT), stamped onto every
     /// `WatchSyncStatus` event so the UI can show "signed in as <email>" (S6).
     /// Empty when signed out.
@@ -637,6 +642,7 @@ impl CloudSyncSvc {
             status_rx,
             signout_tx,
             enable_sync_tx,
+            chat_policy: ChatPolicyHub::default(),
             user_email_tx,
             conflict_tx,
             manager,
@@ -726,6 +732,8 @@ impl CloudSyncSvc {
             schema,
             signout_rx: self.signout_tx.subscribe(),
             enable_sync_rx: self.enable_sync_tx.subscribe(),
+            enable_sync_tx: self.enable_sync_tx.clone(),
+            chat_policy: self.chat_policy.clone(),
             user_email_tx: self.user_email_tx.clone(),
             conflict_tx: self.conflict_tx.clone(),
             state_root: self.state_root.clone(),
@@ -763,6 +771,11 @@ pub struct OrchestratorHandles {
     /// immediate heal pass when the user opts into sync on an already-live
     /// connection (consent-after-sign-in). A fresh subscriber per `handles()` call.
     pub enable_sync_rx: watch::Receiver<u64>,
+    /// The sender behind `enable_sync_rx`: the AI-chat policy task bumps it to run the
+    /// push sweep when chats become uploadable.
+    pub enable_sync_tx: watch::Sender<u64>,
+    /// The doorway to the AI-chat policy task (see [`ChatPolicyHub`]).
+    pub chat_policy: ChatPolicyHub,
     /// Publishes the signed-in user's email so `WatchSyncStatus` can stamp it
     /// onto outgoing events (S6). The loop sets it on each connect.
     pub user_email_tx: watch::Sender<String>,

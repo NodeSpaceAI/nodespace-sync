@@ -1130,7 +1130,24 @@ where
         // An AI chat, anything under one, and any edge touching one stays on the
         // device unless the person switched chat sync on (ADR-085 §3). This is the
         // live path's candidate filter; the writer holds the same line again.
-        if self.withheld_by_chat_policy(&envelope.event).await {
+        let mut withheld = self.withheld_by_chat_policy(&envelope.event).await;
+        // A chat (or something under one) created by a local writer is recorded as
+        // created in this database: the only chats this device first-uploads (ADR-085
+        // §5). The judgement above has just classified it, so the record needs no
+        // lookup; a newly recorded chat is judged again, now admitted. A node the pull
+        // applied carries the sync service's origin tag and is never recorded.
+        if let DomainEvent::NodeCreated { node_id, .. } = &envelope.event {
+            if withheld
+                && !EchoGuard::is_own_event(envelope.metadata.source_client_id.as_deref())
+                && self
+                    .writer
+                    .chat_gate()
+                    .note_created_here_if_chat(strip_thing(node_id))
+            {
+                withheld = self.withheld_by_chat_policy(&envelope.event).await;
+            }
+        }
+        if withheld {
             debug!("supabase push skip: an AI chat (or something under one) stays on the device");
             return Ok(());
         }
@@ -5269,10 +5286,66 @@ mod tests {
         let (base, connections) = counting_cloud().await;
         let setting = crate::chat_policy::ChatSyncSetting::unknown();
         setting.set_read(Some(true));
-        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting);
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting.clone());
         let (tx, cancel, handle) = chat_consumer(&base, gate);
+        // A local creation event: the consumer records the chat as created here and
+        // admits it.
         tx.send(chat_events().remove(0)).unwrap();
         assert!(settle(&connections).await > 0, "the chat is pushed");
+        assert!(setting.is_created_here("chat-1"), "recorded on creation");
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    /// With chat sync on, a chat this database did not create stays on the device: an
+    /// edit to a chat that came from the cloud is not pushed, and neither is a creation
+    /// the sync service itself made (the pull applying the chat). A chat created by a
+    /// local writer right after is still pushed, so the silence is the rule's.
+    #[tokio::test]
+    async fn on_does_not_push_a_chat_the_cloud_sent() {
+        use nodespace_core::EventMetadata;
+        let (base, connections) = counting_cloud().await;
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting.clone());
+        let (tx, cancel, handle) = chat_consumer(&base, gate);
+        // The pull creating a chat: the sync service's own origin tag.
+        tx.send(EventEnvelope {
+            event: DomainEvent::NodeCreated {
+                node_id: "from-cloud".into(),
+                node_type: "ai-chat-native".into(),
+            },
+            metadata: EventMetadata {
+                source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                playbook_context: None,
+            },
+        })
+        .unwrap();
+        // A local edit of that chat afterwards.
+        tx.send(env_of(DomainEvent::NodeUpdated {
+            node_id: "from-cloud".into(),
+            node_type: "ai-chat-native".into(),
+            node: nodespace_core::Node::new_with_id(
+                "from-cloud".into(),
+                "ai-chat-native".into(),
+                "edited".into(),
+                json!({}),
+            ),
+            changed_properties: vec![],
+        }))
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no bytes leave the device for a chat the cloud sent"
+        );
+        assert!(!setting.is_created_here("from-cloud"));
+        // A chat created locally is admitted and pushed.
+        tx.send(chat_events().remove(0)).unwrap();
+        assert!(settle(&connections).await > 0, "a local chat is pushed");
         cancel.cancel();
         let _ = handle.await;
     }

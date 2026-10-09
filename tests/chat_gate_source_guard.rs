@@ -114,6 +114,9 @@ const WRITER_CALLERS: &[&str] = &[
     "src/push/supabase.rs",
     "src/migration/push.rs",
     "src/migration/plan.rs",
+    // Creates and finds the member's private collection (a collection node, never a chat);
+    // the chat writer calls stay in the files above.
+    "src/chat_sync.rs",
     "nodespaced-sync/src/cloud_sync/orchestrator.rs",
 ];
 

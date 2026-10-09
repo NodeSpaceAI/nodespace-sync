@@ -16,6 +16,7 @@
 pub mod auth;
 pub mod built_in_policy;
 pub mod chat_policy;
+pub mod chat_sync;
 pub mod conflict;
 pub mod conflict_handling;
 pub mod conflict_journal;

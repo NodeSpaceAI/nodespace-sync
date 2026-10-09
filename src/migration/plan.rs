@@ -1116,6 +1116,14 @@ mod tests {
         let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
         let setting = crate::chat_policy::ChatSyncSetting::unknown();
         setting.set_read(Some(true));
+        // Admission (ADR-085 §5): the chats were created here and the private collection
+        // is known.
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        for n in h.ns.query_nodes(Default::default()).await.unwrap() {
+            if crate::chat_policy::is_chat_family_type(&n.node_type) {
+                setting.record_created_here(&n.id);
+            }
+        }
         let writer = h
             .writer
             .clone()

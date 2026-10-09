@@ -37,16 +37,16 @@ use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
-    BindTenantRequest, BindTenantResponse, ConfirmFirstSyncRequest, ConfirmFirstSyncResponse,
-    ConflictNotification, GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest,
-    InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest,
-    ListMembersResponse, ListPeopleRequest, ListPeopleResponse, ListTenantMembersRequest,
-    ListTenantMembersResponse, ListWorkspacesRequest, ListWorkspacesResponse, Member,
-    MembershipAck, MigrationProgressEvent, MigrationRequest, PersonEntry,
-    RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse,
-    SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
-    TenantMember, TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest,
-    WatchSyncStatusRequest, WorkspaceInfo,
+    BindTenantRequest, BindTenantResponse, ChatSyncInfo, ConfirmFirstSyncRequest,
+    ConfirmFirstSyncResponse, ConflictNotification, GetChatSyncRequest, GetIdentityRequest,
+    GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest,
+    LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse, ListPeopleRequest,
+    ListPeopleResponse, ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
+    ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
+    PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
+    RemovePersonResponse, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
+    SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
+    TriggerSyncResponse, WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -653,6 +653,38 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         Ok(Response::new(MembershipAck {
             detail: "ok".into(),
         }))
+    }
+
+    async fn get_chat_sync(
+        &self,
+        _req: Request<GetChatSyncRequest>,
+    ) -> Result<Response<ChatSyncInfo>, Status> {
+        let snapshot = self.chat_policy.get().await.map_err(chat_sync_status)?;
+        Ok(Response::new(chat_sync_info(&snapshot)))
+    }
+
+    async fn set_chat_sync(
+        &self,
+        req: Request<SetChatSyncRequest>,
+    ) -> Result<Response<ChatSyncInfo>, Status> {
+        let r = req.into_inner();
+        // The live session on a confirmed workspace is the only place the setting can be
+        // changed: a pending first sync has not agreed to share anything yet.
+        if self.first_sync.is_pending().await {
+            return Err(Status::failed_precondition(
+                "confirm the first sync before changing the AI chat setting",
+            ));
+        }
+        let snapshot = self
+            .chat_policy
+            .set(r.enabled, r.confirmed_upload_count)
+            .await
+            .map_err(chat_sync_status)?;
+        info!(
+            enabled = r.enabled,
+            "SetChatSync: the Sync AI chats setting was written"
+        );
+        Ok(Response::new(chat_sync_info(&snapshot)))
     }
 
     async fn add_person(
@@ -1662,6 +1694,42 @@ fn parse_object(rpc: &str, body: &str) -> Result<serde_json::Value, Status> {
     }
 }
 
+/// The wire form of the setting's snapshot.
+fn chat_sync_info(s: &super::ChatSyncSnapshot) -> ChatSyncInfo {
+    use crate::pb::chat_sync_info::Value;
+    use nodespace_sync::chat_policy::SettingState;
+    ChatSyncInfo {
+        value: match s.value {
+            SettingState::Unknown => Value::Unread,
+            SettingState::Off => Value::Off,
+            SettingState::On => Value::On,
+        } as i32,
+        upload_count: s.upload_count,
+        private_collection_ready: s.collection_ready,
+        workspace_name: s.workspace_name.clone(),
+    }
+}
+
+/// The status for a refused getter or setter.
+fn chat_sync_status(e: super::ChatSyncError) -> Status {
+    use super::ChatSyncError as E;
+    match e {
+        E::NotConnected => Status::failed_precondition(
+            "the AI chat setting is available while you are signed in to a workspace",
+        ),
+        E::ConfirmationRequired { count } => Status::failed_precondition(format!(
+            "confirm the upload of {count} {} before turning on Sync AI chats",
+            if count == 1 { "chat" } else { "chats" }
+        )),
+        E::Cloud {
+            permission: true,
+            message,
+        } => Status::permission_denied(message),
+        E::Cloud { message, .. } => Status::unavailable(message),
+        E::Local(message) => Status::internal(message),
+    }
+}
+
 /// User-facing text for the People flow (daemon-cli-protocol, People section).
 const MSG_INVALID_EMAIL: &str = "Enter a valid email address.";
 const MSG_ALREADY_IN_WORKSPACE: &str = "This person is already in the workspace.";
@@ -1740,6 +1808,8 @@ mod tests {
             "SetPersonRole",
             "RemoveFromWorkspace",
             "LeaveWorkspace",
+            "GetChatSync",
+            "SetChatSync",
         ];
         expected.sort();
         assert_eq!(rpcs, expected, "daemon RPC surface changed");
@@ -3242,6 +3312,85 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::PermissionDenied);
+    }
+
+    /// The "Sync AI chats" calls work only through a live session's policy task: with
+    /// none (signed out, no workspace, or a first sync still waiting for its
+    /// confirmation) the service refuses and writes nothing.
+    #[tokio::test]
+    async fn the_chat_sync_calls_need_a_live_session() {
+        let (svc, _d, _rx) = people_svc("200 OK", "null".into()).await;
+        let e = svc
+            .get_chat_sync(Request::new(GetChatSyncRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        let e = svc
+            .set_chat_sync(Request::new(SetChatSyncRequest {
+                enabled: true,
+                confirmed_upload_count: 0,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// Each way the setter can be refused reaches the person with a clear status.
+    #[test]
+    fn chat_sync_refusals_map_to_clear_statuses() {
+        use super::super::ChatSyncError as E;
+        let c = chat_sync_status(E::ConfirmationRequired { count: 3 });
+        assert_eq!(c.code(), tonic::Code::FailedPrecondition);
+        assert!(c.message().contains("3 chats"), "{}", c.message());
+        assert!(chat_sync_status(E::ConfirmationRequired { count: 1 })
+            .message()
+            .contains("1 chat "));
+        assert_eq!(
+            chat_sync_status(E::Cloud {
+                permission: true,
+                message: "no".into()
+            })
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            chat_sync_status(E::Cloud {
+                permission: false,
+                message: "offline".into()
+            })
+            .code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            chat_sync_status(E::Local("disk".into())).code(),
+            tonic::Code::Internal
+        );
+        assert_eq!(
+            chat_sync_status(E::NotConnected).code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+
+    /// The snapshot reaches the wire with the unread state kept distinct from off.
+    #[test]
+    fn the_chat_sync_snapshot_keeps_unread_distinct_from_off() {
+        use crate::pb::chat_sync_info::Value;
+        use nodespace_sync::chat_policy::SettingState;
+        let info = |value| {
+            chat_sync_info(&super::super::ChatSyncSnapshot {
+                value,
+                upload_count: 2,
+                collection_ready: true,
+                workspace_name: "Acme".into(),
+            })
+        };
+        assert_eq!(info(SettingState::Unknown).value, Value::Unread as i32);
+        assert_eq!(info(SettingState::Off).value, Value::Off as i32);
+        assert_eq!(info(SettingState::On).value, Value::On as i32);
+        let on = info(SettingState::On);
+        assert_eq!(on.upload_count, 2);
+        assert!(on.private_collection_ready);
+        assert_eq!(on.workspace_name, "Acme");
     }
 
     /// S6: SignOut drops the in-memory token, wipes the persisted refresh

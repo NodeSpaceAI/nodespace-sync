@@ -1005,6 +1005,8 @@ mod tests {
         put(&ns, CHAT, "ai-chat-native", "Private plans", Some(PAGE)).await;
         let setting = ChatSyncSetting::unknown();
         setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        setting.record_created_here(CHAT);
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
             PostgrestConfig::new(base, "anon", "tenant_test"),

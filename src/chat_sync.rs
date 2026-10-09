@@ -1,0 +1,829 @@
+//! The cloud half of the "Sync AI chats" setting and the local bookkeeping around it
+//! (ADR-085 §2, §4, §5).
+//!
+//! - [`PreferenceClient`] reads and writes the member's own `member_sync_preferences`
+//!   row. The cloud row is the source of truth; the daemon never trusts a cached copy to
+//!   let a chat leave the device. A row that cannot be read is an error, and the caller
+//!   treats an error as "chat sync is off" (fail-closed).
+//! - [`ensure_private_collection`] creates the member's private collection in the
+//!   cloud, or finds it. Its id is derived from the member's person node, so two devices
+//!   of one member converge on one collection without coordinating.
+//! - [`fetch_chat_rows`] reads every chat row (and the edges and children under them)
+//!   the member can see, without a cursor, for the switch from off to on.
+//! - [`record_local_chats`], [`uploadable_chats`] and [`lift_chats_to_root`] keep the
+//!   record of chats created in this database and prepare the first upload.
+//!
+//! None of the network calls here is a push path of the chat gate: they carry no chat
+//! content (the preference row, a collection node) or only read.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use nodespace_core::services::InsertPosition;
+use nodespace_core::{Node, NodeFilter, NodeService};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use crate::chat_policy::{chat_family_types, is_chat_family_type, AI_CHAT_MESSAGE};
+use crate::postgrest_filter::in_filter;
+use crate::pull::replay::{replay_nodes_by_ids, NODE_SELECT, REL_SELECT};
+use crate::pull::supabase::{RemoteApply, SupabaseNode, SupabaseRelationship};
+use crate::push::postgrest::{InsertNodeOutcome, PostgrestWriter};
+use crate::push::DEFAULT_COLLECTION_ID;
+use crate::state::SyncStateManager;
+
+/// Bound on every request of this module.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Rows per page when listing the chat rows.
+const PAGE: usize = 500;
+
+/// Chat ids per relationship query, so the URL stays well under server limits.
+const REL_ID_CHUNK: usize = 50;
+
+/// Namespace of the private collection ids (UUIDv5 of the owner's person node id).
+const PRIVATE_COLLECTION_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x6c2f_41a9_5d3e_4b7a_9a52_0e17_c3d8_f604);
+
+/// Why a preference could not be read or written.
+#[derive(Debug)]
+pub enum PreferenceError {
+    /// The request did not complete (offline, timeout, TLS).
+    Transport(String),
+    /// The cloud answered with an error status.
+    Status { status: u16, body: String },
+    /// The answer was not a preference row.
+    Malformed(String),
+}
+
+impl std::fmt::Display for PreferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "the preference could not be reached: {e}"),
+            Self::Status { status, body } => {
+                write!(
+                    f,
+                    "the cloud refused the preference (HTTP {status}): {body}"
+                )
+            }
+            Self::Malformed(e) => {
+                write!(f, "the cloud's preference answer was not understood: {e}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PreferenceError {}
+
+/// Reads and writes the member's `member_sync_preferences` row as the member (their
+/// own JWT; the row-level rules allow nothing else).
+#[derive(Clone)]
+pub struct PreferenceClient {
+    http: reqwest::Client,
+    base_url: String,
+    anon_key: String,
+    schema: String,
+}
+
+impl PreferenceClient {
+    pub fn new(base_url: &str, anon_key: &str, schema: &str) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            anon_key: anon_key.to_string(),
+            schema: schema.to_string(),
+        }
+    }
+
+    fn table(&self) -> String {
+        format!("{}/rest/v1/member_sync_preferences", self.base_url)
+    }
+
+    /// The member's "Sync AI chats" value. A missing row is `Ok(false)` (the default,
+    /// off). Anything that is not a clear answer is an error: the caller must treat it
+    /// as off.
+    pub async fn read(&self, jwt: &str, uid: &str) -> Result<bool, PreferenceError> {
+        let resp = self
+            .http
+            .get(self.table())
+            .query(&[
+                ("supabase_uid", format!("eq.{uid}")),
+                ("select", "sync_ai_chats".to_string()),
+            ])
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", &self.schema)
+            .send()
+            .await
+            .map_err(|e| PreferenceError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        parse_read(status, &body)
+    }
+
+    /// Set the member's value (insert or update their own row). The cloud refuses it
+    /// for an identity that is not active; the error is the cloud's answer.
+    pub async fn write(&self, jwt: &str, uid: &str, on: bool) -> Result<(), PreferenceError> {
+        let resp = self
+            .http
+            .post(self.table())
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Content-Profile", &self.schema)
+            .header("Prefer", "resolution=merge-duplicates,return=minimal")
+            .json(&json!({
+                "supabase_uid": uid,
+                "sync_ai_chats": on,
+                "modified_at": chrono::Utc::now(),
+            }))
+            .send()
+            .await
+            .map_err(|e| PreferenceError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(PreferenceError::Status { status, body })
+        }
+    }
+}
+
+/// Decode the GET answer: no row is off; one row with a boolean is that value; anything
+/// else is an error (never a guess).
+pub fn parse_read(status: u16, body: &str) -> Result<bool, PreferenceError> {
+    if !(200..300).contains(&status) {
+        return Err(PreferenceError::Status {
+            status,
+            body: body.to_string(),
+        });
+    }
+    let rows: Vec<Value> =
+        serde_json::from_str(body).map_err(|e| PreferenceError::Malformed(e.to_string()))?;
+    match rows.as_slice() {
+        [] => Ok(false),
+        [row] => row
+            .get("sync_ai_chats")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| PreferenceError::Malformed("sync_ai_chats is not a boolean".into())),
+        _ => Err(PreferenceError::Malformed(
+            "more than one preference row".into(),
+        )),
+    }
+}
+
+/// The id of the private collection of the member whose person node is `person_node_id`.
+pub fn private_collection_id(person_node_id: &str) -> String {
+    uuid::Uuid::new_v5(
+        &PRIVATE_COLLECTION_NAMESPACE,
+        format!("private-collection:{person_node_id}").as_bytes(),
+    )
+    .to_string()
+}
+
+/// The collection node row for `owner_name`'s private collection: restricted to its
+/// members (what the cloud's access model reads today) and naming its owner (what the
+/// cloud's chat rule reads).
+pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
+    let name = owner_name.trim();
+    let content = if name.is_empty() {
+        "Private Collection".to_string()
+    } else {
+        format!("{name}'s Private Collection")
+    };
+    json!({
+        "id": private_collection_id(person_node_id),
+        "node_type": "collection",
+        "content": content,
+        "properties": {
+            "collection": { "restrictedToMembers": true },
+            "sync-collection": { "owner_person_id": person_node_id },
+        },
+        "version": 1,
+    })
+}
+
+/// Create the member's private collection in the cloud, or find it, and return its id.
+///
+/// The insert goes through the same atomic RPC every node uses; the cloud's
+/// `auto_admin_on_restrict` trigger makes the inserting member the collection's admin in
+/// the same transaction. An existing row (this member's other device made it first) is
+/// accepted when it is live; a tombstoned one is an error (nothing here resurrects it).
+pub async fn ensure_private_collection(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    person_node_id: &str,
+    owner_name: &str,
+) -> Result<String> {
+    let row = private_collection_row(person_node_id, owner_name);
+    let id = private_collection_id(person_node_id);
+    match writer
+        .insert_node_with_member_of(jwt, &row, DEFAULT_COLLECTION_ID, 1)
+        .await?
+    {
+        InsertNodeOutcome::Inserted { .. } => {}
+        InsertNodeOutcome::AlreadyPresent => {
+            let probe = writer.probe_node(jwt, &id).await?;
+            match probe {
+                Some(p) if !p.is_deleted => {}
+                Some(_) => bail!("the private collection {id} was deleted in the workspace"),
+                None => bail!("the private collection {id} exists but cannot be read"),
+            }
+        }
+        InsertNodeOutcome::RlsRejected | InsertNodeOutcome::PermissionDenied => {
+            bail!("the workspace refused to create the private collection")
+        }
+    }
+    Ok(id)
+}
+
+/// What [`fetch_chat_rows`] read: the changes to apply, in the order to apply them.
+#[derive(Debug, Default)]
+pub struct ChatRows {
+    /// Chat rows, then the rows filed under them.
+    pub nodes: Vec<RemoteApply>,
+    /// Edges with a chat at either end.
+    pub rels: Vec<RemoteApply>,
+}
+
+impl ChatRows {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty() && self.rels.is_empty()
+    }
+}
+
+async fn get_json(
+    http: &reqwest::Client,
+    url: &str,
+    anon_key: &str,
+    jwt: &str,
+    schema: &str,
+    query: &[(String, String)],
+    what: &str,
+) -> Result<String> {
+    let resp = http
+        .get(url)
+        .query(query)
+        .header("apikey", anon_key)
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept-Profile", schema)
+        .send()
+        .await
+        .with_context(|| format!("GET {what}"))?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        bail!("PostgREST {what} failed: HTTP {status}: {body}");
+    }
+    Ok(body)
+}
+
+/// Read every chat row the member can see, with the edges that touch a chat and the
+/// rows filed directly under a chat, WITHOUT using the pull cursor (ADR-085 §4: while
+/// chat sync was off the pull filter dropped chat changes and the cursor moved past
+/// them). The result is applied through the normal pull path.
+pub async fn fetch_chat_rows(
+    base_url: &str,
+    anon_key: &str,
+    schema: &str,
+    jwt: &str,
+) -> Result<ChatRows> {
+    let http = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .context("http client")?;
+    let base = base_url.trim_end_matches('/');
+    let nodes_url = format!("{base}/rest/v1/nodes");
+    let rels_url = format!("{base}/rest/v1/relationships");
+
+    // 1) Chat rows, paged by id.
+    let mut chats: Vec<SupabaseNode> = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let mut q = vec![
+            ("node_type".to_string(), "like.ai-chat*".to_string()),
+            ("select".to_string(), NODE_SELECT.to_string()),
+            ("order".to_string(), "id.asc".to_string()),
+            ("limit".to_string(), PAGE.to_string()),
+        ];
+        if let Some(last) = &after {
+            q.push(("id".to_string(), format!("gt.{last}")));
+        }
+        let body = get_json(&http, &nodes_url, anon_key, jwt, schema, &q, "chat rows").await?;
+        let page: Vec<SupabaseNode> = serde_json::from_str(&body).context("decode chat rows")?;
+        let full = page.len() == PAGE;
+        after = page.last().map(|n| n.id.clone());
+        chats.extend(page);
+        if !full {
+            break;
+        }
+    }
+    // The prefix filter over-fetches (`ai-chatter`); the family test is the same one the
+    // gate uses, so a look-alike is held to the same rules.
+    chats.retain(|n| is_chat_family_type(&n.node_type));
+    let chat_ids: Vec<String> = chats.iter().map(|n| n.id.clone()).collect();
+
+    // 2) Edges with a chat at either end.
+    let mut rels: Vec<SupabaseRelationship> = Vec::new();
+    let mut seen_edges: HashSet<String> = HashSet::new();
+    for chunk in chat_ids.chunks(REL_ID_CHUNK) {
+        let list = in_filter(chunk);
+        let list = list.trim_start_matches("in.").to_string();
+        let q = vec![
+            (
+                "or".to_string(),
+                format!("(in_node.in.{list},out_node.in.{list})"),
+            ),
+            ("select".to_string(), REL_SELECT.to_string()),
+        ];
+        let body = get_json(&http, &rels_url, anon_key, jwt, schema, &q, "chat edges").await?;
+        let page: Vec<SupabaseRelationship> =
+            serde_json::from_str(&body).context("decode chat edges")?;
+        for r in page {
+            if seen_edges.insert(r.id.clone()) {
+                rels.push(r);
+            }
+        }
+    }
+
+    // 3) The rows filed directly under a chat that are not chats themselves.
+    let chat_set: HashSet<&str> = chat_ids.iter().map(String::as_str).collect();
+    let child_ids: Vec<String> = rels
+        .iter()
+        .filter(|r| r.relationship_type == "has_child" && chat_set.contains(r.in_node.as_str()))
+        .filter(|r| !chat_set.contains(r.out_node.as_str()))
+        .map(|r| r.out_node.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let children = replay_nodes_by_ids(&http, base, anon_key, schema, jwt, &child_ids).await?;
+
+    let mut out = ChatRows::default();
+    out.nodes
+        .extend(chats.into_iter().map(|node| RemoteApply::NodeUpsert {
+            node: Box::new(node),
+        }));
+    out.nodes.extend(children);
+    out.rels.extend(
+        rels.into_iter()
+            .map(|rel| RemoteApply::RelUpsert { rel: Box::new(rel) }),
+    );
+    Ok(out)
+}
+
+/// Every local node of the chat family.
+async fn local_chat_family(ns: &NodeService) -> Result<Vec<Node>> {
+    let mut all = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in chat_family_types() {
+        let nodes = ns
+            .query_nodes(NodeFilter {
+                node_type: Some(t),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| anyhow!("read local chats: {e}"))?;
+        // A query by a base type may also return its subtypes: count each node once.
+        all.extend(nodes.into_iter().filter(|n| seen.insert(n.id.clone())));
+    }
+    Ok(all)
+}
+
+/// Record, as created in this database, every local chat (and node under one) that has
+/// never been exchanged with the cloud: no push and no pull ever marked it. This is the
+/// admin's setup (every chat already in the database) and the catch-up for chats created
+/// while the sync session was not running. A chat the pull applied carries a sync mark
+/// and is never recorded. Returns how many ids were newly recorded.
+pub async fn record_local_chats(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> Result<usize> {
+    let chats = local_chat_family(ns).await?;
+    let mut candidates: Vec<String> = Vec::new();
+    for c in &chats {
+        candidates.push(c.id.clone());
+        // Rows filed under a chat (the native chat's messages are chat-family already;
+        // this catches any other child type).
+        if c.node_type != AI_CHAT_MESSAGE {
+            let below = ns
+                .get_descendants(&c.id)
+                .await
+                .map_err(|e| anyhow!("read the rows under chat {}: {e}", c.id))?;
+            candidates.extend(below.into_iter().map(|n| n.id));
+        }
+    }
+    let st = sync_state.lock().await;
+    let setting = st.chat_sync_setting();
+    let mut recorded = 0;
+    for id in candidates {
+        if st.get_node_state(&id).is_none() && setting.record_created_here(&id) {
+            recorded += 1;
+        }
+    }
+    Ok(recorded)
+}
+
+/// The chats a first upload would send: chat roots (not messages) recorded as created
+/// here and not yet exchanged with the cloud.
+pub async fn uploadable_chats(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> Result<Vec<Node>> {
+    let chats = local_chat_family(ns).await?;
+    let st = sync_state.lock().await;
+    let setting = st.chat_sync_setting();
+    Ok(chats
+        .into_iter()
+        .filter(|c| c.node_type != AI_CHAT_MESSAGE)
+        .filter(|c| setting.is_created_here(&c.id) && st.get_node_state(&c.id).is_none())
+        .collect())
+}
+
+/// Move each of `chats` that sits under another node to the root: only a root may hold
+/// a `member_of` edge (ADR-059 §2), and a chat is filed into its private collection by
+/// one. Returns how many moved.
+pub async fn lift_chats_to_root(ns: &Arc<NodeService>, chats: &[Node]) -> Result<usize> {
+    let mut moved = 0;
+    for chat in chats {
+        let parent = ns
+            .get_parent(&chat.id)
+            .await
+            .map_err(|e| anyhow!("read the parent of chat {}: {e}", chat.id))?;
+        if parent.is_some() {
+            ns.move_node_unchecked(&chat.id, None, InsertPosition::End)
+                .await
+                .map_err(|e| anyhow!("move chat {} to the root: {e}", chat.id))?;
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_row_reads_off_and_a_boolean_reads_as_itself() {
+        assert!(!parse_read(200, "[]").unwrap());
+        assert!(parse_read(200, r#"[{"sync_ai_chats":true}]"#).unwrap());
+        assert!(!parse_read(200, r#"[{"sync_ai_chats":false}]"#).unwrap());
+    }
+
+    #[test]
+    fn anything_that_is_not_a_clear_answer_is_an_error() {
+        for (status, body) in [
+            (500, "[]"),
+            (401, r#"{"message":"JWT expired"}"#),
+            (404, r#"{"code":"PGRST205"}"#),
+            (200, "not json"),
+            (200, r#"[{"sync_ai_chats":"true"}]"#),
+            (200, r#"[{"sync_ai_chats":null}]"#),
+            (200, r#"[{"other":1}]"#),
+            (200, r#"[{"sync_ai_chats":true},{"sync_ai_chats":true}]"#),
+            (200, r#"{"sync_ai_chats":true}"#),
+        ] {
+            assert!(parse_read(status, body).is_err(), "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn the_private_collection_id_is_stable_per_person_and_differs_between_people() {
+        let a = private_collection_id("person-a");
+        assert_eq!(a, private_collection_id("person-a"));
+        assert_ne!(a, private_collection_id("person-b"));
+        assert!(uuid::Uuid::parse_str(&a).is_ok());
+    }
+
+    #[test]
+    fn the_private_collection_row_is_restricted_and_names_its_owner() {
+        let row = private_collection_row("person-a", "Michael");
+        assert_eq!(row["node_type"], "collection");
+        assert_eq!(row["content"], "Michael's Private Collection");
+        assert_eq!(row["properties"]["collection"]["restrictedToMembers"], true);
+        assert_eq!(
+            row["properties"]["sync-collection"]["owner_person_id"],
+            "person-a"
+        );
+        assert_eq!(row["id"], private_collection_id("person-a"));
+        assert_eq!(
+            private_collection_row("p", "  ")["content"],
+            "Private Collection"
+        );
+    }
+    // ── The cloud calls, against a scripted stand-in ─────────────────────────────
+
+    use crate::chat_policy::test_support::{local_store, put, CHAT, MSG, PAGE};
+    use crate::chat_policy::{ChatGate, ChatSyncSetting};
+    use crate::echo::EchoGuard;
+    use crate::push::postgrest::PostgrestConfig;
+    use crate::push::test_server;
+
+    fn node_json(id: &str, ty: &str, seq: i64) -> Value {
+        json!({
+            "id": id, "node_type": ty, "content": "c", "properties": {},
+            "version": 1, "sync_seq": seq, "is_deleted": false
+        })
+    }
+
+    fn rel_json(id: &str, parent: &str, child: &str, ty: &str, seq: i64) -> Value {
+        json!({
+            "id": id, "in_node": parent, "out_node": child, "relationship_type": ty,
+            "properties": {}, "sync_seq": seq
+        })
+    }
+
+    /// Every chat row, the look-alike type is dropped, the edges that touch a chat and
+    /// the rows filed directly under one are fetched, all without a cursor.
+    #[tokio::test]
+    async fn the_switch_on_fetch_reads_chats_edges_and_children_without_a_cursor() {
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/relationships") {
+                let rels = json!([
+                    rel_json("e1", "chat-1", "msg-1", "has_child", 3),
+                    rel_json("e2", "chat-1", "note-1", "has_child", 4),
+                    rel_json("e3", "coll-1", "chat-1", "member_of", 5),
+                ]);
+                (200, rels.to_string())
+            } else if path.starts_with("/rest/v1/nodes") && path.contains("node_type=") {
+                let rows = json!([
+                    node_json("chat-1", "ai-chat-native", 1),
+                    node_json("msg-1", "ai-chat-message", 2),
+                    node_json("lookalike", "ai-chatter-not-a-chat", 2),
+                ]);
+                // ai-chatter-not-a-chat starts with the chat prefix: it is held to the
+                // same rules as a chat.
+                (200, rows.to_string())
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, json!([node_json("note-1", "text", 6)]).to_string())
+            } else {
+                (404, "{}".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let rows = fetch_chat_rows(&base, "anon", "tenant_test", "jwt")
+            .await
+            .unwrap();
+        let ids: Vec<&str> = rows.nodes.iter().map(RemoteApply::id).collect();
+        assert_eq!(ids, ["chat-1", "msg-1", "lookalike", "note-1"]);
+        assert_eq!(rows.rels.len(), 3);
+        let seen = requests.lock().unwrap();
+        // No cursor: no sync_seq filter anywhere.
+        assert!(
+            seen.iter().all(|r| !r.head.contains("sync_seq=gt")),
+            "the fetch must not use the pull cursor"
+        );
+        let first = &seen[0].head;
+        assert!(first.contains("node_type=like.ai-chat"), "{first}");
+        let rel_req = seen
+            .iter()
+            .find(|r| r.head.contains("/rest/v1/relationships"))
+            .unwrap();
+        assert!(
+            rel_req.head.contains("in_node.in.") && rel_req.head.contains("out_node.in."),
+            "edges at either end: {}",
+            rel_req.head
+        );
+        assert_eq!(rel_req.header("accept-profile"), Some("tenant_test"));
+        assert_eq!(rel_req.header("authorization"), Some("Bearer jwt"));
+    }
+
+    /// More than a page of chats: the next page continues after the last id.
+    #[tokio::test]
+    async fn the_chat_rows_are_read_page_by_page() {
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("node_type=") {
+                if !path.contains("id=gt.") {
+                    let rows: Vec<Value> = (0..super::PAGE)
+                        .map(|i| node_json(&format!("chat-{i:04}"), "ai-chat-native", i as i64))
+                        .collect();
+                    (200, Value::Array(rows).to_string())
+                } else {
+                    (
+                        200,
+                        json!([node_json("chat-9999", "ai-chat-native", 9)]).to_string(),
+                    )
+                }
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let rows = fetch_chat_rows(&base, "anon", "tenant_test", "jwt")
+            .await
+            .unwrap();
+        assert_eq!(rows.nodes.len(), super::PAGE + 1);
+        let seen = requests.lock().unwrap();
+        let second = &seen[1].head;
+        assert!(second.contains("id=gt.chat-0499"), "{second}");
+    }
+
+    /// A failing fetch is an error (the caller retries), never an empty success.
+    #[tokio::test]
+    async fn a_failed_fetch_is_an_error() {
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (500, "{}".to_string()));
+        let (base, _seen) = test_server::spawn(script).await;
+        assert!(fetch_chat_rows(&base, "anon", "tenant_test", "jwt")
+            .await
+            .is_err());
+    }
+
+    async fn writer_for(base: String) -> PostgrestWriter {
+        PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()))
+    }
+
+    /// A new member's private collection goes in through the atomic RPC with the shape
+    /// the cloud's chat rule reads, under an id derived from the person.
+    #[tokio::test]
+    async fn the_private_collection_is_created_with_the_shape_the_cloud_gate_reads() {
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_for(base).await;
+        let id = ensure_private_collection(&writer, "jwt", "person-a", "Michael")
+            .await
+            .unwrap();
+        assert_eq!(id, private_collection_id("person-a"));
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].head.contains("/rpc/insert_node_with_member_of"));
+        let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["p_collection_id"], DEFAULT_COLLECTION_ID);
+        assert_eq!(body["p_node"]["id"], id);
+        assert_eq!(body["p_node"]["node_type"], "collection");
+        assert_eq!(
+            body["p_node"]["properties"]["collection"]["restrictedToMembers"],
+            true
+        );
+        assert_eq!(
+            body["p_node"]["properties"]["sync-collection"]["owner_person_id"],
+            "person-a"
+        );
+    }
+
+    /// The member's other device made it first: found, not duplicated. A tombstoned row
+    /// or a refused insert is an error.
+    #[tokio::test]
+    async fn an_existing_private_collection_is_found_and_a_dead_or_refused_one_is_an_error() {
+        let unique = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
+        for (probe, expect_ok) in [
+            (
+                r#"[{"version":1,"modified_at":"2026-10-09T00:00:00Z","is_deleted":false,"relationships":[]}]"#,
+                true,
+            ),
+            (
+                r#"[{"version":2,"modified_at":"2026-10-09T00:00:00Z","is_deleted":true,"relationships":[]}]"#,
+                false,
+            ),
+            ("[]", false),
+        ] {
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.contains("insert_node_with_member_of") {
+                    (409, unique.to_string())
+                } else if path.starts_with("/rest/v1/nodes") {
+                    (200, probe.to_string())
+                } else {
+                    (201, String::new())
+                }
+            });
+            let (base, _seen) = test_server::spawn(script).await;
+            let writer = writer_for(base).await;
+            let out = ensure_private_collection(&writer, "jwt", "person-a", "Michael").await;
+            assert_eq!(out.is_ok(), expect_ok, "{probe}: {out:?}");
+        }
+        let script: Arc<test_server::Script> = Arc::new(|_, _| {
+            (
+                403,
+                r#"{"code":"42501","message":"not authorized"}"#.to_string(),
+            )
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = writer_for(base).await;
+        assert!(ensure_private_collection(&writer, "jwt", "person-a", "M")
+            .await
+            .is_err());
+    }
+
+    /// The preference calls: the row is read and written as the member, in the
+    /// workspace's schema, and a refusal is an error.
+    #[tokio::test]
+    async fn the_preference_is_read_and_written_as_the_member() {
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.contains("uid-off") {
+                (200, "[]".to_string())
+            } else if path.contains("uid-on") {
+                (200, r#"[{"sync_ai_chats":true}]"#.to_string())
+            } else {
+                (403, "{}".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let client = PreferenceClient::new(&base, "anon", "tenant_test");
+        assert!(!client.read("jwt", "uid-off").await.unwrap());
+        assert!(client.read("jwt", "uid-on").await.unwrap());
+        assert!(client.read("jwt", "uid-denied").await.is_err());
+        {
+            let seen = requests.lock().unwrap();
+            assert!(seen[0].head.contains("supabase_uid=eq.uid-off"));
+            assert_eq!(seen[0].header("accept-profile"), Some("tenant_test"));
+            assert_eq!(seen[0].header("authorization"), Some("Bearer jwt"));
+        }
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let client = PreferenceClient::new(&base, "anon", "tenant_test");
+        client.write("jwt", "uid-1", true).await.unwrap();
+        {
+            let seen = requests.lock().unwrap();
+            assert!(seen[0]
+                .head
+                .starts_with("POST /rest/v1/member_sync_preferences"));
+            assert_eq!(seen[0].header("content-profile"), Some("tenant_test"));
+            assert!(seen[0]
+                .header("prefer")
+                .is_some_and(|p| p.contains("resolution=merge-duplicates")));
+            let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+            assert_eq!(body["supabase_uid"], "uid-1");
+            assert_eq!(body["sync_ai_chats"], true);
+        }
+        let script: Arc<test_server::Script> =
+            Arc::new(|_, _| (403, r#"{"code":"42501"}"#.to_string()));
+        let (base, _seen) = test_server::spawn(script).await;
+        let client = PreferenceClient::new(&base, "anon", "tenant_test");
+        assert!(client.write("jwt", "uid-1", true).await.is_err());
+    }
+
+    // ── The local record ─────────────────────────────────────────────────────────
+
+    async fn state_for(dir: &std::path::Path) -> Arc<Mutex<SyncStateManager>> {
+        Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("state.json")).unwrap(),
+        ))
+    }
+
+    /// The setup records every chat (and what is under one) the database holds and
+    /// nothing else; a node the pull marked synced is a chat from the cloud and is not.
+    #[tokio::test]
+    async fn the_setup_records_local_chats_and_not_the_ones_that_came_from_the_cloud() {
+        let (dir, ns) = local_store().await;
+        put(&ns, PAGE, "text", "A page", None).await;
+        put(&ns, CHAT, "ai-chat-native", "Mine", Some(PAGE)).await;
+        put(&ns, MSG, "ai-chat-message", "hello", Some(CHAT)).await;
+        let from_cloud = "cccccccc-0000-0000-0000-0000000000f1";
+        put(&ns, from_cloud, "ai-chat-native", "Theirs", None).await;
+        let state = state_for(dir.path()).await;
+        state.lock().await.mark_synced(from_cloud, 1);
+
+        let n = record_local_chats(&ns, &state).await.unwrap();
+        assert_eq!(n, 2, "the chat and its message");
+        let cell = state.lock().await.chat_sync_setting();
+        assert!(cell.is_created_here(CHAT));
+        assert!(cell.is_created_here(MSG));
+        assert!(!cell.is_created_here(from_cloud), "a chat from the cloud");
+        assert!(!cell.is_created_here(PAGE), "an ordinary page");
+        // Idempotent.
+        assert_eq!(record_local_chats(&ns, &state).await.unwrap(), 0);
+    }
+
+    /// What a first upload would send: chat roots created here and not yet in the cloud.
+    #[tokio::test]
+    async fn the_uploadable_chats_are_the_unsynced_chat_roots_created_here() {
+        let (dir, ns) = local_store().await;
+        put(&ns, CHAT, "ai-chat-native", "Mine", None).await;
+        put(&ns, MSG, "ai-chat-message", "hello", Some(CHAT)).await;
+        let sent = "cccccccc-0000-0000-0000-0000000000f2";
+        put(&ns, sent, "ai-chat-native", "Already uploaded", None).await;
+        let state = state_for(dir.path()).await;
+        record_local_chats(&ns, &state).await.unwrap();
+        state.lock().await.mark_synced(sent, 1);
+        let chats = uploadable_chats(&ns, &state).await.unwrap();
+        let ids: Vec<&str> = chats.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, [CHAT], "not the message, not the one already uploaded");
+    }
+
+    /// A chat under a page is lifted to the root before it is filed (only a root holds
+    /// a member_of edge); a chat that is already a root is left alone.
+    #[tokio::test]
+    async fn a_chat_under_a_page_is_lifted_to_the_root() {
+        let (dir, ns) = local_store().await;
+        put(&ns, PAGE, "text", "A page", None).await;
+        put(&ns, CHAT, "ai-chat-native", "Mine", Some(PAGE)).await;
+        let root = "cccccccc-0000-0000-0000-0000000000f3";
+        put(&ns, root, "ai-chat-native", "Root chat", None).await;
+        let state = state_for(dir.path()).await;
+        record_local_chats(&ns, &state).await.unwrap();
+        let chats = uploadable_chats(&ns, &state).await.unwrap();
+        assert_eq!(chats.len(), 2);
+        assert_eq!(lift_chats_to_root(&ns, &chats).await.unwrap(), 1);
+        assert!(ns.get_parent(CHAT).await.unwrap().is_none());
+        assert!(ns.get_node(PAGE).await.unwrap().is_some(), "the page stays");
+    }
+}

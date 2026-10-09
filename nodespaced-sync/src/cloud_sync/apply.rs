@@ -625,12 +625,32 @@ pub fn is_node_delete(change: &RemoteApply) -> bool {
     change.is_node_tombstone() || matches!(change, RemoteApply::NodeDelete { .. })
 }
 
+/// Does this cloud change concern the member's private collection (the row, or an edge
+/// on it)? Such a change is settled without effect.
+fn is_private_collection_change(gate: &ChatGate, change: &RemoteApply) -> bool {
+    change.concerns_private_collection(gate.own_private_collection_id().as_deref())
+}
+
 /// Does this cloud change touch an AI chat, something under one, or an edge with
 /// such a node at either end, while chat sync is off? A cloud `DELETE` carries only
 /// an id, so a node is judged by what the local store holds under that id; an edge
 /// delete carrying only the edge id resolves through the cache of applied edges.
 async fn withheld_from_pull(order_cache: &OrderCache, change: &RemoteApply) -> bool {
     let gate = order_cache.lock().await.chat_gate.clone();
+    // The member's private collection and the edges on it stay in the cloud, whatever the
+    // setting says: the local store does not hold the sync-collection type, and the
+    // owner's chats are filed into the collection there (ADR-085 §2).
+    if is_private_collection_change(&gate, change) {
+        return true;
+    }
+    if let RemoteApply::RelDeleteById { id } = change {
+        if let Some((a, b)) = resolve_edge_endpoint(order_cache, id).await {
+            let own = gate.own_private_collection_id();
+            if own.as_deref() == Some(a.as_str()) || own.as_deref() == Some(b.as_str()) {
+                return true;
+            }
+        }
+    }
     if gate.allows_chats() {
         return false;
     }
@@ -1086,6 +1106,14 @@ pub async fn apply_cold_rel_sweep_batched(
     // descendants, and the per-row path (`apply_change`) walks ancestry for the rest.
     let kept: Vec<RemoteApply> = {
         let gate = order_cache.lock().await.chat_gate.clone();
+        // Edges on the member's private collection stay in the cloud (see
+        // `withheld_from_pull`), whatever the setting says.
+        let rel_applies: Vec<RemoteApply> = rel_applies
+            .iter()
+            .filter(|c| !is_private_collection_change(&gate, c))
+            .cloned()
+            .collect();
+        let rel_applies = rel_applies.as_slice();
         if gate.allows_chats() {
             rel_applies.to_vec()
         } else {
@@ -2192,8 +2220,12 @@ pub async fn apply_node_upserts_batched(
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
     }
     // A page carrying an AI chat takes the per-row path, where `apply_change` settles
-    // the chat without effect and applies the rest as usual (ADR-085 §3).
+    // the chat without effect and applies the rest as usual (ADR-085 §3). So does a page
+    // carrying the member's private collection, which `apply_change` leaves out.
     let gate = order_cache.lock().await.chat_gate.clone();
+    if page.iter().any(|c| is_private_collection_change(&gate, c)) {
+        return apply_page_per_row(ns, pending_edges, order_cache, page).await;
+    }
     if !gate.allows_chats()
         && page.iter().any(|c| {
             matches!(c, RemoteApply::NodeUpsert { node } if is_chat_family_type(&node.node_type))

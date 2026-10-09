@@ -1,0 +1,1152 @@
+//! The AI-chat policy at run time (ADR-085 §2, §4, §5).
+//!
+//! While a sync session is live one task keeps the daemon's view of the member's "Sync
+//! AI chats" setting true to the cloud row:
+//!
+//! - it READS the row when the session connects and then every [`POLL_INTERVAL`] (the
+//!   table is not published to Realtime), publishing the value to every chat gate. A row
+//!   that cannot be read leaves the gates blocking (fail-closed);
+//! - it makes sure the member's private collection exists in the cloud (the cloud gate
+//!   accepts a chat only inside one) and records its id;
+//! - on every change to ON (from off or from unread) it records the chats created in
+//!   this database, fetches every chat row the member can see without the pull cursor,
+//!   applies them through the normal pull path, and kicks the push sweep, which uploads
+//!   the chats that were created here.
+//!
+//! The setter (`SetChatSync`) and the getter live in the gRPC service, but the work is
+//! done HERE, on the live session's own sync state: the service sends a command through
+//! [`ChatPolicyHub`] and waits for the answer. With no live session there is no task to
+//! take the command, and the call fails with "not connected" without touching anything.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Context};
+use nodespace_core::NodeService;
+use nodespace_sync::chat_policy::{ChatGate, SettingState};
+use nodespace_sync::chat_sync::{
+    ensure_private_collection, fetch_chat_rows, lift_chats_to_root, record_local_chats,
+    uploadable_chats, ChatRows, PreferenceClient, PreferenceError,
+};
+use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::pull::supabase::RemoteApply;
+use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter};
+use nodespace_sync::state::SyncStateManager;
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use super::apply::{apply_change, EdgeCache, OrderCache};
+use super::identity::jwt_subject;
+use super::SyncConfig;
+
+/// How often the cloud row is read while the session is live.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How soon a failed step is tried again.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long a getter or setter waits for the live session's task to answer. A setter
+/// makes up to three cloud calls of 30 s each at worst, so the wait is longer.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// What the getter and setter report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSyncSnapshot {
+    pub value: SettingState,
+    /// Chats created in this database and not yet in the cloud: what switching on
+    /// uploads first (ADR-085 §5).
+    pub upload_count: u64,
+    /// Is the member's private collection ready?
+    pub collection_ready: bool,
+    pub workspace_name: String,
+}
+
+/// Why a setter or getter did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatSyncError {
+    /// No live, confirmed session to act through.
+    NotConnected,
+    /// Switching on needs the person to confirm the number of chats to upload; `count`
+    /// is the number now.
+    ConfirmationRequired { count: u64 },
+    /// The cloud or the network refused or failed; nothing changed.
+    Cloud { permission: bool, message: String },
+    /// Something local failed; nothing was written to the cloud.
+    Local(String),
+}
+
+enum Command {
+    Get {
+        reply: oneshot::Sender<ChatSyncSnapshot>,
+    },
+    Set {
+        enabled: bool,
+        confirmed_upload_count: u64,
+        reply: oneshot::Sender<Result<ChatSyncSnapshot, ChatSyncError>>,
+    },
+}
+
+type CommandSlot = Arc<std::sync::Mutex<Option<mpsc::Sender<Command>>>>;
+
+/// The doorway between the gRPC service and the live session's policy task. One per
+/// daemon; the single active session's task registers itself while it runs.
+#[derive(Clone, Default)]
+pub struct ChatPolicyHub {
+    slot: CommandSlot,
+}
+
+/// Registration of one task; dropping it (the task ended or was aborted) closes the door.
+struct Registration {
+    slot: CommandSlot,
+    sender: mpsc::Sender<Command>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            // Only close the door this registration opened: a newer task may have
+            // registered already.
+            if slot.as_ref().is_some_and(|s| s.same_channel(&self.sender)) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+impl ChatPolicyHub {
+    fn register(&self) -> (mpsc::Receiver<Command>, Registration) {
+        let (tx, rx) = mpsc::channel(4);
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = Some(tx.clone());
+        }
+        (
+            rx,
+            Registration {
+                slot: self.slot.clone(),
+                sender: tx,
+            },
+        )
+    }
+
+    fn sender(&self) -> Option<mpsc::Sender<Command>> {
+        self.slot.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// The current setting and what switching on would upload.
+    pub async fn get(&self) -> Result<ChatSyncSnapshot, ChatSyncError> {
+        let tx = self.sender().ok_or(ChatSyncError::NotConnected)?;
+        let (reply, rx) = oneshot::channel();
+        tx.send(Command::Get { reply })
+            .await
+            .map_err(|_| ChatSyncError::NotConnected)?;
+        tokio::time::timeout(COMMAND_TIMEOUT, rx)
+            .await
+            .map_err(|_| ChatSyncError::NotConnected)?
+            .map_err(|_| ChatSyncError::NotConnected)
+    }
+
+    /// Switch the setting. Turning it on needs `confirmed_upload_count` to equal the
+    /// number of chats the first upload would send.
+    pub async fn set(
+        &self,
+        enabled: bool,
+        confirmed_upload_count: u64,
+    ) -> Result<ChatSyncSnapshot, ChatSyncError> {
+        let tx = self.sender().ok_or(ChatSyncError::NotConnected)?;
+        let (reply, rx) = oneshot::channel();
+        tx.send(Command::Set {
+            enabled,
+            confirmed_upload_count,
+            reply,
+        })
+        .await
+        .map_err(|_| ChatSyncError::NotConnected)?;
+        tokio::time::timeout(COMMAND_TIMEOUT, rx)
+            .await
+            .map_err(|_| ChatSyncError::NotConnected)?
+            .map_err(|_| ChatSyncError::NotConnected)?
+    }
+}
+
+/// Everything the policy task needs from the session.
+pub struct ChatPolicyTask {
+    pub config: SyncConfig,
+    pub sync_state: Arc<Mutex<SyncStateManager>>,
+    /// The database's store, tagged as the sync service so applied rows are not echoed.
+    pub local: Arc<NodeService>,
+    pub gate: ChatGate,
+    pub echo: Arc<EchoGuard>,
+    /// The live access token (rotated by the in-session refresh).
+    pub token_rx: watch::Receiver<String>,
+    pub hub: ChatPolicyHub,
+    /// Bumped to run the push sweep now.
+    pub sweep_kick: watch::Sender<u64>,
+    pub cancel: CancellationToken,
+}
+
+/// What one read of the cloud row concluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    On,
+    Off,
+    /// Could not be read: the gates block.
+    Unreadable,
+}
+
+impl ChatPolicyTask {
+    fn jwt(&self) -> String {
+        self.token_rx.borrow().clone()
+    }
+
+    fn client(&self) -> PreferenceClient {
+        PreferenceClient::new(
+            &self.config.base_url,
+            &self.config.anon_key,
+            &self.config.schema,
+        )
+    }
+
+    fn writer(&self) -> PostgrestWriter {
+        PostgrestWriter::new(
+            PostgrestConfig::new(
+                self.config.base_url.clone(),
+                self.config.anon_key.clone(),
+                self.config.schema.clone(),
+            ),
+            self.echo.clone(),
+        )
+        .with_chat_gate(self.gate.clone())
+    }
+
+    /// Read the member's row and publish the value to every gate. Any failure leaves
+    /// the gates blocking.
+    pub async fn refresh(&self) -> Read {
+        let jwt = self.jwt();
+        let Some(uid) = jwt_subject(&jwt) else {
+            self.sync_state.lock().await.set_sync_ai_chats_unreadable();
+            return Read::Unreadable;
+        };
+        match self.client().read(&jwt, &uid).await {
+            Ok(on) => {
+                let mut st = self.sync_state.lock().await;
+                st.set_sync_ai_chats(on);
+                if let Err(e) = st.save() {
+                    warn!(error = %e, "chat policy: saving the cached setting failed");
+                }
+                if on {
+                    Read::On
+                } else {
+                    Read::Off
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "chat policy: the setting cannot be read; chats stay on the device");
+                self.sync_state.lock().await.set_sync_ai_chats_unreadable();
+                Read::Unreadable
+            }
+        }
+    }
+
+    /// Create (or find) the member's private collection in the cloud and record it.
+    /// A no-op once recorded or when this database has not bound a person yet.
+    pub async fn ensure_collection(&self) -> anyhow::Result<()> {
+        if self.gate.private_collection().is_some() {
+            return Ok(());
+        }
+        let Some(person) = self
+            .sync_state
+            .lock()
+            .await
+            .bound_person_id()
+            .map(str::to_string)
+        else {
+            return Ok(());
+        };
+        let owner = self
+            .local
+            .get_node(&person)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.content)
+            .unwrap_or_default();
+        let id = ensure_private_collection(&self.writer(), &self.jwt(), &person, &owner)
+            .await
+            .context("create the private collection")?;
+        let mut st = self.sync_state.lock().await;
+        st.chat_sync_setting().set_private_collection(Some(&id));
+        st.save().context("save the private collection id")?;
+        info!(collection = %id, "chat policy: the private collection is ready");
+        Ok(())
+    }
+
+    /// Fetch every chat row the member can see, without the cursor, and apply it
+    /// through the normal pull path.
+    pub async fn fetch_and_apply(&self) -> anyhow::Result<usize> {
+        let rows: ChatRows = fetch_chat_rows(
+            &self.config.base_url,
+            &self.config.anon_key,
+            &self.config.schema,
+            &self.jwt(),
+        )
+        .await?;
+        apply_chat_rows(&self.local, &self.sync_state, &self.gate, rows).await
+    }
+
+    /// The switch-on work: record the chats created here, fetch and apply the cloud's
+    /// chats. The push sweep is kicked by the caller once this succeeds.
+    async fn on_switched_on(&self) -> anyhow::Result<()> {
+        let recorded = record_local_chats(&self.local, &self.sync_state)
+            .await
+            .context("record the chats created in this database")?;
+        let applied = self.fetch_and_apply().await?;
+        info!(recorded, applied, "chat policy: chat sync is on");
+        Ok(())
+    }
+
+    /// The current setting and what switching on would upload.
+    async fn snapshot(&self) -> ChatSyncSnapshot {
+        let upload_count = match uploadable_chats(&self.local, &self.sync_state).await {
+            Ok(chats) => chats.len() as u64,
+            Err(e) => {
+                warn!(error = %e, "chat policy: counting the chats to upload failed");
+                0
+            }
+        };
+        ChatSyncSnapshot {
+            value: self.gate.setting().state(),
+            upload_count,
+            collection_ready: self.gate.private_collection().is_some(),
+            workspace_name: self
+                .sync_state
+                .lock()
+                .await
+                .workspace_name()
+                .map(str::to_string)
+                .unwrap_or_else(|| self.config.schema.clone()),
+        }
+    }
+
+    /// Switch the setting (ADR-085 §4). The cloud row is written only after everything
+    /// that can fail locally has passed and, for ON, the person confirmed the upload;
+    /// when the write fails the setting stays as it was.
+    async fn set(
+        &self,
+        enabled: bool,
+        confirmed_upload_count: u64,
+    ) -> Result<ChatSyncSnapshot, ChatSyncError> {
+        let jwt = self.jwt();
+        let uid = jwt_subject(&jwt).ok_or(ChatSyncError::NotConnected)?;
+        if enabled {
+            if self.gate.allows_chats() {
+                return Ok(self.snapshot().await);
+            }
+            record_local_chats(&self.local, &self.sync_state)
+                .await
+                .map_err(|e| ChatSyncError::Local(format!("{e:#}")))?;
+            let chats = uploadable_chats(&self.local, &self.sync_state)
+                .await
+                .map_err(|e| ChatSyncError::Local(format!("{e:#}")))?;
+            let count = chats.len() as u64;
+            if confirmed_upload_count != count {
+                return Err(ChatSyncError::ConfirmationRequired { count });
+            }
+            self.ensure_collection()
+                .await
+                .map_err(|e| ChatSyncError::Cloud {
+                    permission: false,
+                    message: format!("{e:#}"),
+                })?;
+            if self.gate.private_collection().is_none() {
+                return Err(ChatSyncError::Local(
+                    "this database has not bound a person to the workspace yet".to_string(),
+                ));
+            }
+            lift_chats_to_root(&self.local, &chats)
+                .await
+                .map_err(|e| ChatSyncError::Local(format!("{e:#}")))?;
+        }
+        self.client()
+            .write(&jwt, &uid, enabled)
+            .await
+            .map_err(|e| ChatSyncError::Cloud {
+                permission: matches!(&e, PreferenceError::Status { status, .. } if *status == 401 || *status == 403),
+                message: e.to_string(),
+            })?;
+        {
+            let mut st = self.sync_state.lock().await;
+            st.set_sync_ai_chats(enabled);
+            if let Err(e) = st.save() {
+                warn!(error = %e, "chat policy: saving the cached setting failed");
+            }
+        }
+        Ok(self.snapshot().await)
+    }
+
+    /// The task body. Returns when cancelled.
+    pub async fn run(self) {
+        let (mut commands, _registration) = self.hub.register();
+        // Unread at start whatever the cell holds, so a value that is already ON (the
+        // setter ran before this session connected) still owes the switch-on fetch.
+        let mut previous = SettingState::Unknown;
+        let mut switch_on_owed = false;
+        let mut recorded_once = false;
+        let mut sweep_owed = false;
+        loop {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let read = self.refresh().await;
+            let state = self.gate.setting().state();
+            if state == SettingState::On && previous != SettingState::On {
+                switch_on_owed = true;
+            }
+            previous = state;
+            let mut retry = read == Read::Unreadable;
+
+            // The private collection is created for every member at their first
+            // session (ADR-085 §2), whatever the setting says.
+            let had_collection = self.gate.private_collection().is_some();
+            if let Err(e) = self.ensure_collection().await {
+                warn!(error = %e, "chat policy: the private collection is not ready");
+                retry = true;
+            }
+            if !had_collection && self.gate.private_collection().is_some() {
+                // Chats that were waiting for a collection can go now.
+                sweep_owed = true;
+            }
+
+            // Record what was created here before any switch-on can need it.
+            if !recorded_once {
+                match record_local_chats(&self.local, &self.sync_state).await {
+                    Ok(_) => recorded_once = true,
+                    Err(e) => {
+                        warn!(error = %e, "chat policy: recording local chats failed");
+                        retry = true;
+                    }
+                }
+            }
+
+            if state == SettingState::On && self.gate.private_collection().is_some() {
+                if switch_on_owed {
+                    match self.on_switched_on().await {
+                        Ok(()) => {
+                            switch_on_owed = false;
+                            sweep_owed = true;
+                        }
+                        Err(e) => {
+                            warn!(error = %format!("{e:#}"), "chat policy: switching on is not complete; trying again");
+                            retry = true;
+                        }
+                    }
+                }
+                if sweep_owed && !switch_on_owed {
+                    // Upload what is owed.
+                    self.sweep_kick.send_modify(|g| *g = g.wrapping_add(1));
+                    sweep_owed = false;
+                }
+            } else if state == SettingState::On {
+                retry = true;
+            }
+
+            let wait = if retry || switch_on_owed {
+                RETRY_INTERVAL
+            } else {
+                POLL_INTERVAL
+            };
+            tokio::select! {
+                _ = self.cancel.cancelled() => return,
+                command = commands.recv() => match command {
+                    Some(Command::Get { reply }) => {
+                        let _ = reply.send(self.snapshot().await);
+                    }
+                    Some(Command::Set { enabled, confirmed_upload_count, reply }) => {
+                        let _ = reply.send(self.set(enabled, confirmed_upload_count).await);
+                    }
+                    None => return,
+                },
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+}
+
+/// Apply fetched chat rows: the rows first, then the edges that touch them. Marks the
+/// rows that converged as synced, like the reconnect replay does. Returns how many node
+/// rows were applied.
+pub(super) async fn apply_chat_rows(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    gate: &ChatGate,
+    rows: ChatRows,
+) -> anyhow::Result<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let pending_edges = Arc::new(Mutex::new(Vec::new()));
+    let order_cache: OrderCache = Arc::new(Mutex::new(
+        EdgeCache::persistent(sync_state)
+            .await
+            .with_chat_gate(gate.clone()),
+    ));
+    let apply_gate = sync_state.lock().await.apply_gate();
+    let _step = apply_gate.lock().await;
+    let _burst = ns.begin_batch_emit();
+    let mut applied = 0usize;
+    for change in rows.nodes {
+        let synced = change.synced_node();
+        let id = change.id().to_string();
+        let result = apply_change(ns, &pending_edges, &order_cache, change)
+            .await
+            .map_err(|()| anyhow!("applying chat row {id} failed"))?;
+        if let (Some((sid, cloud_v)), true, Some(local_v)) =
+            (synced, result.converged, result.local_version)
+        {
+            sync_state.lock().await.mark_synced(
+                &sid,
+                nodespace_sync::pull::supabase::synced_mark_version(local_v.max(0) as u64, cloud_v),
+            );
+        }
+        applied += 1;
+    }
+    for change in rows.rels {
+        let id = change.id().to_string();
+        if let RemoteApply::RelUpsert { .. } = &change {
+            apply_change(ns, &pending_edges, &order_cache, change)
+                .await
+                .map_err(|()| anyhow!("applying chat edge {id} failed"))?;
+        }
+    }
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodespace_core::{CreateNodeParams, InsertPositionOwned, SqliteStore};
+    use nodespace_sync::chat_sync::private_collection_id;
+    use std::sync::Mutex as StdMutex;
+
+    const PERSON: &str = "pppppppp-0000-0000-0000-000000000001";
+    const UID: &str = "11111111-2222-3333-4444-555555555555";
+    const PAGE: &str = "bbbbbbbb-0000-0000-0000-000000000001";
+    const CHAT: &str = "cccccccc-0000-0000-0000-000000000001";
+    const MSG: &str = "cccccccc-0000-0000-0000-000000000002";
+
+    type Seen = Arc<StdMutex<Vec<(String, String, String)>>>;
+    type Script = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
+
+    /// A scripted stand-in cloud: one request per connection, answers chosen by
+    /// `(method, path)`. Returns its base URL and every request seen, in order.
+    async fn scripted(script: Script) -> (String, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let script = script.clone();
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let head_end = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let mut line = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = line.next().unwrap_or("").to_string();
+                    let path = line.next().unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    seen.lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), body));
+                    let (status, resp) = script(&method, &path);
+                    let out = format!(
+                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn jwt() -> String {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"sub":"{UID}","role":"authenticated"}}"#));
+        format!("hdr.{payload}.sig")
+    }
+
+    fn config(base: &str) -> SyncConfig {
+        SyncConfig {
+            base_url: base.to_string(),
+            anon_key: "anon".into(),
+            schema: "tenant_test".into(),
+            collection: String::new(),
+            user_id: "alice".into(),
+            worker_host: "sync.test.invalid".into(),
+            #[cfg(debug_assertions)]
+            access_token: String::new(),
+        }
+    }
+
+    /// A store holding a page and one chat (with a message) filed under the page.
+    async fn store_with_a_chat(dir: &std::path::Path) -> Arc<NodeService> {
+        let mut store = Arc::new(SqliteStore::new(dir.join("db")).await.unwrap());
+        let ns = Arc::new(NodeService::new(&mut store).await.unwrap());
+        for (id, ty, parent) in [
+            (PAGE, "text", None),
+            (CHAT, "ai-chat-native", Some(PAGE)),
+            (MSG, "ai-chat-message", Some(CHAT)),
+        ] {
+            ns.create_node_with_parent(CreateNodeParams {
+                id: Some(id.to_string()),
+                node_type: ty.to_string(),
+                content: "x".into(),
+                parent_id: parent.map(str::to_string),
+                position: InsertPositionOwned::End,
+                properties: if ty == "ai-chat-native" {
+                    serde_json::json!({ "agent": "nodespace" })
+                } else {
+                    serde_json::json!({})
+                },
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        }
+        ns
+    }
+
+    struct Fixture {
+        task: ChatPolicyTask,
+        seen: Seen,
+        sweep_rx: watch::Receiver<u64>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A policy task over a bound database holding one chat, against `script`.
+    async fn fixture(script: Script) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = store_with_a_chat(dir.path()).await;
+        let (base, seen) = scripted(script).await;
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        sync_state.lock().await.set_bound_person_id(PERSON, UID);
+        let gate = ChatGate::new(sync_state.lock().await.chat_sync_setting(), ns.clone());
+        let (_token_tx, token_rx) = watch::channel(jwt());
+        let (sweep_kick, sweep_rx) = watch::channel(0u64);
+        let task = ChatPolicyTask {
+            config: config(&base),
+            sync_state,
+            local: ns,
+            gate,
+            echo: Arc::new(EchoGuard::new()),
+            token_rx,
+            hub: ChatPolicyHub::default(),
+            sweep_kick,
+            cancel: CancellationToken::new(),
+        };
+        // Keep the token sender alive for the test by leaking nothing: the receiver
+        // holds the last value after the sender drops.
+        Fixture {
+            task,
+            seen,
+            sweep_rx,
+            _dir: dir,
+        }
+    }
+
+    /// A cloud that accepts everything and answers the preference read with `pref`.
+    fn cloud_with_pref(pref: &'static str) -> Script {
+        Arc::new(move |method, path| {
+            if method == "GET" && path.starts_with("/rest/v1/member_sync_preferences") {
+                (200, pref.to_string())
+            } else if method == "GET" {
+                (200, "[]".to_string())
+            } else {
+                (201, String::new())
+            }
+        })
+    }
+
+    /// Wait for the spawned task to open its door.
+    async fn registered(hub: &ChatPolicyHub) {
+        for _ in 0..500 {
+            if hub.sender().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the policy task never registered");
+    }
+
+    fn requests_to(seen: &Seen, needle: &str) -> Vec<(String, String, String)> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p.contains(needle))
+            .cloned()
+            .collect()
+    }
+
+    /// The cloud row is the source of truth: a read publishes its value to the gate, and
+    /// a row that cannot be read blocks chats even when a cached "on" is on disk.
+    #[tokio::test]
+    async fn the_cloud_value_is_published_and_an_unreadable_row_blocks_chats() {
+        let script_pref = Arc::new(StdMutex::new((
+            200u16,
+            r#"[{"sync_ai_chats":true}]"#.to_string(),
+        )));
+        let shared = script_pref.clone();
+        let script: Script = Arc::new(move |_, _| shared.lock().unwrap().clone());
+        let f = fixture(script).await;
+        // A cached "on" from an earlier session does nothing by itself.
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        f.task.gate.setting().set_unreadable();
+        assert!(!f.task.gate.allows_chats());
+
+        assert_eq!(f.task.refresh().await, Read::On);
+        assert!(f.task.gate.allows_chats());
+
+        *script_pref.lock().unwrap() = (200, "[]".to_string());
+        assert_eq!(f.task.refresh().await, Read::Off, "no row is off");
+        assert!(!f.task.gate.allows_chats());
+
+        *script_pref.lock().unwrap() = (200, r#"[{"sync_ai_chats":true}]"#.to_string());
+        assert_eq!(f.task.refresh().await, Read::On);
+        *script_pref.lock().unwrap() = (500, "{}".to_string());
+        assert_eq!(f.task.refresh().await, Read::Unreadable);
+        assert!(
+            !f.task.gate.allows_chats(),
+            "an unreadable row blocks although the last read was on and the cache says on"
+        );
+        assert_eq!(
+            f.task.sync_state.lock().await.sync_ai_chats(),
+            Some(true),
+            "the cache is only for display"
+        );
+    }
+
+    /// No session token subject: nothing can be read, so chats stay blocked.
+    #[tokio::test]
+    async fn a_token_without_a_subject_blocks_chats() {
+        let mut f = fixture(cloud_with_pref(r#"[{"sync_ai_chats":true}]"#)).await;
+        let (_tx, rx) = watch::channel("not-a-jwt".to_string());
+        f.task.token_rx = rx;
+        assert_eq!(f.task.refresh().await, Read::Unreadable);
+        assert!(!f.task.gate.allows_chats());
+    }
+
+    /// The private collection is created once for the bound person and recorded.
+    #[tokio::test]
+    async fn the_private_collection_is_created_for_the_bound_person_and_recorded() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        assert!(f.task.gate.private_collection().is_none());
+        f.task.ensure_collection().await.unwrap();
+        let expected = private_collection_id(PERSON);
+        assert_eq!(
+            f.task.gate.private_collection().as_deref(),
+            Some(expected.as_str())
+        );
+        let inserts = requests_to(&f.seen, "insert_node_with_member_of");
+        assert_eq!(inserts.len(), 1);
+        assert!(inserts[0].2.contains(&expected));
+        // Saved with the sync state, and not created again.
+        f.task.ensure_collection().await.unwrap();
+        assert_eq!(requests_to(&f.seen, "insert_node_with_member_of").len(), 1);
+        let st = f.task.sync_state.lock().await;
+        assert_eq!(
+            st.data().private_collection_id.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    /// Before a person is bound there is nobody to own the collection: nothing is sent.
+    #[tokio::test]
+    async fn no_private_collection_is_created_before_a_person_is_bound() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        f.task.sync_state.lock().await.clear_bound_person_id();
+        f.task.ensure_collection().await.unwrap();
+        assert!(f.task.gate.private_collection().is_none());
+        assert!(f.seen.lock().unwrap().is_empty());
+    }
+
+    /// Turning on needs the confirmed count; nothing is written to the cloud until it
+    /// matches, and the preference row is written only after the private collection is
+    /// ready and the chats are filed at the root.
+    #[tokio::test]
+    async fn turning_on_needs_the_confirmed_count_and_writes_the_row_last() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        // Wrong number: refused, with the true number, and nothing at all was sent.
+        let err = f.task.set(true, 0).await.unwrap_err();
+        assert_eq!(err, ChatSyncError::ConfirmationRequired { count: 1 });
+        assert!(
+            f.seen.lock().unwrap().is_empty(),
+            "no request before the confirmation"
+        );
+        assert!(!f.task.gate.allows_chats());
+
+        let snapshot = f.task.set(true, 1).await.unwrap();
+        assert_eq!(snapshot.value, SettingState::On);
+        assert!(snapshot.collection_ready);
+        assert!(f.task.gate.allows_chats());
+        // Order: the collection first, the preference row last.
+        let order: Vec<String> = f
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, p, _)| format!("{m} {p}"))
+            .collect();
+        let coll = order
+            .iter()
+            .position(|r| r.contains("insert_node_with_member_of"))
+            .expect("the collection was created");
+        let pref = order
+            .iter()
+            .position(|r| r.starts_with("POST /rest/v1/member_sync_preferences"))
+            .expect("the row was written");
+        assert!(coll < pref, "{order:?}");
+        let body = requests_to(&f.seen, "member_sync_preferences")[0].2.clone();
+        assert!(
+            body.contains(r#""sync_ai_chats":true"#) && body.contains(UID),
+            "{body}"
+        );
+        // The chat that sat under a page is at the root, ready to be filed.
+        assert!(f.task.local.get_parent(CHAT).await.unwrap().is_none());
+    }
+
+    /// A refused row leaves the setting off, with the cloud's refusal as the error.
+    #[tokio::test]
+    async fn a_failed_write_leaves_the_setting_off() {
+        let script: Script = Arc::new(|method, path| {
+            if path.starts_with("/rest/v1/member_sync_preferences") && method == "POST" {
+                (403, r#"{"code":"42501"}"#.to_string())
+            } else if method == "GET" {
+                (200, "[]".to_string())
+            } else {
+                (201, String::new())
+            }
+        });
+        let f = fixture(script).await;
+        let err = f.task.set(true, 1).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ChatSyncError::Cloud {
+                    permission: true,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!f.task.gate.allows_chats());
+        assert_ne!(f.task.sync_state.lock().await.sync_ai_chats(), Some(true));
+    }
+
+    /// Turning off writes the row; a failed write keeps it on and says so.
+    #[tokio::test]
+    async fn turning_off_writes_the_row_and_a_failed_write_keeps_it_on() {
+        let fail = Arc::new(StdMutex::new(false));
+        let shared = fail.clone();
+        let script: Script = Arc::new(move |method, path| {
+            if path.starts_with("/rest/v1/member_sync_preferences") && method == "POST" {
+                if *shared.lock().unwrap() {
+                    (500, "{}".to_string())
+                } else {
+                    (201, String::new())
+                }
+            } else if method == "GET" {
+                (200, "[]".to_string())
+            } else {
+                (201, String::new())
+            }
+        });
+        let f = fixture(script).await;
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        *fail.lock().unwrap() = true;
+        let err = f.task.set(false, 0).await.unwrap_err();
+        assert!(matches!(err, ChatSyncError::Cloud { .. }), "{err:?}");
+        assert!(f.task.gate.allows_chats(), "stays on");
+        *fail.lock().unwrap() = false;
+        let snapshot = f.task.set(false, 0).await.unwrap();
+        assert_eq!(snapshot.value, SettingState::Off);
+        assert!(!f.task.gate.allows_chats());
+        let writes = requests_to(&f.seen, "member_sync_preferences");
+        assert!(writes
+            .last()
+            .unwrap()
+            .2
+            .contains(r#""sync_ai_chats":false"#));
+    }
+
+    /// The session's task serves the setter and getter through the hub; with no task
+    /// there is nothing to act through and nothing changes.
+    #[tokio::test]
+    async fn the_hub_reaches_the_live_task_and_reports_not_connected_without_one() {
+        let hub = ChatPolicyHub::default();
+        assert_eq!(hub.get().await.unwrap_err(), ChatSyncError::NotConnected);
+        assert_eq!(
+            hub.set(true, 0).await.unwrap_err(),
+            ChatSyncError::NotConnected
+        );
+
+        let mut f = fixture(cloud_with_pref("[]")).await;
+        f.task.hub = hub.clone();
+        let cancel = f.task.cancel.clone();
+        let handle = tokio::spawn(f.task.run());
+        registered(&hub).await;
+        let snapshot = hub.get().await.unwrap();
+        assert_eq!(snapshot.value, SettingState::Off);
+        assert_eq!(snapshot.upload_count, 1);
+        assert_eq!(
+            hub.set(true, 5).await.unwrap_err(),
+            ChatSyncError::ConfirmationRequired { count: 1 }
+        );
+        let on = hub.set(true, 1).await.unwrap();
+        assert_eq!(on.value, SettingState::On);
+        cancel.cancel();
+        let _ = handle.await;
+        assert_eq!(
+            hub.get().await.unwrap_err(),
+            ChatSyncError::NotConnected,
+            "the door closes with the task"
+        );
+    }
+
+    /// A session that connects with chat sync on: the task reads the row, makes the
+    /// private collection, fetches the cloud's chats without the cursor (applying the
+    /// one another device made) and kicks the push sweep to upload what is owed.
+    #[tokio::test]
+    async fn connecting_with_chat_sync_on_fetches_the_cloud_chats_and_kicks_the_sweep() {
+        let other = "dddddddd-0000-0000-0000-000000000009";
+        let script: Script = Arc::new(move |method, path| {
+            if method == "GET" && path.starts_with("/rest/v1/member_sync_preferences") {
+                (200, r#"[{"sync_ai_chats":true}]"#.to_string())
+            } else if method == "GET"
+                && path.starts_with("/rest/v1/nodes")
+                && path.contains("node_type=like.ai-chat")
+            {
+                let row = serde_json::json!([{
+                    "id": other, "node_type": "ai-chat-native", "content": "From my laptop",
+                    "properties": {"agent": "nodespace"}, "version": 3, "sync_seq": 7,
+                    "is_deleted": false
+                }]);
+                (200, row.to_string())
+            } else if method == "GET" {
+                (200, "[]".to_string())
+            } else {
+                (201, String::new())
+            }
+        });
+        let mut f = fixture(script).await;
+        // A cached "on" is on disk, and so is a cell that already reads on (the setter
+        // ran before the session connected): the fetch is still owed.
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        let local = f.task.local.clone();
+        let state = f.task.sync_state.clone();
+        let cancel = f.task.cancel.clone();
+        let handle = tokio::spawn(f.task.run());
+        tokio::time::timeout(Duration::from_secs(20), f.sweep_rx.changed())
+            .await
+            .expect("the sweep is kicked")
+            .unwrap();
+        cancel.cancel();
+        let _ = handle.await;
+        let applied = local.get_node(other).await.unwrap();
+        assert!(applied.is_some(), "the cloud's chat landed locally");
+        assert!(
+            !state
+                .lock()
+                .await
+                .chat_sync_setting()
+                .is_created_here(other),
+            "a chat from the cloud is not recorded as created here"
+        );
+        assert!(
+            state.lock().await.chat_sync_setting().is_created_here(CHAT),
+            "this database's own chat is"
+        );
+        assert!(
+            state.lock().await.get_node_state(other).is_some(),
+            "marked synced"
+        );
+    }
+
+    /// The private collection comes back down from the cloud to the member's devices, but
+    /// the local store cannot hold its owner field group (core registers no
+    /// sync-collection type), and a half-applied copy would drop the restriction if it
+    /// were ever pushed back. So the row, and every edge on it, is settled without
+    /// effect: on the per-row path, in a batched page and in the cold edge sweep, with
+    /// chat sync off or on. Whatever else is in the same page is applied.
+    #[tokio::test]
+    async fn the_private_collection_and_its_edges_never_land_locally() {
+        use super::super::apply::{
+            apply_cold_rel_sweep_batched, apply_node_upserts_batched, ColdRelSweep,
+        };
+        for on in [false, true] {
+            let f = fixture(cloud_with_pref("[]")).await;
+            if on {
+                f.task.sync_state.lock().await.set_sync_ai_chats(true);
+            }
+            let id = private_collection_id(PERSON);
+            let other = "aaaaaaaa-0000-0000-0000-0000000000a1";
+            let node = |id: &str, props: serde_json::Value| -> RemoteApply {
+                RemoteApply::NodeUpsert {
+                    node: Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "id": id, "node_type": "collection", "content": "C",
+                            "properties": props, "version": 1, "sync_seq": 1,
+                            "is_deleted": false
+                        }))
+                        .unwrap(),
+                    ),
+                }
+            };
+            let rel = |parent: &str, child: &str, ty: &str| -> RemoteApply {
+                RemoteApply::RelUpsert {
+                    rel: Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "id": format!("{parent}-{child}"), "in_node": parent,
+                            "out_node": child, "relationship_type": ty,
+                            "properties": {}, "sync_seq": 2
+                        }))
+                        .unwrap(),
+                    ),
+                }
+            };
+            let private_props = serde_json::json!({
+                "collection": {"restrictedToMembers": true},
+                "sync-collection": {"owner_person_id": PERSON}
+            });
+            let pending = Arc::new(Mutex::new(Vec::new()));
+            let cache: OrderCache = Arc::new(Mutex::new(
+                EdgeCache::persistent(&f.task.sync_state)
+                    .await
+                    .with_chat_gate(f.task.gate.clone()),
+            ));
+            // Per row: the owner's collection by id, and any row with the field group.
+            for change in [
+                node(&id, private_props.clone()),
+                node(other, private_props.clone()),
+                rel(&id, CHAT, "member_of"),
+                rel(PAGE, &id, "member_of"),
+            ] {
+                let target = change.id().to_string();
+                let applied = apply_change(&f.task.local, &pending, &cache, change)
+                    .await
+                    .expect("settled, not failed");
+                assert!(
+                    applied.durable && applied.local_version.is_none(),
+                    "{target} (on={on})"
+                );
+            }
+            assert!(
+                f.task.local.get_node(&id).await.unwrap().is_none(),
+                "on={on}"
+            );
+            assert!(
+                f.task.local.get_node(other).await.unwrap().is_none(),
+                "on={on}"
+            );
+            assert!(
+                pending.lock().await.is_empty(),
+                "no edge was buffered (on={on})"
+            );
+
+            // A batched page: the collection is dropped, the ordinary row beside it lands.
+            let ordinary = "aaaaaaaa-0000-0000-0000-0000000000a2";
+            let page = vec![
+                node(&id, private_props.clone()),
+                RemoteApply::NodeUpsert {
+                    node: Box::new(
+                        serde_json::from_value(serde_json::json!({
+                            "id": ordinary, "node_type": "text", "content": "hello",
+                            "properties": {}, "version": 1, "sync_seq": 3,
+                            "is_deleted": false
+                        }))
+                        .unwrap(),
+                    ),
+                },
+            ];
+            let _burst = f.task.local.begin_batch_emit();
+            let outcome = apply_node_upserts_batched(&f.task.local, &pending, &cache, &page).await;
+            assert!(!outcome.halted, "on={on}");
+            assert!(
+                f.task.local.get_node(&id).await.unwrap().is_none(),
+                "on={on}"
+            );
+            assert!(
+                f.task.local.get_node(ordinary).await.unwrap().is_some(),
+                "on={on}"
+            );
+
+            // The cold edge sweep drops the edges on the collection.
+            let sweep = apply_cold_rel_sweep_batched(
+                &f.task.local,
+                &pending,
+                &cache,
+                &[
+                    rel(&id, CHAT, "member_of"),
+                    rel(PAGE, ordinary, "has_child"),
+                ],
+            )
+            .await;
+            // Whether the fast path applied the ordinary edge or fell back to the per-row
+            // path, nothing was buffered for the collection's edge.
+            let _: ColdRelSweep = sweep;
+            assert!(
+                pending.lock().await.is_empty(),
+                "nothing buffered (on={on})"
+            );
+        }
+    }
+
+    /// With chat sync off nothing is fetched and the sweep is not kicked.
+    #[tokio::test]
+    async fn connecting_with_chat_sync_off_fetches_nothing() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        let seen = f.seen.clone();
+        let cancel = f.task.cancel.clone();
+        let hub = f.task.hub.clone();
+        let handle = tokio::spawn(f.task.run());
+        registered(&hub).await;
+        // A getter round-trip proves the first pass finished.
+        let _ = hub.get().await.unwrap();
+        cancel.cancel();
+        let _ = handle.await;
+        assert!(requests_to(&seen, "node_type=like.ai-chat").is_empty());
+        assert!(f.sweep_rx.has_changed().ok() != Some(true));
+    }
+}

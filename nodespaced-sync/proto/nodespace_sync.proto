@@ -128,6 +128,20 @@ service CloudSyncService {
   // remove_from_tenant / leave_tenant deactivate the identity only.
   rpc RemoveFromWorkspace (RemoveFromWorkspaceRequest) returns (MembershipAck);
   rpc LeaveWorkspace (LeaveWorkspaceRequest) returns (MembershipAck);
+
+  // The "Sync AI chats" setting (ADR-085 section 4): one value per person per
+  // workspace, off by default, kept in the member's own row in the workspace. Chats
+  // never leave the device while it is off or cannot be read. Both calls need a live
+  // session on a confirmed workspace (FAILED_PRECONDITION otherwise).
+  //
+  // GetChatSync reports the value and how many chats switching on would upload first.
+  // SetChatSync(enabled = true) is refused with FAILED_PRECONDITION unless
+  // confirmed_upload_count equals that number (the person was shown it); the row is
+  // written only after the private collection is ready, and a failed write leaves the
+  // setting as it was. SetChatSync(enabled = false) stops every chat upload and deletes
+  // nothing.
+  rpc GetChatSync (GetChatSyncRequest) returns (ChatSyncInfo);
+  rpc SetChatSync (SetChatSyncRequest) returns (ChatSyncInfo);
 }
 
 // --- Messages -----------------------------------------------------
@@ -394,6 +408,27 @@ message RemoveFromWorkspaceRequest {
   string person_id = 1;  // target person node (a bound person)
 }
 message LeaveWorkspaceRequest {}
+
+// --- Sync AI chats (ADR-085 section 4) -------------------------------
+message GetChatSyncRequest {}
+message SetChatSyncRequest {
+  bool enabled = 1;
+  // Turning on only: the number of chats the person was shown and confirmed.
+  uint64 confirmed_upload_count = 2;
+}
+message ChatSyncInfo {
+  enum Value {
+    UNREAD = 0;   // not read from the workspace (yet): chats stay on the device
+    OFF = 1;
+    ON = 2;
+  }
+  Value value = 1;
+  // Chats created in this database and not yet in the workspace: what switching on
+  // uploads first.
+  uint64 upload_count = 2;
+  bool private_collection_ready = 3;
+  string workspace_name = 4;
+}
 
 // --- People management (ADR-096 section 5) ---------------------------
 message AddPersonRequest {
