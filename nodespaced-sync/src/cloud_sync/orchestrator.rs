@@ -1447,6 +1447,7 @@ impl PushSweepContext {
             let writer = self.writer.clone();
             let collection = self.collection.clone();
             let jwt_owned = jwt.to_string();
+            let ns_owned = self.node_service.clone();
             // Materialise owned (id, node) pairs before streaming so the stream carries
             // no borrowed lifetimes (avoids a higher-ranked-lifetime inference failure).
             let owned: Vec<(String, nodespace_core::Node)> = page
@@ -1459,8 +1460,9 @@ impl PushSweepContext {
                         let writer = writer.clone();
                         let collection = collection.clone();
                         let jwt = jwt_owned.clone();
+                        let ns = ns_owned.clone();
                         async move {
-                            let outcome = push_node(&writer, &jwt, &node, &collection).await;
+                            let outcome = push_node(&ns, &writer, &jwt, &node, &collection).await;
                             (id, outcome)
                         }
                     })
@@ -2861,6 +2863,59 @@ mod tests {
         }
     }
 
+    /// Only a root is filed into a collection (ADR-059 section 2): the sweep sends a
+    /// node under a parent as a plain row, with no membership edge, and still sends
+    /// the root through the atomic insert that files it.
+    #[tokio::test]
+    async fn push_sweep_files_only_a_root_into_a_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, root) = local_node_with_edits(dir.path(), &[]).await;
+        let child = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "a line under the root".into(),
+                parent_id: Some(root.clone()),
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let filed: Vec<_> = requests
+            .iter()
+            .filter(|(_, path, _)| path.starts_with("/rest/v1/rpc/insert_node_with_member_of"))
+            .collect();
+        assert!(
+            filed.iter().any(|(_, _, body)| body.contains(&root)),
+            "the root is filed through the atomic insert: {requests:?}"
+        );
+        assert!(
+            filed.iter().all(|(_, _, body)| !body.contains(&child)),
+            "a node under a parent is never filed into a collection: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(m, path, body)| m == "POST"
+                && path.starts_with("/rest/v1/nodes")
+                && body.contains(&child)),
+            "the child is inserted as a plain row: {requests:?}"
+        );
+    }
+
     /// Cloud body for a `23505` duplicate-PK on the atomic node insert.
     const DUPLICATE_PK: &str = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
 
@@ -3046,7 +3101,8 @@ mod tests {
         // offline edits — so true LWW keeps the local text.
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                || path == "/rest/v1/nodes" => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -3196,7 +3252,8 @@ mod tests {
 
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                || path == "/rest/v1/nodes" => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -3324,7 +3381,8 @@ mod tests {
         // first-contact guard fires and the peer's row is left alone.
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                || path == "/rest/v1/nodes" => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -3407,7 +3465,8 @@ mod tests {
         // The cloud row is exactly where this device left it — nobody else wrote.
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                || path == "/rest/v1/nodes" => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -3554,7 +3613,10 @@ mod tests {
         let synced_at = (ns.get_node(&node).await.unwrap().unwrap().version - 1) as u64;
         let cloud_parent = peer_parent.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -3674,7 +3736,10 @@ mod tests {
         let stale_parent = cloud_parent.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| {
             match method {
-                "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                "POST"
+                    if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                        || path == "/rest/v1/nodes" =>
+                {
                     (409, DUPLICATE_PK.to_string())
                 }
                 "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -3831,7 +3896,10 @@ mod tests {
         let synced_at = (ns.get_node(&node).await.unwrap().unwrap().version - 1) as u64;
         let stale_parent = cloud_parent.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             // The new-parent edge insert lands cleanly.
@@ -4014,7 +4082,10 @@ mod tests {
         // ── Pass 1: the new edge lands, the stale-edge delete errors ───────────
         let stale_parent = cloud_parent.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -4079,7 +4150,10 @@ mod tests {
         let stale_parent = cloud_parent.clone();
         let new_parent = local_parent.clone();
         let script2: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             // push_children_edges re-affirming this device's own (already-live)
@@ -4225,7 +4299,10 @@ mod tests {
         let synced_at = (ns.get_node(&x).await.unwrap().unwrap().version - 1) as u64;
         let cloud_p1 = p1.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -4362,7 +4439,10 @@ mod tests {
         // yet, because X itself never entered the unsynced set.
         let cloud_p1 = p1.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -4502,7 +4582,8 @@ mod tests {
         let cloud_p1 = p1.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| {
             match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                || path == "/rest/v1/nodes" => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -4654,7 +4735,10 @@ mod tests {
         let cloud_p1 = p1.clone();
         let cloud_p3 = p3.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -4787,7 +4871,10 @@ mod tests {
 
         let cloud_p1 = p1.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -4867,7 +4954,8 @@ mod tests {
 
         let script: Arc<CloudScript> = Arc::new(|method, path| {
             match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                || path == "/rest/v1/nodes" => {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
@@ -5018,7 +5106,10 @@ mod tests {
         // written long ago, so true LWW keeps this device's move and text.
         let cloud_parent = old_parent.clone();
         let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
-            "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
                 (409, DUPLICATE_PK.to_string())
             }
             "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),

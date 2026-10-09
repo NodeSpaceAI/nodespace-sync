@@ -1315,7 +1315,13 @@ where
                 let collection = push.collection_id.as_deref().unwrap_or_default();
                 let outcome = self
                     .writer
-                    .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
+                    .insert_new_node(
+                        &self.token(),
+                        &push.row,
+                        collection,
+                        push.version,
+                        &push.local_parent_id,
+                    )
                     .await?;
                 match outcome {
                     InsertNodeOutcome::Inserted { cloud_version } => {
@@ -1426,11 +1432,12 @@ where
                     let collection = push.collection_id.as_deref().unwrap_or_default();
                     match self
                         .writer
-                        .insert_node_with_member_of(
+                        .insert_new_node(
                             &self.token(),
                             &push.row,
                             collection,
                             push.version,
+                            &push.local_parent_id,
                         )
                         .await
                     {
@@ -2064,7 +2071,13 @@ where
             // what's missing, regardless of what the local sync state believes.
             match self
                 .writer
-                .insert_node_with_member_of(&self.token(), &push.row, collection, push.version)
+                .insert_new_node(
+                    &self.token(),
+                    &push.row,
+                    collection,
+                    push.version,
+                    &push.local_parent_id,
+                )
                 .await?
             {
                 InsertNodeOutcome::Inserted { cloud_version } => {

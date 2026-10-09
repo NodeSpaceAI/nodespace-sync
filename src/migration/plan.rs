@@ -326,7 +326,7 @@ impl MigrationPlan {
             if cancel.is_cancelled() {
                 bail!("migration: cancelled mid-push");
             }
-            match push_node(writer, jwt, node, collection).await {
+            match push_node(ns, writer, jwt, node, collection).await {
                 Ok(outcome) => tally.record(outcome),
                 Err(e) if is_unclassified_ai_chat_rejection(node, &e) => {
                     info!(node_id = %node.id, error = %e, "migration: ai-chat refused as unclassified — deferring to the retry pass");
@@ -348,7 +348,7 @@ impl MigrationPlan {
             if cancel.is_cancelled() {
                 bail!("migration: cancelled mid-push");
             }
-            match push_node(writer, jwt, node, collection).await {
+            match push_node(ns, writer, jwt, node, collection).await {
                 Ok(outcome) => tally.record(outcome),
                 Err(e) if is_unclassified_ai_chat_rejection(node, &e) => {
                     warn!(node_id = %node.id, %collection, error = %e, "migration: ai-chat still refused as unclassified after retry — NOT migrated, left unsynced for a later sweep (likely cause: the landing collection is not restricted in cloud)");
