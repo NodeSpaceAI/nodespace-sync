@@ -49,8 +49,8 @@ use crate::conflict_handling::{ConflictHandling, LocalAction};
 use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::push::postgrest::{
-    ChatWithheld, FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome,
-    COL_IN_NODE, COL_OUT_NODE,
+    ChatNotClassified, ChatWithheld, FkViolation, InsertNodeOutcome, MemberPermission,
+    PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -387,6 +387,15 @@ pub async fn retry_pending_deletes(
                     "pending delete retry: an AI chat's delete is never sent"
                 );
                 cleared.push(node_id.clone());
+            }
+            // The local store could not say whether this is a chat. Not final, so the
+            // delete stays queued and is asked again on the next drain; the ones
+            // behind it are not held up by it.
+            Err(e) if e.downcast_ref::<ChatNotClassified>().is_some() => {
+                warn!(
+                    node_id,
+                    "pending delete retry: could not classify against the local store — the outbox keeps it for the next drain"
+                );
             }
             Err(e) => {
                 warn!(node_id, error = %e, "pending delete retry failed — the outbox keeps it for the next drain");
@@ -1778,6 +1787,15 @@ where
                 debug!(
                     node_id,
                     "supabase push delete: withheld, an AI chat stays on the device"
+                );
+            }
+            // The local store could not say whether this is a chat. The node is gone
+            // locally, so a retry could never classify it (a missing node reads as
+            // clear) and would send a chat's delete. Fail closed: not sent, not queued.
+            Err(e) if e.downcast_ref::<ChatNotClassified>().is_some() => {
+                warn!(
+                    node_id,
+                    "supabase push delete: could not tell whether this is an AI chat — not sent and not queued"
                 );
             }
             Err(e) => {
@@ -3283,6 +3301,65 @@ mod tests {
             "no request names the chat: {sent:?}"
         );
         assert_eq!(sent.len(), 1, "only the ordinary delete was sent");
+    }
+
+    /// A delete the local store could not classify is neither sent nor queued: the node
+    /// is gone locally, so a retry would read it as clear and could send a chat's
+    /// delete. An outbox entry that is blind at drain time stays (nothing is sent), and
+    /// one the store can answer for is sent; a known chat's entry leaves unsent.
+    #[tokio::test]
+    async fn an_unclassifiable_delete_is_not_sent_or_queued() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.") {
+                (200, r#"[{"id":"x","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        let blind = crate::chat_policy::ChatGate::with_unreadable_store(
+            crate::chat_policy::ChatSyncSetting::unknown(),
+        );
+        consumer.writer = consumer.writer.clone().with_chat_gate(blind.clone());
+
+        consumer
+            .handle_node_delete("n-blind".to_string(), None)
+            .await
+            .unwrap();
+        assert!(
+            state.lock().await.pending_deletes().is_empty(),
+            "not queued: a retry could not classify a node that is gone"
+        );
+        // A later drain on a store that answers must not send it.
+        let sighted = consumer
+            .writer
+            .clone()
+            .with_chat_gate(crate::chat_policy::ChatGate::by_type_only());
+        assert_eq!(retry_pending_deletes(&sighted, "jwt", &state).await, 0);
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+
+        // An entry already in the outbox: kept while the store is blind, behind a
+        // known chat's entry that leaves unsent.
+        blind.note_chat("chat-1");
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_delete("n-q");
+            st.mark_pending_delete("chat-1");
+        }
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1
+        );
+        assert_eq!(state.lock().await.pending_deletes().to_vec(), ["n-q"]);
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(retry_pending_deletes(&sighted, "jwt", &state).await, 1);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// A delete that lands — or that comes back zero-row (already absent, or

@@ -124,6 +124,18 @@ pub struct SyncStateData {
     #[serde(default)]
     pub pending_deletes: Vec<String>,
 
+    /// Ids seen to be an AI chat or something under one (ADR-085 §3), kept so a chat
+    /// deleted locally, or an edge or descendant of one, is still recognised after a
+    /// restart: the node can no longer be looked up, and its deletes must not be sent
+    /// while chat sync is off. Ids only. Cleared when the workspace is left.
+    #[serde(default)]
+    pub known_chat_ids: Vec<String>,
+
+    /// Ids the cloud files under a chat although the chat's edge never lands here (the
+    /// orphan case), kept for the same reason and cleared the same way.
+    #[serde(default)]
+    pub chat_child_ids: Vec<String>,
+
     /// The Supabase uid (`sub`) that `bound_person_id` was bound for. Lets the
     /// identity-bind step detect when a *different* user signs in on a device that
     /// resumed a prior user's persisted session: if the signed-in uid differs from
@@ -350,6 +362,10 @@ impl SyncStateManager {
         };
 
         let state_chat_choice = state.sync_ai_chats;
+        let chat_ids = crate::chat_policy::ChatIdSnapshot {
+            known: state.known_chat_ids.clone(),
+            cloud_children: state.chat_child_ids.clone(),
+        };
         Ok(Self {
             file_path,
             conn,
@@ -369,6 +385,7 @@ impl SyncStateManager {
             chat_setting: {
                 let setting = ChatSyncSetting::unknown();
                 setting.set_read(state_chat_choice);
+                setting.load_ids(chat_ids);
                 setting
             },
         })
@@ -382,10 +399,22 @@ impl SyncStateManager {
     /// table. Only rows changed since the last flush are touched — the whole node
     /// map is never re-serialised.
     pub fn save(&mut self) -> Result<(), anyhow::Error> {
+        // Fold in the chat ids the gates noted since the last save.
+        let known_version = match self.chat_setting.known_snapshot_if_changed() {
+            Some((version, ids)) => {
+                self.state.known_chat_ids = ids.known;
+                self.state.chat_child_ids = ids.cloud_children;
+                Some(version)
+            }
+            None => None,
+        };
         let json =
             serde_json::to_string_pretty(&self.state).context("failed to serialise sync state")?;
         atomic_write(&self.file_path, json.as_bytes())
             .with_context(|| format!("failed to write sync state to {:?}", self.file_path))?;
+        if let Some(version) = known_version {
+            self.chat_setting.mark_known_saved(version);
+        }
         self.flush_node_table()
             .with_context(|| format!("failed to flush node sync state for {:?}", self.file_path))?;
         self.flush_edge_table().with_context(|| {
@@ -965,6 +994,9 @@ impl SyncStateManager {
         // The choice belongs to the workspace being left; the next one starts off.
         self.state.sync_ai_chats = None;
         self.chat_setting.set_read(None);
+        self.state.known_chat_ids.clear();
+        self.state.chat_child_ids.clear();
+        self.chat_setting.clear_known();
         // The map and cursors describe the old workspace; the next one starts clean.
         self.reset_workspace_data();
     }
@@ -2159,6 +2191,45 @@ mod tests {
     }
 
     // ── "Sync AI chats" (ADR-085 §4) ──────────────────────────────────────────
+
+    /// The ids of chats the gates saw survive a restart (a chat deleted locally can no
+    /// longer be looked up, and its deletes must not be sent), and leaving the
+    /// workspace forgets them.
+    #[test]
+    fn known_chat_ids_survive_a_restart_and_an_unbind_clears_them() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let cell = mgr.chat_sync_setting();
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(cell.clone());
+        gate.note_chat("chat-1");
+        gate.note_cloud_child_of_chat("orphan-1");
+        mgr.save().unwrap();
+        // Noted after the save: owed to the next one.
+        gate.note_chat("chat-2");
+
+        let first = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(first.data().known_chat_ids, ["chat-1"]);
+        assert_eq!(first.data().chat_child_ids, ["orphan-1"]);
+        let restarted =
+            crate::chat_policy::ChatGate::by_type_only().with_setting(first.chat_sync_setting());
+        assert!(restarted.knows_chat("chat-1"), "survives the restart");
+        assert!(restarted.knows_chat("orphan-1"), "so does a cloud child");
+        assert!(!restarted.knows_chat("chat-2"), "not yet saved");
+
+        mgr.save().unwrap();
+        let second = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(second.data().known_chat_ids, ["chat-1", "chat-2"]);
+
+        mgr.clear_workspace_binding();
+        mgr.save().unwrap();
+        assert!(!gate.knows_chat("chat-1"), "the shared cell is cleared too");
+        assert!(SyncStateManager::load(path)
+            .unwrap()
+            .data()
+            .known_chat_ids
+            .is_empty());
+    }
 
     /// The setting is OFF for a database that never set it, and only an explicit,
     /// saved `true` turns it on and survives a restart.

@@ -647,11 +647,31 @@ async fn withheld_from_pull(order_cache: &OrderCache, change: &RemoteApply) -> b
         }
         RemoteApply::NodeDelete { id } => gate.permits(Subject::Id(id)).await,
         RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
-            gate.permits(Subject::Edge {
-                from: &rel.in_node,
-                to: &rel.out_node,
-            })
-            .await
+            // A cloud child of a chat that the cloud now files under a clear parent
+            // moved out of the chat: its note ends before the edge is judged.
+            if matches!(change, RemoteApply::RelUpsert { .. })
+                && rel.relationship_type == "has_child"
+            {
+                gate.release_child_of_clear_parent(&rel.in_node, &rel.out_node)
+                    .await;
+            }
+            let permitted = gate
+                .permits(Subject::Edge {
+                    from: &rel.in_node,
+                    to: &rel.out_node,
+                })
+                .await;
+            // A row the cloud files under a chat is a chat descendant even though the
+            // edge never lands here: remember it so its later changes stay out too.
+            // Only an upsert files a row under a chat; the delete of the old edge of a
+            // move must not pin the row again.
+            if !permitted
+                && matches!(change, RemoteApply::RelUpsert { .. })
+                && rel.relationship_type == "has_child"
+            {
+                gate.note_child_of_chat(&rel.in_node, &rel.out_node).await;
+            }
+            permitted
         }
         RemoteApply::RelDeleteById { id } => match resolve_edge_endpoint(order_cache, id).await {
             Some((parent, child)) => {
@@ -1086,17 +1106,32 @@ pub async fn apply_cold_rel_sweep_batched(
             };
             let mut kept = Vec::with_capacity(rel_applies.len());
             for change in rel_applies {
+                if let RemoteApply::RelUpsert { rel } = change {
+                    if rel.relationship_type == "has_child" {
+                        gate.release_child_of_clear_parent(&rel.in_node, &rel.out_node)
+                            .await;
+                    }
+                }
                 let touches_chat = match change {
                     RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
                         let mut touches = false;
-                        for end in [&rel.in_node, &rel.out_node] {
+                        let mut parent_is_chat = false;
+                        for (i, end) in [&rel.in_node, &rel.out_node].into_iter().enumerate() {
                             let chat_typed = local
                                 .get(end)
                                 .is_some_and(|n| is_chat_family_type(&n.node_type));
                             if chat_typed || gate.knows_chat(end) {
                                 gate.note_chat(end);
                                 touches = true;
+                                parent_is_chat |= i == 0;
                             }
+                        }
+                        // The child of a chat in the cloud follows it (the orphan case).
+                        if parent_is_chat
+                            && matches!(change, RemoteApply::RelUpsert { .. })
+                            && rel.relationship_type == "has_child"
+                        {
+                            gate.note_cloud_child_of_chat(&rel.out_node);
                         }
                         touches
                     }
@@ -6371,6 +6406,177 @@ mod tests {
             Some(CLOUD_CHAT.to_string()),
             "the local edge under the chat is untouched"
         );
+    }
+
+    /// A row the cloud files under a chat is withheld with it (ADR-085 §3: a chat's
+    /// descendants follow it) once the pull has seen the chat's edge, although that edge
+    /// itself never lands and the row is nowhere in the local store (the orphan case).
+    /// Per row and through the cold edge sweep alike; a note under a clear parent is
+    /// applied as usual.
+    #[tokio::test]
+    async fn a_row_the_cloud_files_under_a_chat_follows_the_chat() {
+        for cold in [false, true] {
+            let (ns, _dir) = test_ns().await;
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc =
+                cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
+            ns.create_node(Node::new_with_id(
+                CLOUD_CHAT.into(),
+                "ai-chat-native".into(),
+                "Local chat".into(),
+                serde_json::json!({ "agent": "nodespace" }),
+            ))
+            .await
+            .unwrap();
+            let orphan = "dddddddd-0000-0000-0000-000000000001";
+            let edge_to_orphan = edge("has_child", CLOUD_CHAT, orphan);
+
+            if cold {
+                let _guard = ns.begin_batch_emit();
+                let swept = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &[edge_to_orphan]).await;
+                assert!(matches!(swept, ColdRelSweep::Applied));
+            } else {
+                let applied = apply_change(&ns, &pe, &oc, edge_to_orphan).await.unwrap();
+                assert!(applied.durable);
+            }
+
+            // The row for the cloud child arrives after the edge: settled, not created.
+            let applied = apply_change(
+                &ns,
+                &pe,
+                &oc,
+                upsert(orphan, 1, "orphan", "2026-01-01T00:00:00Z", 5),
+            )
+            .await
+            .unwrap();
+            assert!(applied.durable, "settled for the cursor (cold={cold})");
+            assert!(
+                ns.get_node(orphan).await.unwrap().is_none(),
+                "a row under a chat is not created (cold={cold})"
+            );
+            assert!(ns.get_parent(orphan).await.unwrap().is_none());
+
+            // A note under a page is unaffected.
+            let clear = "dddddddd-0000-0000-0000-000000000002";
+            apply_change(
+                &ns,
+                &pe,
+                &oc,
+                upsert(clear, 1, "clear", "2026-01-01T00:00:00Z", 6),
+            )
+            .await
+            .unwrap();
+            assert!(ns.get_node(clear).await.unwrap().is_some());
+        }
+    }
+
+    /// A row the cloud filed under a chat is applied again once the cloud files it under
+    /// a clear parent; a re-delivered edge from the chat itself does not release it.
+    #[tokio::test]
+    async fn a_row_the_cloud_moves_out_of_a_chat_is_applied_again() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc = cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
+        ns.create_node(Node::new_with_id(
+            CLOUD_CHAT.into(),
+            "ai-chat-native".into(),
+            "Local chat".into(),
+            serde_json::json!({ "agent": "nodespace" }),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            LOCAL_PAGE.into(),
+            "text".into(),
+            "A page".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let orphan = "dddddddd-0000-0000-0000-000000000001";
+        let under_chat = || edge("has_child", CLOUD_CHAT, orphan);
+        apply_change(&ns, &pe, &oc, under_chat()).await.unwrap();
+        apply_change(&ns, &pe, &oc, under_chat()).await.unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            upsert(orphan, 1, "a", "2026-01-01T00:00:00Z", 5),
+        )
+        .await
+        .unwrap();
+        assert!(ns.get_node(orphan).await.unwrap().is_none(), "still held");
+
+        // The cloud re-files it under the page.
+        apply_change(&ns, &pe, &oc, edge("has_child", LOCAL_PAGE, orphan))
+            .await
+            .unwrap();
+        apply_change(
+            &ns,
+            &pe,
+            &oc,
+            upsert(orphan, 2, "b", "2026-01-02T00:00:00Z", 6),
+        )
+        .await
+        .unwrap();
+        assert!(
+            ns.get_node(orphan).await.unwrap().is_some(),
+            "released: applied again"
+        );
+    }
+
+    /// The cloud delivers a move out of a chat as the new edge and then the delete of
+    /// the old one; the delete must not pin the row again. Per row and in one cold sweep.
+    #[tokio::test]
+    async fn the_delete_of_a_moves_old_chat_edge_does_not_repin_the_row() {
+        for cold in [false, true] {
+            let (ns, _dir) = test_ns().await;
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc =
+                cache_with_setting(&ns, nodespace_sync::chat_policy::ChatSyncSetting::unknown());
+            for (id, ty, props) in [
+                (
+                    CLOUD_CHAT,
+                    "ai-chat-native",
+                    serde_json::json!({ "agent": "nodespace" }),
+                ),
+                (LOCAL_PAGE, "text", serde_json::json!({})),
+            ] {
+                ns.create_node(Node::new_with_id(id.into(), ty.into(), "x".into(), props))
+                    .await
+                    .unwrap();
+            }
+            let x = "dddddddd-0000-0000-0000-000000000001";
+            let del_old = || RemoteApply::RelDelete {
+                rel: match edge("has_child", CLOUD_CHAT, x) {
+                    RemoteApply::RelUpsert { rel } => rel,
+                    _ => unreachable!(),
+                },
+            };
+            apply_change(&ns, &pe, &oc, edge("has_child", CLOUD_CHAT, x))
+                .await
+                .unwrap();
+            let new_edge = edge("has_child", LOCAL_PAGE, x);
+            if cold {
+                let _guard = ns.begin_batch_emit();
+                let swept =
+                    apply_cold_rel_sweep_batched(&ns, &pe, &oc, &[new_edge, del_old()]).await;
+                assert!(matches!(
+                    swept,
+                    ColdRelSweep::Applied | ColdRelSweep::FellBack
+                ));
+            } else {
+                apply_change(&ns, &pe, &oc, new_edge).await.unwrap();
+                apply_change(&ns, &pe, &oc, del_old()).await.unwrap();
+            }
+            apply_change(&ns, &pe, &oc, upsert(x, 1, "x", "2026-01-01T00:00:00Z", 5))
+                .await
+                .unwrap();
+            assert!(
+                ns.get_node(x).await.unwrap().is_some(),
+                "the row is not pinned again (cold={cold})"
+            );
+        }
     }
 
     /// A cloud row that claims the type `text` for the id of a LOCAL chat does not

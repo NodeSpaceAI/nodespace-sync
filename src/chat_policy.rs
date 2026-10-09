@@ -39,7 +39,7 @@
 //! [`Unknown`]: SettingState::Unknown
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nodespace_core::{Node, NodeService};
@@ -117,10 +117,44 @@ pub enum SettingState {
     On,
 }
 
-/// The shared, cheap-to-clone cell holding the setting. One cell belongs to one
-/// database's `SyncStateManager`; every gate built from it sees a change at once.
+/// The ids a database's gates have classified, persisted with the sync state.
+#[derive(Debug, Default)]
+struct IdSets {
+    /// Ids seen to be a chat or a chat descendant. A chat that has since been deleted
+    /// can no longer be looked up, and its edge and descendant deletes still must not
+    /// be sent, so the set outlives the node and the process. For an id that still
+    /// exists locally the live type and ancestry check wins over this set (a node moved
+    /// out of a chat is clear again and is dropped from it).
+    known: HashSet<String>,
+    /// Ids the CLOUD files under a chat although the edge never lands here (the orphan
+    /// case). Nothing local shows it, so the live check cannot confirm or clear it; it
+    /// ends when an edge from a clear parent arrives.
+    cloud_children: HashSet<String>,
+}
+
+/// The state one database's gates share: the setting, and the classified ids.
+#[derive(Debug, Default)]
+struct SettingCell {
+    state: AtomicU8,
+    ids: Mutex<IdSets>,
+    /// Bumped (under the `ids` lock) whenever either set changes.
+    ids_version: AtomicU64,
+    /// The `ids_version` last written to disk.
+    ids_saved: AtomicU64,
+}
+
+/// What reaches the sync state file: both sets, sorted so the file is stable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatIdSnapshot {
+    pub known: Vec<String>,
+    pub cloud_children: Vec<String>,
+}
+
+/// The shared, cheap-to-clone cell holding the setting and the classified chat ids. One
+/// cell belongs to one database's `SyncStateManager`; every gate built from it sees a
+/// change at once.
 #[derive(Debug, Clone, Default)]
-pub struct ChatSyncSetting(Arc<AtomicU8>);
+pub struct ChatSyncSetting(Arc<SettingCell>);
 
 impl ChatSyncSetting {
     const UNKNOWN: u8 = 0;
@@ -140,16 +174,110 @@ impl ChatSyncSetting {
         } else {
             Self::OFF
         };
-        self.0.store(state, Ordering::SeqCst);
+        self.0.state.store(state, Ordering::SeqCst);
+    }
+
+    /// Add ids loaded from the persisted state (start-up). Not counted as a change.
+    pub fn load_ids(&self, snapshot: ChatIdSnapshot) {
+        if let Ok(mut ids) = self.0.ids.lock() {
+            ids.known.extend(snapshot.known);
+            ids.cloud_children.extend(snapshot.cloud_children);
+        }
+    }
+
+    /// Change the sets under the lock; bump the version when `f` reports a change. A
+    /// poisoned lock changes nothing.
+    fn with_ids<R>(&self, f: impl FnOnce(&mut IdSets) -> (R, bool)) -> Option<R> {
+        let mut ids = self.0.ids.lock().ok()?;
+        let (out, changed) = f(&mut ids);
+        if changed {
+            self.0.ids_version.fetch_add(1, Ordering::SeqCst);
+        }
+        Some(out)
+    }
+
+    /// Remember `id` as a chat or a chat descendant.
+    fn insert_known(&self, id: &str) {
+        self.with_ids(|s| ((), s.known.insert(id.to_string())));
+    }
+
+    /// `id` is clear again (a live check said so): stop pinning it.
+    fn forget_known(&self, id: &str) {
+        self.with_ids(|s| ((), s.known.remove(id)));
+    }
+
+    fn insert_cloud_child(&self, id: &str) {
+        self.with_ids(|s| ((), s.cloud_children.insert(id.to_string())));
+    }
+
+    fn remove_cloud_child(&self, id: &str) -> bool {
+        self.with_ids(|s| {
+            let had = s.cloud_children.remove(id);
+            (had, had)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Has `id` been seen to be a chat? A poisoned lock answers yes (fail-closed).
+    fn contains_known(&self, id: &str) -> bool {
+        self.0
+            .ids
+            .lock()
+            .map(|s| s.known.contains(id))
+            .unwrap_or(true)
+    }
+
+    fn contains_cloud_child(&self, id: &str) -> bool {
+        self.0
+            .ids
+            .lock()
+            .map(|s| s.cloud_children.contains(id))
+            .unwrap_or(true)
+    }
+
+    /// Forget every id (the workspace was left). The next save writes empty sets.
+    pub fn clear_known(&self) {
+        self.with_ids(|s| {
+            s.known.clear();
+            s.cloud_children.clear();
+            ((), true)
+        });
+    }
+
+    /// The ids and the version they were read at, when they changed since the last
+    /// [`Self::mark_known_saved`].
+    pub fn known_snapshot_if_changed(&self) -> Option<(u64, ChatIdSnapshot)> {
+        let ids = self.0.ids.lock().ok()?;
+        let version = self.0.ids_version.load(Ordering::SeqCst);
+        if version == self.0.ids_saved.load(Ordering::SeqCst) {
+            return None;
+        }
+        let sorted = |set: &HashSet<String>| {
+            let mut v: Vec<String> = set.iter().cloned().collect();
+            v.sort();
+            v
+        };
+        Some((
+            version,
+            ChatIdSnapshot {
+                known: sorted(&ids.known),
+                cloud_children: sorted(&ids.cloud_children),
+            },
+        ))
+    }
+
+    /// Record that the snapshot taken at `version` reached the disk.
+    pub fn mark_known_saved(&self, version: u64) {
+        self.0.ids_saved.fetch_max(version, Ordering::SeqCst);
     }
 
     /// Forget what was read (the value became unreadable): blocks until read again.
     pub fn set_unreadable(&self) {
-        self.0.store(Self::UNKNOWN, Ordering::SeqCst);
+        self.0.state.store(Self::UNKNOWN, Ordering::SeqCst);
     }
 
     pub fn state(&self) -> SettingState {
-        match self.0.load(Ordering::SeqCst) {
+        match self.0.state.load(Ordering::SeqCst) {
             Self::ON => SettingState::On,
             Self::OFF => SettingState::Off,
             _ => SettingState::Unknown,
@@ -171,6 +299,28 @@ enum Verdict {
     Chat,
     /// The local store could not answer. Treated as a chat.
     Unknown,
+}
+
+/// Why the gate answered as it did (see [`ChatGate::judge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Judgement {
+    /// Not a chat and nothing above it is, or chat sync is on.
+    Permitted,
+    /// A chat, a chat descendant, or an edge with such an end. Final: a retry will not
+    /// change the answer while chat sync is off.
+    Chat,
+    /// The local store could not answer. Withheld for now; a later attempt may succeed.
+    CouldNotClassify,
+}
+
+impl From<Verdict> for Judgement {
+    fn from(v: Verdict) -> Self {
+        match v {
+            Verdict::Clear => Judgement::Permitted,
+            Verdict::Chat => Judgement::Chat,
+            Verdict::Unknown => Judgement::CouldNotClassify,
+        }
+    }
 }
 
 /// What a caller asks [`ChatGate::permits`] about.
@@ -222,9 +372,6 @@ pub struct ChatGate {
     /// The local store, for ancestry and for ids that carry no type. `None` for a gate
     /// that can only judge by type (tests and examples); every production gate has one.
     local: Option<Local>,
-    /// Ids seen to be a chat or a chat descendant. A chat that has since been deleted
-    /// can no longer be looked up, and its edge deletes still must not be sent.
-    known: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Default for ChatGate {
@@ -255,7 +402,6 @@ impl ChatGate {
         Self {
             setting: ChatSyncSetting::unknown(),
             local: None,
-            known: Arc::default(),
         }
     }
 
@@ -264,7 +410,6 @@ impl ChatGate {
         Self {
             setting,
             local: Some(Local::Store(ns)),
-            known: Arc::default(),
         }
     }
 
@@ -274,7 +419,6 @@ impl ChatGate {
         Self {
             setting,
             local: Some(Local::Unreadable),
-            known: Arc::default(),
         }
     }
 
@@ -294,18 +438,17 @@ impl ChatGate {
     }
 
     fn remember(&self, id: &str) {
-        if let Ok(mut known) = self.known.lock() {
-            known.insert(id.to_string());
-        }
+        self.setting.insert_known(id);
     }
 
     /// Has `id` been seen to be a chat, or something under one? No lookup.
     pub fn knows_chat(&self, id: &str) -> bool {
-        self.knows(bare(id))
+        let id = bare(id);
+        self.knows(id) || self.setting.contains_cloud_child(id)
     }
 
     fn knows(&self, id: &str) -> bool {
-        self.known.lock().map(|k| k.contains(id)).unwrap_or(true)
+        self.setting.contains_known(id)
     }
 
     /// Note that `id` is a chat, from a source that needs no lookup (a pulled row, a
@@ -321,19 +464,66 @@ impl ChatGate {
     /// that is provably not a chat and not under one. A chat, a chat descendant, an edge
     /// with such an end, and anything the local store cannot classify are all `false`.
     pub async fn permits(&self, subject: Subject<'_>) -> bool {
+        self.judge(subject).await == Judgement::Permitted
+    }
+
+    /// [`Self::permits`] with the reason spelled out: a refusal is either a chat (final)
+    /// or a failure to classify (the local store could not answer; ask again later).
+    pub async fn judge(&self, subject: Subject<'_>) -> Judgement {
         if self.allows_chats() {
-            return true;
+            return Judgement::Permitted;
         }
         match subject {
-            Subject::Node { id, node_type } => {
-                self.classify(bare(id), node_type).await == Verdict::Clear
-            }
-            Subject::Id(id) => self.classify(bare(id), None).await == Verdict::Clear,
+            Subject::Node { id, node_type } => self.classify(bare(id), node_type).await.into(),
+            Subject::Id(id) => self.classify(bare(id), None).await.into(),
             Subject::Edge { from, to } => {
-                self.classify(bare(from), None).await == Verdict::Clear
-                    && self.classify(bare(to), None).await == Verdict::Clear
+                // Both ends are judged: a chat at either end is final even when the
+                // other end could not be classified.
+                let a = self.classify(bare(from), None).await;
+                let b = self.classify(bare(to), None).await;
+                if a == Verdict::Chat || b == Verdict::Chat {
+                    Judgement::Chat
+                } else if a == Verdict::Unknown || b == Verdict::Unknown {
+                    Judgement::CouldNotClassify
+                } else {
+                    Judgement::Permitted
+                }
             }
         }
+    }
+
+    /// A `has_child` edge from `parent` to `child` was refused on the pull because an
+    /// end is a chat. A `child` that is not itself a chat is a chat descendant in the
+    /// cloud even though the edge never lands locally (the orphan case): remember it,
+    /// so every later change to it, its own edges and its pushes are held back with the
+    /// chat it belongs under (ADR-085 §3: a chat's descendants follow it).
+    ///
+    /// Only a parent known to be a chat counts. One that merely could not be classified
+    /// proves nothing, and a wrong note would hold a legitimate node back for good.
+    pub async fn note_child_of_chat(&self, parent: &str, child: &str) {
+        if self.allows_chats() {
+            return;
+        }
+        if self.classify(bare(parent), None).await == Verdict::Chat {
+            self.setting.insert_cloud_child(bare(child));
+        }
+    }
+
+    /// The cloud files `child` under `parent`. When `child` was noted as a cloud child
+    /// of a chat and `parent` is provably clear, the note ends: the node moved out.
+    pub async fn release_child_of_clear_parent(&self, parent: &str, child: &str) {
+        if self.allows_chats() || !self.setting.contains_cloud_child(bare(child)) {
+            return;
+        }
+        if self.classify(bare(parent), None).await == Verdict::Clear {
+            self.setting.remove_cloud_child(bare(child));
+        }
+    }
+
+    /// Note `child` as filed under a chat by the cloud, for a caller that already
+    /// knows the parent is a chat (the cold edge sweep).
+    pub fn note_cloud_child_of_chat(&self, child: &str) {
+        self.setting.insert_cloud_child(bare(child));
     }
 
     /// May `child`, a child of a parent already judged clear, cross? Such a child is
@@ -360,19 +550,26 @@ impl ChatGate {
     }
 
     async fn classify(&self, id: &str, node_type: Option<&str>) -> Verdict {
-        if self.knows(id) {
+        if self.setting.contains_cloud_child(id) {
             return Verdict::Chat;
         }
+        let was_known = self.knows(id);
         if node_type.is_some_and(is_chat_family_type) {
             self.remember(id);
             return Verdict::Chat;
         }
         let Some(local) = &self.local else {
             // By type only: a typeless id cannot be judged, and a typed non-chat is clear.
-            return Verdict::Clear;
+            return if was_known {
+                Verdict::Chat
+            } else {
+                Verdict::Clear
+            };
         };
-        // The node's own type, when the caller did not bring it.
-        if node_type.is_none() {
+        // The node's own type, when the caller did not bring it, or when the id was
+        // pinned: a pinned id that still exists is judged live; only one that no longer
+        // exists keeps the pin (a deleted chat).
+        if node_type.is_none() || was_known {
             match local.node(id).await {
                 Ok(Some(node)) => {
                     if is_chat_family_type(&node.node_type) {
@@ -380,20 +577,38 @@ impl ChatGate {
                         return Verdict::Chat;
                     }
                 }
-                // Not in the local store: nothing local to be a chat.
-                Ok(None) => return Verdict::Clear,
-                Err(()) => return Verdict::Unknown,
+                Ok(None) => {
+                    return if was_known {
+                        Verdict::Chat
+                    } else {
+                        // Not in the local store: nothing local to be a chat.
+                        Verdict::Clear
+                    };
+                }
+                Err(()) => {
+                    return if was_known {
+                        Verdict::Chat
+                    } else {
+                        Verdict::Unknown
+                    };
+                }
             }
         }
         // Walk up the `has_child` ancestry.
         let mut current = id.to_string();
         for _ in 0..MAX_ANCESTRY_DEPTH {
             match local.parent(&current).await {
-                Ok(None) => return Verdict::Clear,
+                Ok(None) => {
+                    if was_known {
+                        self.setting.forget_known(id);
+                    }
+                    return Verdict::Clear;
+                }
                 Ok(Some(parent)) => {
-                    if self.knows(&parent.id) || is_chat_family_type(&parent.node_type) {
+                    if self.setting.contains_cloud_child(&parent.id)
+                        || is_chat_family_type(&parent.node_type)
+                    {
                         self.remember(id);
-                        self.remember(&parent.id);
                         return Verdict::Chat;
                     }
                     current = parent.id;
@@ -724,5 +939,161 @@ mod tests {
         let gate = ChatGate::new(ChatSyncSetting::unknown(), ns);
         assert!(!gate.permits(Subject::Id(&id(MAX_ANCESTRY_DEPTH + 2))).await);
         assert!(gate.permits(Subject::Id(&id(3))).await);
+    }
+
+    /// A refusal says why: a chat is final, a store that could not answer is not. A
+    /// chat at either end of an edge makes it a chat even when the other end is unclear.
+    #[tokio::test]
+    async fn a_refusal_separates_a_chat_from_a_failure_to_classify() {
+        let blind = ChatGate::with_unreadable_store(ChatSyncSetting::unknown());
+        assert_eq!(
+            blind.judge(Subject::Id("n-1")).await,
+            Judgement::CouldNotClassify
+        );
+        assert_eq!(
+            blind
+                .judge(Subject::Edge {
+                    from: "n-1",
+                    to: "n-2"
+                })
+                .await,
+            Judgement::CouldNotClassify
+        );
+        // A chat-typed subject needs no read, so it is a chat even with a blind store.
+        assert_eq!(
+            blind
+                .judge(Subject::Node {
+                    id: "c-1",
+                    node_type: Some("ai-chat-native"),
+                })
+                .await,
+            Judgement::Chat
+        );
+        blind.note_chat("c-1");
+        assert_eq!(
+            blind
+                .judge(Subject::Edge {
+                    from: "c-1",
+                    to: "n-2"
+                })
+                .await,
+            Judgement::Chat,
+            "a chat end is final although the other end could not be read"
+        );
+
+        let (_dir, ns) = graph().await;
+        let gate = ChatGate::new(ChatSyncSetting::unknown(), ns);
+        assert_eq!(gate.judge(Subject::Id(CHAT)).await, Judgement::Chat);
+        assert_eq!(gate.judge(Subject::Id(PAGE)).await, Judgement::Permitted);
+    }
+
+    /// A row the cloud files under a chat is a chat descendant even if the edge never
+    /// lands here and the row is not in the local store; a parent that merely could not
+    /// be classified proves nothing and notes nothing.
+    #[tokio::test]
+    async fn a_child_of_a_chat_follows_it_even_without_its_edge() {
+        let (_dir, ns) = graph().await;
+        let gate = ChatGate::new(ChatSyncSetting::unknown(), ns);
+        let orphan = "dddddddd-0000-0000-0000-000000000001";
+        assert!(
+            gate.permits(Subject::Id(orphan)).await,
+            "unknown to the store: clear"
+        );
+        gate.note_child_of_chat(PAGE, orphan).await;
+        assert!(
+            gate.permits(Subject::Id(orphan)).await,
+            "a clear parent notes nothing"
+        );
+        gate.note_child_of_chat(CHAT, orphan).await;
+        assert_eq!(gate.judge(Subject::Id(orphan)).await, Judgement::Chat);
+
+        let blind = ChatGate::with_unreadable_store(ChatSyncSetting::unknown());
+        blind.note_child_of_chat("n-1", "n-2").await;
+        assert!(
+            !blind.knows_chat("n-2"),
+            "an unclassified parent is not a chat"
+        );
+    }
+
+    /// The known ids reach disk only when they changed, and a snapshot is marked saved
+    /// by version, so an id noted while a save was in flight is not lost.
+    #[test]
+    fn known_ids_are_snapshotted_only_when_changed() {
+        let setting = ChatSyncSetting::unknown();
+        let gate = ChatGate::by_type_only().with_setting(setting.clone());
+        assert!(setting.known_snapshot_if_changed().is_none());
+        gate.note_chat("node:b");
+        gate.note_chat("a");
+        gate.note_chat("a");
+        let (v1, ids) = setting.known_snapshot_if_changed().expect("changed");
+        assert_eq!(ids.known, ["a", "b"], "bare ids, sorted");
+        gate.note_chat("c"); // noted while the save of v1 was in flight
+        setting.mark_known_saved(v1);
+        let (_, ids) = setting
+            .known_snapshot_if_changed()
+            .expect("the late id is still owed");
+        assert_eq!(ids.known, ["a", "b", "c"]);
+        let fresh = ChatSyncSetting::unknown();
+        fresh.load_ids(ids);
+        assert!(
+            fresh.known_snapshot_if_changed().is_none(),
+            "a load is not a change"
+        );
+        assert!(ChatGate::by_type_only().with_setting(fresh).knows_chat("c"));
+    }
+
+    /// A node moved out of a chat is clear again, and so is its subtree: the live
+    /// check wins over the remembered id for a node that still exists, and the stale
+    /// note is dropped.
+    #[tokio::test]
+    async fn a_node_moved_out_of_a_chat_is_clear_again_with_its_subtree() {
+        let (_dir, ns) = graph().await;
+        let setting = ChatSyncSetting::unknown();
+        let gate = ChatGate::new(setting.clone(), ns.clone());
+        assert!(!gate.permits(Subject::Id(CHAT_NOTE)).await);
+        assert!(!gate.permits(Subject::Id(CHAT_SUBNOTE)).await);
+        ns.move_node_unchecked(CHAT_NOTE, Some(PAGE), nodespace_core::InsertPosition::End)
+            .await
+            .expect("move");
+        // The deeper node is judged first: its parent is the moved, pinned id.
+        assert_eq!(
+            gate.judge(Subject::Id(CHAT_SUBNOTE)).await,
+            Judgement::Permitted
+        );
+        assert_eq!(
+            gate.judge(Subject::Id(CHAT_NOTE)).await,
+            Judgement::Permitted
+        );
+        assert!(!gate.knows_chat(CHAT_NOTE), "the stale note was dropped");
+        // The chat itself, and a pinned id whose node is gone, stay held.
+        assert!(!gate.permits(Subject::Id(CHAT)).await);
+        ns.delete_node_unchecked(MSG).await.expect("delete");
+        gate.note_chat(MSG);
+        assert!(!gate.permits(Subject::Id(MSG)).await);
+        assert_eq!(
+            gate.judge(Subject::Node {
+                id: MSG,
+                node_type: Some("text"),
+            })
+            .await,
+            Judgement::Chat,
+            "a deleted pinned id stays held whatever type a caller claims"
+        );
+    }
+
+    /// The note on a row the cloud files under a chat ends when the cloud files it
+    /// under a clear parent, and only then.
+    #[tokio::test]
+    async fn a_cloud_child_is_released_by_a_clear_parent_only() {
+        let (_dir, ns) = graph().await;
+        let gate = ChatGate::new(ChatSyncSetting::unknown(), ns);
+        let orphan = "dddddddd-0000-0000-0000-000000000001";
+        gate.note_child_of_chat(CHAT, orphan).await;
+        assert_eq!(gate.judge(Subject::Id(orphan)).await, Judgement::Chat);
+        gate.release_child_of_clear_parent(CHAT, orphan).await;
+        assert_eq!(gate.judge(Subject::Id(orphan)).await, Judgement::Chat);
+        gate.release_child_of_clear_parent(PAGE, orphan).await;
+        assert_eq!(gate.judge(Subject::Id(orphan)).await, Judgement::Permitted);
+        assert!(!gate.knows_chat(orphan));
     }
 }
