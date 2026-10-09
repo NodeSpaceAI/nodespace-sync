@@ -16,12 +16,24 @@
 //! `GrpcClient::connect()` path can dial it the same way it dials the
 //! community `nodespaced`. The path resolution order is:
 //!
-//!   1. (debug builds only) `--socket` / `NODESPACED_SOCKET`
-//!   2. `~/.nodespace/daemon-<user_id>.sock` (`daemon-default.sock` in release)
+//!   1. `NODESPACED_SOCKET` (an absolute path; also the debug-only `--socket`)
+//!   2. `~/.nodespace/daemon.sock`, the shared name core's app and CLI dial
+//!      (`daemon-dev.sock` in a debug build); the dev harness's other user ids
+//!      keep `daemon-<user_id>.sock` (debug builds only)
 //!
-//! A release binary parses no flags and reads only the three plist variables
-//! (see [`Args`]); the dev harnesses that run several daemons on one machine
-//! use the debug-only flags.
+//! ## Registration contract (ADR-084 section 4.2)
+//!
+//! The daemon is registered under the shared service identity, so before it
+//! loads the registry, opens a database or binds the socket it takes core's
+//! single-instance lock (`daemon.lock` beside the socket) and exits 0 when a
+//! peer holds it. It accepts exactly the arguments in core's `LAUNCHER_ARGS`
+//! (`--tray` shows core's tray) and exits 0 only for a deliberate stop (tray
+//! Quit, a signal, the incompatible-database refusal, a held lock) and non-zero
+//! on a crash. See [`launch`] for the pure parts.
+//!
+//! A release binary parses no other flag and reads only the three plist variables
+//! plus `NODESPACED_SOCKET` (see [`Args`]); the dev harnesses that run several
+//! daemons on one machine use the debug-only flags.
 //!
 //! ## Sign-in paths
 //!
@@ -37,7 +49,9 @@
 //!   builds.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 #[cfg(debug_assertions)]
@@ -50,6 +64,7 @@ use nodespace_core::services::{CollectionService, NodeService};
 // default-database bundle (opened via `build_shared_services` + `get_or_open`),
 // so the Sync daemon stays in lock-step with the community daemon and `DbManagerLayer` can
 // route requests that name a specific database.
+use nodespace_daemon::tray;
 use nodespace_daemon::{
     build_base_router, build_shared_services, incompatible_database, nodespace_dir, BaseServices,
     DatabaseManager, DatabaseServiceImpl, DbManagerLayer,
@@ -58,12 +73,11 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
-#[cfg(debug_assertions)]
-use tracing::error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 mod auth;
 mod cloud_sync;
+mod launch;
 mod sync_settings;
 
 /// Generated proto types for `nodespace.sync.v1`.
@@ -80,9 +94,11 @@ use pb::cloud_sync_service_server::CloudSyncServiceServer;
 ///
 /// **Release builds take their configuration from the launchd plist environment
 /// only** — `NODESPACED_SYNC_SUPABASE_URL`, `NODESPACED_SYNC_ANON_KEY` and
-/// `NODESPACED_SYNC_HOST` — and parse no command-line flags (ADR-096,
-/// `daemon-cli-protocol.md`): see [`Args::from_plist_env`]. The installer's
-/// `--edition` / `--version` probes are answered before any of this runs.
+/// `NODESPACED_SYNC_HOST`, plus the `NODESPACED_SOCKET` override the registration
+/// contract requires — and accept no command-line flag but the launcher arguments
+/// core exports (`--tray`; ADR-084 section 4.2, ADR-096): see
+/// [`Args::from_launch`]. The installer's `--edition` / `--version` probes are
+/// answered before any of this runs.
 ///
 /// **Debug builds** additionally parse the dev/test flags below (and their
 /// environment variables) so the headless two-daemon harnesses can run several
@@ -119,10 +135,17 @@ struct Args {
     )]
     worker_host: String,
 
-    /// DEV/TEST ONLY. Unix Domain Socket path.
-    #[cfg(debug_assertions)]
-    #[arg(long, env = "NODESPACED_SOCKET")]
+    /// Unix Domain Socket path. In release builds this is the validated
+    /// `NODESPACED_SOCKET` variable only (see `launch::socket_override_from_env`);
+    /// debug builds also take `--socket`.
+    #[cfg_attr(debug_assertions, arg(long, env = "NODESPACED_SOCKET"))]
     socket: Option<PathBuf>,
+
+    /// Show core's tray icon and run its event loop on the main thread. This is
+    /// the one flag a release daemon accepts: the launchers pass it (core's
+    /// `LAUNCHER_ARGS`).
+    #[cfg_attr(debug_assertions, arg(long))]
+    tray: bool,
 
     /// DEV/TEST ONLY. Local database path; the two-daemon demo uses different
     /// paths so the daemons don't race on the single-writer lock.
@@ -172,19 +195,23 @@ struct Args {
 }
 
 impl Args {
-    /// The production configuration: the three plist variables and nothing else.
-    /// No flag is parsed and no other variable is read, so a launcher cannot
-    /// change where the daemon puts its socket or database, who it signs in as, or
-    /// which workspace a database starts in. `get` reads the environment (injected
-    /// so a test can prove which names are, and are not, consulted).
-    #[cfg_attr(debug_assertions, allow(dead_code))] // debug builds parse flags instead
-    fn from_plist_env(get: &dyn Fn(&str) -> Option<String>) -> Self {
-        Self {
+    /// The production configuration: the three plist variables, the validated
+    /// `NODESPACED_SOCKET` override, and the launcher arguments. No other flag is
+    /// parsed and no other variable is read, so a launcher cannot change where the
+    /// daemon puts its database, who it signs in as, or which workspace a database
+    /// starts in. `argv` is the full command line; `get` reads the environment
+    /// (both injected so a test can prove which names are, and are not, consulted).
+    #[cfg(any(test, not(debug_assertions)))] // debug builds parse flags instead
+    fn from_launch(argv: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
+        if let Some(arg) = launch::first_unrecognized_arg(argv) {
+            anyhow::bail!("unrecognized argument '{arg}'");
+        }
+        Ok(Self {
             supabase_url: get("NODESPACED_SYNC_SUPABASE_URL").unwrap_or_default(),
             anon_key: get("NODESPACED_SYNC_ANON_KEY").unwrap_or_default(),
             worker_host: get("NODESPACED_SYNC_HOST").unwrap_or_default(),
-            #[cfg(debug_assertions)]
-            socket: None,
+            socket: launch::socket_override_from_env(get(launch::SOCKET_ENV_VAR))?,
+            tray: launch::tray_requested(argv),
             #[cfg(debug_assertions)]
             db_path: None,
             #[cfg(debug_assertions)]
@@ -197,11 +224,13 @@ impl Args {
             auto_signin: false,
             #[cfg(debug_assertions)]
             grpc_addr: None,
-        }
+        })
     }
 
     /// The arguments for this process: flags + environment in debug builds, the
-    /// plist environment alone in release builds.
+    /// plist environment and the launcher arguments in release builds. An
+    /// argument a release daemon does not accept exits with status 2, before
+    /// anything starts.
     fn for_process() -> Self {
         #[cfg(debug_assertions)]
         {
@@ -209,19 +238,21 @@ impl Args {
         }
         #[cfg(not(debug_assertions))]
         {
-            Self::from_plist_env(&|k| std::env::var(k).ok())
+            let argv: Vec<String> = std::env::args_os()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            match Self::from_launch(&argv, &|k| std::env::var(k).ok()) {
+                Ok(args) => args,
+                Err(e) => {
+                    eprintln!("nodespaced: {e:#}");
+                    std::process::exit(launch::UNRECOGNIZED_ARG_EXIT_CODE);
+                }
+            }
         }
     }
 
     fn socket(&self) -> Option<PathBuf> {
-        #[cfg(debug_assertions)]
-        {
-            self.socket.clone()
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            None
-        }
+        self.socket.clone()
     }
 
     fn db_path(&self) -> Option<PathBuf> {
@@ -391,27 +422,14 @@ async fn schema_bound_elsewhere(manager: &DatabaseManager, exclude_id: &str, sch
     })
 }
 
+/// The socket this daemon serves: the override when one is set, else the shared
+/// name core's app and CLI dial (`launch::default_socket_path_for`), in the state
+/// directory (which `NODESPACE_HOME` moves, a test setting).
 fn resolve_socket_path(args: &Args) -> Result<PathBuf> {
     if let Some(p) = args.socket() {
         return Ok(p);
     }
-    // Resolved through `nodespace_dir()` (not a raw `$HOME` read), for the same
-    // reason as `resolve_db_path` — so this honors `NODESPACE_HOME` too.
-    let base = nodespace_dir()?;
-    // Refuse path separators in `--user-id` so we can't synthesize a
-    // socket path that escapes the resolved base directory — alpha-num plus
-    // dashes is the expected shape; reject anything that looks like a path.
-    if args.user_id().contains('/') || args.user_id().contains("..") || args.user_id().is_empty() {
-        anyhow::bail!(
-            "invalid --user-id {:?}: must not contain '/', '..', or be empty",
-            args.user_id()
-        );
-    }
-    // Per-user so two daemons on the same machine (two-window dev
-    // harness) don't collide on `~/.nodespace/daemon.sock`. The
-    // production default (single daemon, single socket) would
-    // override via the env var or flag.
-    Ok(base.join(format!("daemon-{}.sock", args.user_id())))
+    launch::default_socket_path_for(cfg!(debug_assertions), args.user_id(), &nodespace_dir()?)
 }
 
 /// The database-registry path this daemon uses (ADR-053). Per-user — mirroring
@@ -449,20 +467,6 @@ fn is_unix_socket(path: &std::path::Path) -> bool {
     }
 }
 
-/// Restrict a path to owner-only access, independent of the ambient umask. The
-/// daemon's UDS carries the full community gRPC surface plus `CloudSyncService`
-/// (node CRUD, membership, sync control), so a group/other-accessible socket
-/// would let any local user drive this user's graph and act under their cloud
-/// identity (ADR-052: the socket mode is the local authorization boundary).
-/// Applied to the socket (`0o600`) before serving and to the containing
-/// `~/.nodespace` directory (`0o700`).
-async fn restrict_to_owner(path: &std::path::Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .await
-        .with_context(|| format!("chmod {mode:o} {}", path.display()))
-}
-
 /// Create a directory (and any missing parents) owner-only from the instant it
 /// exists. `create_dir_all` applies the ambient umask to a default `0o777`, so a
 /// create-then-`chmod` leaves the directory group/other-traversable in between —
@@ -498,7 +502,7 @@ async fn create_dir_owner_only(dir: &std::path::Path) -> Result<()> {
 /// process, so that race is real in both.
 ///
 /// The containing directory carries the guarantee instead: the caller restricts it
-/// to owner-only before binding (`restrict_to_owner`), so nobody else can traverse
+/// to owner-only before binding (`create_dir_owner_only`), so nobody else can traverse
 /// into it and the post-`bind` window is unreachable. Because that precondition is
 /// the entire basis of the guarantee, it is enforced here fail-closed rather than
 /// assumed.
@@ -529,39 +533,20 @@ fn bind_uds_owner_only(sock: &std::path::Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // A refusal to open an incompatible database exits 0 (launchd's
-    // `KeepAlive{SuccessfulExit:false}` does not respawn it); every other startup
-    // failure keeps its non-zero status.
-    incompatible_database::stop_cleanly_on_incompatible_database(run().await)
-}
-
-/// The product this binary is: what `--edition` prints, and the value the app's
-/// `NodeSpaceProduct` key and the installer's comparison must carry.
-/// `scripts/names-agree.test.ts` reads this constant.
-const PRODUCT: &str = "sync";
-
-async fn run() -> Result<()> {
+fn main() -> Result<()> {
     // surrealdb (ring) + reqwest (aws-lc-rs) + tokio-tungstenite (ring) all link
     // rustls 0.23, leaving its process-level CryptoProvider ambiguous — Supabase
     // TLS (Realtime + PostgREST) would panic on first use. Install one first.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    // Early-exit flags handled before clap parsing (which requires the normal
-    // runtime args) so the installer postinstall can query the binary cheaply
-    // without spinning up the daemon. nodespaced here is always the NodeSpace Sync build;
-    // the community `nodespaced` returns "community" from the same flag, which is
-    // how a Community .pkg's postinstall detects (and warns before overwriting) a
-    // Sync install — and vice-versa.
-    let raw_args: Vec<String> = std::env::args().collect();
+    // Early-exit flags handled before anything else (and before clap, which would
+    // otherwise need the normal runtime args) so the installer postinstall can query
+    // the binary cheaply without spinning up the daemon. nodespaced here is always
+    // the NodeSpace Sync build; the community `nodespaced` answers `community`, which
+    // is how an installer detects (and warns before overwriting) the other product.
+    let raw_args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if raw_args.iter().any(|a| a == "--edition") {
         println!("{PRODUCT}");
         return Ok(());
@@ -572,22 +557,185 @@ async fn run() -> Result<()> {
     }
 
     let args = Args::for_process();
-    let db_path = resolve_db_path(&args)?;
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let socket_path = resolve_socket_path(&args)?;
+
+    // Take the single-instance lock before anything touches state the daemons share
+    // (the registry, the databases, the socket): both daemons delete an existing
+    // socket file before binding, so a second one would take the socket over while
+    // the first keeps its databases open (ADR-084 section 4.1). A held lock is
+    // waited for (a restart starts the new daemon while the old one drains); if it
+    // is still held and the socket answers, a peer really serves and this daemon
+    // exits 0; if nothing answers it exits non-zero so the service manager retries.
+    // The lock lives as long as `main` does.
+    let _instance_lock = match take_instance_lock(&socket_path)? {
+        Some(lock) => lock,
+        None => return Ok(()),
+    };
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+
+    // A refusal to open an incompatible database exits 0 (launchd's
+    // `KeepAlive{SuccessfulExit:false}` does not respawn it); every other startup
+    // failure keeps its non-zero status.
+    if !args.tray {
+        return incompatible_database::stop_cleanly_on_incompatible_database(
+            runtime.block_on(run(args, socket_path, None)),
+        );
+    }
+
+    // Tray mode: the tray's event loop must own the main thread on macOS, so the
+    // daemon runs on the runtime and `tray::run` takes this thread. It returns once
+    // the user picks Quit, or once the daemon task stops on its own (a signal, an
+    // error), which `bridge_task_completion_to_tray` reports to the loop.
+    let runtime_handle = runtime.handle().clone();
+    let daemon_task = tray::run(move |controller| {
+        let bridge_controller = controller.clone();
+        let task = runtime_handle.spawn(run(args, socket_path, Some(controller)));
+        runtime_handle.spawn(bridge_task_completion_to_tray(task, bridge_controller))
+    })?;
+
+    // The tray loop has exited. Wait for the daemon to drain, bounded so a stuck
+    // teardown cannot make Quit hang forever; a forced exit after a deliberate stop
+    // is still status 0 (a non-zero one would make launchd restart what the user
+    // just quit).
+    let watchdog = arm_shutdown_watchdog(SHUTDOWN_WATCHDOG_TIMEOUT, || {
+        error!(
+            timeout_secs = SHUTDOWN_WATCHDOG_TIMEOUT.as_secs(),
+            "graceful shutdown did not complete in time; forcing exit"
+        );
+        std::process::exit(0);
+    });
+    let result = incompatible_database::stop_cleanly_on_incompatible_database(
+        runtime
+            .block_on(daemon_task)
+            .context("daemon task panicked")
+            .and_then(|served| served.context("daemon task returned an error")),
+    );
+    watchdog.store(true, Ordering::SeqCst);
+    result
+}
+
+/// Pushes the current registry to the tray once, then again on every registry or
+/// open-set change, so the Databases submenu does not stay as it was at boot.
+fn spawn_tray_database_sync(controller: tray::TrayController, manager: Arc<DatabaseManager>) {
+    tokio::spawn(async move {
+        let mut changes = manager.subscribe_changes();
+        controller.databases_changed(manager.list().await);
+        while changes.changed().await.is_ok() {
+            controller.databases_changed(manager.list().await);
+        }
+    });
+}
+
+/// How long a deliberate quit waits for the drain before forcing exit.
+const SHUTDOWN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs `on_timeout` once after `timeout` unless the returned flag is set first.
+/// The thread only reads the flag, so it fires even when the bounded work is wedged
+/// on a call that cannot be cancelled.
+fn arm_shutdown_watchdog(
+    timeout: Duration,
+    on_timeout: impl FnOnce() + Send + 'static,
+) -> Arc<AtomicBool> {
+    let defused = Arc::new(AtomicBool::new(false));
+    let flag = defused.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        if !flag.load(Ordering::SeqCst) {
+            on_timeout();
+        }
+    });
+    defused
+}
+
+/// Tells the tray loop the daemon task is done, so it exits too instead of leaving
+/// a tray icon fronting a dead server. Passes the task's outcome through unchanged:
+/// an error or a panic still reaches `main` and ends the process non-zero.
+async fn bridge_task_completion_to_tray(
+    task: tokio::task::JoinHandle<Result<()>>,
+    controller: tray::TrayController,
+) -> Result<()> {
+    let outcome = task.await;
+    controller.grpc_task_finished();
+    let result = match outcome {
+        Ok(result) => result,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(e).context("daemon task did not complete"),
+    };
+    if let Err(e) = &result {
+        error!(error = format!("{e:#}"), "daemon task failed");
+    }
+    result
+}
+
+/// Takes the single-instance lock for `socket_path`. `Some(lock)` when this process
+/// holds it; `None` when a peer holds it and serves the socket (exit 0); an error
+/// when the lock is held but nothing answers.
+#[cfg(unix)]
+fn take_instance_lock(
+    socket_path: &std::path::Path,
+) -> Result<Option<nodespace_daemon::single_instance::InstanceLock>> {
+    use nodespace_daemon::single_instance::{acquire, Acquire};
+    match acquire(socket_path).context("take the single-instance lock")? {
+        Acquire::Held(lock) => Ok(Some(lock)),
+        Acquire::HeldByAnother { holder_pid } => {
+            if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
+                info!(
+                    sock = %socket_path.display(),
+                    holder_pid = ?holder_pid,
+                    "another nodespaced holds the lock for this socket; exiting"
+                );
+                return Ok(None);
+            }
+            let holder = holder_pid.map_or_else(|| "unknown".to_string(), |p| p.to_string());
+            anyhow::bail!(
+                "the single-instance lock for {} is held (holder pid {holder}) but nothing \
+                 answers on the socket; exiting with an error so the service manager retries",
+                socket_path.display()
+            )
+        }
+    }
+}
+
+/// The product this binary is: what `--edition` prints, and the value the app's
+/// `NodeSpaceProduct` key and the installer's comparison must carry.
+/// `scripts/names-agree.test.ts` reads this constant.
+const PRODUCT: &str = "sync";
+
+/// The daemon proper. `controller` is `Some` when `--tray` was passed: the tray
+/// receives the database list and the RPC activity, and its Quit ends the server.
+async fn run(
+    args: Args,
+    socket_path: PathBuf,
+    controller: Option<tray::TrayController>,
+) -> Result<()> {
+    let db_path = resolve_db_path(&args)?;
     if let Some(parent) = db_path.parent() {
         create_dir_owner_only(parent)
             .await
             .with_context(|| format!("create db parent dir {}", parent.display()))?;
     }
     if let Some(parent) = socket_path.parent() {
-        create_dir_owner_only(parent)
+        // Owner-only from birth, and narrowed if it already existed at a wider mode
+        // (ADR-052): ~/.nodespace also holds the local DB, daemon config and session
+        // artifacts. Core's helper tolerates a directory it cannot chmod only when
+        // this user owns it and it is already owner-only, so a `NODESPACED_SOCKET`
+        // pointing into a directory someone else controls fails here, and
+        // `bind_uds_owner_only` re-checks the mode right before binding.
+        nodespace_daemon::create_dir_owner_only(parent)
             .await
             .with_context(|| format!("create socket parent dir {}", parent.display()))?;
-        // Tighten ~/.nodespace to owner-only, independent of umask (ADR-052) —
-        // it also holds the local DB, daemon config, and session artifacts.
-        // `create_dir_owner_only` covers a directory we create; this covers one
-        // that already existed at a wider mode.
-        restrict_to_owner(parent, 0o700).await?;
     }
     // Remove a stale socket from a previous run. UnixListener::bind
     // refuses to bind if the file already exists. Guarded by a
@@ -977,8 +1125,16 @@ async fn run() -> Result<()> {
 
     // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------
     let shutdown_cancel = cancel.clone();
+    let tray_quit = controller.clone();
     let shutdown = async move {
-        shutdown_signal().await;
+        match tray_quit {
+            // The tray's Quit is a deliberate stop, like a signal.
+            Some(tray) => tokio::select! {
+                () = shutdown_signal() => {}
+                () = tray.shutdown() => info!("tray Quit received"),
+            },
+            None => shutdown_signal().await,
+        }
         shutdown_cancel.cancel();
     };
     // All base (community) services come from `build_base_router`; the Sync
@@ -997,8 +1153,18 @@ async fn run() -> Result<()> {
     // `x-ns-database-id` header resolves + opens that database through the
     // manager; header-less requests keep hitting the default. Chain the Sync-only
     // CloudSyncService on top.
+    //
+    // With the tray, every RPC is counted for its Status line, and the tray's
+    // Databases submenu follows the registry.
+    if let Some(c) = &controller {
+        spawn_tray_database_sync(c.clone(), manager.clone());
+    }
     let router = build_base_router(
-        Server::builder().layer(DbManagerLayer::new(manager.clone())),
+        Server::builder()
+            .layer(tower::util::option_layer(
+                controller.map(tray::layer::TrayMetricsLayer::new),
+            ))
+            .layer(DbManagerLayer::new(manager.clone())),
         base_services,
     )
     .add_service(CloudSyncServiceServer::new(cloud_sync));
@@ -1441,42 +1607,18 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    // The UDS is the local authorization boundary (ADR-052): after bind it must
-    // be 0o600 no matter what mode the ambient umask left it — assert we override
-    // a deliberately-widened socket down to owner-only.
+    // The state directory is tightened to owner-only whatever mode it already had
+    // (ADR-052), through core's helper: the socket directory is the boundary.
     #[tokio::test]
-    async fn restrict_to_owner_forces_socket_to_0o600() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("daemon.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        // Simulate a permissive-umask bind by widening the socket first.
-        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(mode_of(&sock), 0o777, "precondition: socket widened");
-
-        restrict_to_owner(&sock, 0o600).await.unwrap();
-
-        assert_eq!(
-            mode_of(&sock),
-            0o600,
-            "socket must be owner-only after restrict"
-        );
-        drop(listener);
-    }
-
-    #[tokio::test]
-    async fn restrict_to_owner_forces_dir_to_0o700() {
+    async fn the_socket_directory_is_narrowed_to_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("dot-nodespace");
         std::fs::create_dir(&sub).unwrap();
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        restrict_to_owner(&sub, 0o700).await.unwrap();
+        nodespace_daemon::create_dir_owner_only(&sub).await.unwrap();
 
-        assert_eq!(
-            mode_of(&sub),
-            0o700,
-            "dir must be owner-only after restrict"
-        );
+        assert_eq!(mode_of(&sub), 0o700);
     }
 
     // The binary is the ONE daemon name, `nodespaced`: the CLI name clap shows must be
@@ -1532,22 +1674,28 @@ mod tests {
         }
     }
 
-    // A release binary configures itself from the three plist variables and
-    // nothing else. `from_plist_env` is what release `main` calls; it is exercised
-    // here under the default profile with a getter that offers EVERY variable the
-    // daemon has ever read, to prove only the three are consulted.
+    // A release binary configures itself from the three plist variables plus the
+    // socket override the registration contract requires, and nothing else.
+    // `from_launch` is what release `main` calls; it is exercised here under the
+    // default profile with a getter that offers EVERY variable the daemon has ever
+    // read, to prove only those four are consulted.
     #[test]
     fn plist_environment_is_the_only_configuration_source() {
         let seen = std::cell::RefCell::new(Vec::<String>::new());
-        let args = Args::from_plist_env(&|k| {
+        let args = Args::from_launch(&argv(&[]), &|k| {
             seen.borrow_mut().push(k.to_string());
-            Some(format!("value-of-{k}"))
-        });
+            Some(match k {
+                "NODESPACED_SOCKET" => "/s/ns.sock".to_string(),
+                _ => format!("value-of-{k}"),
+            })
+        })
+        .unwrap();
         let mut names = seen.into_inner();
         names.sort();
         assert_eq!(
             names,
             [
+                "NODESPACED_SOCKET",
                 "NODESPACED_SYNC_ANON_KEY",
                 "NODESPACED_SYNC_HOST",
                 "NODESPACED_SYNC_SUPABASE_URL"
@@ -1556,8 +1704,9 @@ mod tests {
         assert_eq!(args.supabase_url, "value-of-NODESPACED_SYNC_SUPABASE_URL");
         assert_eq!(args.anon_key, "value-of-NODESPACED_SYNC_ANON_KEY");
         assert_eq!(args.worker_host, "value-of-NODESPACED_SYNC_HOST");
-        // Everything else is fixed: no socket/db override, no seeded workspace.
-        assert_eq!(args.socket(), None);
+        // The socket override is honoured in release; nothing else is overridable.
+        assert_eq!(args.socket(), Some(PathBuf::from("/s/ns.sock")));
+        assert!(!args.tray);
         assert_eq!(args.db_path(), None);
         assert_eq!(
             args.schema(),
@@ -1567,6 +1716,51 @@ mod tests {
         assert_eq!(args.user_id(), "default");
         assert_eq!(args.collection(), None);
         assert!(!auto_signin_requested(&args));
+    }
+
+    fn argv(a: &[&str]) -> Vec<String> {
+        std::iter::once("nodespaced")
+            .chain(a.iter().copied())
+            .map(String::from)
+            .collect()
+    }
+
+    /// A release launch with core's launcher arguments is in tray mode and binds
+    /// the shared default socket when nothing overrides it.
+    #[test]
+    fn a_launch_with_core_s_launcher_arguments_runs_the_tray_on_the_shared_socket() {
+        let launcher: Vec<&str> = nodespace_daemon::LAUNCHER_ARGS.to_vec();
+        let args = Args::from_launch(&argv(&launcher), &|_| None).unwrap();
+        assert!(args.tray);
+        assert_eq!(args.socket(), None);
+    }
+
+    /// Anything beyond the launcher arguments is refused by a release launch: no
+    /// sign-in, configuration or socket flag.
+    #[test]
+    fn a_release_launch_refuses_every_other_argument() {
+        for flag in [
+            "--socket",
+            "--user-id",
+            "--email",
+            "--auto-signin",
+            "--bogus",
+        ] {
+            let err = Args::from_launch(&argv(&["--tray", flag]), &|_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(flag), "{flag}: {err}");
+        }
+    }
+
+    /// A relative `NODESPACED_SOCKET` fails the launch rather than binding
+    /// relative to wherever the daemon happens to run.
+    #[test]
+    fn a_release_launch_refuses_a_relative_socket_override() {
+        let err = Args::from_launch(&argv(&[]), &|k| {
+            (k == "NODESPACED_SOCKET").then(|| "rel.sock".to_string())
+        });
+        assert!(err.is_err());
     }
 
     #[test]
@@ -1777,7 +1971,9 @@ mod tests {
             resolve_socket_path(&args).unwrap(),
             PathBuf::from("/tmp/nodespaced-sync-test-nodespace-home")
                 .join(".nodespace")
-                .join("daemon-default.sock"),
+                .join(nodespace_proto::socket::daemon_socket_name(cfg!(
+                    debug_assertions
+                ))),
             "resolve_socket_path must be built from NODESPACE_HOME, not the ambient $HOME"
         );
     }

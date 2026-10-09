@@ -3,11 +3,11 @@
  * NodeSpace Sync — bump the pinned nodespace-core git revision.
  *
  * The sync crates depend on nodespace-core (and its sibling crates
- * nodespace-daemon / nodespace-agent / nodespace-nlp-engine / nodespace-app-lib /
- * nodespace-app-build) by an EXACT git revision, pinned in seven places across three
+ * nodespace-daemon / nodespace-agent / nodespace-nlp-engine / nodespace-proto / nodespace-app-lib /
+ * nodespace-app-build) by an EXACT git revision, pinned in eight places across three
  * manifests: Cargo.toml, nodespaced-sync/Cargo.toml and app/Cargo.toml. Bumping them by
  * hand is an error-prone find-and-replace ritual — miss one line and the workspace silently
- * builds two copies of core at different revisions. This script advances all seven pins
+ * builds two copies of core at different revisions. This script advances all eight pins
  * atomically and refreshes the (tracked) lockfile so the transitive graph is captured.
  *
  * The app needs two more steps that depend on a checkout of core AT THE NEW PIN (<repo>/.core;
@@ -50,7 +50,7 @@ const args = rawArgs.filter((a) => a !== '--pins-only');
 if (args.includes('--help') || args.includes('-h')) {
   console.log(
     [
-      'Bump the pinned nodespace-core git revision across all seven pins.',
+      'Bump the pinned nodespace-core git revision across all eight pins.',
       '',
       'Usage:',
       '  bun run bump:core-rev              bump to the current tip of core\'s main',
@@ -107,7 +107,7 @@ for (const manifest of MANIFESTS) {
 
 // Refresh the tracked lockfile so the transitive graph matches the new pins.
 console.log('Updating lockfile ...');
-await $`cargo update -p nodespace-core -p nodespace-daemon -p nodespace-agent -p nodespace-nlp-engine -p nodespace-app-lib -p nodespace-app-build`.cwd(
+await $`cargo update -p nodespace-core -p nodespace-daemon -p nodespace-agent -p nodespace-nlp-engine -p nodespace-app-lib -p nodespace-app-build -p nodespace-proto`.cwd(
   REPO_ROOT,
 );
 

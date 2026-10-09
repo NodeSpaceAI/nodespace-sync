@@ -74,15 +74,15 @@ nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", re
 ```
 
 The HTTPS form works anonymously (no SSH auth needed in CI); pin an exact `rev` (not a
-moving tag) so builds are reproducible. The core crates are pinned in seven places across three
+moving tag) so builds are reproducible. The core crates are pinned in eight places across three
 manifests — `Cargo.toml`, `nodespaced-sync/Cargo.toml` (`nodespace-core`, `nodespace-daemon`,
-`nodespace-agent`, `nodespace-nlp-engine`) and `app/Cargo.toml` (`nodespace-app-lib`,
+`nodespace-agent`, `nodespace-nlp-engine`, `nodespace-proto`) and `app/Cargo.toml` (`nodespace-app-lib`,
 `nodespace-app-build`) — so never hand-edit the hash.
 
 **Bumping the core pin is a single command:**
 
 ```bash
-bun run bump:core-rev              # advance all seven pins to the tip of core's main
+bun run bump:core-rev              # advance all eight pins to the tip of core's main
 bun run bump:core-rev <rev|ref>    # or to an explicit 40-hex revision / branch / tag
 ```
 

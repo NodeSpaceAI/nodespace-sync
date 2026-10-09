@@ -34,7 +34,7 @@ const B = 'b'.repeat(40);
 const pinLine = (rev: string) =>
   `nodespace-core = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "${rev}" }`;
 
-// A throwaway sync tree: three manifests carrying seven pins at `rev`.
+// A throwaway sync tree: three manifests carrying eight pins at `rev`.
 function fakeRepo(rev: string): string {
   const root = mkdtempSync(join(tmpdir(), 'canary-test-'));
   mkdirSync(join(root, 'nodespaced-sync'));
@@ -43,7 +43,7 @@ function fakeRepo(rev: string): string {
   writeFileSync(join(root, 'Cargo.toml'), `[dependencies]\n${pinLine(rev)}\nserde = "1"\n`);
   writeFileSync(
     join(root, 'nodespaced-sync/Cargo.toml'),
-    ['a', 'b', 'c', 'd'].map(() => pinLine(rev)).join('\n') + '\n',
+    ['a', 'b', 'c', 'd', 'e'].map(() => pinLine(rev)).join('\n') + '\n',
   );
   return root;
 }
@@ -83,10 +83,10 @@ describe('parseArgs', () => {
 });
 
 describe('pins', () => {
-  test('extracts seven pins with file and line, the app manifest included', () => {
+  test('extracts eight pins with file and line, the app manifest included', () => {
     const root = fakeRepo(A);
     const pins = extractPins(MANIFEST_FILES.map((p) => ({ path: p, text: readFileSync(join(root, p), 'utf8') })));
-    expect(pins).toHaveLength(7);
+    expect(pins).toHaveLength(8);
     expect(pins.filter((p) => p.file === 'app/Cargo.toml')).toHaveLength(2);
     expect(pins[0]).toEqual({ file: 'Cargo.toml', line: 2, rev: A });
     expect(currentPin(pins)).toBe(A);
@@ -97,8 +97,8 @@ describe('pins', () => {
   });
   test('wrong count and disagreeing pins are errors', () => {
     const one = [{ file: 'f', line: 1, rev: A }];
-    expect(() => currentPin(one)).toThrow('expected 7 core pins, found 1');
-    const mixed = Array.from({ length: 7 }, (_, i) => ({ file: 'f', line: i, rev: i === 3 ? B : A }));
+    expect(() => currentPin(one)).toThrow('expected 8 core pins, found 1');
+    const mixed = Array.from({ length: 8 }, (_, i) => ({ file: 'f', line: i, rev: i === 3 ? B : A }));
     expect(() => currentPin(mixed)).toThrow('disagree');
   });
   test('parseLsRemote prefers the peeled tag and matches exact names', () => {
@@ -287,7 +287,7 @@ describe('runCanary (orchestration with fakes)', () => {
     expect(text).toContain(`${A.slice(0, 12)} -> ${B.slice(0, 12)}`);
     expect(text).toContain('nodespaced-sync/src/a.rs (2)');
     expect(report.commits).toEqual(['abc one']);
-    // the pins really moved, all seven (the app manifest too)
+    // the pins really moved, all eight (the app manifest too)
     expect(extractPins([{ path: 'x', text: readFileSync(join(root, 'Cargo.toml'), 'utf8') }])[0].rev).toBe(B);
     expect(extractPins([{ path: 'x', text: readFileSync(join(root, 'app/Cargo.toml'), 'utf8') }]).map((p) => p.rev)).toEqual([B, B]);
   });
