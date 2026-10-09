@@ -6607,45 +6607,51 @@ mod tests {
         }
     }
 
-    /// A tenant that cannot be reached costs a tombstone cascade ONE attempt, not one
-    /// per node (each wait is a full timeout in production).
+    /// A tenant that drops the first check and then refuses must still refuse: an
+    /// unreachable answer earlier in the cascade does not switch the gate off for the
+    /// rest of it (unreachable allows only the node it happened on).
     #[tokio::test]
-    async fn an_unreachable_tenant_costs_a_cascade_one_attempt() {
+    async fn a_refusal_after_an_unreachable_answer_still_denies() {
         use crate::cloud_sync::subtree_gate::test_support::signed_in_gate;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (ns, dir) = test_ns().await;
         let journal = test_journal(dir.path());
         let pe = Arc::new(Mutex::new(Vec::new()));
         let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-        // Accepts and hangs up without answering: a transport failure.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let counter = attempts.clone();
         tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::SeqCst);
+            // First connection: hang up. Every later one: the RPC's own refusal.
+            if let Ok((sock, _)) = listener.accept().await {
                 drop(sock);
+            }
+            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let resp = resp.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
             }
         });
         ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
-        let (root, child, grandchild) = tree(&ns).await;
+        let (root, child, _grandchild) = tree(&ns).await;
 
-        with_task_journal(journal.clone(), async {
+        let held = with_task_journal(journal.clone(), async {
             apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
                 .await
-                .unwrap();
+                .is_err()
         })
         .await;
 
-        for id in [&root, &child, &grandchild] {
-            assert!(ns.get_node(id).await.unwrap().is_none(), "{id} deleted");
-        }
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            1,
-            "three nodes, one tenant attempt"
-        );
+        assert!(held, "the later refusal holds the tombstone");
+        assert!(ns.get_node(&child).await.unwrap().is_some(), "child kept");
+        assert!(ns.get_node(&root).await.unwrap().is_some(), "root kept");
     }
 
     /// The virtual-date exemption of the forced write's snapshot guard is for a date

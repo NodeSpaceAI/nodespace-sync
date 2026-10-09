@@ -236,36 +236,40 @@ fn flush_to_disk(file: &std::fs::File) -> std::io::Result<()> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        if !fullfsync_unsupported(&err) {
+        if !fs_sync_unsupported(&err) {
             return Err(err);
         }
     }
     file.sync_data()
 }
 
-/// Does `err` (from `F_FULLFSYNC`) mean "this filesystem cannot do that" rather than
-/// "the flush failed"?
-#[cfg(any(target_os = "macos", test))]
-fn fullfsync_unsupported(err: &std::io::Error) -> bool {
+/// Does `err` (from `F_FULLFSYNC` or a directory sync) mean "this filesystem cannot do
+/// that" rather than "the flush failed"?
+#[cfg(unix)]
+fn fs_sync_unsupported(err: &std::io::Error) -> bool {
     matches!(
         err.raw_os_error(),
         Some(e) if e == libc::ENOTSUP || e == libc::ENOTTY || e == libc::EINVAL
     )
 }
 
+/// A directory sync that failed only because the filesystem cannot do it is fine.
+#[cfg(unix)]
+fn tolerate_unsupported(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if fs_sync_unsupported(&e) => Ok(()),
+        other => other,
+    }
+}
+
 /// Make a directory-entry change (a rename, a new file) durable. A failure is an
 /// error: the entry may not survive power loss. Only "this filesystem cannot sync a
-/// directory" (`EINVAL`/`ENOTSUP`) is tolerated, and nothing is attempted off Unix
+/// directory" (`EINVAL`/`ENOTSUP`/`ENOTTY`) is tolerated, and nothing is attempted off Unix
 /// (a directory cannot be opened as a file there).
 fn sync_dir(dir: Option<&Path>) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(d) = dir {
-        match std::fs::File::open(d).and_then(|f| f.sync_all()) {
-            Ok(()) => {}
-            Err(e) if matches!(e.raw_os_error(), Some(c) if c == libc::EINVAL || c == libc::ENOTSUP) =>
-                {}
-            Err(e) => return Err(e),
-        }
+        tolerate_unsupported(std::fs::File::open(d).and_then(|f| f.sync_all()))?;
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -1026,12 +1030,22 @@ mod tests {
     #[test]
     fn only_an_unsupported_fullfsync_falls_back() {
         for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
-            assert!(fullfsync_unsupported(&std::io::Error::from_raw_os_error(
+            assert!(fs_sync_unsupported(&std::io::Error::from_raw_os_error(
                 code
             )));
         }
+        // The directory sync tolerates exactly the same set.
+        #[cfg(unix)]
+        {
+            for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
+                assert!(tolerate_unsupported(Err(std::io::Error::from_raw_os_error(code))).is_ok());
+            }
+            assert!(
+                tolerate_unsupported(Err(std::io::Error::from_raw_os_error(libc::EIO))).is_err()
+            );
+        }
         for code in [libc::EIO, libc::ENOSPC, libc::EBADF] {
-            assert!(!fullfsync_unsupported(&std::io::Error::from_raw_os_error(
+            assert!(!fs_sync_unsupported(&std::io::Error::from_raw_os_error(
                 code
             )));
         }
