@@ -129,6 +129,7 @@ impl FirstSyncGate {
                 workspace_name,
                 node_count,
             }),
+            ..Default::default()
         });
         info!(
             node_count,

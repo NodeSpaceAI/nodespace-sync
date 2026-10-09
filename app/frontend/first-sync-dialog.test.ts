@@ -17,7 +17,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 const P = 'plugin:nodespace-sync|';
-const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', user_email: 'me@example.com', ...extra });
+const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: 'me@example.com', ...extra });
 const awaiting = (name = 'Acme Inc', count = 2431) => status('AWAITING_FIRST_SYNC_CONFIRMATION', { first_sync: { workspace_name: name, node_count: count } });
 
 function plugin(current: SyncStatus | null, overrides: Record<string, () => unknown> = {}) {

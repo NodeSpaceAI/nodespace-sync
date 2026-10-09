@@ -350,6 +350,7 @@ fn event(state: State, email: &str) -> SyncStatusEvent {
         detail: String::new(),
         user_email: email.into(),
         first_sync: None,
+        reason: 0,
     }
 }
 
@@ -446,7 +447,10 @@ fn every_status_reason_reaches_the_frontend_by_its_proto_name() {
         assert_eq!(status.reason_name, reason.as_str_name());
         seen += 1;
     }
-    assert!(seen >= 8, "the proto defines the reasons the frontend knows");
+    assert!(
+        seen >= 8,
+        "the proto defines the reasons the frontend knows"
+    );
     let removed = SyncStatus::from(SyncStatusEvent {
         state: State::Evicted as i32,
         detail: "any wording at all".into(),
@@ -462,7 +466,10 @@ fn a_status_reason_this_plugin_does_not_know_is_named_unknown() {
         reason: 999,
         ..Default::default()
     });
-    assert_eq!((status.reason, status.reason_name.as_str()), (999, "UNKNOWN"));
+    assert_eq!(
+        (status.reason, status.reason_name.as_str()),
+        (999, "UNKNOWN")
+    );
 }
 
 #[test]

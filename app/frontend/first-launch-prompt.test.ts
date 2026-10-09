@@ -73,7 +73,7 @@ describe('the first-launch prompt', () => {
   });
 
   it('is not shown after a rejected refresh, which has its own prompt', async () => {
-    mockInvoke.mockResolvedValue({ ...signedOut, detail: 'refresh failed — awaiting re-sign-in' });
+    mockInvoke.mockResolvedValue({ ...signedOut, detail: 'refresh failed — awaiting re-sign-in', reason_name: 'SESSION_EXPIRED' });
     render(FirstLaunchPrompt);
 
     await settle();

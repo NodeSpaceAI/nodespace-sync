@@ -9,7 +9,12 @@ export type SyncStatus = {
   state: number;
   /** That state's proto name, such as `AUTH_REQUIRED`; `UNKNOWN` for a number the plugin does not know. */
   state_name: string;
+  /** The daemon's display text. Shown, never matched: the app acts on `reason_name`. */
   detail: string;
+  /** The daemon's `SyncStatusEvent.Reason` number. */
+  reason: number;
+  /** That reason's proto name (see `STATUS_REASONS`); `UNKNOWN` for a number the plugin does not know. */
+  reason_name: string;
   /** Email of the signed-in person; empty when signed out. */
   user_email: string;
   /** Present with `AWAITING_FIRST_SYNC_CONFIRMATION` (the daemon's bind flow). */
@@ -28,12 +33,41 @@ export type Workspace = {
   current: boolean;
 };
 
+// ─── The typed reason ────────────────────────────────────────────────────────────────────
+
+/**
+ * The daemon's `SyncStatusEvent.Reason` names, in the proto's order. The app tells removed from
+ * suspended, "Sign in again" from signed out, a sign-in that did not finish and each bind
+ * refusal by this value, never by the daemon's wording. A test holds this list equal to the
+ * proto's enum (scripts/status-reason-agree.test.ts).
+ */
+export const STATUS_REASONS = [
+  'REASON_UNSPECIFIED',
+  'REMOVED',
+  'SUSPENDED',
+  'SESSION_EXPIRED',
+  'SIGN_IN_FAILED',
+  'BIND_UID_CONFLICT',
+  'BIND_PERSON_CONFLICT',
+  'BIND_REFUSED'
+] as const;
+
+export type StatusReason = (typeof STATUS_REASONS)[number];
+
+/** The bind refusal a reason names, or `null`. */
+const BIND_REASONS: Record<string, BindFailure> = {
+  BIND_UID_CONFLICT: 'uid_conflict',
+  BIND_PERSON_CONFLICT: 'person_conflict',
+  BIND_REFUSED: 'refused'
+};
+
 // ─── The texts ───────────────────────────────────────────────────────────────────────────
 
 /**
  * The failing `bind_identity` outcomes and their texts, verbatim from ADR-096 section 5. The
- * daemon puts the same text in the `detail` of the `ERROR` status it reports after a failed
- * bind (the database's own reason is never shown), so the exact detail identifies the outcome.
+ * daemon reports the same text in the `detail` of the `ERROR` status after a failed bind, and the
+ * card shows that text; these are only the fallback when a status carries none. Which outcome it
+ * was comes from the status's `reason_name`, never from the text.
  */
 export const BIND_FAILURES = {
   uid_conflict: 'This account is already linked to another person in this workspace.',
@@ -43,12 +77,9 @@ export const BIND_FAILURES = {
 
 export type BindFailure = keyof typeof BIND_FAILURES;
 
-/** The failure whose text `detail` is exactly, or `null`. */
-export function bindFailureOf(detail: string): BindFailure | null {
-  for (const [outcome, text] of Object.entries(BIND_FAILURES)) {
-    if (detail === text) return outcome as BindFailure;
-  }
-  return null;
+/** The bind failure a status reports by its reason, or `null`. */
+export function bindFailureOf(status: Pick<SyncStatus, 'reason_name'>): BindFailure | null {
+  return BIND_REASONS[status.reason_name] ?? null;
 }
 
 /** What "Sign out and unbind" does, asked before it runs (ADR-096 section 7). */
@@ -64,15 +95,6 @@ export const FIRST_LAUNCH_SEEN_KEY = 'nodespace-sync:first-launch-prompt-seen';
 
 export const SIGN_IN_FAILED_FALLBACK = 'The sign-in did not finish.';
 export const SIGN_IN_TIMED_OUT = 'The browser sign-in took too long. Nothing was changed.';
-
-/**
- * The daemon's `AUTH_REQUIRED` detail after a rejected refresh (orchestrator.rs, "refresh
- * failed — awaiting re-sign-in"). The status event has no typed reason yet, so the detail
- * marks "Sign in again" apart from signed out; this is the one place that depends on it.
- */
-export const REFRESH_REJECTED_MARK = 'refresh failed';
-/** The detail prefix of a browser sign-in that did not complete (closed browser, timeout, network). */
-export const PKCE_FAILED_PREFIX = 'PKCE failed';
 
 /** How long the app waits for the browser sign-in: the daemon's 300 s limit plus a margin. */
 export const SIGN_IN_WAIT_MS = 330_000;
@@ -99,9 +121,12 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
   if (!status) return { kind: 'unavailable', detail: '' };
   const email = status.user_email;
   const detail = status.detail;
+  // A workspace that stopped the session: the reason says which, the state only that it stopped.
+  if (status.reason_name === 'REMOVED') return { kind: 'workspace-stopped', email, reason: 'removed', message: detail };
+  if (status.reason_name === 'SUSPENDED') return { kind: 'workspace-stopped', email, reason: 'suspended', message: detail };
   switch (status.state_name) {
     case 'AUTH_REQUIRED':
-      return detail.toLowerCase().includes(REFRESH_REJECTED_MARK) ? { kind: 'sign-in-again' } : { kind: 'signed-out' };
+      return status.reason_name === 'SESSION_EXPIRED' ? { kind: 'sign-in-again' } : { kind: 'signed-out' };
     case 'DISCONNECTED':
       // With an email the session is signed in but cut off. Without one, a detail means the
       // plugin lost the daemon; none means the database is simply not bound.
@@ -116,18 +141,14 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
     case 'CONNECTED':
       return { kind: 'signed-in', email, health: 'connected', detail };
     case 'ERROR': {
-      const outcome = bindFailureOf(detail);
-      if (outcome) return { kind: 'bind-failed', outcome, message: BIND_FAILURES[outcome] };
-      if (detail.startsWith(PKCE_FAILED_PREFIX)) return { kind: 'sign-in-failed', message: SIGN_IN_FAILED_FALLBACK };
+      const outcome = bindFailureOf(status);
+      if (outcome) return { kind: 'bind-failed', outcome, message: detail || BIND_FAILURES[outcome] };
+      if (status.reason_name === 'SIGN_IN_FAILED') return { kind: 'sign-in-failed', message: SIGN_IN_FAILED_FALLBACK };
       // Any other error while nobody is signed in is a sign-in that could not finish (the
       // daemon's refusals such as "the active database changed"); with a session it is a
       // sync problem the session survives.
       return email ? { kind: 'signed-in', email, health: 'problem', detail } : { kind: 'sign-in-failed', message: detail || SIGN_IN_FAILED_FALLBACK };
     }
-    case 'EVICTED':
-      return { kind: 'workspace-stopped', email, reason: 'removed', message: detail };
-    case 'SUBSCRIPTION_EXPIRED':
-      return { kind: 'workspace-stopped', email, reason: 'suspended', message: detail };
     case 'AWAITING_FIRST_SYNC_CONFIRMATION':
       return { kind: 'first-sync-pending', email, workspaceName: status.first_sync?.workspace_name ?? '' };
     default:

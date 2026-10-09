@@ -108,10 +108,11 @@ export type Notice = {
 /** The notice a status calls for. Driven by the daemon's stream only: nothing polls. */
 export function noticeOf(status: SyncStatus | null): Notice | null {
   if (!status) return null;
-  switch (status.state_name) {
-    case 'EVICTED':
+  // The typed reason, never the daemon's wording, says which stop it is.
+  switch (status.reason_name) {
+    case 'REMOVED':
       return { kind: 'removed', message: status.detail || REMOVED_MESSAGE, note: REMOVED_NOTE };
-    case 'SUBSCRIPTION_EXPIRED':
+    case 'SUSPENDED':
       return { kind: 'suspended', message: status.detail || SUSPENDED_MESSAGE, note: SUSPENDED_NOTE };
     default:
       return null;

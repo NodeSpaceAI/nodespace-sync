@@ -22,6 +22,8 @@ const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus
   state: 0,
   state_name,
   detail: '',
+  reason: 0,
+  reason_name: 'REASON_UNSPECIFIED',
   user_email: '',
   ...extra
 });
@@ -154,7 +156,7 @@ describe('the Sync account card', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
     await screen.findByTestId('account-signing-in');
 
-    emit(status('ERROR', { detail: 'PKCE failed: the browser sign-in timed out' }));
+    emit(status('ERROR', { detail: 'PKCE failed: the browser sign-in timed out', reason_name: 'SIGN_IN_FAILED' }));
 
     await screen.findByTestId('account-sign-in-failed');
     expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
@@ -167,7 +169,8 @@ describe('the Sync account card', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
     await screen.findByTestId('account-signing-in');
 
-    emit(status('ERROR', { detail: text }));
+    const reason_name = { uid_conflict: 'BIND_UID_CONFLICT', person_conflict: 'BIND_PERSON_CONFLICT', refused: 'BIND_REFUSED' }[outcome];
+    emit(status('ERROR', { detail: text, reason_name }));
 
     const failure = await screen.findByTestId('account-bind-failed');
     expect(failure.textContent?.trim()).toBe(text);
@@ -221,7 +224,7 @@ describe('the Sync account card', () => {
   });
 
   it('Sign in again appears after a rejected refresh, with the database still in use', async () => {
-    plugin(status('AUTH_REQUIRED', { detail: 'refresh failed — awaiting re-sign-in' }));
+    plugin(status('AUTH_REQUIRED', { detail: 'refresh failed — awaiting re-sign-in', reason_name: 'SESSION_EXPIRED' }));
     render(AccountCard);
 
     const prompt = await screen.findByTestId('account-sign-in-again');
@@ -279,7 +282,7 @@ describe('the Sync account card', () => {
   });
 
   it('a removed person gets Sign out and unbind as the action; the card shows no role and leaves the message to the notice', async () => {
-    plugin(status('EVICTED', { user_email: 'me@example.com', detail: 'You have been removed from this workspace.' }));
+    plugin(status('EVICTED', { user_email: 'me@example.com', detail: 'You have been removed from this workspace.', reason_name: 'REMOVED' }));
     render(AccountCard);
 
     await screen.findByTestId('account-status');

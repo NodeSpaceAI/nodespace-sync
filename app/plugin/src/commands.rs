@@ -132,6 +132,7 @@ impl SyncStatus {
             detail: reason,
             user_email: String::new(),
             first_sync: None,
+            reason: Reason::Unspecified as i32,
         }
         .into()
     }

@@ -5357,7 +5357,10 @@ mod tests {
         let ev = pkce_failed_event(&anyhow!("PKCE callback timed out"));
         assert_eq!(ev.state, PbState::Error as i32);
         assert_eq!(ev.reason, PbReason::SignInFailed as i32);
-        assert!(ev.detail.starts_with("PKCE failed"), "the text stays for display");
+        assert!(
+            ev.detail.starts_with("PKCE failed"),
+            "the text stays for display"
+        );
     }
 
     #[tokio::test]

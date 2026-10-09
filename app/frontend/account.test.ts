@@ -20,7 +20,7 @@ import {
 } from './account';
 
 function status(state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus {
-  return { state: 0, state_name, detail: '', user_email: '', ...extra };
+  return { state: 0, state_name, detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: '', ...extra };
 }
 
 describe('the bind-failure texts (ADR-096 section 5)', () => {
@@ -32,12 +32,12 @@ describe('the bind-failure texts (ADR-096 section 5)', () => {
     });
   });
 
-  it('are told apart by the exact detail only', () => {
-    expect(bindFailureOf(BIND_FAILURES.refused)).toBe('refused');
-    expect(bindFailureOf(BIND_FAILURES.uid_conflict)).toBe('uid_conflict');
-    expect(bindFailureOf(BIND_FAILURES.person_conflict)).toBe('person_conflict');
-    expect(bindFailureOf(BIND_FAILURES.refused + ' ')).toBeNull();
-    expect(bindFailureOf('internal detail')).toBeNull();
+  it('are told apart by the typed reason only, never by the text', () => {
+    expect(bindFailureOf({ reason_name: 'BIND_REFUSED' })).toBe('refused');
+    expect(bindFailureOf({ reason_name: 'BIND_UID_CONFLICT' })).toBe('uid_conflict');
+    expect(bindFailureOf({ reason_name: 'BIND_PERSON_CONFLICT' })).toBe('person_conflict');
+    expect(bindFailureOf({ reason_name: 'REASON_UNSPECIFIED' })).toBeNull();
+    expect(bindFailureOf({ reason_name: 'UNKNOWN' })).toBeNull();
   });
 });
 
@@ -49,7 +49,13 @@ describe('viewOfStatus', () => {
   it('AUTH_REQUIRED is signed out, except after a rejected refresh', () => {
     expect(viewOfStatus(status('AUTH_REQUIRED', { detail: 'signed out' }))).toEqual({ kind: 'signed-out' });
     expect(viewOfStatus(status('AUTH_REQUIRED', { detail: 'no token — awaiting sign-in' }))).toEqual({ kind: 'signed-out' });
-    expect(viewOfStatus(status('AUTH_REQUIRED', { detail: 'refresh failed — awaiting re-sign-in' }))).toEqual({
+    expect(viewOfStatus(status('AUTH_REQUIRED', { reason_name: 'SESSION_EXPIRED' }))).toEqual({ kind: 'sign-in-again' });
+  });
+
+  it('"Sign in again" is decided by the reason, whatever the daemon words its text', () => {
+    // The old wording without the reason is signed out; any wording with the reason is "Sign in again".
+    expect(viewOfStatus(status('AUTH_REQUIRED', { detail: 'refresh failed — awaiting re-sign-in' }))).toEqual({ kind: 'signed-out' });
+    expect(viewOfStatus(status('AUTH_REQUIRED', { detail: 'something else entirely', reason_name: 'SESSION_EXPIRED' }))).toEqual({
       kind: 'sign-in-again'
     });
   });
@@ -86,14 +92,30 @@ describe('viewOfStatus', () => {
 
   it('each failing bind outcome shows its exact text', () => {
     for (const [outcome, text] of Object.entries(BIND_FAILURES)) {
-      expect(viewOfStatus(status('ERROR', { detail: text }))).toEqual({ kind: 'bind-failed', outcome, message: text });
+      const reason_name = { uid_conflict: 'BIND_UID_CONFLICT', person_conflict: 'BIND_PERSON_CONFLICT', refused: 'BIND_REFUSED' }[outcome];
+      expect(viewOfStatus(status('ERROR', { detail: text, reason_name }))).toEqual({ kind: 'bind-failed', outcome, message: text });
     }
   });
 
+  it('a bind failure is told by its reason: reworded text still counts, the exact old text without the reason does not', () => {
+    expect(viewOfStatus(status('ERROR', { detail: 'Reworded refusal.', reason_name: 'BIND_REFUSED' }))).toEqual({
+      kind: 'bind-failed',
+      outcome: 'refused',
+      message: 'Reworded refusal.'
+    });
+    expect(viewOfStatus(status('ERROR', { detail: '', reason_name: 'BIND_REFUSED' }))).toMatchObject({ message: BIND_FAILURES.refused });
+    expect(viewOfStatus(status('ERROR', { detail: BIND_FAILURES.refused })).kind).toBe('sign-in-failed');
+  });
+
   it('a browser sign-in that did not finish is a sign-in failure with a plain message', () => {
-    expect(viewOfStatus(status('ERROR', { detail: 'PKCE failed: timed out waiting for the callback' }))).toEqual({
+    expect(viewOfStatus(status('ERROR', { detail: 'any wording', reason_name: 'SIGN_IN_FAILED' }))).toEqual({
       kind: 'sign-in-failed',
       message: SIGN_IN_FAILED_FALLBACK
+    });
+    // Without the reason the text is shown as it is: the old prefix decides nothing.
+    expect(viewOfStatus(status('ERROR', { detail: 'PKCE failed: timed out' }))).toEqual({
+      kind: 'sign-in-failed',
+      message: 'PKCE failed: timed out'
     });
   });
 
@@ -111,16 +133,26 @@ describe('viewOfStatus', () => {
   });
 
   it('the workspace states keep the person signed in and carry the daemon message', () => {
-    expect(viewOfStatus(status('EVICTED', { user_email: 'a@example.com', detail: 'You have been removed from this workspace.' }))).toEqual({
+    expect(viewOfStatus(status('EVICTED', { user_email: 'a@example.com', detail: 'You have been removed from this workspace.', reason_name: 'REMOVED' }))).toEqual({
       kind: 'workspace-stopped',
       email: 'a@example.com',
       reason: 'removed',
       message: 'You have been removed from this workspace.'
     });
-    expect(viewOfStatus(status('SUBSCRIPTION_EXPIRED', { user_email: 'a@example.com' }))).toMatchObject({
+    expect(viewOfStatus(status('SUBSCRIPTION_EXPIRED', { user_email: 'a@example.com', reason_name: 'SUSPENDED' }))).toMatchObject({
       kind: 'workspace-stopped',
       reason: 'suspended'
     });
+  });
+
+  it('removed and suspended are told apart by the reason, not by the wording or the state name', () => {
+    const stopped = (detail: string, reason_name: string) =>
+      viewOfStatus(status('EVICTED', { user_email: 'a@example.com', detail, reason_name }));
+    // Swapped wording: the reason still decides.
+    expect(stopped('Sync is suspended. Please contact your admin or owner.', 'REMOVED')).toMatchObject({ reason: 'removed' });
+    expect(stopped('You have been removed from this workspace.', 'SUSPENDED')).toMatchObject({ reason: 'suspended' });
+    // The documented wording without a reason is not a stop.
+    expect(stopped('You have been removed from this workspace.', 'REASON_UNSPECIFIED').kind).toBe('unavailable');
   });
 
   it('the first-sync wait names the workspace', () => {
@@ -160,20 +192,20 @@ describe('the attempt bookkeeping', () => {
   });
 
   it('a started attempt also covers Sign in again', () => {
-    expect(viewOf(onSignInStarted(read(status('AUTH_REQUIRED', { detail: 'refresh failed' }))))).toEqual({ kind: 'signing-in' });
+    expect(viewOf(onSignInStarted(read(status('AUTH_REQUIRED', { reason_name: 'SESSION_EXPIRED' }))))).toEqual({ kind: 'signing-in' });
   });
 
   it('the daemon finishing the attempt ends the wait: signed in, a bind failure, or a failed sign-in', () => {
     const waiting = onSignInStarted(read(status('AUTH_REQUIRED')));
     expect(viewOf(onStatusEvent(waiting, status('CONNECTED', { user_email: 'a@example.com' }))).kind).toBe('signed-in');
-    expect(viewOf(onStatusEvent(waiting, status('ERROR', { detail: BIND_FAILURES.refused }))).kind).toBe('bind-failed');
-    expect(viewOf(onStatusEvent(waiting, status('ERROR', { detail: 'PKCE failed: x' }))).kind).toBe('sign-in-failed');
+    expect(viewOf(onStatusEvent(waiting, status('ERROR', { detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' }))).kind).toBe('bind-failed');
+    expect(viewOf(onStatusEvent(waiting, status('ERROR', { detail: 'PKCE failed: x', reason_name: 'SIGN_IN_FAILED' }))).kind).toBe('sign-in-failed');
     expect(onStatusEvent(waiting, status('CONNECTED', { user_email: 'a@example.com' })).attempt).toBe(false);
   });
 
   it('after the daemon reports a failure the wait is over, so a later idle status shows signed out', () => {
     let state = onSignInStarted(read(status('AUTH_REQUIRED')));
-    state = onStatusEvent(state, status('ERROR', { detail: BIND_FAILURES.refused }));
+    state = onStatusEvent(state, status('ERROR', { detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' }));
     expect(viewOf(onStatusEvent(state, status('AUTH_REQUIRED', { detail: 'signed out' })))).toEqual({ kind: 'signed-out' });
   });
 
@@ -184,7 +216,7 @@ describe('the attempt bookkeeping', () => {
   });
 
   it('Try again over a shown failure shows the progress at once', () => {
-    const failed = read(status('ERROR', { detail: BIND_FAILURES.refused }));
+    const failed = read(status('ERROR', { detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' }));
     expect(viewOf(failed).kind).toBe('bind-failed');
     expect(viewOf(onSignInStarted(failed))).toEqual({ kind: 'signing-in' });
   });

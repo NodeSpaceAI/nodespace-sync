@@ -229,14 +229,14 @@ describe('first launch and sign-in', () => {
     await shot(s.page, 'sign-in', 'Sign-in could not start');
     await mock(s.page, 'reject', 'sign_in', null);
     for (const [outcome, message] of Object.entries(BIND_FAILURES)) {
-      await status(s.page, { state_name: 'ERROR', detail: message, user_email: '' });
+      await status(s.page, { state_name: 'ERROR', detail: message, reason_name: { uid_conflict: 'BIND_UID_CONFLICT', person_conflict: 'BIND_PERSON_CONFLICT', refused: 'BIND_REFUSED' }[outcome], user_email: '' });
       const failed = s.page.getByTestId('account-bind-failed');
       await text(failed, message);
       expect(await failed.getAttribute('data-outcome')).toBe(outcome);
       expect(await btn(card, 'Try again').isEnabled()).toBe(true);
     }
     await shot(s.page, 'sign-in', 'Bind refused');
-    await status(s.page, { state_name: 'AUTH_REQUIRED', detail: 'refresh failed: invalid_grant', user_email: '' });
+    await status(s.page, { state_name: 'AUTH_REQUIRED', detail: 'refresh failed: invalid_grant', reason_name: 'SESSION_EXPIRED', user_email: '' });
     await text(s.page.getByTestId('account-sign-in-again'), 'Your sign-in has expired.');
     await btn(card, 'Sign in again').waitFor({ timeout: T });
     await shot(s.page, 'sign-in', 'Sign-in expired');
@@ -505,6 +505,23 @@ describe('people', () => {
 });
 
 describe('workspace states', () => {
+  test('the removed and suspended notices follow the typed reason, whatever the daemon words its text', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    // Reworded text with the reason: the app still knows which stop it is.
+    const notice = s.page.getByTestId('workspace-notice');
+    await status(s.page, { state_name: 'EVICTED', detail: 'Reworded: you are out.', reason_name: 'REMOVED' });
+    await text(notice, 'Reworded: you are out.');
+    expect(await notice.getAttribute('data-kind')).toBe('removed');
+    await status(s.page, { state_name: 'SUBSCRIPTION_EXPIRED', detail: 'Reworded: paused.', reason_name: 'SUSPENDED' });
+    await text(notice, 'Reworded: paused.');
+    expect(await notice.getAttribute('data-kind')).toBe('suspended');
+    // The documented removed text with no reason is not a removal.
+    await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE });
+    await gone(notice);
+    await finish(s);
+  });
+
   test('a conflict becomes one merged toast that can be dismissed and hides itself', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
@@ -542,7 +559,7 @@ describe('workspace states', () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
     await visible(s.page.getByTestId('people-section'));
-    await status(s.page, { state_name: 'SUBSCRIPTION_EXPIRED', detail: SUSPENDED_MESSAGE });
+    await status(s.page, { state_name: 'SUBSCRIPTION_EXPIRED', detail: SUSPENDED_MESSAGE, reason_name: 'SUSPENDED' });
     const notice = s.page.getByTestId('workspace-notice');
     await text(s.page.getByTestId('workspace-notice-message'), SUSPENDED_MESSAGE);
     await text(s.page.getByTestId('workspace-notice-note'), SUSPENDED_NOTE);
@@ -563,7 +580,7 @@ describe('workspace states', () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
     await visible(s.page.getByTestId('people-section'));
-    await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE });
+    await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE, reason_name: 'REMOVED' });
     const notice = s.page.getByTestId('workspace-notice');
     await text(s.page.getByTestId('workspace-notice-message'), REMOVED_MESSAGE);
     await text(s.page.getByTestId('workspace-notice-note'), REMOVED_NOTE);
@@ -590,7 +607,7 @@ describe('workspace states', () => {
   test('removed: the notice asks the same confirmation as the card before it unbinds (issue 623)', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
-    await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE });
+    await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE, reason_name: 'REMOVED' });
     const notice = s.page.getByTestId('workspace-notice');
     await visible(notice);
     // One click does not call the plugin: it asks, in the card's words, and focus moves to the question.
@@ -617,7 +634,7 @@ describe('workspace states', () => {
     await connectAs(s, OWNER, 'owner');
     await text(s.page.getByTestId('account-role'), 'Owner');
     for (const [state, message] of [['SUBSCRIPTION_EXPIRED', SUSPENDED_MESSAGE], ['EVICTED', REMOVED_MESSAGE]] as const) {
-      await status(s.page, { state_name: state, detail: message });
+      await status(s.page, { state_name: state, detail: message, reason_name: state === 'EVICTED' ? 'REMOVED' : 'SUSPENDED' });
       await visible(s.page.getByTestId('workspace-notice'));
       await text(s.page.getByTestId('account-workspace'), 'Acme Inc');
       expect(await s.page.getByTestId('account-role').count()).toBe(0);

@@ -16,7 +16,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 const P = 'plugin:nodespace-sync|';
-const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', user_email: 'me@example.com', ...extra });
+const status = (state_name: string, extra: Partial<SyncStatus> = {}): SyncStatus => ({ state: 0, state_name, detail: '', reason: 0, reason_name: 'REASON_UNSPECIFIED', user_email: 'me@example.com', ...extra });
 const conflict = (node_id: string, cause = 'OCC', detected_at = '2026-10-08T09:00:00Z'): ConflictEvent => ({ node_id, cause, detected_at });
 const emitStatus = (s: SyncStatus) => handlers['sync:status'](s);
 const emitConflict = (c: ConflictEvent) => handlers['sync:conflict'](c);
@@ -54,7 +54,7 @@ describe('the workspace-state notices', () => {
 
   describe('removed', () => {
     it('shows the removal message and Sign out and unbind, and the unbind goes through the plugin', async () => {
-      plugin(status('EVICTED', { detail: REMOVED_MESSAGE }));
+      plugin(status('EVICTED', { reason_name: 'REMOVED', detail: REMOVED_MESSAGE }));
       render(StateNotices);
 
       const notice = await screen.findByTestId('workspace-notice');
@@ -78,12 +78,12 @@ describe('the workspace-state notices', () => {
       plugin(status('CONNECTED'));
       render(StateNotices);
       await ready();
-      emitStatus(status('EVICTED'));
+      emitStatus(status('EVICTED', { reason_name: 'REMOVED' }));
       expect((await screen.findByTestId('workspace-notice-message')).textContent?.trim()).toBe(REMOVED_MESSAGE);
     });
 
     it('a failed unbind shows the reason and allows a retry', async () => {
-      plugin(status('EVICTED'), { [`${P}sign_out_and_unbind`]: () => { throw 'BindTenant (unbind) failed: x'; } });
+      plugin(status('EVICTED', { reason_name: 'REMOVED' }), { [`${P}sign_out_and_unbind`]: () => { throw 'BindTenant (unbind) failed: x'; } });
       render(StateNotices);
       await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
       await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
@@ -93,7 +93,7 @@ describe('the workspace-state notices', () => {
     });
 
     it('an unbind error does not come back with a later removal', async () => {
-      plugin(status('EVICTED'), { [`${P}sign_out_and_unbind`]: () => { throw 'BindTenant (unbind) failed: x'; } });
+      plugin(status('EVICTED', { reason_name: 'REMOVED' }), { [`${P}sign_out_and_unbind`]: () => { throw 'BindTenant (unbind) failed: x'; } });
       render(StateNotices);
       await fireEvent.click(await screen.findByRole('button', { name: 'Sign out and unbind' }));
       await fireEvent.click(screen.getByRole('button', { name: 'Sign out and unbind' }));
@@ -101,7 +101,7 @@ describe('the workspace-state notices', () => {
 
       emitStatus(status('CONNECTED'));
       await waitFor(() => expect(screen.queryByTestId('workspace-notice')).toBeNull());
-      emitStatus(status('EVICTED'));
+      emitStatus(status('EVICTED', { reason_name: 'REMOVED' }));
 
       await screen.findByTestId('workspace-notice');
       expect(screen.queryByTestId('workspace-notice-error')).toBeNull();
@@ -114,14 +114,14 @@ describe('the workspace-state notices', () => {
       await waitFor(() => expect(calls('current_status')).toHaveLength(1));
 
       emitStatus(status('CONNECTED'));
-      answer(status('EVICTED'));
+      answer(status('EVICTED', { reason_name: 'REMOVED' }));
       await new Promise((r) => setTimeout(r, 50));
 
       expect(screen.queryByTestId('workspace-notice')).toBeNull();
     });
 
     it('goes when the person unbinds and the daemon reports signed out', async () => {
-      plugin(status('EVICTED'));
+      plugin(status('EVICTED', { reason_name: 'REMOVED' }));
       render(StateNotices);
       await screen.findByTestId('workspace-notice');
       emitStatus(status('AUTH_REQUIRED', { user_email: '' }));
@@ -131,7 +131,7 @@ describe('the workspace-state notices', () => {
 
   describe('suspended', () => {
     it('shows the suspension message, that the local database keeps working and that Sync checks again', async () => {
-      plugin(status('SUBSCRIPTION_EXPIRED', { detail: SUSPENDED_MESSAGE }));
+      plugin(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED', detail: SUSPENDED_MESSAGE }));
       render(StateNotices);
 
       const notice = await screen.findByTestId('workspace-notice');
@@ -144,7 +144,7 @@ describe('the workspace-state notices', () => {
     });
 
     it('clears when the status returns to active', async () => {
-      plugin(status('SUBSCRIPTION_EXPIRED'));
+      plugin(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED' }));
       render(StateNotices);
       await screen.findByTestId('workspace-notice');
       emitStatus(status('SYNCING'));
@@ -152,17 +152,17 @@ describe('the workspace-state notices', () => {
     });
 
     it('Dismiss hides it until the next suspension', async () => {
-      plugin(status('SUBSCRIPTION_EXPIRED'));
+      plugin(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED' }));
       render(StateNotices);
       await fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
       await waitFor(() => expect(screen.queryByTestId('workspace-notice')).toBeNull());
 
-      emitStatus(status('SUBSCRIPTION_EXPIRED'));
+      emitStatus(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED' }));
       await new Promise((r) => setTimeout(r, 30));
       expect(screen.queryByTestId('workspace-notice')).toBeNull();
 
       emitStatus(status('CONNECTED'));
-      emitStatus(status('SUBSCRIPTION_EXPIRED'));
+      emitStatus(status('SUBSCRIPTION_EXPIRED', { reason_name: 'SUSPENDED' }));
       expect(await screen.findByTestId('workspace-notice')).toBeTruthy();
     });
   });
