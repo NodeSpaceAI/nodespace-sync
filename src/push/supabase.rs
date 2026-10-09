@@ -2815,6 +2815,76 @@ mod tests {
         }
     }
 
+    /// A resolver for a NEW node that sits under a parent locally.
+    fn child_fetch() -> impl Fn(String) -> GateFut + Send + Sync + 'static {
+        move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": "text", "content": "x", "version": 1 }),
+                    expected_cloud_version: None,
+                    collection_id: None,
+                    version: 1,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: LocalParent::Under("parent-1".into()),
+                }))
+            })
+        }
+    }
+
+    /// Only a root is filed into a collection (ADR-059 section 2): the live first push
+    /// of a node under a parent is a plain row insert, with no membership edge.
+    #[tokio::test]
+    async fn live_push_of_a_new_child_is_a_plain_insert() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/nodes" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let consumer = test_consumer(&base, child_fetch());
+
+        consumer
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), vec!["/rest/v1/nodes".to_string()]);
+    }
+
+    /// The same rule when an edge's missing endpoint is pushed to heal an FK failure.
+    #[tokio::test]
+    async fn healing_a_missing_edge_endpoint_inserts_a_child_as_a_plain_row() {
+        use crate::push::test_server;
+
+        let fk_body = r#"{"code":"23503","details":"Key (in_node)=(parent-1) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
+            ("/rest/v1/relationships", 1) => (409, fk_body.to_string()),
+            ("/rest/v1/relationships", _) => (201, String::new()),
+            ("/rest/v1/nodes", _) => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let consumer = test_consumer(&base, child_fetch());
+
+        consumer
+            .handle_rel_upsert(
+                rel("r1", "node:parent-1", "node:child-1", "has_child"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "/rest/v1/relationships".to_string(),
+                "/rest/v1/nodes".to_string(),
+                "/rest/v1/relationships".to_string(),
+            ]
+        );
+    }
+
     /// The `p_collection_id` of every atomic node insert the server received.
     fn inserted_collections(requests: &[crate::push::test_server::Recorded]) -> Vec<String> {
         requests

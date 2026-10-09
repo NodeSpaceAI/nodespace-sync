@@ -833,6 +833,12 @@ impl PostgrestWriter {
     /// An AI-chat family node keeps the atomic path whatever its place, because the
     /// cloud's commit-time classification needs its private-collection edge (ADR-085).
     ///
+    /// Until its `has_child` edge lands the row has no parent, so it is as open as any
+    /// new row; if the edge is refused the row stays that way (the old atomic insert had
+    /// the same exposure through the open default collection). A node first pushed as a
+    /// root and nested later keeps the membership it was filed with: reconciling
+    /// membership on a move is a separate change.
+    ///
     /// An unknown parent ([`LocalParent::Unknown`]: the local lookup failed) is an
     /// error, not a guess in either direction; the caller retries.
     ///
@@ -849,7 +855,15 @@ impl PostgrestWriter {
         use super::supabase::LocalParent;
         let id = require_id(node)?;
         match parent {
+            // A person is never a plain row: the RPC refuses it, and only the bind and
+            // add_person create one.
             LocalParent::Root => {
+                self.insert_node_with_member_of(jwt, node, collection_id, version)
+                    .await
+            }
+            LocalParent::Under(_)
+                if node.get("node_type").and_then(Value::as_str) == Some("person") =>
+            {
                 self.insert_node_with_member_of(jwt, node, collection_id, version)
                     .await
             }

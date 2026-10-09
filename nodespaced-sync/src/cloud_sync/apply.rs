@@ -5244,9 +5244,6 @@ mod tests {
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
     }
 
-    /// A newer cloud copy of the extension's own schema, or of the text filed under
-    /// it, never replaces the local one, however the change arrives, and a page
-    /// carrying them still applies the ordinary rows around them.
     #[test]
     fn a_repeated_refusal_is_reported_once_per_process() {
         assert!(first_report_of("test-key-once"));
@@ -5254,6 +5251,9 @@ mod tests {
         assert!(first_report_of("test-key-other"));
     }
 
+    /// A newer cloud copy of the extension's own schema, or of the text filed under
+    /// it, never replaces the local one, however the change arrives, and a page
+    /// carrying them still applies the ordinary rows around them.
     #[tokio::test]
     async fn a_pull_never_replaces_the_extensions_own_schema_or_its_text() {
         let (ns, _dir) = bound_settings_ns().await;
