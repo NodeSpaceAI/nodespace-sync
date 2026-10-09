@@ -56,7 +56,7 @@ It does not start the app, the daemon or Tauri. The components are mounted in a 
 (`tauri-mock.ts`) that holds a small fake daemon. The mock refuses any command the plugin does not
 register (the list is read from `app/plugin/build.rs`, the event names from `commands.rs`, the daemon
 states from the proto), and a test requires a default handler for every registered command and for
-nothing else, so it cannot drift from the plugin. `list_workspaces` replies with the shared fixture in
+nothing else, so command, event and state names cannot drift from the plugin (argument and reply shapes are checked only against the frontend's own types and the shared fixture). `list_workspaces` replies with the shared fixture in
 `app/frontend/fixtures/`. Hosting the extension inside core's full app is not done: it needs the Tauri
 shell and a running daemon.
 
@@ -65,7 +65,7 @@ Needs the pinned core checkout at `.core` (see "The desktop app"; or `NODESPACE_
 cache, not your real one:
 
 ```bash
-export PLAYWRIGHT_BROWSERS_PATH="${TMPDIR:-/tmp}/nodespace-sync-ui-browser/pw-browsers"   # the default the test uses
+export PLAYWRIGHT_BROWSERS_PATH="${TMPDIR:-/tmp}/nodespace-sync-ui-browser/pw-browsers"   # also the default when unset
 (cd .core && node node_modules/playwright/cli.js install chromium)
 bun run test:ui-browser
 ```

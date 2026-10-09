@@ -15,7 +15,7 @@ import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { buildHarness, coreApp, pluginSurface, serve } from './harness';
 import { invokedCommands } from '../lib/plugin-commands';
-import { BIND_FAILURES, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, SIGN_IN_TIMED_OUT } from '../../app/frontend/account';
+import { BIND_FAILURES, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_WAIT_MS, SIGN_IN_EXPLANATION, SIGN_IN_TIMED_OUT } from '../../app/frontend/account';
 import {
   CONFLICT_TEXT,
   CONFLICT_TEXT_MANY,
@@ -227,7 +227,7 @@ describe('first launch and sign-in', () => {
     await page.waitForSelector('body[data-ready="true"]');
     await btn(page.getByTestId('sync-account-card'), 'Sign in').click();
     await visible(page.getByTestId('account-signing-in'));
-    await page.clock.fastForward(331_000);
+    await page.clock.fastForward(SIGN_IN_WAIT_MS + 1000);
     await text(page.getByTestId('account-sign-in-failed'), SIGN_IN_TIMED_OUT);
     await context.close();
   });
@@ -390,6 +390,7 @@ describe('people', () => {
     const section = s.page.getByTestId('people-section');
     await visible(section);
     expect(await section.getAttribute('data-viewer')).toBe('tenant_admin');
+    await visible(section.locator(`[data-email="${MEMBER}"]`));
     expect(await section.getByRole('button', { name: /Make (admin|member)/ }).count()).toBe(0);
     // Only the member role is offered when adding: there is no role select at all.
     expect(await s.page.getByTestId('people-role-select').count()).toBe(0);
@@ -404,7 +405,9 @@ describe('people', () => {
     const m = await open();
     await connectAs(m, MEMBER, 'member');
     await text(m.page.getByTestId('account-status'), 'Connected');
-    await m.page.waitForTimeout(300);
+    // The roster read has finished once the card names the role; only then is "absent" meaningful.
+    await text(m.page.getByTestId('account-role'), 'Member');
+    await m.page.waitForFunction(() => (window as any).__mock.calls().some((c: any) => c.command === 'list_tenant_members'));
     expect(await m.page.getByTestId('people-section').count()).toBe(0);
     // A plain member never asks for the list.
     expect(await calls(m.page, 'list_people')).toHaveLength(0);
@@ -467,13 +470,14 @@ describe('workspace states', () => {
   test('suspended: a dismissible notice, the card says Suspended, and it clears when the workspace is active', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
+    await visible(s.page.getByTestId('people-section'));
     await status(s.page, { state_name: 'SUBSCRIPTION_EXPIRED', detail: SUSPENDED_MESSAGE });
     const notice = s.page.getByTestId('workspace-notice');
     await text(s.page.getByTestId('workspace-notice-message'), SUSPENDED_MESSAGE);
     await text(s.page.getByTestId('workspace-notice-note'), SUSPENDED_NOTE);
     expect(await notice.getAttribute('data-kind')).toBe('suspended');
     await text(s.page.getByTestId('account-status'), 'Suspended');
-    expect(await s.page.getByTestId('people-section').count()).toBe(0);
+    await gone(s.page.getByTestId('people-section'));
     await shot(s.page, 'suspended', 'Notice and card');
     await btn(notice, 'Dismiss').click();
     await gone(notice);
@@ -487,13 +491,14 @@ describe('workspace states', () => {
   test('removed: the notice says so, the card offers the unbind only after a confirmation', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
+    await visible(s.page.getByTestId('people-section'));
     await status(s.page, { state_name: 'EVICTED', detail: REMOVED_MESSAGE });
     const notice = s.page.getByTestId('workspace-notice');
     await text(s.page.getByTestId('workspace-notice-message'), REMOVED_MESSAGE);
     await text(s.page.getByTestId('workspace-notice-note'), REMOVED_NOTE);
     expect(await notice.getAttribute('data-kind')).toBe('removed');
     await text(s.page.getByTestId('account-status'), 'Removed from the workspace');
-    expect(await s.page.getByTestId('people-section').count()).toBe(0);
+    await gone(s.page.getByTestId('people-section'));
     await shot(s.page, 'removed', 'Notice and card');
 
     const card = s.page.getByTestId('sync-account-card');

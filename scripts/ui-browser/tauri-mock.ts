@@ -15,6 +15,9 @@ declare const __REGISTERED__: string[];
 declare const __STATES__: Record<string, number>;
 declare const __EVENTS__: { status: string; conflict: string };
 
+/** The argument keys each command takes (the plugin's `person_id` arrives as `personId`). */
+const ARG_KEYS: Record<string, string> = { add_person: 'email,role', remove_person: 'email', set_person_role: 'personId,role' };
+
 const PREFIX = 'plugin:nodespace-sync|';
 
 type Args = Record<string, unknown> | undefined;
@@ -89,7 +92,7 @@ const handlers: Record<string, Handler> = {
     const email = String(args?.email);
     people = people.map((p) => (p.email === email ? { ...p, status: 'removed' } : p));
     members = members.map((m) => (m.email === email ? { ...m, status: 'removed' } : m));
-    return { outcome: 'removed', email };
+    return { outcome: 'removed', email, person_node_id: members.find((m) => m.email === email)?.person_id ?? '' };
   },
   set_person_role: (args) => {
     if (viewerRole() !== 'owner') return refuse('permission denied: only the owner can change roles');
@@ -110,6 +113,10 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
   calls.push({ command: name, args });
   // Tauri's own answer to a command the plugin does not register.
   if (!__REGISTERED__.includes(name)) throw `Command ${name} not found`;
+  // Tauri maps camelCase argument keys to the Rust parameters; the plugin's names are
+  // person_id / email / role, so the frontend must send exactly these keys.
+  const keys = Object.keys(args ?? {}).sort().join(',');
+  if (keys !== (ARG_KEYS[name] ?? '')) throw `invalid args for command ${name}: got [${keys}], expected [${ARG_KEYS[name] ?? ''}]`;
   const held = holds.get(name);
   if (held) {
     holds.delete(name);

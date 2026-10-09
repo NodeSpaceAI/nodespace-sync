@@ -95,7 +95,8 @@ export async function buildHarness(outDir: string): Promise<void> {
     css: {
       postcss: {
         plugins: [
-          // Core's tokens and theme, scanning core's components and the Sync frontend for classes.
+          // Core's tokens and theme (core's own build also scans extension content through
+          // extensionContentGlobs; this harness does not exercise that glob logic), scanning core's components and the Sync frontend for classes.
           tailwind({ ...coreTailwind, content: [join(app, 'src/**/*.{html,js,svelte,ts}'), join(REPO, 'app/frontend/**/*.svelte')] }),
           autoprefixer()
         ]

@@ -16,4 +16,3 @@ export function invokedCommands(source: string): string[] {
   for (const m of source.matchAll(/plugin:nodespace-sync\|([A-Za-z0-9_]+)/g)) names.push(m[1]);
   return names;
 }
-
