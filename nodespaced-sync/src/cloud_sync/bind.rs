@@ -394,6 +394,13 @@ async fn roll_back(ctx: &BindContext<'_>) {
     }
 }
 
+/// Whether the person status `bind_identity` reported allows lifting a removal. Only
+/// an explicit `active` (or none, which the function sends for an active person) does;
+/// anything else keeps the marker.
+fn lifts_removal(status: Option<&str>) -> bool {
+    matches!(status, None | Some("active"))
+}
+
 /// Bind `ctx.db_id` to `workspace` with the person's own session `jwt`: discovery,
 /// local bind, `bind_identity`, outcome handling. On a failing outcome (or any
 /// error after the local bind) the database is unbound again. Nothing is pushed.
@@ -417,6 +424,16 @@ pub(crate) async fn bind_workspace(
     let plan = plan(ctx, row, person_hint).await?;
     let uid = jwt_subject(jwt).ok_or_else(|| anyhow!("the session token carries no user id"))?;
 
+    // A removal whose wipe was cut short is finished before anything is bound again:
+    // the bind below must not strand leftovers or run on a half-wiped database.
+    super::status::complete_pending_wipe(ctx.ns, ctx.sync_state)
+        .await
+        .context("finish the removal wipe before binding again")?;
+    // A finished removal is lifted only by a bind the cloud accepts as active (below).
+    // The data is gone from this device, so the first sync is confirmed again.
+    let was_removed = ctx.sync_state.lock().await.workspace_terminal()
+        == Some(nodespace_sync::state::WorkspaceTerminal::Removed);
+
     // Consent belongs to one account on one workspace: a database that was not
     // bound to this workspace by this same account has not confirmed its first sync
     // here, whatever an earlier binding recorded.
@@ -425,7 +442,7 @@ pub(crate) async fn bind_workspace(
         Ok(Some((bound, _))) if bound == workspace
     );
     let same_account = ctx.sync_state.lock().await.bound_uid() == Some(uid.as_str());
-    if !(bound_here && same_account) {
+    if was_removed || !(bound_here && same_account) {
         crate::sync_settings::set_sync_enabled(ctx.ns, false)
             .await
             .map_err(|e| anyhow!("reset sync consent: {e}"))?;
@@ -466,6 +483,12 @@ pub(crate) async fn bind_workspace(
     let saved = {
         let mut st = ctx.sync_state.lock().await;
         st.set_bound_person_id(&plan.person, &uid);
+        if was_removed && lifts_removal(result.status.as_deref()) {
+            // The cloud takes this person as active again: the removal is over. The
+            // gate still reads the person's row before any session runs, so a person
+            // who is removed again is wiped again rather than resumed.
+            st.clear_workspace_terminal();
+        }
         st.set_bind_record(&plan.workspace_name, plan.local_seed.as_deref());
         if let (Some(version), Outcome::Bound) = (plan.owner_version, result.outcome) {
             // `bind_identity` created the owner's person in the workspace at this
