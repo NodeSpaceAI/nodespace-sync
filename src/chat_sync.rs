@@ -88,17 +88,17 @@ pub struct PreferenceClient {
 }
 
 impl PreferenceClient {
-    pub fn new(base_url: &str, anon_key: &str, schema: &str) -> Self {
+    pub fn new(base_url: &str, anon_key: &str, schema: &str) -> Result<Self, PreferenceError> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+            .map_err(|e| PreferenceError::Transport(e.to_string()))?;
+        Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
             anon_key: anon_key.to_string(),
             schema: schema.to_string(),
-        }
+        })
     }
 
     fn table(&self) -> String {
@@ -152,6 +152,60 @@ impl PreferenceClient {
         } else {
             Err(PreferenceError::Status { status, body })
         }
+    }
+}
+
+/// The author and owner of a collection row, as the cloud holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionRow {
+    pub created_by: Option<String>,
+    pub is_deleted: bool,
+    pub owner_person_id: Option<String>,
+}
+
+impl PreferenceClient {
+    /// The collection row `id`, when the member can read it. Used to accept an existing
+    /// private collection only when the member authored it: the cloud's chat rule requires
+    /// the collection's author to be its owner.
+    pub async fn collection_row(
+        &self,
+        jwt: &str,
+        id: &str,
+    ) -> Result<Option<CollectionRow>, PreferenceError> {
+        let resp = self
+            .http
+            .get(format!("{}/rest/v1/nodes", self.base_url))
+            .query(&[
+                ("id", format!("eq.{id}")),
+                ("select", "created_by,is_deleted,properties".to_string()),
+            ])
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Accept-Profile", &self.schema)
+            .send()
+            .await
+            .map_err(|e| PreferenceError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            return Err(PreferenceError::Status { status, body });
+        }
+        let rows: Vec<Value> =
+            serde_json::from_str(&body).map_err(|e| PreferenceError::Malformed(e.to_string()))?;
+        Ok(rows.first().map(|r| CollectionRow {
+            created_by: r
+                .get("created_by")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            is_deleted: r
+                .get("is_deleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            owner_person_id: r
+                .pointer("/properties/sync-collection/owner_person_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }))
     }
 }
 
@@ -217,7 +271,9 @@ pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
 /// accepted when it is live; a tombstoned one is an error (nothing here resurrects it).
 pub async fn ensure_private_collection(
     writer: &PostgrestWriter,
+    reader: &PreferenceClient,
     jwt: &str,
+    uid: &str,
     person_node_id: &str,
     owner_name: &str,
 ) -> Result<String> {
@@ -229,10 +285,24 @@ pub async fn ensure_private_collection(
     {
         InsertNodeOutcome::Inserted { .. } => {}
         InsertNodeOutcome::AlreadyPresent => {
-            let probe = writer.probe_node(jwt, &id).await?;
-            match probe {
-                Some(p) if !p.is_deleted => {}
-                Some(_) => bail!("the private collection {id} was deleted in the workspace"),
+            // Found: accept it only if this member authored it, it names this person and
+            // it is live. The cloud's chat rule requires the author to be the owner; a row
+            // under this id written by someone else is never used.
+            let found = reader
+                .collection_row(jwt, &id)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            match found {
+                Some(c)
+                    if !c.is_deleted
+                        && c.created_by.as_deref() == Some(uid)
+                        && c.owner_person_id.as_deref() == Some(person_node_id) => {}
+                Some(c) if c.is_deleted => {
+                    bail!("the private collection {id} was deleted in the workspace")
+                }
+                Some(_) => bail!(
+                    "the collection {id} was not authored by this member or names another owner"
+                ),
                 None => bail!("the private collection {id} exists but cannot be read"),
             }
         }
@@ -329,25 +399,37 @@ pub async fn fetch_chat_rows(
     chats.retain(|n| is_chat_family_type(&n.node_type));
     let chat_ids: Vec<String> = chats.iter().map(|n| n.id.clone()).collect();
 
-    // 2) Edges with a chat at either end.
+    // 2) Edges with a chat at either end, paged: the server caps a response without
+    // saying so, so a short page is the only sign that the list is complete.
     let mut rels: Vec<SupabaseRelationship> = Vec::new();
     let mut seen_edges: HashSet<String> = HashSet::new();
     for chunk in chat_ids.chunks(REL_ID_CHUNK) {
         let list = in_filter(chunk);
         let list = list.trim_start_matches("in.").to_string();
-        let q = vec![
-            (
-                "or".to_string(),
-                format!("(in_node.in.{list},out_node.in.{list})"),
-            ),
-            ("select".to_string(), REL_SELECT.to_string()),
-        ];
-        let body = get_json(&http, &rels_url, anon_key, jwt, schema, &q, "chat edges").await?;
-        let page: Vec<SupabaseRelationship> =
-            serde_json::from_str(&body).context("decode chat edges")?;
-        for r in page {
-            if seen_edges.insert(r.id.clone()) {
-                rels.push(r);
+        let mut offset = 0usize;
+        loop {
+            let q = vec![
+                (
+                    "or".to_string(),
+                    format!("(in_node.in.{list},out_node.in.{list})"),
+                ),
+                ("select".to_string(), REL_SELECT.to_string()),
+                ("order".to_string(), "id.asc".to_string()),
+                ("limit".to_string(), PAGE.to_string()),
+                ("offset".to_string(), offset.to_string()),
+            ];
+            let body = get_json(&http, &rels_url, anon_key, jwt, schema, &q, "chat edges").await?;
+            let page: Vec<SupabaseRelationship> =
+                serde_json::from_str(&body).context("decode chat edges")?;
+            let full = page.len() == PAGE;
+            offset += page.len();
+            for r in page {
+                if seen_edges.insert(r.id.clone()) {
+                    rels.push(r);
+                }
+            }
+            if !full {
+                break;
             }
         }
     }
@@ -377,8 +459,10 @@ pub async fn fetch_chat_rows(
     Ok(out)
 }
 
-/// Every local node of the chat family.
-async fn local_chat_family(ns: &NodeService) -> Result<Vec<Node>> {
+/// Every local node of the chat family, each once, with the rows filed under the chats. A
+/// listing of nodes (by type or all) leaves out a native chat's messages, so they are read
+/// as the descendants of their chat.
+pub async fn chat_family_nodes(ns: &NodeService) -> Result<Vec<Node>> {
     let mut all = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for t in chat_family_types() {
@@ -392,6 +476,18 @@ async fn local_chat_family(ns: &NodeService) -> Result<Vec<Node>> {
         // A query by a base type may also return its subtypes: count each node once.
         all.extend(nodes.into_iter().filter(|n| seen.insert(n.id.clone())));
     }
+    let roots: Vec<String> = all
+        .iter()
+        .filter(|n| n.node_type != AI_CHAT_MESSAGE)
+        .map(|n| n.id.clone())
+        .collect();
+    for id in roots {
+        let below = ns
+            .get_descendants(&id)
+            .await
+            .map_err(|e| anyhow!("read the rows under chat {id}: {e}"))?;
+        all.extend(below.into_iter().filter(|n| seen.insert(n.id.clone())));
+    }
     Ok(all)
 }
 
@@ -404,20 +500,15 @@ pub async fn record_local_chats(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) -> Result<usize> {
-    let chats = local_chat_family(ns).await?;
-    let mut candidates: Vec<String> = Vec::new();
-    for c in &chats {
-        candidates.push(c.id.clone());
-        // Rows filed under a chat (the native chat's messages are chat-family already;
-        // this catches any other child type).
-        if c.node_type != AI_CHAT_MESSAGE {
-            let below = ns
-                .get_descendants(&c.id)
-                .await
-                .map_err(|e| anyhow!("read the rows under chat {}: {e}", c.id))?;
-            candidates.extend(below.into_iter().map(|n| n.id));
-        }
-    }
+    // Held with the pull's apply gate: a chat the pull is applying is marked synced before
+    // this looks at it, so it is never taken for one created here.
+    let apply_gate = sync_state.lock().await.apply_gate();
+    let _applying = apply_gate.lock().await;
+    let candidates: Vec<String> = chat_family_nodes(ns)
+        .await?
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
     let st = sync_state.lock().await;
     let setting = st.chat_sync_setting();
     let mut recorded = 0;
@@ -435,12 +526,12 @@ pub async fn uploadable_chats(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) -> Result<Vec<Node>> {
-    let chats = local_chat_family(ns).await?;
+    let chats = chat_family_nodes(ns).await?;
     let st = sync_state.lock().await;
     let setting = st.chat_sync_setting();
     Ok(chats
         .into_iter()
-        .filter(|c| c.node_type != AI_CHAT_MESSAGE)
+        .filter(|c| is_chat_family_type(&c.node_type) && c.node_type != AI_CHAT_MESSAGE)
         .filter(|c| setting.is_created_here(&c.id) && st.get_node_state(&c.id).is_none())
         .collect())
 }
@@ -648,8 +739,9 @@ mod tests {
     async fn the_private_collection_is_created_with_the_shape_the_cloud_gate_reads() {
         let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = writer_for(base).await;
-        let id = ensure_private_collection(&writer, "jwt", "person-a", "Michael")
+        let writer = writer_for(base.clone()).await;
+        let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+        let id = ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "Michael")
             .await
             .unwrap();
         assert_eq!(id, private_collection_id("person-a"));
@@ -670,35 +762,41 @@ mod tests {
         );
     }
 
-    /// The member's other device made it first: found, not duplicated. A tombstoned row
-    /// or a refused insert is an error.
+    /// The member's other device made it first: found, not duplicated, but only when this
+    /// member authored it and it names this person. A tombstoned row, a decoy written by
+    /// someone else, a row naming another owner, an unreadable one or a refused insert is
+    /// an error.
     #[tokio::test]
-    async fn an_existing_private_collection_is_found_and_a_dead_or_refused_one_is_an_error() {
+    async fn an_existing_private_collection_is_found_and_only_when_this_member_authored_it() {
         let unique = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
-        for (probe, expect_ok) in [
-            (
-                r#"[{"version":1,"modified_at":"2026-10-09T00:00:00Z","is_deleted":false,"relationships":[]}]"#,
-                true,
-            ),
-            (
-                r#"[{"version":2,"modified_at":"2026-10-09T00:00:00Z","is_deleted":true,"relationships":[]}]"#,
-                false,
-            ),
-            ("[]", false),
+        let row = |by: &str, deleted: bool, owner: &str| {
+            format!(
+                r#"[{{"created_by":"{by}","is_deleted":{deleted},"properties":{{"sync-collection":{{"owner_person_id":"{owner}"}}}}}}]"#
+            )
+        };
+        for (found, expect_ok) in [
+            (row("uid-a", false, "person-a"), true),
+            (row("uid-a", true, "person-a"), false),
+            (row("uid-other", false, "person-a"), false),
+            (row("uid-a", false, "person-b"), false),
+            ("[]".to_string(), false),
         ] {
+            let body = found.clone();
             let script: Arc<test_server::Script> = Arc::new(move |_, path| {
                 if path.contains("insert_node_with_member_of") {
                     (409, unique.to_string())
                 } else if path.starts_with("/rest/v1/nodes") {
-                    (200, probe.to_string())
+                    (200, body.clone())
                 } else {
                     (201, String::new())
                 }
             });
             let (base, _seen) = test_server::spawn(script).await;
-            let writer = writer_for(base).await;
-            let out = ensure_private_collection(&writer, "jwt", "person-a", "Michael").await;
-            assert_eq!(out.is_ok(), expect_ok, "{probe}: {out:?}");
+            let writer = writer_for(base.clone()).await;
+            let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+            let out =
+                ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "M").await;
+            assert_eq!(out.is_ok(), expect_ok, "{found}: {out:?}");
         }
         let script: Arc<test_server::Script> = Arc::new(|_, _| {
             (
@@ -707,10 +805,13 @@ mod tests {
             )
         });
         let (base, _seen) = test_server::spawn(script).await;
-        let writer = writer_for(base).await;
-        assert!(ensure_private_collection(&writer, "jwt", "person-a", "M")
-            .await
-            .is_err());
+        let writer = writer_for(base.clone()).await;
+        let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+        assert!(
+            ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "M")
+                .await
+                .is_err()
+        );
     }
 
     /// The preference calls: the row is read and written as the member, in the
@@ -727,7 +828,7 @@ mod tests {
             }
         });
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let client = PreferenceClient::new(&base, "anon", "tenant_test");
+        let client = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
         assert!(!client.read("jwt", "uid-off").await.unwrap());
         assert!(client.read("jwt", "uid-on").await.unwrap());
         assert!(client.read("jwt", "uid-denied").await.is_err());
@@ -739,7 +840,7 @@ mod tests {
         }
         let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
         let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let client = PreferenceClient::new(&base, "anon", "tenant_test");
+        let client = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
         client.write("jwt", "uid-1", true).await.unwrap();
         {
             let seen = requests.lock().unwrap();
@@ -757,7 +858,7 @@ mod tests {
         let script: Arc<test_server::Script> =
             Arc::new(|_, _| (403, r#"{"code":"42501"}"#.to_string()));
         let (base, _seen) = test_server::spawn(script).await;
-        let client = PreferenceClient::new(&base, "anon", "tenant_test");
+        let client = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
         assert!(client.write("jwt", "uid-1", true).await.is_err());
     }
 

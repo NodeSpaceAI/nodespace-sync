@@ -843,10 +843,12 @@ impl SyncStateManager {
     /// the cached binding belongs to the current user or a previous one.
     pub fn set_bound_person_id(&mut self, person_node_id: &str, uid: &str) {
         self.state.bound_person_id = Some(person_node_id.to_string());
-        self.chat_setting
-            .set_own_collection(Some(&crate::chat_sync::private_collection_id(
-                person_node_id,
-            )));
+        let own = crate::chat_sync::private_collection_id(person_node_id);
+        self.chat_setting.set_own_collection(Some(&own));
+        // A private collection recorded for another person is not this person's.
+        if self.chat_setting.private_collection().as_deref() != Some(own.as_str()) {
+            self.chat_setting.set_private_collection(None);
+        }
         self.state.local_person_id = Some(person_node_id.to_string());
         self.state.local_uid = Some(uid.to_string());
         self.state.bound_uid = Some(uid.to_string());
@@ -2303,6 +2305,28 @@ mod tests {
         let after = SyncStateManager::load(path).unwrap();
         assert!(after.data().created_here_chat_ids.is_empty());
         assert_eq!(after.data().private_collection_id, None);
+    }
+
+    /// A private collection recorded for one person is dropped when another person binds,
+    /// and kept when the same person binds again.
+    #[test]
+    fn a_private_collection_belongs_to_the_person_who_bound() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.set_bound_person_id("person-a", "uid-a");
+        let a = crate::chat_sync::private_collection_id("person-a");
+        mgr.chat_sync_setting().set_private_collection(Some(&a));
+        mgr.set_bound_person_id("person-a", "uid-a");
+        assert_eq!(
+            mgr.chat_sync_setting().private_collection().as_deref(),
+            Some(a.as_str())
+        );
+        mgr.set_bound_person_id("person-b", "uid-b");
+        assert_eq!(mgr.chat_sync_setting().private_collection(), None);
+        assert_eq!(
+            mgr.chat_sync_setting().own_collection().as_deref(),
+            Some(crate::chat_sync::private_collection_id("person-b").as_str())
+        );
     }
 
     /// The setting is unread (blocking) for a database that never read it; a value read

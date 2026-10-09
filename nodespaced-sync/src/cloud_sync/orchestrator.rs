@@ -203,6 +203,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
 
         // --- Step 1 — token or wait ---
         if handles.current_token().await.is_none() {
+            // Signed out: nothing read under the old session stands.
+            super::chat_sync::begin_session(&handles.sync_state).await;
             let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
                 reason: crate::auth::ReauthReason::NeverAuthenticated,
             });
@@ -361,6 +363,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // The AI-chat gate of this database (ADR-085): off until the person turns chat
         // sync on, and read from the Sync-owned state, never from core. Every request the
         // push paths send and every change the pull paths apply passes it.
+        // Whatever an earlier connection (or an earlier identity on this database) read is
+        // forgotten: this connection's gates start unread and open only on its own read.
+        super::chat_sync::begin_session(&handles.sync_state).await;
         let chat_gate = ChatGate::new(
             handles.sync_state.lock().await.chat_sync_setting(),
             node_service.clone(),
@@ -1285,11 +1290,22 @@ impl PushSweepContext {
 
         // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
         // hold is skipped (same gate the migration push uses).
-        let all = self
+        let mut all = self
             .node_service
             .query_nodes(NodeFilter::default())
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
+        // A listing of every node leaves out a chat's messages, so they are read by
+        // type; the chat gate below decides which of them may go.
+        {
+            let listed: HashSet<String> = all.iter().map(|n| n.id.clone()).collect();
+            all.extend(
+                nodespace_sync::chat_sync::chat_family_nodes(&self.node_service)
+                    .await?
+                    .into_iter()
+                    .filter(|n| !listed.contains(&n.id)),
+            );
+        }
         // A member's local seeded person is never pushed (the member binds the
         // workspace person node instead), so it is not a candidate either.
         let seed = self
@@ -5403,6 +5419,16 @@ mod tests {
             body["p_collection_id"], PRIVATE_COLLECTION,
             "filed into the private collection"
         );
+        for part in [CHAT_MSG, CHAT_NOTE] {
+            let insert = requests
+                .iter()
+                .find(|(_, p, b)| {
+                    p.starts_with("/rest/v1/rpc/insert_node_with_member_of") && b.contains(part)
+                })
+                .unwrap_or_else(|| panic!("{part} under the chat is swept too: {requests:?}"));
+            let body: serde_json::Value = serde_json::from_str(&insert.2).unwrap();
+            assert_eq!(body["p_collection_id"], PRIVATE_COLLECTION, "{part}");
+        }
         for (_, p, b) in &requests {
             if p.starts_with("/rest/v1/rpc/insert_node_with_member_of")
                 && b.contains("ordinary note")

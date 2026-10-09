@@ -67,6 +67,9 @@ pub struct ChatSyncSnapshot {
 pub enum ChatSyncError {
     /// No live, confirmed session to act through.
     NotConnected,
+    /// The session did not answer in time; nothing was started that can still complete
+    /// (a command whose caller gave up is dropped, not run later).
+    TimedOut,
     /// Switching on needs the person to confirm the number of chats to upload; `count`
     /// is the number now.
     ConfirmationRequired { count: u64 },
@@ -133,17 +136,28 @@ impl ChatPolicyHub {
         self.slot.lock().ok().and_then(|s| s.clone())
     }
 
-    /// The current setting and what switching on would upload.
-    pub async fn get(&self) -> Result<ChatSyncSnapshot, ChatSyncError> {
+    /// Send one command and wait for its answer, all within [`COMMAND_TIMEOUT`]. A command
+    /// whose caller gave up is dropped by the task instead of being run late.
+    async fn ask<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<T, ChatSyncError> {
         let tx = self.sender().ok_or(ChatSyncError::NotConnected)?;
         let (reply, rx) = oneshot::channel();
-        tx.send(Command::Get { reply })
+        let exchange = async {
+            tx.send(make(reply))
+                .await
+                .map_err(|_| ChatSyncError::NotConnected)?;
+            rx.await.map_err(|_| ChatSyncError::NotConnected)
+        };
+        tokio::time::timeout(COMMAND_TIMEOUT, exchange)
             .await
-            .map_err(|_| ChatSyncError::NotConnected)?;
-        tokio::time::timeout(COMMAND_TIMEOUT, rx)
-            .await
-            .map_err(|_| ChatSyncError::NotConnected)?
-            .map_err(|_| ChatSyncError::NotConnected)
+            .map_err(|_| ChatSyncError::TimedOut)?
+    }
+
+    /// The current setting and what switching on would upload.
+    pub async fn get(&self) -> Result<ChatSyncSnapshot, ChatSyncError> {
+        self.ask(|reply| Command::Get { reply }).await
     }
 
     /// Switch the setting. Turning it on needs `confirmed_upload_count` to equal the
@@ -153,20 +167,20 @@ impl ChatPolicyHub {
         enabled: bool,
         confirmed_upload_count: u64,
     ) -> Result<ChatSyncSnapshot, ChatSyncError> {
-        let tx = self.sender().ok_or(ChatSyncError::NotConnected)?;
-        let (reply, rx) = oneshot::channel();
-        tx.send(Command::Set {
+        self.ask(|reply| Command::Set {
             enabled,
             confirmed_upload_count,
             reply,
         })
-        .await
-        .map_err(|_| ChatSyncError::NotConnected)?;
-        tokio::time::timeout(COMMAND_TIMEOUT, rx)
-            .await
-            .map_err(|_| ChatSyncError::NotConnected)?
-            .map_err(|_| ChatSyncError::NotConnected)?
+        .await?
     }
+}
+
+/// A session is about to build its gates: whatever an earlier session read, or an earlier
+/// identity on this database, is forgotten. Every gate starts unread (blocking) and the
+/// policy task's first successful read is what opens it.
+pub(super) async fn begin_session(sync_state: &Arc<Mutex<SyncStateManager>>) {
+    sync_state.lock().await.set_sync_ai_chats_unreadable();
 }
 
 /// Everything the policy task needs from the session.
@@ -199,7 +213,7 @@ impl ChatPolicyTask {
         self.token_rx.borrow().clone()
     }
 
-    fn client(&self) -> PreferenceClient {
+    fn client(&self) -> Result<PreferenceClient, PreferenceError> {
         PreferenceClient::new(
             &self.config.base_url,
             &self.config.anon_key,
@@ -227,12 +241,19 @@ impl ChatPolicyTask {
             self.sync_state.lock().await.set_sync_ai_chats_unreadable();
             return Read::Unreadable;
         };
-        match self.client().read(&jwt, &uid).await {
+        let read = match self.client() {
+            Ok(client) => client.read(&jwt, &uid).await,
+            Err(e) => Err(e),
+        };
+        match read {
             Ok(on) => {
                 let mut st = self.sync_state.lock().await;
+                let changed = st.sync_ai_chats() != Some(on);
                 st.set_sync_ai_chats(on);
-                if let Err(e) = st.save() {
-                    warn!(error = %e, "chat policy: saving the cached setting failed");
+                if changed {
+                    if let Err(e) = st.save() {
+                        warn!(error = %e, "chat policy: saving the cached setting failed");
+                    }
                 }
                 if on {
                     Read::On
@@ -254,6 +275,14 @@ impl ChatPolicyTask {
         if self.gate.private_collection().is_some() {
             return Ok(());
         }
+        // Nothing is written to the workspace before the person agreed to sync: the
+        // collection waits for the consent flag like every other push.
+        if !crate::sync_settings::get_sync_enabled(&self.local)
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         let Some(person) = self
             .sync_state
             .lock()
@@ -271,7 +300,10 @@ impl ChatPolicyTask {
             .flatten()
             .map(|n| n.content)
             .unwrap_or_default();
-        let id = ensure_private_collection(&self.writer(), &self.jwt(), &person, &owner)
+        let jwt = self.jwt();
+        let uid = jwt_subject(&jwt).context("the session token names no user")?;
+        let reader = self.client().map_err(|e| anyhow!("{e}"))?;
+        let id = ensure_private_collection(&self.writer(), &reader, &jwt, &uid, &person, &owner)
             .await
             .context("create the private collection")?;
         let mut st = self.sync_state.lock().await;
@@ -328,6 +360,25 @@ impl ChatPolicyTask {
         }
     }
 
+    /// Has the person not consented to sync yet?
+    async fn sync_enabled_missing(&self) -> bool {
+        !crate::sync_settings::get_sync_enabled(&self.local)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// A failed row write: the setting is as it was before the call (a switch-off had
+    /// blocked the gates for the write and is put back to on).
+    async fn restore_after_failed_write(&self, enabled: bool, e: PreferenceError) -> ChatSyncError {
+        if !enabled {
+            self.sync_state.lock().await.set_sync_ai_chats(true);
+        }
+        ChatSyncError::Cloud {
+            permission: matches!(&e, PreferenceError::Status { status, .. } if *status == 401 || *status == 403),
+            message: e.to_string(),
+        }
+    }
+
     /// Switch the setting (ADR-085 §4). The cloud row is written only after everything
     /// that can fail locally has passed and, for ON, the person confirmed the upload;
     /// when the write fails the setting stays as it was.
@@ -338,9 +389,13 @@ impl ChatPolicyTask {
     ) -> Result<ChatSyncSnapshot, ChatSyncError> {
         let jwt = self.jwt();
         let uid = jwt_subject(&jwt).ok_or(ChatSyncError::NotConnected)?;
+        let mut chats_to_lift = Vec::new();
         if enabled {
             if self.gate.allows_chats() {
                 return Ok(self.snapshot().await);
+            }
+            if self.sync_enabled_missing().await {
+                return Err(ChatSyncError::NotConnected);
             }
             record_local_chats(&self.local, &self.sync_state)
                 .await
@@ -363,23 +418,31 @@ impl ChatPolicyTask {
                     "this database has not bound a person to the workspace yet".to_string(),
                 ));
             }
-            lift_chats_to_root(&self.local, &chats)
-                .await
-                .map_err(|e| ChatSyncError::Local(format!("{e:#}")))?;
+            chats_to_lift = chats;
+        } else {
+            // Stop at once: the gates block while the row is being written, and go back
+            // to on if the write fails (the setting stays as it was).
+            self.sync_state.lock().await.set_sync_ai_chats_unreadable();
         }
-        self.client()
-            .write(&jwt, &uid, enabled)
-            .await
-            .map_err(|e| ChatSyncError::Cloud {
-                permission: matches!(&e, PreferenceError::Status { status, .. } if *status == 401 || *status == 403),
-                message: e.to_string(),
-            })?;
+        let client = match self.client() {
+            Ok(c) => c,
+            Err(e) => return Err(self.restore_after_failed_write(enabled, e).await),
+        };
+        if let Err(e) = client.write(&jwt, &uid, enabled).await {
+            return Err(self.restore_after_failed_write(enabled, e).await);
+        }
         {
             let mut st = self.sync_state.lock().await;
             st.set_sync_ai_chats(enabled);
             if let Err(e) = st.save() {
                 warn!(error = %e, "chat policy: saving the cached setting failed");
             }
+        }
+        // The row is written: file the chats at the root (only a root holds a member_of
+        // edge). A failure here leaves the chats where they are and is retried by the
+        // next switch-on; it does not undo the setting.
+        if let Err(e) = lift_chats_to_root(&self.local, &chats_to_lift).await {
+            warn!(error = %format!("{e:#}"), "chat policy: moving chats to the root failed");
         }
         Ok(self.snapshot().await)
     }
@@ -402,7 +465,9 @@ impl ChatPolicyTask {
             if state == SettingState::On && previous != SettingState::On {
                 switch_on_owed = true;
             }
-            previous = state;
+            if state != SettingState::Unknown {
+                previous = state;
+            }
             let mut retry = read == Read::Unreadable;
 
             // The private collection is created for every member at their first
@@ -459,10 +524,15 @@ impl ChatPolicyTask {
                 _ = self.cancel.cancelled() => return,
                 command = commands.recv() => match command {
                     Some(Command::Get { reply }) => {
-                        let _ = reply.send(self.snapshot().await);
+                        if !reply.is_closed() {
+                            let _ = reply.send(self.snapshot().await);
+                        }
                     }
                     Some(Command::Set { enabled, confirmed_upload_count, reply }) => {
-                        let _ = reply.send(self.set(enabled, confirmed_upload_count).await);
+                        // A caller that gave up is not answered late with a change.
+                        if !reply.is_closed() {
+                            let _ = reply.send(self.set(enabled, confirmed_upload_count).await);
+                        }
                     }
                     None => return,
                 },
@@ -658,6 +728,10 @@ mod tests {
     async fn fixture(script: Script) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let ns = store_with_a_chat(dir.path()).await;
+        // The person agreed to sync (the first-sync confirmation set the flag).
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
         let (base, seen) = scripted(script).await;
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.path().join("state.json")).unwrap(),
@@ -873,6 +947,117 @@ mod tests {
         );
         assert!(!f.task.gate.allows_chats());
         assert_ne!(f.task.sync_state.lock().await.sync_ai_chats(), Some(true));
+        assert!(
+            f.task.local.get_parent(CHAT).await.unwrap().is_some(),
+            "a refused write leaves the person's tree as it was"
+        );
+    }
+
+    /// Nothing is written to the workspace before the person agreed to sync: the private
+    /// collection waits for the consent flag.
+    #[tokio::test]
+    async fn the_private_collection_waits_for_the_consent_flag() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        crate::sync_settings::set_sync_enabled(&f.task.local, false)
+            .await
+            .unwrap();
+        f.task.ensure_collection().await.unwrap();
+        assert!(f.task.gate.private_collection().is_none());
+        assert!(
+            f.seen.lock().unwrap().is_empty(),
+            "no request before consent"
+        );
+        assert_eq!(
+            f.task.set(true, 1).await.unwrap_err(),
+            ChatSyncError::NotConnected,
+            "the setter does not run before consent either"
+        );
+        assert!(requests_to(&f.seen, "member_sync_preferences").is_empty());
+    }
+
+    /// A new connection forgets what an earlier one read: a stale ON (or an earlier
+    /// identity's) blocks chats until this connection's own read.
+    #[tokio::test]
+    async fn a_new_session_starts_with_the_gates_unread() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        assert!(f.task.gate.allows_chats());
+        begin_session(&f.task.sync_state).await;
+        assert!(!f.task.gate.allows_chats());
+        assert_eq!(f.task.gate.setting().state(), SettingState::Unknown);
+        // The orchestrator does it before it builds any gate, and when signed out.
+        let src = include_str!("orchestrator.rs");
+        let begin = src
+            .find("chat_sync::begin_session(&handles.sync_state)")
+            .unwrap();
+        let gate = src.find("let chat_gate = ChatGate::new(").unwrap();
+        assert!(
+            begin < gate,
+            "the reset comes before the connection's gates exist"
+        );
+        assert!(
+            src.matches("chat_sync::begin_session(").count() >= 2,
+            "also when signed out"
+        );
+    }
+
+    /// Turning off blocks the gates while the row is written, and a failed write puts the
+    /// setting back on.
+    #[tokio::test]
+    async fn turning_off_blocks_during_the_write_and_a_failed_write_puts_it_back() {
+        let gate_cell: Arc<StdMutex<Option<ChatGate>>> = Arc::new(StdMutex::new(None));
+        let during: Arc<StdMutex<Option<bool>>> = Arc::new(StdMutex::new(None));
+        let (cell, seen_during) = (gate_cell.clone(), during.clone());
+        let script: Script = Arc::new(move |method, path| {
+            if path.starts_with("/rest/v1/member_sync_preferences") && method == "POST" {
+                if let Some(g) = cell.lock().unwrap().as_ref() {
+                    *seen_during.lock().unwrap() = Some(g.allows_chats());
+                }
+                (500, "{}".to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let f = fixture(script).await;
+        *gate_cell.lock().unwrap() = Some(f.task.gate.clone());
+        f.task.sync_state.lock().await.set_sync_ai_chats(true);
+        assert!(f.task.set(false, 0).await.is_err());
+        assert_eq!(
+            *during.lock().unwrap(),
+            Some(false),
+            "blocked while the row was written"
+        );
+        assert!(f.task.gate.allows_chats(), "and back on after the refusal");
+    }
+
+    /// A setter whose caller gave up is dropped, not run later.
+    #[tokio::test]
+    async fn a_command_whose_caller_gave_up_is_not_run() {
+        let mut f = fixture(cloud_with_pref("[]")).await;
+        let hub = f.task.hub.clone();
+        f.task.hub = hub.clone();
+        let (reply, rx) = oneshot::channel();
+        drop(rx);
+        let cancel = f.task.cancel.clone();
+        let seen = f.seen.clone();
+        let handle = tokio::spawn(f.task.run());
+        registered(&hub).await;
+        let tx = hub.sender().unwrap();
+        tx.send(Command::Set {
+            enabled: true,
+            confirmed_upload_count: 1,
+            reply,
+        })
+        .await
+        .unwrap();
+        // A later command is answered, so the abandoned one has been passed over.
+        let snapshot = hub.get().await.unwrap();
+        assert_eq!(snapshot.value, SettingState::Off);
+        cancel.cancel();
+        let _ = handle.await;
+        assert!(requests_to(&seen, "member_sync_preferences")
+            .iter()
+            .all(|r| r.0 == "GET"));
     }
 
     /// Turning off writes the row; a failed write keeps it on and says so.

@@ -1717,6 +1717,7 @@ fn chat_sync_status(e: super::ChatSyncError) -> Status {
         E::NotConnected => Status::failed_precondition(
             "the AI chat setting is available while you are signed in to a workspace",
         ),
+        E::TimedOut => Status::unavailable("the session did not answer in time; try again"),
         E::ConfirmationRequired { count } => Status::failed_precondition(format!(
             "confirm the upload of {count} {} before turning on Sync AI chats",
             if count == 1 { "chat" } else { "chats" }
@@ -3368,6 +3369,10 @@ mod tests {
         assert_eq!(
             chat_sync_status(E::NotConnected).code(),
             tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            chat_sync_status(E::TimedOut).code(),
+            tonic::Code::Unavailable
         );
     }
 
