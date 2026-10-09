@@ -95,6 +95,22 @@ describe.skipIf(!onMac)('the LaunchAgent plist', () => {
     expect(read(out)).not.toMatch(/__[A-Z][A-Z0-9_]*__/);
   });
 
+  test('the tray is told the Sync app executable, which is the app crate bin name', () => {
+    const { r, out } = render(GOOD);
+    expect(r.status).toBe(0);
+    const bin = /^name = "([^"]+)"/m.exec(read(join(import.meta.dir, '../app/Cargo.toml')))?.[1];
+    expect(bin).toBe('nodespace-sync-app');
+    expect(value(out, 'EnvironmentVariables.NODESPACE_UI_BINARY')).toBe(`/Applications/NodeSpace.app/Contents/MacOS/${bin}`);
+  });
+
+  test('a plist whose UI binary is core\'s executable fails the check', () => {
+    const t = join(tmp(), 'template.plist');
+    plainFile(t, read(TEMPLATE).replace('MacOS/nodespace-sync-app', 'MacOS/nodespace-app'));
+    const { r } = render(GOOD, t);
+    expect(r.status).toBe(1);
+    expect(r.err).toContain('NODESPACE_UI_BINARY');
+  });
+
   test('the host defaults to sync.nodespace.ai in the rendered plist', () => {
     const { r, out } = render(GOOD);
     expect(r.status).toBe(0);

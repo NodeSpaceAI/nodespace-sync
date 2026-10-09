@@ -42,7 +42,7 @@ impl Home {
     fn new() -> Self {
         // A short prefix: a Unix socket path is limited to about 104 bytes.
         let dir = tempfile::Builder::new()
-            .prefix("ns609")
+            .prefix("nsreg")
             .tempdir()
             .expect("create daemon home");
         Self { dir }
@@ -292,6 +292,42 @@ fn a_startup_failure_exits_non_zero() {
     let status = daemon.wait_exit();
 
     assert!(!status.success(), "log: {}", daemon.log_text());
+}
+
+/// A stop signal during startup, before the server serves, is still a deliberate
+/// stop (status 0), not a death by signal that launchd would restart.
+#[test]
+fn a_signal_during_startup_is_a_clean_stop() {
+    let home = Home::new();
+    let mut daemon = home.spawn("early");
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    while !daemon.log_text().contains("starting") {
+        assert!(Instant::now() < deadline, "log: {}", daemon.log_text());
+        assert!(daemon.is_running(), "log: {}", daemon.log_text());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = daemon.terminate();
+    assert_eq!(status.code(), Some(0), "died by signal? {status}");
+}
+
+/// A failure after the lock (the socket path holds a regular file) is a crash: the
+/// daemon names the reason and exits non-zero, and never deletes the file.
+#[test]
+fn a_failure_after_the_lock_exits_non_zero_and_keeps_the_foreign_file() {
+    let home = Home::new();
+    let file = home.dir.path().join("not-a-socket.sock");
+    std::fs::write(&file, b"precious").unwrap();
+    let mut daemon = home.spawn_with("late", |c| c.env("NODESPACED_SOCKET", &file));
+
+    let status = daemon.wait_exit();
+
+    assert!(!status.success());
+    assert!(
+        daemon.log_text().contains("is not a Unix socket"),
+        "log: {}",
+        daemon.log_text()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"precious");
 }
 
 /// An argument the daemon does not know stops it before it starts anything.

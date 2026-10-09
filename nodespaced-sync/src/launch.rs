@@ -42,7 +42,7 @@ pub const SOCKET_ENV_VAR: &str = nodespace_proto::socket::SOCKET_ENV_VAR;
 /// Exit status for an argument the daemon does not recognise (the usage-error
 /// status, the same one core's daemon uses).
 #[cfg(not(debug_assertions))]
-pub const UNRECOGNIZED_ARG_EXIT_CODE: i32 = 2;
+pub const USAGE_EXIT_CODE: i32 = 2;
 
 /// The first argument after argv[0] that a release daemon does not accept.
 /// Everything in core's `LAUNCHER_ARGS` is accepted; `--edition` and `--version`
@@ -71,8 +71,8 @@ pub fn socket_override_from_env(raw: Option<String>) -> Result<Option<PathBuf>> 
     let Some(raw) = raw.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    if raw.contains('\0') {
-        bail!("{SOCKET_ENV_VAR} contains a NUL byte");
+    if raw.contains('\0') || raw.contains('\u{FFFD}') {
+        bail!("{SOCKET_ENV_VAR} is not a valid UTF-8 path without NUL bytes");
     }
     let path = PathBuf::from(&raw);
     if !path.is_absolute() {
@@ -160,7 +160,15 @@ mod tests {
             socket_override_from_env(Some("/tmp/ns/a.sock".into())).unwrap(),
             Some(PathBuf::from("/tmp/ns/a.sock"))
         );
-        for bad in ["a.sock", "./a.sock", "../a.sock", "~/a.sock", "/", "/a\0b"] {
+        for bad in [
+            "a.sock",
+            "./a.sock",
+            "../a.sock",
+            "~/a.sock",
+            "/",
+            "/a\0b",
+            "/a\u{FFFD}.sock",
+        ] {
             assert!(
                 socket_override_from_env(Some(bad.into())).is_err(),
                 "{bad:?} must be refused"

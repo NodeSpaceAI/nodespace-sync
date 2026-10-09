@@ -32,6 +32,11 @@
         <string>__NODESPACED_SYNC_ANON_KEY__</string>
         <key>NODESPACED_SYNC_HOST</key>
         <string>__NODESPACED_SYNC_HOST__</string>
+        <!-- The tray's "Open NodeSpace" and Quit find the UI by this path. Core's built-in
+             fallback names core's executable (nodespace-app), not the Sync bundle's
+             (nodespace-sync-app), so the registration states it. -->
+        <key>NODESPACE_UI_BINARY</key>
+        <string>/Applications/NodeSpace.app/Contents/MacOS/nodespace-sync-app</string>
     </dict>
 
     <!-- Restart only after a crash (a nonzero exit), never after a deliberate stop such as the

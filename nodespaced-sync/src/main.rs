@@ -199,7 +199,8 @@ impl Args {
     /// `NODESPACED_SOCKET` override, and the launcher arguments. No other flag is
     /// parsed and no other variable is read, so a launcher cannot change where the
     /// daemon puts its database, who it signs in as, or which workspace a database
-    /// starts in. `argv` is the full command line; `get` reads the environment
+    /// starts in. (This describes the `Args` surface; core's own libraries still read
+    /// `NODESPACE_HOME`, `NODESPACED_MODEL_PATH` and the like.) `argv` is the full command line; `get` reads the environment
     /// (both injected so a test can prove which names are, and are not, consulted).
     #[cfg(any(test, not(debug_assertions)))] // debug builds parse flags instead
     fn from_launch(argv: &[String], get: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
@@ -241,11 +242,13 @@ impl Args {
             let argv: Vec<String> = std::env::args_os()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
-            match Self::from_launch(&argv, &|k| std::env::var(k).ok()) {
+            match Self::from_launch(&argv, &|k| {
+                std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
+            }) {
                 Ok(args) => args,
                 Err(e) => {
                     eprintln!("nodespaced: {e:#}");
-                    std::process::exit(launch::UNRECOGNIZED_ARG_EXIT_CODE);
+                    std::process::exit(launch::USAGE_EXIT_CODE);
                 }
             }
         }
@@ -720,6 +723,12 @@ async fn run(
     socket_path: PathBuf,
     controller: Option<tray::TrayController>,
 ) -> Result<()> {
+    // Signal handlers and the tray's Quit are listened for from the very start, not
+    // from the moment the server begins to serve: a SIGTERM during startup (the
+    // app sends one when it quits) must be a deliberate stop with status 0, not a
+    // death by signal that `KeepAlive{SuccessfulExit=false}` would restart, and a
+    // Quit pressed during startup must not be lost.
+    let stop = spawn_stop_listener(controller.clone())?;
     let db_path = resolve_db_path(&args)?;
     if let Some(parent) = db_path.parent() {
         create_dir_owner_only(parent)
@@ -779,6 +788,12 @@ async fn run(
     let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
         .await
         .context("build shared services")?;
+    // A launched agent session is told where this daemon serves, so the `nodespace`
+    // commands run inside it reach this daemon.
+    shared
+        .context
+        .pty_manager
+        .set_daemon_socket(socket_path.clone());
     let manager = Arc::new(
         DatabaseManager::load(resolve_registry_path(&args)?, shared.context.clone())
             .await
@@ -1125,16 +1140,8 @@ async fn run(
 
     // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------
     let shutdown_cancel = cancel.clone();
-    let tray_quit = controller.clone();
     let shutdown = async move {
-        match tray_quit {
-            // The tray's Quit is a deliberate stop, like a signal.
-            Some(tray) => tokio::select! {
-                () = shutdown_signal() => {}
-                () = tray.shutdown() => info!("tray Quit received"),
-            },
-            None => shutdown_signal().await,
-        }
+        stop.cancelled().await;
         shutdown_cancel.cancel();
     };
     // All base (community) services come from `build_base_router`; the Sync
@@ -1237,21 +1244,30 @@ async fn release_shared_gpu(
     info!("GPU context released");
 }
 
-#[cfg(unix)]
-async fn shutdown_signal() {
+/// Starts listening for a deliberate stop (SIGTERM, SIGINT, or the tray's Quit) and
+/// returns a token that is cancelled when one arrives. The handlers are installed
+/// before this returns, so nothing that follows can miss a signal.
+fn spawn_stop_listener(controller: Option<tray::TrayController>) -> Result<CancellationToken> {
     use tokio::signal::unix::{signal, SignalKind};
-    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM");
-    let mut intr = signal(SignalKind::interrupt()).expect("install SIGINT");
-    tokio::select! {
-        _ = term.recv() => info!("SIGTERM received"),
-        _ = intr.recv() => info!("SIGINT received"),
-    }
-}
-
-#[cfg(not(unix))]
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    info!("Ctrl-C received");
+    let mut term = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+    let mut intr = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+    let stop = CancellationToken::new();
+    let token = stop.clone();
+    tokio::spawn(async move {
+        let quit = async {
+            match &controller {
+                Some(c) => c.shutdown().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => info!("SIGTERM received"),
+            _ = intr.recv() => info!("SIGINT received"),
+            () = quit => info!("tray Quit received"),
+        }
+        token.cancel();
+    });
+    Ok(stop)
 }
 
 #[cfg(test)]
