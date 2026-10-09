@@ -838,9 +838,39 @@ impl OrchestratorHandles {
         if let Some(rt) = refresh {
             let store = self.secrets.store_for(&self.schema);
             if let Err(e) = crate::auth::session::save(&*store, user_id, &rt) {
-                tracing::debug!(error = %e, "persist session: skipped");
+                report_session_save_failure(&SESSION_SAVE_WARNED, &e);
             }
         }
+    }
+}
+
+/// Set once the first failed keychain save of this process has been reported at
+/// warning level.
+static SESSION_SAVE_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What a failed keychain save means for the person, with the cause chain.
+fn session_save_failure_message(error: &anyhow::Error) -> String {
+    format!(
+        "the sign-in could not be saved to the OS keychain ({error:#}); sync keeps working for this run, \
+         but you will need to sign in again after the daemon restarts. This is expected when the \
+         daemon runs without access to the login keychain (for example in an SSH session)"
+    )
+}
+
+/// Report a failed keychain save: a warning the first time in this process (`warned`
+/// is the process-wide flag), a debug line afterwards, because every token refresh
+/// would otherwise repeat it. Returns whether it warned.
+fn report_session_save_failure(
+    warned: &std::sync::atomic::AtomicBool,
+    error: &anyhow::Error,
+) -> bool {
+    if warned.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tracing::debug!(error = %format!("{error:#}"), "persist session: still not saved to the keychain");
+        false
+    } else {
+        tracing::warn!("persist session: {}", session_save_failure_message(error));
+        true
     }
 }
 
@@ -1835,5 +1865,35 @@ mod tests {
         assert_eq!(path_a, root_a.join("conflict-journal-alice.jsonl"));
         assert_eq!(path_b, root_b.join("conflict-journal-alice.jsonl"));
         assert_ne!(path_a, path_b);
+    }
+
+    #[test]
+    fn a_failed_keychain_save_warns_once_per_process_then_stays_quiet() {
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        let error = anyhow::anyhow!("no keychain").context("write keychain secret");
+        assert!(
+            report_session_save_failure(&warned, &error),
+            "first failure warns"
+        );
+        assert!(
+            !report_session_save_failure(&warned, &error),
+            "later failures are debug"
+        );
+        assert!(!report_session_save_failure(&warned, &error));
+    }
+
+    #[test]
+    fn the_keychain_warning_names_the_cause_and_the_consequence() {
+        let error = anyhow::anyhow!("no keychain").context("write keychain secret");
+        let message = session_save_failure_message(&error);
+        assert!(
+            message.contains("write keychain secret: no keychain"),
+            "{message}"
+        );
+        assert!(
+            message.contains("sign in again after the daemon restarts"),
+            "{message}"
+        );
+        assert!(message.contains("SSH"), "{message}");
     }
 }
