@@ -92,6 +92,14 @@ pub async fn push_node(
     node: &Node,
     collection: &str,
 ) -> Result<NodePushOutcome> {
+    // A person node is never inserted through the node RPC: the cloud refuses every
+    // one of them there (people arrive only through the sign-in bind and add_person).
+    // When the cloud already holds this id (the bind created the owner's person with
+    // the local id), it is present and the caller reconciles it, silently.
+    if node.node_type == "person" && matches!(writer.probe_node(jwt, &node.id).await, Ok(Some(_))) {
+        debug!(node_id = %node.id, "migration: person already present in the workspace — cloud row untouched");
+        return Ok(NodePushOutcome::AlreadyPresent);
+    }
     match writer
         .insert_node_with_member_of(jwt, &node_row(node), collection, node.version)
         .await
