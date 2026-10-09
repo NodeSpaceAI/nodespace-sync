@@ -131,7 +131,7 @@ export const COMMANDS: Record<string, Command> = {
   list_people: {
     args: {},
     run: async (ctx) =>
-      (await people<any>(ctx, 'ListPeople')).people.map((p: any) => ({ email: p.email, role: p.role, status: p.status, claimed: Boolean(p.claimed) }))
+      (await people<any>(ctx, 'ListPeople')).people.map((p: any) => ({ email: p.email, role: p.role, status: p.status, claimed: Boolean(p.claimed), person_node_id: String(p.personNodeId ?? '') }))
   },
   list_tenant_members: {
     args: {},

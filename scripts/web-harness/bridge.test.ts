@@ -160,12 +160,12 @@ describe('the commands', () => {
     expect((await invoke('add_person', { email: 'a@b.test', role: 'member' })).body).toBe('The request was refused (PermissionDenied).');
   });
   test('people commands map the fields as the plugin does', async () => {
-    daemon.unary.ListPeople = () => ({ people: [{ email: 'a@b.test', role: 'member', status: 'active', claimed: false }] });
+    daemon.unary.ListPeople = () => ({ people: [{ email: 'a@b.test', role: 'member', status: 'active', claimed: false, personNodeId: 'n7' }] });
     daemon.unary.ListTenantMembers = () => ({ members: [{ personId: 'p1', email: 'a@b.test', role: 'owner', status: 'active' }] });
     daemon.unary.AddPerson = (r: any) => ({ outcome: 'added', email: r.email, role: r.role, personNodeId: 'n1' });
     daemon.unary.RemovePerson = (r: any) => ({ outcome: 'removed', email: r.email, personNodeId: 'n1' });
     daemon.unary.SetPersonRole = () => ({});
-    expect((await invoke('list_people')).body).toEqual([{ email: 'a@b.test', role: 'member', status: 'active', claimed: false }]);
+    expect((await invoke('list_people')).body).toEqual([{ email: 'a@b.test', role: 'member', status: 'active', claimed: false, person_node_id: 'n7' }]);
     expect((await invoke('list_tenant_members')).body).toEqual([{ person_id: 'p1', email: 'a@b.test', role: 'owner', status: 'active' }]);
     expect((await invoke('add_person', { email: 'n@b.test', role: 'member' })).body).toEqual({ outcome: 'added', email: 'n@b.test', role: 'member', person_node_id: 'n1' });
     expect((await invoke('remove_person', { email: 'n@b.test' })).body).toEqual({ outcome: 'removed', email: 'n@b.test', person_node_id: 'n1' });
