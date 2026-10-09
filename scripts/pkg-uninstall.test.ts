@@ -43,6 +43,7 @@ interface Opts {
   forget?: 'fail' | 'noop'; // pkgutil --forget exits 1 / exits 0 but leaves the receipt
   noSystemDaemon?: boolean;
   noSystemPlist?: boolean;
+  keychain?: 'stuck' | 'dumpfails'; // delete fails and the item stays / the listing fails
   noUserPieces?: boolean; // no per-user daemon binary or registration
 }
 
@@ -61,7 +62,8 @@ function setup(o: Opts = {}) {
   }
   if (!o.noSystemDaemon) fakeMachO(join(root, 'usr/local/bin/nodespaced'));
   fakeMachO(join(root, 'usr/local/bin/nodespace'));
-  if (!o.noSystemPlist) plainFile(join(root, 'Library/LaunchAgents/app.nodespace.daemon.plist'), '<plist/>');
+  if (!o.noSystemPlist) plainFile(join(root, 'Library/LaunchAgents/app.nodespace.daemon.plist'),
+    '<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/nodespaced</string></array></dict></plist>');
   const homes = [me, ...(o.otherUser ? [other] : [])];
   for (const h of homes) {
     if (!o.noUserPieces) plainFile(join(h, 'Library/LaunchAgents/app.nodespace.daemon.plist'),
@@ -84,8 +86,11 @@ function setup(o: Opts = {}) {
     sudo: `echo "sudo $*" >> "${log}"; shift; shift; shift; exec "$@"`, // sudo -u <user> -H <cmd...>
     security: `echo "security $*" >> "${log}"
 case "$1" in
-  dump-keychain) cat "${kc}";;
-  delete-generic-password) svc="$3"; f="${root}/deleted.$svc"; n=0; [ -f "$f" ] && n=$(cat "$f")
+  dump-keychain) ${o.keychain === 'dumpfails' ? 'exit 1' : `cat "${kc}"`};;
+  find-generic-password) svc="$3"; f="${root}/deleted.$svc"; n=0; [ -f "$f" ] && n=$(cat "$f")
+    case "$svc" in nodespace.tenant_acme) max=2;; *) max=1;; esac
+    if [ "$n" -ge "$max" ]; then exit 44; fi; exit 0;;
+  delete-generic-password) ${o.keychain === 'stuck' ? 'exit 1' : ':'}; svc="$3"; f="${root}/deleted.$svc"; n=0; [ -f "$f" ] && n=$(cat "$f")
     case "$svc" in nodespace.tenant_acme) max=2;; *) max=1;; esac   # acme has two accounts, beta one
     if [ "$n" -ge "$max" ]; then exit 44; fi; echo $((n+1)) > "$f"; exit 0;;
 esac`,
@@ -222,7 +227,7 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
       stat: 'echo me',
       launchctl: 'if [ "$1" = asuser ]; then shift 2; exec "$@"; fi; exit 0',
       sudo: 'shift; shift; shift; exec "$@"',
-      security: 'exit 1',
+      security: 'case "$1" in dump-keychain) exit 0;; *) exit 44;; esac',
       pkgutil: 'exit 1',
     });
     const r = runFile(inApp, { NS_TEST_ROOT: t.root, NS_TEST_BIN: bin, NS_TEST_USERS: t.me, HOME: t.me });
@@ -236,6 +241,7 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
 
   /** Makes `dir` unwritable so that removing anything inside it fails; returns the undo. */
   function lock(dir: string): () => void {
+    if (process.getuid?.() === 0) throw new Error('the failure tests need a non-root test run (root ignores directory permissions)');
     chmodSync(dir, 0o555);
     return () => chmodSync(dir, 0o755);
   }
@@ -354,5 +360,49 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(r.status).toBe(0);
     expect(r.err).not.toContain('could not');
     expect(r.err).not.toContain('NOT completely removed');
+  });
+
+  test('a stale Sync receipt over core\'s app only forgets the receipt: core\'s daemon, registration and runtime files stay', () => {
+    const t = setup({ root: true, app: 'community', receipt: true });
+    const r = t.run();
+    expect(r.status).toBe(0);
+    expect(t.log()).toContain('pkgutil --forget com.nodespace.sync.pkg');
+    expect(existsSync(t.app)).toBe(true);
+    expect(existsSync(join(t.root, 'usr/local/bin/nodespaced'))).toBe(true);
+    expect(existsSync(join(t.root, 'Library/LaunchAgents/app.nodespace.daemon.plist'))).toBe(true);
+    expect(existsSync(join(t.me, '.nodespace/bin/nodespaced'))).toBe(true);
+    expect(existsSync(join(t.me, 'Library/LaunchAgents/app.nodespace.daemon.plist'))).toBe(true);
+    expect(existsSync(join(t.me, '.nodespace/daemon.sock'))).toBe(true);
+    expect(t.log().some((c) => c.includes('bootout'))).toBe(false);
+  });
+
+  test('core\'s app with leftover daemon pieces and no receipt is exit 3 and untouched (also non-root)', () => {
+    for (const root of [true, false]) {
+      const t = setup({ root, app: 'community', receipt: false });
+      expect(t.run().status).toBe(3);
+      expect(existsSync(join(t.root, 'usr/local/bin/nodespaced'))).toBe(true);
+      expect(existsSync(join(t.me, '.nodespace/bin/nodespaced'))).toBe(true);
+      expect(t.log().some((c) => c.startsWith('security delete'))).toBe(false); // keychain untouched too
+    }
+  });
+
+  test('a keychain item that cannot be deleted exits 1 and names the service', () => {
+    const r = setup({ root: true, keychain: 'stuck' }).run();
+    expect(r.status).toBe(1);
+    expect(r.err).toContain('could not clear the saved sign-ins of nodespace.tenant_acme from the keychain');
+  });
+
+  test('a keychain listing that fails exits 1 and names the step', () => {
+    const r = setup({ root: true, keychain: 'dumpfails' }).run();
+    expect(r.status).toBe(1);
+    expect(r.err).toContain('could not list the saved sign-ins in the keychain');
+  });
+
+  test('a registration that runs a program elsewhere (not Sync\'s daemon path) is not removed, as a user or system one', () => {
+    const t = setup({ root: true });
+    const other = '<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/opt/other/nodespaced</string></array></dict></plist>';
+    plainFile(join(t.root, 'Library/LaunchAgents/app.nodespace.daemon.plist'), other);
+    t.run();
+    expect(existsSync(join(t.root, 'Library/LaunchAgents/app.nodespace.daemon.plist'))).toBe(true);
   });
 });
