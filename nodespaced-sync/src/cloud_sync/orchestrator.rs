@@ -491,6 +491,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Held while a catch-up cycle or the timed collection reconcile runs, so the
         // three never overlap on the shared sync state.
         let catch_up_lock = Arc::new(Mutex::new(()));
+        // One built-in gate for the live push and the sweep, so what one learns the other knows.
+        let built_in_gate = nodespace_sync::built_in_policy::BuiltInGate::new(node_service.clone());
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
             realtime,
             postgrest,
@@ -515,7 +517,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             conflicts: Some(conflicts.clone()),
             rls_rejection: Some(rls_rejection.clone()),
             chat_gate: chat_gate.clone(),
-            built_in_gate: nodespace_sync::built_in_policy::BuiltInGate::new(node_service.clone()),
+            built_in_gate: built_in_gate.clone(),
         });
 
         // Tracks whether the background startup catch-up (below) has finished. The
@@ -844,7 +846,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 ),
                 echo.clone(),
             )
-            .with_chat_gate(chat_gate.clone());
+            .with_chat_gate(chat_gate.clone())
+            .with_built_in_gate(built_in_gate.clone());
             let sweep_ctx = PushSweepContext {
                 writer,
                 node_service: node_service.clone(),

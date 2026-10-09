@@ -124,6 +124,12 @@ impl MigrationEvent {
                 r.chats_kept_on_device
             ));
         }
+        if r.built_in_kept_on_device > 0 {
+            tail.push_str(&format!(
+                "; {} built-in items kept on this device",
+                r.built_in_kept_on_device
+            ));
+        }
         Self {
             phase: MigrationPhase::Done,
             processed: r.verify.cloud_present as i64,
@@ -172,6 +178,10 @@ pub struct MigrationReport {
     /// off. Not counted in `local_total` or the verification; reported as kept on
     /// this device.
     pub chats_kept_on_device: usize,
+    /// Core's built-in items (and anything filed under one), and nodes the local store
+    /// could not classify, left out of the migration: they never reach the cloud. Not
+    /// counted in `local_total` or the verification.
+    pub built_in_kept_on_device: usize,
     pub verify: VerifyReport,
 }
 
@@ -245,6 +255,7 @@ impl MigrationPlan {
         // (ADR-085 §3): they are left out of the node count and the verification,
         // and reported as kept here, so a database with chats still completes.
         let mut chats_kept_on_device = 0usize;
+        let mut built_in_kept_on_device = 0usize;
         let mut nodes: Vec<_> = Vec::new();
         let mut not_migratable = 0usize;
         for n in all {
@@ -254,6 +265,8 @@ impl MigrationPlan {
                 not_migratable += 1;
             } else if !writer.chat_gate().permits_node(&n).await {
                 chats_kept_on_device += 1;
+            } else if writer.built_in_gate().withholds_node(&n.id).await {
+                built_in_kept_on_device += 1;
             } else {
                 nodes.push(n);
             }
@@ -264,6 +277,12 @@ impl MigrationPlan {
             info!(
                 chats_kept_on_device,
                 "migration: AI chats (and anything under one) stay on this device"
+            );
+        }
+        if built_in_kept_on_device > 0 {
+            info!(
+                built_in_kept_on_device,
+                "migration: core's built-in items stay on this device"
             );
         }
         if non_migratable_skipped > 0 {
@@ -380,6 +399,7 @@ impl MigrationPlan {
             classification_refused,
             edges_pushed,
             chats_kept_on_device,
+            built_in_kept_on_device,
             verify,
         };
         if !report.ok() {
@@ -418,6 +438,7 @@ mod tests {
             classification_refused: Vec::new(),
             edges_pushed: 0,
             chats_kept_on_device: 0,
+            built_in_kept_on_device: 0,
             verify: verify_counts(local_total, cloud_present),
         }
     }
@@ -1028,6 +1049,51 @@ mod tests {
             report.ok(),
             "the migration is clean without the chat: {report:?}"
         );
+    }
+
+    /// Core's built-in items (and the text filed under them) never reach the cloud in the
+    /// one-time migration push; the person's own nodes do, and the run is clean.
+    #[tokio::test]
+    async fn the_migration_leaves_core_built_in_items_on_the_device() {
+        use crate::built_in_policy::test_support::{put, seed};
+        use crate::built_in_policy::BuiltInGate;
+        let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
+        let ns = std::sync::Arc::new(h.ns.clone());
+        let root = put(&h.ns, "text", "seeded skill", None, seed()).await;
+        let under = put(
+            &h.ns,
+            "text",
+            "guidance",
+            Some(&root),
+            serde_json::json!({}),
+        )
+        .await;
+        let own = put(&h.ns, "text", "mine", None, serde_json::json!({})).await;
+        let writer = h
+            .writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::new(ns.clone()));
+        let (tx, _rx) = mpsc::channel(64);
+        let report = MigrationPlan::new(
+            MigrationConfig {
+                exclude_node: None,
+                collection: LANDING.into(),
+            },
+            tx,
+        )
+        .run(&h.ns, &writer, "jwt", &CancellationToken::new())
+        .await
+        .expect("a database with built-in items migrates");
+
+        let mock = h.mock.lock().unwrap();
+        assert!(mock.landed.contains(&own), "the person's own node lands");
+        for id in [&root, &under] {
+            assert!(!mock.landed.contains(id), "{id} is built in");
+            assert!(!mock.rpc_log.iter().any(|(i, _)| i == id));
+            assert!(!mock.edge_log.iter().any(|(a, b)| a == id || b == id));
+        }
+        assert!(report.built_in_kept_on_device >= 2, "{report:?}");
+        assert!(report.ok(), "{report:?}");
     }
 
     /// The setting on lets the same chat through to the cloud: the setting is the only
