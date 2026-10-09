@@ -990,6 +990,12 @@ async fn run(
     // open and work as local, sign-in is refused with this message, and the status
     // stream shows it. (The docs do not say what the daemon does here; this is the
     // chosen behavior.)
+    // DEV/TEST token guard: a debug daemon must never carry the injected access token
+    // toward the production project or host. Refuse to start rather than carry on.
+    #[cfg(debug_assertions)]
+    if let Some(reason) = sync_config.dev_token_refusal() {
+        anyhow::bail!(reason);
+    }
     let sync_unavailable = sync_config.unavailable_reason();
     if let Some(reason) = &sync_unavailable {
         warn!(%reason, "cloud sync is unavailable; databases keep working as local");

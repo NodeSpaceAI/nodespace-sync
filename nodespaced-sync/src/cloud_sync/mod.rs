@@ -67,7 +67,7 @@ const SYNC_TABLES: &[&str] = &["nodes", "relationships"];
 /// Per-daemon Sync config. Captured at startup from the launchd plist environment
 /// (`NODESPACED_SYNC_SUPABASE_URL`, `NODESPACED_SYNC_ANON_KEY`,
 /// `NODESPACED_SYNC_HOST`); the daemon parses no configuration flags.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SyncConfig {
     /// Supabase project URL, e.g. `https://abc.supabase.co`.
     pub base_url: String,
@@ -95,7 +95,36 @@ pub struct SyncConfig {
     pub access_token: String,
 }
 
+// Hand-written so the injected access token can never reach a log line through `{:?}`.
+impl std::fmt::Debug for SyncConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("SyncConfig");
+        d.field("base_url", &self.base_url)
+            .field("anon_key", &self.anon_key)
+            .field("schema", &self.schema)
+            .field("collection", &self.collection)
+            .field("user_id", &self.user_id)
+            .field("worker_host", &self.worker_host);
+        #[cfg(debug_assertions)]
+        d.field("access_token", &"<redacted>");
+        d.finish()
+    }
+}
+
 impl SyncConfig {
+    /// DEV/TEST ONLY. Why the injected access token (`NODESPACED_SYNC_ACCESS_TOKEN`) must
+    /// not be used with this configuration, or `None` when it may be. `None` as well when
+    /// no token is set: the check guards the token, not the configuration.
+    #[cfg(debug_assertions)]
+    pub fn dev_token_refusal(&self) -> Option<String> {
+        if self.access_token.is_empty() {
+            return None;
+        }
+        refuse_production_target(&self.base_url, &self.worker_host)
+            .err()
+            .map(|e| e.to_string())
+    }
+
     /// The Worker's base URL derived from [`Self::worker_host`]: `https://<host>`.
     /// The host must be a bare `host` or `host:port` (no scheme, userinfo, path,
     /// query or fragment) so a malformed plist value cannot redirect the sign-in
@@ -178,6 +207,43 @@ pub fn check_supabase_url_scheme(url: &str, allow_http: bool) -> anyhow::Result<
         return Ok(());
     }
     anyhow::bail!("supabase_url must use https:// (got {url:?})")
+}
+
+/// The production Supabase project ref. The dev/test access token must never reach it.
+#[cfg(debug_assertions)]
+const PRODUCTION_SUPABASE_REF: &str = "vorydxpabgkmikbhwdse";
+/// The production Worker host. The dev/test access token must never be used with it.
+#[cfg(debug_assertions)]
+const PRODUCTION_WORKER_HOST: &str = "sync.nodespace.ai";
+
+/// DEV/TEST ONLY. Refuses a Supabase URL that names the production project ref, or a
+/// Worker host that is the production host (or a subdomain of it), for the injected
+/// access token. Matching is deliberately broad and case-insensitive: the ref anywhere
+/// in the URL (any subdomain, userinfo, path or port form), the host after stripping a
+/// scheme, userinfo, port, path and a trailing dot. A custom domain in front of the
+/// production project cannot be recognised from the URL alone; the rig scripts require
+/// an explicit non-production ref for that reason.
+#[cfg(debug_assertions)]
+pub fn refuse_production_target(supabase_url: &str, worker_host: &str) -> anyhow::Result<()> {
+    if supabase_url
+        .to_ascii_lowercase()
+        .contains(PRODUCTION_SUPABASE_REF)
+    {
+        anyhow::bail!(
+            "NODESPACED_SYNC_ACCESS_TOKEN is refused: NODESPACED_SYNC_SUPABASE_URL names the production project"
+        );
+    }
+    let host = worker_host.trim().to_ascii_lowercase();
+    let host = host.split("://").last().unwrap_or("");
+    let host = host.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+    if host == PRODUCTION_WORKER_HOST || host.ends_with(&format!(".{PRODUCTION_WORKER_HOST}")) {
+        anyhow::bail!(
+            "NODESPACED_SYNC_ACCESS_TOKEN is refused: NODESPACED_SYNC_HOST is the production host"
+        );
+    }
+    Ok(())
 }
 
 /// gRPC service state.
@@ -1371,6 +1437,76 @@ mod tests {
             #[cfg(debug_assertions)]
             access_token: String::new(),
         }
+    }
+
+    fn with_token(url: &str, host: &str) -> SyncConfig {
+        let mut c = cfg_with(url, "k", host);
+        c.access_token = "eyJ.secret.token".into();
+        c
+    }
+
+    #[test]
+    fn the_dev_token_is_refused_for_the_production_project_in_every_url_form() {
+        for url in [
+            "https://vorydxpabgkmikbhwdse.supabase.co",
+            "https://VORYDXPABGKMIKBHWDSE.supabase.co/",
+            "https://db.vorydxpabgkmikbhwdse.supabase.co:443",
+            "https://user@vorydxpabgkmikbhwdse.supabase.co",
+            "http://vorydxpabgkmikbhwdse.supabase.co",
+        ] {
+            let c = with_token(url, "");
+            assert!(c.dev_token_refusal().is_some(), "{url} must be refused");
+        }
+    }
+
+    #[test]
+    fn the_dev_token_is_refused_for_the_production_host_in_every_form() {
+        for host in [
+            "sync.nodespace.ai",
+            "SYNC.NodeSpace.ai",
+            "sync.nodespace.ai.",
+            "sync.nodespace.ai:443",
+            "https://sync.nodespace.ai",
+            "https://sync.nodespace.ai/path",
+            "u@sync.nodespace.ai",
+            "x.sync.nodespace.ai",
+        ] {
+            let c = with_token("https://abcdef.supabase.co", host);
+            assert!(c.dev_token_refusal().is_some(), "{host} must be refused");
+        }
+    }
+
+    #[test]
+    fn the_dev_token_is_allowed_for_a_non_production_target_or_when_unset() {
+        for (url, host) in [
+            ("https://abcdef.supabase.co", ""),
+            ("https://abcdef.supabase.co", "sync.example.com"),
+            ("http://127.0.0.1:54321", "http://127.0.0.1:8787"),
+            (
+                "https://abcdef.supabase.co",
+                "notsync.nodespace.ai.evil.example",
+            ),
+            ("https://abcdef.supabase.co", "mysync.nodespace.ai"),
+        ] {
+            assert!(
+                with_token(url, host).dev_token_refusal().is_none(),
+                "{url} {host}"
+            );
+        }
+        // No token set: nothing to refuse, even for the production target.
+        let c = cfg_with(
+            "https://vorydxpabgkmikbhwdse.supabase.co",
+            "k",
+            "sync.nodespace.ai",
+        );
+        assert!(c.dev_token_refusal().is_none());
+    }
+
+    #[test]
+    fn the_debug_output_of_the_config_never_shows_the_token() {
+        let c = with_token("https://abcdef.supabase.co", "");
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("eyJ.secret.token"), "{shown}");
     }
 
     #[test]

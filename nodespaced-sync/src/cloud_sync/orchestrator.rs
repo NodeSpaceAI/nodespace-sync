@@ -2416,6 +2416,10 @@ pub struct AutoSignin {
 #[cfg(debug_assertions)]
 impl AutoSignin {
     pub async fn run(self) -> anyhow::Result<()> {
+        // Defense in depth: `main` already refuses to start with this combination.
+        if let Some(reason) = self.config.dev_token_refusal() {
+            anyhow::bail!(reason);
+        }
         let _ = self.status_tx.send(SyncStatusEvent {
             state: PbState::Authenticating as i32,
             detail: "auto-signin: injected access token".into(),

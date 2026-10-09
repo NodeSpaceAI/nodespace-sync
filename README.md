@@ -42,6 +42,17 @@ skill installer come from the release named by `CORE_RELEASE` while the pin is n
 `app/tauri.overlay.json`): `bun run gen:tauri-conf` after a core bump. The nightly canary
 (`bun run canary`, see `CLAUDE.md`) runs these checks against the next core revision.
 
+## Dev/test session shortcut
+
+`NODESPACED_SYNC_ACCESS_TOKEN` starts a debug daemon's session from a pre-acquired access token
+(with `--auto-signin`), for the headless rig scripts that cannot open a browser. It is compiled
+only into debug builds: a release daemon has no such variable, flag or field. Even in a debug build
+the daemon refuses to start while the variable is set and `NODESPACED_SYNC_SUPABASE_URL` names the
+production project ref or `NODESPACED_SYNC_HOST` is `sync.nodespace.ai`. The rig scripts that mint
+and inject the token (`scripts/two-daemon-smoke.sh`, `two-window-demo.sh`, `structural-sync-check.sh`,
+`conflict-*-check.sh`) take a non-production project from `NS_SUPABASE_REF`; there is no default and
+the production ref is refused (`scripts/lib/dev-ref.sh`).
+
 ## Documentation
 
 This repo carries only this `README.md` and `CLAUDE.md`. All architecture, decisions, and
