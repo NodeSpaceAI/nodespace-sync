@@ -31,6 +31,10 @@ export type Workspace = {
   source: string;
   /** Whether this device's database is bound to this workspace (the plugin compares the bound person with the row's). */
   current: boolean;
+  /** The database on this device bound to this workspace; empty until the person signed in to it here. */
+  database_id: string;
+  /** Whether that database is the active one (the one that syncs). */
+  active: boolean;
 };
 
 // ─── The typed reason ────────────────────────────────────────────────────────────────────
@@ -84,7 +88,7 @@ export function bindFailureOf(status: Pick<SyncStatus, 'reason_name'>): BindFail
 
 /** What "Sign out and unbind" does, asked before it runs (ADR-096 section 7). */
 export const UNBIND_CONFIRM_TEXT =
-  'This disconnects this database from the workspace. The database and your local-only AI chats stay on this device.';
+  'This disconnects this database from the workspace. The database and your local-only AI chats stay on this device. You are also signed out of your other workspaces here; sign in again to use them.';
 
 /** First-launch and signed-out explanation (ADR-084 section 2, ADR-096 section 5). */
 export const SIGN_IN_EXPLANATION =
@@ -232,6 +236,27 @@ export function boundWorkspace(rows: readonly Workspace[]): Workspace | null {
   const current = rows.filter((w) => w.current);
   return current.length === 1 ? current[0] : null;
 }
+
+/** What the account card offers for a workspace other than the one this device is on. */
+export type WorkspaceAction =
+  /** Its database is on this device: make it the active one. */
+  | 'switch'
+  /** No database for it here yet: the browser sign-in creates one. */
+  | 'sign-in'
+  /** The workspace has stopped for this person (removed or suspended): nothing to switch to. */
+  | 'none';
+
+/** The workspaces the person can move to: every row but the one this device's database is bound to. */
+export function otherWorkspaces(rows: readonly Workspace[]): Workspace[] {
+  return rows.filter((w) => !w.current);
+}
+
+export function workspaceAction(workspace: Workspace): WorkspaceAction {
+  if (workspace.status !== 'active') return 'none';
+  return workspace.database_id ? 'switch' : 'sign-in';
+}
+
+export const WORKSPACE_STATUS_LABELS: Record<string, string> = { removed: 'Removed', suspended: 'Suspended' };
 
 export const HEALTH_LABELS: Record<Health, string> = {
   connecting: 'Connecting',

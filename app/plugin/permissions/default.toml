@@ -1,5 +1,5 @@
 [default]
-description = "The permissions the NodeSpace Sync window needs: read the sync status, subscribe to its changes, sign in, cancel a sign-in, sign out, sign out and unbind, manage the workspace's people (list, add, remove, change a role), read the person's workspaces, read and change the Sync AI chats setting, confirm the first sync, uninstall NodeSpace Sync and subscribe to conflict notifications."
+description = "The permissions the NodeSpace Sync window needs: read the sync status, subscribe to its changes, sign in, cancel a sign-in, sign out, sign out and unbind, manage the workspace's people (list, add, remove, change a role), read the person's workspaces, switch to another workspace, read and change the Sync AI chats setting, confirm the first sync, uninstall NodeSpace Sync and subscribe to conflict notifications."
 permissions = [
   "allow-current-status",
   "allow-subscribe-status",
@@ -15,6 +15,7 @@ permissions = [
   "allow-list-workspaces",
   "allow-get-chat-sync",
   "allow-set-chat-sync",
+  "allow-switch-workspace",
   "allow-confirm-first-sync",
   "allow-subscribe-conflicts",
   "allow-uninstall-sync",

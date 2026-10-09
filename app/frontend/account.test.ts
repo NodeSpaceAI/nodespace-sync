@@ -12,9 +12,11 @@ import {
   onStatusEvent,
   onStatusFailed,
   onStatusRead,
+  otherWorkspaces,
   roleLabel,
   viewOf,
   viewOfStatus,
+  workspaceAction,
   type SyncStatus,
   type Workspace
 } from './account';
@@ -265,5 +267,36 @@ describe('the workspace line', () => {
     expect(roleLabel('tenant_admin')).toBe('Admin');
     expect(roleLabel('member')).toBe('Member');
     expect(roleLabel('guest')).toBe('guest');
+  });
+});
+
+describe('moving between workspaces', () => {
+  const ws = (tenant_schema: string, extra: Partial<Workspace> = {}) => ({
+    tenant_schema,
+    display_name: tenant_schema,
+    person_node_id: 'p',
+    role: 'member',
+    status: 'active',
+    source: 'bound',
+    current: false,
+    database_id: '',
+    active: false,
+    ...extra
+  }) as Workspace;
+
+  it('lists every workspace but the one this device is on', () => {
+    const rows = [ws('a', { current: true, database_id: 'db-a' }), ws('b', { database_id: 'db-b' }), ws('c')];
+    expect(otherWorkspaces(rows).map((w) => w.tenant_schema)).toEqual(['b', 'c']);
+    expect(otherWorkspaces([ws('a')]).map((w) => w.tenant_schema)).toEqual(['a']);
+  });
+
+  it('switches to a workspace whose database is here and signs in to one that has none', () => {
+    expect(workspaceAction(ws('b', { database_id: 'db-b' }))).toBe('switch');
+    expect(workspaceAction(ws('c'))).toBe('sign-in');
+  });
+
+  it('offers nothing for a workspace that has stopped for the person', () => {
+    expect(workspaceAction(ws('b', { database_id: 'db-b', status: 'removed' }))).toBe('none');
+    expect(workspaceAction(ws('c', { status: 'suspended' }))).toBe('none');
   });
 });
