@@ -619,9 +619,10 @@ impl CloudSyncSvc {
             tenant_ledger,
             state_root,
         } = local_state;
+        // No detail: the app reads a DISCONNECTED status that carries one as "the daemon is not
+        // answering"; a daemon that was simply never signed in must read as signed out.
         let init = SyncStatusEvent {
             state: PbState::Disconnected as i32,
-            detail: "daemon boot — no sign-in attempt yet".into(),
             ..Default::default()
         };
         let (status_tx, status_rx) = watch::channel(init);
