@@ -4910,6 +4910,41 @@ mod tests {
         );
     }
 
+    /// The refusal a removed or suspended member actually gets from
+    /// `insert_node_with_member_of` is its own `42501` text, not the row-level-security
+    /// one: it must take the same rls path (not the deployment-fault "retry" branch),
+    /// which is what hands the write to the workspace status check.
+    #[tokio::test]
+    async fn rpc_not_authorized_insert_takes_the_rls_path() {
+        let (base, _seen) = crate::push::test_server::spawn(scripted(
+            "[]",
+            "[]",
+            (
+                403,
+                r#"{"code":"42501","message":"not authorized to add nodes to collection c0000000-0000-0000-0000-000000000001"}"#,
+            ),
+        ))
+        .await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", None, 1, CLOUD_T),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::DropLocal)]
+        );
+    }
+
     /// A removed or suspended identity short-circuits the rls path: nothing is
     /// dropped, replaced or journaled.
     #[tokio::test]
