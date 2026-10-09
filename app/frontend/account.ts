@@ -172,15 +172,19 @@ export type AccountState = {
   unreachable: string | null;
   /** A browser sign-in the person started and the daemon has not finished. */
   attempt: boolean;
+  /** The attempt began while a session was live (a second workspace): that session's own events do not end it. */
+  fromSession: boolean;
   /** A local failure to start or finish the attempt, shown until the next try. */
   error: string | null;
   /** The status the person cancelled waiting on: the progress view is not shown for that very event. */
   cancelledOn: SyncStatus | null;
 };
 
-export const initialAccountState: AccountState = { loaded: false, status: null, unreachable: null, attempt: false, error: null, cancelledOn: null };
+export const initialAccountState: AccountState = { loaded: false, status: null, unreachable: null, attempt: false, fromSession: false, error: null, cancelledOn: null };
 
 /** The states that end a pending attempt: it either succeeded or failed on the daemon's side. */
+/** What a second-workspace attempt produces: its confirmation screen, a refusal, or the workspace stopping. */
+const ATTEMPT_RESULT = new Set(['ERROR', 'EVICTED', 'SUBSCRIPTION_EXPIRED', 'AWAITING_FIRST_SYNC_CONFIRMATION']);
 const ENDS_ATTEMPT = new Set(['ERROR', 'SYNCING', 'CONNECTED', 'EVICTED', 'SUBSCRIPTION_EXPIRED', 'AWAITING_FIRST_SYNC_CONFIRMATION']);
 
 export function onStatusRead(state: AccountState, status: SyncStatus | null): AccountState {
@@ -194,16 +198,20 @@ export function onStatusFailed(state: AccountState, reason: string): AccountStat
 }
 
 export function onStatusEvent(state: AccountState, status: SyncStatus): AccountState {
-  const ended = ENDS_ATTEMPT.has(status.state_name) || status.user_email !== '';
-  return { ...state, loaded: true, status, unreachable: null, attempt: ended ? false : state.attempt, error: ended ? null : state.error };
+  // An attempt started on a live session (the daemon stamps that session's email on every event)
+  // ends only on what the attempt itself produces; the first workspace's SYNCING and CONNECTED do not.
+  const ended = state.attempt && state.fromSession
+    ? ATTEMPT_RESULT.has(status.state_name) || status.state_name === 'AUTH_REQUIRED'
+    : ENDS_ATTEMPT.has(status.state_name) || status.user_email !== '';
+  return { ...state, loaded: true, status, unreachable: null, attempt: ended ? false : state.attempt, fromSession: ended ? false : state.fromSession, error: ended ? null : state.error };
 }
 
 export function onSignInStarted(state: AccountState): AccountState {
-  return { ...state, attempt: true, error: null, cancelledOn: null };
+  return { ...state, attempt: true, fromSession: (state.status?.user_email ?? '') !== '', error: null, cancelledOn: null };
 }
 
 export function onSignInEnded(state: AccountState, error: string | null): AccountState {
-  return { ...state, attempt: false, error, cancelledOn: error === null ? state.status : null };
+  return { ...state, attempt: false, fromSession: false, error, cancelledOn: error === null ? state.status : null };
 }
 
 /** The one view the card renders. A pending attempt hides the idle states the daemon keeps reporting. */
@@ -215,6 +223,8 @@ export function viewOf(state: AccountState): AccountView {
   if (state.attempt && ['signed-out', 'sign-in-again', 'signing-in', 'sign-in-failed', 'bind-failed'].includes(view.kind)) {
     return { kind: 'signing-in' };
   }
+  // A second workspace's browser sign-in: the first session keeps reporting, the card waits with Cancel.
+  if (state.attempt && state.fromSession && view.kind === 'signed-in') return { kind: 'signing-in' };
   // Cancelled while the daemon was reporting the browser sign-in: that report is not shown again.
   if (view.kind === 'signing-in' && !state.attempt && state.cancelledOn === state.status) return { kind: 'signed-out' };
   return view;

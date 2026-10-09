@@ -82,7 +82,8 @@ const handlers: Record<string, Handler> = {
   sign_in: () => {
     // The daemon reports AUTHENTICATING once the browser sign-in starts.
     beforeSignIn = { ...status };
-    setStatus({ state_name: 'AUTHENTICATING', detail: '', user_email: '' });
+    // The daemon stamps the live session's email on every event, so a second-workspace attempt keeps it.
+    setStatus({ state_name: 'AUTHENTICATING', detail: '' });
     return 'attempt-1';
   },
   cancel_sign_in: () => {

@@ -270,7 +270,9 @@ describe('the Sync account card', () => {
 
       await waitFor(() => expect(calls('sign_in')).toHaveLength(1));
       expect(calls('switch_workspace')).toHaveLength(0);
-      expect((await screen.findByTestId('account-second-signin')).textContent).toContain('its own database');
+      // The first session keeps reporting while the browser is open: the card waits, with Cancel.
+      await screen.findByTestId('account-signing-in');
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
     });
 
     it('a workspace the person was removed from has no action', async () => {

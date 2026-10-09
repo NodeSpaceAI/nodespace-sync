@@ -5442,6 +5442,27 @@ mod tests {
         let _email_rx = svc.user_email_tx.subscribe();
         browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
         let before = svc.token_store.current().await.unwrap().access_token;
+        // Files the discard must never touch: the first workspace's sync state under its
+        // production name, and another database's.
+        let first_state = crate::cloud_sync::sync_state_path(
+            &svc.handles().state_root,
+            &svc.config.user_id,
+            &svc.default_db_id,
+        );
+        let other_state = crate::cloud_sync::sync_state_path(
+            &svc.handles().state_root,
+            &svc.config.user_id,
+            "01OTHERDATABASE0000000000A",
+        );
+        std::fs::write(&first_state, b"{}").unwrap();
+        std::fs::write(&other_state, b"{}").unwrap();
+        let person_before = svc
+            .sync_state
+            .lock()
+            .await
+            .bound_person_id()
+            .map(String::from);
+        assert!(person_before.is_some());
         pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
 
         let err = browser_sign_in(&svc, &worker, "tenant_beta")
@@ -5461,13 +5482,30 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with("sync-state-") && !n.contains(&svc.default_db_id))
+            .filter(|n| {
+                n.starts_with("sync-state-")
+                    && !n.contains(&svc.default_db_id)
+                    && !n.contains("01OTHERDATABASE")
+            })
             .collect();
         assert!(
             state_files.is_empty(),
             "sync state left behind: {state_files:?}"
         );
         // The first workspace is exactly as it was.
+        assert!(
+            first_state.exists() && other_state.exists(),
+            "another database's sync state was removed"
+        );
+        assert_eq!(
+            svc.sync_state
+                .lock()
+                .await
+                .bound_person_id()
+                .map(String::from),
+            person_before,
+            "the first workspace's bind record changed"
+        );
         assert_eq!(
             active_database(&svc).await.as_deref(),
             Some(svc.default_db_id.as_str())

@@ -47,8 +47,10 @@ export class Client {
     this.sync = new s.nodespace.sync.v1.CloudSyncService(`unix:${sock}`, cred);
     this.node = new n.nodespace.NodeService(`unix:${sock}`, cred);
   }
-  call<T = any>(svc: "sync" | "node", method: string, request: object = {}): Promise<T> {
-    return new Promise((res, rej) => (this as any)[svc][method](request, (e: any, r: T) => (e ? rej(Object.assign(new Error(`${method}: ${e.code} ${e.details}`), { grpc: e })) : res(r))));
+  // `database`: route a node call to that registry database (core's x-ns-database-id header); without it the daemon serves its default database.
+  call<T = any>(svc: "sync" | "node", method: string, request: object = {}, database?: string): Promise<T> {
+    const md = new grpc.Metadata(); if (database) md.set("x-ns-database-id", database);
+    return new Promise((res, rej) => (this as any)[svc][method](request, md, (e: any, r: T) => (e ? rej(Object.assign(new Error(`${method}: ${e.code} ${e.details}`), { grpc: e })) : res(r))));
   }
   watch(method: "WatchSyncStatus" | "WatchConflicts", onEvent: (e: any) => void) {
     const st = this.sync[method]({}); st.on("data", onEvent); st.on("error", () => {}); return () => st.cancel();

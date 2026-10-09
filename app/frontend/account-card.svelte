@@ -300,11 +300,6 @@
               </li>
             {/each}
           </ul>
-          {#if attempting}
-            <p class="text-muted-foreground m-0 mt-1 text-xs" role="status" data-testid="account-second-signin">
-              Finish in the browser window that opened and pick the workspace there. It gets its own database on this device.
-            </p>
-          {/if}
         </div>
       {/if}
       {#if view.kind === 'first-sync-pending'}

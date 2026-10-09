@@ -310,3 +310,24 @@ describe('a bind failure that arrives with a session', () => {
     expect(viewOfStatus(status('ERROR', { detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' })).kind).toBe('bind-failed');
   });
 });
+
+describe('a second workspace sign-in on a live session', () => {
+  const live = (name: string, extra: Partial<SyncStatus> = {}) => status(name, { user_email: 'me@example.com', ...extra });
+  const started = () => onSignInStarted(onStatusRead(initialAccountState, live('CONNECTED')));
+
+  it('keeps waiting, with the progress view, while the first session keeps reporting', () => {
+    let state = onStatusEvent(started(), live('AUTHENTICATING'));
+    state = onStatusEvent(state, live('SYNCING'));
+    state = onStatusEvent(state, live('CONNECTED'));
+    expect(state.attempt).toBe(true);
+    expect(viewOf(state)).toEqual({ kind: 'signing-in' });
+  });
+
+  it('ends on the confirmation screen, a refusal, or Cancel', () => {
+    expect(onStatusEvent(started(), live('AWAITING_FIRST_SYNC_CONFIRMATION')).attempt).toBe(false);
+    expect(onStatusEvent(started(), live('ERROR', { reason_name: 'BIND_REFUSED' })).attempt).toBe(false);
+    const cancelled = onSignInEnded(started(), null);
+    expect(cancelled.attempt).toBe(false);
+    expect(viewOf(onStatusEvent(cancelled, live('CONNECTED'))).kind).toBe('signed-in');
+  });
+});
