@@ -9,9 +9,9 @@
  * and locally as `bun run canary`.
  *
  * What it does
- *   1. Records the current core pin (all seven rev entries in three manifests).
+ *   1. Records the current core pin (all eight rev entries in three manifests).
  *   2. Picks the target: the tip of core's `main`, or `--core-ref <rev|tag|branch>`.
- *   3. Moves all seven pins to it WITHOUT committing, through scripts/bump-core-rev.ts
+ *   3. Moves all eight pins to it WITHOUT committing, through scripts/bump-core-rev.ts
  *      (which also re-resolves Cargo.lock). The canary never commits or pushes; in CI
  *      the checkout is thrown away, locally pass `--restore` to undo the edit.
  *   4. Runs the checks (see CHECKS below), each one independent of the others.
@@ -89,7 +89,7 @@ import { dirname, join } from 'path';
 import { violations as importViolations } from './check-sync-frontend-imports';
 
 export const CORE_GIT = 'https://github.com/NodeSpaceAI/nodespace-core.git';
-export const EXPECTED_PINS = 7;
+export const EXPECTED_PINS = 8;
 export const DEFAULT_MAX_ERRORS = 20;
 export const MANIFEST_FILES = ['Cargo.toml', 'nodespaced-sync/Cargo.toml', 'app/Cargo.toml'];
 export const MIRRORS_FILE = 'canary/mirrors.json';
@@ -513,7 +513,7 @@ export async function runCanary(
   let commitTotal: number | undefined;
   try {
     if (newRev !== oldRev) await deps.bump(root, newRev);
-    // The bump must have moved ALL seven pins, or the workspace would build two cores.
+    // The bump must have moved ALL eight pins, or the workspace would build two cores.
     const after = currentPin(extractPins(MANIFEST_FILES.map(read)));
     if (after !== newRev) throw new Error(`pins are at ${after} after the bump, expected ${newRev}`);
 

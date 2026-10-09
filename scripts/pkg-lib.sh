@@ -144,6 +144,8 @@ ns_check_daemon_plist() {
     [[ "$v" == https://* ]] || { echo "error: $p: NODESPACED_SYNC_SUPABASE_URL is not an https URL" >&2; return 1; }
     v="$(/usr/bin/plutil -extract EnvironmentVariables.NODESPACED_SYNC_HOST raw -o - "$p")"
     [[ "$v" != *://* && "$v" != */* ]] || { echo "error: $p: NODESPACED_SYNC_HOST is not a bare host" >&2; return 1; }
+    v="$(/usr/bin/plutil -extract EnvironmentVariables.NODESPACE_UI_BINARY raw -o - "$p" 2>/dev/null)" || v=""
+    [ "$v" = "/Applications/NodeSpace.app/Contents/MacOS/nodespace-sync-app" ] || { echo "error: $p: NODESPACE_UI_BINARY is '$v', expected the Sync app executable" >&2; return 1; }
     v="$(/usr/bin/plutil -extract Label raw -o - "$p" 2>/dev/null)" || v=""
     [ "$v" = "$NS_LAUNCHD_LABEL" ] || { echo "error: $p: Label is '$v', expected $NS_LAUNCHD_LABEL" >&2; return 1; }
     v="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$p" 2>/dev/null)" || v=""

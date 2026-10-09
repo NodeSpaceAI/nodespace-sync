@@ -27,8 +27,14 @@ nodespace-nlp-engine = { git = "https://github.com/NodeSpaceAI/nodespace-core.gi
 # In-process sync orchestrator + auth primitives.
 nodespace-sync = { path = ".." }
 
+# The shared daemon endpoint names (socket, lock, pid, marker): the same module core's
+# app dials from, so the daemon and the app cannot disagree. Same core revision.
+nodespace-proto = { git = "https://github.com/NodeSpaceAI/nodespace-core.git", rev = "4f29efea3cd84df3628a1daae4707dddb16a0e1f" }
+
 # gRPC + async.
 tonic = "0.12"
+# `option_layer`: the tray's RPC counter is applied only when the tray runs.
+tower = { version = "0.4", features = ["util"] }
 prost = "0.13"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
@@ -69,7 +75,6 @@ serde_json = "1"
 tempfile = "3"
 # Paused-clock tests of the five-minute suspended poll.
 tokio = { version = "1", features = ["test-util"] }
-tower = "0.4"
 hyper-util = "0.1"
 # Raw connection to a test SQLite file, to construct a `has_child` edge directly
 # and bypass the service-layer ADR-059 §2 root-only-membership guard — simulating

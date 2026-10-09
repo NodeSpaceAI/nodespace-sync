@@ -1,0 +1,357 @@
+//! The registration contract of ADR-084 section 4.2, against real `nodespaced`
+//! processes: the shared socket and lock names, the socket override, the
+//! single-instance lock, and the exit statuses.
+//!
+//! Every test starts the daemon on a throwaway `NODESPACE_HOME` with a model path
+//! that does not exist, so nothing loads a model, touches the user's home, or
+//! reaches a network. No test passes `--tray`: the tray needs a display and
+//! belongs to the person's session, so its argument handling is covered by unit
+//! tests on the parser instead.
+
+#![cfg(unix)]
+
+use std::fs::File;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use nodespace_daemon::single_instance::{acquire_waiting, Acquire, InstanceLock};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The socket and lock names of the flavour this test binary was built as; a
+/// debug build is the dev flavour (ADR-084 section 4).
+const SOCKET_NAME: &str = if cfg!(debug_assertions) {
+    "daemon-dev.sock"
+} else {
+    "daemon.sock"
+};
+const LOCK_NAME: &str = if cfg!(debug_assertions) {
+    "daemon-dev.lock"
+} else {
+    "daemon.lock"
+};
+
+struct Home {
+    dir: tempfile::TempDir,
+}
+
+impl Home {
+    fn new() -> Self {
+        // A short prefix: a Unix socket path is limited to about 104 bytes.
+        let dir = tempfile::Builder::new()
+            .prefix("nsreg")
+            .tempdir()
+            .expect("create daemon home");
+        Self { dir }
+    }
+
+    /// The state directory the daemon resolves under `NODESPACE_HOME`.
+    fn state(&self) -> PathBuf {
+        self.dir.path().join(".nodespace")
+    }
+
+    fn log(&self, name: &str) -> PathBuf {
+        self.dir.path().join(format!("{name}.log"))
+    }
+
+    fn command(&self, name: &str) -> Command {
+        let log = File::create(self.log(name)).expect("create daemon log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nodespaced"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.dir.path())
+            .env("NODESPACE_HOME", self.dir.path())
+            .env(
+                "NODESPACED_MODEL_PATH",
+                self.dir.path().join("no-model.gguf"),
+            )
+            .env("NODESPACED_LOCK_WAIT_MS", "400")
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().expect("clone log handle"))
+            .stderr(log);
+        command
+    }
+
+    fn spawn(&self, name: &str) -> Daemon {
+        self.spawn_with(name, |c| c)
+    }
+
+    fn spawn_with(
+        &self,
+        name: &str,
+        configure: impl FnOnce(&mut Command) -> &mut Command,
+    ) -> Daemon {
+        let mut command = self.command(name);
+        configure(&mut command);
+        Daemon {
+            child: command.spawn().expect("spawn nodespaced"),
+            log: self.log(name),
+        }
+    }
+}
+
+/// A daemon this test started; killed on drop so a failing assertion never leaves
+/// one running.
+struct Daemon {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Daemon {
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().expect("poll daemon").is_none()
+    }
+
+    fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Waits until `socket` accepts a connection. Fails if the daemon exits first.
+    fn wait_serving(&mut self, socket: &Path) {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if UnixStream::connect(socket).is_ok() {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().expect("poll daemon") {
+                panic!(
+                    "daemon exited ({status}) before serving {}; log: {}",
+                    socket.display(),
+                    self.log_text()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon never served {}; log: {}",
+                socket.display(),
+                self.log_text()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll daemon") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not exit; log: {}",
+                self.log_text()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A deliberate stop, as launchd or the installer does it.
+    fn terminate(&mut self) -> ExitStatus {
+        let status = Command::new("/bin/kill")
+            .arg("-TERM")
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+        self.wait_exit()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn hold_lock(socket: &Path) -> InstanceLock {
+    match acquire_waiting(socket, Duration::ZERO).expect("take the lock") {
+        Acquire::Held(lock) => lock,
+        other => panic!("expected the lock to be free, got {other:?}"),
+    }
+}
+
+/// With no override, the daemon serves the shared name in the state directory,
+/// takes the shared lock beside it, records its pid there, and a signal stops it
+/// with status 0.
+#[test]
+fn the_default_socket_and_lock_use_the_shared_names() {
+    let home = Home::new();
+    let mut daemon = home.spawn("a");
+    let socket = home.state().join(SOCKET_NAME);
+    daemon.wait_serving(&socket);
+
+    let lock = home.state().join(LOCK_NAME);
+    let pid = std::fs::read_to_string(&lock).expect("lock file beside the socket");
+    assert_eq!(pid.trim(), daemon.child.id().to_string());
+    assert!(
+        !home.state().join("daemon-default.sock").exists(),
+        "the retired per-user default name must not appear"
+    );
+
+    assert!(
+        daemon.terminate().success(),
+        "a signal is a deliberate stop"
+    );
+}
+
+/// `NODESPACED_SOCKET` moves the socket and, with it, the lock.
+#[test]
+fn the_socket_override_is_honoured_and_the_lock_follows_it() {
+    let home = Home::new();
+    let socket = home.dir.path().join("o.sock");
+    let mut daemon = home.spawn_with("o", |c| c.env("NODESPACED_SOCKET", &socket));
+    daemon.wait_serving(&socket);
+
+    assert!(home.dir.path().join("o.lock").exists());
+    assert!(!home.state().join(SOCKET_NAME).exists());
+    assert!(daemon.terminate().success());
+}
+
+/// A second daemon on a socket a peer serves leaves it alone and exits 0.
+#[test]
+fn a_second_daemon_exits_zero_and_leaves_the_first_serving() {
+    let home = Home::new();
+    let mut first = home.spawn("first");
+    let socket = home.state().join(SOCKET_NAME);
+    first.wait_serving(&socket);
+
+    let mut second = home.spawn("second");
+    let status = second.wait_exit();
+
+    assert!(
+        status.success(),
+        "second daemon: {status}; log: {}",
+        second.log_text()
+    );
+    assert!(first.is_running(), "the first daemon must keep running");
+    assert!(
+        UnixStream::connect(&socket).is_ok(),
+        "the first daemon must still own the socket"
+    );
+    assert!(
+        !second.log_text().contains("starting"),
+        "the second daemon must not get as far as starting: {}",
+        second.log_text()
+    );
+}
+
+/// A lock held by something that serves nothing is not a healthy peer: the
+/// daemon exits non-zero so the service manager retries.
+#[test]
+fn a_held_lock_with_nothing_serving_is_a_failure_not_a_deliberate_stop() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.state()).unwrap();
+    let _held = hold_lock(&home.state().join(SOCKET_NAME));
+
+    let mut daemon = home.spawn("loser");
+    let status = daemon.wait_exit();
+
+    assert!(
+        !status.success(),
+        "must exit non-zero, log: {}",
+        daemon.log_text()
+    );
+    assert!(!home.state().join(SOCKET_NAME).exists());
+}
+
+/// The same lock with a live peer behind it exits 0 (the peer is the test).
+#[test]
+fn a_held_lock_with_a_peer_serving_exits_zero_without_touching_the_socket() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.state()).unwrap();
+    let socket = home.state().join(SOCKET_NAME);
+    let _held = hold_lock(&socket);
+    let _peer = UnixListener::bind(&socket).unwrap();
+
+    let mut daemon = home.spawn("loser");
+    let status = daemon.wait_exit();
+
+    assert!(status.success(), "log: {}", daemon.log_text());
+    assert!(
+        UnixStream::connect(&socket).is_ok(),
+        "the peer's socket must not have been removed"
+    );
+}
+
+/// A startup failure is a crash: non-zero, so a `KeepAlive { SuccessfulExit =
+/// false }` registration restarts it.
+#[test]
+fn a_startup_failure_exits_non_zero() {
+    let home = Home::new();
+    // The state directory's parent is a regular file, so nothing can be created.
+    let blocker = home.dir.path().join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    let mut daemon = home.spawn_with("crash", |c| c.env("NODESPACE_HOME", &blocker));
+
+    let status = daemon.wait_exit();
+
+    assert!(!status.success(), "log: {}", daemon.log_text());
+}
+
+/// A stop signal during startup, before the server serves, is still a deliberate
+/// stop (status 0), not a death by signal that launchd would restart.
+#[test]
+fn a_signal_during_startup_is_a_clean_stop() {
+    let home = Home::new();
+    let mut daemon = home.spawn("early");
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    while !daemon.log_text().contains("starting") {
+        assert!(Instant::now() < deadline, "log: {}", daemon.log_text());
+        assert!(daemon.is_running(), "log: {}", daemon.log_text());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = daemon.terminate();
+    assert_eq!(status.code(), Some(0), "died by signal? {status}");
+}
+
+/// A failure after the lock (the socket path holds a regular file) is a crash: the
+/// daemon names the reason and exits non-zero, and never deletes the file.
+#[test]
+fn a_failure_after_the_lock_exits_non_zero_and_keeps_the_foreign_file() {
+    let home = Home::new();
+    let file = home.dir.path().join("not-a-socket.sock");
+    std::fs::write(&file, b"precious").unwrap();
+    let mut daemon = home.spawn_with("late", |c| c.env("NODESPACED_SOCKET", &file));
+
+    let status = daemon.wait_exit();
+
+    assert!(!status.success());
+    assert!(
+        daemon.log_text().contains("is not a Unix socket"),
+        "log: {}",
+        daemon.log_text()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"precious");
+}
+
+/// An argument the daemon does not know stops it before it starts anything.
+#[test]
+fn an_unknown_argument_is_refused_before_anything_starts() {
+    let home = Home::new();
+    let mut daemon = home.spawn_with("bad", |c| c.arg("--definitely-not-a-flag"));
+
+    let status = daemon.wait_exit();
+
+    assert_eq!(status.code(), Some(2));
+    assert!(!home.state().exists(), "nothing may be created");
+}
+
+/// The installer's probes answer without starting a daemon.
+#[test]
+fn the_installer_probes_answer_without_starting_anything() {
+    let home = Home::new();
+    // `command` sends the output to the daemon's log file.
+    let status = home.command("probe").arg("--edition").status().unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(home.log("probe")).unwrap().trim(),
+        "sync"
+    );
+    assert!(!home.state().exists());
+}

@@ -3708,6 +3708,7 @@ dependencies = [
  "nodespace-core",
  "nodespace-daemon",
  "nodespace-nlp-engine",
+ "nodespace-proto",
  "nodespace-sync",
  "prost 0.13.5",
  "protoc-bin-vendored",
