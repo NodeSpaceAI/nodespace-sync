@@ -777,6 +777,23 @@ pub(crate) fn is_extension_local(change: &RemoteApply) -> bool {
     }
 }
 
+/// True the first time this process reports `key`: a refusal that repeats on every
+/// reconnect sweep is logged once at warning level and at debug level afterwards.
+/// Bounded, so a flood of distinct keys cannot grow it without limit.
+fn first_report_of(key: &str) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    static SEEN: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if seen.len() >= 1024 {
+        seen.clear();
+    }
+    seen.insert(key.to_string())
+}
+
 /// Apply one remote change. `Err(())` = hard failure, returned only when a
 /// **node** upsert/delete fails — so the reconnect replay can stop advancing the
 /// cursor past an unapplied row (a failed row is retried next reconnect, never
@@ -1009,7 +1026,11 @@ pub async fn apply_change(
                     // refuses it, so the cursor never advances past it. Skip the
                     // edge, record enough to trace its origin, and let the cursor
                     // advance so convergence continues.
-                    warn!(member = %member, collection = %collection, reason = %e, "apply: member_of edge permanently rejected (member is not a root node) — skipping edge and advancing cursor");
+                    if first_report_of(&format!("edge:{member}:{collection}")) {
+                        warn!(member = %member, collection = %collection, reason = %e, "apply: member_of edge permanently rejected (member is not a root node) — skipping edge and advancing cursor");
+                    } else {
+                        debug!(member = %member, collection = %collection, "apply: member_of edge still permanently rejected (member is not a root node) — skipping");
+                    }
                     return Ok(Applied::no_node(true));
                 }
                 // Transient failure. The node replay runs to completion before this
@@ -1299,7 +1320,11 @@ pub async fn apply_cold_rel_sweep_batched(
     // advances, no wedge) and every valid edge still applies.
     if let Err(e) = ns.store().bulk_add_to_collections(&member_of_ready).await {
         if is_permanent_relationship_rejection(&e.to_string()) {
-            warn!(error = %e, "cold rel sweep: bulk member_of hit a permanent root-only rejection — falling back to per-row to skip the offending edge");
+            if first_report_of(&format!("bulk:{e}")) {
+                warn!(error = %e, "cold rel sweep: bulk member_of hit a permanent root-only rejection — falling back to per-row to skip the offending edge");
+            } else {
+                debug!(error = %e, "cold rel sweep: bulk member_of hit the same permanent root-only rejection again — falling back to per-row");
+            }
         } else {
             warn!(error = %e, "cold rel sweep: bulk member_of failed — falling back to per-row");
         }
@@ -5217,6 +5242,13 @@ mod tests {
             assert_eq!(after.properties, before.properties, "{change:?}");
         }
         assert!(crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+    }
+
+    #[test]
+    fn a_repeated_refusal_is_reported_once_per_process() {
+        assert!(first_report_of("test-key-once"));
+        assert!(!first_report_of("test-key-once"));
+        assert!(first_report_of("test-key-other"));
     }
 
     /// A newer cloud copy of the extension's own schema, or of the text filed under

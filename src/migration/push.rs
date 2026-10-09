@@ -23,7 +23,7 @@ use crate::push::postgrest::{
     CheckViolation, InsertNodeOutcome, ParentEdge, PostgrestWriter, WriteOutcome,
     SQLSTATE_UNIQUE_VIOLATION,
 };
-use crate::push::supabase::{edge_id, local_parent_edge_wins};
+use crate::push::supabase::{edge_id, local_parent_edge_wins, LocalParent};
 use crate::push::PUSH_CONCURRENCY;
 
 /// Whether a local node id can be migrated to the cloud `nodes` table.
@@ -81,12 +81,14 @@ pub enum NodePushOutcome {
     RlsRejected,
 }
 
-/// Push one node via the atomic node+`member_of` insert into `collection`.
+/// Push one node: a root via the atomic node+`member_of` insert into `collection`, a
+/// node under a parent as a plain row.
 ///
 /// A `23505` duplicate-PK means a row with this id is already in cloud — reported
 /// as `AlreadyPresent` (never as a push), so a re-run after a partial migration is
 /// safe and a caller holding diverged local content can reconcile it.
 pub async fn push_node(
+    ns: &NodeService,
     writer: &PostgrestWriter,
     jwt: &str,
     node: &Node,
@@ -100,8 +102,12 @@ pub async fn push_node(
         debug!(node_id = %node.id, "migration: person already present in the workspace — cloud row untouched");
         return Ok(NodePushOutcome::AlreadyPresent);
     }
+    // Only a root is filed into `collection` (ADR-059 section 2); a node under a
+    // parent is inserted without a membership edge and nests through its has_child
+    // edge, pushed afterwards. A failed parent lookup is an error, retried later.
+    let parent = LocalParent::from_lookup(ns.get_parent(&node.id).await.map(|p| p.map(|n| n.id)));
     match writer
-        .insert_node_with_member_of(jwt, &node_row(node), collection, node.version)
+        .insert_new_node(jwt, &node_row(node), collection, node.version, &parent)
         .await
     {
         Ok(InsertNodeOutcome::Inserted { .. }) => Ok(NodePushOutcome::Pushed),

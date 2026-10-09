@@ -823,6 +823,90 @@ impl PostgrestWriter {
         }
     }
 
+    /// First insert of a node, filed according to where it sits locally.
+    ///
+    /// Only a **root** is filed into a collection (ADR-059 section 2): it goes
+    /// through [`Self::insert_node_with_member_of`]. A node under a `has_child`
+    /// parent is inserted as a plain row, with no `member_of` edge: its access
+    /// follows the root above it, and a membership edge on it is one local core
+    /// refuses on every pull. The `has_child` edge is pushed separately, as before.
+    /// An AI-chat family node keeps the atomic path whatever its place, because the
+    /// cloud's commit-time classification needs its private-collection edge (ADR-085).
+    ///
+    /// Until its `has_child` edge lands the row has no parent, so it is as open as any
+    /// new row; if the edge is refused the row stays that way (the old atomic insert had
+    /// the same exposure through the open default collection). A node first pushed as a
+    /// root and nested later keeps the membership it was filed with: reconciling
+    /// membership on a move is a separate change.
+    ///
+    /// An unknown parent ([`LocalParent::Unknown`]: the local lookup failed) is an
+    /// error, not a guess in either direction; the caller retries.
+    ///
+    /// A `23505` on the plain path is [`InsertNodeOutcome::AlreadyPresent`] and adds
+    /// no membership edge.
+    pub async fn insert_new_node(
+        &self,
+        jwt: &str,
+        node: &Value,
+        collection_id: &str,
+        version: i64,
+        parent: &super::supabase::LocalParent,
+    ) -> Result<InsertNodeOutcome> {
+        use super::supabase::LocalParent;
+        let id = require_id(node)?;
+        match parent {
+            // A person is never a plain row: the RPC refuses it, and only the bind and
+            // add_person create one.
+            LocalParent::Root => {
+                self.insert_node_with_member_of(jwt, node, collection_id, version)
+                    .await
+            }
+            LocalParent::Under(_)
+                if node.get("node_type").and_then(Value::as_str) == Some("person") =>
+            {
+                self.insert_node_with_member_of(jwt, node, collection_id, version)
+                    .await
+            }
+            LocalParent::Unknown => anyhow::bail!(
+                "cannot tell whether node {id} is a root (local parent lookup failed); not guessing"
+            ),
+            LocalParent::Under(_) => {
+                if self.permit_node_row(node).await?.is_some() {
+                    return self
+                        .insert_node_with_member_of(jwt, node, collection_id, version)
+                        .await;
+                }
+                let resp = self
+                    .auth(
+                        self.http.post(table_url(&self.config.base_url, "nodes")),
+                        jwt,
+                    )
+                    .header("Content-Profile", &self.config.schema)
+                    .header("Prefer", "return=minimal")
+                    .json(node)
+                    .send()
+                    .await
+                    .context("INSERT nodes request (child node)")?;
+                let status = resp.status().as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                if is_unique_violation(status, &body) {
+                    return Ok(InsertNodeOutcome::AlreadyPresent);
+                }
+                match classify_insert(status, &body, version)? {
+                    WriteOutcome::Applied { cloud_version } => {
+                        self.echo
+                            .record_cloud_write(id, cloud_version_for_echo(version, id));
+                        Ok(InsertNodeOutcome::Inserted { cloud_version })
+                    }
+                    WriteOutcome::NotApplied if is_policy_refusal(&body) => {
+                        Ok(InsertNodeOutcome::RlsRejected)
+                    }
+                    WriteOutcome::NotApplied => Ok(InsertNodeOutcome::PermissionDenied),
+                }
+            }
+        }
+    }
+
     /// One `insert_node_with_member_of` RPC round-trip → `(status, body)`.
     /// Classification stays with the caller so it can thread a seed-and-retry
     /// between attempts.
@@ -2181,6 +2265,94 @@ mod tests {
                 "collection given: {given:?}"
             );
         }
+    }
+
+    /// Only a root is filed into a collection (ADR-059 section 2): a node under a
+    /// parent is a plain row insert with no membership edge, a root keeps the atomic
+    /// RPC, and a parent that could not be read is an error that sends nothing.
+    #[tokio::test]
+    async fn only_a_root_is_filed_into_a_collection() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" | "/rest/v1/nodes" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+        let collection = "c0000000-0000-0000-0000-000000000001";
+
+        for (parent, expected_path) in [
+            (LocalParent::Root, "/rest/v1/rpc/insert_node_with_member_of"),
+            (LocalParent::Under("p".into()), "/rest/v1/nodes"),
+        ] {
+            let (base, seen) = test_server::spawn(script.clone()).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base, "anon", "tenant_test"),
+                Arc::new(EchoGuard::new()),
+            );
+            let out = writer
+                .insert_new_node("jwt", &node, collection, 1, &parent)
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, InsertNodeOutcome::Inserted { cloud_version: 1 }),
+                "{parent:?}: {out:?}"
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec![expected_path.to_string()],
+                "{parent:?}"
+            );
+        }
+
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let err = writer
+            .insert_new_node("jwt", &node, collection, 1, &LocalParent::Unknown)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not guessing"), "{err}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent");
+    }
+
+    /// A child already in the cloud is reported as present and gets NO membership
+    /// edge added (the root path would ensure one).
+    #[tokio::test]
+    async fn a_child_already_in_the_cloud_is_present_and_gains_no_membership() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            match path {
+            "/rest/v1/nodes" => (
+                409,
+                r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#.to_string(),
+            ),
+            _ => (500, format!("unexpected request: {path}")),
+        }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let echo = Arc::new(EchoGuard::new());
+        let writer = PostgrestWriter::new(PostgrestConfig::new(base, "anon", "tenant_test"), echo);
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let out = writer
+            .insert_new_node(
+                "jwt",
+                &node,
+                "c0000000-0000-0000-0000-000000000001",
+                1,
+                &LocalParent::Under("p".into()),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent), "{out:?}");
+        assert_eq!(*seen.lock().unwrap(), vec!["/rest/v1/nodes".to_string()]);
     }
 
     /// The landing collection is the one given when it names something, else the default.
