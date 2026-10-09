@@ -661,6 +661,7 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn the_fixed_port_setting_is_parsed_strictly() {
         assert_eq!(fixed_port_from_env(None).unwrap(), None);

@@ -87,11 +87,24 @@ function showSignIn(data: string) {
   document.body.append(bar);
 }
 
+function showNotice(text: string) {
+  const bar = document.createElement('div');
+  bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:99999;padding:12px 16px;background:#b91c1c;color:#fff;font:14px system-ui';
+  bar.textContent = text;
+  document.body.append(bar);
+}
+
 /** One long-lived fetch stream (EventSource cannot carry the Authorization header); reconnects until the page closes. */
 async function stream() {
   for (;;) {
     try {
       const response = await fetch('/events', { headers: auth() });
+      if (response.status === 401 || response.status === 403 || response.status === 429) {
+        // A wrong token never becomes right by retrying: stop, forget it, say what to do.
+        try { sessionStorage.removeItem('web-harness-token'); } catch { /* storage unavailable */ }
+        showNotice('The web bridge rejected this tab\'s token. Open the URL printed by `bun run web-harness` again (it includes the token after #).');
+        return;
+      }
       if (!response.ok || !response.body) throw new Error(`events ${response.status}`);
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       let buffer = '';

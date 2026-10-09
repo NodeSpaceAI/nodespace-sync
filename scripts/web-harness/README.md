@@ -75,7 +75,7 @@ The bridge can drive a signed-in daemon, and the machine may have other accounts
 - Listens on 127.0.0.1 unless `--host` names an address; never a wildcard address.
 - A random 256-bit token (printed at start, in the URL fragment, so it is not sent to a server and not logged) is
   required in an `Authorization: Bearer` header on `/invoke` and `/events`; compared in constant time; 30 wrong
-  tokens in a minute lock everything for a minute. The static page needs no token and holds no secret.
+  tokens in a minute are answered with 429 (the right token is never throttled). The static page needs no token and holds no secret.
 - Host header allow-list (127.0.0.1, localhost, [::1] with the bridge port, plus `--host` / `--allow-host`): a DNS-rebound
   page has another Host and is refused. An `Origin` header must be one of the same hosts; `Sec-Fetch-Site` must be
   same-origin or none; POSTs must be `application/json`; no CORS headers and no preflight are ever answered.
@@ -85,6 +85,13 @@ The bridge can drive a signed-in daemon, and the machine may have other accounts
   and only http(s) URLs are shown.
 - The token is in the terminal that ran `bun run web-harness` and in your browser tab's session storage: close
   the tab and stop the bridge when you are done.
+
+- Not isolated: the daemon stores the refresh token of a signed-in session in the macOS login keychain of the
+  account that runs it (service `nodespace.<workspace schema>`), not under the scratch home. Use Sign out in the page
+  when you are done (it removes it).
+- `start-daemon.sh` accepts only a binary whose real path contains `/debug/` (and not `/release/` or inside a `.app`):
+  a release daemon would ignore the scratch socket and home.
+- The right token always passes; the failure throttle (30 wrong tokens a minute get 429) only slows guessing.
 
 ## Tests
 

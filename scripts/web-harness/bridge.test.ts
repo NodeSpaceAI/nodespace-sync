@@ -111,9 +111,20 @@ describe('access control', () => {
     let last = 0;
     for (let i = 0; i < 40; i++) last = (await fetch(`${small.url}/events`, { headers: { authorization: 'Bearer wrong' } })).status;
     expect(last).toBe(429);
-    // the right token is throttled too while the failures stand: a guessing run cannot be interleaved with a lucky hit
-    expect((await fetch(`${small.url}/events`, { headers: { authorization: `Bearer ${small.token}` } })).status).toBe(429);
+    // the right token still works: another local user cannot lock the owner out by guessing
+    const ok = await fetch(`${small.url}/events`, { headers: { authorization: `Bearer ${small.token}` } });
+    expect(ok.status).toBe(200);
+    await ok.body!.cancel();
     await small.stop();
+  });
+  test('a symlink in the page directory does not lead out of it', async () => {
+    symlinkSync('/etc/hosts', join(dir, 'link.txt'));
+    expect((await fetch(bridge.url + '/link.txt')).status).toBe(404);
+    rmSync(join(dir, 'link.txt'));
+  });
+  test('a body over the cap is refused whatever its framing', async () => {
+    const r = await fetch(`${bridge.url}/invoke/sign_in`, { method: 'POST', headers: { ...auth(), 'content-type': 'application/json' }, body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"p":"' + 'x'.repeat(200_000) + '"}')); c.close(); } }), duplex: 'half' } as any).catch(() => null);
+    expect(r === null || r.status === 413).toBe(true);
   });
   test('the static page is served without a token, with hardening headers; dotfiles and traversal are not', async () => {
     const r = await fetch(bridge.url + '/');
@@ -235,8 +246,8 @@ describe('the commands', () => {
 });
 
 describe('the event stream', () => {
-  async function open() {
-    const response = await fetch(`${bridge.url}/events`, { headers: auth() });
+  async function open(b: Bridge = bridge) {
+    const response = await fetch(`${b.url}/events`, { headers: { authorization: `Bearer ${b.token}` } });
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toBe('text/event-stream');
     const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
@@ -284,25 +295,41 @@ describe('the event stream', () => {
     await a.until(() => a.events.some((e) => e.data.state_name === 'CONNECTED'));
     await a.close();
   });
+  async function ownBridge() {
+    const file = join(dir, `open-${Math.random().toString(36).slice(2)}.url`);
+    return { file, b: await startBridge({ daemon: connectDaemon(daemon.socket), surface, openFile: file, relayBackoffMs: 100 }) };
+  }
   test('the sign-in URL the daemon shim writes reaches the page as web:open; other schemes are dropped', async () => {
-    const a = await open();
-    writeFileSync(openFile(), 'javascript:alert(1)\n');
+    const { file, b } = await ownBridge();
+    const a = await open(b);
+    writeFileSync(file, 'javascript:alert(1)\n');
     await new Promise((r) => setTimeout(r, 700));
     expect(a.events.some((e) => e.event === 'web:open')).toBe(false);
-    writeFileSync(openFile(), 'http://127.0.0.1:1/authorize?x=1\n');
+    writeFileSync(file, 'http://127.0.0.1:1/authorize?x=1\n');
     await a.until(() => a.events.some((e) => e.event === 'web:open'));
     expect(a.events.find((e) => e.event === 'web:open')!.data).toEqual({ url: 'http://127.0.0.1:1/authorize?x=1' });
     await a.close();
+    await b.stop();
   });
   test('a link or a file owned by someone else is not trusted as the sign-in URL', async () => {
-    const a = await open();
+    const { file, b } = await ownBridge();
+    const a = await open(b);
     const target = join(dir, 'real.url');
     writeFileSync(target, 'http://127.0.0.1:1/via-symlink\n');
-    symlinkSync(target, openFile());
+    symlinkSync(target, file);
     await new Promise((r) => setTimeout(r, 700));
     expect(a.events.some((e) => e.event === 'web:open')).toBe(false);
-    rmSync(openFile(), { force: true });
     await a.close();
+    await b.stop();
+  });
+  test('a sign-in URL written before any page is connected is delivered to the next page', async () => {
+    const { file, b } = await ownBridge();
+    writeFileSync(file, 'http://127.0.0.1:1/early\n');
+    await new Promise((r) => setTimeout(r, 700));
+    const a = await open(b);
+    await a.until(() => a.events.some((e) => e.event === 'web:open' && e.data.url.endsWith('/early')));
+    await a.close();
+    await b.stop();
   });
   test('an unreachable daemon is reported DISCONNECTED once, not on every retry', async () => {
     const dead = await startBridge({ daemon: connectDaemon(join(dir, 'missing.sock')), surface, relayBackoffMs: 50 });

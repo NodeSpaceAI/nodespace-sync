@@ -104,10 +104,16 @@ export const COMMANDS: Record<string, Command> = {
       new Promise((resolve, reject) => {
         let done = false;
         const finish = (fn: () => void) => { if (!done) { done = true; clearTimeout(timer); stream.cancel(); fn(); } };
-        const timer = setTimeout(() => finish(() => resolve(null)), 2_000);
-        const stream = ctx.daemon.watch('WatchSyncStatus', (e) => finish(() => resolve(toStatus(ctx.surface, e))), (err) =>
-          finish(() => (err ? reject(new CommandError(`WatchSyncStatus failed: ${err.message}`)) : resolve(null)))
-        );
+        let timer: ReturnType<typeof setTimeout>;
+        timer = setTimeout(() => finish(() => resolve(null)), 2_000);
+        let stream: { cancel(): void } = { cancel() {} };
+        try {
+          stream = ctx.daemon.watch('WatchSyncStatus', (e) => finish(() => resolve(toStatus(ctx.surface, e))), (err) =>
+            finish(() => (err ? reject(new CommandError(`WatchSyncStatus failed: ${err.message}`)) : resolve(null)))
+          );
+        } catch (e) {
+          finish(() => reject(new CommandError(`WatchSyncStatus failed: ${String((e as Error)?.message ?? e)}`)));
+        }
       })
   },
   subscribe_status: { args: {}, run: async (ctx) => { ctx.ensureRelays(); return null; } },

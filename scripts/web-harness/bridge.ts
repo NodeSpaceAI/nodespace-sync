@@ -10,7 +10,7 @@
 // check and JSON-only POSTs (cross-site requests), no CORS, no preflight, a body limit, a cap on event streams,
 // and a failure throttle on the token.
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
-import { existsSync, lstatSync, readFileSync, rmSync, statSync } from 'fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'fs';
 import { isIP } from 'net';
 import { join, normalize, resolve, sep } from 'path';
 import { COMMANDS, CommandError, checkArgs, disconnectedStatus, toConflict, toStatus, type Ctx, type Surface } from './commands';
@@ -74,6 +74,8 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
   type Client = { send(event: string, payload: unknown): void; close(): void };
   const clients = new Set<Client>();
   let lastStatus: unknown = null;
+  // The sign-in URL waits for a page to take it (a page opened after the click still gets it); replaced by the next one.
+  let pendingOpen: { url: string } | null = null;
   let stopped = false;
   let relaysStarted = false;
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -105,6 +107,7 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
             if (method === 'WatchSyncStatus') {
               told = false;
               lastStatus = toStatus(opts.surface, e);
+              if ((lastStatus as { state_name: string }).state_name !== 'AUTHENTICATING') pendingOpen = null;
               broadcast(STATUS_EVENT, lastStatus);
             } else {
               broadcast(CONFLICT_EVENT, toConflict(e));
@@ -135,7 +138,8 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
       rmSync(file, { force: true });
       const url = new URL(text);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
-      broadcast(OPEN_EVENT, { url: url.toString() });
+      pendingOpen = { url: url.toString() };
+      broadcast(OPEN_EVENT, pendingOpen);
     } catch {
       /* no file yet, or not a URL */
     }
@@ -176,13 +180,12 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
   }
 
   function authenticate(req: Request): Response | null {
-    if (throttled()) return refuse(429, 'too many failed attempts; wait a minute');
     const m = /^Bearer (.+)$/.exec(req.headers.get('authorization') ?? '');
-    if (!m || !tokenOk(m[1], token)) {
-      failures.push(Date.now());
-      return refuse(401, 'missing or wrong token');
-    }
-    return null;
+    // The right token always passes: the throttle only slows wrong guesses, so another local user cannot lock the owner out.
+    if (m && tokenOk(m[1], token)) return null;
+    const slow = throttled();
+    failures.push(Date.now());
+    return slow ? refuse(429, 'too many failed attempts; wait a minute') : refuse(401, 'missing or wrong token');
   }
 
   async function invoke(req: Request, name: string): Promise<Response> {
@@ -191,7 +194,7 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
     const length = Number(req.headers.get('content-length') ?? '0');
     if (length > MAX_BODY) return refuse(413, 'body too large');
     const text = await req.text();
-    if (text.length > MAX_BODY) return refuse(413, 'body too large');
+    if (Buffer.byteLength(text) > MAX_BODY) return refuse(413, 'body too large');
     let args: unknown;
     try {
       args = text.trim() === '' ? {} : JSON.parse(text);
@@ -225,6 +228,7 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
         clients.add(client);
         write(': connected\n\n');
         if (lastStatus) client.send(STATUS_EVENT, lastStatus);
+        if (pendingOpen) client.send(OPEN_EVENT, pendingOpen);
         beat = setInterval(() => write(': keep-alive\n\n'), HEARTBEAT_MS);
       },
       cancel() {
@@ -240,6 +244,8 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
     const rel = normalize(decodeURIComponent(path === '/' ? '/index.html' : path)).replace(/^[/\\]+/, '');
     const file = resolve(join(staticDir, rel));
     if (!file.startsWith(staticDir + sep) || rel.split(sep).some((p) => p.startsWith('.')) || !existsSync(file) || !statSync(file).isFile()) return refuse(404, 'not found');
+    // a symlink inside the page directory must not lead out of it
+    if (!realpathSync(file).startsWith(realpathSync(staticDir) + sep)) return refuse(404, 'not found');
     return new Response(Bun.file(file), { headers: headers() });
   }
 
@@ -247,6 +253,7 @@ export async function startBridge(opts: BridgeOptions): Promise<Bridge> {
     hostname: host,
     port: opts.port ?? 0,
     idleTimeout: 120,
+    maxRequestBodySize: MAX_BODY + 1024,
     async fetch(req) {
       const denied = guard(req);
       if (denied) return denied;

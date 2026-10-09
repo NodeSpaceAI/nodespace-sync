@@ -29,7 +29,9 @@ for v in NODESPACED_SYNC_HOST NODESPACED_SYNC_SUPABASE_URL NODESPACED_SYNC_ANON_
   [ -n "${!v:-}" ] || { echo "start-daemon: $v is not set" >&2; exit 2; }
 done
 [ -x "$BIN" ] || { echo "start-daemon: $BIN is not an executable (build: cargo build -p nodespaced-sync)" >&2; exit 2; }
-case "$BIN" in */release/*|*.app/*) echo "start-daemon: use a debug build from cargo build, not a release or bundled daemon" >&2; exit 2;; esac
+REAL=$(realpath "$BIN")
+case "$REAL" in */debug/*) ;; *) echo "start-daemon: $REAL is not under a debug/ build directory (cargo build -p nodespaced-sync)" >&2; exit 2;; esac
+case "$REAL" in */release/*|*.app/*) echo "start-daemon: use a debug build from cargo build, not a release or bundled daemon" >&2; exit 2;; esac
 umask 077
 mkdir -p "$DIR/home" "$DIR/shim"
 chmod 700 "$DIR" "$DIR/home" "$DIR/shim"

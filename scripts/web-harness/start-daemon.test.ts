@@ -62,7 +62,7 @@ describe('start-daemon.sh', () => {
     expect(run(fakeBinary(join(root, 'd3')), { NODESPACED_SYNC_HOST: 'x', WEB_HARNESS_DIR: join(root, 'w3') }).exitCode).toBe(2);
     const release = run(fakeBinary(join(root, 'd4'), 'release'), { ...GOOD, WEB_HARNESS_DIR: join(root, 'w4') });
     expect(release.exitCode).toBe(2);
-    expect(release.stderr.toString()).toContain('debug build');
+    expect(release.stderr.toString()).toContain('debug/');
     expect(existsSync(join(root, 'd4'))).toBe(false);
     const bundled = join(root, 'NodeSpace.app', 'Contents', 'MacOS');
     mkdirSync(bundled, { recursive: true });
