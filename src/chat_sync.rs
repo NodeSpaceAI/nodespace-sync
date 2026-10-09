@@ -509,7 +509,7 @@ pub async fn record_local_chats(
     // everything under it) is left out whatever its sync marks say.
     let mut candidates: Vec<String> = Vec::new();
     for node in chat_family_nodes(ns).await? {
-        if node.node_type == AI_CHAT_MESSAGE {
+        if node.node_type == AI_CHAT_MESSAGE || !is_chat_family_type(&node.node_type) {
             continue;
         }
         if setting.is_received(&node.id) {
