@@ -212,4 +212,38 @@ describe('the Sync AI chats section', () => {
     emit({ ...CONNECTED_A });
     expect(await screen.findByTestId('chat-sync')).toBeTruthy();
   });
+
+  it('a turn on or off still in flight when the member is removed does not bring the card back, whether it succeeds or is refused', async () => {
+    for (const outcome of ['succeeds', 'is refused'] as const) {
+      for (const start of ['on', 'off'] as const) {
+        cleanup();
+        mockInvoke.mockReset();
+        emit = noEmit;
+        let settle: (answer: unknown) => void = () => {};
+        const pending = new Promise((resolve) => (settle = resolve));
+        mockInvoke.mockImplementation(async (command: string) => {
+          if (command === GET) return reply(start, 3);
+          if (command === SET) return pending;
+          throw new Error(`unexpected command ${command}`);
+        });
+        render(ChatSyncSection);
+        if (start === 'off') {
+          await fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
+          await fireEvent.click(screen.getByRole('button', { name: 'Upload and turn on' }));
+        } else {
+          await fireEvent.click(await screen.findByRole('button', { name: 'Turn off' }));
+        }
+        await waitFor(() => expect(sets()).toHaveLength(1));
+        await waitFor(() => expect(emit).not.toBe(noEmit));
+        const reads = mockInvoke.mock.calls.filter((c) => c[0] === GET).length;
+        emit({ ...CONNECTED_A, state: 8, state_name: 'EVICTED' });
+        await waitFor(() => expect(screen.queryByTestId('chat-sync')).toBeNull());
+        settle(outcome === 'succeeds' ? reply(start === 'off' ? 'on' : 'off', 3) : Promise.reject('refused'));
+        await new Promise((r) => setTimeout(r, 40));
+        expect([start, outcome, screen.queryByTestId('chat-sync')]).toEqual([start, outcome, null]);
+        // a refusal must not read the setting again either: the person is out of the workspace
+        expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(reads);
+      }
+    }
+  });
 });
