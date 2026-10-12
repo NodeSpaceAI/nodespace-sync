@@ -23,6 +23,11 @@ export interface CorePreset {
    * as on the first install test, where the wizard opened on the PATH step).
    */
   identity?: 'blank' | 'filled' | 'unavailable';
+  /**
+   * check_onboarding_status stays unanswered until `window.__releaseOnboarding()` is called: the Sync
+   * prompt (daemon reported signed out) is already open when core decides to show its wizard.
+   */
+  holdOnboarding?: boolean;
 }
 
 const preset = (): CorePreset => ((globalThis as any).__uiAppPreset ?? {}) as CorePreset;
@@ -42,12 +47,24 @@ let onboarded: boolean | undefined;
 
 const answers: Record<string, (args: Args) => unknown> = {
   // Onboarding (components/onboarding/onboarding-wizard.svelte, app-shell.svelte)
-  check_onboarding_status: () => ({
-    completed: onboarded ?? preset().onboardingCompleted ?? false,
-    pathConfigured: false,
-    skillConfigured: false,
-    pathAlreadyConfigured: preset().pathAlreadyConfigured ?? true
-  }),
+  check_onboarding_status: () => {
+    const status = () => ({
+      completed: onboarded ?? preset().onboardingCompleted ?? false,
+      pathConfigured: false,
+      skillConfigured: false,
+      pathAlreadyConfigured: preset().pathAlreadyConfigured ?? true
+    });
+    if (!preset().holdOnboarding) return status();
+    // Every pending ask is answered on release (core may ask more than once).
+    const g = globalThis as any;
+    const waiting: (() => void)[] = (g.__onboardingWaiting ??= []);
+    g.__releaseOnboarding = () => {
+      g.__onboardingReleased = true;
+      waiting.splice(0).forEach((f) => f());
+    };
+    if (g.__onboardingReleased) return status();
+    return new Promise((resolve) => waiting.push(() => resolve(status())));
+  },
   should_prompt_identity_backfill: () => false,
   detect_agents: () => ({ agents: preset().agents ?? [], detectionFailed: false }),
   get_local_identity: () => {

@@ -273,6 +273,36 @@ describe('a fresh install: core\'s first-launch wizard and the Sync UI', () => {
     await finish(s);
   }, 60_000);
 
+  // The other order: the Sync prompt is open first, then core's wizard arrives on top of it. Each of
+  // the wizard's ways out works with the prompt present, and Sign in stays reachable after.
+  for (const way of ['Next', 'X', 'Escape'] as const) {
+    test(`the prompt first, the wizard arrives later, closed with ${way}: the wizard works and Sign in stays reachable`, async () => {
+      const s = await open({ core: { identity: 'filled', holdOnboarding: true } });
+      await text(prompt(s.page), 'Sign in to sync');
+      expect(await wizard(s.page).count()).toBe(0);
+      await s.page.evaluate(() => (globalThis as any).__releaseOnboarding());
+      await text(heading(s.page), 'Add NodeSpace to your terminal?');
+      await shot(s.page, 'prompt-first', `Prompt open, wizard arrives (${way})`);
+      if (way === 'Next') {
+        await clickAt(s.page, btn(wizard(s.page), 'Next'));
+        await text(heading(s.page), "You're all set!");
+        await clickAt(s.page, btn(wizard(s.page), 'Open NodeSpace'));
+      } else if (way === 'X') {
+        await clickAt(s.page, wizard(s.page).getByRole('button', { name: 'Close dialog' }));
+      } else {
+        await escapeWizard(s.page);
+      }
+      await gone(wizard(s.page));
+      if (await prompt(s.page).count()) {
+        await clickAt(s.page, btn(prompt(s.page), 'Not now'));
+        await gone(prompt(s.page));
+      }
+      await signInOffered(await settings(s.page, 'Sync'));
+      await signInOffered(await settings(s.page, 'Labs'));
+      await finish(s);
+    }, 60_000);
+  }
+
   test('a daemon that never answers: the card says so and still offers Sign in and Try again', async () => {
     const s = await open({ core: { onboardingCompleted: true }, mock: { linkLater: true }, seen: true });
     const card = await settings(s.page, 'Sync');
@@ -280,6 +310,10 @@ describe('a fresh install: core\'s first-launch wizard and the Sync UI', () => {
     await text(s.page.getByTestId('account-unavailable-detail'), 'the Sync daemon is not connected yet');
     await signInOffered(card);
     expect(await btn(card, 'Try again').isEnabled()).toBe(true);
+    const before = (await pluginCalls(s.page, 'current_status')).length;
+    await clickAt(s.page, btn(card, 'Try again'));
+    await s.page.waitForTimeout(500);
+    expect((await pluginCalls(s.page, 'current_status')).length).toBeGreaterThan(before);
     await clickAt(s.page, btn(card, 'Sign in'));
     await text(s.page.getByTestId('account-service-note'), SIGN_IN_NEEDS_SERVICE);
     expect(await pluginCalls(s.page, 'sign_in')).toHaveLength(0);
