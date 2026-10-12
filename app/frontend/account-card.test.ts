@@ -461,6 +461,27 @@ describe('the Sync account card', () => {
     expect(calls('sign_in')).toHaveLength(0);
   });
 
+  it('an event during the re-read wins even when the read itself fails or comes back empty', async () => {
+    for (const ending of ['fails', 'empty'] as const) {
+      cleanup();
+      mockInvoke.mockReset();
+      mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
+      render(AccountCard);
+      await screen.findByTestId('account-unavailable');
+      let finishRead: () => void = () => {};
+      plugin(null, {
+        [`${P}current_status`]: () =>
+          new Promise((resolve, reject) => (finishRead = () => (ending === 'fails' ? reject('WatchSyncStatus failed: unavailable') : resolve(null))))
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      emit(status('AUTH_REQUIRED'));
+      await waitFor(() => expect(view()).toBe('signed-out'));
+      finishRead();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(view()).toBe('signed-out');
+    }
+  });
+
   it('a read with no status is no answer: Sign in says so and starts nothing', async () => {
     mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
     render(AccountCard);

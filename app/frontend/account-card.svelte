@@ -154,6 +154,8 @@
     const before = account.status;
     try {
       const read = await currentStatus();
+      // An event that arrived during the read is the service answering, whatever the read says.
+      if (account.status !== before) return true;
       if (read === null) {
         account = onStatusFailed(account, SYNC_NO_ANSWER);
         return false;
@@ -161,6 +163,7 @@
       account = onStatusRechecked(account, read, before);
       return true;
     } catch (error) {
+      if (account.status !== before) return true;
       account = onStatusFailed(account, failureText(error));
       return false;
     } finally {
