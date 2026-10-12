@@ -7,7 +7,7 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { chmodSync, existsSync, readFileSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
-import { RES, SCRIPTS, REPO, cleanupAll, editionBinary, makeSyncApp, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
+import { RES, SCRIPTS, REPO, SYNC_VERSION, cleanupAll, editionBinary, makeSyncApp, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
 
 setDefaultTimeout(60_000);
 afterAll(cleanupAll);
@@ -42,7 +42,7 @@ describe.skipIf(!can)('--dry-run', () => {
 
   test('succeeds without Apple credentials and names the result UNSIGNED', () => {
     expect(d.r.status).toBe(0);
-    expect(d.pkgs).toEqual(['NodeSpace-Sync_0.1.0_aarch64-apple-darwin.UNSIGNED.pkg']);
+    expect(d.pkgs).toEqual([`NodeSpace-Sync_${SYNC_VERSION}_aarch64-apple-darwin.UNSIGNED.pkg`]);
     expect(d.r.out).toContain('DRY RUN');
     expect(d.r.out).toContain('would be signed');
   });
@@ -87,7 +87,7 @@ describe.skipIf(!can)('--dry-run', () => {
   test('the component declares BundleIsRelocatable=false and BundleIsVersionChecked=false, and the identifier', () => {
     const info = read(join(component, 'PackageInfo'));
     expect(info).toContain('identifier="com.nodespace.sync.pkg"');
-    expect(info).toContain('version="0.1.0"');
+    expect(info).toContain(`version="${SYNC_VERSION}"`);
     const comp = read(join(RES, 'component.plist'));
     expect(comp).toMatch(/<key>BundleIsRelocatable<\/key>\s*<false\/>/);
     expect(comp).toMatch(/<key>BundleIsVersionChecked<\/key>\s*<false\/>/);
@@ -98,7 +98,7 @@ describe.skipIf(!can)('--dry-run', () => {
     const dist = read(join(expanded, 'Distribution'));
     expect(dist).toMatch(/<options [^>]*hostArchitectures="arm64"/);
     expect(dist).toContain("var baseCore = '0.3.4';");
-    expect(dist).toContain('NodeSpace Sync 0.1.0');
+    expect(dist).toContain(`NodeSpace Sync ${SYNC_VERSION}`);
     expect(dist).not.toMatch(/__[A-Z][A-Z0-9_]*__/);
   });
 });
@@ -126,7 +126,7 @@ describe.skipIf(!can)('failures before anything is built', () => {
     expect(build(['--dry-run'], {}, { product: null }).r.err).toContain("expected 'sync'");
     expect(build(['--dry-run'], {}, { identifier: 'com.example.other' }).r.err).toContain('com.nodespace.desktop');
     expect(build(['--dry-run'], {}, { coreVersion: null }).r.err).toContain('NodeSpaceCoreVersion');
-    expect(build(['--dry-run'], {}, { version: '9.9.9' }).r.err).toContain('the package is 0.1.0');
+    expect(build(['--dry-run'], {}, { version: '9.9.9' }).r.err).toContain(`the package is ${SYNC_VERSION}`);
   });
 
   test('a missing app bundle fails the build', () => {
@@ -208,7 +208,7 @@ exec /usr/bin/productbuild "\${args[@]}"`;
   test('signs every executable in the payload, including the Contents/MacOS sidecars, then the app', () => {
     const { b, calls } = signed();
     expect(b.r.status).toBe(0);
-    expect(b.pkgs).toEqual(['NodeSpace-Sync_0.1.0_aarch64-apple-darwin.pkg']);
+    expect(b.pkgs).toEqual([`NodeSpace-Sync_${SYNC_VERSION}_aarch64-apple-darwin.pkg`]);
     const signs = calls.filter((c) => c.startsWith('--force')).map((c) => c.split(' ').pop()!);
     for (const p of ['Contents/MacOS/nodespaced', 'Contents/MacOS/nodespace', 'Contents/MacOS/nodespace-sync-app']) {
       expect(signs.some((s) => s.endsWith(`/Applications/NodeSpace.app/${p}`))).toBe(true);
