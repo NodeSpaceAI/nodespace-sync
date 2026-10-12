@@ -16,7 +16,11 @@
     addableRoles,
     addedNotice,
     checkEmail,
+    composeRefresh,
     composeView,
+    mayRefresh,
+    readdRole,
+    REFRESH_INTERVAL_MS,
     initialPeopleState,
     isBusy,
     onActionDone,
@@ -33,6 +37,7 @@
     type AddableRole,
     type Loaded,
     type PeopleState,
+    type PersonEntry,
     type PersonRow
   } from './people';
   import {
@@ -54,7 +59,6 @@
   let emailError = $state('');
   let confirming = $state<{ kind: 'remove' | 'role'; row: PersonRow; to?: AddableRole } | null>(null);
   let confirmBox = $state<HTMLElement | null>(null);
-  let emailField = $state<HTMLElement | null>(null);
 
   const accountView = $derived(viewOf(account));
   const signedInEmail = $derived(accountView.kind === 'signed-in' ? accountView.email : '');
@@ -71,6 +75,7 @@
       try {
         const stop = await onStatus((status) => {
           account = onStatusEvent(account, status);
+          refresh();
         });
         if (gone) stop();
         else unlisten = stop;
@@ -97,7 +102,10 @@
     }
   }
 
-  async function load(email: string) {
+  // A foreground read or a background refresh is running: another refresh does not start.
+  let inFlight = false;
+
+  async function load(email: string, background = false) {
     const mine = ++generation;
     if (!email) {
       people = onLoaded(people, { kind: 'hidden' });
@@ -106,20 +114,49 @@
     // A reply that is not a list is a failed read: the role stays unknown and nothing is shown.
     const asList = <T,>(read: Loaded<T[]>): Loaded<T[]> =>
       read.ok && !Array.isArray(read.value) ? { ok: false, message: 'Unexpected reply.' } : read;
-    const members = asList(await attempt(listTenantMembers));
-    // Only an owner or an admin asks for the list: for anyone else the call is never made.
-    const first = composeView(email, members, null);
-    let next = first;
-    if (first.kind === 'loading') {
-      const list = asList(await attempt(listPeople));
-      next = composeView(email, members, list);
-    }
-    if (mine === generation) {
-      people = onLoaded(people, next);
-      // A confirmation belongs to the list it was opened on.
-      confirming = null;
+    inFlight = true;
+    try {
+      const members = asList(await attempt(listTenantMembers));
+      // Only an owner or an admin asks for the list: for anyone else the call is never made.
+      const first = composeView(email, members, null);
+      let next = first;
+      let list: Loaded<PersonEntry[]> | null = null;
+      if (first.kind === 'loading') {
+        list = asList(await attempt(listPeople));
+        next = composeView(email, members, list);
+      }
+      if (mine === generation) {
+        if (background) {
+          // A failed refresh keeps the rows; an open confirmation stays (it is checked against the list when confirmed).
+          people = onLoaded(people, composeRefresh(people.view, email, members, list));
+        } else {
+          people = onLoaded(people, next);
+          // A confirmation belongs to the list it was opened on.
+          confirming = null;
+        }
+      }
+    } finally {
+      if (mine === generation) inFlight = false;
     }
   }
+
+  /** Reads the list again while the section is open, so a person who signed in shows as active. */
+  function refresh() {
+    const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+    if (!mayRefresh(people, inFlight, visible, signedInEmail)) return;
+    void load(signedInEmail, true);
+  }
+
+  onMount(() => {
+    const timer = setInterval(refresh, REFRESH_INTERVAL_MS);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  });
 
   $effect(() => {
     const email = signedInEmail;
@@ -159,6 +196,10 @@
     }
   }
 
+  async function addWithRole(email: string, role: AddableRole, onOk?: () => void) {
+    await act('add', email, () => addPerson(email, role), addedNotice, onOk);
+  }
+
   async function submitAdd(event: Event) {
     event.preventDefault();
     if (busy) return;
@@ -169,17 +210,18 @@
     }
     emailError = '';
     const role = roles.includes(roleInput) ? roleInput : 'member';
-    await act('add', checked.email, () => addPerson(checked.email, role), addedNotice, () => {
+    await addWithRole(checked.email, role, () => {
       emailInput = '';
       roleInput = 'member';
     });
   }
 
-  function addAgain(row: PersonRow) {
-    emailInput = row.email;
-    roleInput = row.role === 'tenant_admin' && roles.includes('tenant_admin') ? 'tenant_admin' : 'member';
+  // Adds the removed person again, in the role the row shows, through the same call as Add person;
+  // the database says whether it was a re-add, and the list is read again afterwards. The form is left as it is.
+  async function addAgain(row: PersonRow) {
+    if (busy || !row.email) return;
     emailError = '';
-    emailField?.querySelector('input')?.focus();
+    await addWithRole(row.email, readdRole(row, roles));
   }
 
   async function confirmed() {
@@ -219,7 +261,7 @@
 
     {#if roles.length > 0}
       <form class="mb-4 flex flex-wrap items-start gap-2" onsubmit={submitAdd} data-testid="people-add-form" novalidate>
-        <div class="min-w-[220px] flex-1" bind:this={emailField}>
+        <div class="min-w-[220px] flex-1">
           <label class="text-muted-foreground mb-1 block text-xs" for="people-email">Email address</label>
           <Input
             id="people-email"

@@ -14,7 +14,11 @@ import {
   addedNotice,
   buildRows,
   checkEmail,
+  composeRefresh,
   composeView,
+  mayRefresh,
+  readdRole,
+  REFRESH_INTERVAL_MS,
   initialPeopleState,
   isBusy,
   normalizeRole,
@@ -339,5 +343,50 @@ describe('review hardening', () => {
     const rows = buildRows([entry({ email: 'a@example.com', role: 'Tenant-Admin' })], 'x@example.com');
     expect(rows[0].role).toBe('tenant_admin');
     expect(rowActions('tenant_admin', rows[0]).remove).toBe(false);
+  });
+});
+
+describe('Add again', () => {
+  const removed = (role: Role) => row({ status: 'removed', role, personId: null });
+  it('re-adds in the role the row shows, an admin only when the viewer may add admins', () => {
+    expect(readdRole(removed('member'), ['member', 'tenant_admin'])).toBe('member');
+    expect(readdRole(removed('tenant_admin'), ['member', 'tenant_admin'])).toBe('tenant_admin');
+    expect(readdRole(removed('tenant_admin'), ['member'])).toBe('member');
+  });
+});
+
+describe('the background refresh', () => {
+  const ok = <T,>(value: T) => ({ ok: true as const, value });
+  const bad = { ok: false as const, message: 'daemon down' };
+  const roster = [{ person_id: 'p-o', email: 'o@x.test', role: 'owner', status: 'active' }];
+  const list = [{ email: 'o@x.test', role: 'owner', status: 'active', claimed: true, person_node_id: 'p-o' }];
+  const shown = composeView('o@x.test', ok(roster), ok(list));
+
+  it('shows what the database now says after a good read', () => {
+    const fresh = [{ ...list[0], email: 'n@x.test', role: 'member', claimed: false }];
+    const next = composeRefresh(shown, 'o@x.test', ok(roster), ok([...list, ...fresh]));
+    expect(next.kind === 'ready' && next.rows.map((r) => r.email)).toEqual(['o@x.test', 'n@x.test']);
+  });
+
+  it('keeps the current view when the roster or the list could not be read', () => {
+    expect(composeRefresh(shown, 'o@x.test', bad, null)).toBe(shown);
+    expect(composeRefresh(shown, 'o@x.test', ok(roster), bad)).toBe(shown);
+  });
+
+  it('hides the section when a good read says the viewer is no longer an owner or admin', () => {
+    const demoted = [{ ...roster[0], role: 'member' }];
+    expect(composeRefresh(shown, 'o@x.test', ok(demoted), null).kind).toBe('hidden');
+  });
+
+  it('starts only for a shown list, with nothing in flight, a visible window and a signed-in address', () => {
+    const state = onLoaded(initialPeopleState, shown);
+    expect(mayRefresh(state, false, true, 'o@x.test')).toBe(true);
+    expect(mayRefresh(initialPeopleState, false, true, 'o@x.test')).toBe(false);
+    expect(mayRefresh(state, true, true, 'o@x.test')).toBe(false);
+    expect(mayRefresh(state, false, false, 'o@x.test')).toBe(false);
+    expect(mayRefresh(state, false, true, '')).toBe(false);
+    expect(mayRefresh(onActionStarted(state, 'add', 'a@x.test'), false, true, 'o@x.test')).toBe(false);
+    expect(REFRESH_INTERVAL_MS).toBeGreaterThanOrEqual(15_000);
+    expect(REFRESH_INTERVAL_MS).toBeLessThanOrEqual(30_000);
   });
 });
