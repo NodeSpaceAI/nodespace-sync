@@ -4941,6 +4941,9 @@ mod tests {
         assert!(ev.detail.contains("Sync is unavailable"), "{}", ev.detail);
         assert!(ev.detail.contains("NODESPACED_SYNC_HOST"), "{}", ev.detail);
         assert!(ev.detail.contains("local"), "{}", ev.detail);
+        // It says what to do without a shell command: the status is shown whatever started the service.
+        assert!(ev.detail.contains("open NodeSpace"), "{}", ev.detail);
+        assert!(!ev.detail.contains("launchctl"), "{}", ev.detail);
 
         // The database is unaffected: write and read through the same NodeService.
         let content = write_local_note(&svc.node_service, "still works").await;

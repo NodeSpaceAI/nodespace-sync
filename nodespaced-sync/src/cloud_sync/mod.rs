@@ -164,7 +164,10 @@ impl SyncConfig {
 
 /// The status text for an unavailable configuration.
 pub(crate) fn unavailable_status_detail(reason: &str) -> String {
-    format!("Sync is unavailable: {reason}. Your databases keep working as local.")
+    format!(
+        "Sync is unavailable: {reason}. Your databases keep working as local. {}",
+        crate::startup_advice::STATUS_HINT
+    )
 }
 
 /// `https://<host>` for a bare host (see [`SyncConfig::worker_url`]).

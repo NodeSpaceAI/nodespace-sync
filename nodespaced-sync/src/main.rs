@@ -87,6 +87,7 @@ mod cloud_sync;
 mod launch;
 #[cfg(target_os = "macos")]
 mod service_log;
+mod startup_advice;
 mod sync_settings;
 
 /// Generated proto types for `nodespace.sync.v1`.
@@ -614,9 +615,11 @@ fn main() -> Result<()> {
     // `KeepAlive{SuccessfulExit:false}` does not respawn it); every other startup
     // failure keeps its non-zero status.
     if !args.tray {
-        return incompatible_database::stop_cleanly_on_incompatible_database(
-            runtime.block_on(run(args, socket_path, None)),
-        );
+        return startup_advice::stop_cleanly_on_incompatible_database(runtime.block_on(run(
+            args,
+            socket_path,
+            None,
+        )));
     }
 
     // Tray mode: the tray's event loop must own the main thread on macOS, so the
@@ -652,7 +655,7 @@ fn main() -> Result<()> {
         );
         std::process::exit(0);
     });
-    let result = incompatible_database::stop_cleanly_on_incompatible_database(
+    let result = startup_advice::stop_cleanly_on_incompatible_database(
         runtime
             .block_on(daemon_task)
             .context("daemon task panicked")
@@ -743,7 +746,7 @@ async fn bridge_task_completion_to_tray(
         }
         Err(e) => Err(e).context("daemon task did not complete"),
     };
-    let result = incompatible_database::stop_cleanly_on_incompatible_database(result);
+    let result = startup_advice::stop_cleanly_on_incompatible_database(result);
     tell_tray();
     let code = if result.is_ok() { 0 } else { 1 };
     arm_shutdown_watchdog(grace, move || force_exit(code));
@@ -1076,6 +1079,7 @@ async fn run(
     let sync_unavailable = sync_config.unavailable_reason();
     if let Some(reason) = &sync_unavailable {
         warn!(%reason, "cloud sync is unavailable; databases keep working as local");
+        startup_advice::report_sync_unavailable(reason);
     }
     // Base directory for this daemon's own local sync-service state (per-database
     // sync-state, the conflict journal) — resolved through `nodespace_dir()`
@@ -1466,6 +1470,29 @@ mod tests {
         .await;
         assert!(result.is_err(), "the failure still reaches main");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_database_forces_exit_zero_when_the_loop_never_answers() {
+        // launchd's KeepAlive{SuccessfulExit:false} must not respawn a daemon that refused a database.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mismatch = nodespace_core::db::schema::SchemaMismatch {
+            missing_tables: vec!["x".into()],
+            unexpected_tables: vec![],
+            tables: vec![],
+            core_types: vec![],
+        };
+        let task =
+            tokio::spawn(async move { Err(anyhow::Error::new(mismatch).context("open default")) });
+        let result = bridge_task_completion_to_tray(
+            task,
+            || {},
+            Duration::from_millis(50),
+            move |code| tx.send(code).unwrap(),
+        )
+        .await;
+        assert!(result.is_ok(), "a refusal is a clean stop");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
     }
 
     #[test]
