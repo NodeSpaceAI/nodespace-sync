@@ -192,6 +192,14 @@ describe('the commands', () => {
     daemon.unary.GetIdentity = () => { throw { code: 14, details: 'down' }; };
     expect((await invoke('list_workspaces')).body.map((w: any) => w.current)).toEqual([false, false]);
   });
+  test('list_saved_copies asks for the newest 100 and renames the fields', async () => {
+    daemon.unary.ListSavedCopies = () => ({ copies: [{ kind: 'superseded_edit', when: '2026-10-12T10:00:00Z', nodeId: 'n1', title: 'T', text: 'T body', textTruncated: false, cause: 'occ', reason: '', workspace: 'W' }], total: 7 });
+    const r = (await invoke('list_saved_copies')).body;
+    expect(daemon.requests.at(-1)).toEqual({ method: 'ListSavedCopies', request: { limit: 100 } });
+    expect(r).toEqual({ copies: [{ kind: 'superseded_edit', when: '2026-10-12T10:00:00Z', node_id: 'n1', title: 'T', text: 'T body', text_truncated: false, cause: 'occ', reason: '', workspace: 'W' }], total: 7 });
+    daemon.unary.ListSavedCopies = () => ({ total: 0 });
+    expect((await invoke('list_saved_copies')).body).toEqual({ copies: [], total: 0 });
+  });
   test('chat sync: names, numbers, and the confirmed count passed as a u64', async () => {
     daemon.unary.GetChatSync = () => ({ value: 'OFF', uploadCount: '3', privateCollectionReady: true, workspaceName: 'W' });
     daemon.unary.SetChatSync = () => ({ value: 'ON', uploadCount: '0', privateCollectionReady: true, workspaceName: 'W' });

@@ -118,6 +118,8 @@ const handlers: Record<string, Handler> = {
     setStatus({ ...SIGNED_OUT });
   },
   list_workspaces: () => workspaces,
+  // The conflict journal is empty here; the section hides itself while it is.
+  list_saved_copies: () => ({ copies: [], total: 0 }),
   switch_workspace: (args) => {
     // The daemon activates that workspace's database: it becomes the one this device is bound to.
     const id = String(args?.databaseId ?? '');
