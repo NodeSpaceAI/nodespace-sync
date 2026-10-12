@@ -1145,11 +1145,7 @@ async fn run(
     }
 
     // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------
-    let shutdown_cancel = cancel.clone();
-    let shutdown = async move {
-        stop.cancelled().await;
-        shutdown_cancel.cancel();
-    };
+    let shutdown = shutdown_signal(stop, cancel.clone(), shared.context.serving_ended.clone());
     // All base (community) services come from `build_base_router`; the Sync
     // daemon only chains its own CloudSyncService on top. `BaseServices` is the
     // contract — a new community service added to it breaks this build until wired,
@@ -1248,6 +1244,22 @@ async fn release_shared_gpu(
     info!("Releasing GPU context...");
     nlp.release_gpu_context();
     info!("GPU context released");
+}
+
+/// The server's shutdown future: resolves once `stop` is cancelled, after stopping
+/// the sync tasks (`cancel`) and ending every open stream (`serving_ended`). Tonic's
+/// drain waits for open streams, so a subscriber that stays connected (a window's
+/// WatchNodes stream, a `nodespace wait`) would otherwise hold the drain until the
+/// watchdog forces the exit and skips `shutdown_all` and the GPU release. Core's
+/// daemon cancels the same token at the same point.
+async fn shutdown_signal(
+    stop: CancellationToken,
+    cancel: CancellationToken,
+    serving_ended: CancellationToken,
+) {
+    stop.cancelled().await;
+    cancel.cancel();
+    serving_ended.cancel();
 }
 
 /// Starts listening for a deliberate stop (SIGTERM, SIGINT, or the tray's Quit) and
@@ -1812,6 +1824,30 @@ mod tests {
 
         assert_eq!(mode_of(&sock), 0o600, "UDS must be owner-only once bound");
         drop(listener);
+    }
+
+    // A deliberate stop must end the open streams as well as the sync tasks: the
+    // drain waits for every open stream, so one left open holds Quit until the
+    // watchdog forces the exit. Nothing is cancelled before the stop arrives.
+    #[tokio::test]
+    async fn shutdown_signal_ends_the_streams_and_the_sync_tasks_on_a_stop() {
+        let stop = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let serving_ended = CancellationToken::new();
+        let shutdown = tokio::spawn(shutdown_signal(
+            stop.clone(),
+            cancel.clone(),
+            serving_ended.clone(),
+        ));
+        tokio::task::yield_now().await;
+        assert!(!cancel.is_cancelled() && !serving_ended.is_cancelled());
+        assert!(!shutdown.is_finished());
+
+        stop.cancel();
+        shutdown.await.unwrap();
+
+        assert!(cancel.is_cancelled(), "the sync tasks are stopped");
+        assert!(serving_ended.is_cancelled(), "the open streams are ended");
     }
 
     // The owner-only socket directory is what makes the window between `bind` and

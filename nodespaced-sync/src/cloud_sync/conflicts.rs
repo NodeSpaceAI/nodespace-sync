@@ -892,7 +892,7 @@ mod tests {
             CHILD.into(),
             "task".into(),
             String::new(),
-            serde_json::json!({"custom:status": "open", "custom:due": "2026-10-09"}),
+            serde_json::json!({"custom:stage": "open", "custom:due": "2026-10-09"}),
         ))
         .await
         .unwrap();
