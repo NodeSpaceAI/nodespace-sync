@@ -46,6 +46,14 @@ service CloudSyncService {
   // lifetime, across database switches.
   rpc WatchConflicts (WatchConflictsRequest) returns (stream ConflictNotification);
 
+  // The copies the local conflict journal holds, newest first, of every kind:
+  // an edit that a later one replaced (`superseded_edit`) and a note that had not
+  // been synced when the person was removed (`unsynced_note_at_removal`). Reads the
+  // journal file directly, so it answers signed out, after a removal wipe and with
+  // no workspace bound: that is when a person needs it. A missing journal is an
+  // empty list. Thin: the version bookkeeping of a record is not part of it.
+  rpc ListSavedCopies (ListSavedCopiesRequest) returns (ListSavedCopiesResponse);
+
   // Force an immediate reconcile cycle (push pending + pull recent).
   // No-op if the orchestrator is already in SYNCING.
   rpc TriggerSync (TriggerSyncRequest) returns (TriggerSyncResponse);
@@ -276,6 +284,40 @@ message ConflictNotification {
   Cause cause = 2;
   // RFC 3339 detection time.
   string detected_at = 3;
+}
+
+message ListSavedCopiesRequest {
+  // Most records to return; 0 means the daemon's default (100). The daemon caps it
+  // at 500 and caps the total text of the reply.
+  uint32 limit = 1;
+}
+
+message SavedCopy {
+  // "superseded_edit" or "unsynced_note_at_removal".
+  string kind = 1;
+  // RFC 3339 time the copy was saved.
+  string when = 2;
+  // The node the text belonged to.
+  string node_id = 3;
+  // First non-empty line of the text, cut short; empty when there is no text.
+  string title = 4;
+  // The saved text; empty when the record holds none (a refused delete).
+  string text = 5;
+  // The text was cut for this reply (a very long note); the journal file holds all of it.
+  bool text_truncated = 6;
+  // "occ", "delete_wins", "rls" or "unsynced_at_removal".
+  string cause = 7;
+  // For an unsynced note: "never_synced" or "edited_since_last_sync"; otherwise empty.
+  string reason = 8;
+  // The workspace the person was removed from; empty when not recorded.
+  string workspace = 9;
+}
+
+message ListSavedCopiesResponse {
+  // Newest first.
+  repeated SavedCopy copies = 1;
+  // Records the journal holds in all (more than copies when the reply was capped).
+  uint32 total = 2;
 }
 
 // What the first-sync confirmation shows: the workspace and how many nodes the

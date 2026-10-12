@@ -800,22 +800,175 @@ impl ConflictJournal {
     /// Every record of every kind still on disk, oldest first.
     pub fn read_records(&self) -> Vec<JournalRecord> {
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
-        let mut out = Vec::new();
-        for path in [self.rotated_path(), self.path.clone()] {
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                match serde_json::from_str::<JournalLine>(line) {
-                    Ok(r) => out.push(r),
-                    Err(e) => {
-                        warn!(error = %e, file = %path.display(), "conflict journal: skipping unreadable line")
-                    }
+        read_records_at(&self.path)
+    }
+}
+
+/// Every record in the journal at `path` and its older generation (`….jsonl.1`), oldest
+/// first. A missing file is empty; a line that does not parse is skipped (logged) and the
+/// rest are kept.
+fn read_records_at(path: &Path) -> Vec<JournalRecord> {
+    let mut rotated = path.to_path_buf().into_os_string();
+    rotated.push(".1");
+    let mut out = Vec::new();
+    for file in [PathBuf::from(rotated), path.to_path_buf()] {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str::<JournalLine>(line) {
+                Ok(r) => out.push(r),
+                Err(e) => {
+                    warn!(error = %e, file = %file.display(), "conflict journal: skipping unreadable line")
                 }
             }
         }
-        out
     }
+    out
+}
+
+/// Records a list returns when the caller names no limit.
+pub const SAVED_COPIES_DEFAULT_LIMIT: usize = 100;
+/// Most records a list ever returns.
+pub const SAVED_COPIES_MAX_LIMIT: usize = 500;
+/// Most bytes of one record's text a list carries; a longer text is cut at a character
+/// boundary and flagged (the file still holds all of it).
+pub const SAVED_COPY_MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Most bytes of text a whole list carries, so one reply stays below a gRPC message limit.
+/// Records past it are left out of the list (`total` still counts them).
+pub const SAVED_COPIES_MAX_TOTAL_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Longest title, in characters.
+const SAVED_COPY_TITLE_CHARS: usize = 80;
+
+/// The `kind` of a [`SupersededEdit`] in a [`SavedCopy`].
+pub const KIND_SUPERSEDED_EDIT: &str = "superseded_edit";
+/// The `kind` of an [`UnsyncedNoteAtRemoval`] in a [`SavedCopy`].
+pub const KIND_UNSYNCED_NOTE_AT_REMOVAL: &str = "unsynced_note_at_removal";
+
+/// One journal record as a list shows it: what the person needs to recognise the text and
+/// take it back, none of the version bookkeeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedCopy {
+    /// [`KIND_SUPERSEDED_EDIT`] or [`KIND_UNSYNCED_NOTE_AT_REMOVAL`].
+    pub kind: &'static str,
+    /// When the copy was saved (the detection time of a superseded edit).
+    pub when: DateTime<Utc>,
+    pub node_id: String,
+    /// The first non-empty line of the text, cut to a short length; empty when there is no text.
+    pub title: String,
+    /// The saved text; empty when the record holds none (a refused delete).
+    pub text: String,
+    /// The text was cut at [`SAVED_COPY_MAX_TEXT_BYTES`].
+    pub text_truncated: bool,
+    /// `occ`, `delete_wins`, `rls` or `unsynced_at_removal`.
+    pub cause: &'static str,
+    /// `never_synced` or `edited_since_last_sync` for an unsynced note; empty otherwise.
+    pub reason: &'static str,
+    /// The workspace the person was removed from; empty when not recorded.
+    pub workspace: String,
+}
+
+/// The newest records of a journal and how many it holds in all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedCopyList {
+    pub copies: Vec<SavedCopy>,
+    /// Records on disk, including any the list left out.
+    pub total: usize,
+}
+
+fn title_of(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(SAVED_COPY_TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn cut_text(text: &str) -> (String, bool) {
+    if text.len() <= SAVED_COPY_MAX_TEXT_BYTES {
+        return (text.to_string(), false);
+    }
+    let mut end = SAVED_COPY_MAX_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn saved_copy(record: JournalRecord) -> SavedCopy {
+    match record {
+        JournalRecord::SupersededEdit(e) => {
+            let (text, text_truncated) = cut_text(e.losing_content.as_deref().unwrap_or(""));
+            SavedCopy {
+                kind: KIND_SUPERSEDED_EDIT,
+                when: e.detected_at,
+                node_id: e.node_id,
+                title: title_of(&text),
+                text,
+                text_truncated,
+                cause: e.cause.as_str(),
+                reason: "",
+                workspace: String::new(),
+            }
+        }
+        JournalRecord::UnsyncedNoteAtRemoval(n) => {
+            let (text, text_truncated) = cut_text(&n.content);
+            SavedCopy {
+                kind: KIND_UNSYNCED_NOTE_AT_REMOVAL,
+                when: n.saved_at,
+                node_id: n.node_id,
+                title: title_of(&text),
+                text,
+                text_truncated,
+                cause: ConflictCause::UnsyncedAtRemoval.as_str(),
+                reason: match n.reason {
+                    UnsyncedReason::NeverSynced => "never_synced",
+                    UnsyncedReason::EditedSinceLastSync => "edited_since_last_sync",
+                },
+                workspace: n.workspace.unwrap_or_default(),
+            }
+        }
+    }
+}
+
+/// The newest records (every kind) of `user_id`'s journal under `state_root`, newest first.
+///
+/// It reads the files directly, with no journal instance and no session: the journal must
+/// stay readable after a removal wipe and a sign-out, which is when a person needs it. A
+/// missing file is an empty list and an unreadable line is skipped. `limit` of 0 means
+/// [`SAVED_COPIES_DEFAULT_LIMIT`]; it is capped at [`SAVED_COPIES_MAX_LIMIT`], and the text
+/// of the whole list at [`SAVED_COPIES_MAX_TOTAL_TEXT_BYTES`] (at least one record is
+/// always returned when there is one).
+///
+/// The files are read without the journal's write lock: a rotation landing between the two
+/// reads can hide one generation from this call, and the next read shows it again. Accepted.
+pub fn list_saved_copies(state_root: &Path, user_id: &str, limit: usize) -> SavedCopyList {
+    let records = read_records_at(&ConflictJournal::path_for(state_root, user_id));
+    let total = records.len();
+    let limit = match limit {
+        0 => SAVED_COPIES_DEFAULT_LIMIT,
+        n => n.min(SAVED_COPIES_MAX_LIMIT),
+    };
+    // Reversed first so that records with the same time list the later-written one first.
+    let mut all: Vec<SavedCopy> = records.into_iter().rev().map(saved_copy).collect();
+    all.sort_by_key(|c| std::cmp::Reverse(c.when));
+    let mut copies = Vec::new();
+    let mut bytes = 0usize;
+    for copy in all.into_iter().take(limit) {
+        if !copies.is_empty() && bytes + copy.text.len() > SAVED_COPIES_MAX_TOTAL_TEXT_BYTES {
+            break;
+        }
+        bytes += copy.text.len();
+        copies.push(copy);
+    }
+    SavedCopyList { copies, total }
 }
 
 #[cfg(test)]
@@ -1384,5 +1537,236 @@ mod tests {
         assert!(j.record_unsynced_note(&unsynced("n1", "x")).is_err());
         assert!(rx.try_recv().is_err());
         assert!(j.read_unsynced_notes().is_empty());
+    }
+
+    fn at_time(mut e: SupersededEdit, secs: i64) -> SupersededEdit {
+        e.detected_at = DateTime::from_timestamp(secs, 0).unwrap();
+        e
+    }
+
+    fn saved_at(mut n: UnsyncedNoteAtRemoval, secs: i64) -> UnsyncedNoteAtRemoval {
+        n.saved_at = DateTime::from_timestamp(secs, 0).unwrap();
+        n
+    }
+
+    #[test]
+    fn listing_a_missing_journal_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = list_saved_copies(dir.path(), "nobody", 0);
+        assert_eq!(list.copies, vec![]);
+        assert_eq!(list.total, 0);
+    }
+
+    #[test]
+    fn listing_shows_both_kinds_newest_first_with_their_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        j.record(&at_time(edit("a", ConflictCause::Occ), 100))
+            .unwrap();
+        j.record_unsynced_note(&saved_at(unsynced("b", "\n  second line first\nrest"), 300))
+            .unwrap();
+        j.record(&at_time(edit("c", ConflictCause::DeleteWins), 200))
+            .unwrap();
+
+        let list = list_saved_copies(dir.path(), "u", 0);
+        assert_eq!(list.total, 3);
+        let got: Vec<_> = list
+            .copies
+            .iter()
+            .map(|c| (c.node_id.as_str(), c.kind, c.cause, c.reason))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "b",
+                    KIND_UNSYNCED_NOTE_AT_REMOVAL,
+                    "unsynced_at_removal",
+                    "never_synced"
+                ),
+                ("c", KIND_SUPERSEDED_EDIT, "delete_wins", ""),
+                ("a", KIND_SUPERSEDED_EDIT, "occ", ""),
+            ]
+        );
+        let note = &list.copies[0];
+        assert_eq!(note.text, "\n  second line first\nrest");
+        assert_eq!(note.title, "second line first");
+        assert_eq!(note.workspace, "Acme");
+        assert_eq!(note.when, DateTime::from_timestamp(300, 0).unwrap());
+        assert_eq!(list.copies[2].text, "content of a");
+        assert_eq!(
+            list.copies[2].when,
+            DateTime::from_timestamp(100, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn listing_skips_a_corrupt_line_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        j.record(&at_time(edit("a", ConflictCause::Occ), 100))
+            .unwrap();
+        let path = ConflictJournal::path_for(dir.path(), "u");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{{not json at all").unwrap();
+        writeln!(f, "{{\"kind\":\"a_future_kind\"}}").unwrap();
+        drop(f);
+        j.record(&at_time(edit("b", ConflictCause::Rls), 200))
+            .unwrap();
+
+        let list = list_saved_copies(dir.path(), "u", 0);
+        let ids: Vec<_> = list.copies.iter().map(|c| c.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "a"]);
+        assert_eq!(list.total, 2);
+    }
+
+    #[test]
+    fn listing_reads_the_older_generation_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |e: &SupersededEdit| {
+            serde_json::to_string(&JournalRecord::SupersededEdit(e.clone())).unwrap()
+        };
+        let cur = ConflictJournal::path_for(dir.path(), "u");
+        let mut old = cur.clone().into_os_string();
+        old.push(".1");
+        std::fs::write(
+            &old,
+            line(&at_time(edit("old", ConflictCause::Occ), 10)) + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &cur,
+            line(&at_time(edit("new", ConflictCause::Occ), 20)) + "\n",
+        )
+        .unwrap();
+        let list = list_saved_copies(dir.path(), "u", 0);
+        let ids: Vec<_> = list.copies.iter().map(|c| c.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["new", "old"]);
+    }
+
+    #[test]
+    fn listing_ties_put_the_later_written_record_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        j.record(&at_time(edit("first", ConflictCause::Occ), 50))
+            .unwrap();
+        j.record(&at_time(edit("second", ConflictCause::Occ), 50))
+            .unwrap();
+        let list = list_saved_copies(dir.path(), "u", 0);
+        let ids: Vec<_> = list.copies.iter().map(|c| c.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["second", "first"]);
+    }
+
+    #[test]
+    fn listing_caps_the_count_and_reports_the_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        for i in 0..7 {
+            j.record(&at_time(
+                edit(&format!("n{i}"), ConflictCause::Occ),
+                100 + i,
+            ))
+            .unwrap();
+        }
+        let list = list_saved_copies(dir.path(), "u", 3);
+        let ids: Vec<_> = list.copies.iter().map(|c| c.node_id.as_str()).collect();
+        assert_eq!(ids, vec!["n6", "n5", "n4"]);
+        assert_eq!(list.total, 7);
+        // 0 means the default, which holds all seven; a huge limit is clamped.
+        assert_eq!(list_saved_copies(dir.path(), "u", 0).copies.len(), 7);
+        assert_eq!(
+            list_saved_copies(dir.path(), "u", 1_000_000).copies.len(),
+            7
+        );
+    }
+
+    #[test]
+    fn listing_clamps_the_limit_to_the_maximum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ConflictJournal::path_for(dir.path(), "u");
+        let mut text = String::new();
+        for i in 0..(SAVED_COPIES_MAX_LIMIT + 5) {
+            let e = at_time(
+                SupersededEdit::new(format!("n{i}"), ConflictCause::Rls),
+                i as i64,
+            );
+            text.push_str(&serde_json::to_string(&JournalRecord::SupersededEdit(e)).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        let list = list_saved_copies(dir.path(), "u", usize::MAX);
+        assert_eq!(list.copies.len(), SAVED_COPIES_MAX_LIMIT);
+        assert_eq!(list.total, SAVED_COPIES_MAX_LIMIT + 5);
+    }
+
+    #[test]
+    fn listing_cuts_a_long_text_at_a_character_boundary_and_flags_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        // 3-byte characters: the cut point falls inside one.
+        let long = "\u{20ac}".repeat(SAVED_COPY_MAX_TEXT_BYTES);
+        j.record(&SupersededEdit::new("n", ConflictCause::Occ).losing(Some(long), None, None))
+            .unwrap();
+        let c = &list_saved_copies(dir.path(), "u", 0).copies[0];
+        assert!(c.text_truncated);
+        assert!(c.text.len() <= SAVED_COPY_MAX_TEXT_BYTES);
+        assert!(c.text.len() > SAVED_COPY_MAX_TEXT_BYTES - 3);
+        assert!(c.title.ends_with("..."));
+        assert_eq!(c.title.chars().count(), SAVED_COPY_TITLE_CHARS + 3);
+        // A short text is whole and not flagged.
+        j.record(&at_time(edit("s", ConflictCause::Occ), 4_000_000_000))
+            .unwrap();
+        let c = &list_saved_copies(dir.path(), "u", 0).copies[0];
+        assert!(!c.text_truncated);
+        assert_eq!(c.text, "content of s");
+    }
+
+    #[test]
+    fn listing_stops_at_the_total_text_budget_but_always_returns_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        let big = "x".repeat(SAVED_COPY_MAX_TEXT_BYTES);
+        let n = SAVED_COPIES_MAX_TOTAL_TEXT_BYTES / SAVED_COPY_MAX_TEXT_BYTES + 3;
+        for i in 0..n {
+            j.record(&at_time(
+                SupersededEdit::new(format!("n{i}"), ConflictCause::Occ).losing(
+                    Some(format!("{i}{big}")),
+                    None,
+                    None,
+                ),
+                i as i64,
+            ))
+            .unwrap();
+        }
+        let list = list_saved_copies(dir.path(), "u", 0);
+        assert_eq!(list.total, n);
+        assert!(list.copies.len() < n);
+        assert!(!list.copies.is_empty());
+        let bytes: usize = list.copies.iter().map(|c| c.text.len()).sum();
+        assert!(bytes <= SAVED_COPIES_MAX_TOTAL_TEXT_BYTES);
+        assert_eq!(list.copies[0].node_id, format!("n{}", n - 1));
+    }
+
+    #[test]
+    fn a_record_without_text_lists_with_an_empty_text_and_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        j.record(&SupersededEdit::new("gone", ConflictCause::Rls))
+            .unwrap();
+        let c = &list_saved_copies(dir.path(), "u", 0).copies[0];
+        assert_eq!((c.text.as_str(), c.title.as_str()), ("", ""));
+        assert_eq!(c.cause, "rls");
+    }
+
+    #[test]
+    fn listing_another_users_journal_shows_nothing_of_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "alice", notice_channel());
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        assert!(list_saved_copies(dir.path(), "bob", 0).copies.is_empty());
+        assert_eq!(list_saved_copies(dir.path(), "alice", 0).copies.len(), 1);
     }
 }

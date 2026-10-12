@@ -21,6 +21,7 @@ const COMMANDS: &[&str] = &[
     "confirm_first_sync",
     "subscribe_conflicts",
     "uninstall_sync",
+    "list_saved_copies",
 ];
 
 /// The daemon's gRPC surface; the plugin generates its client from the daemon's own proto file,

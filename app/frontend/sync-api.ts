@@ -56,6 +56,9 @@ export const uninstallSync = () => invoke<UninstallReport>(`${PLUGIN}|uninstall_
 /** Idempotent: starts the plugin's forwarder of the daemon's conflict notifications as `sync:conflict` events. */
 export const subscribeConflicts = () => invoke<void>(`${PLUGIN}|subscribe_conflicts`);
 
+/** The copies the local conflict journal holds, newest first (works signed out). */
+export const listSavedCopies = () => invoke<unknown>(`${PLUGIN}|list_saved_copies`);
+
 /** Calls `handler` with every conflict notification the daemon reports; resolves to the unsubscribe function. */
 export function onConflict(handler: (conflict: ConflictEvent) => void): Promise<UnlistenFn> {
   return listen<ConflictEvent>(CONFLICT_EVENT, (event) => handler(event.payload));
