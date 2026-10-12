@@ -1,6 +1,6 @@
 [package]
 name = "nodespaced-sync"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "NodeSpace Sync daemon: composes nodespace-daemon (community) with CloudSyncService"
 publish = false
@@ -89,6 +89,9 @@ protoc-bin-vendored = "3"
 # Per-OS keychain backend (see the note by the keychain dependency above).
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# openat/dup2/fcntl for the daemon's own log under the machine-wide LaunchAgent
+# (src/service_log.rs).
+libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
