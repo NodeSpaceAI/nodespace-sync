@@ -5,7 +5,7 @@
 // that answers `--edition` with `sync` (needs the Xcode command line tools; otherwise skipped).
 // Nothing is installed; the packages are only expanded into temporary directories.
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { chmodSync, existsSync, readFileSync, readdirSync, statSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from 'fs';
 import { join } from 'path';
 import { RES, SCRIPTS, REPO, SYNC_VERSION, cleanupAll, editionBinary, makeSyncApp, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
 
@@ -76,6 +76,30 @@ describe.skipIf(!can)('--dry-run', () => {
     expect(plutil(join(p, 'Applications/NodeSpace.app/Contents/Info.plist'), 'NodeSpaceProduct')).toBe('sync');
   });
 
+  test('the CLI finds the skill installer and the skill beside it in /usr/local/bin, through symlinks into the bundle', () => {
+    const p = join(component, 'Payload');
+    const binDir = join(p, 'usr/local/bin');
+    const app = join(p, 'Applications/NodeSpace.app');
+    for (const [name, target] of [
+      ['nodespace-skill-installer', 'Contents/MacOS/nodespace-skill-installer'],
+      ['skill', 'Contents/Resources/resources/skill'],
+    ]) {
+      expect(lstatSync(join(binDir, name)).isSymbolicLink()).toBe(true);
+      // Relative, so it resolves under any install root and never names a build machine.
+      expect(readlinkSync(join(binDir, name))).toBe(`../../../Applications/NodeSpace.app/${target}`);
+      expect(realpathSync(join(binDir, name))).toBe(realpathSync(join(app, target)));
+    }
+    // What core's CLI checks: the sidecar exists, and skill/SKILL.md exists, both beside the CLI.
+    expect(existsSync(join(binDir, 'nodespace-skill-installer'))).toBe(true);
+    expect(existsSync(join(binDir, 'skill', 'SKILL.md'))).toBe(true);
+  });
+
+  test('nothing is added to Contents/MacOS of the signed app for it', () => {
+    const macos = join(component, 'Payload/Applications/NodeSpace.app/Contents/MacOS');
+    expect(readdirSync(macos).sort()).toEqual(['nodespace', 'nodespace-skill-installer', 'nodespace-sync-app', 'nodespaced']);
+    for (const f of readdirSync(macos)) expect(lstatSync(join(macos, f)).isSymbolicLink()).toBe(false);
+  });
+
   test('the install scripts are in the package, with the core version filled in and no placeholder left', () => {
     const pre = read(join(component, 'Scripts/preinstall'));
     expect(pre).toContain('BASE_CORE_VERSION="0.3.4"');
@@ -131,6 +155,17 @@ describe.skipIf(!can)('failures before anything is built', () => {
 
   test('a missing app bundle fails the build', () => {
     expect(build(['--dry-run'], {}, {}, false).r.err).toContain('app bundle not found');
+  });
+
+  test('an app without the skill installer or its resources fails the build, and no package is left', () => {
+    const b = build(['--dry-run'], {}, { skill: false });
+    expect(b.r.status).not.toBe(0);
+    expect(b.r.err).toContain('nodespace-skill-installer');
+    expect(b.pkgs).toEqual([]);
+    const noResources = build(['--dry-run'], {}, { skill: 'installer-only' });
+    expect(noResources.r.status).not.toBe(0);
+    expect(noResources.r.err).toContain('resources/skill/SKILL.md');
+    expect(noResources.pkgs).toEqual([]);
   });
 
   test('a stale core daemon (one that does not report sync) fails the build', () => {

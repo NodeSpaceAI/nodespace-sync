@@ -7,6 +7,10 @@
 #   /Applications/NodeSpace.app                          the Sync app (NodeSpaceProduct = sync)
 #   /usr/local/bin/nodespaced                            the Sync daemon, replacing core's
 #   /usr/local/bin/nodespace                             core's CLI, the one the app bundles
+#   /usr/local/bin/nodespace-skill-installer, skill      symlinks into the bundle (the installer in
+#                                                        Contents/MacOS, the resources in
+#                                                        Contents/Resources/resources/skill), where
+#                                                        `nodespace skill ...` looks beside the CLI
 #   /Library/LaunchAgents/app.nodespace.daemon.plist     the shared label, nodespaced --tray,
 #                                                        KeepAlive { SuccessfulExit = false }, and the
 #                                                        three NODESPACED_SYNC_* variables
@@ -139,6 +143,9 @@ chmod 755 "$PAYLOAD_ROOT/usr/local/bin/nodespace" "$PAYLOAD_ROOT/usr/local/bin/$
 ditto --norsrc --noextattr --noqtn "$TAURI_APP_PATH" "$PAYLOAD_ROOT/Applications/NodeSpace.app"
 # The app's executables must be executable on the target (a CI artifact round trip can drop the bit).
 chmod 755 "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/MacOS/"*
+# `nodespace skill ...` looks for the skill installer and the skill beside the CLI: link them
+# (see ns_link_skill_tools) rather than add files to the signed bundle.
+ns_link_skill_tools "$PAYLOAD_ROOT/Applications/NodeSpace.app" "$PAYLOAD_ROOT/usr/local/bin" "../../../Applications/NodeSpace.app" || exit 1
 # The uninstaller ships inside the bundle, before signing, so the seal covers it (ADR-084 section 6.1).
 cp -X "$SCRIPTS_DIR/uninstall-sync.sh" "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh"
 chmod 755 "$PAYLOAD_ROOT/Applications/NodeSpace.app/Contents/Resources/uninstall-sync.sh"

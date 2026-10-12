@@ -78,6 +78,7 @@ export interface AppOptions {
   coreVersion?: string | null;   // NodeSpaceCoreVersion
   version?: string;              // CFBundleShortVersionString
   identifier?: string;
+  skill?: boolean | 'installer-only'; // ship the skill installer sidecar and its resources (default true)
 }
 
 /** Writes a bundle's Info.plist. */
@@ -122,6 +123,13 @@ export function makeSyncApp(root: string, bin: string, o: AppOptions = {}): stri
     chmodSync(dest, 0o755);
   }
   mkdirSync(join(app, 'Contents', 'Resources'), { recursive: true });
+  if (o.skill !== false) {
+    // The skill installer is an externalBin (Contents/MacOS); its resources are bundle resources.
+    const installer = join(app, 'Contents', 'MacOS', 'nodespace-skill-installer');
+    writeFileSync(installer, readFileSync(bin));
+    chmodSync(installer, 0o755);
+    if (o.skill !== 'installer-only') plainFile(join(app, 'Contents', 'Resources', 'resources', 'skill', 'SKILL.md'), '# skill\n');
+  }
   return app;
 }
 

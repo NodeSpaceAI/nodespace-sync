@@ -18,6 +18,9 @@
 #     daemon binaries (/usr/local/bin/nodespaced and each user's ~/.nodespace/bin/nodespaced)
 #   - removes /Applications/NodeSpace.app only when it declares NodeSpaceProduct = sync, and the
 #     package receipt
+#   - removes the two symlinks the package adds beside the CLI so `nodespace skill ...` works
+#     (/usr/local/bin/nodespace-skill-installer and /usr/local/bin/skill), only when they are
+#     symlinks into NodeSpace.app
 #   - points the person to core's download
 # What it never touches: /usr/local/bin/nodespace (core's CLI) and everything under
 # ~/.nodespace except the daemon's own runtime files (socket, lock) and the staged daemon
@@ -66,6 +69,8 @@ PKG_ID="com.nodespace.sync.pkg"
 APP="${ROOT}/Applications/NodeSpace.app"
 SYSTEM_PLIST="${ROOT}/Library/LaunchAgents/app.nodespace.daemon.plist"
 SYSTEM_DAEMON="${ROOT}/usr/local/bin/nodespaced"
+# The package's symlinks into the app bundle, where core's CLI looks for the skill installer.
+SKILL_LINKS=("${ROOT}/usr/local/bin/nodespace-skill-installer" "${ROOT}/usr/local/bin/skill")
 CORE_DOWNLOAD="https://github.com/NodeSpaceAI/nodespace-core/releases/latest"
 NOTHING_TO_REMOVE_EXIT=3
 
@@ -136,6 +141,18 @@ HAS_RECEIPT=0
 
 # True when the path exists at all (a dangling symlink counts).
 exists() { [[ -e "$1" || -L "$1" ]]; }
+
+# Removes the package's skill symlinks; a path that is not a symlink into NodeSpace.app (another
+# install's real file or directory, or a link elsewhere) is never touched. readlink prints
+# nothing for a path that is not a symlink.
+remove_skill_links() {
+    local link target
+    for link in "${SKILL_LINKS[@]}"; do
+        target="$(readlink "${link}" 2>/dev/null || true)"
+        [[ "${target}" == *NodeSpace.app/Contents/* ]] || continue
+        remove_file "${link#"${ROOT}"}" "${link}"
+    done
+}
 
 # True when the plist is Sync's registration: it runs a program named nodespaced.
 is_sync_plist() {
@@ -263,6 +280,7 @@ if [[ "${SYNC_PRESENT}" == 1 ]]; then
                 remove_file "${SYSTEM_PLIST#"${ROOT}"}" "${SYSTEM_PLIST}"
             fi
             remove_file "${SYSTEM_DAEMON#"${ROOT}"}" "${SYSTEM_DAEMON}"
+            remove_skill_links
         fi
         if [[ "${APP_PRODUCT}" == "sync" ]]; then
             if rm -rf "${APP}"; then
