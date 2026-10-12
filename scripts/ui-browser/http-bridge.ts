@@ -140,6 +140,14 @@ export async function listen(event: string, handler: Listener): Promise<() => vo
   return () => listeners.get(event)?.delete(handler);
 }
 
+/**
+ * Core modules the page imports ask whether they run under Tauri. They are told yes, as in the
+ * simulation (tauri-mock.ts); the commands this bridge does not serve are refused as unknown.
+ */
+export function isTauri() {
+  return true;
+}
+
 export function convertFileSrc(path: string) {
   return path;
 }
