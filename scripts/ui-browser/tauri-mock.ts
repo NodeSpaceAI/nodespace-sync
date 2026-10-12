@@ -186,7 +186,16 @@ const handlers: Record<string, Handler> = {
   uninstall_sync: () => uninstallReport
 };
 
+/**
+ * Core's own commands (not the plugin's), answered only when a page installs a reply through
+ * `control.host`: the shell page mounts core's real first-launch wizard, which asks core for
+ * the onboarding status. Every other core command fails the way Tauri fails for an unknown one.
+ * Not recorded in `calls`, which holds the plugin's commands only.
+ */
+const host = new Map<string, unknown>();
+
 export async function invoke<T>(command: string, args?: Args): Promise<T> {
+  if (host.has(command)) return structuredClone(host.get(command)) as T;
   if (!command.startsWith(PREFIX)) throw `Command ${command} not found`;
   const name = command.slice(PREFIX.length);
   calls.push({ command: name, args });
@@ -217,6 +226,11 @@ export async function listen(event: string, handler: Listener): Promise<() => vo
   if (!listeners.has(event)) listeners.set(event, new Set());
   listeners.get(event)!.add(handler);
   return () => listeners.get(event)?.delete(handler);
+}
+
+/** Core modules the shell page imports ask whether they run under Tauri; here they do. */
+export function isTauri() {
+  return true;
 }
 
 /** Replaces the page's tauri internals for components that read them directly (none today). */
@@ -267,6 +281,10 @@ const control = {
   release(command: string) {
     holdReleases.get(command)?.();
     holdReleases.delete(command);
+  },
+  /** Answers core's own `command` with `reply` from now on (see `host` above). */
+  host(command: string, reply: unknown) {
+    host.set(command, reply);
   },
   /** Core connects the plugin (preset `linkLater`): kept subscriptions start, the status forwarder sends the current state. */
   link() {
