@@ -4,6 +4,7 @@
 // is not in the build under test: the detail names the owner). BLOCKED is never silent success.
 import { Blocked, Daemon, asRole, env, pg, q, results, sleep, step, table, until } from "./lib.ts";
 import { $ } from "bun";
+import { createHmac } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 const E2E = process.env.E2E ?? "/private/tmp/e2e";
 
@@ -644,44 +645,108 @@ await step("18b", "transfer_ownership, operator-run, to a tenant admin the owner
   return `owner is now M, O is tenant_admin, one owner; O's SetPersonRole on M refused ("${demote.slice(0, 90)}"); M's ListPeople=${JSON.stringify(seen)}`;
 });
 
-const P = { id: "00000000-0000-4000-8000-0000000000c1", email: "p@example.test" };
-await step("19", "gdpr_erase_person (service-run) on a bound person who authored content: the authored nodes and the person node leave id-only tombstones, nothing of the person is left, and BOTH devices apply them", "cloud+sync", async () => {
-  // P: a third member, added in the app, who "signed in" on a device we do not run (the database rows bind_identity would write), and wrote notes
-  const added = await dM.client.call("sync", "AddPerson", { email: P.email, role: "member" }); // M is the owner now
+// The erasure takes the operator's keyed pseudonym token: the first 12 hex digits of HMAC-SHA256(key, '<workspace schema>:<uid>')
+// (the cloud's scripts/gdpr-erase.ts pseudonymToken). The rig uses a fixed throwaway key.
+const PSEUDONYM_KEY = "0f".repeat(32);
+const tokenOf = (uid: string) => createHmac("sha256", PSEUDONYM_KEY).update(`${SCHEMA}:${uid.toLowerCase()}`).digest("hex").slice(0, 12);
+const erase = (pp: string, token: string) => q(`select ${SCHEMA}.gdpr_erase_person($1, $2)`, [pp, token]);
+type Subject = { uid: string; email: string; pp: string; authored: string[]; addedEmail: string; addedPp: string };
+// A subject: a tenant admin added in the app by M, "signed in" on a device we do not run (the database rows bind_identity would write),
+// who wrote two notes and added one person (add_person as that admin, so the cloud stamps the person node created_by = the subject).
+const makeSubject = async (uid: string, email: string, addedEmail: string, label: string): Promise<Subject> => {
+  const added = await dM.client.call("sync", "AddPerson", { email, role: "member" }); // M is the owner now
   if (added.outcome !== "added") throw new Error(`AddPerson answered ${JSON.stringify(added)}`);
-  const [ent] = await q(`select person_node_id from ${SCHEMA}.allowed_emails where email = $1`, [P.email]);
+  const [ent] = await q(`select person_node_id from ${SCHEMA}.allowed_emails where email = $1`, [email]);
   const pp = ent.person_node_id as string;
   await pg.begin(async (tx: any) => {
-    await tx.unsafe(`insert into auth.users(id,email,email_confirmed_at) values ($1,$2,now()) on conflict (id) do nothing`, [P.id, P.email]);
-    await tx.unsafe(`insert into ${SCHEMA}.auth_identities (person_node_id, supabase_uid, status, role) values ($1, $2::uuid, 'active', 'member')`, [pp, P.id]);
-    await tx.unsafe(`update ${SCHEMA}.allowed_emails set claimed_by = $2::uuid where email = $1`, [P.email, P.id]);
+    await tx.unsafe(`insert into auth.users(id,email,email_confirmed_at) values ($1,$2,now()) on conflict (id) do nothing`, [uid, email]);
+    await tx.unsafe(`insert into ${SCHEMA}.auth_identities (person_node_id, supabase_uid, status, role) values ($1, $2::uuid, 'active', 'tenant_admin')`, [pp, uid]);
+    await tx.unsafe(`update ${SCHEMA}.allowed_emails set claimed_by = $2::uuid where email = $1`, [email, uid]);
   });
   const authored: string[] = [];
-  for (const text of ["P's note one", "P's note two"]) {
+  for (const text of [`${label}'s note one`, `${label}'s note two`]) {
     const id = crypto.randomUUID(); authored.push(id);
     await pg.begin(async (tx: any) => {
-      await tx.unsafe(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'text', $2, '{}'::jsonb, 1, $3::uuid)`, [id, text, P.id]);
+      await tx.unsafe(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'text', $2, '{}'::jsonb, 1, $3::uuid)`, [id, text, uid]);
       await tx.unsafe(`insert into ${SCHEMA}.relationships (id, in_node, out_node, relationship_type) values ($1::uuid, $2, $3, 'member_of')`, [crypto.randomUUID(), DEFAULT_COLLECTION, id]);
     });
   }
+  const out = await asUser(uid, `select ${SCHEMA}.add_person('${addedEmail}', 'member') as r`);
+  const addedPp = (typeof out[0].r === "string" ? JSON.parse(out[0].r) : out[0].r).person_node_id as string;
+  const [by] = await q(`select created_by::text cb from ${SCHEMA}.nodes where id = $1`, [addedPp]);
+  if (by?.cb !== uid) throw new Error(`the person ${label} added was not stamped with ${label} as creator: ${JSON.stringify(by)}`);
+  return { uid, email, pp, authored, addedEmail, addedPp };
+};
+const placeholderOf = async (addedPp: string) => {
+  const [r] = await q(`select n.created_by::text cb, ph.id, ph.node_type, ph.content, ph.properties::text props, ph.is_deleted from ${SCHEMA}.nodes n left join ${SCHEMA}.nodes ph on ph.id = n.created_by::text where n.id = $1`, [addedPp]);
+  return r as any;
+};
+
+const P = { id: "00000000-0000-4000-8000-0000000000c1", email: "p@example.test", added: "pq@example.test" };
+const P2 = { id: "00000000-0000-4000-8000-0000000000c2", email: "p2@example.test", added: "p2q@example.test" };
+let phP = "", tokP = "";
+await step("19", "gdpr_erase_person(person, token) (service-run) on a bound person who authored content and added a person: the authored nodes and the person node leave id-only tombstones, nothing of the person is left, the person they added keeps its node, entry and role under a deleted_<token> placeholder, and BOTH devices apply the tombstones and never receive the placeholder", "cloud+sync", async () => {
+  const sp = await makeSubject(P.id, P.email, P.added, "P");
+  const { pp, authored } = sp;
   for (const d of [dO, dM]) for (const id of authored) await until(`${d.name} receives P's note`, async () => (await content(d, id)) != null, 90000, 1000);
   const control = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M's own note, must survive the erasure of P" });
   await until("control in the cloud", async () => cloudNode(control.nodeId), 25000);
   const erased = [...authored, pp];
   const versions = Object.fromEntries((await q(`select id, version from ${SCHEMA}.nodes where id in (${idsIn(erased)})`)).map((r: any) => [r.id, r.version]));
-  const byUser = await refused(() => asUser(M.id, `select ${SCHEMA}.gdpr_erase_person('${pp}')`)); // person node id from the database
+  const [qBefore] = await q(`select ae.email, ae.role, ae.status from ${SCHEMA}.allowed_emails ae where ae.person_node_id = $1`, [sp.addedPp]);
+  tokP = tokenOf(P.id);
+  const byUser = await refused(() => asUser(M.id, `select ${SCHEMA}.gdpr_erase_person('${pp}', '${tokP}')`)); // person node id from the database
   if (!/permission denied|erasure runs only/i.test(byUser)) throw new Error(`a workspace user could run the erasure: "${byUser}"`);
-  await q(`select ${SCHEMA}.gdpr_erase_person($1)`, [pp]);
+  const oneArg = await refused(() => q(`select ${SCHEMA}.gdpr_erase_person($1)`, [pp]));
+  if (!/does not exist/i.test(oneArg)) throw new Error(`the old one-argument erasure still exists or failed differently: "${oneArg}"`);
+  for (const bad of ["", "ZZZZZZZZZZZZ", "abc", "0123456789abcdef"]) {
+    const r = await refused(() => erase(pp, bad));
+    if (!/pseudonym token/i.test(r)) throw new Error(`token "${bad}" was not refused for the right reason: "${r}"`);
+  }
+  if ((await q(`select 1 from ${SCHEMA}.nodes where id = $1 and not is_deleted`, [pp])).length !== 1) throw new Error("a refused erasure changed the person");
+  await erase(pp, tokP);
   const rows = await q(`select id, content, properties::text props, created_by::text cb, is_deleted, version from ${SCHEMA}.nodes where id in (${idsIn(erased)})`);
   const live = rows.filter((r: any) => !r.is_deleted), notBare = rows.filter((r: any) => r.is_deleted && (r.content !== "" || r.props !== "{}" || r.cb !== null));
   const notBumped = rows.filter((r: any) => !(r.version > versions[r.id]));
   const [left] = await q(`select (select count(*)::int from ${SCHEMA}.nodes where created_by = $1) a, (select count(*)::int from ${SCHEMA}.auth_identities where supabase_uid = $1) b, (select count(*)::int from ${SCHEMA}.allowed_emails where person_node_id = $2 or claimed_by = $1) c, (select count(*)::int from ${SCHEMA}.relationships where in_node in (${idsIn(erased)}) or out_node in (${idsIn(erased)})) d`, [P.id, pp]);
   if (rows.length !== erased.length || live.length || notBare.length || notBumped.length) throw new Error(`tombstones: ${rows.length}/${erased.length} rows, live=${live.length}, not id-only=${JSON.stringify(notBare.slice(0, 2))}, version not bumped=${notBumped.length}`);
   if (left.a || left.b || left.c || left.d) throw new Error(`left behind: nodes by P=${left.a}, identity=${left.b}, allowed_emails=${left.c}, edges=${left.d}`);
+  // the person P added is NOT erased: node, entry and role stay; the creator is the keyed placeholder
+  const [qNode] = await q(`select is_deleted, node_type from ${SCHEMA}.nodes where id = $1`, [sp.addedPp]);
+  const [qAfter] = await q(`select ae.email, ae.role, ae.status from ${SCHEMA}.allowed_emails ae where ae.person_node_id = $1`, [sp.addedPp]);
+  if (!qNode || qNode.is_deleted || qNode.node_type !== "person") throw new Error(`the person P added did not survive: ${JSON.stringify(qNode)}`);
+  if (JSON.stringify(qAfter) !== JSON.stringify(qBefore) || qAfter?.role !== "member" || qAfter.status !== "active") throw new Error(`the added person's entry changed: before ${JSON.stringify(qBefore)} after ${JSON.stringify(qAfter)}`);
+  const ph = await placeholderOf(sp.addedPp);
+  phP = ph.id;
+  if (!ph.id || ph.cb !== ph.id || ph.node_type !== "deleted_person" || ph.content !== `deleted_${tokP}` || ph.is_deleted) throw new Error(`the added person's creator is not the placeholder: ${JSON.stringify(ph)}`);
+  if (ph.id === P.id || ph.props.includes(P.id) || ph.props.includes(pp)) throw new Error(`the placeholder carries the erased person's identifiers: ${JSON.stringify(ph)}`);
+  const [phEdges] = await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 or out_node = $1`, [ph.id]);
+  if (phEdges.n) throw new Error(`the placeholder is filed somewhere (${phEdges.n} edges)`);
   const gone = (d: Daemon, id: string) => d.client.call("node", "GetNode", { nodeId: id }).then(() => false, (e: any) => e.grpc?.code === 5);
   for (const d of [dO, dM]) await until(`${d.name} applies the tombstones`, async () => { for (const id of [...authored, pp]) if (!(await gone(d, id))) return false; return true; }, 120000, 2000);
   if ((await content(dM, control.nodeId)) !== "M's own note, must survive the erasure of P") throw new Error("M's own note is gone");
-  return `P's ${authored.length} notes and person node erased: each left an id-only tombstone with a higher version (no content, properties or creator); no identity, allowed_emails entry or edge left; a workspace user cannot run it; both devices (O and M) removed the notes locally and M kept its own note`;
+  // clients never receive the placeholder: a note written after the erasure reaches the other device, so the pull has run
+  const after = await dO.client.call("node", "CreateNode", { nodeType: "text", content: "O's note after P's erasure" });
+  await until("M receives O's later note", async () => (await content(dM, after.nodeId)) != null, 90000, 1000);
+  for (const d of [dO, dM]) if (!(await gone(d, ph.id))) throw new Error(`${d.name} holds the deleted_person placeholder`);
+  const asM = await asUser(M.id, `select id from ${SCHEMA}.nodes where id = '${ph.id}'`);
+  if (asM.length) throw new Error("a workspace user can read the placeholder through RLS");
+  return `P's ${authored.length} notes and person node erased (id-only tombstones, higher versions; no identity, entry or edge left; a workspace user, the old one-argument form and four malformed tokens are refused); the person P added kept node, entry and role, created_by -> placeholder ${ph.id.slice(0, 8)} named deleted_${tokP}; neither device holds the placeholder and RLS hides it from members; M kept its own note`;
+});
+
+await step("19b", "a second erasure (another person who added someone) creates a different placeholder, and the first one and its person are untouched", "cloud", async () => {
+  const sp = await makeSubject(P2.id, P2.email, P2.added, "P2");
+  const tok2 = tokenOf(P2.id);
+  if (tok2 === tokP) throw new Error("two subjects share a pseudonym token");
+  await erase(sp.pp, tok2);
+  const ph2 = await placeholderOf(sp.addedPp);
+  if (!ph2.id || ph2.node_type !== "deleted_person" || ph2.content !== `deleted_${tok2}`) throw new Error(`second placeholder wrong: ${JSON.stringify(ph2)}`);
+  if (ph2.id === phP) throw new Error("the two erasures share one placeholder");
+  const [first] = await q(`select content from ${SCHEMA}.nodes where id = $1 and node_type = 'deleted_person'`, [phP]);
+  if (first?.content !== `deleted_${tokP}`) throw new Error(`the first placeholder changed: ${JSON.stringify(first)}`);
+  const [n] = await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'deleted_person'`);
+  if (n.n !== 2) throw new Error(`expected exactly two placeholders, found ${n.n}`);
+  return `deleted_${tok2} (${ph2.id.slice(0, 8)}) differs from deleted_${tokP} (${phP.slice(0, 8)}); two placeholders in all`;
 });
 // ---- a second workspace on the same device (sign-in, switch, cancel, device-local sign-out) ----
 const B_SCHEMA = "tenant_wsb", B_NAME = "E2E Workspace B";
