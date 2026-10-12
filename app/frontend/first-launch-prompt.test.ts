@@ -1,8 +1,9 @@
 // The first-launch prompt: shown once to a signed-out person, never to a signed-in one.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import FirstLaunchPrompt from './first-launch-prompt.svelte';
 import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION } from './account';
+import { installFakeMutationObserver } from './fixtures/fake-mutation-observer';
 
 const mockInvoke = vi.fn();
 let emit: (status: unknown) => void = () => {};
@@ -115,5 +116,71 @@ describe('the first-launch prompt', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
 
     expect((await screen.findByTestId('first-launch-failure')).textContent).toContain('no sync host');
+  });
+});
+
+describe('the first-launch prompt next to another modal (core\'s first-launch wizard)', () => {
+  let observer: ReturnType<typeof installFakeMutationObserver>;
+  beforeEach(() => {
+    cleanup();
+    document.body.innerHTML = '';
+    localStorage.clear();
+    mockInvoke.mockReset();
+    observer = installFakeMutationObserver();
+  });
+  afterEach(() => {
+    cleanup();
+    observer.restore();
+  });
+
+  function wizard(): HTMLElement {
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.innerHTML = '<button type="button">Next</button>';
+    document.body.appendChild(modal);
+    return modal;
+  }
+
+  it('waits while the other modal is open, opens once it is gone, and the wait is no answer', async () => {
+    const other = wizard();
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+    expect(localStorage.getItem(FIRST_LAUNCH_SEEN_KEY)).toBeNull();
+
+    other.remove();
+    observer.deliver();
+
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+    expect(screen.getByTestId('first-launch-prompt').hasAttribute('data-sync-chrome-modal')).toBe(true);
+  });
+
+  it('steps aside for a modal that opens over it, without recording a choice, and comes back', async () => {
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+
+    const other = wizard();
+    observer.deliver();
+    await waitFor(() => expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull());
+    expect(localStorage.getItem(FIRST_LAUNCH_SEEN_KEY)).toBeNull();
+
+    other.remove();
+    observer.deliver();
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+  });
+
+  it('a prompt still waiting is withdrawn when the person is no longer signed out', async () => {
+    const other = wizard();
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+    await settle();
+    emit(signedIn);
+    other.remove();
+    observer.deliver();
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
   });
 });

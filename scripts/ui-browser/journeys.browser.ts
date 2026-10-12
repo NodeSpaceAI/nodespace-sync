@@ -85,8 +85,14 @@ afterAll(async () => {
 
 type Session = { page: Page; context: BrowserContext; problems: string[] };
 
-/** Opens the harness. `seen` stores the first-launch flag so that dialog does not cover the page. */
-async function open(opts: { seen?: boolean; viewport?: { width: number; height: number } } = {}): Promise<Session> {
+/**
+ * Opens the harness. `seen` stores the first-launch flag so that dialog does not cover the page.
+ * `query` picks the page variant (`?shell`, `?shell&wizard`: see main.ts); `preset` is the mock's
+ * state before the page loads (`{ reject: { command: message } }`).
+ */
+async function open(
+  opts: { seen?: boolean; viewport?: { width: number; height: number }; query?: string; preset?: Record<string, unknown> } = {}
+): Promise<Session> {
   const context = await browser.newContext({ viewport: opts.viewport ?? { width: 1100, height: 900 } });
   const page = await context.newPage();
   const problems: string[] = [];
@@ -95,7 +101,8 @@ async function open(opts: { seen?: boolean; viewport?: { width: number; height: 
     if (m.type() === 'error') problems.push(`console.error: ${m.text()}`);
   });
   if (opts.seen !== false) await page.addInitScript((key) => localStorage.setItem(key, '1'), FIRST_LAUNCH_SEEN_KEY);
-  await page.goto(server.url);
+  if (opts.preset) await page.addInitScript((preset) => ((window as any).__mockPreset = preset), opts.preset);
+  await page.goto(server.url + (opts.query ?? ''));
   await page.waitForSelector('body[data-ready="true"]');
   return { page, context, problems };
 }
@@ -853,6 +860,171 @@ describe('Sync AI chats', () => {
     expect(await section.getAttribute('data-value')).toBe('off');
     await shot(s.page, 'chat-sync', 'Refused stale count');
     await finish(s);
+  });
+});
+
+describe("next to core's first-launch wizard", () => {
+  // Core's real OnboardingWizard and ThemeProvider at the pin (wizard-shell.svelte), with the Sync
+  // modal chrome in the shell's modal slot, as app-shell.svelte renders them. Clicks go to screen
+  // coordinates (page.mouse), as a person's do, so a control covered or locked by another layer
+  // is not clicked through Playwright's own targeting.
+  const wizard = (page: Page) => page.locator('.onboarding-dialog');
+  const heading = (page: Page) => wizard(page).locator('h2');
+  const prompt = (page: Page) => page.getByTestId('first-launch-prompt');
+  const seenFlag = (page: Page) => page.evaluate((key) => localStorage.getItem(key), FIRST_LAUNCH_SEEN_KEY);
+  const bodyPointerEvents = (page: Page) => page.evaluate(() => getComputedStyle(document.body).pointerEvents);
+  const pageClicks = (page: Page) => page.evaluate(() => (window as any).__shell.pageClicks() as number);
+  const SETUP = 'Add NodeSpace to your terminal?';
+  const DONE = "You're all set!";
+
+  /** What a click at the centre of `target` would land on: the target itself (or inside it), or what covers it. */
+  async function hitTest(target: Locator): Promise<{ hits: boolean; covering: string }> {
+    return target.evaluate((el: HTMLElement) => {
+      const box = el.getBoundingClientRect();
+      const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      const covering = top ? `${top.tagName.toLowerCase()}[${top.getAttribute('data-slot') ?? top.getAttribute('data-testid') ?? top.className}]` : 'nothing';
+      return { hits: !!top && (top === el || el.contains(top)), covering };
+    });
+  }
+
+  /** A person's click at the centre of `target`. */
+  async function clickAt(page: Page, target: Locator) {
+    const box = await target.boundingBox();
+    if (!box) throw new Error('the target has no box on the screen');
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  }
+
+  /** The wizard is usable: nothing locks or covers its Next, and clicking it advances the wizard. */
+  async function wizardAdvances(page: Page) {
+    await text(heading(page), SETUP);
+    expect(await bodyPointerEvents(page)).not.toBe('none');
+    const next = btn(wizard(page), 'Next');
+    expect(await hitTest(next)).toMatchObject({ hits: true });
+    await clickAt(page, next);
+    await text(heading(page), DONE);
+  }
+
+  /** The signed-out report reaches the page and the prompt has had time to open, if it is going to. */
+  const settle = (page: Page) => page.waitForTimeout(500);
+
+  test('the sign-in prompt waits while the wizard is open; the wizard works; the prompt opens after it', async () => {
+    const s = await open({ seen: false, query: '?shell&wizard' });
+    await settle(s.page);
+    expect(await prompt(s.page).count()).toBe(0);
+    await shot(s.page, 'first-launch-wizard', 'Wizard alone, the prompt waits');
+    await wizardAdvances(s.page);
+    expect(await seenFlag(s.page)).toBeNull();
+
+    await clickAt(s.page, btn(wizard(s.page), 'Open NodeSpace'));
+    await gone(wizard(s.page));
+    await text(prompt(s.page), 'Sign in to sync');
+    await shot(s.page, 'first-launch-wizard', 'After the wizard, the prompt');
+    await expectConsentFocus(s.page, prompt(s.page), 'Not now', 'Sign in');
+    // Alone, it is modal: the page behind takes no click.
+    expect(await bodyPointerEvents(s.page)).toBe('none');
+    expect(await hitTest(s.page.getByTestId('shell-page-button'))).toMatchObject({ hits: false });
+    expect(await pageClicks(s.page)).toBe(0);
+    await clickAt(s.page, btn(prompt(s.page), 'Not now'));
+    await gone(prompt(s.page));
+    expect(await seenFlag(s.page)).toBe('1');
+    expect(await calls(s.page, 'sign_in')).toHaveLength(0);
+    await finish(s);
+  });
+
+  test("the wizard first, the daemon's signed-out report two seconds later: the wizard stays usable", async () => {
+    const s = await open({ seen: false, query: '?shell&wizard', preset: { reject: { current_status: 'the Sync daemon is not connected yet' } } });
+    await settle(s.page);
+    await s.page.waitForTimeout(2000);
+    await status(s.page, { state_name: 'AUTH_REQUIRED', user_email: '', detail: '' });
+    await settle(s.page);
+    expect(await prompt(s.page).count()).toBe(0);
+    await wizardAdvances(s.page);
+    // Escape reaches the wizard (its own close), not a prompt hidden behind it; then the prompt opens.
+    await s.page.keyboard.press('Escape');
+    await gone(wizard(s.page));
+    await text(prompt(s.page), 'Sign in to sync');
+    expect(await seenFlag(s.page)).toBeNull();
+    await finish(s);
+  });
+
+  test('the wizard opening over the prompt: the prompt steps aside unanswered, focus moves to the wizard, the prompt comes back', async () => {
+    const s = await open({ seen: false, query: '?shell' });
+    await text(prompt(s.page), 'Sign in to sync');
+    expect(await bodyPointerEvents(s.page)).toBe('none');
+
+    await s.page.evaluate(() => (window as any).__shell.openWizard());
+    await gone(prompt(s.page));
+    expect(await seenFlag(s.page)).toBeNull();
+    // The prompt's page lock is released once its closing animation ends.
+    await s.page.waitForFunction(() => getComputedStyle(document.body).pointerEvents !== 'none', null, { timeout: T });
+    await s.page.waitForFunction(() => !!document.activeElement?.closest('.onboarding-dialog'), null, { timeout: T });
+    await shot(s.page, 'first-launch-wizard', 'Wizard opened over the prompt');
+    await wizardAdvances(s.page);
+
+    await clickAt(s.page, wizard(s.page).getByRole('button', { name: 'Close dialog' }));
+    await gone(wizard(s.page));
+    await text(prompt(s.page), 'Sign in to sync');
+    await expectConsentFocus(s.page, prompt(s.page), 'Not now', 'Sign in');
+    await finish(s);
+  });
+
+  test('the first-sync confirmation waits for the wizard as well, and is a modal consent gate when alone', async () => {
+    const s = await open({ query: '?shell&wizard' });
+    await connectAs(s, OWNER, 'owner');
+    await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 12 } });
+    const dialog = s.page.getByTestId('first-sync-dialog');
+    await settle(s.page);
+    expect(await dialog.count()).toBe(0);
+    await wizardAdvances(s.page);
+    await clickAt(s.page, btn(wizard(s.page), 'Open NodeSpace'));
+    await gone(wizard(s.page));
+    await text(dialog, FIRST_SYNC_TITLE);
+    await expectConsentFocus(s.page, dialog, 'Not now', 'Confirm and start syncing');
+    // Alone, it is modal: the page behind takes no click and nothing is confirmed by one.
+    expect(await bodyPointerEvents(s.page)).toBe('none');
+    expect(await hitTest(s.page.getByTestId('shell-page-button'))).toMatchObject({ hits: false });
+
+    // The wizard (the identity nudge, say) opening over it: it steps aside, still unanswered, and returns.
+    await s.page.evaluate(() => (window as any).__shell.openWizard());
+    await gone(dialog);
+    await text(s.page.getByTestId('account-status'), 'Waiting for you to confirm the first sync');
+    await s.page.waitForFunction(() => getComputedStyle(document.body).pointerEvents !== 'none', null, { timeout: T });
+    await s.page.keyboard.press('Escape');
+    await gone(wizard(s.page));
+    await text(dialog, FIRST_SYNC_TITLE);
+    await clickAt(s.page, btn(dialog, 'Confirm and start syncing'));
+    await gone(dialog);
+    expect(await calls(s.page, 'confirm_first_sync')).toHaveLength(1);
+    expect(await pageClicks(s.page)).toBe(0);
+    await finish(s);
+  });
+
+  test('the two Sync dialogs: one at a time, and a sign-in prompt still waiting is dropped once signed in', async () => {
+    // One at a time: the prompt is up when the first-sync confirmation is asked for; it waits its turn.
+    const s = await open({ seen: false, query: '?shell' });
+    await text(prompt(s.page), 'Sign in to sync');
+    await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 3 } });
+    const dialog = s.page.getByTestId('first-sync-dialog');
+    await settle(s.page);
+    expect(await dialog.count()).toBe(0);
+    await clickAt(s.page, btn(prompt(s.page), 'Not now'));
+    await gone(prompt(s.page));
+    await text(dialog, FIRST_SYNC_TITLE);
+    await finish(s);
+
+    // Waiting behind the wizard: the person is signed in before it ends, so only the confirmation shows.
+    const w = await open({ seen: false, query: '?shell&wizard' });
+    await settle(w.page);
+    await status(w.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 3 } });
+    await settle(w.page);
+    expect(await prompt(w.page).count()).toBe(0);
+    expect(await w.page.getByTestId('first-sync-dialog').count()).toBe(0);
+    await w.page.keyboard.press('Escape');
+    await gone(wizard(w.page));
+    await text(w.page.getByTestId('first-sync-dialog'), FIRST_SYNC_TITLE);
+    await settle(w.page);
+    expect(await prompt(w.page).count()).toBe(0);
+    await finish(w);
   });
 });
 

@@ -4,16 +4,21 @@
   person's email address in the app, and offers to sign in. It is a chrome contribution to the
   `app-shell-modal` slot. "Not now" keeps the local database; the choice is remembered on this
   device so the prompt does not return on every launch (the Sync card in settings stays).
+  It takes its turn with other modals (modal-turn.ts): while core's first-launch wizard or any
+  other modal is on screen it waits, and it steps aside if one appears while it is shown.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Button, Dialog } from '@nodespace/extension-api/ui';
   import { focusNoButton } from './dialog-focus';
+  import { keepFocusWithOtherModal, takeModalTurn, type ModalTurn } from './modal-turn';
   import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, viewOfStatus, type SyncStatus } from './account';
   import { currentStatus, onStatus, signIn, subscribeStatus } from './sync-api';
 
+  /** Whether it is shown: it wants to be (signed out, not yet answered) and it is its turn. */
   let open = $state(false);
   let failure = $state('');
+  let turn: ModalTurn | undefined;
   const keepButtonsUnfocused = (event: Event) => focusNoButton(event, 'first-launch-prompt');
 
   function seen(): boolean {
@@ -32,19 +37,22 @@
     }
   }
 
+  /** It has been on screen this launch; from then on only the person closes it. */
   let shownOnce = false;
   let starting = $state(false);
 
   function consider(status: SyncStatus | null) {
     if (shownOnce || seen()) return;
-    if (viewOfStatus(status).kind === 'signed-out') {
-      shownOnce = true;
-      open = true;
-    }
+    // A prompt still waiting for its turn follows the status: it is wanted only while signed out.
+    turn?.want(viewOfStatus(status).kind === 'signed-out');
   }
 
   onMount(() => {
     if (seen()) return;
+    turn = takeModalTurn((shown) => {
+      if (shown) shownOnce = true;
+      open = shown;
+    });
     let unlisten: (() => void) | undefined;
     let gone = false;
     (async () => {
@@ -62,12 +70,13 @@
     return () => {
       gone = true;
       unlisten?.();
+      turn?.dispose();
     };
   });
 
   function dismiss() {
     remember();
-    open = false;
+    turn?.want(false);
   }
 
   async function startSignIn() {
@@ -85,8 +94,14 @@
   }
 </script>
 
-<Dialog.Root bind:open onOpenChange={(next: boolean) => !next && remember()}>
-  <Dialog.Content class="outline-none sm:max-w-md" data-testid="first-launch-prompt" onOpenAutoFocus={keepButtonsUnfocused}>
+<Dialog.Root {open} onOpenChange={(next: boolean) => !next && dismiss()}>
+  <Dialog.Content
+    class="outline-none sm:max-w-md"
+    data-testid="first-launch-prompt"
+    data-sync-chrome-modal=""
+    onOpenAutoFocus={keepButtonsUnfocused}
+    onCloseAutoFocus={keepFocusWithOtherModal}
+  >
     <Dialog.Header>
       <Dialog.Title>Sign in to sync</Dialog.Title>
       <Dialog.Description>{SIGN_IN_EXPLANATION}</Dialog.Description>
