@@ -769,7 +769,7 @@ describe('workspace states', () => {
     await shot(s.page, 'first-launch', 'Before the daemon is connected');
     // Sign in now says what is missing and starts nothing.
     await btn(card, 'Sign in').click();
-    await text(s.page.getByTestId('account-action-error'), SIGN_IN_NEEDS_SERVICE);
+    await text(s.page.getByTestId('account-service-note'), SIGN_IN_NEEDS_SERVICE);
     expect(await calls(s.page, 'sign_in')).toHaveLength(0);
 
     await mock(s.page, 'link');
@@ -780,6 +780,8 @@ describe('workspace states', () => {
     await btn(prompt, 'Not now').click();
     await gone(prompt);
     await text(s.page.getByTestId('account-signed-out'), 'Not signed in. Your local database is in use.');
+    // The note about the service went with the unavailable view.
+    expect(await s.page.getByTestId('account-service-note').count()).toBe(0);
     await btn(card, 'Sign in').click();
     expect(await calls(s.page, 'sign_in')).toHaveLength(1);
     await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');

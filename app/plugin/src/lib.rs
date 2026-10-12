@@ -19,8 +19,9 @@
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
 //! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs
 //! when core rebuilds that channel. The webview is up before `connect` (core runs the daemon-ready
-//! task only after its daemon start attempt): every command fails with "the Sync daemon is not
-//! connected yet" until then, except the two subscriptions, which are kept and start at `connect`.
+//! task only after its daemon start attempt): until then every command that needs the daemon fails with
+//! "the Sync daemon is not connected yet". The two subscriptions are kept and start at `connect`, and
+//! the uninstall still runs, reporting that it could not sign out first.
 
 mod chat_sync;
 mod commands;

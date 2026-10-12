@@ -16,6 +16,7 @@
     SIGN_IN_EXPLANATION,
     SIGN_IN_NEEDS_SERVICE,
     SIGN_IN_TIMED_OUT,
+    SYNC_NO_ANSWER,
     SYNC_UNAVAILABLE_TEXT,
     SIGN_IN_WAIT_MS,
     WORKSPACE_STATUS_LABELS,
@@ -27,6 +28,7 @@
     onStatusFailed,
     onStatusRead,
     onStatusRechecked,
+    offersSignIn,
     otherWorkspaces,
     roleLabel,
     viewOf,
@@ -139,13 +141,24 @@
   // The unavailable view's actions. The card also recovers by itself: the plugin forwards the
   // daemon's status as soon as core connects it, and again when a lost daemon comes back.
   let checking = $state(false);
+  // Shown in the unavailable view only, and cleared when the card leaves it.
+  let serviceNote = $state('');
+  $effect(() => {
+    if (view.kind !== 'unavailable') serviceNote = '';
+  });
 
-  /** Reads the status again; whether the Sync service answered. */
+  /** Reads the status again; whether the Sync service answered (a read with no status is no answer). */
   async function checkAgain(): Promise<boolean> {
     checking = true;
-    actionError = '';
+    serviceNote = '';
+    const before = account.status;
     try {
-      account = onStatusRechecked(account, await currentStatus());
+      const read = await currentStatus();
+      if (read === null) {
+        account = onStatusFailed(account, SYNC_NO_ANSWER);
+        return false;
+      }
+      account = onStatusRechecked(account, read, before);
       return true;
     } catch (error) {
       account = onStatusFailed(account, failureText(error));
@@ -155,9 +168,13 @@
     }
   }
 
+  /** Sign in from the unavailable view: only once the service answers, and only if the card then offers it. */
   async function signInWhenAnswering() {
-    if (await checkAgain()) await startSignIn();
-    else actionError = SIGN_IN_NEEDS_SERVICE;
+    if (!(await checkAgain())) {
+      serviceNote = SIGN_IN_NEEDS_SERVICE;
+      return;
+    }
+    if (offersSignIn(viewOf(account))) await startSignIn();
   }
 
   async function switchTo(databaseId: string) {
@@ -238,8 +255,8 @@
         <Button size="sm" disabled={checking} onclick={signInWhenAnswering}>Sign in</Button>
         <Button variant="outline" size="sm" disabled={checking} onclick={checkAgain}>Try again</Button>
       </div>
-      {#if actionError}
-        <p class="text-destructive m-0 mt-2 text-sm" role="alert" data-testid="account-action-error">{actionError}</p>
+      {#if serviceNote}
+        <p class="text-destructive m-0 mt-2 text-sm" role="alert" data-testid="account-service-note">{serviceNote}</p>
       {/if}
     {:else if view.kind === 'signed-out'}
       <p class="text-foreground m-0 mb-1 text-sm font-medium" data-testid="account-signed-out">

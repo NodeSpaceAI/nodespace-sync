@@ -61,7 +61,8 @@ export function emit(event: string, payload: unknown) {
  * webview is up on a first launch. With the preset `linkLater`, the simulation starts in that
  * window, as the plugin behaves there (app/plugin: `every_command_fails_cleanly_before_the_daemon_is_connected`
  * and the subscriptions asked before connect): every command fails with NO_LINK except the two
- * subscriptions, which are kept, and nothing is forwarded. `control.link()` is core's connect: the
+ * subscriptions, which are kept, and the uninstall, which runs and reports that it could not sign out;
+ * nothing is forwarded. `control.link()` is core's connect: the
  * kept subscriptions start and the status forwarder's first event is the daemon's current state.
  */
 const NO_LINK = 'the Sync daemon is not connected yet';
@@ -197,6 +198,7 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
   if (keys !== (ARG_KEYS[name] ?? '')) throw `invalid args for command ${name}: got [${keys}], expected [${ARG_KEYS[name] ?? ''}]`;
   if (name === 'subscribe_status') requested.status = true;
   if (name === 'subscribe_conflicts') requested.conflicts = true;
+  if (!linked && name === 'uninstall_sync') return { ...uninstallReport, signed_out: false, sign_out_error: NO_LINK } as T;
   if (!linked && name !== 'subscribe_status' && name !== 'subscribe_conflicts') throw NO_LINK;
   const held = holds.get(name);
   if (held) {
