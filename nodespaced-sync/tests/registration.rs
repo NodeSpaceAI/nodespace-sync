@@ -350,6 +350,18 @@ fn own_log(home: &Home) -> PathBuf {
     home.state().join("logs").join("nodespaced.log")
 }
 
+/// A run whose output goes elsewhere leaves the daemon's own log with one line saying so (so
+/// `nodespace logs` never falls back to another install's log) and none of the run's output.
+fn assert_own_log_is_only_the_note(home: &Home, why: &str) {
+    let text = std::fs::read_to_string(own_log(home)).unwrap_or_default();
+    assert_eq!(text.lines().count(), 1, "{why}: {text:?}");
+    assert!(
+        text.contains("this run does not write to this file"),
+        "{why}: {text:?}"
+    );
+    assert!(!text.contains("nodespaced: starting"), "{why}: {text:?}");
+}
+
 /// Under the installer's LaunchAgent launchd leaves stdout and stderr on
 /// `/dev/null`: the daemon writes its log to `<state>/logs/nodespaced.log`, in an
 /// owner-only directory and file.
@@ -380,8 +392,8 @@ fn with_null_stdio_the_daemon_writes_its_own_log() {
 }
 
 /// Stdio that is a file (as a service manager with a log path gives it) or a pipe
-/// is whoever started the daemon's choice: the daemon logs there and opens no file
-/// of its own.
+/// is whoever started the daemon's choice: the daemon logs there and writes nothing of
+/// its own to its log file except the one line saying so.
 #[cfg(target_os = "macos")]
 #[test]
 fn stdio_on_a_file_or_a_pipe_is_left_alone() {
@@ -392,10 +404,7 @@ fn stdio_on_a_file_or_a_pipe_is_left_alone() {
     on_file.wait_serving(&home.state().join(SOCKET_NAME));
     assert!(on_file.log_text().contains("nodespaced: starting"));
     assert!(on_file.terminate().success());
-    assert!(
-        !own_log(&home).exists(),
-        "a daemon logging to a file must not open its own"
-    );
+    assert_own_log_is_only_the_note(&home, "a daemon logging to a file does not write its own");
 
     let home = Home::new();
     let mut command = home.command("unused");
@@ -419,10 +428,7 @@ fn stdio_on_a_file_or_a_pipe_is_left_alone() {
     let piped = stdout.join().unwrap() + &stderr.join().unwrap();
 
     assert!(piped.contains("nodespaced: starting"), "piped: {piped}");
-    assert!(
-        !own_log(&home).exists(),
-        "a daemon logging to a pipe must not open its own"
-    );
+    assert_own_log_is_only_the_note(&home, "a daemon logging to a pipe does not write its own");
 }
 
 /// Stderr is redirected too, not only stdout: a failed `main`'s `Error:` line,
@@ -452,7 +458,7 @@ fn with_null_stdio_a_startup_failure_reaches_the_log() {
 }
 
 /// Only both stdout and stderr on `/dev/null` is a start with no log path: with
-/// either one on a file the daemon opens no log of its own.
+/// either one on a file the daemon writes no log of its own, only the note.
 #[cfg(target_os = "macos")]
 #[test]
 fn one_null_stdio_fd_is_not_enough() {
@@ -471,10 +477,7 @@ fn one_null_stdio_fd_is_not_enough() {
         daemon.wait_serving(&home.state().join(SOCKET_NAME));
         assert!(daemon.terminate().success());
 
-        assert!(
-            !own_log(&home).exists(),
-            "{null_fd} alone on /dev/null must not open a log"
-        );
+        assert_own_log_is_only_the_note(&home, &format!("{null_fd} alone on /dev/null"));
     }
 }
 
