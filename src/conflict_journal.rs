@@ -955,7 +955,7 @@ pub fn list_saved_copies(state_root: &Path, user_id: &str, limit: usize) -> Save
     };
     // Reversed first so that records with the same time list the later-written one first.
     let mut all: Vec<SavedCopy> = records.into_iter().rev().map(saved_copy).collect();
-    all.sort_by(|a, b| b.when.cmp(&a.when));
+    all.sort_by_key(|c| std::cmp::Reverse(c.when));
     let mut copies = Vec::new();
     let mut bytes = 0usize;
     for copy in all.into_iter().take(limit) {
