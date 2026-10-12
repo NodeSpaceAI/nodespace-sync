@@ -718,7 +718,6 @@ async fn save_unsynced_note_with(
                 UnsyncedReason::NeverSynced
             }
             WipeReason::Synced => {
-                let confirmed = confirmed.max(synced_version.unwrap_or(0));
                 if confirmed > 0 && node.version.max(0) as u64 > confirmed {
                     UnsyncedReason::EditedSinceLastSync
                 } else {
@@ -1125,7 +1124,9 @@ mod tests {
         }
 
         async fn synced(&self, id: &str) {
-            self.state.lock().await.mark_synced(&uid(id), 3);
+            let mut st = self.state.lock().await;
+            st.mark_synced(&uid(id), 3);
+            st.confirm_local(&uid(id), 3);
         }
 
         /// Bind the database to a workspace. Nodes added before this call predate the
@@ -2336,8 +2337,11 @@ mod tests {
             .await;
         db.add_with("untouched", "text the cloud has", serde_json::json!({}))
             .await;
-        db.state.lock().await.mark_synced(&uid("edited"), 1);
-        db.state.lock().await.mark_synced(&uid("untouched"), 1);
+        for id in ["edited", "untouched"] {
+            let mut st = db.state.lock().await;
+            st.mark_synced(&uid(id), 1);
+            st.confirm_local(&uid(id), 1);
+        }
         let v = db
             .ns
             .get_node(&uid("edited"))
@@ -2602,7 +2606,11 @@ mod tests {
             .await;
         db.add_with("theirs", "text the cloud has", serde_json::json!({}))
             .await;
-        db.state.lock().await.mark_synced(&uid("theirs"), 1);
+        {
+            let mut st = db.state.lock().await;
+            st.mark_synced(&uid("theirs"), 1);
+            st.confirm_local(&uid("theirs"), 1);
+        }
         set_terminal(&db.state, WorkspaceTerminal::RemovedPendingWipe).await;
         let ns = db.ns.clone();
         let typed = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));

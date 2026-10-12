@@ -532,6 +532,14 @@ impl ApplySupabase for DaemonApply {
                 }
             }
             let Ok(applied) = apply_change(&ns, &pending_edges, &order_cache, change).await else {
+                // Nothing was written (a failed upsert writes nothing): the flag must
+                // not outlive the attempt, or every later unsynced edit to this note
+                // would read as the cloud's.
+                if let Some((id, _)) = &synced_node {
+                    let mut st = sync_state.lock().await;
+                    st.settle_incoming(std::slice::from_ref(id));
+                    let _ = st.flush_node_marks();
+                }
                 // Skipping the advance is NOT enough on its own: the next live change
                 // applies fine and carries a higher `sync_seq`, and ITS advance jumps
                 // the watermark past this row — after which no `sync_seq > cursor`
@@ -3073,6 +3081,128 @@ mod tests {
         assert_eq!(saved[1].content, "written offline, the cloud never got it");
         let raw = std::fs::read_to_string(dir.path().join("journal.jsonl")).unwrap();
         assert!(!raw.contains(PEER_TEXT), "the cloud's text leaked: {raw}");
+    }
+
+    /// REVIEW REPRO (A): the membership reconcile's gained-collection replay writes a
+    /// peer's cloud row through `apply_change` with no write-ahead flag and no sync
+    /// mark (reconnect.rs gained loop). The row's created_at is the cloud's (after
+    /// this device's bind), so the wipe calls it CreatedWhileBoundNeverSynced and the
+    /// saver, finding no state at all, journals the peer's text.
+    #[tokio::test]
+    async fn journal_gained_collection_replay_row_is_not_journaled() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        // Exactly what the gained loop does per row.
+        assert!(
+            super::super::reconnect::apply_gained_row(
+                &apply.ns,
+                &apply.sync_state,
+                &pe,
+                &oc,
+                &upsert(PEER, 3, PEER_TEXT, "2026-06-16T10:05:00Z", 9),
+            )
+            .await
+        );
+        assert!(apply.ns.get_node(PEER).await.unwrap().is_some());
+
+        let saved = wipe_and_read(&apply, &apply.sync_state.clone(), &dir).await;
+        assert!(
+            saved.is_empty(),
+            "the peer's cloud text was journaled: {saved:?}"
+        );
+    }
+
+    /// REVIEW REPRO (B): a live pull apply that FAILS returns before `settle_incoming`,
+    /// leaving `incoming_from_cloud` durably set. A push ack (`mark_synced`) does not
+    /// clear it either. Every later unsynced edit the person makes to that note is
+    /// then skipped by the saver ("incoming") and wiped without a record.
+    #[tokio::test]
+    async fn journal_stale_incoming_flag_lets_an_unsynced_edit_escape() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        const MINE: &str = "00000000-0000-4000-8000-000000c00003";
+        seed_local(&apply.ns, MINE, "my note, pushed", 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MINE, 1); // pushed and acknowledged at v1
+            st.confirm_local(MINE, 1);
+            st.flush_node_marks().unwrap();
+        }
+        // A peer's edit to the note arrives live and its local apply fails.
+        let saved_db = break_local_store(&dir);
+        apply
+            .apply(upsert(MINE, 2, PEER_TEXT, "2026-06-16T10:05:00Z", 9))
+            .await
+            .unwrap();
+        repair_local_store(saved_db);
+        assert!(
+            !apply
+                .sync_state
+                .lock()
+                .await
+                .get_node_state(MINE)
+                .unwrap()
+                .incoming_from_cloud,
+            "a failed apply must settle its write-ahead flag at once"
+        );
+        assert_eq!(
+            apply.ns.get_node(MINE).await.unwrap().unwrap().content,
+            "my note, pushed",
+            "the failed apply wrote nothing"
+        );
+        // The person keeps editing; one edit is acknowledged, the next never is.
+        let v = apply.ns.get_node(MINE).await.unwrap().unwrap().version;
+        let n = apply
+            .ns
+            .update_node(
+                MINE,
+                v,
+                nodespace_core::NodeUpdate {
+                    content: Some("second edit, pushed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MINE, n.version as u64);
+            st.confirm_local(MINE, n.version as u64);
+            st.flush_node_marks().unwrap();
+        }
+        apply
+            .ns
+            .update_node(
+                MINE,
+                n.version,
+                nodespace_core::NodeUpdate {
+                    content: Some("third edit, the cloud never got it".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            !apply
+                .sync_state
+                .lock()
+                .await
+                .get_node_state(MINE)
+                .unwrap()
+                .incoming_from_cloud,
+            "the failed apply left the write-ahead flag set"
+        );
+
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+        assert!(
+            saved
+                .iter()
+                .any(|n| n.content == "third edit, the cloud never got it"),
+            "the unsynced edit escaped the journal: {saved:?}"
+        );
     }
 
     /// A pull-apply reports the version the LOCAL row landed at, and marks the sweep

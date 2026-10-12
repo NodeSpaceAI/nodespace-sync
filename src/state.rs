@@ -1124,9 +1124,6 @@ impl SyncStateManager {
             entry.last_synced_cloud_version = cloud_version;
             entry.pending_confirmation = None;
             entry.last_error = None;
-            // For a push ack and a lockstep apply the local row sits at this very
-            // number; a pull that landed elsewhere says so via `mark_synced_landed`.
-            entry.confirmed_local_version = entry.confirmed_local_version.max(cloud_version);
         }
         self.mark_dirty(node_id);
     }
@@ -1143,10 +1140,24 @@ impl SyncStateManager {
         landed_local_version: u64,
     ) {
         self.mark_synced(node_id, mark_version);
-        if let Some(entry) = self.nodes.get_mut(node_id) {
-            entry.confirmed_local_version = entry.confirmed_local_version.max(landed_local_version);
-            entry.incoming_from_cloud = false;
+        self.confirm_local(node_id, landed_local_version);
+    }
+
+    /// Record that this device's row held exactly the cloud's content at LOCAL
+    /// version `local_version` (the version of the snapshot that was pushed, or the
+    /// version a pull landed at). Always a local-space number: never derive it from
+    /// a cloud version, which runs on an independent counter. Monotonic.
+    pub fn confirm_local(&mut self, node_id: &str, local_version: u64) {
+        let entry = self
+            .nodes
+            .entry(node_id.to_owned())
+            .or_insert_with(|| NodeSyncState::new(node_id));
+        if local_version > entry.confirmed_local_version {
+            entry.confirmed_local_version = local_version;
         }
+        // The cloud holds this note's text: the write-ahead flag has done its job.
+        entry.incoming_from_cloud = false;
+        self.mark_dirty(node_id);
     }
 
     /// Record, before a pulled row is written locally, that these nodes are about to
@@ -1521,32 +1532,6 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         )",
     )
     .context("failed to create node_sync_state / has_child_edge_endpoints tables")?;
-    // A table created before the confirmed-version columns existed gets them here.
-    let have: Vec<String> = {
-        let mut stmt = conn
-            .prepare("SELECT name FROM pragma_table_info('node_sync_state')")
-            .context("failed to read node_sync_state columns")?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .context("failed to read node_sync_state columns")?;
-        rows.collect::<Result<_, _>>()
-            .context("failed to read node_sync_state columns")?
-    };
-    for (col, ddl) in [
-        (
-            "confirmed_local_version",
-            "ALTER TABLE node_sync_state ADD COLUMN confirmed_local_version INTEGER NOT NULL DEFAULT 0",
-        ),
-        (
-            "incoming_from_cloud",
-            "ALTER TABLE node_sync_state ADD COLUMN incoming_from_cloud INTEGER NOT NULL DEFAULT 0",
-        ),
-    ] {
-        if !have.iter().any(|c| c == col) {
-            conn.execute(ddl, [])
-                .with_context(|| format!("failed to add node_sync_state.{col}"))?;
-        }
-    }
     Ok(conn)
 }
 
