@@ -5,7 +5,9 @@
   the daemon's status stream. Confirm calls the plugin; Not now (or Escape, or the close button)
   keeps the database bound and shares nothing, and the daemon asks again at its next start. The
   account card offers a "Review and confirm" button to bring the dialog back meanwhile. What is shown is
-  decided by workspace-state.ts; this file renders it. It takes its turn with other modals
+  decided by workspace-state.ts; this file renders it. While Confirm is being sent the dialog cannot be
+  closed (no Escape, outside click or close button): core's dialog would close itself and the reason
+  of a failed send would then have no place to be shown. It takes its turn with other modals
   (modal-turn.ts): it waits while core's first-launch wizard or any other modal is on screen and
   steps aside, still unanswered, if one appears; when it is the only one it is a modal consent gate.
 -->
@@ -89,6 +91,9 @@
     class="outline-none sm:max-w-md"
     data-testid="first-sync-dialog"
     data-sync-chrome-modal=""
+    showCloseButton={!flow.confirming}
+    escapeKeydownBehavior={flow.confirming ? 'ignore' : 'close'}
+    interactOutsideBehavior={flow.confirming ? 'ignore' : 'close'}
     onOpenAutoFocus={keepButtonsUnfocused}
     onCloseAutoFocus={keepFocusWithOtherModal}
   >

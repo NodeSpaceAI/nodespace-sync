@@ -428,6 +428,32 @@ describe('first sync', () => {
     await finish(s);
   });
 
+  test('while Confirm is being sent the dialog cannot be closed; a refusal is then shown in it', async () => {
+    const s = await open();
+    await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, first_sync: { workspace_name: 'Acme Inc', node_count: 1 } });
+    const dialog = s.page.getByTestId('first-sync-dialog');
+    await visible(dialog);
+    await mock(s.page, 'hold', 'confirm_first_sync');
+    await btn(dialog, 'Confirm and start syncing').click();
+    await visible(btn(dialog, 'Confirming…'));
+    // Escape, a click outside the dialog and the close button are all ignored while it is sent.
+    expect(await dialog.getByRole('button', { name: 'Close' }).count()).toBe(0);
+    await s.page.keyboard.press('Escape');
+    await s.page.mouse.click(4, 4);
+    await s.page.waitForTimeout(300);
+    await visible(dialog);
+    expect(await btn(dialog, 'Confirming…').isDisabled()).toBe(true);
+    // The send fails: the reason is on screen, and the dialog can be closed again.
+    await mock(s.page, 'reject', 'confirm_first_sync', 'The daemon refused: not bound.');
+    await mock(s.page, 'release', 'confirm_first_sync');
+    await text(s.page.getByTestId('first-sync-error'), 'The daemon refused: not bound.');
+    await visible(dialog);
+    expect(await dialog.getByRole('button', { name: 'Close' }).count()).toBe(1);
+    await s.page.keyboard.press('Escape');
+    await gone(dialog);
+    await finish(s);
+  });
+
   test('a refused confirmation keeps the dialog open with the reason', async () => {
     const s = await open();
     await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, first_sync: { workspace_name: 'Acme Inc', node_count: 1 } });
@@ -1028,7 +1054,7 @@ describe("next to core's first-launch wizard", () => {
 
   test('the sign-in prompt waits while the wizard is open; the wizard works; the prompt opens after it', async () => {
     const s = await open({ seen: false, query: '?shell&wizard' });
-    await settle(s.page);
+    await s.page.waitForTimeout(300);
     expect(await prompt(s.page).count()).toBe(0);
     await shot(s.page, 'first-launch-wizard', 'Wizard alone, the prompt waits');
     await wizardAdvances(s.page);
@@ -1052,10 +1078,10 @@ describe("next to core's first-launch wizard", () => {
 
   test("the wizard first, the daemon's signed-out report two seconds later: the wizard stays usable", async () => {
     const s = await open({ seen: false, query: '?shell&wizard', preset: { reject: { current_status: 'the Sync daemon is not connected yet' } } });
-    await settle(s.page);
+    await s.page.waitForTimeout(300);
     await s.page.waitForTimeout(2000);
     await status(s.page, { state_name: 'AUTH_REQUIRED', user_email: '', detail: '' });
-    await settle(s.page);
+    await s.page.waitForTimeout(300);
     expect(await prompt(s.page).count()).toBe(0);
     await wizardAdvances(s.page);
     // Escape reaches the wizard (its own close), not a prompt hidden behind it; then the prompt opens.
@@ -1103,7 +1129,7 @@ describe("next to core's first-launch wizard", () => {
     await connectAs(s, OWNER, 'owner');
     await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 12 } });
     const dialog = s.page.getByTestId('first-sync-dialog');
-    await settle(s.page);
+    await s.page.waitForTimeout(300);
     expect(await dialog.count()).toBe(0);
     await wizardAdvances(s.page);
     await clickAt(s.page, btn(wizard(s.page), 'Open NodeSpace'));
@@ -1138,7 +1164,7 @@ describe("next to core's first-launch wizard", () => {
     await text(prompt(s.page), 'Sign in to sync');
     await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 3 } });
     const dialog = s.page.getByTestId('first-sync-dialog');
-    await settle(s.page);
+    await s.page.waitForTimeout(300);
     expect(await dialog.count()).toBe(0);
     await clickAt(s.page, btn(prompt(s.page), 'Not now'));
     await gone(prompt(s.page));
