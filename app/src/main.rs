@@ -1,6 +1,8 @@
 // Prevents an additional console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod daemon_copies;
 mod service_config;
 
 use nodespace_app_lib::{AppExtensions, DaemonProfile, LatestVersionSource, UpdateSource};
@@ -69,6 +71,11 @@ fn extensions() -> AppExtensions {
 }
 
 fn main() {
+    // Before core's launcher compares the installed daemon with the bundled one: a plain copy
+    // keeps the bundle's Developer ID signature and size, so the launcher leaves a running daemon
+    // of this product alone instead of replacing it on every launch.
+    #[cfg(target_os = "macos")]
+    daemon_copies::refresh_installed_sidecars();
     nodespace_app_lib::run(extensions(), context())
 }
 

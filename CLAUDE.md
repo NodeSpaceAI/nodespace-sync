@@ -280,10 +280,13 @@ copied test, a repeated build-script loop) carries a comment directly above it n
 the core file it mirrors, and has one entry in `canary/mirrors.json` (`workaround`, `mirrors`,
 `sha256`, `note`; the format is in the header of `scripts/canary.ts`). The canary hashes the
 mirrored file at the target core revision and fails, naming the entry, when it changed: a quiet
-core change that does not break the build would otherwise leave the copy stale. The two registered
-today are the copied window-capability test (`app/src/window_capability_tests.rs`) and the sidecar
-staging loop of `app/build.rs`. If either bites twice, that is the signal for core to add a generic
-hook.
+core change that does not break the build would otherwise leave the copy stale. Registered today:
+the copied window-capability test (`app/src/window_capability_tests.rs`), the sidecar staging loop
+of `app/build.rs`, and the two up-to-date checks of core's launcher that the app's plain sidecar
+copies rely on (`app/src/daemon_copies.rs`: `main` copies the bundled daemon and CLI into
+`~/.nodespace/bin` before core's launcher runs, keeping the Developer ID signature and size, so the
+launcher leaves a running daemon of this product alone instead of replacing it with an ad-hoc copy
+on every launch). If one bites twice, that is the signal for core to add a generic hook.
 
 ### Pre-Push Test Gate
 

@@ -86,10 +86,22 @@ describe.skipIf(!onMac)('postinstall', () => {
     expect(existsSync(join(t.home, 'Library/LaunchAgents/app.nodespace.daemon.plist'))).toBe(false);
   });
 
-  test('Q3: a per-user registration that runs nodespaced is left alone', () => {
+  // Core's app and the Sync app both write a per-user plist that runs ~/.nodespace/bin/nodespaced
+  // under the shared label; core's carries no Sync environment. Left beside the machine-wide plist,
+  // launchd would pick one of the two at login.
+  test('Q3: a per-user registration that runs nodespaced is deleted too', () => {
     const t = setup({ userPlistProgram: '/Users/someuser/.nodespace/bin/nodespaced' });
+    const r = t.run();
+    expect(r.status).toBe(0);
+    expect(existsSync(join(t.home, 'Library/LaunchAgents/app.nodespace.daemon.plist'))).toBe(false);
+  });
+
+  test('Q3: other per-user LaunchAgents and the data are left alone', () => {
+    const t = setup({ userPlistProgram: '/Users/someuser/.nodespace/bin/nodespaced' });
+    plainFile(join(t.home, 'Library/LaunchAgents/com.example.other.plist'), 'other');
     t.run();
-    expect(existsSync(join(t.home, 'Library/LaunchAgents/app.nodespace.daemon.plist'))).toBe(true);
+    expect(existsSync(join(t.home, 'Library/LaunchAgents/com.example.other.plist'))).toBe(true);
+    expect(read(join(t.home, '.nodespace/database/nodespace.db'))).toBe('data');
   });
 
   test('Q4: retries once on an I/O error and succeeds', () => {
