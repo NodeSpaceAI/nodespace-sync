@@ -577,12 +577,12 @@ fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     service_log::redirect_null_stdio_to_log();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    tracing_subscriber::util::SubscriberInitExt::init(log_dispatch(
+        std::io::stdout,
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    ));
 
     let socket_path = resolve_socket_path(&args)?;
 
@@ -627,7 +627,18 @@ fn main() -> Result<()> {
     let daemon_task = tray::run(move |controller| {
         let bridge_controller = controller.clone();
         let task = runtime_handle.spawn(run(args, socket_path, Some(controller)));
-        runtime_handle.spawn(bridge_task_completion_to_tray(task, bridge_controller))
+        runtime_handle.spawn(bridge_task_completion_to_tray(
+            task,
+            move || bridge_controller.grpc_task_finished(),
+            TRAY_EXIT_GRACE,
+            |code| {
+                error!(
+                    grace_secs = TRAY_EXIT_GRACE.as_secs(),
+                    "the daemon has stopped but the tray loop did not exit (it may never have started); forcing exit"
+                );
+                std::process::exit(code)
+            },
+        ))
     })?;
 
     // The tray loop has exited. Wait for the daemon to drain, bounded so a stuck
@@ -649,6 +660,26 @@ fn main() -> Result<()> {
     );
     watchdog.store(true, Ordering::SeqCst);
     result
+}
+
+/// The daemon's log subscriber. `ansi` says whether the writer is a terminal: a log
+/// file (or a pipe) must hold plain text, so colour escape sequences are written
+/// only when a person is watching the terminal.
+fn log_dispatch<W>(
+    writer: W,
+    ansi: bool,
+    filter: tracing_subscriber::EnvFilter,
+) -> tracing::Dispatch
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(ansi)
+            .with_writer(writer)
+            .finish(),
+    )
 }
 
 /// Pushes the current registry to the tray once, then again on every registry or
@@ -684,20 +715,38 @@ fn arm_shutdown_watchdog(
     defused
 }
 
+/// How long the tray loop gets to exit after the daemon task has finished. The drain is
+/// already complete by then; the loop only has to handle one event. A loop that never
+/// started (no window server) never handles it, so the process is ended after this.
+const TRAY_EXIT_GRACE: Duration = Duration::from_secs(5);
+
 /// Tells the tray loop the daemon task is done, so it exits too instead of leaving
-/// a tray icon fronting a dead server. Passes the task's outcome through unchanged:
-/// an error or a panic still reaches `main` and ends the process non-zero.
+/// a tray icon fronting a dead server, and arms a bounded wait for that exit: if the
+/// loop never answers (it never initialised), `force_exit` ends the process with the
+/// status the outcome calls for (0 for a deliberate stop or a refused incompatible
+/// database, so launchd does not respawn it; 1 for a failure). Passes the task's
+/// outcome through: an error or a panic still reaches `main` and ends the process non-zero.
 async fn bridge_task_completion_to_tray(
     task: tokio::task::JoinHandle<Result<()>>,
-    controller: tray::TrayController,
+    tell_tray: impl FnOnce(),
+    grace: Duration,
+    force_exit: impl FnOnce(i32) + Send + 'static,
 ) -> Result<()> {
     let outcome = task.await;
-    controller.grpc_task_finished();
     let result = match outcome {
         Ok(result) => result,
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) if e.is_panic() => {
+            tell_tray();
+            // Nothing drains after a panic; the exit code is the panic's.
+            arm_shutdown_watchdog(grace, move || force_exit(1));
+            std::panic::resume_unwind(e.into_panic())
+        }
         Err(e) => Err(e).context("daemon task did not complete"),
     };
+    let result = incompatible_database::stop_cleanly_on_incompatible_database(result);
+    tell_tray();
+    let code = if result.is_ok() { 0 } else { 1 };
+    arm_shutdown_watchdog(grace, move || force_exit(code));
     if let Err(e) = &result {
         error!(error = format!("{e:#}"), "daemon task failed");
     }
@@ -737,6 +786,21 @@ fn take_instance_lock(
 /// `NodeSpaceProduct` key and the installer's comparison must carry.
 /// `scripts/names-agree.test.ts` reads this constant.
 const PRODUCT: &str = "sync";
+
+/// The start line. It names no database: the one served is the registry's default,
+/// which is known only once the registry is loaded, and the "serving default
+/// database" line that follows names it.
+fn log_starting(socket_path: &std::path::Path, args: &Args) {
+    info!(
+        socket = %socket_path.display(),
+        supabase = %args.supabase_url,
+        schema = %args.schema(),
+        user = %args.user_id(),
+        collection = ?args.collection(),
+        auto_signin = auto_signin_requested(args),
+        "nodespaced: starting"
+    );
+}
 
 /// The daemon proper. `controller` is `Some` when `--tray` was passed: the tray
 /// receives the database list and the RPC activity, and its Quit ends the server.
@@ -784,16 +848,7 @@ async fn run(
             .await
             .with_context(|| format!("remove stale socket {}", socket_path.display()))?;
     }
-    info!(
-        socket = %socket_path.display(),
-        db = %db_path.display(),
-        supabase = %args.supabase_url,
-        schema = %args.schema(),
-        user = %args.user_id(),
-        collection = ?args.collection(),
-        auto_signin = auto_signin_requested(&args),
-        "nodespaced: starting"
-    );
+    log_starting(&socket_path, &args);
 
     // --- Shared + per-database services (ADR-053) -------------------
     // Build the process-global services (PTY manager, daemon settings, one shared
@@ -1314,6 +1369,104 @@ fn spawn_stop_listener(controller: Option<tray::TrayController>) -> Result<Cance
 mod tests {
     use super::*;
     use nodespace_core::services::{CreateNodeParams, InsertPositionOwned};
+
+    /// A `MakeWriter` collecting everything the subscriber writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn captured_log(ansi: bool, emit: impl FnOnce()) -> String {
+        let out = Captured::default();
+        let dispatch = log_dispatch(
+            out.clone(),
+            ansi,
+            tracing_subscriber::EnvFilter::new("info"),
+        );
+        tracing::dispatcher::with_default(&dispatch, emit);
+        let bytes = out.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn log_lines_are_plain_text_unless_the_writer_is_a_terminal() {
+        let plain = captured_log(false, || info!("hello"));
+        assert!(plain.contains("hello"));
+        assert!(!plain.contains('\u{1b}'), "no escape sequences: {plain:?}");
+
+        let coloured = captured_log(true, || info!("hello"));
+        assert!(
+            coloured.contains("\u{1b}["),
+            "a terminal still gets colour: {coloured:?}"
+        );
+    }
+
+    #[test]
+    fn the_start_line_names_no_database() {
+        let args = Args::from_launch(&["nodespaced".to_string()], &|_| None).unwrap();
+        let line = captured_log(false, || {
+            log_starting(std::path::Path::new("/tmp/x/d.sock"), &args)
+        });
+        assert!(line.contains("nodespaced: starting"), "{line}");
+        assert!(line.contains("socket=/tmp/x/d.sock"), "{line}");
+        assert!(!line.contains("db="), "{line}");
+        assert!(!line.contains("daemon-sync-db"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn a_tray_loop_that_never_answers_does_not_keep_the_process_alive() {
+        // The loop never initialised, so telling it does nothing: the exit is forced.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async { Ok(()) });
+        let told = Arc::new(AtomicBool::new(false));
+        let told_in = told.clone();
+        let result = bridge_task_completion_to_tray(
+            task,
+            move || told_in.store(true, Ordering::SeqCst),
+            Duration::from_millis(50),
+            move |code| tx.send(code).unwrap(),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(
+            told.load(Ordering::SeqCst),
+            "the loop is told the daemon is done"
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_daemon_task_forces_a_non_zero_exit_when_the_loop_never_answers() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(async { Err(anyhow::anyhow!("boom")) });
+        let result = bridge_task_completion_to_tray(
+            task,
+            || {},
+            Duration::from_millis(50),
+            move |code| tx.send(code).unwrap(),
+        )
+        .await;
+        assert!(result.is_err(), "the failure still reaches main");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    }
 
     #[test]
     fn effective_tenant_prefers_the_persisted_binding() {
