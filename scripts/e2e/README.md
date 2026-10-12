@@ -38,7 +38,7 @@ The rig needs no local patches against current main of the sync and cloud repos.
 - Two devices are told apart by a `dev` claim in the anon key each daemon is started with, so one device can be cut off or
   delayed independently (`/__e2e/partition`, `/__e2e/delay`).
 
-- One rig per machine: ports 55300-55305 and `$E2E` are fixed. `up` fetches `@grpc/grpc-js` from the npm registry once; wrangler telemetry is disabled.
+- Ports: six from `E2E_PORT_BASE` (default 55300-55305) under `$E2E` (default `/private/tmp/e2e`). A second rig on the same machine takes its own `E2E`, `E2E_PORT_BASE` and `CLOUD_REPO` worktree (the Worker writes its local config into that worktree). `up` fetches `@grpc/grpc-js` from the npm registry once; wrangler telemetry is disabled.
 - Step 5 only proves the confirmation gate for the nodes the database already holds at bind time; BLOCKED means a step timed out on a capability a named PR adds, so read the detail before trusting it.
 - `E2E_TENANT` (the full schema name, default `tenant_wsa`, as `/provision` takes it) and `DAEMON_RUST_LOG` override the workspace and the daemon log filter. `provision.sh <tenant_schema> <owner_uuid> [display_name]` applies the display name as the schema comment, like `/provision`'s `display_name`.
 

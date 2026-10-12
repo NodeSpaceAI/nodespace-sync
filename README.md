@@ -60,8 +60,7 @@ nothing else, so command, event and state names cannot drift from the plugin (ar
 `app/frontend/fixtures/`. The journeys next to core's first-launch wizard use the page variant `?shell`
 (`scripts/ui-browser/wizard-shell.svelte`): core's real `ThemeProvider` and `OnboardingWizard` at the pin with the
 Sync modal chrome in the shell's modal slot, as `app-shell.svelte` renders them, and core's onboarding commands
-answered as on a fresh install (`control.host` in the mock). Hosting the extension inside core's full app is not
-done here: it needs the Tauri shell and a running daemon.
+answered as on a fresh install (`control.host` in the mock). Core's whole app is in the next section.
 
 Needs the pinned core checkout at `.core` (see "The desktop app"; or `NODESPACE_CORE_DIR=<path>`) with
 `bun install --ignore-scripts` run in it. Core's `playwright` is used; install its Chromium into a scratch
@@ -78,6 +77,49 @@ Screenshots go to `$UI_BROWSER_SCREENS` (default `<tmpdir>/nodespace-sync-ui-bro
 
 To use the same components against a real daemon from your own browser (SSH-only machine), see
 [`scripts/web-harness/README.md`](scripts/web-harness/README.md) (`bun run web-harness`).
+
+## The Sync UI in core's real app shell
+
+`bun run test:ui-app` builds core's desktop frontend at the pinned checkout with the Sync extension injected,
+exactly as the app ships it (core's `bun run build` with `NODESPACE_EXTENSIONS`), and drives it in headless
+Chromium: core's real shell, sidebar, Settings and Labs pages and first-launch wizard, with the Sync chrome and
+settings sections in their real slots (production build, the core checkout at the pin). The Rust side is stood in by
+`scripts/ui-app/tauri-shim.ts`, injected before the page loads:
+
+- Tauri's own IPC mock (`@tauri-apps/api/mocks`, with its event plugin) carries `invoke` and the events;
+- the Sync plugin's commands go to the browser simulation's fake daemon (`scripts/ui-browser/tauri-mock.ts`,
+  the same presets and controls, `window.__mock`);
+- core's own commands are answered by `scripts/ui-app/core-commands.ts` as on a fresh install (onboarding not
+  done, a blank local person, the PATH "already configured", one empty database, the daemon healthy). A command it does not model
+  answers null and is listed by `window.__uiApp.unanswered()`; every journey fails on one, and on any page error.
+
+The journeys cover a fresh install (the wizard first, "Who are you?" then the PATH, the daemon's link and
+signed-out report seconds later; Next, Skip, the close button and Escape on the wizard; the sign-in prompt after it; Sign in in Settings, Sync and in Labs), a
+daemon that never answers, the sign-in, the first-sync confirmation, People, the conflict toast and the suspended
+and removed notices. Screenshots go to `$UI_APP_SCREENS` (default `<tmpdir>/nodespace-sync-ui-app/screens`, with an
+`index.md`). It needs what `test:ui-browser` needs.
+
+`bun run test:ui-app:rig` runs the same app against a real daemon and the local end-to-end rig
+(`scripts/e2e/README.md`): the plugin's commands go through the web harness bridge to a debug `nodespaced`, and the
+sign-in goes through the cloud Worker's pages and the rig's identity provider in a second tab. It covers a fresh
+install signed in for real (to the first-sync confirmation and a connected card with email, workspace and role),
+People against the database, a second device for a member, a conflict that reaches the owner's screen as a toast,
+the member's removed notice, and the operator suspending the workspace. The journeys run in order and provision
+`tenant_uiapp` afresh. Run it with the rig's environment; for a second rig beside one that is already up, export
+its variables first so that every command below talks to the same rig:
+
+```bash
+# export E2E_PORT_BASE=55400 CLOUD_REPO=<a cloud worktree of its own>   # only for a second rig
+scripts/e2e/run.sh up
+cargo build -p nodespaced-sync             # heavy: through your machine slot wrapper
+bash -c '. scripts/e2e/env.sh && UI_APP_DAEMON=$PWD/target/debug/nodespaced bun run test:ui-app:rig'
+scripts/e2e/run.sh down                    # when done
+```
+
+Screenshots go to `$UI_APP_SCREENS` (default `$E2E/ui-app-screens`). Both suites build into the core checkout
+(`packages/desktop-app/build`), which must be at the pin: do not run them at the same time on one checkout. In the
+rig suite the Sync plugin is the web harness bridge, linked to the daemon from the start, so the plugin's behaviour
+before core connects it is covered by `test:ui-app` and the plugin's own tests, not here.
 
 ## Dev/test session shortcut
 
