@@ -428,6 +428,32 @@ describe('first sync', () => {
     await finish(s);
   });
 
+  test('while Confirm is being sent the dialog cannot be closed; a refusal is then shown in it', async () => {
+    const s = await open();
+    await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, first_sync: { workspace_name: 'Acme Inc', node_count: 1 } });
+    const dialog = s.page.getByTestId('first-sync-dialog');
+    await visible(dialog);
+    await mock(s.page, 'hold', 'confirm_first_sync');
+    await btn(dialog, 'Confirm and start syncing').click();
+    await visible(btn(dialog, 'Confirming…'));
+    // Escape, a click outside the dialog and the close button are all ignored while it is sent.
+    expect(await dialog.getByRole('button', { name: 'Close' }).count()).toBe(0);
+    await s.page.keyboard.press('Escape');
+    await s.page.mouse.click(4, 4);
+    await s.page.waitForTimeout(300);
+    await visible(dialog);
+    expect(await btn(dialog, 'Confirming…').isDisabled()).toBe(true);
+    // The send fails: the reason is on screen, and the dialog can be closed again.
+    await mock(s.page, 'reject', 'confirm_first_sync', 'The daemon refused: not bound.');
+    await mock(s.page, 'release', 'confirm_first_sync');
+    await text(s.page.getByTestId('first-sync-error'), 'The daemon refused: not bound.');
+    await visible(dialog);
+    expect(await dialog.getByRole('button', { name: 'Close' }).count()).toBe(1);
+    await s.page.keyboard.press('Escape');
+    await gone(dialog);
+    await finish(s);
+  });
+
   test('a refused confirmation keeps the dialog open with the reason', async () => {
     const s = await open();
     await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, first_sync: { workspace_name: 'Acme Inc', node_count: 1 } });
