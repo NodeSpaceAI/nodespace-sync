@@ -1382,13 +1382,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let place = |id: &str, ty: &str, parent: Option<&str>| nodespace_core::CreateNodeParams {
             id: Some(id.to_string()),
             node_type: ty.to_string(),
@@ -1443,13 +1442,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let place = |id: &str, ty: &str, parent: Option<&str>| nodespace_core::CreateNodeParams {
             id: Some(id.to_string()),
             node_type: ty.to_string(),
@@ -1510,13 +1508,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
 
         // collection → child → grandchild, linked by has_child edges.
         let mk = |id: &str, content: &str| {
@@ -1597,13 +1594,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
 
         let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
@@ -1685,13 +1681,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
 
         let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
         let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
@@ -1868,13 +1863,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
 
         // Local state left by a prior online session: a collection subtree we still
         // hold locally and still show as a member of.
@@ -1974,12 +1968,9 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
-        let ns = Arc::new(
-            NodeService::new(&mut store)
-                .await
-                .unwrap()
-                .with_client("sync-service"),
-        );
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store).await.unwrap(),
+        ));
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.path().join("state.json")).unwrap(),
         ));

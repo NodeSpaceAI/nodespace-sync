@@ -116,11 +116,15 @@ impl NodeBehavior for SyncDatabaseSettingsBehavior {
 }
 
 /// What this build adds to the daemon: the `sync` extension id and the
-/// behaviour of `sync-database-settings` (ADR-082 §5).
+/// behaviour of `sync-database-settings` (ADR-082 §5), and the Sync client id
+/// as a reserved one: Sync's own writer is in-process and never presents it, so
+/// any gRPC client that sends it as `x-ns-client-id` (a CLI, an agent, the app)
+/// is refused instead of being treated as the Sync service.
 pub fn daemon_extensions() -> DaemonExtensions {
     DaemonExtensions::none()
         .supported_extension(SYNC_EXTENSION_ID)
         .behavior(Arc::new(SyncDatabaseSettingsBehavior))
+        .reserved_client_id(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
 }
 
 fn failure(context: &str, error: impl std::fmt::Display) -> NodeServiceError {
@@ -425,6 +429,59 @@ mod tests {
             .unwrap()
             .get(SYNC_SETTINGS_TYPE)
             .is_some());
+    }
+
+    /// A `CreateNode` request presenting `client_id` as its `x-ns-client-id`.
+    fn create_as(
+        client_id: &str,
+    ) -> tonic::Request<nodespace_daemon::nodespace::CreateNodeRequest> {
+        let mut request = tonic::Request::new(nodespace_daemon::nodespace::CreateNodeRequest {
+            node_type: "text".into(),
+            content: format!("written as {client_id}"),
+            properties: "{}".into(),
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("x-ns-client-id", client_id.parse().unwrap());
+        request
+    }
+
+    /// The daemon as `main` assembles it (this build's extensions, a database
+    /// opened through the manager, the node API a request reaches): a local
+    /// client presenting the Sync client id is refused with `PERMISSION_DENIED`
+    /// and another id is served, while Sync's own in-process writer, which never
+    /// goes through that routing, writes under the Sync id.
+    #[tokio::test]
+    async fn a_request_presenting_the_sync_client_id_is_refused() {
+        use nodespace_daemon::nodespace::node_service_server::NodeService as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path(), daemon_extensions()).await;
+        let path = database_requiring(dir.path(), "mine", &[]).await;
+        let id = manager.register(path).await.unwrap().id;
+        let database = manager.get_or_open(&id).await.unwrap();
+        let grpc = &database.node_service_grpc;
+
+        let refused = grpc
+            .create_node(create_as(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+        grpc.create_node(create_as("window")).await.unwrap();
+
+        nodespace_sync::echo::replicated_apply_service(&grpc.node_service())
+            .create_node(Node::new("text".into(), "pulled".into(), json!({})))
+            .await
+            .expect("Sync's own in-process writer is unaffected");
+    }
+
+    #[test]
+    fn the_sync_client_id_is_reserved() {
+        assert_eq!(
+            daemon_extensions().reserved_client_ids(),
+            [nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID]
+        );
     }
 
     /// A database that lists `sync` opens in a daemon that declares it, and the

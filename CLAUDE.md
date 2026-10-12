@@ -102,6 +102,13 @@ The sync service consumes core's public APIs directly — no shared trait contra
 - `AppServices` — service container; sync registers as an optional service
 - `NodeService` — for writing pulled changes to local DB
 - Node models — for reading/writing node data
+- `NodeService` handle for cloud writes — every write the daemon makes on behalf of the cloud (pulled
+  applies, the removal wipe) goes through `nodespace_sync::echo::replicated_apply_service`, the one place
+  that sets the Sync client id (echo prevention: the push side skips events tagged with it) and core's
+  typed `WriteContext` (no playbook trigger, no invariant rule on data validated where it was written).
+  No other source may call `with_client` with the Sync client id (`tests/sync_client_id_source_guard.rs`).
+  The daemon registers that id as reserved (`DaemonExtensions::reserved_client_id`), so a local gRPC client
+  presenting it as `x-ns-client-id` is refused.
 
 **Keep this surface minimal.** Push complexity into the sync crate. Sync should only import `EventEnvelope`, `CancellationToken`, `AppServices`, and node models from core.
 

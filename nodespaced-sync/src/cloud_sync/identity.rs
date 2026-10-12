@@ -382,13 +382,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let state_dir = tempfile::tempdir().unwrap();
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(state_dir.path().join("state.json")).unwrap(),
@@ -536,13 +535,12 @@ mod tests {
         // Fresh NodeService seeds exactly one empty-`{}` local person — the real core
         // install seed (properties `{}`, no `person` namespace, no `auth_status`). Left
         // in place, exactly as production has it.
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let seed_ids: Vec<String> = ns
             .query_nodes_by_type("person", false)
             .await
@@ -621,13 +619,12 @@ mod tests {
         // Fresh NodeService seeds one empty local person. Delete it so this test
         // exercises the genuinely-zero-person create path in isolation, and assert the
         // resolver agrees there is nothing to adopt.
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         for p in ns.query_nodes_by_type("person", false).await.unwrap() {
             ns.delete_node(&p.id, p.version).await.unwrap();
         }
@@ -709,13 +706,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let seed = local_person_to_bind(&ns)
             .await
             .expect("core seeds one unbound person");
@@ -785,13 +781,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let seed = local_person_to_bind(&ns)
             .await
             .expect("core seeds one unbound person");
@@ -845,13 +840,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let state_dir = tempfile::tempdir().unwrap();
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(state_dir.path().join("state.json")).unwrap(),

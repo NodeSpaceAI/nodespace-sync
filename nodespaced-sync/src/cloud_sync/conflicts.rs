@@ -326,12 +326,9 @@ mod tests {
     ) -> (DaemonLocalResolver, Arc<NodeService>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
-        let ns = Arc::new(
-            NodeService::new(&mut store)
-                .await
-                .unwrap()
-                .with_client("sync-service"),
-        );
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store).await.unwrap(),
+        ));
         let token_store = TokenStore::new();
         if signed_in {
             token_store

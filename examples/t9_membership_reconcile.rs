@@ -27,7 +27,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use nodespace_core::{NodeService, SqliteStore};
 use nodespace_sync::auth::supabase::sign_in_password;
-use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::echo::{replicated_apply_service, EchoGuard};
 use nodespace_sync::pull::membership::{diff_membership, fetch_my_collections};
 use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::RemoteApply;
@@ -104,12 +104,11 @@ async fn main() -> Result<()> {
             .await
             .map_err(|e| anyhow!(e.to_string()))?,
     );
-    let local = Arc::new(
-        NodeService::new(&mut store)
+    let local = Arc::new(replicated_apply_service(
+        &NodeService::new(&mut store)
             .await
-            .map_err(|e| anyhow!(e.to_string()))?
-            .with_client("sync-service"),
-    );
+            .map_err(|e| anyhow!(e.to_string()))?,
+    ));
 
     let known: Vec<String> = vec![]; // brand-new device
     let delta = diff_membership(&known, &current);
