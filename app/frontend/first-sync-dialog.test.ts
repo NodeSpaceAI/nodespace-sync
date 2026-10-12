@@ -1,10 +1,11 @@
 // The first-sync confirmation dialog, with the plugin mocked at the Tauri boundary.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import FirstSyncDialog from './first-sync-dialog.svelte';
 import AccountCard from './account-card.svelte';
 import type { SyncStatus } from './account';
 import { FIRST_SYNC_NOT_NOW_NOTE } from './workspace-state';
+import { installFakeMutationObserver } from './fixtures/fake-mutation-observer';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -151,6 +152,59 @@ describe('the first-sync confirmation dialog', () => {
 
     await fireEvent.click(await screen.findByRole('button', { name: 'Review and confirm' }));
 
+    expect(await screen.findByTestId('first-sync-dialog')).toBeTruthy();
+    expect(calls('confirm_first_sync')).toHaveLength(0);
+  });
+});
+
+describe('the first-sync confirmation next to another modal (core\'s first-launch wizard)', () => {
+  let observer: ReturnType<typeof installFakeMutationObserver>;
+  beforeEach(() => {
+    cleanup();
+    document.body.innerHTML = '';
+    mockInvoke.mockReset();
+    emit = () => {};
+    observer = installFakeMutationObserver();
+  });
+  afterEach(() => {
+    cleanup();
+    observer.restore();
+  });
+
+  function wizard(): HTMLElement {
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modal);
+    return modal;
+  }
+
+  it('waits while the other modal is open and opens, still unanswered, once it is gone', async () => {
+    const other = wizard();
+    plugin(awaiting());
+    render(FirstSyncDialog);
+    await settle();
+    expect(screen.queryByTestId('first-sync-dialog')).toBeNull();
+
+    other.remove();
+    observer.deliver();
+
+    expect(await screen.findByTestId('first-sync-dialog')).toBeTruthy();
+    expect(screen.getByTestId('first-sync-dialog').hasAttribute('data-sync-chrome-modal')).toBe(true);
+    expect(calls('confirm_first_sync')).toHaveLength(0);
+  });
+
+  it('steps aside for a modal that opens over it and comes back without a Not now', async () => {
+    plugin(awaiting());
+    render(FirstSyncDialog);
+    expect(await screen.findByTestId('first-sync-dialog')).toBeTruthy();
+
+    const other = wizard();
+    observer.deliver();
+    await waitFor(() => expect(screen.queryByTestId('first-sync-dialog')).toBeNull());
+
+    other.remove();
+    observer.deliver();
     expect(await screen.findByTestId('first-sync-dialog')).toBeTruthy();
     expect(calls('confirm_first_sync')).toHaveLength(0);
   });

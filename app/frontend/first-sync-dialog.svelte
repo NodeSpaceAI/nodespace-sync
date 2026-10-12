@@ -5,12 +5,15 @@
   the daemon's status stream. Confirm calls the plugin; Not now (or Escape, or the close button)
   keeps the database bound and shares nothing, and the daemon asks again at its next start. The
   account card offers a "Review and confirm" button to bring the dialog back meanwhile. What is shown is
-  decided by workspace-state.ts; this file renders it.
+  decided by workspace-state.ts; this file renders it. It takes its turn with other modals
+  (modal-turn.ts): it waits while core's first-launch wizard or any other modal is on screen and
+  steps aside, still unanswered, if one appears; when it is the only one it is a modal consent gate.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Button, Dialog } from '@nodespace/extension-api/ui';
   import { focusNoButton } from './dialog-focus';
+  import { keepFocusWithOtherModal, takeModalTurn } from './modal-turn';
   import {
     FIRST_SYNC_NOT_NOW_NOTE,
     FIRST_SYNC_TITLE,
@@ -27,17 +30,21 @@
   } from './workspace-state';
   import { confirmFirstSync, currentStatus, failureText, onStatus, subscribeStatus } from './sync-api';
 
-  let state = $state<FirstSyncState>(initialFirstSync);
+  let flow = $state<FirstSyncState>(initialFirstSync);
   let loaded = false;
   const keepButtonsUnfocused = (event: Event) => focusNoButton(event, 'first-sync-dialog');
 
-  const open = $derived(firstSyncDialogOpen(state));
+  /** Whether the dialog wants to be open; it is shown (`shown`) when it is also its turn. */
+  const open = $derived(firstSyncDialogOpen(flow));
+  let shown = $state(false);
+  const turn = takeModalTurn((next) => (shown = next));
+  $effect(() => turn.want(open));
 
   onMount(() => {
     let unlisten: (() => void) | undefined;
     let gone = false;
     const review = () => {
-      state = firstSyncOnReview(state);
+      flow = firstSyncOnReview(flow);
     };
     window.addEventListener(REVIEW_FIRST_SYNC_EVENT, review);
     (async () => {
@@ -45,14 +52,14 @@
         // Listen first so no change between the read and the subscription is lost.
         const stop = await onStatus((status) => {
           loaded = true;
-          state = firstSyncOnStatus(state, status);
+          flow = firstSyncOnStatus(flow, status);
         });
         if (gone) stop();
         else unlisten = stop;
         await subscribeStatus();
         const read = await currentStatus();
         // An event that arrived while the read was in flight is newer than the read.
-        if (!loaded) state = firstSyncOnStatus(state, read);
+        if (!loaded) flow = firstSyncOnStatus(flow, read);
       } catch {
         // The daemon is not reachable yet; a later status event can still open the dialog.
       }
@@ -61,41 +68,48 @@
       gone = true;
       unlisten?.();
       window.removeEventListener(REVIEW_FIRST_SYNC_EVENT, review);
+      turn.dispose();
     };
   });
 
   async function confirm() {
-    if (state.confirming) return;
-    state = firstSyncOnConfirmStarted(state);
+    if (flow.confirming) return;
+    flow = firstSyncOnConfirmStarted(flow);
     try {
       await confirmFirstSync();
-      state = firstSyncOnConfirmEnded(state, null);
+      flow = firstSyncOnConfirmEnded(flow, null);
     } catch (error) {
-      state = firstSyncOnConfirmEnded(state, failureText(error));
+      flow = firstSyncOnConfirmEnded(flow, failureText(error));
     }
   }
 </script>
 
-<Dialog.Root {open} onOpenChange={(next: boolean) => !next && (state = firstSyncOnDismiss(state))}>
-  <Dialog.Content class="outline-none sm:max-w-md" data-testid="first-sync-dialog" onOpenAutoFocus={keepButtonsUnfocused}>
+<Dialog.Root open={shown} onOpenChange={(next: boolean) => !next && (flow = firstSyncOnDismiss(flow))}>
+  <Dialog.Content
+    class="outline-none sm:max-w-md"
+    data-testid="first-sync-dialog"
+    data-sync-chrome-modal=""
+    onOpenAutoFocus={keepButtonsUnfocused}
+    onCloseAutoFocus={keepFocusWithOtherModal}
+  >
     <Dialog.Header>
       <Dialog.Title>{FIRST_SYNC_TITLE}</Dialog.Title>
       <Dialog.Description data-testid="first-sync-description">
-        {state.prompt ? firstSyncDescription(state.prompt) : ''}
+        {flow.prompt ? firstSyncDescription(flow.prompt) : ''}
       </Dialog.Description>
     </Dialog.Header>
     <p class="text-muted-foreground m-0 text-sm leading-relaxed" data-testid="first-sync-not-now-note">
       {FIRST_SYNC_NOT_NOW_NOTE}
     </p>
-    {#if state.error}
-      <p class="text-destructive m-0 text-sm" role="alert" data-testid="first-sync-error">{state.error}</p>
+    {#if flow.error}
+      <p class="text-destructive m-0 text-sm" role="alert" data-testid="first-sync-error">{flow.error}</p>
     {/if}
     <Dialog.Footer>
-      <Button variant="outline" disabled={state.confirming} onclick={() => (state = firstSyncOnDismiss(state))}>
+      <Button variant="outline" disabled={flow.confirming} onclick={() => (flow = firstSyncOnDismiss(flow))}>
         Not now
       </Button>
-      <Button disabled={state.confirming} onclick={confirm}>
-        {state.confirming ? 'Confirming…' : 'Confirm and start syncing'}
+      <Button disabled={flow.confirming} onclick={confirm}>
+        {flow.confirming ? 'Confirming…' : 'Confirm and start syncing'}
       </Button>
     </Dialog.Footer>
   </Dialog.Content>

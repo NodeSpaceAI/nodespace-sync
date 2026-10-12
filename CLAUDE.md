@@ -235,7 +235,10 @@ in short:
   removed notice with "Sign out and unbind", the suspended notice, and the conflict toast, which merges a burst
   into one toast). They are driven by the daemon's status and conflict streams, never polled.
   `app/frontend/account.ts` and `app/frontend/workspace-state.ts` hold the logic (daemon status to view)
-  without Svelte or Tauri. The People section
+  without Svelte or Tauri. The two `app-shell-modal` dialogs take turns with every other modal on screen
+  (`app/frontend/modal-turn.ts`): core's dialog locks the page while open, and core's own first-launch wizard
+  is not in the slot, so a Sync dialog waits while another `aria-modal` element is shown, steps aside
+  unanswered when one appears, and only one Sync dialog is shown at a time. The People section
   (`people-section.svelte`, logic in `people.ts`) sits below the card in the Sync settings section: it renders for the
   owner and tenant admins only (the viewer's role is read from the roster by the signed-in address; an unknown role
   shows nothing), lists people with a role-aware set of row controls, and shows every refusal as the database's own
