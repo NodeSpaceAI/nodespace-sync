@@ -15,9 +15,10 @@
 //! identity is the one the installer's `/usr/local/bin/nodespaced` has. `main` makes these copies
 //! before it hands over to core, so core finds them up to date and, when this product's daemon
 //! already answers, uses the running daemon (ADR-084 section 4.3, "Match"). An installed copy
-//! that a running process was started from is not replaced here: core's own update path stops
-//! that daemon and starts it from a fresh copy, and a copy replaced here would hide the update
-//! from it.
+//! that a running process was started from is not replaced here: core's launcher sees the size
+//! difference and stops and restarts that daemon itself (a differing copy of the same size is
+//! not noticed by core either way, as before), and a copy replaced under a running daemon here
+//! would hide that update from it.
 
 use std::fs;
 use std::io::{self, Read};
@@ -42,7 +43,7 @@ pub(crate) enum Outcome {
     Current,
     /// A plain copy of the bundled file was put in place.
     Copied,
-    /// The installed copy differs, but a running process was started from it: left to core.
+    /// The installed copy differs, but a running process was started from it: left as it is.
     InUse,
     /// There is no bundled file at that path, so there is nothing to copy.
     NoBundledFile,
