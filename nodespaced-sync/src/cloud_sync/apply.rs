@@ -3205,6 +3205,178 @@ mod tests {
         );
     }
 
+    fn upsert_created(id: &str, content: &str, created_at: &str) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "node_type": "text", "properties": {}, "content": content,
+                    "version": 3, "modified_at": created_at, "created_at": created_at,
+                    "sync_seq": 9,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    async fn rv2_gain(apply: &DaemonApply, change: RemoteApply) {
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        assert!(
+            super::super::reconnect::apply_gained_row(
+                &apply.ns,
+                &apply.sync_state,
+                &pe,
+                &oc,
+                &change
+            )
+            .await
+        );
+    }
+
+    /// RV2-1: a gained peer note the cloud created BEFORE this device bound is kept
+    /// on the device after the removal (no sweep mark => NotWorkspaceData).
+    #[tokio::test]
+    async fn journal_gained_row_created_before_bind_is_wiped() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        rv2_gain(
+            &apply,
+            upsert_created(PEER, PEER_TEXT, "2020-01-01T00:00:00Z"),
+        )
+        .await;
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+        assert!(saved.is_empty(), "{saved:?}");
+        assert!(
+            apply.ns.get_node(PEER).await.unwrap().is_none(),
+            "the peer's cloud note survived the removal wipe"
+        );
+    }
+
+    /// RV2-2: a gained note (created after the bind) edited here and never pushed:
+    /// confirmed > 0 with no sweep mark, so the CreatedWhileBound branch drops it.
+    #[tokio::test]
+    async fn journal_edit_to_a_gained_row_is_journaled() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        let after_bind = (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        rv2_gain(&apply, upsert_created(PEER, PEER_TEXT, &after_bind)).await;
+        let v = apply.ns.get_node(PEER).await.unwrap().unwrap().version;
+        apply
+            .ns
+            .update_node(
+                PEER,
+                v,
+                nodespace_core::NodeUpdate {
+                    content: Some("my edit, never pushed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+        assert!(
+            saved.iter().any(|n| n.content == "my edit, never pushed"),
+            "the unsynced edit escaped: {saved:?}"
+        );
+    }
+
+    /// RV2-4: confirmed is monotonic and never forgotten when the local row goes. A note
+    /// confirmed at local v6 (offline edits rebased to cloud v2), dropped on lost access
+    /// and re-created by a regain at cloud v2: the person's next edit (v3) reads as
+    /// cloud-held.
+    #[tokio::test]
+    async fn journal_edit_after_a_drop_and_recreate_at_a_lower_version_is_journaled() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        let after_bind = (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        seed_local(&apply.ns, PEER, "v1", 1).await;
+        for i in 2..=6 {
+            apply
+                .ns
+                .update_node(
+                    PEER,
+                    i - 1,
+                    nodespace_core::NodeUpdate {
+                        content: Some(format!("offline v{i}")),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(PEER, 2); // sweep rebase: cloud v2
+            st.confirm_local(PEER, 6); // local snapshot v6
+            st.flush_node_marks().unwrap();
+        }
+        apply.ns.delete_node_unchecked(PEER).await.unwrap(); // lost access
+        rv2_gain(&apply, upsert_created(PEER, "cloud v3 text", &after_bind)).await; // regained
+        let v = apply.ns.get_node(PEER).await.unwrap().unwrap().version;
+        apply
+            .ns
+            .update_node(
+                PEER,
+                v,
+                nodespace_core::NodeUpdate {
+                    content: Some("edited after the regain".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        eprintln!("rv2-4 local version after edit = {}", v + 1);
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+        assert!(
+            saved.iter().any(|n| n.content == "edited after the regain"),
+            "the unsynced edit escaped: {saved:?}"
+        );
+    }
+
+    /// RV2-3: a push ack for an older snapshot lands between a pull's write-ahead flag
+    /// and its write; the daemon dies before the mark. confirm_local cleared the flag,
+    /// so the peer's text reads as this person's edit.
+    #[tokio::test]
+    async fn journal_push_ack_mid_pull_then_crash_does_not_journal_cloud_text() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        const MINE: &str = "00000000-0000-4000-8000-000000c00009";
+        seed_local(&apply.ns, MINE, "my note", 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MINE, 1);
+            st.confirm_local(MINE, 1);
+            // the pull starts: write-ahead flag
+            st.note_incoming(&[MINE.to_string()]);
+            st.flush_node_marks().unwrap();
+            // the older push ack arrives (record_pushed)
+            st.confirm_local(MINE, 1);
+            st.flush_node_marks().unwrap();
+        }
+        // the pull writes the peer's text, then the daemon dies before the mark
+        apply
+            .ns
+            .update_node(
+                MINE,
+                1,
+                nodespace_core::NodeUpdate {
+                    content: Some(PEER_TEXT.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+        assert!(
+            !saved.iter().any(|n| n.content == PEER_TEXT),
+            "the cloud's text was journaled: {saved:?}"
+        );
+    }
+
     /// A pull-apply reports the version the LOCAL row landed at, and marks the sweep
     /// in that same space — never the cloud version the change carried.
     ///

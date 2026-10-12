@@ -1140,7 +1140,21 @@ impl SyncStateManager {
         landed_local_version: u64,
     ) {
         self.mark_synced(node_id, mark_version);
-        self.confirm_local(node_id, landed_local_version);
+        self.confirm_landed(node_id, landed_local_version);
+    }
+
+    /// A pull landed the cloud's text at LOCAL version `landed_local_version`: the
+    /// row now holds exactly the cloud's content there, whatever was confirmed before
+    /// (a re-created row can land BELOW an old confirmed version), so it is SET, not
+    /// raised, and the write-ahead flag goes.
+    pub fn confirm_landed(&mut self, node_id: &str, landed_local_version: u64) {
+        let entry = self
+            .nodes
+            .entry(node_id.to_owned())
+            .or_insert_with(|| NodeSyncState::new(node_id));
+        entry.confirmed_local_version = landed_local_version;
+        entry.incoming_from_cloud = false;
+        self.mark_dirty(node_id);
     }
 
     /// Record that this device's row held exactly the cloud's content at LOCAL
@@ -1155,8 +1169,9 @@ impl SyncStateManager {
         if local_version > entry.confirmed_local_version {
             entry.confirmed_local_version = local_version;
         }
-        // The cloud holds this note's text: the write-ahead flag has done its job.
-        entry.incoming_from_cloud = false;
+        // The write-ahead flag is NOT touched: a push acknowledgement for an older
+        // snapshot can arrive while a pull is mid-write, and only the pull's own
+        // settle may clear its flag.
         self.mark_dirty(node_id);
     }
 
@@ -1532,6 +1547,27 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         )",
     )
     .context("failed to create node_sync_state / has_child_edge_endpoints tables")?;
+    // A table written by a build that predates the confirmed-version columns would
+    // make every start fail at the read below: add them.
+    let have: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('node_sync_state')")
+            .context("failed to read node_sync_state columns")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .context("failed to read node_sync_state columns")?;
+        rows.collect::<Result<_, _>>()
+            .context("failed to read node_sync_state columns")?
+    };
+    for col in ["confirmed_local_version", "incoming_from_cloud"] {
+        if !have.iter().any(|c| c == col) {
+            conn.execute(
+                &format!("ALTER TABLE node_sync_state ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"),
+                [],
+            )
+            .with_context(|| format!("failed to add node_sync_state.{col}"))?;
+        }
+    }
     Ok(conn)
 }
 
@@ -1665,6 +1701,28 @@ mod tests {
     }
 
     // ── load ──────────────────────────────────────────────────────────────────
+
+    /// RV2: a node table written by the build before this PR (5 columns) must still load.
+    #[test]
+    fn load_accepts_a_node_table_from_the_previous_build() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        {
+            let c = Connection::open(dir.path().join("sync_state.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE node_sync_state (node_id TEXT PRIMARY KEY, \
+                 last_synced_cloud_version INTEGER NOT NULL, pending_confirmation INTEGER, \
+                 idempotency_key TEXT, last_error TEXT); \
+                 INSERT INTO node_sync_state VALUES ('n1', 3, NULL, NULL, NULL);",
+            )
+            .unwrap();
+        }
+        let mgr = SyncStateManager::load(path).expect("old node table must load");
+        assert_eq!(
+            mgr.get_node_state("n1").unwrap().last_synced_cloud_version,
+            3
+        );
+    }
 
     #[test]
     fn load_creates_empty_state_when_file_missing() {

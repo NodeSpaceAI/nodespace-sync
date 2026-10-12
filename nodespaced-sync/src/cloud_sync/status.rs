@@ -709,21 +709,22 @@ async fn save_unsynced_note_with(
             // the cloud holds it.
             return Ok(not_saved);
         }
-        let why = match reason {
-            WipeReason::CreatedWhileBoundNeverSynced => {
-                if synced_version.is_some() || confirmed > 0 {
-                    // Some trace of the cloud having this note: not provably unsynced.
-                    return Ok(not_saved);
-                }
-                UnsyncedReason::NeverSynced
+        let why = if confirmed > 0 {
+            // The cloud held this note's text at `confirmed`: only a later local
+            // version is the person's own.
+            if node.version.max(0) as u64 > confirmed {
+                UnsyncedReason::EditedSinceLastSync
+            } else {
+                return Ok(not_saved);
             }
-            WipeReason::Synced => {
-                if confirmed > 0 && node.version.max(0) as u64 > confirmed {
-                    UnsyncedReason::EditedSinceLastSync
-                } else {
-                    // The cloud holds what this note says (or nothing says it does not).
-                    return Ok(not_saved);
-                }
+        } else if synced_version.is_some() {
+            // A sweep mark without a confirmed local version: the cloud has had this
+            // note but we cannot say which local text. Presumed held.
+            return Ok(not_saved);
+        } else {
+            match reason {
+                WipeReason::CreatedWhileBoundNeverSynced => UnsyncedReason::NeverSynced,
+                WipeReason::Synced => return Ok(not_saved),
             }
         };
         if !super::apply::has_user_data(&node.content, &node.properties) {

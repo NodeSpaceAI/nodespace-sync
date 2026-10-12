@@ -197,8 +197,9 @@ pub struct UnsyncedNoteAtRemoval {
     pub modified_at: DateTime<Utc>,
     /// The local version the snapshot was read at.
     pub local_version: i64,
-    /// The last cloud version confirmed for this note, in local version space
-    /// (`None`: the cloud never confirmed one).
+    /// The sweep mark recorded for this note: a version on the CLOUD's counter, for
+    /// information only (`None`: no mark). Whether the note was edited since the cloud
+    /// last held it is decided from the separate confirmed local version.
     pub last_synced_version: Option<i64>,
     pub reason: UnsyncedReason,
     /// When the removal was detected on this device.

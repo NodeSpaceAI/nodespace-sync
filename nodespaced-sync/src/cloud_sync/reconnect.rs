@@ -293,7 +293,10 @@ pub(super) async fn apply_gained_row(
     order_cache: &OrderCache,
     change: &RemoteApply,
 ) -> bool {
-    let incoming_id = change.synced_node().map(|(id, _)| id);
+    let (incoming_id, cloud_v) = match change.synced_node() {
+        Some((id, v)) => (Some(id), Some(v)),
+        None => (None, None),
+    };
     if let Some(id) = &incoming_id {
         let mut st = sync_state.lock().await;
         st.note_incoming(std::slice::from_ref(id));
@@ -304,20 +307,19 @@ pub(super) async fn apply_gained_row(
     let result = apply_change(ns, pending_edges, order_cache, change.clone()).await;
     if let Some(id) = incoming_id {
         let landed = match &result {
-            Ok(a) if a.converged => match a.local_version {
-                Some(v) => Some(v.max(0) as u64),
-                None => ns
-                    .get_node(&id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|n| n.version.max(0) as u64),
+            Ok(a) if a.converged => match (a.local_version, cloud_v) {
+                (Some(v), Some(cv)) => Some((v.max(0) as u64, cv)),
+                // Own echo: the gate matched local version == cloud version.
+                (None, Some(cv)) => Some((cv, cv)),
+                _ => None,
             },
             _ => None,
         };
         let mut st = sync_state.lock().await;
         match landed {
-            Some(v) => st.confirm_local(&id, v),
+            Some((local_v, cv)) => {
+                st.mark_synced_landed(&id, synced_mark_version(local_v, cv), local_v)
+            }
             None => st.settle_incoming(std::slice::from_ref(&id)),
         }
         if let Err(e) = st.flush_node_marks() {
