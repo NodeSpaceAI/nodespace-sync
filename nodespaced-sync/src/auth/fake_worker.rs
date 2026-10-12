@@ -48,6 +48,8 @@ pub enum WorkspaceKeys {
 
 struct Inner {
     workspace_keys: WorkspaceKeys,
+    /// The access token the code exchange answers with (the signed-in account).
+    access_token: String,
     /// code -> (challenge, workspace)
     codes: HashMap<String, (String, String)>,
     requests: Vec<serde_json::Value>,
@@ -73,6 +75,7 @@ impl FakeWorker {
     pub async fn start() -> Self {
         let inner = Arc::new(Mutex::new(Inner {
             workspace_keys: WorkspaceKeys::Both,
+            access_token: access_token(),
             codes: HashMap::new(),
             requests: Vec::new(),
             refresh_status: "200 OK",
@@ -118,6 +121,12 @@ impl FakeWorker {
     /// How the `/token` reply names the workspace from now on.
     pub fn set_workspace_keys(&self, keys: WorkspaceKeys) {
         self.inner.lock().unwrap().workspace_keys = keys;
+    }
+
+    /// The account the code exchange signs in from now on (an access token from
+    /// [`jwt`]); [`access_token`] until set.
+    pub fn set_access_token(&self, token: &str) {
+        self.inner.lock().unwrap().access_token = token.to_string();
     }
 
     /// How the Worker answers the refresh grant from now on.
@@ -190,7 +199,7 @@ fn handle_token(shared: &Arc<Mutex<Inner>>, req: serde_json::Value) -> (&'static
             }
             g.codes.remove(code);
             let mut body = serde_json::json!({
-                "access_token": access_token(),
+                "access_token": g.access_token.clone(),
                 "refresh_token": "refresh-1",
                 "token_type": "Bearer",
                 "expires_in": 3600,

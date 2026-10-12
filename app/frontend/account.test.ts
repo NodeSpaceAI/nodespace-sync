@@ -4,7 +4,9 @@ import { describe, expect, it } from 'vitest';
 import {
   BIND_FAILURES,
   SIGN_IN_FAILED_FALLBACK,
+  SIGN_IN_REFUSALS,
   bindFailureOf,
+  signInRefusalOf,
   boundWorkspace,
   initialAccountState,
   onSignInEnded,
@@ -123,6 +125,27 @@ describe('viewOfStatus', () => {
     });
   });
 
+  it('a sign-in refused in the browser shows the daemon message, by its reason, with a fallback text', () => {
+    const removed = 'm@example.test was removed from the workspace. Ask your workspace owner or admin if you should be added again.';
+    expect(viewOfStatus(status('ERROR', { detail: removed, reason_name: 'SIGN_IN_REMOVED' }))).toEqual({
+      kind: 'sign-in-refused',
+      refusal: 'removed',
+      message: removed
+    });
+    expect(viewOfStatus(status('ERROR', { reason_name: 'SIGN_IN_NO_WORKSPACE' }))).toEqual({
+      kind: 'sign-in-refused',
+      refusal: 'no_workspace',
+      message: SIGN_IN_REFUSALS.no_workspace
+    });
+    expect(viewOfStatus(status('ERROR', { reason_name: 'SIGN_IN_REMOVED' }))).toMatchObject({ message: SIGN_IN_REFUSALS.removed });
+    // The same words without the reason are not a refusal.
+    expect(viewOfStatus(status('ERROR', { detail: removed })).kind).toBe('sign-in-failed');
+    expect(signInRefusalOf({ reason_name: 'SIGN_IN_REMOVED' })).toBe('removed');
+    expect(signInRefusalOf({ reason_name: 'SIGN_IN_NO_WORKSPACE' })).toBe('no_workspace');
+    expect(signInRefusalOf({ reason_name: 'SIGN_IN_FAILED' })).toBeNull();
+    expect(signInRefusalOf({ reason_name: 'REMOVED' })).toBeNull();
+  });
+
   it('another error with nobody signed in shows the daemon text, with a session it is a problem of that session', () => {
     expect(viewOfStatus(status('ERROR', { detail: 'Could not open the database: locked' }))).toEqual({
       kind: 'sign-in-failed',
@@ -204,6 +227,7 @@ describe('the attempt bookkeeping', () => {
     expect(offersSignIn({ kind: 'sign-in-again' })).toBe(true);
     expect(offersSignIn({ kind: 'sign-in-failed', message: 'x' })).toBe(true);
     expect(offersSignIn({ kind: 'bind-failed', outcome: 'tenant_mismatch', message: 'x' } as never)).toBe(true);
+    expect(offersSignIn({ kind: 'sign-in-refused', refusal: 'removed', message: 'x' })).toBe(true);
     expect(offersSignIn({ kind: 'signed-in', email: 'a@b', health: 'connected', detail: '' })).toBe(false);
     expect(offersSignIn({ kind: 'signing-in' })).toBe(false);
     expect(offersSignIn({ kind: 'unavailable', detail: '' })).toBe(false);
@@ -229,6 +253,15 @@ describe('the attempt bookkeeping', () => {
     expect(viewOf(onStatusEvent(waiting, status('ERROR', { detail: BIND_FAILURES.refused, reason_name: 'BIND_REFUSED' }))).kind).toBe('bind-failed');
     expect(viewOf(onStatusEvent(waiting, status('ERROR', { detail: 'PKCE failed: x', reason_name: 'SIGN_IN_FAILED' }))).kind).toBe('sign-in-failed');
     expect(onStatusEvent(waiting, status('CONNECTED', { user_email: 'a@example.com' })).attempt).toBe(false);
+  });
+
+  it('a refusal from the browser ends the wait at once and offers Sign in; starting again shows the progress', () => {
+    const waiting = onSignInStarted(read(status('AUTH_REQUIRED')));
+    const refused = onStatusEvent(waiting, status('ERROR', { detail: 'No workspace has s@example.test on its list.', reason_name: 'SIGN_IN_NO_WORKSPACE' }));
+    expect(refused.attempt).toBe(false);
+    expect(viewOf(refused)).toEqual({ kind: 'sign-in-refused', refusal: 'no_workspace', message: 'No workspace has s@example.test on its list.' });
+    expect(offersSignIn(viewOf(refused))).toBe(true);
+    expect(viewOf(onSignInStarted(refused))).toEqual({ kind: 'signing-in' });
   });
 
   it('after the daemon reports a failure the wait is over, so a later idle status shows signed out', () => {

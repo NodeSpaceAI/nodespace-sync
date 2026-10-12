@@ -20,6 +20,7 @@ import {
   FIRST_LAUNCH_SEEN_KEY,
   SIGN_IN_EXPLANATION,
   SIGN_IN_NEEDS_SERVICE,
+  SIGN_IN_REFUSALS,
   SIGN_IN_TIMED_OUT,
   SIGN_IN_WAIT_MS,
   SYNC_UNAVAILABLE_TEXT,
@@ -259,6 +260,35 @@ describe('first launch and sign-in', () => {
     await text(s.page.getByTestId('account-sign-in-again'), 'Your sign-in has expired.');
     await btn(card, 'Sign in again').waitFor({ timeout: T });
     await shot(s.page, 'sign-in', 'Sign-in expired');
+    await finish(s);
+  });
+
+  test('a sign-in the workspace refuses in the browser (removed, no workspace) ends the wait at once with its message and offers Sign in', async () => {
+    const s = await open();
+    const card = s.page.getByTestId('sync-account-card');
+    for (const [refusal, reason_name, message] of [
+      ['removed', 'SIGN_IN_REMOVED', `${GONE} was removed from the workspace. Ask your workspace owner or admin if you should be added again.`],
+      ['no_workspace', 'SIGN_IN_NO_WORKSPACE', `No workspace has stranger@else.test on its list. Ask your workspace owner or admin to add this address, then sign in again.`]
+    ] as const) {
+      await btn(card, 'Sign in').click();
+      await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+      // The daemon reports the refusal the browser page shows; the card stops waiting at once.
+      await status(s.page, { state_name: 'ERROR', detail: message, reason_name, user_email: '' });
+      const refused = s.page.getByTestId('account-sign-in-refused');
+      await text(refused, message);
+      expect(await refused.getAttribute('data-refusal')).toBe(refusal);
+      expect(await s.page.getByTestId('account-signing-in').count()).toBe(0);
+      expect(await btn(card, 'Cancel').count()).toBe(0);
+      expect(await btn(card, 'Sign in').isEnabled()).toBe(true);
+      await shot(s.page, 'sign-in', `Refused in the browser: ${refusal}`);
+    }
+    // Without a text the card falls back to its own wording for the reason.
+    await status(s.page, { state_name: 'ERROR', detail: '', reason_name: 'SIGN_IN_REMOVED', user_email: '' });
+    await text(s.page.getByTestId('account-sign-in-refused'), SIGN_IN_REFUSALS.removed);
+    // Sign in again starts a new attempt from the refusal.
+    await btn(card, 'Sign in').click();
+    await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+    expect(await calls(s.page, 'sign_in')).toHaveLength(3);
     await finish(s);
   });
 

@@ -260,6 +260,12 @@ message SyncStatusEvent {
     BIND_UID_CONFLICT   = 5;
     BIND_PERSON_CONFLICT = 6;
     BIND_REFUSED        = 7;
+    // With ERROR: the browser sign-in was refused before any workspace was bound. The
+    // address the person signed in with was removed from every workspace that had it
+    // (SIGN_IN_REMOVED), or is on no workspace's list (SIGN_IN_NO_WORKSPACE). The
+    // detail carries the message to show, naming the address.
+    SIGN_IN_REMOVED      = 8;
+    SIGN_IN_NO_WORKSPACE = 9;
   }
   Reason reason = 5;
 }

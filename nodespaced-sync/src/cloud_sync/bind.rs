@@ -438,12 +438,15 @@ pub(crate) async fn bind_workspace(
 
     // Consent belongs to one account on one workspace: a database that was not
     // bound to this workspace by this same account has not confirmed its first sync
-    // here, whatever an earlier binding recorded.
+    // here, whatever an earlier binding recorded. The account is the binding's, not
+    // the session's: a plain sign-out ends the session and keeps the binding, so the
+    // same account signing in again to the same workspace keeps its consent. An
+    // unbind, a removal, another account or another workspace asks again.
     let bound_here = matches!(
         crate::sync_settings::get_bound_tenant(ctx.ns).await,
         Ok(Some((bound, _))) if bound == workspace
     );
-    let same_account = ctx.sync_state.lock().await.bound_uid() == Some(uid.as_str());
+    let same_account = ctx.sync_state.lock().await.account_uid() == Some(uid.as_str());
     if was_removed || !(bound_here && same_account) {
         crate::sync_settings::set_sync_enabled(ctx.ns, false)
             .await
@@ -486,6 +489,8 @@ pub(crate) async fn bind_workspace(
         let mut st = ctx.sync_state.lock().await;
         st.set_bound_person_id(&plan.person, &uid);
         let prior_removal_at = st.removal_at();
+        // Only the account the removal was applied to can be re-admitted from it,
+        // whether or not it signed out in between (the account survives a sign-out).
         let lifted = was_removed && same_account && lifts_removal(result.status.as_deref());
         if lifted {
             // The cloud takes this person as active again: the removal is over. The
