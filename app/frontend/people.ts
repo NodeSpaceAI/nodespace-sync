@@ -172,6 +172,11 @@ export function rowActions(viewer: Role | null, row: PersonRow): RowActions {
   };
 }
 
+/** The role Add again re-adds a removed person with: the role the row shows, if this viewer may add it. */
+export function readdRole(row: PersonRow, addable: readonly AddableRole[]): AddableRole {
+  return row.role === 'tenant_admin' && addable.includes('tenant_admin') ? 'tenant_admin' : 'member';
+}
+
 // ─── Addresses ───────────────────────────────────────────────────────────────────────────
 
 export const INVALID_EMAIL = 'Enter a valid email address.';
@@ -248,6 +253,31 @@ export function composeView(signedInEmail: string, members: Loaded<readonly Memb
   if (!people.ok) return { kind: 'failed', viewer, message: people.message };
   return { kind: 'ready', viewer, rows: buildRows(people.value, signedInEmail) };
 }
+
+/**
+ * The view after a background re-read of the list. A read that failed (the roster or the list) keeps
+ * the rows on screen as they were: a refresh nobody asked for never replaces a list with an error.
+ * A read that succeeded shows what the database now says, including that the viewer may no longer
+ * see the section.
+ */
+export function composeRefresh(
+  current: PeopleView,
+  signedInEmail: string,
+  members: Loaded<readonly Member[]>,
+  people: Loaded<readonly PersonEntry[]> | null
+): PeopleView {
+  if (!members.ok || (people !== null && !people.ok)) return current;
+  return composeView(signedInEmail, members, people);
+}
+
+/** Whether a background re-read may start now: a list is shown, nothing else is being read or sent, the window is visible. */
+export function mayRefresh(state: PeopleState, inFlight: boolean, visible: boolean, signedInEmail: string): boolean {
+  const shown = state.view.kind === 'ready' || state.view.kind === 'failed';
+  return shown && !inFlight && visible && !isBusy(state) && signedInEmail !== '';
+}
+
+/** Seconds between background re-reads while the window is visible. */
+export const REFRESH_INTERVAL_MS = 20_000;
 
 /** What the section remembers besides the view. */
 export type PeopleState = {

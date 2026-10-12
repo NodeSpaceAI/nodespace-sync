@@ -4,12 +4,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import PeopleSection from './people-section.svelte';
 import type { SyncStatus } from './account';
-import type { Member, PersonEntry } from './people';
+import { REFRESH_INTERVAL_MS, type Member, type PersonEntry } from './people';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
 
-let emit: (status: SyncStatus) => void = () => {};
+const noEmit = () => {};
+let emit: (status: SyncStatus) => void = noEmit;
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (_event: string, handler: (e: { payload: SyncStatus }) => void) => {
     emit = (payload) => handler({ payload });
@@ -89,7 +90,7 @@ describe('the People section', () => {
   beforeEach(() => {
     cleanup();
     mockInvoke.mockReset();
-    emit = () => {};
+    emit = noEmit;
   });
 
   it('is not rendered for a plain member, whose list is never even requested', async () => {
@@ -346,15 +347,162 @@ describe('the People section', () => {
     expect(calls('set_person_role')[0][1]).toEqual({ personId: 'p-admin', role: 'member' });
   });
 
-  it('Add again puts the address in the form and re-adding calls add_person', async () => {
-    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+  it('Add again re-adds the removed person in the role the row shows and says so', async () => {
+    plugin({
+      me: 'owner@example.com',
+      roster: ROSTER,
+      people: LIST,
+      overrides: { [`${P}add_person`]: (args) => ({ outcome: 'reactivated', email: (args as { email: string }).email, role: 'member', person_node_id: 'p-gone' }) }
+    });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    const listReads = calls('list_people').length;
+    await fireEvent.click(within(rowFor('gone@example.com')).getByRole('button', { name: 'Add again' }));
+    await waitFor(() => expect(calls('add_person')).toHaveLength(1));
+    expect(calls('add_person')[0][1]).toEqual({ email: 'gone@example.com', role: 'member' });
+    expect((await screen.findByTestId('people-notice')).textContent).toContain('gone@example.com was added again');
+    await waitFor(() => expect(calls('list_people').length).toBeGreaterThan(listReads));
+    expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('');
+  });
+
+  it('Add again for a removed admin re-adds an admin when the owner does it', async () => {
+    const people = [...LIST.slice(0, 4), entry({ email: 'oldadmin@example.com', role: 'tenant_admin', status: 'removed', person_node_id: 'p-oa' })];
+    plugin({ me: 'owner@example.com', roster: ROSTER, people });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.click(within(rowFor('oldadmin@example.com')).getByRole('button', { name: 'Add again' }));
+    await waitFor(() => expect(calls('add_person')).toHaveLength(1));
+    expect(calls('add_person')[0][1]).toEqual({ email: 'oldadmin@example.com', role: 'tenant_admin' });
+  });
+
+  it('a refused Add again shows the database text and changes no row', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST, overrides: { [`${P}add_person`]: () => { throw 'seat limit reached'; } } });
     render(PeopleSection);
     await screen.findAllByTestId('people-row');
     await fireEvent.click(within(rowFor('gone@example.com')).getByRole('button', { name: 'Add again' }));
-    expect((screen.getByLabelText('Email address') as HTMLInputElement).value).toBe('gone@example.com');
-    await fireEvent.click(screen.getByRole('button', { name: 'Add person' }));
-    await waitFor(() => expect(calls('add_person')).toHaveLength(1));
-    expect(calls('add_person')[0][1]).toEqual({ email: 'gone@example.com', role: 'member' });
+    expect((await screen.findByTestId('people-error')).textContent).toBe('seat limit reached');
+    expect(rowFor('gone@example.com').getAttribute('data-status')).toBe('removed');
+  });
+
+  describe('keeps the list current while open', () => {
+    const statusOf = (email: string) => within(rowFor(email)).getByTestId('people-row-status').textContent ?? '';
+    const reads = () => calls('list_people').length;
+    const signIn = (world: World) => {
+      world.people = world.people.map((p) => (p.email === 'waiting@example.com' ? { ...p, claimed: true } : p));
+    };
+
+    async function open(world: World) {
+      plugin(world);
+      render(PeopleSection);
+      await screen.findAllByTestId('people-row');
+      await waitFor(() => expect(emit).not.toBe(noEmit));
+      expect(statusOf('waiting@example.com')).toContain('not signed in yet');
+      return reads();
+    }
+
+    it('shows a person as signed in after the window gets focus', async () => {
+      const world: World = { me: 'owner@example.com', roster: ROSTER, people: LIST };
+      const before = await open(world);
+      signIn(world);
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(statusOf('waiting@example.com')).toContain('Active, signed in'));
+      expect(reads()).toBe(before + 1);
+    });
+
+    it('shows a person as signed in after a Sync status event', async () => {
+      const world: World = { me: 'owner@example.com', roster: ROSTER, people: LIST };
+      await open(world);
+      signIn(world);
+      emit(connected('owner@example.com'));
+      await waitFor(() => expect(statusOf('waiting@example.com')).toContain('Active, signed in'));
+    });
+
+    it('shows a person as signed in on the interval, and stops when the section is gone', async () => {
+      // The interval is captured rather than faked, so the test library's own polling keeps running.
+      const real = globalThis.setInterval;
+      const ticks: Array<{ run: () => void; ms: number; id: unknown }> = [];
+      const cleared: unknown[] = [];
+      const set = vi.spyOn(globalThis, 'setInterval').mockImplementation(((run: () => void, ms: number) => {
+        if (ms !== REFRESH_INTERVAL_MS) return real(run, ms);
+        const id = real(() => {}, 1_000_000);
+        ticks.push({ run, ms, id });
+        return id;
+      }) as unknown as typeof setInterval);
+      const clear = vi.spyOn(globalThis, 'clearInterval').mockImplementation(((id: unknown) => {
+        cleared.push(id);
+      }) as unknown as typeof clearInterval);
+      try {
+        const world: World = { me: 'owner@example.com', roster: ROSTER, people: LIST };
+        const before = await open(world);
+        const mine = ticks.filter((t) => t.ms === REFRESH_INTERVAL_MS);
+        expect(mine).toHaveLength(1);
+        signIn(world);
+        mine[0].run();
+        await waitFor(() => expect(statusOf('waiting@example.com')).toContain('Active, signed in'));
+        expect(reads()).toBe(before + 1);
+        cleanup();
+        expect(cleared).toContain(mine[0].id);
+        const after = reads();
+        window.dispatchEvent(new Event('focus'));
+        await new Promise((r) => setTimeout(r, 20));
+        expect(reads()).toBe(after);
+      } finally {
+        set.mockRestore();
+        clear.mockRestore();
+        for (const t of ticks) globalThis.clearInterval(t.id as number);
+      }
+    });
+
+    it('does not read while the window is hidden', async () => {
+      const world: World = { me: 'owner@example.com', roster: ROSTER, people: LIST };
+      const before = await open(world);
+      const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+      try {
+        window.dispatchEvent(new Event('focus'));
+        emit(connected('owner@example.com'));
+        await new Promise((r) => setTimeout(r, 20));
+        expect(reads()).toBe(before);
+      } finally {
+        visibility.mockRestore();
+      }
+    });
+
+    it('does not start a second read while one is running', async () => {
+      let release: () => void = () => {};
+      const world: World = { me: 'owner@example.com', roster: ROSTER, people: LIST };
+      const before = await open(world);
+      world.overrides = { [`${P}list_people`]: () => new Promise((resolve) => { release = () => resolve(world.people); }) };
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(reads()).toBe(before + 1));
+      window.dispatchEvent(new Event('focus'));
+      emit(connected('owner@example.com'));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(reads()).toBe(before + 1);
+      release();
+    });
+
+    it('keeps the rows and shows no error when a refresh fails', async () => {
+      const world: World = { me: 'owner@example.com', roster: ROSTER, people: LIST };
+      const before = await open(world);
+      world.overrides = { [`${P}list_people`]: () => { throw 'daemon down'; } };
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(reads()).toBe(before + 1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByTestId('people-load-failed')).toBeNull();
+      expect(screen.queryByTestId('people-error')).toBeNull();
+      expect(screen.getAllByTestId('people-row').length).toBe(LIST.length);
+    });
+
+    it('leaves an open confirmation in place', async () => {
+      const world: World = { me: 'owner@example.com', roster: ROSTER, people: LIST };
+      const before = await open(world);
+      await fireEvent.click(within(rowFor('waiting@example.com')).getByRole('button', { name: 'Remove' }));
+      await screen.findByTestId('people-confirm');
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(reads()).toBe(before + 1));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(screen.queryByTestId('people-confirm')).not.toBeNull();
+    });
   });
 
   it('disables the controls while a call is in flight, so it cannot be sent twice', async () => {

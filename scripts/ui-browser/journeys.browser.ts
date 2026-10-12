@@ -503,7 +503,7 @@ describe('people', () => {
     await finish(s);
   });
 
-  test('adding a removed person again shows the role chosen now, and the role change is keyed by the id of that row', async () => {
+  test('Add again re-adds the removed person at once, in the role the row shows, and the role change is keyed by the id of that row', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
     const section = s.page.getByTestId('people-section');
@@ -512,15 +512,30 @@ describe('people', () => {
     // The owner is a row of the list itself and offers nothing.
     expect(await section.locator('[data-testid=people-row]').first().getAttribute('data-role')).toBe('owner');
     await btn(row(GONE), 'Add again').click();
-    await s.page.locator('#people-role').selectOption('tenant_admin');
-    await btn(section, 'Add person').click();
     await text(s.page.getByTestId('people-notice'), `${GONE} was added again.`);
-    expect(await row(GONE).getAttribute('data-role')).toBe('tenant_admin');
+    expect(await calls(s.page, 'add_person')).toEqual([{ command: 'add_person', args: { email: GONE, role: 'member' } }]);
+    await text(row(GONE), 'Active, signed in');
+    expect(await row(GONE).getAttribute('data-status')).toBe('active');
     // Signed in before, so the role control is offered at once, and it sends the id the list gave.
-    await btn(row(GONE), 'Make member').click();
+    await btn(row(GONE), 'Make admin').click();
     await btn(s.page.getByTestId('people-confirm'), 'Change role').click();
-    await text(s.page.getByTestId('people-notice'), `${GONE} is now a member.`);
-    expect(await calls(s.page, 'set_person_role')).toEqual([{ command: 'set_person_role', args: { personId: 'p-gone', role: 'member' } }]);
+    await text(s.page.getByTestId('people-notice'), `${GONE} is now an admin.`);
+    expect(await calls(s.page, 'set_person_role')).toEqual([{ command: 'set_person_role', args: { personId: 'p-gone', role: 'tenant_admin' } }]);
+    await finish(s);
+  });
+
+  test('a person who signs in shows as active without reopening Settings, once the window gets focus', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    const section = s.page.getByTestId('people-section');
+    await visible(section);
+    const row = (email: string) => section.locator(`[data-testid=people-row][data-email="${email}"]`);
+    await text(row(NEWBIE), 'Added, not signed in yet');
+    // The person signs in on their own device: the owner's list changes in the database only.
+    await mock(s.page, 'seed', { people: peopleList.map((p) => (p.email === NEWBIE ? { ...p, claimed: true } : p)) });
+    await s.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await text(row(NEWBIE), 'Active, signed in');
+    await visible(btn(row(NEWBIE), 'Make admin'));
     await finish(s);
   });
 
