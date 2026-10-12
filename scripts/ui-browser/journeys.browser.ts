@@ -1054,7 +1054,7 @@ describe("next to core's first-launch wizard", () => {
 
   test('the sign-in prompt waits while the wizard is open; the wizard works; the prompt opens after it', async () => {
     const s = await open({ seen: false, query: '?shell&wizard' });
-    await s.page.waitForTimeout(300);
+    await settle(s.page);
     expect(await prompt(s.page).count()).toBe(0);
     await shot(s.page, 'first-launch-wizard', 'Wizard alone, the prompt waits');
     await wizardAdvances(s.page);
@@ -1078,10 +1078,10 @@ describe("next to core's first-launch wizard", () => {
 
   test("the wizard first, the daemon's signed-out report two seconds later: the wizard stays usable", async () => {
     const s = await open({ seen: false, query: '?shell&wizard', preset: { reject: { current_status: 'the Sync daemon is not connected yet' } } });
-    await s.page.waitForTimeout(300);
+    await settle(s.page);
     await s.page.waitForTimeout(2000);
     await status(s.page, { state_name: 'AUTH_REQUIRED', user_email: '', detail: '' });
-    await s.page.waitForTimeout(300);
+    await settle(s.page);
     expect(await prompt(s.page).count()).toBe(0);
     await wizardAdvances(s.page);
     // Escape reaches the wizard (its own close), not a prompt hidden behind it; then the prompt opens.
@@ -1129,7 +1129,7 @@ describe("next to core's first-launch wizard", () => {
     await connectAs(s, OWNER, 'owner');
     await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 12 } });
     const dialog = s.page.getByTestId('first-sync-dialog');
-    await s.page.waitForTimeout(300);
+    await settle(s.page);
     expect(await dialog.count()).toBe(0);
     await wizardAdvances(s.page);
     await clickAt(s.page, btn(wizard(s.page), 'Open NodeSpace'));
@@ -1164,7 +1164,7 @@ describe("next to core's first-launch wizard", () => {
     await text(prompt(s.page), 'Sign in to sync');
     await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 3 } });
     const dialog = s.page.getByTestId('first-sync-dialog');
-    await s.page.waitForTimeout(300);
+    await settle(s.page);
     expect(await dialog.count()).toBe(0);
     await clickAt(s.page, btn(prompt(s.page), 'Not now'));
     await gone(prompt(s.page));
