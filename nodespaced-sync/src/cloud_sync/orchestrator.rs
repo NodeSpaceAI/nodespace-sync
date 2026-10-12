@@ -18,7 +18,7 @@ use nodespace_sync::conflict::{
 };
 use nodespace_sync::conflict_handling::{ConflictHandling, LocalAction};
 use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
-use nodespace_sync::echo::{cloud_version_for_echo, EchoGuard};
+use nodespace_sync::echo::{cloud_version_for_echo, replicated_apply_service, EchoGuard};
 use nodespace_sync::migration::push::{
     is_migratable_id, node_row, push_children_edges_limited, push_node, NodePushOutcome,
 };
@@ -104,9 +104,11 @@ pub fn spawn_orchestrator(
     // it stops when its child `cancel` fires (a switch, sign-out, or daemon
     // shutdown).
 
-    // Apply-side NodeService is tagged `sync-service` so the L1 echo gate
-    // suppresses the resulting domain event from being re-pushed.
-    let sync_service_local: Arc<NodeService> = Arc::new(node_service.with_client("sync-service"));
+    // The apply-side NodeService: tagged with the Sync client id so the L1 echo gate
+    // keeps the resulting domain event from being re-pushed, and carrying the
+    // replicated-apply write context so pulled data fires no playbook and runs no
+    // invariant rule (it was validated where it was written).
+    let sync_service_local: Arc<NodeService> = Arc::new(replicated_apply_service(&node_service));
 
     // Exclude the sync service's own writes from the push channel the push
     // consumer subscribes to. A cold pull re-applies the whole graph through

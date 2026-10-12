@@ -2623,13 +2623,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let mut state = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
         state.set_sync_cursor(cursor);
         (
@@ -3626,13 +3625,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let pending_edges = Arc::new(Mutex::new(Vec::new()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
@@ -3726,13 +3724,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let pending_edges = Arc::new(Mutex::new(Vec::new()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
@@ -3798,13 +3795,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         ns.create_node(Node::new_with_id(
             "00000000-0000-4000-8000-000000b0000d".into(),
             "text".into(),
@@ -3956,13 +3952,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let pending_edges = Arc::new(Mutex::new(Vec::new()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
@@ -4050,13 +4045,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         let pending_edges = Arc::new(Mutex::new(Vec::new()));
         let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
 
@@ -4131,13 +4125,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        let ns = Arc::new(
-            NodeService::new(&mut store)
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        );
+                .unwrap(),
+        ));
         (ns, dir)
     }
 
@@ -5123,13 +5116,12 @@ mod tests {
                 .map_err(|e| e.to_string())
                 .unwrap(),
         );
-        Arc::new(
-            NodeService::new(&mut store)
+        Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
                 .await
                 .map_err(|e| e.to_string())
-                .unwrap()
-                .with_client("sync-service"),
-        )
+                .unwrap(),
+        ))
     }
 
     fn node_upsert_with_content(id: &str, content: &str) -> RemoteApply {
@@ -5673,15 +5665,14 @@ mod tests {
     async fn bound_settings_ns() -> (Arc<NodeService>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
-        let ns = Arc::new(
-            NodeService::new_with_extensions(
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new_with_extensions(
                 &mut store,
                 crate::sync_settings::daemon_extensions().data(),
             )
             .await
-            .unwrap()
-            .with_client("sync-service"),
-        );
+            .unwrap(),
+        ));
         crate::sync_settings::set_bound_tenant(&ns, "tenant_a", "collection-a")
             .await
             .unwrap();

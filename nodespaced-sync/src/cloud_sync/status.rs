@@ -426,7 +426,7 @@ pub async fn wipe_workspace_data(
 ) -> anyhow::Result<WipeReport> {
     // Always the sync service's own handle, whatever the caller passed: its writes
     // carry the origin the push channel excludes, so the deletes are never sent.
-    let ns = Arc::new(ns.with_client(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID));
+    let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(ns));
     wipe_with(&ns, sync_state, journal, |id, version| {
         let ns = ns.clone();
         async move { delete_at_version(&ns, &id, version).await }
@@ -1077,13 +1077,12 @@ mod tests {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
-            let ns = Arc::new(
-                NodeService::new(&mut store)
+            let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+                &NodeService::new(&mut store)
                     .await
                     .map_err(|e| e.to_string())
-                    .unwrap()
-                    .with_client("sync-service"),
-            );
+                    .unwrap(),
+            ));
             let state = Arc::new(Mutex::new(
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             ));

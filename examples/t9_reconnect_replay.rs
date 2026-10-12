@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use nodespace_core::{NodeService, SqliteStore};
-use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::echo::{replicated_apply_service, EchoGuard};
 use nodespace_sync::pull::replay::replay_nodes_since;
 use nodespace_sync::pull::supabase::RemoteApply;
 use nodespace_sync::push::postgrest::{InsertNodeOutcome, PostgrestConfig, PostgrestWriter};
@@ -51,12 +51,11 @@ async fn main() -> Result<()> {
             .await
             .map_err(|e| anyhow!(e.to_string()))?,
     );
-    let local = Arc::new(
-        NodeService::new(&mut store)
+    let local = Arc::new(replicated_apply_service(
+        &NodeService::new(&mut store)
             .await
-            .map_err(|e| anyhow!(e.to_string()))?
-            .with_client("sync-service"),
-    );
+            .map_err(|e| anyhow!(e.to_string()))?,
+    ));
 
     // --- A change lands in cloud while we're offline (another writer) ---
     let writer = PostgrestWriter::new(

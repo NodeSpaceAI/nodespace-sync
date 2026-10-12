@@ -30,7 +30,7 @@ use chrono::Utc;
 use nodespace_core::{Node, NodeService, NodeUpdate, SqliteStore};
 use nodespace_sync::auth::supabase::sign_in_password;
 use nodespace_sync::conflict::CloudTimeCache;
-use nodespace_sync::echo::EchoGuard;
+use nodespace_sync::echo::{replicated_apply_service, EchoGuard};
 use nodespace_sync::pull::realtime::RealtimeConfig;
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
 use nodespace_sync::push::postgrest::PostgrestConfig;
@@ -152,7 +152,7 @@ async fn spawn_device(
             .map_err(|e| anyhow!(e.to_string()))
             .context("init NodeService")?,
     );
-    let sync_ns = Arc::new(user_ns.with_client("sync-service"));
+    let sync_ns = Arc::new(replicated_apply_service(&user_ns));
     let echo = Arc::new(EchoGuard::new());
 
     // The realtime config owns the user JWT; the orchestrator reuses it for the

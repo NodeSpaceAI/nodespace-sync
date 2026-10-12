@@ -58,6 +58,36 @@ pub fn cloud_version_for_echo(version: i64, node_id: &str) -> u64 {
 /// skipped to prevent the push-path echo loop.
 pub const SYNC_SERVICE_CLIENT_ID: &str = "sync-service";
 
+/// The write context of a replicated apply: data pulled from the cloud was
+/// already validated and committed there, so the local database neither fires
+/// playbook triggers on it nor runs invariant rules in the write transaction
+/// (core repairs and logs after commit instead).
+pub const REPLICATED_APPLY_WRITE_CONTEXT: nodespace_core::db::WriteContext =
+    nodespace_core::db::WriteContext {
+        skip_playbook_triggers: true,
+        skip_invariant_rules: true,
+    };
+
+/// The ONE constructor of the Sync service's own `NodeService`: every write the
+/// Sync daemon makes on behalf of the cloud (pulled applies, the removal wipe)
+/// goes through the handle this returns.
+///
+/// It sets the two independent things a replicated write needs:
+/// - the client id [`SYNC_SERVICE_CLIENT_ID`], which tags the write's events so
+///   the push side skips them (echo prevention, L1); and
+/// - [`REPLICATED_APPLY_WRITE_CONTEXT`], a typed in-process value core honours.
+///
+/// No call site outside this module may spell the client id: a source-level test
+/// (`only_this_module_builds_the_sync_service_handle`) enforces it. The id alone
+/// is only a label; it no longer skips anything in core.
+pub fn replicated_apply_service(
+    node_service: &nodespace_core::NodeService,
+) -> nodespace_core::NodeService {
+    node_service
+        .with_client(SYNC_SERVICE_CLIENT_ID)
+        .with_write_context(REPLICATED_APPLY_WRITE_CONTEXT)
+}
+
 /// Default TTL for echo prevention cache entries.
 ///
 /// Echoes arrive within milliseconds to seconds. Five minutes is generous and
