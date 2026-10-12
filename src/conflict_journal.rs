@@ -946,6 +946,9 @@ fn saved_copy(record: JournalRecord) -> SavedCopy {
 /// [`SAVED_COPIES_DEFAULT_LIMIT`]; it is capped at [`SAVED_COPIES_MAX_LIMIT`], and the text
 /// of the whole list at [`SAVED_COPIES_MAX_TOTAL_TEXT_BYTES`] (at least one record is
 /// always returned when there is one).
+///
+/// The files are read without the journal's write lock: a rotation landing between the two
+/// reads can hide one generation from this call, and the next read shows it again. Accepted.
 pub fn list_saved_copies(state_root: &Path, user_id: &str, limit: usize) -> SavedCopyList {
     let records = read_records_at(&ConflictJournal::path_for(state_root, user_id));
     let total = records.len();

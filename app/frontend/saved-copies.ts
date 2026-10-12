@@ -11,7 +11,8 @@ export const SAVED_COPIES_INTRO =
 export const SAVED_COPIES_COPY = 'Copy text';
 export const SAVED_COPIES_COPIED = 'Copied';
 export const SAVED_COPIES_COPY_FAILED = 'Could not copy. Select the text and copy it instead.';
-export const SAVED_COPIES_CUT_NOTE = 'This text is long and is shortened here.';
+export const SAVED_COPIES_CUT_NOTE =
+  'This text is long. Only its first part is shown and copied; the whole text is in the conflict journal file in the Sync folder on this Mac.';
 export const SAVED_COPIES_NO_TEXT = 'Nothing was kept with this one.';
 export const SAVED_COPIES_UNTITLED = '(no text)';
 
