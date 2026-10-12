@@ -11,7 +11,10 @@
 //! stdio rotation (`nodespace_daemon::stdio_log_rotation`) keeps it bounded.
 //!
 //! Only `/dev/null` on both stdout and stderr is replaced. A file, a pipe or a
-//! terminal is what whoever started the daemon chose, and is left alone.
+//! terminal is what whoever started the daemon chose, and is left alone; the log
+//! file is still created, with one line saying this run writes elsewhere, so that
+//! `nodespace logs` (which prefers this file) never shows another install's log as
+//! this daemon's.
 //!
 //! The file is opened so that nothing else can choose where the log goes: the
 //! `logs` directory must be a real directory (not a symlink) owned by this user,
@@ -41,6 +44,7 @@ fn log_dir(state_dir: &Path) -> PathBuf {
 /// Call once, before logging is set up and before any other thread starts.
 pub(crate) fn redirect_null_stdio_to_log() {
     if !(is_null_device(libc::STDOUT_FILENO) && is_null_device(libc::STDERR_FILENO)) {
+        note_output_elsewhere();
         return;
     }
     let dir = match nodespace_daemon::nodespace_dir() {
@@ -52,6 +56,54 @@ pub(crate) fn redirect_null_stdio_to_log() {
     if let Err(e) = open_log(&dir, owner).and_then(|log| point_stdio_at(&log)) {
         report_no_log(&format!("{}: {e}", dir.join(LOG_FILE_NAME).display()));
     }
+}
+
+/// Makes sure the log file exists when this run's output goes somewhere else (a terminal, a
+/// pipe or a file the starter chose), with one line saying so. `nodespace logs` reads
+/// `<state dir>/logs/nodespaced.log` first and otherwise falls back to another install's log
+/// (Homebrew's, for one), so a hand-started daemon would show that stale file as its own. A
+/// failure is ignored: the daemon's output is unaffected and there is nothing to add to it.
+fn note_output_elsewhere() {
+    let Ok(state_dir) = nodespace_daemon::nodespace_dir() else {
+        return;
+    };
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    let _ = note_output_elsewhere_in(
+        &log_dir(&state_dir),
+        owner,
+        &[libc::STDOUT_FILENO, libc::STDERR_FILENO],
+    );
+}
+
+/// The line [`note_output_elsewhere`] appends to the log.
+fn output_elsewhere_line() -> String {
+    format!(
+        "{} nodespaced {}: started with its output on a terminal or a redirect; this run does not write to this file\n",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Appends the line to the log in `dir` unless one of `outputs` (stdout and stderr) already is
+/// that very file (a service manager that names it, or a redirect to it): then the run's own
+/// output is in it.
+fn note_output_elsewhere_in(dir: &Path, owner: libc::uid_t, outputs: &[RawFd]) -> io::Result<()> {
+    use std::io::Write;
+    let mut log = open_log(dir, owner)?;
+    let meta = log.metadata()?;
+    let is_log = |fd: RawFd| {
+        // SAFETY: the fd is borrowed for one `fstat` and never closed (`ManuallyDrop`);
+        // an invalid fd only makes `metadata` fail.
+        let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        borrowed
+            .metadata()
+            .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
+    };
+    if outputs.iter().any(|&fd| is_log(fd)) {
+        return Ok(());
+    }
+    log.write_all(output_elsewhere_line().as_bytes())
 }
 
 /// Says why there is no log file. Stderr is `/dev/null` on this path, so the
@@ -399,6 +451,74 @@ mod tests {
 
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn output_elsewhere_creates_the_log_owner_only_with_one_line_saying_so() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = log_dir(&home.path().join(".nodespace"));
+
+        note_output_elsewhere_in(&dir, euid(), &[]).unwrap();
+
+        let path = dir.join(LOG_FILE_NAME);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("this run does not write to this file"), "{text}");
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+    }
+
+    #[test]
+    fn output_elsewhere_appends_after_earlier_runs_and_never_truncates() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = log_dir(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LOG_FILE_NAME), "earlier run\n").unwrap();
+
+        note_output_elsewhere_in(&dir, euid(), &[]).unwrap();
+
+        let text = std::fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap();
+        assert!(text.starts_with("earlier run\n"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    #[test]
+    fn output_elsewhere_refuses_what_the_log_open_refuses() {
+        let home = tempfile::tempdir().unwrap();
+        let victim = home.path().join("victim");
+        std::fs::write(&victim, "precious\n").unwrap();
+        let dir = log_dir(home.path());
+        std::fs::create_dir(&dir).unwrap();
+        symlink(&victim, dir.join(LOG_FILE_NAME)).unwrap();
+
+        assert!(note_output_elsewhere_in(&dir, euid(), &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
+    }
+
+    /// When an output of this process is the log file, the run's output is in it: no line.
+    #[test]
+    fn output_elsewhere_adds_nothing_when_an_output_already_is_the_log() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = log_dir(home.path());
+        let as_stdout = open_log(&dir, euid()).unwrap();
+
+        note_output_elsewhere_in(&dir, euid(), &[as_stdout.as_raw_fd()]).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LOG_FILE_NAME)).unwrap(),
+            ""
+        );
+        // Another file as the output is somewhere else: the line is written.
+        let other = tempfile::tempfile().unwrap();
+        note_output_elsewhere_in(&dir, euid(), &[other.as_raw_fd()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LOG_FILE_NAME))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 
     #[test]
