@@ -17,8 +17,10 @@
 #       "already loaded" as success; a failure is a warning (the app registers the service on
 #       first launch)
 #   Q5  leave ~/.nodespace data and the login keychain untouched
-# plus file permissions, the log directory, and a warning if the installed daemon reports a
-# product other than `sync` (it is the payload's own binary, installed a moment ago).
+# plus file permissions and a warning if the installed daemon reports a product other than
+# `sync` (it is the payload's own binary, installed a moment ago). No log directory is made
+# here: the machine-wide plist has no log path (launchd does not expand ~), and the daemon
+# opens ~/.nodespace/logs/nodespaced.log itself for whichever user it runs as.
 #
 # Test seam: NS_TEST_BIN, NS_TEST_USER and NS_TEST_USER_HOME, which tests set; the installer
 # sets none of them. $3 is the target volume, as for preinstall.
@@ -80,13 +82,6 @@ USER_HOME=""
 if [[ -n "${INSTALLING_USER}" && "${INSTALLING_USER}" != "root" ]]; then
     USER_UID="$("${ID}" -u "${INSTALLING_USER}" 2>/dev/null || true)"
     USER_HOME="${NS_TEST_USER_HOME:-$("${DSCL}" . -read "/Users/${INSTALLING_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')}"
-fi
-
-# Log directory for the LaunchAgent (must exist before bootstrap so the daemon can write logs
-# on first start).
-if [[ -n "${USER_HOME}" && -d "${USER_HOME}" ]]; then
-    mkdir -p "${USER_HOME}/Library/Logs/com.nodespace"
-    chown "${INSTALLING_USER}" "${USER_HOME}/Library/Logs/com.nodespace" 2>/dev/null || true
 fi
 
 # ---------------------------------------------------------------------------

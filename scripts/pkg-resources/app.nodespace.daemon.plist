@@ -51,12 +51,11 @@
     <key>RunAtLoad</key>
     <true/>
 
-    <!-- launchd expands ~ for LaunchAgent plists. -->
-    <key>StandardOutPath</key>
-    <string>~/Library/Logs/com.nodespace/nodespaced.log</string>
-
-    <key>StandardErrorPath</key>
-    <string>~/Library/Logs/com.nodespace/nodespaced.log</string>
+    <!-- No StandardOutPath or StandardErrorPath. launchd takes those paths literally (no ~,
+         no variables), and a path it cannot open fails every spawn with EX_CONFIG. This
+         registration is shared by every user who logs in, so it cannot name one user's home.
+         launchd leaves stdout and stderr on /dev/null, and the daemon then opens its own log,
+         ~/.nodespace/logs/nodespaced.log, the file `nodespace logs` reads. -->
 
     <!-- Throttle rapid restart loops (a crash on startup) to 10s. -->
     <key>ThrottleInterval</key>

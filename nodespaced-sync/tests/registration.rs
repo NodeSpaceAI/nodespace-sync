@@ -1,6 +1,7 @@
 //! The registration contract of ADR-084 section 4.2, against real `nodespaced`
 //! processes: the shared socket and lock names, the socket override, the
-//! single-instance lock, and the exit statuses.
+//! single-instance lock, the exit statuses, and (macOS) the log file the daemon
+//! opens itself when the service manager leaves its stdio on `/dev/null`.
 //!
 //! Every test starts the daemon on a throwaway `NODESPACE_HOME` with a model path
 //! that does not exist, so nothing loads a model, touches the user's home, or
@@ -340,6 +341,141 @@ fn an_unknown_argument_is_refused_before_anything_starts() {
 
     assert_eq!(status.code(), Some(2));
     assert!(!home.state().exists(), "nothing may be created");
+}
+
+/// The log the daemon opens itself under the installer's LaunchAgent, which names
+/// no log file (macOS).
+#[cfg(target_os = "macos")]
+fn own_log(home: &Home) -> PathBuf {
+    home.state().join("logs").join("nodespaced.log")
+}
+
+/// Under the installer's LaunchAgent launchd leaves stdout and stderr on
+/// `/dev/null`: the daemon writes its log to `<state>/logs/nodespaced.log`, in an
+/// owner-only directory and file.
+#[cfg(target_os = "macos")]
+#[test]
+fn with_null_stdio_the_daemon_writes_its_own_log() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new();
+    let mut command = home.command("unused");
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut daemon = Daemon {
+        child: command.spawn().expect("spawn nodespaced"),
+        log: own_log(&home),
+    };
+    daemon.wait_serving(&home.state().join(SOCKET_NAME));
+
+    assert!(
+        daemon.log_text().contains("nodespaced: starting"),
+        "log: {}",
+        daemon.log_text()
+    );
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&home.state().join("logs")), 0o700);
+    assert_eq!(mode(&daemon.log), 0o600);
+
+    assert!(daemon.terminate().success());
+}
+
+/// Stdio that is a file (as a service manager with a log path gives it) or a pipe
+/// is whoever started the daemon's choice: the daemon logs there and opens no file
+/// of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn stdio_on_a_file_or_a_pipe_is_left_alone() {
+    use std::io::Read;
+
+    let home = Home::new();
+    let mut on_file = home.spawn("file");
+    on_file.wait_serving(&home.state().join(SOCKET_NAME));
+    assert!(on_file.log_text().contains("nodespaced: starting"));
+    assert!(on_file.terminate().success());
+    assert!(
+        !own_log(&home).exists(),
+        "a daemon logging to a file must not open its own"
+    );
+
+    let home = Home::new();
+    let mut command = home.command("unused");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn nodespaced");
+    let drain = |mut stream: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stream.read_to_string(&mut text);
+            text
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()));
+    let mut on_pipe = Daemon {
+        child,
+        log: own_log(&home),
+    };
+    on_pipe.wait_serving(&home.state().join(SOCKET_NAME));
+    assert!(on_pipe.terminate().success());
+    let piped = stdout.join().unwrap() + &stderr.join().unwrap();
+
+    assert!(piped.contains("nodespaced: starting"), "piped: {piped}");
+    assert!(
+        !own_log(&home).exists(),
+        "a daemon logging to a pipe must not open its own"
+    );
+}
+
+/// Stderr is redirected too, not only stdout: a failed `main`'s `Error:` line,
+/// which Rust prints to stderr, lands in the daemon's own log.
+#[cfg(target_os = "macos")]
+#[test]
+fn with_null_stdio_a_startup_failure_reaches_the_log() {
+    let home = Home::new();
+    let file = home.dir.path().join("not-a-socket.sock");
+    std::fs::write(&file, b"precious").unwrap();
+    let mut command = home.command("unused");
+    command
+        .env("NODESPACED_SOCKET", &file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut daemon = Daemon {
+        child: command.spawn().expect("spawn nodespaced"),
+        log: own_log(&home),
+    };
+
+    assert!(!daemon.wait_exit().success());
+    assert!(
+        daemon.log_text().contains("Error: refusing to bind"),
+        "log: {}",
+        daemon.log_text()
+    );
+}
+
+/// Only both stdout and stderr on `/dev/null` is a start with no log path: with
+/// either one on a file the daemon opens no log of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn one_null_stdio_fd_is_not_enough() {
+    for null_fd in ["stdout", "stderr"] {
+        let home = Home::new();
+        let mut command = home.command("half");
+        if null_fd == "stdout" {
+            command.stdout(Stdio::null());
+        } else {
+            command.stderr(Stdio::null());
+        }
+        let mut daemon = Daemon {
+            child: command.spawn().expect("spawn nodespaced"),
+            log: home.log("half"),
+        };
+        daemon.wait_serving(&home.state().join(SOCKET_NAME));
+        assert!(daemon.terminate().success());
+
+        assert!(
+            !own_log(&home).exists(),
+            "{null_fd} alone on /dev/null must not open a log"
+        );
+    }
 }
 
 /// The installer's probes answer without starting a daemon.
