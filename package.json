@@ -17,6 +17,8 @@
     "check:app-frontend": "bun run scripts/check-sync-frontend-imports.ts && bun run scripts/svelte-check-sync-frontend.ts",
     "fetch:core-artifacts": "bun run scripts/fetch-core-artifacts.ts",
     "test:ui-browser": "bun test ./scripts/ui-browser/journeys.browser.ts",
+    "test:ui-app": "bun test ./scripts/ui-app/app.browser.ts",
+    "test:ui-app:rig": "bun test ./scripts/ui-app/rig.browser.ts",
     "web-harness": "bun run scripts/web-harness/run.ts",
     "test:web-harness": "bun test ./scripts/web-harness/web.browser.ts"
   },
