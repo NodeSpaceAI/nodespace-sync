@@ -18,7 +18,7 @@
 //! and is narrowed to owner-only; the file is opened relative to that directory
 //! with no symlink followed, never truncated, and must be a regular file of this
 //! user's with one link, narrowed to owner-only. A failure leaves stdio on
-//! `/dev/null` and the daemon starts as before.
+//! `/dev/null`, says why in the system log, and the daemon starts as before.
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -45,19 +45,27 @@ pub(crate) fn redirect_null_stdio_to_log() {
     }
     let dir = match nodespace_daemon::nodespace_dir() {
         Ok(state_dir) => log_dir(&state_dir),
-        Err(e) => {
-            eprintln!("nodespaced: no log file, stdout and stderr stay on /dev/null: {e:#}");
-            return;
-        }
+        Err(e) => return report_no_log(&format!("{e:#}")),
     };
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let owner = unsafe { libc::geteuid() };
     if let Err(e) = open_log(&dir, owner).and_then(|log| point_stdio_at(&log)) {
-        eprintln!(
-            "nodespaced: no log file at {}, stdout and stderr stay on /dev/null: {e}",
-            dir.join(LOG_FILE_NAME).display()
-        );
+        report_no_log(&format!("{}: {e}", dir.join(LOG_FILE_NAME).display()));
     }
+}
+
+/// Says why there is no log file. Stderr is `/dev/null` on this path, so the
+/// reason goes to the system log, where
+/// `log show --predicate 'process == "nodespaced"'` finds it.
+fn report_no_log(reason: &str) {
+    let Ok(message) = CString::new(format!(
+        "nodespaced: no log file, stdout and stderr stay on /dev/null: {reason}"
+    )) else {
+        return;
+    };
+    // SAFETY: a constant `%s` format with one NUL-terminated string argument that
+    // outlives the call.
+    unsafe { libc::syslog(libc::LOG_WARNING, c"%s".as_ptr(), message.as_ptr()) };
 }
 
 /// Whether `fd` is open on `/dev/null` (the same character device, not merely

@@ -425,6 +425,59 @@ fn stdio_on_a_file_or_a_pipe_is_left_alone() {
     );
 }
 
+/// Stderr is redirected too, not only stdout: a failed `main`'s `Error:` line,
+/// which Rust prints to stderr, lands in the daemon's own log.
+#[cfg(target_os = "macos")]
+#[test]
+fn with_null_stdio_a_startup_failure_reaches_the_log() {
+    let home = Home::new();
+    let file = home.dir.path().join("not-a-socket.sock");
+    std::fs::write(&file, b"precious").unwrap();
+    let mut command = home.command("unused");
+    command
+        .env("NODESPACED_SOCKET", &file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut daemon = Daemon {
+        child: command.spawn().expect("spawn nodespaced"),
+        log: own_log(&home),
+    };
+
+    assert!(!daemon.wait_exit().success());
+    assert!(
+        daemon.log_text().contains("Error: refusing to bind"),
+        "log: {}",
+        daemon.log_text()
+    );
+}
+
+/// Only both stdout and stderr on `/dev/null` is a start with no log path: with
+/// either one on a file the daemon opens no log of its own.
+#[cfg(target_os = "macos")]
+#[test]
+fn one_null_stdio_fd_is_not_enough() {
+    for null_fd in ["stdout", "stderr"] {
+        let home = Home::new();
+        let mut command = home.command("half");
+        if null_fd == "stdout" {
+            command.stdout(Stdio::null());
+        } else {
+            command.stderr(Stdio::null());
+        }
+        let mut daemon = Daemon {
+            child: command.spawn().expect("spawn nodespaced"),
+            log: home.log("half"),
+        };
+        daemon.wait_serving(&home.state().join(SOCKET_NAME));
+        assert!(daemon.terminate().success());
+
+        assert!(
+            !own_log(&home).exists(),
+            "{null_fd} alone on /dev/null must not open a log"
+        );
+    }
+}
+
 /// The installer's probes answer without starting a daemon.
 #[test]
 fn the_installer_probes_answer_without_starting_anything() {
