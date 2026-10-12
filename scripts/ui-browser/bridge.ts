@@ -9,3 +9,4 @@ const impl = useMock ? mock : http;
 export const invoke = impl.invoke;
 export const listen = impl.listen;
 export const convertFileSrc = impl.convertFileSrc;
+export const isTauri = impl.isTauri;
