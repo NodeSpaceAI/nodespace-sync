@@ -270,6 +270,23 @@ ns_assert_arm64_only() {
     [ "$bad" = 0 ]
 }
 
+# The skill installer and its resources, as core's CLI looks for them: `nodespace skill ...`
+# resolves the running executable's directory and wants `nodespace-skill-installer` and a
+# `skill/` directory (with SKILL.md) in it. Both already ship inside the app bundle (the
+# installer in Contents/MacOS, the resources in Contents/Resources/resources/skill), where the
+# bundle must stay as signed. So /usr/local/bin gets two relative symlinks into the bundle
+# instead of copies: nothing is added to the sealed app and the CLI always sees the installed
+# app's own installer and skill.
+#   ns_link_skill_tools <app bundle> <bin dir in the payload> <the app, relative to the bin dir>
+# (the last is ../../../Applications/NodeSpace.app for /usr/local/bin and /Applications).
+ns_link_skill_tools() {
+    local app="$1" bindir="$2" rel="$3"
+    [ -x "$app/Contents/MacOS/nodespace-skill-installer" ] || { echo "error: $app has no executable Contents/MacOS/nodespace-skill-installer (the CLI's skill commands need it)" >&2; return 1; }
+    [ -f "$app/Contents/Resources/resources/skill/SKILL.md" ] || { echo "error: $app has no Contents/Resources/resources/skill/SKILL.md (the CLI's skill commands need it)" >&2; return 1; }
+    ln -sfn "$rel/Contents/MacOS/nodespace-skill-installer" "$bindir/nodespace-skill-installer" || return 1
+    ln -sfn "$rel/Contents/Resources/resources/skill" "$bindir/skill" || return 1
+}
+
 # ── Bundle facts ───────────────────────────────────────────────────────────────────────────
 # Reads one key of a bundle's Info.plist (empty when absent).
 ns_plist_value() {

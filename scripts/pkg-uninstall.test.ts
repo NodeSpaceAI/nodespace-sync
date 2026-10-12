@@ -2,7 +2,7 @@
 // fixture root with shims for launchctl, security, pkgutil, sudo and id, so nothing real is
 // stopped, removed or read: not the launchd job, not the keychain, not /Applications.
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, rmSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, symlinkSync } from 'fs';
 import { join } from 'path';
 import { SCRIPTS, cleanupAll, fakeMachO, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
 
@@ -62,6 +62,11 @@ function setup(o: Opts = {}) {
   }
   if (!o.noSystemDaemon) fakeMachO(join(root, 'usr/local/bin/nodespaced'));
   fakeMachO(join(root, 'usr/local/bin/nodespace'));
+  if (appKind !== 'none') {
+    // What the package adds beside the CLI: symlinks into the bundle, for `nodespace skill ...`.
+    symlinkSync('../../../Applications/NodeSpace.app/Contents/MacOS/nodespace-skill-installer', join(root, 'usr/local/bin/nodespace-skill-installer'));
+    symlinkSync('../../../Applications/NodeSpace.app/Contents/Resources/resources/skill', join(root, 'usr/local/bin/skill'));
+  }
   if (!o.noSystemPlist) plainFile(join(root, 'Library/LaunchAgents/app.nodespace.daemon.plist'),
     '<?xml version="1.0"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/bin/nodespaced</string></array></dict></plist>');
   const homes = [me, ...(o.otherUser ? [other] : [])];
@@ -128,6 +133,36 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(existsSync(join(t.me, '.nodespace/bin/nodespaced'))).toBe(false);
     expect(existsSync(join(t.me, '.nodespace/daemon.sock'))).toBe(false);
     expect(t.log()).toContain('pkgutil --forget com.nodespace.sync.pkg');
+  });
+
+  test('removes the skill symlinks the package added beside the CLI, and keeps the CLI', () => {
+    const t = setup({ root: true });
+    t.run();
+    for (const n of ['nodespace-skill-installer', 'skill']) {
+      const p = join(t.root, 'usr/local/bin', n);
+      expect(() => lstatSync(p)).toThrow(); // gone, not merely dangling
+    }
+    expect(existsSync(join(t.root, 'usr/local/bin/nodespace'))).toBe(true);
+  });
+
+  test('never removes a real skill directory or installer that is not the package\'s symlink', () => {
+    const t = setup({ root: true, app: 'none', receipt: true });
+    for (const n of ['nodespace-skill-installer', 'skill']) rmSync(join(t.root, 'usr/local/bin', n), { force: true });
+    fakeMachO(join(t.root, 'usr/local/bin/nodespace-skill-installer'));
+    plainFile(join(t.root, 'usr/local/bin/skill/SKILL.md'), '# core install\n');
+    t.run();
+    expect(existsSync(join(t.root, 'usr/local/bin/nodespace-skill-installer'))).toBe(true);
+    expect(existsSync(join(t.root, 'usr/local/bin/skill/SKILL.md'))).toBe(true);
+  });
+
+  test('never removes a symlink of that name that points somewhere else', () => {
+    const t = setup({ root: true });
+    for (const n of ['nodespace-skill-installer', 'skill']) {
+      rmSync(join(t.root, 'usr/local/bin', n), { force: true });
+      symlinkSync(`/opt/elsewhere/${n}`, join(t.root, 'usr/local/bin', n));
+    }
+    t.run();
+    for (const n of ['nodespace-skill-installer', 'skill']) expect(lstatSync(join(t.root, 'usr/local/bin', n)).isSymbolicLink()).toBe(true);
   });
 
   test('keeps core\'s CLI and ALL data under ~/.nodespace', () => {
