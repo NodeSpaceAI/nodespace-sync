@@ -40,8 +40,13 @@
   /** The person answered it this launch (also when the device cannot store that). */
   let answered = false;
   let starting = $state(false);
+  /** The daemon's latest status, so a prompt that steps aside can follow what arrived while it was shown. */
+  let latest: SyncStatus | null = null;
+  /** A status event arrived: the first read, if still in flight, is older. */
+  let evented = false;
 
   function consider(status: SyncStatus | null) {
+    latest = status;
     // On screen, only the person closes it. Not on screen (waiting for its turn, or stepped aside
     // for another modal), it follows the status: it is wanted only while signed out.
     if (answered || seen() || open) return;
@@ -50,17 +55,26 @@
 
   onMount(() => {
     if (seen()) return;
-    turn = takeModalTurn((shown) => (open = shown));
+    turn = takeModalTurn((shown) => {
+      open = shown;
+      // Stepped aside: follow the latest status (outside the turn's own pass over its dialogs).
+      if (!shown) queueMicrotask(() => consider(latest));
+    });
     let unlisten: (() => void) | undefined;
     let gone = false;
     (async () => {
       try {
         // The daemon may not be up yet at launch: act on the first signed-out report, whenever it comes.
-        const stop = await onStatus(consider);
+        const stop = await onStatus((status) => {
+          evented = true;
+          consider(status);
+        });
         if (gone) stop();
         else unlisten = stop;
         await subscribeStatus();
-        consider(await currentStatus());
+        const read = await currentStatus();
+        // An event that arrived while the read was in flight is newer than the read.
+        if (!evented) consider(read);
       } catch {
         // The daemon is not reachable yet; a later status event can still open the prompt.
       }

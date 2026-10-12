@@ -208,6 +208,37 @@ describe('the first-launch prompt next to another modal (core\'s first-launch wi
     expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
   });
 
+  it('signed in while it was on screen, then stepped aside: it does not come back', async () => {
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+    // On screen only the person closes it; the report is kept.
+    emit(signedIn);
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+
+    const other = wizard();
+    observer.deliver();
+    await waitFor(() => expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull());
+    other.remove();
+    observer.deliver();
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+  });
+
+  it('a status event during the first read wins over the older read', async () => {
+    let resolveRead: (s: unknown) => void = () => {};
+    mockInvoke.mockImplementation((command: string) =>
+      command.endsWith('current_status') ? new Promise((resolve) => (resolveRead = resolve)) : Promise.resolve(undefined)
+    );
+    render(FirstLaunchPrompt);
+    await waitFor(() => expect(mockInvoke.mock.calls.some((c) => String(c[0]).endsWith('current_status'))).toBe(true));
+    emit(signedIn);
+    resolveRead(signedOut);
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+  });
+
   it('a prompt still waiting is withdrawn when the person is no longer signed out', async () => {
     const other = wizard();
     mockInvoke.mockResolvedValue(signedOut);

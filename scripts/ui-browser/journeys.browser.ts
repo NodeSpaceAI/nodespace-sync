@@ -976,7 +976,11 @@ describe("next to core's first-launch wizard", () => {
   }, 30_000);
 
   test('the first-sync confirmation waits for the wizard as well, and is a modal consent gate when alone', async () => {
-    const s = await open({ query: '?shell&wizard' });
+    // A control on the page has focus before the wizard opens, so it has focus again when the wizard
+    // closes and the confirmation opens: on stepping aside, core's dialog would hand focus back to it.
+    const s = await open({ query: '?shell' });
+    await s.page.getByTestId('shell-page-button').focus();
+    await s.page.evaluate(() => (window as any).__shell.openWizard());
     await connectAs(s, OWNER, 'owner');
     await status(s.page, { state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION', user_email: OWNER, detail: '', first_sync: { workspace_name: 'Acme Inc', node_count: 12 } });
     const dialog = s.page.getByTestId('first-sync-dialog');
@@ -996,6 +1000,9 @@ describe("next to core's first-launch wizard", () => {
     await gone(dialog);
     await text(s.page.getByTestId('account-status'), 'Waiting for you to confirm the first sync');
     await s.page.waitForFunction(() => getComputedStyle(document.body).pointerEvents !== 'none', null, { timeout: T });
+    // After its closing animation core's dialog would hand focus back to the page; it stays in the wizard.
+    await s.page.waitForTimeout(400);
+    expect(await s.page.evaluate(() => !!document.activeElement?.closest('.onboarding-dialog'))).toBe(true);
     await s.page.keyboard.press('Escape');
     await gone(wizard(s.page));
     await text(dialog, FIRST_SYNC_TITLE);
