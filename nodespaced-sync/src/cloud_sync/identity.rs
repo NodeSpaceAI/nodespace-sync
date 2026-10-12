@@ -433,9 +433,9 @@ mod tests {
             Some("person-michael")
         );
         assert_eq!(
-            sync_state.lock().await.bound_uid(),
+            sync_state.lock().await.account_uid(),
             Some("uid-michael"),
-            "adoption records the uid the person was bound for (the identity re-evaluation key)"
+            "adoption records the account the person was bound for"
         );
         // Adopted node carries auth_status: "bound", and no "local" person lingers.
         assert_eq!(
@@ -666,27 +666,26 @@ mod tests {
         );
     }
 
-    /// Identity re-evaluation key. A device that resumed a PRIOR user's session
-    /// carries that user's `bound_person_id` + `bound_uid`. The bind guard must
-    /// short-circuit only when the signed-in uid MATCHES the cached uid; a different
-    /// (or unknown) uid means the cached binding is stale and must be cleared so the
-    /// new user is bound/created. This asserts the pure-state decision the guard makes
-    /// (no network).
+    /// A later sign-in is told apart by the account the database is bound for: the
+    /// same uid is the same account, another uid is not. A sign-out ends the
+    /// session's person but keeps that account (it belongs to the binding), so the
+    /// comparison still holds after it; only an unbind forgets the account.
     #[test]
-    fn stale_binding_detected_on_uid_change() {
+    fn a_sign_in_is_told_apart_by_the_bound_account_across_a_sign_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut st = SyncStateManager::load(dir.path().join("state.json")).unwrap();
         st.set_bound_person_id("person-prev", "uid-prev");
-
-        // Same uid → binding is current, guard would short-circuit (no re-eval).
-        assert_eq!(st.bound_uid(), Some("uid-prev"));
-        assert!(st.bound_person_id().is_some());
-        // A different signed-in uid → stale; clearing returns to un-provisioned so
-        // the new user gets bound/created.
-        assert_ne!(st.bound_uid(), Some("uid-new"));
+        assert_eq!(st.account_uid(), Some("uid-prev"));
+        assert_ne!(st.account_uid(), Some("uid-new"));
         st.clear_bound_person_id();
         assert!(st.bound_person_id().is_none());
-        assert!(st.bound_uid().is_none());
+        assert_eq!(
+            st.account_uid(),
+            Some("uid-prev"),
+            "a sign-out keeps the account"
+        );
+        st.clear_workspace_binding();
+        assert_eq!(st.account_uid(), None, "an unbind forgets it");
     }
 
     /// Two orchestrator loops (a boot-resume racing an OAuth kick) can run the
@@ -877,7 +876,7 @@ mod tests {
             sync_state.lock().await.bound_person_id(),
             Some(seed.id.as_str())
         );
-        assert_eq!(sync_state.lock().await.bound_uid(), Some("uid-1"));
+        assert_eq!(sync_state.lock().await.account_uid(), Some("uid-1"));
         let fresh = ns.get_node(&seed.id).await.unwrap().unwrap();
         let person = fresh.properties.get("person").unwrap();
         assert_eq!(

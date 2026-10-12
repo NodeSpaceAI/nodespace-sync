@@ -152,16 +152,6 @@ pub struct SyncStateData {
     #[serde(default)]
     pub received_chat_ids: Vec<String>,
 
-    /// The Supabase uid (`sub`) that `bound_person_id` was bound for. Lets the
-    /// identity-bind step detect when a *different* user signs in on a device that
-    /// resumed a prior user's persisted session: if the signed-in uid differs from
-    /// this, the cached binding is stale and must be re-evaluated (cleared, then the
-    /// new user's PersonNode created/adopted) rather than short-circuited by the
-    /// `bound_person_id.is_some()` guard. The uid is non-authoritative here (RLS
-    /// enforces access server-side); this is only a local "who was I bound for" tag.
-    #[serde(default)]
-    pub bound_uid: Option<String>,
-
     /// The display name of the workspace this database is bound to, as discovery
     /// reported it at bind. Kept so the first-sync confirmation can name the
     /// workspace after a daemon restart without a network call.
@@ -203,9 +193,11 @@ pub struct SyncStateData {
     #[serde(default)]
     pub local_person_id: Option<String>,
 
-    /// The account (Supabase uid) this database was bound for, kept across a sign-out
-    /// (which clears `bound_uid`) until an unbind. A removal is only acted on for this
-    /// account.
+    /// The account (Supabase uid) this database is bound for. It belongs to the
+    /// binding, not to the session: a sign-out keeps it and only an unbind clears it.
+    /// A removal is acted on for this account only, and the bind step reads it to
+    /// tell the same account signing in again (consent kept, a removal it was
+    /// re-admitted from lifted) from another account.
     #[serde(default)]
     pub local_uid: Option<String>,
 
@@ -237,9 +229,9 @@ pub enum WorkspaceTerminal {
     /// The person was removed and the wipe of the workspace's data has started but has
     /// not finished. A restart finishes it before anything else.
     RemovedPendingWipe,
-    /// Removed, and the wipe is complete. Sticky: only an unbind (or a fresh bind)
-    /// clears it, so a re-admitted person goes through "Sign out and unbind" and a
-    /// new bind rather than silently resuming on a removed identity.
+    /// Removed, and the wipe is complete. Sticky: only an unbind, or a bind the cloud
+    /// accepts as active for the same account (a re-admission), clears it, so nothing
+    /// silently resumes on a removed identity.
     Removed,
 }
 
@@ -845,15 +837,15 @@ impl SyncStateManager {
         self.state.bound_person_id.as_deref()
     }
 
-    /// The Supabase uid the current `bound_person_id` was bound for, if any. Used to
-    /// detect a different user signing in on a device that resumed a prior session.
-    pub fn bound_uid(&self) -> Option<&str> {
-        self.state.bound_uid.as_deref()
-    }
-
-    /// Record this device's bound PersonNode id (and the Supabase uid it was bound
-    /// for) after the identity bind lands. The uid lets a later sign-in tell whether
-    /// the cached binding belongs to the current user or a previous one.
+    /// Record the person and account of a bind that landed: `bound_person_id` is the
+    /// signed-in session's person, `local_person_id` and the account (`account_uid`)
+    /// are the binding's.
+    ///
+    /// A removal in force belongs to the account it was applied to: while the
+    /// database is removed, a bind by another account records that account's person
+    /// for its session but does not take over the binding's person and account. So
+    /// another account can never lift that removal, however often it signs in again;
+    /// "Sign out and unbind" ends it.
     pub fn set_bound_person_id(&mut self, person_node_id: &str, uid: &str) {
         self.state.bound_person_id = Some(person_node_id.to_string());
         let own = crate::chat_sync::private_collection_id(person_node_id);
@@ -862,9 +854,19 @@ impl SyncStateManager {
         if self.chat_setting.private_collection().as_deref() != Some(own.as_str()) {
             self.chat_setting.set_private_collection(None);
         }
-        self.state.local_person_id = Some(person_node_id.to_string());
-        self.state.local_uid = Some(uid.to_string());
-        self.state.bound_uid = Some(uid.to_string());
+        let removed = matches!(
+            self.state.workspace_terminal,
+            Some(WorkspaceTerminal::Removed | WorkspaceTerminal::RemovedPendingWipe)
+        );
+        let another_account = self
+            .state
+            .local_uid
+            .as_deref()
+            .is_some_and(|bound| bound != uid);
+        if !(removed && another_account) {
+            self.state.local_person_id = Some(person_node_id.to_string());
+            self.state.local_uid = Some(uid.to_string());
+        }
         // Keep the ORIGINAL instant across a sign-out and sign-in: nodes made in
         // between are still this workspace's never-synced nodes.
         if self.state.bound_at.is_none() {
@@ -872,16 +874,14 @@ impl SyncStateManager {
         }
     }
 
-    /// Clear the bound PersonNode id (and its uid), returning the device to the
-    /// un-provisioned identity state (S1 invariant 3 — complete sign-out, and
-    /// the stale-session re-evaluation). Without this a later sign-in by a
-    /// *different* user would be short-circuited by `ensure_identity_bound`'s
-    /// `bound_person_id().is_some()` guard and the device would stay identified as
-    /// the previous user's PersonNode. Caller persists via `save`.
+    /// End the signed-in session's identity (a sign-out): forget the session's person
+    /// and its private collection. The binding stays: the database is still bound to
+    /// its workspace for the same account (`account_uid`, `local_person_id`), so the
+    /// same account signing in again keeps its first-sync consent. Only an unbind
+    /// (`clear_workspace_binding`) ends the binding. Caller persists via `save`.
     pub fn clear_bound_person_id(&mut self) {
         self.state.bound_person_id = None;
         self.chat_setting.set_own_collection(None);
-        self.state.bound_uid = None;
     }
 
     /// The workspace display name recorded at bind, if any.
@@ -964,8 +964,8 @@ impl SyncStateManager {
         self.state.removal_at
     }
 
-    /// The account this database was bound for, surviving a sign-out. `None` when the
-    /// database was bound before this was recorded.
+    /// The account this database is bound for, surviving a sign-out; cleared by an
+    /// unbind. `None` when the database was never bound.
     pub fn account_uid(&self) -> Option<&str> {
         self.state.local_uid.as_deref()
     }
@@ -994,7 +994,7 @@ impl SyncStateManager {
 
     /// Forget everything the workspace gave this database: the per-node and edge
     /// maps, both cursors, the collection set, queued cloud deletes and the pull
-    /// freezes. The bound identity (`bound_person_id`, `bound_uid`, `bound_at`) and
+    /// freezes. The bound identity (`bound_person_id`, the account, `bound_at`) and
     /// the stop state stay, because "Sign out and unbind" is the step that ends them.
     ///
     /// Without the cursor reset, re-binding the same workspace after a wipe would skip
@@ -2993,6 +2993,85 @@ mod tests {
         assert_eq!(mgr.bound_at(), None);
         assert_eq!(mgr.bound_person_id(), None);
         assert_eq!(mgr.workspace_terminal(), None);
+    }
+
+    /// A sign-out ends the session's person, not the binding: the account the
+    /// database is bound for (and its person) survive it and a restart, and only an
+    /// unbind forgets them.
+    #[test]
+    fn the_account_survives_a_sign_out_and_a_restart_and_an_unbind_clears_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(mgr.account_uid(), None);
+        mgr.set_bound_person_id("p", "uid-1");
+        mgr.clear_bound_person_id();
+        mgr.save().unwrap();
+
+        let mut back = SyncStateManager::load(path.clone()).unwrap();
+        assert_eq!(back.bound_person_id(), None, "the session's person is gone");
+        assert_eq!(
+            back.account_uid(),
+            Some("uid-1"),
+            "the binding's account is not"
+        );
+        assert_eq!(back.local_person_id(), Some("p"));
+
+        back.clear_workspace_binding();
+        back.save().unwrap();
+        let unbound = SyncStateManager::load(path).unwrap();
+        assert_eq!(unbound.account_uid(), None);
+        assert_eq!(unbound.local_person_id(), None);
+    }
+
+    /// Outside a removal, the account that binds is the binding's account. During a
+    /// removal, another account's bind leaves the removed account (and its person) in
+    /// place, so it cannot become the account that may lift the removal; the removed
+    /// account itself, and an unbind, still can.
+    #[test]
+    fn another_account_does_not_take_over_a_removed_binding() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.set_bound_person_id("p-a", "uid-a");
+        // Not removed: a bind by another account takes the binding over.
+        mgr.set_bound_person_id("p-b", "uid-b");
+        assert_eq!(mgr.account_uid(), Some("uid-b"));
+        mgr.set_bound_person_id("p-a", "uid-a");
+
+        for terminal in [
+            WorkspaceTerminal::RemovedPendingWipe,
+            WorkspaceTerminal::Removed,
+        ] {
+            mgr.set_workspace_terminal(terminal);
+            mgr.clear_bound_person_id();
+            mgr.set_bound_person_id("p-b", "uid-b");
+            assert_eq!(
+                mgr.bound_person_id(),
+                Some("p-b"),
+                "{terminal:?}: the session's person"
+            );
+            assert_eq!(
+                mgr.account_uid(),
+                Some("uid-a"),
+                "{terminal:?}: still the removed account"
+            );
+            assert_eq!(mgr.local_person_id(), Some("p-a"), "{terminal:?}");
+            // The removed account itself binds as usual.
+            mgr.set_bound_person_id("p-a", "uid-a");
+            assert_eq!(mgr.account_uid(), Some("uid-a"));
+            assert_eq!(mgr.bound_person_id(), Some("p-a"));
+        }
+
+        // A suspension is not a removal: another account takes the binding over.
+        mgr.set_workspace_terminal(WorkspaceTerminal::Suspended);
+        mgr.set_bound_person_id("p-b", "uid-b");
+        assert_eq!(mgr.account_uid(), Some("uid-b"));
+
+        // After an unbind the next account is the binding's, removed or not before.
+        mgr.set_workspace_terminal(WorkspaceTerminal::Removed);
+        mgr.clear_workspace_binding();
+        mgr.set_bound_person_id("p-c", "uid-c");
+        assert_eq!(mgr.account_uid(), Some("uid-c"));
     }
 
     /// The reset empties the on-disk per-node and edge tables too, not just memory,

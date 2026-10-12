@@ -4,8 +4,10 @@
 //! `127.0.0.1`, opens the browser on the Worker's `/authorize` page, accepts
 //! exactly one `GET /cb?code=&state=` whose state matches, and exchanges the code
 //! at the Worker's `POST /token`. The `/token` response names the workspace the
-//! code is bound to; the caller binds that workspace and no other. The trigger
-//! surface is the `InitiateOAuth` gRPC handler.
+//! code is bound to; the caller binds that workspace and no other. A refusal the
+//! Worker decides in the browser (removed, no workspace) comes back the same way, as
+//! `GET /cb?error=access_denied&reason=&email=&state=`, and ends the attempt with a
+//! [`SigninRefused`]. The trigger surface is the `InitiateOAuth` gRPC handler.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -73,6 +75,117 @@ pub struct PkceOutcome {
     /// The workspace (tenant schema) the single-use code was bound to in the
     /// browser. The daemon binds exactly this workspace.
     pub workspace: String,
+}
+
+/// Why the Worker refused a sign-in in the browser after the person signed in with the
+/// provider (ADR-096 §3). The Worker sends the browser back to the loopback `/cb` with
+/// `error=access_denied`, `reason=<name>`, the address that was used and the attempt's
+/// `state`, so the app learns the refusal at once instead of waiting for the attempt to
+/// time out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// Every workspace that had this address removed it.
+    Removed,
+    /// No workspace has this address on its list.
+    NoWorkspace,
+}
+
+impl RefusalReason {
+    /// The `reason` value the Worker sends; anything else is not a known refusal.
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "removed" => Some(Self::Removed),
+            "no_workspace" => Some(Self::NoWorkspace),
+            _ => None,
+        }
+    }
+}
+
+/// A sign-in the Worker refused in the browser. The address is display text only (the
+/// Worker reported it; nothing is decided from it), and it is never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SigninRefused {
+    pub reason: RefusalReason,
+    /// The address the person signed in with, when the Worker sent a plausible one.
+    pub email: Option<String>,
+}
+
+impl SigninRefused {
+    /// The heading of the browser page.
+    pub fn title(&self) -> &'static str {
+        match self.reason {
+            RefusalReason::Removed => "You were removed from this workspace",
+            RefusalReason::NoWorkspace => "No workspace for this address",
+        }
+    }
+
+    /// What the person is told, in the browser and in the app: the Worker's own wording.
+    pub fn message(&self) -> String {
+        match (self.reason, self.email.as_deref()) {
+            (RefusalReason::Removed, Some(email)) => format!(
+                "{email} was removed from the workspace. Ask your workspace owner or admin if you should be added again."
+            ),
+            (RefusalReason::Removed, None) => "You were removed from the workspace. Ask your workspace owner or admin if you should be added again.".to_string(),
+            (RefusalReason::NoWorkspace, Some(email)) => format!(
+                "No workspace has {email} on its list. Ask your workspace owner or admin to add this address, then sign in again."
+            ),
+            (RefusalReason::NoWorkspace, None) => "No workspace has the address you signed in with on its list. Ask your workspace owner or admin to add it, then sign in again.".to_string(),
+        }
+    }
+}
+
+/// Without the address, so an `{e:?}` in a log line never carries it.
+impl std::fmt::Debug for SigninRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigninRefused")
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Without the address too: the text for the app is [`SigninRefused::message`].
+impl std::fmt::Display for SigninRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the workspace refused the sign-in ({:?})", self.reason)
+    }
+}
+
+impl std::error::Error for SigninRefused {}
+
+/// The address the Worker reported, if it is plausible display text: one line, no
+/// spaces or control characters, an `@`, at most 254 characters. Anything else is
+/// dropped and the message is worded without it.
+fn displayable_address(raw: Option<String>) -> Option<String> {
+    raw.filter(|a| {
+        (3..=254).contains(&a.chars().count())
+            && a.contains('@')
+            && !a.chars().any(|c| c.is_control() || c.is_whitespace())
+    })
+}
+
+/// Escape text for the loopback page's HTML.
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The loopback page for a refused sign-in: the same answer the app shows.
+fn refusal_page(refused: &SigninRefused) -> String {
+    let title = html_escape(refused.title());
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head><body><h2>{title}</h2><p>{}</p><p>You can close this window. NodeSpace Sync shows the same message.</p></body></html>",
+        html_escape(&refused.message())
+    )
 }
 
 /// Whether `schema` is a plausible workspace schema name: `tenant_` followed by
@@ -225,7 +338,9 @@ where
 /// whose state does not match — is answered (`404` / `400`) and the listener
 /// keeps accepting, so such a request can neither consume the one-shot callback
 /// (a sign-in DoS) nor inject a code from another attempt (login CSRF). A
-/// callback that carries the right state and an `error` ends the attempt.
+/// callback that carries the right state and an `error` ends the attempt: with
+/// `error=access_denied` and a known `reason` as a [`SigninRefused`], whose page tells
+/// the person why; otherwise as a plain failure.
 async fn accept_callback(listener: &TcpListener, expected_state: &str) -> Result<String> {
     loop {
         let (stream, _peer) = listener.accept().await.context("accept callback")?;
@@ -272,11 +387,15 @@ async fn accept_callback(listener: &TcpListener, expected_state: &str) -> Result
         let mut code = None;
         let mut state = None;
         let mut error = None;
+        let mut reason = None;
+        let mut email = None;
         for (k, v) in url.query_pairs() {
             match k.as_ref() {
                 "code" => code = Some(v.into_owned()),
                 "state" => state = Some(v.into_owned()),
                 "error" => error = Some(v.into_owned()),
+                "reason" => reason = Some(v.into_owned()),
+                "email" => email = Some(v.into_owned()),
                 _ => {}
             }
         }
@@ -291,6 +410,19 @@ async fn accept_callback(listener: &TcpListener, expected_state: &str) -> Result
             continue;
         }
         if let Some(e) = error {
+            // A refusal the Worker decided in the browser: the page and the app say why.
+            let refusal = (e == "access_denied")
+                .then(|| reason.as_deref().and_then(RefusalReason::parse))
+                .flatten();
+            if let Some(reason) = refusal {
+                let refused = SigninRefused {
+                    reason,
+                    email: displayable_address(email),
+                };
+                let _ =
+                    write_http_response(&mut write, "403 Forbidden", &refusal_page(&refused)).await;
+                return Err(anyhow::Error::new(refused));
+            }
             let _ = write_http_response(&mut write, "400 Bad Request", "Sign-in failed.").await;
             bail!("authorize error: {e}");
         }
@@ -819,6 +951,160 @@ mod tests {
             .expect_err("error path bails");
         assert!(format!("{err}").contains("access_denied"));
         client.await.unwrap();
+    }
+
+    /// Fire a raw `GET <target>` and return the whole reply (status line, headers, body).
+    async fn get_reply(addr: std::net::SocketAddr, target: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .expect("write");
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// The Worker's refusals (removed, no workspace) end the attempt as a typed
+    /// [`SigninRefused`] carrying the address, and the browser gets a page that says
+    /// the same thing the app will show.
+    #[tokio::test]
+    async fn a_workspace_refusal_ends_the_attempt_with_its_reason_and_a_page_that_says_why() {
+        for (reason, expected, title, text) in [
+            (
+                "removed",
+                RefusalReason::Removed,
+                "You were removed from this workspace",
+                "m@example.test was removed from the workspace. Ask your workspace owner or admin if you should be added again.",
+            ),
+            (
+                "no_workspace",
+                RefusalReason::NoWorkspace,
+                "No workspace for this address",
+                "No workspace has m@example.test on its list. Ask your workspace owner or admin to add this address, then sign in again.",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let target = format!("/cb?error=access_denied&reason={reason}&email=m%40example.test&state=S");
+            let client = tokio::spawn(async move { get_reply(addr, &target).await });
+            let err = accept_callback(&listener, "S").await.expect_err(reason);
+            let refused = err
+                .downcast_ref::<SigninRefused>()
+                .unwrap_or_else(|| panic!("{reason}: not a typed refusal: {err}"));
+            assert_eq!(refused.reason, expected);
+            assert_eq!(refused.email.as_deref(), Some("m@example.test"));
+            assert_eq!(refused.title(), title);
+            assert_eq!(refused.message(), text);
+            let reply = client.await.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 403"), "{reason}: {reply}");
+            assert!(reply.contains(&format!("<h2>{title}</h2>")), "{reason}: {reply}");
+            assert!(reply.contains(text), "{reason}: {reply}");
+            // The address is display text only: never in the error's text or debug form.
+            assert!(!format!("{err} {err:?} {refused:?}").contains("example.test"));
+        }
+    }
+
+    /// Without a plausible address the message is worded without one, and whatever the
+    /// Worker sent reaches the page escaped.
+    #[tokio::test]
+    async fn a_refusal_without_a_usable_address_is_worded_without_it_and_the_page_is_escaped() {
+        for (email, shown) in [
+            (None, None),
+            (Some("not%20an%20address%40x"), None),
+            (Some("line%0Abreak%40x"), None),
+            (Some("no-at-sign"), None),
+            (Some("%3Cb%3Ex%40y%3C%2Fb%3E"), Some("<b>x@y</b>")),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let target = match email {
+                Some(e) => format!("/cb?error=access_denied&reason=no_workspace&email={e}&state=S"),
+                None => "/cb?error=access_denied&reason=no_workspace&state=S".to_string(),
+            };
+            let client = tokio::spawn(async move { get_reply(addr, &target).await });
+            let err = accept_callback(&listener, "S").await.unwrap_err();
+            let refused = err.downcast_ref::<SigninRefused>().expect("typed");
+            assert_eq!(refused.email.as_deref(), shown, "{email:?}");
+            let reply = client.await.unwrap();
+            if shown.is_none() {
+                assert!(
+                    reply.contains("No workspace has the address you signed in with on its list."),
+                    "{email:?}: {reply}"
+                );
+            } else {
+                assert!(reply.contains("&lt;b&gt;x@y&lt;/b&gt;"), "{reply}");
+                assert!(!reply.contains("<b>"), "{reply}");
+            }
+        }
+    }
+
+    /// Only `access_denied` with a known reason is a refusal; any other error (or an
+    /// unknown reason) is a plain failed sign-in, as before.
+    #[tokio::test]
+    async fn other_errors_and_unknown_reasons_are_plain_failures() {
+        for query in [
+            "error=access_denied&state=S",
+            "error=access_denied&reason=suspended&state=S",
+            "error=server_error&reason=removed&state=S",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let target = format!("/cb?{query}");
+            let client = tokio::spawn(async move { get_reply(addr, &target).await });
+            let err = accept_callback(&listener, "S").await.unwrap_err();
+            assert!(err.downcast_ref::<SigninRefused>().is_none(), "{query}");
+            assert!(
+                format!("{err}").contains("authorize error"),
+                "{query}: {err}"
+            );
+            assert!(client.await.unwrap().starts_with("HTTP/1.1 400"), "{query}");
+        }
+    }
+
+    /// A refusal is the callback only with this attempt's state: a forged one is
+    /// answered and ignored, and the genuine redirect still completes the attempt.
+    #[tokio::test]
+    async fn a_refusal_with_a_foreign_state_does_not_end_the_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let forged =
+                get_reply(addr, "/cb?error=access_denied&reason=removed&state=forged").await;
+            send_get(addr, "/cb?code=real&state=S").await;
+            forged
+        });
+        assert_eq!(accept_callback(&listener, "S").await.unwrap(), "real");
+        assert!(client.await.unwrap().starts_with("HTTP/1.1 400"));
+    }
+
+    /// The whole attempt ends as soon as the refusal arrives, long before its timeout.
+    #[tokio::test]
+    async fn a_refused_attempt_ends_at_once_with_nothing_exchanged() {
+        let worker = Arc::new(FakeWorker::start().await);
+        let started = std::time::Instant::now();
+        let err = pkce_for(&worker, Duration::from_secs(120))
+            .run_with(|url| {
+                let a = parse_authorize(url);
+                tokio::spawn(async move {
+                    browser_redirect(
+                        &a.redirect_uri,
+                        &format!(
+                            "error=access_denied&reason=removed&email=m%40example.test&state={}",
+                            a.state
+                        ),
+                    )
+                    .await;
+                });
+                Ok(())
+            })
+            .await
+            .expect_err("refused");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(
+            err.downcast_ref::<SigninRefused>().map(|r| r.reason),
+            Some(RefusalReason::Removed)
+        );
+        assert!(worker.token_requests().is_empty());
     }
 
     #[tokio::test]

@@ -53,7 +53,9 @@ export const STATUS_REASONS = [
   'SIGN_IN_FAILED',
   'BIND_UID_CONFLICT',
   'BIND_PERSON_CONFLICT',
-  'BIND_REFUSED'
+  'BIND_REFUSED',
+  'SIGN_IN_REMOVED',
+  'SIGN_IN_NO_WORKSPACE'
 ] as const;
 
 export type StatusReason = (typeof STATUS_REASONS)[number];
@@ -84,6 +86,28 @@ export type BindFailure = keyof typeof BIND_FAILURES;
 /** The bind failure a status reports by its reason, or `null`. */
 export function bindFailureOf(status: Pick<SyncStatus, 'reason_name'>): BindFailure | null {
   return BIND_REASONS[status.reason_name] ?? null;
+}
+
+/**
+ * A browser sign-in the workspace refused before anything was bound (ADR-096 section 3): the
+ * address was removed from the workspace, or no workspace has it on its list. The daemon reports
+ * it at once with the message the browser page shows, naming the address; these are only the
+ * fallback when a status carries no text. Which refusal it was comes from the status's
+ * `reason_name`, never from the text.
+ */
+export const SIGN_IN_REFUSALS = {
+  removed: 'You were removed from the workspace. Ask your workspace owner or admin if you should be added again.',
+  no_workspace:
+    'No workspace has the address you signed in with on its list. Ask your workspace owner or admin to add it, then sign in again.'
+} as const;
+
+export type SignInRefusal = keyof typeof SIGN_IN_REFUSALS;
+
+/** The refusal a status reports by its reason, or `null`. */
+export function signInRefusalOf(status: Pick<SyncStatus, 'reason_name'>): SignInRefusal | null {
+  if (status.reason_name === 'SIGN_IN_REMOVED') return 'removed';
+  if (status.reason_name === 'SIGN_IN_NO_WORKSPACE') return 'no_workspace';
+  return null;
 }
 
 /** What "Sign out and unbind" does, asked before it runs (ADR-096 section 7). */
@@ -122,6 +146,7 @@ export type AccountView =
   | { kind: 'signing-in' }
   | { kind: 'sign-in-failed'; message: string }
   | { kind: 'bind-failed'; outcome: BindFailure; message: string }
+  | { kind: 'sign-in-refused'; refusal: SignInRefusal; message: string }
   | { kind: 'sign-in-again' }
   | { kind: 'signed-in'; email: string; health: Health; detail: string }
   | { kind: 'first-sync-pending'; email: string; workspaceName: string }
@@ -152,6 +177,9 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
     case 'CONNECTED':
       return { kind: 'signed-in', email, health: 'connected', detail };
     case 'ERROR': {
+      // Refused in the browser before anything was bound: nobody is signed in by it.
+      const refusal = signInRefusalOf(status);
+      if (refusal) return { kind: 'sign-in-refused', refusal, message: detail || SIGN_IN_REFUSALS[refusal] };
       const outcome = bindFailureOf(status);
       // A failure reported with a session (a second workspace that could not be bound while the
       // first keeps syncing) is a problem of that session, not a signed-out sign-in.
@@ -211,7 +239,7 @@ export function onStatusRechecked(state: AccountState, status: SyncStatus, befor
 
 /** Whether a view's main action starts a browser sign-in (Sign in, Sign in again, Try again after a failure). */
 export function offersSignIn(view: AccountView): boolean {
-  return ['signed-out', 'sign-in-again', 'sign-in-failed', 'bind-failed'].includes(view.kind);
+  return ['signed-out', 'sign-in-again', 'sign-in-failed', 'bind-failed', 'sign-in-refused'].includes(view.kind);
 }
 
 export function onStatusFailed(state: AccountState, reason: string): AccountState {
@@ -241,7 +269,7 @@ export function viewOf(state: AccountState): AccountView {
   if (state.unreachable !== null) return { kind: 'unavailable', detail: state.unreachable };
   if (!state.loaded) return { kind: 'loading' };
   const view = viewOfStatus(state.status);
-  if (state.attempt && ['signed-out', 'sign-in-again', 'signing-in', 'sign-in-failed', 'bind-failed'].includes(view.kind)) {
+  if (state.attempt && ['signed-out', 'sign-in-again', 'signing-in', 'sign-in-failed', 'bind-failed', 'sign-in-refused'].includes(view.kind)) {
     return { kind: 'signing-in' };
   }
   // A second workspace's browser sign-in: the first session keeps reporting, the card waits with Cancel.

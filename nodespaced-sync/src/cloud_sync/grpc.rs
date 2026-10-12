@@ -31,6 +31,7 @@ use tokio_util::sync::DropGuard;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
+use crate::auth::pkce::{RefusalReason, SigninRefused};
 use crate::auth::{refresh_if_due, Pkce, RefreshConfig, RefreshOutcome, TokenEntry};
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
@@ -1145,6 +1146,37 @@ fn pkce_failed_event(e: &anyhow::Error) -> SyncStatusEvent {
     }
 }
 
+/// The status for a browser sign-in the workspace refused (removed, or no workspace
+/// for the address): the reason the app acts on and the message it shows, the same
+/// one the browser page shows.
+fn signin_refused_event(refused: &SigninRefused) -> SyncStatusEvent {
+    let reason = match refused.reason {
+        RefusalReason::Removed => PbReason::SignInRemoved,
+        RefusalReason::NoWorkspace => PbReason::SignInNoWorkspace,
+    };
+    SyncStatusEvent {
+        state: PbState::Error as i32,
+        detail: refused.message(),
+        reason: reason as i32,
+        ..Default::default()
+    }
+}
+
+/// The status a browser step that ended with `e` reports.
+fn browser_step_failed_event(e: &anyhow::Error) -> SyncStatusEvent {
+    match e.downcast_ref::<SigninRefused>() {
+        // `refused` is logged without the address it carries.
+        Some(refused) => {
+            info!(reason = ?refused.reason, "sign-in refused in the browser; nothing was changed");
+            signin_refused_event(refused)
+        }
+        None => {
+            error!(error = %e, "PKCE failed");
+            pkce_failed_event(e)
+        }
+    }
+}
+
 /// One browser sign-in attempt, resolved up front by
 /// [`CloudSyncSvc::begin_signin`] and run in the background.
 ///
@@ -1246,8 +1278,7 @@ impl SigninTask {
                     }
                 }
                 Err(e) => {
-                    error!(error = %e, "PKCE failed");
-                    let _ = self.status_tx.send(pkce_failed_event(&e));
+                    let _ = self.status_tx.send(browser_step_failed_event(&e));
                 }
             },
             _ => info!(attempt = %self.attempt_id, "sign-in cancelled; nothing was changed"),
@@ -5180,6 +5211,76 @@ mod tests {
         assert_eq!(schema, "tenant_acme");
     }
 
+    /// A sign-in the workspace refused in the browser (the person was removed, or no
+    /// workspace has the address) ends the attempt at once with its typed reason and the
+    /// message the browser page shows, instead of leaving the app waiting until the
+    /// attempt times out. Nothing is exchanged, bound or stored.
+    #[tokio::test]
+    async fn a_sign_in_refused_in_the_browser_reports_its_reason_at_once() {
+        use crate::auth::fake_worker::{browser_redirect, parse_authorize};
+        for (reason, expected, text) in [
+            (
+                "removed",
+                PbReason::SignInRemoved,
+                "m@example.test was removed from the workspace.",
+            ),
+            (
+                "no_workspace",
+                PbReason::SignInNoWorkspace,
+                "No workspace has m@example.test on its list.",
+            ),
+        ] {
+            let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+            let (svc, _dir, _pg) = svc_for_worker(&worker, "").await;
+            let mut rx = svc.status_rx.clone();
+            svc.start_signin("a1".into(), String::new(), move |url| {
+                let a = parse_authorize(url);
+                tokio::spawn(async move {
+                    browser_redirect(
+                        &a.redirect_uri,
+                        &format!(
+                            "error=access_denied&reason={reason}&email=m%40example.test&state={}",
+                            a.state
+                        ),
+                    )
+                    .await;
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+            // The attempt's own timeout is 300 s: an answer within seconds is the refusal.
+            let ev = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let ev = rx.borrow_and_update().clone();
+                    if ev.state == PbState::Error as i32 {
+                        return ev;
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{reason}: the refusal was not reported at once"));
+            assert_eq!(ev.reason, expected as i32, "{reason}: {ev:?}");
+            assert!(ev.detail.contains(text), "{reason}: {}", ev.detail);
+            assert!(ev.user_email.is_empty(), "{reason}: nobody is signed in");
+            assert!(
+                worker.token_requests().is_empty(),
+                "{reason}: nothing exchanged"
+            );
+            let ns = registry_ns(&svc, &svc.default_db_id).await;
+            assert!(
+                crate::sync_settings::get_bound_tenant(&ns)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{reason}: nothing bound"
+            );
+            assert!(svc.token_store.current().await.is_none(), "{reason}");
+            assert!(!cancel(&svc).await, "{reason}: the attempt is over");
+        }
+    }
+
     /// The NodeService the manager serves for `db_id` (in these tests the service's
     /// own `node_service` is a separate store from the registry's default database).
     async fn registry_ns(svc: &CloudSyncSvc, db_id: &str) -> Arc<NodeService> {
@@ -6143,19 +6244,48 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// How the removed device reaches the next sign-in.
+    #[derive(Clone, Copy, Debug)]
+    enum AfterRemoval {
+        /// Sign in again with no sign-out (the removed card's state as it is).
+        SignIn,
+        /// A plain "Sign out" first (no unbind), then sign in: the route the removed
+        /// card offers.
+        SignOutThenSignIn,
+    }
+
+    /// The fake Worker and PostgREST a test's service talks to, kept alive with it.
+    type FakeCloud = (
+        Arc<crate::auth::fake_worker::FakeWorker>,
+        crate::cloud_sync::fake_postgrest::FakePostgrest,
+    );
+
     /// A database whose person was removed (wipe done, state `Removed`), then signed
     /// in again with the answer `bind_identity` gives now.
     async fn readmit_after_removal(
         outcome_body: &str,
-    ) -> (CloudSyncSvc, tempfile::TempDir, anyhow::Result<String>) {
-        readmit_after_removal_as(outcome_body, None).await
+        after: AfterRemoval,
+    ) -> (
+        CloudSyncSvc,
+        tempfile::TempDir,
+        anyhow::Result<String>,
+        FakeCloud,
+    ) {
+        readmit_after_removal_as(outcome_body, None, after).await
     }
 
-    /// Same, with the database recorded as bound by `other_uid` (another account).
+    /// Same, with the database bound by `other_uid` (another account than the one
+    /// that signs in now) when the removal was applied.
     async fn readmit_after_removal_as(
         outcome_body: &str,
         other_uid: Option<&str>,
-    ) -> (CloudSyncSvc, tempfile::TempDir, anyhow::Result<String>) {
+        after: AfterRemoval,
+    ) -> (
+        CloudSyncSvc,
+        tempfile::TempDir,
+        anyhow::Result<String>,
+        FakeCloud,
+    ) {
         use nodespace_sync::state::WorkspaceTerminal;
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let pg = postgrest_with(
@@ -6172,86 +6302,151 @@ mod tests {
         svc.deactivate_locked().await;
         {
             let mut st = svc.sync_state.lock().await;
-            st.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
-            st.set_workspace_terminal(WorkspaceTerminal::Removed);
             if let Some(uid) = other_uid {
                 st.set_bound_person_id("person-ws-1", uid);
             }
+            st.set_workspace_terminal(WorkspaceTerminal::RemovedPendingWipe);
+            st.set_workspace_terminal(WorkspaceTerminal::Removed);
             st.save().unwrap();
+        }
+        if let AfterRemoval::SignOutThenSignIn = after {
+            svc.do_sign_out().await;
         }
         pg.rpc("bind_identity", "200 OK", outcome_body);
         let result = browser_sign_in(&svc, &worker, "tenant_acme").await;
-        (svc, dir, result)
+        (svc, dir, result, (worker, pg))
     }
 
-    /// The owner added a removed person again and the person signs in, with no
-    /// sign-out and no restart: the removed marker is lifted, consent is asked for
-    /// again (the data was wiped) and the status is the confirmation screen.
+    /// What the status gate decides for the database right now, with the signed-in
+    /// account's token (discovery is the fake PostgREST's row).
+    async fn gate_now(svc: &CloudSyncSvc) -> super::super::status::Gate {
+        let ns = registry_ns(svc, &svc.default_db_id).await;
+        let journal = super::super::apply::journal_for_user(
+            &svc.state_root,
+            &svc.config.user_id,
+            &svc.conflict_tx,
+        );
+        super::super::status::evaluate_gate(
+            &svc.config,
+            &crate::auth::fake_worker::access_token(),
+            &ns,
+            &svc.sync_state,
+            &journal,
+        )
+        .await
+    }
+
+    /// The owner added a removed person again and the person signs in, with or
+    /// without a plain sign-out first (no unbind, no restart): the removed marker is
+    /// lifted, consent is asked for again (the data was wiped), the status is the
+    /// confirmation screen, and once confirmed the status gate lets the session run
+    /// instead of parking it as removed. The account survives the sign-out, so the
+    /// readmission is recognised as the removed account's own.
     #[tokio::test]
     async fn a_removed_person_who_is_readded_and_signs_in_again_is_brought_back() {
-        for body in [
-            r#"{"outcome":"readmitted","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
-            r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
-        ] {
-            let (svc, _dir, result) = readmit_after_removal(body).await;
-            result.unwrap();
-            {
-                let st = svc.sync_state.lock().await;
-                assert_eq!(st.workspace_terminal(), None, "{body}");
-                assert_eq!(st.removal_at(), None, "{body}");
+        for after in [AfterRemoval::SignIn, AfterRemoval::SignOutThenSignIn] {
+            for body in [
+                r#"{"outcome":"readmitted","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+                r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+            ] {
+                let (svc, _dir, result, _cloud) = readmit_after_removal(body, after).await;
+                result.unwrap();
+                {
+                    let st = svc.sync_state.lock().await;
+                    assert_eq!(st.workspace_terminal(), None, "{after:?} {body}");
+                    assert_eq!(st.removal_at(), None, "{after:?} {body}");
+                }
+                let reloaded = SyncStateManager::load(super::super::sync_state_path(
+                    &svc.state_root,
+                    &svc.config.user_id,
+                    &svc.default_db_id,
+                ))
+                .unwrap();
+                assert_eq!(
+                    reloaded.workspace_terminal(),
+                    None,
+                    "persisted: {after:?} {body}"
+                );
+                let ns = registry_ns(&svc, &svc.default_db_id).await;
+                assert!(
+                    !crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
+                    "the wiped data needs the first-sync confirmation again: {after:?} {body}"
+                );
+                assert!(svc.first_sync.is_pending().await, "{after:?} {body}");
+                CloudSyncServiceGrpc::confirm_first_sync(
+                    &svc,
+                    Request::new(ConfirmFirstSyncRequest {}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    gate_now(&svc).await,
+                    super::super::status::Gate::Proceed,
+                    "the confirmed session is not parked as removed: {after:?} {body}"
+                );
+                svc.deactivate_locked().await;
             }
-            let reloaded = SyncStateManager::load(super::super::sync_state_path(
-                &svc.state_root,
-                &svc.config.user_id,
-                &svc.default_db_id,
-            ))
-            .unwrap();
-            assert_eq!(reloaded.workspace_terminal(), None, "persisted: {body}");
-            let ns = registry_ns(&svc, &svc.default_db_id).await;
-            assert!(
-                !crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
-                "the wiped data needs the first-sync confirmation again: {body}"
-            );
-            assert!(svc.first_sync.is_pending().await, "{body}");
-            svc.deactivate_locked().await;
         }
     }
 
     /// A bind the cloud does not accept, or one that reports the person is still not
-    /// active, must never lift the removed marker.
+    /// active, must never lift the removed marker, sign-out or not.
     #[tokio::test]
     async fn a_still_removed_person_keeps_the_removed_marker_on_sign_in() {
         use nodespace_sync::state::WorkspaceTerminal;
-        for body in [
-            r#"{"outcome":"refused"}"#,
-            r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"removed","role":"member"}"#,
-            r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"suspended","role":"member"}"#,
-        ] {
-            let (svc, _dir, _result) = readmit_after_removal(body).await;
-            assert_eq!(
-                svc.sync_state.lock().await.workspace_terminal(),
-                Some(WorkspaceTerminal::Removed),
-                "{body}"
-            );
-            svc.deactivate_locked().await;
+        for after in [AfterRemoval::SignIn, AfterRemoval::SignOutThenSignIn] {
+            for body in [
+                r#"{"outcome":"refused"}"#,
+                r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"removed","role":"member"}"#,
+                r#"{"outcome":"already_bound","person_node_id":"person-ws-1","status":"suspended","role":"member"}"#,
+            ] {
+                let (svc, _dir, _result, _cloud) = readmit_after_removal(body, after).await;
+                assert_eq!(
+                    svc.sync_state.lock().await.workspace_terminal(),
+                    Some(WorkspaceTerminal::Removed),
+                    "{after:?} {body}"
+                );
+                svc.deactivate_locked().await;
+            }
         }
     }
 
-    /// Another account that the cloud accepts does not lift a removal recorded for
-    /// the account this database was bound by: that needs the unbind.
+    /// Another account that the cloud accepts does not lift a removal applied to the
+    /// account this database was bound for, and does not become that account either:
+    /// signing out and in again, as often as it likes, still finds the removal. That
+    /// needs the unbind.
     #[tokio::test]
     async fn another_account_does_not_lift_the_removal_of_the_bound_one() {
         use nodespace_sync::state::WorkspaceTerminal;
-        let (svc, _dir, _r) = readmit_after_removal_as(
-            r#"{"outcome":"readmitted","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
-            Some("some-other-account"),
-        )
-        .await;
-        assert_eq!(
-            svc.sync_state.lock().await.workspace_terminal(),
-            Some(WorkspaceTerminal::Removed)
-        );
-        svc.deactivate_locked().await;
+        for after in [AfterRemoval::SignIn, AfterRemoval::SignOutThenSignIn] {
+            let (svc, _dir, _r, (worker, _pg)) = readmit_after_removal_as(
+                r#"{"outcome":"readmitted","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+                Some("some-other-account"),
+                after,
+            )
+            .await;
+            assert_eq!(
+                svc.sync_state.lock().await.workspace_terminal(),
+                Some(WorkspaceTerminal::Removed),
+                "{after:?}"
+            );
+            assert_eq!(
+                svc.sync_state.lock().await.account_uid(),
+                Some("some-other-account"),
+                "{after:?}: the removal stays the removed account's"
+            );
+            for _ in 0..2 {
+                svc.deactivate_locked().await;
+                svc.do_sign_out().await;
+                browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+                assert_eq!(
+                    svc.sync_state.lock().await.workspace_terminal(),
+                    Some(WorkspaceTerminal::Removed),
+                    "{after:?}: a later sign-in by the same other account"
+                );
+            }
+            svc.deactivate_locked().await;
+        }
     }
 
     #[tokio::test]
@@ -6980,15 +7175,91 @@ mod tests {
         assert!(svc.first_sync.is_pending().await);
         svc.deactivate_locked().await;
 
-        // No recorded account at all.
+        // No recorded account at all (the state of a database whose binding was
+        // forgotten while the settings node still names the workspace).
         crate::sync_settings::set_sync_enabled(&ns, true)
             .await
             .unwrap();
-        svc.sync_state.lock().await.clear_bound_person_id();
+        svc.sync_state.lock().await.clear_workspace_binding();
         CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("tenant_acme", ""))
             .await
             .unwrap();
         assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        svc.deactivate_locked().await;
+    }
+
+    /// A plain "Sign out" ends the session, not the binding: the same account signing
+    /// in again to the same workspace on the same database keeps its first-sync
+    /// consent, so the session starts with no confirmation. Another account after the
+    /// sign-out, and an unbind, still ask.
+    #[tokio::test]
+    async fn a_plain_sign_out_and_sign_in_by_the_same_account_keeps_the_first_sync_consent() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let pg = postgrest_with(
+            &[entry_row("tenant_acme", "Acme", "person-ws-1")],
+            r#"{"outcome":"bound","person_node_id":"person-ws-1","status":"active","role":"member"}"#,
+        )
+        .await;
+        let (svc, _dir, _pg) = svc_for_worker_with(&worker, "", pg).await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let asks = |svc: &CloudSyncSvc| {
+            svc.status_rx.borrow().state == PbState::AwaitingFirstSyncConfirmation as i32
+        };
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert!(svc.first_sync.is_pending().await, "the first bind asks");
+        CloudSyncServiceGrpc::confirm_first_sync(&svc, Request::new(ConfirmFirstSyncRequest {}))
+            .await
+            .unwrap();
+
+        for round in 0..2 {
+            svc.do_sign_out().await;
+            assert!(
+                crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
+                "round {round}: the sign-out keeps the consent"
+            );
+            browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+            assert!(
+                crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
+                "round {round}: the same account keeps its consent"
+            );
+            assert!(
+                !svc.first_sync.is_pending().await,
+                "round {round}: nothing to confirm"
+            );
+            assert!(!asks(&svc), "round {round}: no first-sync prompt");
+        }
+
+        // Another account after a plain sign-out is asked, and so is the first account
+        // when it comes back after that one.
+        for (sub, email) in [
+            ("uid-2", "bob@example.test"),
+            ("uid-1", "alice@example.test"),
+        ] {
+            svc.do_sign_out().await;
+            worker.set_access_token(&crate::auth::fake_worker::jwt(sub, email));
+            browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+            assert!(
+                !crate::sync_settings::get_sync_enabled(&ns).await.unwrap(),
+                "{sub}: another account than the last one is asked"
+            );
+            assert!(svc.first_sync.is_pending().await, "{sub}");
+            assert!(asks(&svc), "{sub}");
+            CloudSyncServiceGrpc::confirm_first_sync(
+                &svc,
+                Request::new(ConfirmFirstSyncRequest {}),
+            )
+            .await
+            .unwrap();
+        }
+
+        // "Sign out and unbind", then the same account: asked again.
+        CloudSyncServiceGrpc::bind_tenant(&svc, bind_request("", ""))
+            .await
+            .unwrap();
+        svc.do_sign_out().await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        assert!(!crate::sync_settings::get_sync_enabled(&ns).await.unwrap());
+        assert!(svc.first_sync.is_pending().await, "an unbind asks again");
         svc.deactivate_locked().await;
     }
 

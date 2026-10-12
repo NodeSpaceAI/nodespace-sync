@@ -540,6 +540,84 @@ await step("14e", "M is removed again, then re-added and just signs in again (no
   return `AddPerson=${a.outcome}; ${bound}; M holds the workspace node again`;
 });
 
+// The route the removed card offers first: a plain "Sign out" (no unbind). Signing in before being added again is refused in
+// the browser, and the app must hear it at once (not after the attempt's 300 s timeout).
+const S = { id: "00000000-0000-4000-8000-0000000000c1", email: "stranger@example.test" }; // on no workspace's list
+await step("14f", "M is removed again and uses a plain Sign out (no unbind); signing in before being re-added is refused at once: the browser goes back to the app with the removed page and M's daemon reports ERROR with SIGN_IN_REMOVED naming the address, binding nothing", "cloud+sync", async () => {
+  if (!(await content(dM, oNode))) throw new Blocked("M did not catch up after readmission (step 14e)", "sync");
+  dM.markNow();
+  const r = await dO.client.call("sync", "RemovePerson", { email: M.email });
+  if (r.outcome !== "removed") throw new Error(`RemovePerson answered ${JSON.stringify(r)}`);
+  await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M writes after the third removal" }).catch(() => {});
+  const wiped = await until("M wipe", async () => dM.client.call("node", "GetNode", { nodeId: oNode }).then(() => null, (e: any) => (e.grpc?.code === 5 ? true : null)), 7 * 60000, 3000).catch(() => false);
+  if (!wiped) throw new Blocked(`M still holds the workspace node 7 minutes after removal; last status ${dM.lastState()}`, "sync (removal wipe)");
+  if (!(await until("M evicted status", async () => dM.statuses.slice(dM.mark).find((x) => x.state === "EVICTED") ?? null, 30000).catch(() => null))) throw new Error("no EVICTED status was reported");
+  await dM.client.call("sync", "SignOut"); // plain sign-out: no BindTenant("")
+  const t0 = Date.now();
+  const b = await dM.signIn(M);
+  if (b.final !== "callback") throw new Error(`the browser stayed on a Worker page instead of going back to the app: ${page(b)}`);
+  if (b.status !== 403 || !b.text.includes("removed")) throw new Error(`the app's loopback page: ${page(b)}`);
+  const ev = await until("the refusal on M's status", async () => dM.statuses.slice(dM.mark).find((x) => x.state === "ERROR") ?? null, 15000).catch(() => null);
+  const secs = Math.round((Date.now() - t0) / 1000);
+  if (!ev) throw new Error(`no ERROR status within 15 s of the refused sign-in (last ${dM.lastState()} "${dM.statuses.at(-1)?.detail}")`);
+  if (ev.reason !== "SIGN_IN_REMOVED") throw new Error(`the refusal carried reason ${ev.reason}, expected SIGN_IN_REMOVED (detail "${ev.detail}")`);
+  if (!ev.detail.includes(M.email)) throw new Error(`the refusal does not name the address: "${ev.detail}"`);
+  const row = (await q(`select status from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0];
+  if (row?.status !== "removed") throw new Error(`cloud identity for M: ${JSON.stringify(row)}`);
+  if (await content(dM, oNode)) throw new Error("the refused sign-in brought workspace data back");
+  return `refused ${secs}s after the browser sign-in; loopback page ${b.status}; status ERROR/${ev.reason} "${ev.detail}"; cloud identity still removed`;
+});
+
+await step("14g", "an address no workspace has signs in on M's device: the browser goes back to the app and the daemon reports ERROR with SIGN_IN_NO_WORKSPACE naming the address, at once", "cloud+sync", async () => {
+  dM.markNow();
+  const t0 = Date.now();
+  const b = await dM.signIn(S);
+  if (b.final !== "callback") throw new Error(`the browser stayed on a Worker page instead of going back to the app: ${page(b)}`);
+  if (b.status !== 403 || !b.text.includes(S.email)) throw new Error(`the app's loopback page: ${page(b)}`);
+  const ev = await until("the refusal on M's status", async () => dM.statuses.slice(dM.mark).find((x) => x.state === "ERROR") ?? null, 15000).catch(() => null);
+  const secs = Math.round((Date.now() - t0) / 1000);
+  if (!ev) throw new Error(`no ERROR status within 15 s (last ${dM.lastState()} "${dM.statuses.at(-1)?.detail}")`);
+  if (ev.reason !== "SIGN_IN_NO_WORKSPACE") throw new Error(`the refusal carried reason ${ev.reason}, expected SIGN_IN_NO_WORKSPACE (detail "${ev.detail}")`);
+  if (!ev.detail.includes(S.email)) throw new Error(`the refusal does not name the address: "${ev.detail}"`);
+  const rows = (await q(`select count(*)::int n from ${SCHEMA}.auth_identities where supabase_uid = $1`, [S.id]))[0].n;
+  if (rows !== 0) throw new Error(`the stranger got ${rows} identity rows`);
+  return `refused ${secs}s after the browser sign-in; status ERROR/${ev.reason} "${ev.detail}"`;
+});
+
+await step("14h", "O adds M again; M, who used the plain Sign out while removed, just signs in: readmitted, the first sync is asked again, and once confirmed M catches up and is not parked as removed", "sync", async () => {
+  const a = await dO.client.call("sync", "AddPerson", { email: M.email, role: "member" });
+  if (a.outcome !== "reactivated") throw new Error(`AddPerson answered ${JSON.stringify(a)}`);
+  dM.markNow();
+  const bound = await bindAs(dM, M, "M (re-added after a plain sign-out)"); // no BindTenant("") at any point
+  await until("M catches up", async () => (await content(dM, oNode)) != null, 120000, 2000);
+  await sleep(5000);
+  const parked = dM.statuses.slice(dM.mark).find((x) => x.state === "EVICTED");
+  if (parked) throw new Error(`M was parked as EVICTED again after the sign-in: ${parked.detail}`);
+  const n = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M is back after a plain sign-out" });
+  await until("M's new note in the cloud", async () => cloudNode(n.nodeId), 30000);
+  return `AddPerson=${a.outcome}; ${bound}; M holds the workspace node again and pushes`;
+});
+
+// A plain sign-out and sign-in by the same account on the same database keeps the first-sync consent.
+await step("14i", "O signs out and signs in again with the same account: no first-sync prompt, M's note written meanwhile is pulled and O's next note is pushed, with no ConfirmFirstSync", "sync", async () => {
+  if (!(await content(dM, oNode))) throw new Blocked("M did not come back (step 14h)", "sync");
+  await dO.client.call("sync", "SignOut");
+  const mid = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M writes while O is signed out" });
+  await until("M's note in the cloud", async () => cloudNode(mid.nodeId), 30000);
+  dO.markNow();
+  const b = await dO.signIn(O);
+  if (b.final !== "callback" || b.status !== 200) throw new Error(`O's sign-in: ${page(b)}`);
+  const s = await until("O's state after the sign-in", async () => dO.statuses.find((x, i) => i >= dO.mark && ["AWAITING_FIRST_SYNC_CONFIRMATION", "CONNECTED", "SYNCING", "ERROR"].includes(x.state)), 60000);
+  if (s.state === "AWAITING_FIRST_SYNC_CONFIRMATION") throw new Error(`the same account was asked for the first sync again: ${JSON.stringify(s.firstSync)}`);
+  if (s.state === "ERROR") throw new Error(`O's sign-in ended in ERROR: ${s.detail}`);
+  await until("O pulls M's note with no confirmation", async () => (await content(dO, mid.nodeId)) != null, 60000, 2000);
+  const o = await dO.client.call("node", "CreateNode", { nodeType: "text", content: "O writes after signing back in" });
+  await until("O's note in the cloud", async () => cloudNode(o.nodeId), 30000);
+  const asked = dO.statuses.slice(dO.mark).find((x) => x.state === "AWAITING_FIRST_SYNC_CONFIRMATION");
+  if (asked) throw new Error(`a first-sync prompt appeared after the sign-in: ${JSON.stringify(asked.firstSync)}`);
+  return `first state after the sign-in ${s.state}; M's note pulled and O's note pushed with no ConfirmFirstSync`;
+});
+
 // Can O's identity write in the workspace right now, as the database sees it (RLS helper under the authenticated role)?
 const dbCanWrite = async () => (await pg.begin(async (tx) => {
   await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: O.id, role: "authenticated" })}, true)`;

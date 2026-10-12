@@ -295,6 +295,12 @@
       </p>
       <p class="text-muted-foreground m-0 mt-1 text-sm">Nothing was shared. Your local database is still in use.</p>
       <div class="mt-3"><Button size="sm" onclick={startSignIn}>Try again</Button></div>
+    {:else if view.kind === 'sign-in-refused'}
+      <p class="text-destructive m-0 text-sm font-medium" role="alert" data-testid="account-sign-in-refused" data-refusal={view.refusal}>
+        {view.message}
+      </p>
+      <p class="text-muted-foreground m-0 mt-1 text-sm">Nothing was changed. Your local database is still in use.</p>
+      <div class="mt-3"><Button size="sm" onclick={startSignIn}>Sign in</Button></div>
     {:else if view.kind === 'sign-in-again'}
       <p class="text-foreground m-0 text-sm font-medium" data-testid="account-sign-in-again">
         Your sign-in has expired.
