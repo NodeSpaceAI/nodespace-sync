@@ -130,3 +130,32 @@ fn the_apply_paths_use_the_constructor() {
         );
     }
 }
+
+/// The typed write context is how a handle gets to skip the local rules. Only the
+/// constructor may grant it in production code, so a handle for ordinary local
+/// work can never be given skip-all by mistake, and a handle that applies cloud
+/// data can never be built around the constructor.
+#[test]
+fn only_the_echo_module_grants_a_write_context_in_production_code() {
+    let offenders: Vec<String> = all_sources()
+        .into_iter()
+        .filter(|(rel, _)| {
+            rel.starts_with("src/") && rel != "src/echo.rs"
+                || rel.starts_with("nodespaced-sync/src/")
+                || rel.starts_with("app/")
+        })
+        .filter(|(_, text)| {
+            // Test modules at the end of a file may build their own contexts.
+            let production = match text.find("\n#[cfg(test)]\nmod ") {
+                Some(i) => &text[..i],
+                None => text.as_str(),
+            };
+            squeezed(production).contains(".with_write_context(")
+        })
+        .map(|(rel, _)| rel)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "only src/echo.rs may call with_write_context in production code; found in: {offenders:?}"
+    );
+}
