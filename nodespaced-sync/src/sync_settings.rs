@@ -357,6 +357,7 @@ mod tests {
             subtree_gate_factory: Arc::new(std::sync::OnceLock::new()),
             local_agent: nodespace_daemon::SharedLocalAgent::new(),
             extensions,
+            serving_ended: tokio_util::sync::CancellationToken::new(),
         }
     }
 
