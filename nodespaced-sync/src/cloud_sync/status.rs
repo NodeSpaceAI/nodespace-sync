@@ -255,15 +255,9 @@ pub(super) async fn complete_pending_wipe(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     journal: &Arc<ConflictJournal>,
 ) -> anyhow::Result<()> {
-    complete_pending_wipe_with(ns, sync_state, journal, |id| {
+    complete_pending_wipe_with(ns, sync_state, journal, |id, version| {
         let ns = ns.clone();
-        async move {
-            ns.with_client(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
-                .delete_node_unchecked(&id)
-                .await
-                .map(|_| ())
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
+        async move { delete_at_version(&ns, &id, version).await }
     })
     .await
 }
@@ -275,7 +269,7 @@ async fn complete_pending_wipe_with<D, Fut>(
     delete: D,
 ) -> anyhow::Result<()>
 where
-    D: Fn(String) -> Fut,
+    D: Fn(String, i64) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
     if sync_state.lock().await.workspace_terminal() != Some(WorkspaceTerminal::RemovedPendingWipe) {
@@ -433,14 +427,9 @@ pub async fn wipe_workspace_data(
     // Always the sync service's own handle, whatever the caller passed: its writes
     // carry the origin the push channel excludes, so the deletes are never sent.
     let ns = Arc::new(ns.with_client(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID));
-    wipe_with(&ns, sync_state, journal, |id| {
+    wipe_with(&ns, sync_state, journal, |id, version| {
         let ns = ns.clone();
-        async move {
-            ns.delete_node_unchecked(&id)
-                .await
-                .map(|_| ())
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
+        async move { delete_at_version(&ns, &id, version).await }
     })
     .await
 }
@@ -454,7 +443,7 @@ async fn wipe_with<D, Fut>(
     delete: D,
 ) -> anyhow::Result<WipeReport>
 where
-    D: Fn(String) -> Fut,
+    D: Fn(String, i64) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
     // The pull apply and the forced replace take this gate around "check, write, mark".
@@ -529,7 +518,7 @@ where
     // note again right before deleting it and keeps it if that fails too.
     for (node, reason) in &doomed {
         match saver.save(&node.id, *reason).await {
-            Ok(saved) => report.saved += usize::from(saved),
+            Ok(out) => report.saved += usize::from(out.saved),
             Err(e) => {
                 warn!(node_id = %node.id, ?reason, error = %e, "removal wipe: the person's unsynced note could not be saved yet");
             }
@@ -540,16 +529,41 @@ where
     // saved again first (a note already saved as it stands is not written twice), and a
     // note that cannot be saved is not deleted.
     for (node, reason) in &doomed {
-        if let Err(e) = saver.save(&node.id, *reason).await {
-            report.failed += 1;
-            warn!(node_id = %node.id, ?reason, error = %e, "removal wipe: the person's latest edit could not be saved — keeping the note");
-            continue;
+        let mut outcome: Result<(), String> = Err("not attempted".into());
+        for _ in 0..=MAX_SAVE_PASSES {
+            let version = match saver.save(&node.id, *reason).await {
+                Ok(SaveOutcome { version: None, .. }) => {
+                    outcome = Ok(()); // already gone
+                    break;
+                }
+                Ok(SaveOutcome {
+                    version: Some(v), ..
+                }) => v,
+                Err(e) => {
+                    outcome = Err(format!("the person's latest edit could not be saved: {e}"));
+                    break;
+                }
+            };
+            match delete(node.id.clone(), version).await {
+                Ok(()) => {
+                    outcome = Ok(());
+                    break;
+                }
+                // Typed into after the save: save the newer text, then try again.
+                Err(e) if e.downcast_ref::<NoteMovedBeforeDelete>().is_some() => {
+                    outcome = Err("the note kept changing while it was being deleted".into());
+                }
+                Err(e) => {
+                    outcome = Err(format!("delete failed: {e}"));
+                    break;
+                }
+            }
         }
-        match delete(node.id.clone()).await {
+        match outcome {
             Ok(()) => report.wiped += 1,
-            Err(e) => {
+            Err(why) => {
                 report.failed += 1;
-                warn!(node_id = %node.id, ?reason, error = %e, "removal wipe: delete failed");
+                warn!(node_id = %node.id, ?reason, %why, "removal wipe: keeping the note");
             }
         }
     }
@@ -561,6 +575,41 @@ where
             .map_err(|e| anyhow::anyhow!("persist the reset synced-state map: {e}"))?;
     }
     Ok(report)
+}
+
+/// The row changed between the last save and the delete: an edit landed in that gap.
+#[derive(Debug)]
+struct NoteMovedBeforeDelete;
+
+impl std::fmt::Display for NoteMovedBeforeDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the note changed after it was saved")
+    }
+}
+
+impl std::error::Error for NoteMovedBeforeDelete {}
+
+/// Delete one node only if it is still at `version`, the version the journal save
+/// (or the cloud-held verdict) was made at. The check runs inside the store, immediately before its delete (the store reads the
+/// row and deletes it in the same call, with no caller code in between), so the gap a
+/// keystroke can fall into is the store's own read-then-delete, not the whole of a
+/// re-read, a classification and a journal write. A row that moved is not deleted:
+/// the caller saves the newer text first.
+async fn delete_at_version(ns: &Arc<NodeService>, id: &str, version: i64) -> anyhow::Result<()> {
+    let rows = ns
+        .delete_with_version_check(id, version)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if rows == 0
+        && ns
+            .get_node(id)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .is_some()
+    {
+        return Err(NoteMovedBeforeDelete.into());
+    }
+    Ok(())
 }
 
 /// Most times a note is re-read and saved again because the person kept typing into it
@@ -580,21 +629,39 @@ struct NoteSaver<'a> {
 }
 
 impl NoteSaver<'_> {
-    async fn save(&self, node_id: &str, reason: WipeReason) -> anyhow::Result<bool> {
+    async fn save(&self, node_id: &str, reason: WipeReason) -> anyhow::Result<SaveOutcome> {
         save_unsynced_note_with(self, node_id, reason).await
     }
 }
 
+/// What one save pass found.
+#[derive(Debug, Clone, Copy)]
+struct SaveOutcome {
+    /// The note is on disk in the journal (now or earlier).
+    saved: bool,
+    /// The version the note was last read at (the one the verdict and the journal
+    /// record describe); `None` when it is already gone.
+    version: Option<i64>,
+}
+
 /// Save `node_id` to the journal if it is the person's own note and the cloud does not
-/// hold what it says. `Ok(true)`: the note is on disk in the journal (now or earlier).
-/// `Ok(false)`: nothing to save (the cloud holds it, it is empty or built in, or it
-/// is already gone). `Err`: it could not be classified or written, so the caller
+/// hold what it says. `saved`: the note is on disk in the journal (now or earlier).
+/// Not saved: the cloud holds it (or may: see below), it is empty or built in, or it
+/// is already gone. `Err`: it could not be classified or written, so the caller
 /// must not delete it.
+///
+/// The cloud is presumed to hold a note unless there is positive local evidence that
+/// it does not. A note is "never synced" only when it was created after the bind (the
+/// wipe verdict) AND the durable per-node state has no trace of the cloud: no
+/// acknowledged push, no pulled landing, no write-ahead flag of an incoming row. A note
+/// is "edited since last sync" only when its version is past the version at which
+/// this device last held the cloud's text (`confirmed_local_version`, which a version
+/// tie the cloud won sets one above the sweep mark).
 async fn save_unsynced_note_with(
     c: &NoteSaver<'_>,
     node_id: &str,
     reason: WipeReason,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<SaveOutcome> {
     let NoteSaver {
         ns,
         sync_state,
@@ -610,31 +677,61 @@ async fn save_unsynced_note_with(
             .await
             .map_err(|e| anyhow::anyhow!("read the note: {e}"))?
         else {
-            return Ok(saved_at_version.is_some());
+            return Ok(SaveOutcome {
+                saved: saved_at_version.is_some(),
+                version: None,
+            });
         };
         if saved_at_version == Some(node.version) {
             // Saved at this very version and unchanged since the write.
-            return Ok(true);
+            return Ok(SaveOutcome {
+                saved: true,
+                version: Some(node.version),
+            });
         }
-        let synced_version = sync_state
-            .lock()
-            .await
-            .get_node_state(node_id)
-            .map(|s| s.last_synced_cloud_version)
-            .filter(|v| *v > 0);
+        let not_saved = SaveOutcome {
+            saved: saved_at_version.is_some(),
+            version: Some(node.version),
+        };
+        let (synced_version, confirmed, incoming) = {
+            let st = sync_state.lock().await;
+            let state = st.get_node_state(node_id);
+            (
+                state
+                    .map(|s| s.last_synced_cloud_version)
+                    .filter(|v| *v > 0),
+                state.map_or(0, |s| s.confirmed_local_version),
+                state.is_some_and(|s| s.incoming_from_cloud),
+            )
+        };
+        if incoming {
+            // A pulled row whose apply did not settle (the daemon stopped mid-write):
+            // the cloud holds it.
+            return Ok(not_saved);
+        }
         let why = match reason {
-            WipeReason::CreatedWhileBoundNeverSynced => UnsyncedReason::NeverSynced,
-            WipeReason::Synced => match synced_version {
-                Some(v) if node.version.max(0) as u64 > v => UnsyncedReason::EditedSinceLastSync,
-                // The cloud holds what this note says.
-                _ => return Ok(false),
-            },
+            WipeReason::CreatedWhileBoundNeverSynced => {
+                if synced_version.is_some() || confirmed > 0 {
+                    // Some trace of the cloud having this note: not provably unsynced.
+                    return Ok(not_saved);
+                }
+                UnsyncedReason::NeverSynced
+            }
+            WipeReason::Synced => {
+                let confirmed = confirmed.max(synced_version.unwrap_or(0));
+                if confirmed > 0 && node.version.max(0) as u64 > confirmed {
+                    UnsyncedReason::EditedSinceLastSync
+                } else {
+                    // The cloud holds what this note says (or nothing says it does not).
+                    return Ok(not_saved);
+                }
+            }
         };
         if !super::apply::has_user_data(&node.content, &node.properties) {
-            return Ok(false);
+            return Ok(not_saved);
         }
         match built_in.judge_node(node_id).await {
-            BuiltInVerdict::BuiltIn => return Ok(false),
+            BuiltInVerdict::BuiltIn => return Ok(not_saved),
             BuiltInVerdict::Unknown => anyhow::bail!("cannot tell whether the note is built in"),
             BuiltInVerdict::Clear => {}
         }
@@ -1256,7 +1353,7 @@ mod tests {
         let stuck = uid("ws-stuck");
 
         let ns = db.ns.clone();
-        let report = wipe_with(&db.ns, &db.state, &db.journal, |id| {
+        let report = wipe_with(&db.ns, &db.state, &db.journal, |id, _v| {
             let ns = ns.clone();
             let stuck = stuck.clone();
             async move {
@@ -1530,7 +1627,7 @@ mod tests {
         db.synced("ws-stuck").await;
         set_terminal(&db.state, WorkspaceTerminal::RemovedPendingWipe).await;
 
-        let err = complete_pending_wipe_with(&db.ns, &db.state, &db.journal, |_| async {
+        let err = complete_pending_wipe_with(&db.ns, &db.state, &db.journal, |_, _| async {
             anyhow::bail!("disk error")
         })
         .await
@@ -2336,7 +2433,7 @@ mod tests {
         let stuck = uid("mine");
 
         // The note is saved, then its delete fails.
-        complete_pending_wipe_with(&db.ns, &db.state, &db.journal, move |id| {
+        complete_pending_wipe_with(&db.ns, &db.state, &db.journal, move |id, _v| {
             let stuck = stuck.clone();
             async move {
                 if id == stuck {
@@ -2442,7 +2539,7 @@ mod tests {
         let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // The first delete is the moment the person edits whichever note is still there.
-        complete_pending_wipe_with(&db.ns, &db.state, &db.journal, move |id| {
+        complete_pending_wipe_with(&db.ns, &db.state, &db.journal, move |id, _v| {
             let ns = ns.clone();
             let edited = edited.clone();
             async move {
@@ -2492,6 +2589,64 @@ mod tests {
         }
     }
 
+    /// A keystroke lands on the very note being deleted, after its last save and
+    /// right before the delete. The delete is checked against the version that was
+    /// saved, so it does nothing; the newer text is saved and the note goes on the
+    /// next try. Holds for a note the cloud has too (an edit after its confirmed
+    /// version is unsynced text).
+    #[tokio::test]
+    async fn a_keystroke_between_the_last_save_and_the_delete_is_not_lost() {
+        let db = Db::new().await;
+        db.bind().await;
+        db.add_with("mine", "never sent", serde_json::json!({}))
+            .await;
+        db.add_with("theirs", "text the cloud has", serde_json::json!({}))
+            .await;
+        db.state.lock().await.mark_synced(&uid("theirs"), 1);
+        set_terminal(&db.state, WorkspaceTerminal::RemovedPendingWipe).await;
+        let ns = db.ns.clone();
+        let typed = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+
+        complete_pending_wipe_with(&db.ns, &db.state, &db.journal, move |id, version| {
+            let (ns, typed) = (ns.clone(), typed.clone());
+            async move {
+                // The first attempt on each note: the person types just before it.
+                if typed.lock().unwrap().insert(id.clone()) {
+                    ns.update_node(
+                        &id,
+                        version,
+                        NodeUpdate {
+                            content: Some("typed in the gap".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                delete_at_version(&ns, &id, version).await
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(!db.has("mine").await && !db.has("theirs").await);
+        let texts: Vec<String> = db
+            .journal
+            .read_unsynced_notes()
+            .into_iter()
+            .map(|n| n.content)
+            .collect();
+        assert_eq!(
+            texts.iter().filter(|t| *t == "typed in the gap").count(),
+            2,
+            "both notes' late text is on disk: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "text the cloud has"),
+            "the cloud's text was journaled: {texts:?}"
+        );
+    }
+
     /// Every unsynced note is on disk before the first deletion starts, so each one
     /// still names its parent whatever order the nodes are deleted in.
     #[tokio::test]
@@ -2513,7 +2668,7 @@ mod tests {
             on_disk_at_first_delete.clone(),
         );
 
-        complete_pending_wipe_with(&db.ns, &db.state, &db.journal, move |id| {
+        complete_pending_wipe_with(&db.ns, &db.state, &db.journal, move |id, _v| {
             let (ns, journal, seen) = (ns.clone(), journal.clone(), seen.clone());
             async move {
                 seen.lock().unwrap().get_or_insert_with(|| {

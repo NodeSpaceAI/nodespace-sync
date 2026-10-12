@@ -484,19 +484,24 @@ impl SyncStateManager {
                 tx.execute(
                     "INSERT INTO node_sync_state \
                         (node_id, last_synced_cloud_version, pending_confirmation, \
-                         idempotency_key, last_error) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                         idempotency_key, last_error, confirmed_local_version, \
+                         incoming_from_cloud) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                      ON CONFLICT(node_id) DO UPDATE SET \
                         last_synced_cloud_version = excluded.last_synced_cloud_version, \
                         pending_confirmation      = excluded.pending_confirmation, \
                         idempotency_key           = excluded.idempotency_key, \
-                        last_error                = excluded.last_error",
+                        last_error                = excluded.last_error, \
+                        confirmed_local_version   = excluded.confirmed_local_version, \
+                        incoming_from_cloud       = excluded.incoming_from_cloud",
                     params![
                         node.node_id,
                         node.last_synced_cloud_version as i64,
                         node.pending_confirmation.map(|v| v as i64),
                         node.idempotency_key,
                         last_error,
+                        node.confirmed_local_version as i64,
+                        node.incoming_from_cloud as i64,
                     ],
                 )
                 .context("failed to upsert node sync state row")?;
@@ -1119,8 +1124,88 @@ impl SyncStateManager {
             entry.last_synced_cloud_version = cloud_version;
             entry.pending_confirmation = None;
             entry.last_error = None;
+            // For a push ack and a lockstep apply the local row sits at this very
+            // number; a pull that landed elsewhere says so via `mark_synced_landed`.
+            entry.confirmed_local_version = entry.confirmed_local_version.max(cloud_version);
         }
         self.mark_dirty(node_id);
+    }
+
+    /// [`Self::mark_synced`] for a pull that WROTE the local row: `mark_version` is the
+    /// sweep mark (local version space, possibly below the row after a version tie the
+    /// cloud won) and `landed_local_version` the version the local row now holds with
+    /// the cloud's content. The second is recorded as the confirmed version, so a
+    /// removal before the next push sweep still sees the row as the cloud's text.
+    pub fn mark_synced_landed(
+        &mut self,
+        node_id: &str,
+        mark_version: u64,
+        landed_local_version: u64,
+    ) {
+        self.mark_synced(node_id, mark_version);
+        if let Some(entry) = self.nodes.get_mut(node_id) {
+            entry.confirmed_local_version = entry.confirmed_local_version.max(landed_local_version);
+            entry.incoming_from_cloud = false;
+        }
+    }
+
+    /// Record, before a pulled row is written locally, that these nodes are about to
+    /// come from the cloud. Call [`Self::flush_node_marks`] before the write; settle
+    /// with [`Self::settle_incoming`] after it.
+    pub fn note_incoming(&mut self, node_ids: &[String]) {
+        for id in node_ids {
+            let entry = self
+                .nodes
+                .entry(id.clone())
+                .or_insert_with(|| NodeSyncState::new(id.as_str()));
+            if !entry.incoming_from_cloud {
+                entry.incoming_from_cloud = true;
+                self.mark_dirty(id);
+            }
+        }
+    }
+
+    /// The pulled rows are settled (written and marked, or declined): drop the
+    /// write-ahead flag. A declined row keeps its own local content, so it must not
+    /// stay flagged as the cloud's.
+    pub fn settle_incoming(&mut self, node_ids: &[String]) {
+        for id in node_ids {
+            let drop_entry = match self.nodes.get_mut(id) {
+                Some(entry) if entry.incoming_from_cloud => {
+                    entry.incoming_from_cloud = false;
+                    entry.last_synced_cloud_version == 0
+                        && entry.pending_confirmation.is_none()
+                        && entry.idempotency_key.is_none()
+                        && entry.last_error.is_none()
+                        && entry.confirmed_local_version == 0
+                }
+                _ => continue,
+            };
+            if drop_entry {
+                self.remove_node(id);
+            } else {
+                self.mark_dirty(id);
+            }
+        }
+    }
+
+    /// Write the dirty per-node rows to disk now (a small WAL commit; the JSON state
+    /// file is not rewritten). Used where a sync mark must survive a crash that comes
+    /// right after it.
+    pub fn flush_node_marks(&mut self) -> Result<(), anyhow::Error> {
+        self.flush_node_table()
+            .with_context(|| format!("failed to flush node sync marks for {:?}", self.file_path))
+    }
+
+    /// The nodes whose text the cloud may hold although no sync mark says so: a
+    /// pulled row flagged before its write. A node in this set is never saved as
+    /// "never synced".
+    pub fn incoming_node_ids(&self) -> HashSet<String> {
+        self.nodes
+            .values()
+            .filter(|n| n.incoming_from_cloud)
+            .map(|n| n.node_id.clone())
+            .collect()
     }
 
     /// The gate that makes a local content write and the sync mark that follows it
@@ -1425,7 +1510,9 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             last_synced_cloud_version INTEGER NOT NULL,
             pending_confirmation      INTEGER,
             idempotency_key           TEXT,
-            last_error                TEXT
+            last_error                TEXT,
+            confirmed_local_version   INTEGER NOT NULL DEFAULT 0,
+            incoming_from_cloud       INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS has_child_edge_endpoints (
             edge_id   TEXT PRIMARY KEY,
@@ -1434,6 +1521,32 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         )",
     )
     .context("failed to create node_sync_state / has_child_edge_endpoints tables")?;
+    // A table created before the confirmed-version columns existed gets them here.
+    let have: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('node_sync_state')")
+            .context("failed to read node_sync_state columns")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .context("failed to read node_sync_state columns")?;
+        rows.collect::<Result<_, _>>()
+            .context("failed to read node_sync_state columns")?
+    };
+    for (col, ddl) in [
+        (
+            "confirmed_local_version",
+            "ALTER TABLE node_sync_state ADD COLUMN confirmed_local_version INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "incoming_from_cloud",
+            "ALTER TABLE node_sync_state ADD COLUMN incoming_from_cloud INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !have.iter().any(|c| c == col) {
+            conn.execute(ddl, [])
+                .with_context(|| format!("failed to add node_sync_state.{col}"))?;
+        }
+    }
     Ok(conn)
 }
 
@@ -1467,7 +1580,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
     let mut stmt = conn
         .prepare(
             "SELECT node_id, last_synced_cloud_version, pending_confirmation, \
-                    idempotency_key, last_error \
+                    idempotency_key, last_error, confirmed_local_version, \
+                    incoming_from_cloud \
              FROM node_sync_state",
         )
         .context("failed to prepare node_sync_state read")?;
@@ -1479,19 +1593,23 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             let pending_confirmation: Option<i64> = row.get(2)?;
             let idempotency_key: Option<String> = row.get(3)?;
             let last_error_json: Option<String> = row.get(4)?;
+            let confirmed: i64 = row.get(5)?;
+            let incoming: i64 = row.get(6)?;
             Ok((
                 node_id,
                 last_synced_cloud_version,
                 pending_confirmation,
                 idempotency_key,
                 last_error_json,
+                confirmed,
+                incoming,
             ))
         })
         .context("failed to query node_sync_state")?;
 
     let mut nodes = HashMap::new();
     for row in rows {
-        let (node_id, version, pending, idempotency_key, last_error_json) =
+        let (node_id, version, pending, idempotency_key, last_error_json, confirmed, incoming) =
             row.context("failed to read node_sync_state row")?;
         let last_error = last_error_json
             .map(|json| serde_json::from_str::<SyncError>(&json))
@@ -1505,6 +1623,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 pending_confirmation: pending.map(|v| v as u64),
                 idempotency_key,
                 last_error,
+                confirmed_local_version: confirmed.max(0) as u64,
+                incoming_from_cloud: incoming != 0,
             },
         );
     }

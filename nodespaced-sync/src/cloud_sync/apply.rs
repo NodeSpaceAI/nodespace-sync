@@ -521,6 +521,16 @@ impl ApplySupabase for DaemonApply {
             // when this block ends, after the mark.
             let gate = sync_state.lock().await.apply_gate();
             let _apply_step = gate.lock().await;
+            // Write-ahead: the row is about to come from the cloud. Durable BEFORE the
+            // write, so a crash between the write and the sync mark below still leaves
+            // evidence that the cloud holds this text (the removal journal reads it).
+            if let Some((id, _)) = &synced_node {
+                let mut st = sync_state.lock().await;
+                st.note_incoming(std::slice::from_ref(id));
+                if let Err(e) = st.flush_node_marks() {
+                    warn!(node_id = %id, error = %e, "pull: could not persist the incoming-row flag");
+                }
+            }
             let Ok(applied) = apply_change(&ns, &pending_edges, &order_cache, change).await else {
                 // Skipping the advance is NOT enough on its own: the next live change
                 // applies fine and carries a higher `sync_seq`, and ITS advance jumps
@@ -582,16 +592,25 @@ impl ApplySupabase for DaemonApply {
             // device never had, and the connect-heal sweep reads that assertion as
             // permission to write local content over the cloud row.
             if applied.converged {
-                st.mark_synced(
-                    &id,
-                    match local_v {
-                        Some(local_v) => synced_mark_version(local_v, cloud_v),
-                        // Own echo: nothing was written, but the local row sits at
-                        // exactly this cloud version (that is what the gate matched
-                        // on), so the cloud number IS the local one here.
-                        None => cloud_v,
-                    },
-                );
+                match local_v {
+                    // The row landed at `local_v`; after a version tie the cloud won
+                    // that is one above the sweep mark, and the confirmed version
+                    // records it so a removal before the next sweep does not read the
+                    // cloud's own text as a local edit.
+                    Some(local_v) => {
+                        st.mark_synced_landed(&id, synced_mark_version(local_v, cloud_v), local_v)
+                    }
+                    // Own echo: nothing was written, but the local row sits at
+                    // exactly this cloud version (that is what the gate matched
+                    // on), so the cloud number IS the local one here.
+                    None => st.mark_synced_landed(&id, cloud_v, cloud_v),
+                }
+            }
+            // Settled: the write-ahead flag goes (a declined row keeps its own text),
+            // and the marks reach the disk now, not at some later state save.
+            st.settle_incoming(std::slice::from_ref(&id));
+            if let Err(e) = st.flush_node_marks() {
+                warn!(node_id = %id, error = %e, "pull: could not persist the sync mark");
             }
             // The L2 local-echo key: armed only for a row we actually WROTE, and only
             // at the version that row now holds — a version no later local edit can
@@ -2872,6 +2891,188 @@ mod tests {
         );
         node.version = version;
         ns.create_node(node).await.unwrap();
+    }
+
+    // ── The removal journal never saves text the cloud holds ────────────────────
+
+    const PEER: &str = "00000000-0000-4000-8000-000000c00001";
+    const PEER_TEXT: &str = "the peer's note, which the cloud holds";
+
+    /// "Restart": a second state manager over the same files, as the next daemon
+    /// start would load them. Nothing the first one only held in memory is there.
+    fn restarted_state(dir: &tempfile::TempDir) -> Arc<Mutex<SyncStateManager>> {
+        Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("sync_state.json")).unwrap(),
+        ))
+    }
+
+    fn fresh_journal(dir: &tempfile::TempDir) -> Arc<ConflictJournal> {
+        Arc::new(ConflictJournal::at(
+            dir.path().join("journal.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ))
+    }
+
+    async fn bind_now(apply: &DaemonApply) {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        apply
+            .sync_state
+            .lock()
+            .await
+            .set_bound_person_id("00000000-0000-4000-8000-000000c0ffee", "uid-me");
+        // The bind record is saved when the bind finishes.
+        apply.sync_state.lock().await.save().unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    /// Run the removal wipe on `state` and return what the journal holds.
+    async fn wipe_and_read(
+        apply: &DaemonApply,
+        state: &Arc<Mutex<SyncStateManager>>,
+        dir: &tempfile::TempDir,
+    ) -> Vec<nodespace_sync::conflict_journal::UnsyncedNoteAtRemoval> {
+        let journal = fresh_journal(dir);
+        super::super::status::wipe_workspace_data(&apply.ns, state, &journal)
+            .await
+            .unwrap();
+        journal.read_unsynced_notes()
+    }
+
+    /// A peer's note pulled after the bind, and the daemon dies before any state save:
+    /// the removal check at the next start finds the row with no in-memory mark. The
+    /// cloud holds that text, so it is wiped and NOT journaled.
+    #[tokio::test]
+    async fn a_note_pulled_after_the_bind_is_not_journaled_after_a_restart() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        apply
+            .apply(upsert(PEER, 1, PEER_TEXT, "2026-06-16T10:05:00Z", 9))
+            .await
+            .unwrap();
+        assert!(apply.ns.get_node(PEER).await.unwrap().is_some());
+
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+
+        assert!(
+            saved.is_empty(),
+            "the cloud's text was journaled: {saved:?}"
+        );
+        assert!(apply.ns.get_node(PEER).await.unwrap().is_none(), "wiped");
+        assert!(!std::fs::read_to_string(dir.path().join("journal.jsonl"))
+            .unwrap_or_default()
+            .contains(PEER_TEXT));
+    }
+
+    /// The daemon dies between the local write of a pulled row and its mark: only the
+    /// write-ahead flag is on disk. Still not journaled.
+    #[tokio::test]
+    async fn a_pulled_row_whose_apply_never_settled_is_not_journaled() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        seed_local(&apply.ns, PEER, PEER_TEXT, 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.note_incoming(&[PEER.to_string()]);
+            st.flush_node_marks().unwrap();
+        }
+
+        let state = restarted_state(&dir);
+        let saved = wipe_and_read(&apply, &state, &dir).await;
+
+        assert!(saved.is_empty(), "{saved:?}");
+        assert!(apply.ns.get_node(PEER).await.unwrap().is_none());
+    }
+
+    /// A version tie the cloud won: the local row lands one above the sweep mark until
+    /// the next push sweep. A removal in that window must not read the cloud's own text
+    /// as a local edit.
+    #[tokio::test]
+    async fn a_version_tie_the_cloud_won_is_not_journaled_before_the_next_sweep() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        seed_local(&apply.ns, PEER, "my older text", 1).await;
+        apply.sync_state.lock().await.mark_synced(PEER, 1); // in step at v1
+                                                            // The cloud edited the same version later (a tie it wins on modified_at).
+        apply
+            .apply(upsert(PEER, 1, PEER_TEXT, "2099-01-01T00:00:00Z", 9))
+            .await
+            .unwrap();
+        let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+        assert_eq!((row.version, row.content.as_str()), (2, PEER_TEXT));
+        {
+            let st = apply.sync_state.lock().await;
+            let n = st.get_node_state(PEER).unwrap();
+            assert_eq!(n.last_synced_cloud_version, 1, "the sweep mark stays below");
+            assert_eq!(
+                n.confirmed_local_version, 2,
+                "the landed version is recorded"
+            );
+        }
+
+        // Both with the live state and after a restart.
+        let saved = wipe_and_read(&apply, &apply.sync_state.clone(), &dir).await;
+        assert!(saved.is_empty(), "{saved:?}");
+
+        let (apply2, dir2) = daemon_apply(0).await;
+        bind_now(&apply2).await;
+        seed_local(&apply2.ns, PEER, "my older text", 1).await;
+        apply2.sync_state.lock().await.mark_synced(PEER, 1);
+        apply2
+            .apply(upsert(PEER, 1, PEER_TEXT, "2099-01-01T00:00:00Z", 9))
+            .await
+            .unwrap();
+        let state = restarted_state(&dir2);
+        let saved = wipe_and_read(&apply2, &state, &dir2).await;
+        assert!(saved.is_empty(), "after a restart: {saved:?}");
+    }
+
+    /// The positive cases, after a restart: a note this person wrote offline (never
+    /// acknowledged) IS journaled, and so is an edit made after a pull landed.
+    #[tokio::test]
+    async fn an_offline_note_and_an_edit_after_a_pull_are_journaled_after_a_restart() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        apply
+            .apply(upsert(PEER, 1, PEER_TEXT, "2026-06-16T10:05:00Z", 9))
+            .await
+            .unwrap();
+        // Edited here after the pull landed.
+        let v = apply.ns.get_node(PEER).await.unwrap().unwrap().version;
+        apply
+            .ns
+            .update_node(
+                PEER,
+                v,
+                nodespace_core::NodeUpdate {
+                    content: Some("typed here after the pull".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // Written offline, never sent.
+        const MINE: &str = "00000000-0000-4000-8000-000000c00002";
+        seed_local(
+            &apply.ns,
+            MINE,
+            "written offline, the cloud never got it",
+            1,
+        )
+        .await;
+
+        let state = restarted_state(&dir);
+        let mut saved = wipe_and_read(&apply, &state, &dir).await;
+        saved.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+
+        assert_eq!(saved.len(), 2, "{saved:?}");
+        assert_eq!(saved[0].node_id, PEER);
+        assert_eq!(saved[0].content, "typed here after the pull");
+        assert_eq!(saved[1].node_id, MINE);
+        assert_eq!(saved[1].content, "written offline, the cloud never got it");
+        let raw = std::fs::read_to_string(dir.path().join("journal.jsonl")).unwrap();
+        assert!(!raw.contains(PEER_TEXT), "the cloud's text leaked: {raw}");
     }
 
     /// A pull-apply reports the version the LOCAL row landed at, and marks the sweep

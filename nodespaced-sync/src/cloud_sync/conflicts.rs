@@ -14,7 +14,7 @@ use nodespace_sync::pull::replay::replay_nodes_by_ids;
 use nodespace_sync::pull::supabase::{synced_mark_version, RemoteApply};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::apply::{
     apply_node_upsert_forced, collect_subtree, has_user_data, reconcile_mentions, UpsertApplied,
@@ -176,10 +176,15 @@ impl LocalResolver for DaemonLocalResolver {
             if let UpsertApplied::Written(landed) = outcome {
                 // The local row now holds exactly the cloud content: record the sync
                 // point in LOCAL version space, as the pull apply does.
-                self.sync_state.lock().await.mark_synced(
+                let mut st = self.sync_state.lock().await;
+                st.mark_synced_landed(
                     &core.id,
                     synced_mark_version(landed.max(0) as u64, core.version.max(0) as u64),
+                    landed.max(0) as u64,
                 );
+                if let Err(e) = st.flush_node_marks() {
+                    warn!(node_id, error = %e, "conflict resolved: could not persist the sync mark");
+                }
                 info!(
                     node_id,
                     "conflict resolved: the cloud version replaced the local node"

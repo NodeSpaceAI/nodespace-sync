@@ -352,6 +352,19 @@ pub async fn run_reconnect_replay(
                 // marks below are recorded.
                 let apply_gate = sync_state.lock().await.apply_gate();
                 let apply_step = apply_gate.lock().await;
+                // Write-ahead, durable before the page is written: these rows are
+                // about to come from the cloud (see `note_incoming`).
+                let page_ids: Vec<String> = page
+                    .iter()
+                    .filter_map(|c| c.synced_node().map(|(id, _)| id))
+                    .collect();
+                if !page_ids.is_empty() {
+                    let mut st = sync_state.lock().await;
+                    st.note_incoming(&page_ids);
+                    if let Err(e) = st.flush_node_marks() {
+                        warn!(error = %e, "reconnect: could not persist the incoming-row flags");
+                    }
+                }
                 let page_batch = ns.begin_batch_emit();
                 let outcome =
                     apply_node_upserts_batched(ns, &pending_edges, &order_cache, page).await;
@@ -387,8 +400,21 @@ pub async fn run_reconnect_replay(
                             // Marking the raw cloud number there would put the node
                             // permanently beyond the sweep's reach.
                             let local_v = node.version.max(0) as u64;
-                            st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
+                            st.mark_synced_landed(
+                                &id,
+                                synced_mark_version(local_v, cloud_v),
+                                local_v,
+                            );
                         }
+                    }
+                }
+                // Settled: drop the write-ahead flags (rows the gate declined keep
+                // their own text) and put the marks on disk now.
+                if !page_ids.is_empty() {
+                    let mut st = sync_state.lock().await;
+                    st.settle_incoming(&page_ids);
+                    if let Err(e) = st.flush_node_marks() {
+                        warn!(error = %e, "reconnect: could not persist the page's sync marks");
                     }
                 }
                 drop(apply_step);

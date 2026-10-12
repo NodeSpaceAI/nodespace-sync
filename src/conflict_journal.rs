@@ -612,6 +612,35 @@ impl ConflictJournal {
         Ok(true)
     }
 
+    /// Open the current file for appending. A crash can leave a torn last line with no
+    /// newline; a record appended to it would fuse with the torn text and neither would
+    /// parse, so the torn line is ended first (it stays unreadable on its own, as
+    /// before, and the new record is a line of its own).
+    fn open_for_append(&self) -> std::io::Result<std::fs::File> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut tail = [0u8; 1];
+        let torn = match std::fs::File::open(&self.path) {
+            Ok(mut f) => {
+                let len = f.metadata()?.len();
+                len > 0 && {
+                    f.seek(SeekFrom::Start(len - 1))?;
+                    f.read_exact(&mut tail)?;
+                    tail[0] != b'\n'
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        if torn {
+            file.write_all(b"\n")?;
+        }
+        Ok(file)
+    }
+
     /// Rotate if due, then append `line` whole and make it durable. The caller holds
     /// `self.io`.
     fn write_line_locked(&self, line: &str) -> std::io::Result<()> {
@@ -643,10 +672,7 @@ impl ConflictJournal {
             // below then moves them into `.1` together with it. Only after that is
             // the old `.1` replaced, so a failed write here leaves it intact.
             if !carried.is_empty() {
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)?;
+                let mut f = self.open_for_append()?;
                 for l in &carried {
                     f.write_all(format!("{l}\n").as_bytes())?;
                 }
@@ -667,10 +693,7 @@ impl ConflictJournal {
             sync_dir(self.path.parent())?;
         }
         let created = !self.path.exists();
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut file = self.open_for_append()?;
         // One write per record so a crash cannot leave half a line followed by a
         // good one.
         file.write_all(format!("{line}\n").as_bytes())?;
@@ -1312,6 +1335,38 @@ mod tests {
         // The ordinary edits rotated out as before.
         assert!(j.dropped_on_rotation() >= 1);
         assert_eq!(j.read_all().len(), 2);
+    }
+
+    /// A crash leaves a torn last line with no newline. Rotation then carries the
+    /// protected note onto the end of that file: it must start a line of its own
+    /// instead of fusing with the torn text (which would lose the only copy). A plain
+    /// record appended after a torn tail is a line of its own too.
+    #[test]
+    fn a_carried_note_does_not_fuse_with_a_torn_tail() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&unsynced("keep", "only copy"))
+            .unwrap();
+        j.record(&edit("a", ConflictCause::Occ)).unwrap(); // "keep" now sits in `.1`
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("j.jsonl"))
+            .unwrap();
+        write!(f, "{{\"kind\":\"superseded_edit\",\"node_id\":").unwrap(); // torn, no newline
+        drop(f);
+
+        // Rotates: carries "keep" onto the torn file, then moves it to `.1`.
+        j.record(&edit("b", ConflictCause::Occ)).unwrap();
+        j.record(&edit("c", ConflictCause::Occ)).unwrap(); // and again, to prove it lasts
+
+        let notes = j.read_unsynced_notes();
+        assert_eq!(
+            notes.iter().map(|n| n.node_id.as_str()).collect::<Vec<_>>(),
+            vec!["keep"],
+            "the only copy survived the rotation after a torn tail"
+        );
+        assert_eq!(notes[0].content, "only copy");
     }
 
     #[test]

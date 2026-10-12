@@ -340,10 +340,14 @@ async fn record_pushed(
         return;
     }
     if let Some(state) = state {
-        state
-            .lock()
-            .await
-            .mark_synced(node_id, cloud_version as u64);
+        let mut st = state.lock().await;
+        st.mark_synced(node_id, cloud_version as u64);
+        // The acknowledgement reaches the disk now (a small WAL commit, no fsync, no
+        // state-file rewrite): a crash right after must not leave a pushed note
+        // looking never-synced to the removal journal.
+        if let Err(e) = st.flush_node_marks() {
+            tracing::warn!(node_id, error = %e, "push: could not persist the sync mark");
+        }
     }
 }
 
@@ -3329,6 +3333,26 @@ mod tests {
         // Negative version and a None handle are both no-ops (no panic).
         record_pushed(&opt, "n1", -1).await;
         record_pushed(&None, "n1", 9).await;
+    }
+
+    /// An acknowledged push reaches the disk at once, not at some later state save:
+    /// a daemon that dies right after the acknowledgement must still know the cloud
+    /// holds the note (the removal journal reads this mark at the next start).
+    #[tokio::test]
+    async fn record_pushed_survives_a_restart_without_a_state_save() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let state = Arc::new(Mutex::new(SyncStateManager::load(path.clone()).unwrap()));
+        record_pushed(&Some(state.clone()), "n1", 5).await;
+        // No save(): the process "dies" here.
+        drop(state);
+
+        let reloaded = SyncStateManager::load(path).unwrap();
+        let n = reloaded.get_node_state("n1").expect("the ack was lost");
+        assert_eq!(n.last_synced_cloud_version, 5);
+        assert_eq!(n.confirmed_local_version, 5);
     }
 
     // ── Pending-delete outbox ────────────────────────────────────────────────
