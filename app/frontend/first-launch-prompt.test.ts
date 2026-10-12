@@ -65,6 +65,27 @@ describe('the first-launch prompt', () => {
     expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
   });
 
+  it('answered once, it stays closed for this launch even when the device cannot store that', async () => {
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new Error('storage unavailable');
+    });
+    try {
+      mockInvoke.mockResolvedValue(signedOut);
+      render(FirstLaunchPrompt);
+      await fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
+      await waitFor(() => expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull());
+      // Nothing was stored: only the prompt's own memory keeps it closed.
+      expect(setItem).toHaveBeenCalled();
+      expect(localStorage.getItem(FIRST_LAUNCH_SEEN_KEY)).toBeNull();
+
+      emit(signedOut);
+      await settle();
+      expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
   it('is not shown to a signed-in person', async () => {
     mockInvoke.mockResolvedValue(signedIn);
     render(FirstLaunchPrompt);
@@ -170,6 +191,21 @@ describe('the first-launch prompt next to another modal (core\'s first-launch wi
     other.remove();
     observer.deliver();
     expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+  });
+
+  it('a prompt that stepped aside is withdrawn when the person is no longer signed out meanwhile', async () => {
+    mockInvoke.mockResolvedValue(signedOut);
+    render(FirstLaunchPrompt);
+    expect(await screen.findByText(SIGN_IN_EXPLANATION)).toBeTruthy();
+    const other = wizard();
+    observer.deliver();
+    await waitFor(() => expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull());
+
+    emit(signedIn);
+    other.remove();
+    observer.deliver();
+    await settle();
+    expect(screen.queryByText(SIGN_IN_EXPLANATION)).toBeNull();
   });
 
   it('a prompt still waiting is withdrawn when the person is no longer signed out', async () => {

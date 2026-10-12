@@ -98,6 +98,12 @@ describe('a Sync chrome dialog takes a turn', () => {
     hidden.hidden = true;
     const undisplayed = foreignModal();
     undisplayed.style.display = 'none';
+    const invisible = foreignModal();
+    invisible.style.visibility = 'hidden';
+    const insideHidden = document.createElement('div');
+    insideHidden.style.display = 'none';
+    insideHidden.appendChild(foreignModal());
+    document.body.appendChild(insideHidden);
     expect(otherModal()).toBeNull();
     const a = join();
     a.turn.want(true);

@@ -37,22 +37,20 @@
     }
   }
 
-  /** It has been on screen this launch; from then on only the person closes it. */
-  let shownOnce = false;
+  /** The person answered it this launch (also when the device cannot store that). */
+  let answered = false;
   let starting = $state(false);
 
   function consider(status: SyncStatus | null) {
-    if (shownOnce || seen()) return;
-    // A prompt still waiting for its turn follows the status: it is wanted only while signed out.
+    // On screen, only the person closes it. Not on screen (waiting for its turn, or stepped aside
+    // for another modal), it follows the status: it is wanted only while signed out.
+    if (answered || seen() || open) return;
     turn?.want(viewOfStatus(status).kind === 'signed-out');
   }
 
   onMount(() => {
     if (seen()) return;
-    turn = takeModalTurn((shown) => {
-      if (shown) shownOnce = true;
-      open = shown;
-    });
+    turn = takeModalTurn((shown) => (open = shown));
     let unlisten: (() => void) | undefined;
     let gone = false;
     (async () => {
@@ -75,6 +73,7 @@
   });
 
   function dismiss() {
+    answered = true;
     remember();
     turn?.want(false);
   }

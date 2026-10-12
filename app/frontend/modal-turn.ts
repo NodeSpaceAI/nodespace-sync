@@ -12,10 +12,12 @@
  * So a Sync chrome dialog takes a turn:
  * - it is shown only while no other modal dialog is on screen. "Another modal" is any element with
  *   `aria-modal="true"` that is not inside a Sync chrome dialog (core's wizard and its own dialogs
- *   all carry it), present in the document, without the `hidden` attribute and not `display: none`;
+ *   all carry it) and that is rendered: neither it nor an ancestor is `hidden` or `display: none`,
+ *   and it is not `visibility: hidden`;
  * - if another modal appears while it is shown, it steps aside: it closes without recording any
  *   choice, focus goes into that modal, and it comes back once that modal is gone;
- * - only one Sync chrome dialog is shown at a time; the one shown keeps its turn, the next waits.
+ * - only one Sync chrome dialog is shown at a time: while one is shown it keeps its turn and the
+ *   others wait; when several wait (after stepping aside together), the first registered goes first.
  *
  * Core offers extensions no signal for its own modals, so the page is watched with a
  * MutationObserver, and only while some Sync chrome dialog wants to be shown. Each such dialog
@@ -44,11 +46,20 @@ let observer: MutationObserver | null = null;
 /** Another modal dialog on screen, outside every Sync chrome dialog, or null. */
 export function otherModal(): HTMLElement | null {
   for (const element of document.querySelectorAll<HTMLElement>('[aria-modal="true"]')) {
-    if (element.closest(`[${SYNC_MODAL_ATTRIBUTE}]`)) continue;
-    if (element.closest('[hidden]') || getComputedStyle(element).display === 'none') continue;
+    if (element.closest(`[${SYNC_MODAL_ATTRIBUTE}]`) || !rendered(element)) continue;
     return element;
   }
   return null;
+}
+
+/** Whether `element` is rendered: neither it nor an ancestor is hidden or undisplayed, and it is visible. */
+function rendered(element: HTMLElement): boolean {
+  // Visibility is inherited (a child can turn it back on), so the element's own computed value says it.
+  if (getComputedStyle(element).visibility === 'hidden') return false;
+  for (let e: HTMLElement | null = element; e; e = e.parentElement) {
+    if (e.hidden || getComputedStyle(e).display === 'none') return false;
+  }
+  return true;
 }
 
 /** Moves focus into `modal` (its first focusable element, else the modal) unless it is there already. */

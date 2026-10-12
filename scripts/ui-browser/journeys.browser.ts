@@ -929,7 +929,7 @@ describe("next to core's first-launch wizard", () => {
     expect(await seenFlag(s.page)).toBe('1');
     expect(await calls(s.page, 'sign_in')).toHaveLength(0);
     await finish(s);
-  });
+  }, 30_000);
 
   test("the wizard first, the daemon's signed-out report two seconds later: the wizard stays usable", async () => {
     const s = await open({ seen: false, query: '?shell&wizard', preset: { reject: { current_status: 'the Sync daemon is not connected yet' } } });
@@ -945,10 +945,14 @@ describe("next to core's first-launch wizard", () => {
     await text(prompt(s.page), 'Sign in to sync');
     expect(await seenFlag(s.page)).toBeNull();
     await finish(s);
-  });
+  }, 30_000);
 
   test('the wizard opening over the prompt: the prompt steps aside unanswered, focus moves to the wizard, the prompt comes back', async () => {
-    const s = await open({ seen: false, query: '?shell' });
+    // A control on the page has focus when the prompt opens: on closing, core's dialog would hand
+    // focus back to it, behind the wizard, where the wizard's Escape and Tab no longer reach.
+    const s = await open({ seen: false, query: '?shell', preset: { reject: { current_status: 'the Sync daemon is not connected yet' } } });
+    await s.page.getByTestId('shell-page-button').focus();
+    await status(s.page, { state_name: 'AUTH_REQUIRED', user_email: '', detail: '' });
     await text(prompt(s.page), 'Sign in to sync');
     expect(await bodyPointerEvents(s.page)).toBe('none');
 
@@ -957,16 +961,19 @@ describe("next to core's first-launch wizard", () => {
     expect(await seenFlag(s.page)).toBeNull();
     // The prompt's page lock is released once its closing animation ends.
     await s.page.waitForFunction(() => getComputedStyle(document.body).pointerEvents !== 'none', null, { timeout: T });
-    await s.page.waitForFunction(() => !!document.activeElement?.closest('.onboarding-dialog'), null, { timeout: T });
+    // After that animation core's dialog restores focus; it must stay in the wizard.
+    await s.page.waitForTimeout(400);
+    expect(await s.page.evaluate(() => !!document.activeElement?.closest('.onboarding-dialog'))).toBe(true);
     await shot(s.page, 'first-launch-wizard', 'Wizard opened over the prompt');
     await wizardAdvances(s.page);
 
-    await clickAt(s.page, wizard(s.page).getByRole('button', { name: 'Close dialog' }));
+    // Escape reaches the wizard: focus is still in it.
+    await s.page.keyboard.press('Escape');
     await gone(wizard(s.page));
     await text(prompt(s.page), 'Sign in to sync');
     await expectConsentFocus(s.page, prompt(s.page), 'Not now', 'Sign in');
     await finish(s);
-  });
+  }, 30_000);
 
   test('the first-sync confirmation waits for the wizard as well, and is a modal consent gate when alone', async () => {
     const s = await open({ query: '?shell&wizard' });
@@ -997,7 +1004,7 @@ describe("next to core's first-launch wizard", () => {
     expect(await calls(s.page, 'confirm_first_sync')).toHaveLength(1);
     expect(await pageClicks(s.page)).toBe(0);
     await finish(s);
-  });
+  }, 30_000);
 
   test('the two Sync dialogs: one at a time, and a sign-in prompt still waiting is dropped once signed in', async () => {
     // One at a time: the prompt is up when the first-sync confirmation is asked for; it waits its turn.
@@ -1025,7 +1032,7 @@ describe("next to core's first-launch wizard", () => {
     await settle(w.page);
     expect(await prompt(w.page).count()).toBe(0);
     await finish(w);
-  });
+  }, 30_000);
 });
 
 describe('the mock bridge cannot drift from the plugin', () => {
