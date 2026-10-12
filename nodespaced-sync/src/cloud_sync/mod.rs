@@ -166,7 +166,7 @@ impl SyncConfig {
 pub(crate) fn unavailable_status_detail(reason: &str) -> String {
     format!(
         "Sync is unavailable: {reason}. Your databases keep working as local. {}",
-        crate::startup_advice::unconfigured_advice()
+        crate::startup_advice::STATUS_HINT
     )
 }
 

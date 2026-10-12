@@ -1078,7 +1078,7 @@ async fn run(
     }
     let sync_unavailable = sync_config.unavailable_reason();
     if let Some(reason) = &sync_unavailable {
-        warn!(%reason, advice = %startup_advice::unconfigured_advice(), "cloud sync is unavailable; databases keep working as local");
+        warn!(%reason, "cloud sync is unavailable; databases keep working as local");
         startup_advice::report_sync_unavailable(reason);
     }
     // Base directory for this daemon's own local sync-service state (per-database

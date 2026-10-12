@@ -19,8 +19,12 @@ use tracing::error;
 /// Restarts the installed background service with its Sync configuration.
 pub(crate) const RESTART_SERVICE: &str = "launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon";
 
+/// The short hint in the app's Sync status: no command, because the status is shown whatever
+/// started the service.
+pub(crate) const STATUS_HINT: &str = "Quit and open NodeSpace to start its Sync service.";
+
 /// The advice that follows "Sync is unavailable": where the configuration comes from and how to
-/// start the installed service. Shown in the app's Sync status as well as the log and terminal.
+/// start the installed service. Printed on a terminal, where a person who started the daemon by hand is looking.
 pub(crate) fn unconfigured_advice() -> String {
     format!(
         "The Sync settings come only from the installed NodeSpace service, so a daemon started by hand \
@@ -51,12 +55,12 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// The one command that moves a refused database and its SQLite sidecars aside under one name,
+/// The one command that moves a refused database and its SQLite sidecars aside under one name (sidecars first, as the app does; -n never overwrites),
 /// as the app's own reset does (`<name>.incompatible-<stamp>`, `-wal` and `-shm` alongside).
 pub(crate) fn move_aside_command(database: &str, stamp: &str) -> String {
     let db = shell_quote(database);
     let backup = shell_quote(&format!("{database}.incompatible-{stamp}"));
-    format!("for s in '' -wal -shm; do [ -e {db}\"$s\" ] && mv {db}\"$s\" {backup}\"$s\"; done")
+    format!("for s in -wal -shm ''; do [ -e {db}\"$s\" ] && mv -n {db}\"$s\" {backup}\"$s\"; done")
 }
 
 /// What a person who started the daemon by hand reads when it refuses a database another
@@ -172,8 +176,8 @@ mod tests {
         );
         assert_eq!(
             c,
-            "for s in '' -wal -shm; do [ -e '/Users/me/.nodespace/database/nodespace.db'\"$s\" ] && \
-             mv '/Users/me/.nodespace/database/nodespace.db'\"$s\" \
+            "for s in -wal -shm ''; do [ -e '/Users/me/.nodespace/database/nodespace.db'\"$s\" ] && \
+             mv -n '/Users/me/.nodespace/database/nodespace.db'\"$s\" \
              '/Users/me/.nodespace/database/nodespace.db.incompatible-20261012-101500'\"$s\"; done"
         );
     }
