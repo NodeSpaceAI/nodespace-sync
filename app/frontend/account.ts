@@ -97,6 +97,13 @@ export const SIGN_IN_EXPLANATION =
 /** Where the first-launch prompt records that it was shown: a per-device convenience, the prompt works without it. */
 export const FIRST_LAUNCH_SEEN_KEY = 'nodespace-sync:first-launch-prompt-seen';
 
+/** The card when the Sync service does not answer: what it means, before the Sign in and Try again buttons. */
+export const SYNC_UNAVAILABLE_TEXT = 'The Sync service is not running, or is still starting. Your local database works as usual.';
+/** Sign in pressed while the service still does not answer. */
+export const SIGN_IN_NEEDS_SERVICE = 'Sign-in can start once the Sync service answers. Try again in a moment.';
+/** A status read that got no status back within its bound. */
+export const SYNC_NO_ANSWER = 'The Sync service did not answer.';
+
 export const SIGN_IN_FAILED_FALLBACK = 'The sign-in did not finish.';
 export const SIGN_IN_TIMED_OUT = 'The browser sign-in took too long. Nothing was changed.';
 
@@ -191,6 +198,20 @@ export function onStatusRead(state: AccountState, status: SyncStatus | null): Ac
   // An event that arrived while the read was in flight is newer than the read.
   if (state.loaded) return state;
   return { ...state, loaded: true, status, unreachable: null };
+}
+
+/**
+ * A read the person asked for from the unavailable view (Try again), with the status the card held
+ * when the read began: it replaces what the card shows unless an event arrived meanwhile (newer).
+ */
+export function onStatusRechecked(state: AccountState, status: SyncStatus, before: SyncStatus | null): AccountState {
+  if (state.status !== before) return state;
+  return { ...state, loaded: true, status, unreachable: null };
+}
+
+/** Whether a view's main action starts a browser sign-in (Sign in, Sign in again, Try again after a failure). */
+export function offersSignIn(view: AccountView): boolean {
+  return ['signed-out', 'sign-in-again', 'sign-in-failed', 'bind-failed'].includes(view.kind);
 }
 
 export function onStatusFailed(state: AccountState, reason: string): AccountState {

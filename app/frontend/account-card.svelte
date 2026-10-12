@@ -14,7 +14,10 @@
   import {
     HEALTH_LABELS,
     SIGN_IN_EXPLANATION,
+    SIGN_IN_NEEDS_SERVICE,
     SIGN_IN_TIMED_OUT,
+    SYNC_NO_ANSWER,
+    SYNC_UNAVAILABLE_TEXT,
     SIGN_IN_WAIT_MS,
     WORKSPACE_STATUS_LABELS,
     boundWorkspace,
@@ -24,6 +27,8 @@
     onStatusEvent,
     onStatusFailed,
     onStatusRead,
+    onStatusRechecked,
+    offersSignIn,
     otherWorkspaces,
     roleLabel,
     viewOf,
@@ -133,6 +138,48 @@
     }
   }
 
+  // The unavailable view's actions. The card also recovers by itself: the plugin forwards the
+  // daemon's status as soon as core connects it, and again when a lost daemon comes back.
+  let checking = $state(false);
+  // Shown in the unavailable view only, and cleared when the card leaves it.
+  let serviceNote = $state('');
+  $effect(() => {
+    if (view.kind !== 'unavailable') serviceNote = '';
+  });
+
+  /** Reads the status again; whether the Sync service answered (a read with no status is no answer). */
+  async function checkAgain(): Promise<boolean> {
+    checking = true;
+    serviceNote = '';
+    const before = account.status;
+    try {
+      const read = await currentStatus();
+      // An event that arrived during the read is the service answering, whatever the read says.
+      if (account.status !== before) return true;
+      if (read === null) {
+        account = onStatusFailed(account, SYNC_NO_ANSWER);
+        return false;
+      }
+      account = onStatusRechecked(account, read, before);
+      return true;
+    } catch (error) {
+      if (account.status !== before) return true;
+      account = onStatusFailed(account, failureText(error));
+      return false;
+    } finally {
+      checking = false;
+    }
+  }
+
+  /** Sign in from the unavailable view: only once the service answers, and only if the card then offers it. */
+  async function signInWhenAnswering() {
+    if (!(await checkAgain())) {
+      serviceNote = SIGN_IN_NEEDS_SERVICE;
+      return;
+    }
+    if (offersSignIn(viewOf(account))) await startSignIn();
+  }
+
   async function switchTo(databaseId: string) {
     await run(async () => {
       try {
@@ -202,10 +249,17 @@
       <p class="text-muted-foreground m-0 text-sm" role="status" data-testid="account-loading">Checking Sync…</p>
     {:else if view.kind === 'unavailable'}
       <p class="text-foreground m-0 text-sm leading-relaxed" data-testid="account-unavailable">
-        Sync is not responding. Your local database works as usual.
+        {SYNC_UNAVAILABLE_TEXT}
       </p>
       {#if view.detail}
         <p class="text-muted-foreground m-0 mt-1 text-xs" data-testid="account-unavailable-detail">{view.detail}</p>
+      {/if}
+      <div class="mt-3 flex flex-wrap gap-2">
+        <Button size="sm" disabled={checking} onclick={signInWhenAnswering}>Sign in</Button>
+        <Button variant="outline" size="sm" disabled={checking} onclick={checkAgain}>Try again</Button>
+      </div>
+      {#if serviceNote}
+        <p class="text-destructive m-0 mt-2 text-sm" role="alert" data-testid="account-service-note">{serviceNote}</p>
       {/if}
     {:else if view.kind === 'signed-out'}
       <p class="text-foreground m-0 mb-1 text-sm font-medium" data-testid="account-signed-out">

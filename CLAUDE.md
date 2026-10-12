@@ -233,7 +233,12 @@ in short:
   daemon reports, Confirm calls `confirm_first_sync`, Not now keeps the database bound and shares nothing, and
   the account card's "Review and confirm" reopens it) and `state-notices.svelte` (`app-shell-overlay`; the
   removed notice with "Sign out and unbind", the suspended notice, and the conflict toast, which merges a burst
-  into one toast). They are driven by the daemon's status and conflict streams, never polled.
+  into one toast). They are driven by the daemon's status and conflict streams, never polled. Core connects the
+  plugin to the daemon only after its daemon start attempt, seconds after the webview is up on a first launch:
+  until then every plugin command that needs the daemon fails with "the Sync daemon is not connected yet" (the
+  uninstall still runs and reports that it could not sign out), except the two subscriptions, which the plugin keeps
+  and starts at `connect` (the status forwarder's first event is the daemon's current state), so the UI mounted
+  earlier recovers by itself. The account card's unavailable view offers Sign in and Try again.
   `app/frontend/account.ts` and `app/frontend/workspace-state.ts` hold the logic (daemon status to view)
   without Svelte or Tauri. The two `app-shell-modal` dialogs take turns with every other modal on screen
   (`app/frontend/modal-turn.ts`): core's dialog locks the page while open, and core's own first-launch wizard

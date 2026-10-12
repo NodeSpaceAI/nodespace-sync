@@ -12,6 +12,8 @@ import {
   onStatusEvent,
   onStatusFailed,
   onStatusRead,
+  onStatusRechecked,
+  offersSignIn,
   otherWorkspaces,
   roleLabel,
   viewOf,
@@ -181,6 +183,30 @@ describe('the attempt bookkeeping', () => {
       kind: 'unavailable',
       detail: 'the Sync daemon is not connected yet'
     });
+  });
+
+  it('Try again replaces what the card shows with the answer, unless an event arrived during the read', () => {
+    const failed = onStatusFailed(initialAccountState, 'the Sync daemon is not connected yet');
+    expect(viewOf(onStatusRechecked(failed, status('AUTH_REQUIRED'), failed.status))).toEqual({ kind: 'signed-out' });
+    // An event that arrived during the read stands: the recheck does not overwrite it with its older read.
+    const evented = onStatusEvent(failed, status('CONNECTED', { user_email: 'me@example.com' }));
+    expect(onStatusRechecked(evented, status('AUTH_REQUIRED'), failed.status)).toBe(evented);
+    // Unavailable because of a DISCONNECTED report (no read failure): the answer still replaces it.
+    const lost = onStatusEvent(read(status('AUTH_REQUIRED')), status('DISCONNECTED', { detail: 'status stream ended' }));
+    expect(viewOf(lost).kind).toBe('unavailable');
+    expect(viewOf(onStatusRechecked(lost, status('AUTH_REQUIRED'), lost.status))).toEqual({ kind: 'signed-out' });
+    // A later status event recovers the card by itself as well.
+    expect(viewOf(onStatusEvent(failed, status('AUTH_REQUIRED')))).toEqual({ kind: 'signed-out' });
+  });
+
+  it('the views whose action starts a browser sign-in', () => {
+    expect(offersSignIn({ kind: 'signed-out' })).toBe(true);
+    expect(offersSignIn({ kind: 'sign-in-again' })).toBe(true);
+    expect(offersSignIn({ kind: 'sign-in-failed', message: 'x' })).toBe(true);
+    expect(offersSignIn({ kind: 'bind-failed', outcome: 'tenant_mismatch', message: 'x' } as never)).toBe(true);
+    expect(offersSignIn({ kind: 'signed-in', email: 'a@b', health: 'connected', detail: '' })).toBe(false);
+    expect(offersSignIn({ kind: 'signing-in' })).toBe(false);
+    expect(offersSignIn({ kind: 'unavailable', detail: '' })).toBe(false);
   });
 
   it('a started attempt shows the progress over the idle states the daemon keeps reporting', () => {
