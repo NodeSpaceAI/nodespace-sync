@@ -20,6 +20,8 @@
     confirmTurnOn,
     describeChatSync,
     initialChatSyncState,
+    initialChatSyncWatch,
+    nextChatSyncWatch,
     onChatSyncRead,
     parseChatSync,
     requestTurnOn,
@@ -48,20 +50,20 @@
   // The setting is readable only with a workspace session, and this section is mounted before
   // sign-in finishes (the account card sits in the same pane): read again whenever the daemon
   // reports a different person or a different signed-in-ness, so it appears on sign-in and goes
-  // on sign-out (not on every flap between SYNCING and CONNECTED).
+  // on sign-out, and whenever the status moves into SYNCING or CONNECTED (a first-sync
+  // confirmation ends that way for the same person, and the read fails until it has). Not on
+  // every flap between SYNCING and CONNECTED.
   onMount(() => {
     void read();
     let unlisten: (() => void) | undefined;
     let gone = false;
-    let last = '';
+    let watch = initialChatSyncWatch;
     (async () => {
       try {
         const stop = await onStatus((status) => {
-          const signedIn = !['AUTH_REQUIRED', 'AUTHENTICATING', 'DISCONNECTED'].includes(status.state_name);
-          const now = `${signedIn}|${status.user_email}`;
-          if (now === last) return;
-          last = now;
-          void read();
+          const next = nextChatSyncWatch(watch, status);
+          watch = next.watch;
+          if (next.read) void read();
         });
         if (gone) stop();
         else unlisten = stop;
