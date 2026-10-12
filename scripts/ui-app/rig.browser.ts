@@ -3,12 +3,18 @@
 // with that rig's env.sh sourced) and a debug daemon (UI_APP_DAEMON, a `nodespaced` from
 // `cargo build -p nodespaced-sync`).
 //
-// What is real here: core's built frontend with the Sync extension, the Sync plugin's commands
-// answered by the daemon through the web harness bridge (scripts/web-harness/bridge.ts, the same
-// gRPC calls the plugin makes), the daemon itself, the cloud Worker's sign-in pages, PostgREST and
-// Postgres with the cloud's schema. Stand-ins: the identity provider and Realtime (the rig's fake
-// Supabase), and core's own Tauri commands (core-commands.ts). The person's browser is this test's
-// Chromium: the sign-in link the daemon asks to open is opened in a second tab.
+// What is real here: core's built frontend with the Sync extension, the daemon itself, the cloud
+// Worker's sign-in pages, PostgREST and Postgres with the cloud's schema. Stand-ins: the Sync
+// plugin is the web harness bridge (scripts/web-harness/bridge.ts), a TypeScript re-implementation
+// that makes the same gRPC calls but is linked to the daemon from the start, so the plugin's
+// behaviour before core connects it is not covered here (test:ui-app and the plugin's Rust tests
+// cover it); the identity provider and Realtime (the rig's fake Supabase); core's own Tauri commands
+// (core-commands.ts). The person's browser is this test's Chromium: the sign-in link the daemon asks
+// to open is opened in a second tab. The bridge serves the page with a strict CSP that blocks the
+// inline script SvelteKit's build starts with, so the browser context bypasses CSP.
+//
+// The journeys run in order (the first signs O in and adds M; the second needs both) and a later
+// journey stops at once when an earlier one did not finish.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
@@ -19,7 +25,7 @@ import { startBridge, type Bridge } from '../web-harness/bridge';
 import { connectDaemon } from '../web-harness/daemon';
 import { buildCoreApp, buildShim } from './app';
 import type { CorePreset } from './core-commands';
-import { FIRST_SYNC_TITLE } from '../../app/frontend/workspace-state';
+import { CONFLICT_TEXT, FIRST_SYNC_TITLE, REMOVED_NOTE, SUSPENDED_NOTE } from '../../app/frontend/workspace-state';
 
 const need = (k: string) => {
   const v = process.env[k];
@@ -111,17 +117,42 @@ async function openApp(core: CorePreset = {}, on: Bridge = bridge) {
   const page = await context.newPage();
   const problems: string[] = [];
   page.on('pageerror', (e: Error) => problems.push(`pageerror: ${e.message}`));
+  // The bridge answers a command the daemon refuses with HTTP 422 (the refusal is the body); Chromium logs
+  // that response as a console error. In the app a refusal is a rejected invoke, not an error, so those
+  // are kept apart (`refused`) and every other console error fails the journey.
+  const refused: string[] = [];
+  page.on('response', (r: any) => {
+    if (r.status() === 422 && new URL(r.url()).pathname.startsWith('/invoke/')) refused.push(new URL(r.url()).pathname.slice(8));
+  });
+  page.on('console', (m: any) => {
+    if (m.type() !== 'error') return;
+    if (/Failed to load resource: the server responded with a status of 422/.test(m.text())) return;
+    problems.push(`console.error: ${m.text()}`);
+  });
   await page.addInitScript((preset: CorePreset) => ((window as any).__uiAppPreset = preset), core);
   await page.addInitScript(shim);
   // The query selects the HTTP bridge; the fragment carries the bridge's token (never sent to a server).
   await page.goto(`${bridge.url.replace(/\/$/, '')}/?bridge=http#token=${bridge.token}`);
   await visible(page.locator('.navigation-sidebar').first(), 30_000);
-  return { page, context, problems };
+  /** No page error, no console error, and no core command the stand-in does not model; then close. */
+  const finish = async () => {
+    if (refused.length) console.log(`  commands the daemon refused (shown in the UI as refusals): ${[...new Set(refused)].join(', ')}`);
+    expect(await page.evaluate(() => (window as any).__uiApp.unanswered())).toEqual([]);
+    expect(problems).toEqual([]);
+    await context.close();
+  };
+  return { page, context, problems, finish };
 }
+
+/** Set by each journey when it finished; a journey that needs an earlier one stops at once without it. */
+const finished = new Set<string>();
+const needs = (journey: string) => {
+  if (!finished.has(journey)) throw new Error(`the earlier journey "${journey}" did not finish; this one depends on it`);
+};
 
 describe('against the rig: a fresh install signs in for real', () => {
   test('wizard first, the prompt after it, Sign in through the Worker and the identity provider, the first-sync confirmation, then email, workspace, role and People', async () => {
-    const { page, context, problems } = await openApp();
+    const { page, context, finish } = await openApp({ identity: 'filled' });
     const wizard = page.locator('.onboarding-dialog');
     await text(wizard.locator('h2'), 'Add NodeSpace to your terminal?');
     // The real daemon reports signed out at once; the prompt waits for the wizard.
@@ -148,8 +179,7 @@ describe('against the rig: a fresh install signs in for real', () => {
     const tab = await context.newPage();
     await tab.goto(url);
     await shot(tab, 'Worker sign-in page');
-    const provider = tab.getByRole('button', { name: /Google/i });
-    if (await provider.count()) await provider.first().click();
+    await tab.getByRole('button', { name: 'Continue with Google', exact: true }).click();
     await tab.waitForURL(/127\.0\.0\.1:\d+\/cb/, { timeout: 30_000 });
     await shot(tab, 'Back at the app: the loopback page');
     await tab.close();
@@ -182,11 +212,12 @@ describe('against the rig: a fresh install signs in for real', () => {
     // Labs: the same card in core's collaboration slot.
     await settings(page, 'Labs');
     await text(page.getByTestId('account-email'), O.email);
-    expect(problems).toEqual([]);
-    await context.close();
+    await finish();
+    finished.add('signed in');
   }, 240_000);
 
   test('two people: M signs in on a second device, a conflict reaches O as a toast, O removes M and M sees the removed notice', async () => {
+    needs('signed in');
     const MEMBER = { id: '00000000-0000-4000-8000-0000000000e2', email: M };
     const dM = new lib.Daemon('uim', join(import.meta.dir, '../..'), DAEMON_BIN);
     await dM.start();
@@ -194,7 +225,7 @@ describe('against the rig: a fresh install signs in for real', () => {
     try {
       // M signs in through the app on the second device (M was added by O in the first journey).
       // A device whose onboarding is done: the sign-in prompt opens at once.
-      const m = await openApp({ onboardingCompleted: true }, bM);
+      const m = await openApp({ onboardingCompleted: true, identity: 'filled' }, bM);
       await fetch(`${SUPA_URL}/__e2e/user`, { method: 'POST', body: JSON.stringify(MEMBER) });
       const mPrompt = m.page.getByTestId('first-launch-prompt');
       await text(mPrompt, 'Sign in to sync', 30_000);
@@ -203,8 +234,7 @@ describe('against the rig: a fresh install signs in for real', () => {
       await visible(link);
       const tab = await m.context.newPage();
       await tab.goto(await link.getAttribute('href'));
-      const provider = tab.getByRole('button', { name: /Google/i });
-      if (await provider.count()) await provider.first().click();
+      await tab.getByRole('button', { name: 'Continue with Google', exact: true }).click();
       await tab.waitForURL(/127\.0\.0\.1:\d+\/cb/, { timeout: 30_000 });
       await tab.close();
       const mDialog = m.page.getByTestId('first-sync-dialog');
@@ -216,7 +246,7 @@ describe('against the rig: a fresh install signs in for real', () => {
       await shot(m.page, 'M signed in on a second device: member');
 
       // A conflict O loses: O's push is held, M's newer edit lands first (version OCC).
-      const o = await openApp({ onboardingCompleted: true });
+      const o = await openApp({ onboardingCompleted: true, identity: 'filled' });
       await settings(o.page, 'Sync');
       await text(o.page.getByTestId('account-email'), O.email, 30_000);
       const created = await daemon.client.call('node', 'CreateNode', { nodeType: 'text', content: 'shared note (ui-app)' });
@@ -229,7 +259,7 @@ describe('against the rig: a fresh install signs in for real', () => {
         await daemon.client.call('node', 'UpdateNode', { nodeId: id, content: "O's older edit" });
         await lib.sleep(1500);
         await dM.client.call('node', 'UpdateNode', { nodeId: id, content: "M's newer edit" });
-        await text(o.page.getByTestId('conflict-toast'), 'conflict', 120_000);
+        await text(o.page.getByTestId('conflict-toast'), CONFLICT_TEXT, 120_000);
         await shot(o.page, "Conflict toast on O's screen");
       } finally {
         await fetch(`${SUPA_URL}/__e2e/delay`, { method: 'POST', body: JSON.stringify({ dev: 'ui', ms: 0 }) });
@@ -242,9 +272,11 @@ describe('against the rig: a fresh install signs in for real', () => {
       await shot(o.page, 'O removed M in People');
       await dM.client.call('node', 'CreateNode', { nodeType: 'text', content: 'M writes after the removal (ui-app)' }).catch(() => undefined);
       await visible(m.page.locator('[data-testid="workspace-notice"][data-kind="removed"]'), 5 * 60_000);
+      await text(m.page.getByTestId('workspace-notice-note'), REMOVED_NOTE);
+      await text(m.page.getByTestId('account-status'), 'Removed from the workspace');
       await shot(m.page, "Removed notice on M's screen");
-      await o.context.close();
-      await m.context.close();
+      await o.finish();
+      await m.finish();
     } finally {
       await bM.stop();
       await dM.stop();
@@ -252,7 +284,8 @@ describe('against the rig: a fresh install signs in for real', () => {
   }, 10 * 60_000);
 
   test('the operator suspends the workspace: the suspended notice and the card follow the real daemon', async () => {
-    const { page, context } = await openApp({ onboardingCompleted: true });
+    needs('signed in');
+    const { page, finish } = await openApp({ onboardingCompleted: true, identity: 'filled' });
     await settings(page, 'Sync');
     await text(page.getByTestId('account-email'), O.email, 30_000);
     await lib.asRole('nodespace_operator', `select ${SCHEMA}.suspend_tenant()`);
@@ -261,11 +294,13 @@ describe('against the rig: a fresh install signs in for real', () => {
       await daemon.client.call('node', 'CreateNode', { nodeType: 'text', content: 'written while suspended (ui-app)' });
       const notice = page.locator('[data-testid="workspace-notice"][data-kind="suspended"]');
       await visible(notice, 7 * 60_000);
-      await text(page.getByTestId('account-status'), 'uspended');
+      // The message is the daemon's own text; the note is the app's, the same whatever the daemon says.
+      await text(page.getByTestId('workspace-notice-note'), SUSPENDED_NOTE);
+      await text(page.getByTestId('account-status'), 'Suspended');
       await shot(page, 'Suspended workspace: notice and card');
     } finally {
       await lib.asRole('nodespace_operator', `select ${SCHEMA}.reactivate_tenant()`);
     }
-    await context.close();
+    await finish();
   }, 8 * 60_000);
 });

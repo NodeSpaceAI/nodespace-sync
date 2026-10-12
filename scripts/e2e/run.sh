@@ -10,7 +10,8 @@
 # Needs: Postgres 16 (brew postgresql@16), PostgREST (brew install postgrest), bun, node + a cached wrangler (npx wrangler),
 # cargo with worker-build and the wasm32-unknown-unknown target, a cloud-repo worktree at CLOUD_REPO (detached at origin/main).
 # Everything lives under $E2E (default /private/tmp/e2e; keep it short: Unix socket paths are limited to ~104 characters).
-# Ports: six from E2E_PORT_BASE (default 55300); a second rig needs its own E2E, E2E_PORT_BASE and CLOUD_REPO worktree.
+# Ports: six from E2E_PORT_BASE (default 55300); a second rig needs its own E2E_PORT_BASE (its E2E then defaults to
+# /private/tmp/e2e-<base>) and its own CLOUD_REPO worktree. Every command of that rig needs the same variables.
 # The daemon runs with an isolated HOME/NODESPACE_HOME, no model file, a PATH whose `open` only records the sign-in URL
 # (so no browser starts) and the sign-in "browser" is scripted (browser.ts). Known rig limits are listed in README.md.
 set -uo pipefail
@@ -23,7 +24,7 @@ case "${1:-}" in
     [ -d "$E2E/drv/node_modules/@grpc" ] || (cd "$E2E/drv" && bun add @grpc/grpc-js @grpc/proto-loader >/dev/null)
     "$HERE/db-up.sh" || exit 1
     # PostgREST's config with this rig's ports (postgrest.conf is the template).
-    sed -e "s/55300/$PGPORT/" -e "s/55301/$REST_PORT/" "$HERE/postgrest.conf" > "$E2E/postgrest.conf"
+    sed -e "s/127\.0\.0\.1:55300\//127.0.0.1:$PGPORT\//" -e "s/^server-port = 55301\$/server-port = $REST_PORT/" "$HERE/postgrest.conf" > "$E2E/postgrest.conf"
     start_bg postgrest postgrest "$E2E/postgrest.conf"
     start_bg supa env SUPA_PORT=$SUPA_PORT REST_PORT=$REST_PORT PGPORT=$PGPORT JWT_SECRET=$JWT_SECRET bun "$HERE/fake-supabase.ts"
     start_bg worker "$HERE/worker-up.sh"

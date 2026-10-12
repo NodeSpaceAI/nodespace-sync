@@ -1,11 +1,13 @@
 // Core's own Tauri commands, answered as core's app process answers them on a fresh install of the
-// Sync app: no onboarding done yet, one empty database, the daemon healthy. A command not listed here
+// Sync app: no onboarding done yet, a blank local person, one empty database, the daemon reported
+// healthy from the start (the slow-daemon cases are modelled on the Sync plugin's side, `linkLater`). A command not listed here
 // answers null and is recorded (`window.__uiApp.unanswered()`), so a journey can show what core asked
 // for that this stand-in does not model.
 export type CoreCall = { cmd: string; args: unknown };
 export type CoreAnswer = { kind: 'value'; value: unknown } | { kind: 'error'; error: string } | { kind: 'unknown'; value: null };
 
 type Args = Record<string, unknown> | undefined;
+/** A handler throws a string for a command that fails, as Tauri hands a command's error to the frontend. */
 
 /** What a journey can change before the page loads (`window.__uiAppPreset`). */
 export interface CorePreset {
@@ -15,8 +17,12 @@ export interface CorePreset {
   pathAlreadyConfigured?: boolean;
   /** Agents the skill step offers to (none: the wizard goes from PATH to the summary). */
   agents?: string[];
-  /** A blank local person adds the identity step first. */
-  blankIdentity?: boolean;
+  /**
+   * The seeded local person as core reads it: `blank` (a fresh install: the wizard asks "Who are you?"
+   * first, the default), `filled`, or `unavailable` (the read fails because the daemon is not up yet,
+   * as on the first install test, where the wizard opened on the PATH step).
+   */
+  identity?: 'blank' | 'filled' | 'unavailable';
 }
 
 const preset = (): CorePreset => ((globalThis as any).__uiAppPreset ?? {}) as CorePreset;
@@ -44,8 +50,13 @@ const answers: Record<string, (args: Args) => unknown> = {
   }),
   should_prompt_identity_backfill: () => false,
   detect_agents: () => ({ agents: preset().agents ?? [], detectionFailed: false }),
-  get_local_identity: () =>
-    preset().blankIdentity ? { nodeId: 'person-local', firstName: '', lastName: '', email: '', isBlank: true } : null,
+  get_local_identity: () => {
+    const identity = preset().identity ?? 'blank';
+    if (identity === 'unavailable') throw 'the daemon is not running';
+    return identity === 'blank'
+      ? { nodeId: 'person-local', firstName: '', lastName: '', email: '', isBlank: true }
+      : { nodeId: 'person-local', firstName: 'Tess', lastName: 'Tester', email: 'tess@example.test', isBlank: false };
+  },
   get_identity_prefill: () => ({ name: null, email: null }),
   set_local_identity: () => null,
   dismiss_identity_backfill_prompt: () => null,
@@ -87,5 +98,9 @@ const answers: Record<string, (args: Args) => unknown> = {
 export function answerCore(cmd: string, args: Args): CoreAnswer {
   const answer = answers[cmd];
   if (!answer) return { kind: 'unknown', value: null };
-  return { kind: 'value', value: answer(args) };
+  try {
+    return { kind: 'value', value: answer(args) };
+  } catch (error) {
+    return { kind: 'error', error: String(error) };
+  }
 }

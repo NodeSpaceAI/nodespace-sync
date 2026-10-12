@@ -1,17 +1,33 @@
 // Core's real desktop frontend with the Sync extension, in a browser: the same build the Sync app
-// ships (core's `bun run build` at the pinned checkout with NODESPACE_EXTENSIONS, as
+// ships (core's `bun run build` at the pinned checkout with NODESPACE_EXTENSIONS, production mode, as
 // build-sync-app.sh runs it), the Tauri side stood in by tauri-shim.ts. Nothing here starts the app,
 // Tauri or a daemon.
-import { existsSync, statSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { REPO, coreApp, pluginSurface } from '../ui-browser/harness';
 
-/** Builds core's frontend with the Sync extension injected; returns the static site's directory. */
+/** The core revision this repo pins (the first `rev = "..."` of Cargo.toml). */
+function pinnedCoreRev(): string {
+  const rev = readFileSync(join(REPO, 'Cargo.toml'), 'utf8').match(/rev = "([0-9a-f]{40})"/)?.[1];
+  if (!rev) throw new Error('could not read the pinned core revision from Cargo.toml');
+  return rev;
+}
+
+/**
+ * Builds core's frontend with the Sync extension injected, as the release does (production mode:
+ * `bun test` sets NODE_ENV=test, which would give Svelte's development build); returns the static
+ * site's directory. The core checkout must be at the pin, as build-sync-app.sh requires. The build
+ * writes into that checkout (`packages/desktop-app/build`), so two suites must not build in one
+ * checkout at the same time.
+ */
 export async function buildCoreApp(): Promise<string> {
   const app = coreApp();
+  const head = Bun.spawnSync(['git', '-C', join(app, '../..'), 'rev-parse', 'HEAD']).stdout.toString().trim();
+  const pin = pinnedCoreRev();
+  if (head !== pin) throw new Error(`the core checkout is at ${head || '(unknown)'}, not at the pin ${pin}: move it to the pin first`);
   const proc = Bun.spawn(['bun', 'run', 'build'], {
     cwd: app,
-    env: { ...process.env, NODESPACE_EXTENSIONS: join(REPO, 'app/frontend/index.ts') },
+    env: { ...process.env, NODE_ENV: 'production', NODESPACE_EXTENSIONS: join(REPO, 'app/frontend/index.ts') },
     stdout: 'pipe',
     stderr: 'pipe'
   });
@@ -51,6 +67,7 @@ export async function buildShim(): Promise<string> {
 /** Serves a built site on a free port; unknown paths get index.html, as the app's single page does. */
 export function serveSite(dir: string) {
   const server = Bun.serve({
+    hostname: '127.0.0.1',
     port: 0,
     fetch(req) {
       const path = decodeURIComponent(new URL(req.url).pathname);
@@ -59,5 +76,5 @@ export function serveSite(dir: string) {
       return new Response(Bun.file(file));
     }
   });
-  return { url: `http://localhost:${server.port}/`, stop: () => server.stop(true) };
+  return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true) };
 }

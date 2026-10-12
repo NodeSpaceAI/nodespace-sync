@@ -83,18 +83,18 @@ To use the same components against a real daemon from your own browser (SSH-only
 `bun run test:ui-app` builds core's desktop frontend at the pinned checkout with the Sync extension injected,
 exactly as the app ships it (core's `bun run build` with `NODESPACE_EXTENSIONS`), and drives it in headless
 Chromium: core's real shell, sidebar, Settings and Labs pages and first-launch wizard, with the Sync chrome and
-settings sections in their real slots. The Rust side is stood in by `scripts/ui-app/tauri-shim.ts`, injected
-before the page loads:
+settings sections in their real slots (production build, the core checkout at the pin). The Rust side is stood in by
+`scripts/ui-app/tauri-shim.ts`, injected before the page loads:
 
 - Tauri's own IPC mock (`@tauri-apps/api/mocks`, with its event plugin) carries `invoke` and the events;
 - the Sync plugin's commands go to the browser simulation's fake daemon (`scripts/ui-browser/tauri-mock.ts`,
   the same presets and controls, `window.__mock`);
 - core's own commands are answered by `scripts/ui-app/core-commands.ts` as on a fresh install (onboarding not
-  done, the PATH "already configured", one empty database, the daemon healthy). A command it does not model
+  done, a blank local person, the PATH "already configured", one empty database, the daemon healthy). A command it does not model
   answers null and is listed by `window.__uiApp.unanswered()`; every journey fails on one, and on any page error.
 
-The journeys cover a fresh install (the wizard first, the daemon's link and signed-out report seconds later; Next,
-the close button and Escape on the wizard; the sign-in prompt after it; Sign in in Settings, Sync and in Labs), a
+The journeys cover a fresh install (the wizard first, "Who are you?" then the PATH, the daemon's link and
+signed-out report seconds later; Next, Skip, the close button and Escape on the wizard; the sign-in prompt after it; Sign in in Settings, Sync and in Labs), a
 daemon that never answers, the sign-in, the first-sync confirmation, People, the conflict toast and the suspended
 and removed notices. Screenshots go to `$UI_APP_SCREENS` (default `<tmpdir>/nodespace-sync-ui-app/screens`, with an
 `index.md`). It needs what `test:ui-browser` needs.
@@ -105,15 +105,21 @@ sign-in goes through the cloud Worker's pages and the rig's identity provider in
 install signed in for real (to the first-sync confirmation and a connected card with email, workspace and role),
 People against the database, a second device for a member, a conflict that reaches the owner's screen as a toast,
 the member's removed notice, and the operator suspending the workspace. The journeys run in order and provision
-`tenant_uiapp` afresh. Run it with the rig's environment:
+`tenant_uiapp` afresh. Run it with the rig's environment; for a second rig beside one that is already up, export
+its variables first so that every command below talks to the same rig:
 
 ```bash
-scripts/e2e/run.sh up                      # or a second rig: E2E=/private/tmp/e2u E2E_PORT_BASE=55400 CLOUD_REPO=<cloud worktree>
+# export E2E_PORT_BASE=55400 CLOUD_REPO=<a cloud worktree of its own>   # only for a second rig
+scripts/e2e/run.sh up
 cargo build -p nodespaced-sync             # heavy: through your machine slot wrapper
 bash -c '. scripts/e2e/env.sh && UI_APP_DAEMON=$PWD/target/debug/nodespaced bun run test:ui-app:rig'
+scripts/e2e/run.sh down                    # when done
 ```
 
-Screenshots go to `$UI_APP_SCREENS` (default `$E2E/ui-app-screens`).
+Screenshots go to `$UI_APP_SCREENS` (default `$E2E/ui-app-screens`). Both suites build into the core checkout
+(`packages/desktop-app/build`), which must be at the pin: do not run them at the same time on one checkout. In the
+rig suite the Sync plugin is the web harness bridge, linked to the daemon from the start, so the plugin's behaviour
+before core connects it is covered by `test:ui-app` and the plugin's own tests, not here.
 
 ## Dev/test session shortcut
 

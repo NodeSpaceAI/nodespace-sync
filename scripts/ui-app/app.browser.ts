@@ -170,8 +170,25 @@ async function signInOffered(card: Locator) {
 }
 
 describe('a fresh install: core\'s first-launch wizard and the Sync UI', () => {
-  test('the daemon link arrives 3 s after the wizard: the wizard works, the prompt opens after it, Settings and Labs offer Sign in', async () => {
-    const s = await open({ mock: { linkLater: true } });
+  test('a fresh install: the wizard asks who you are, then the PATH; the daemon reports signed out meanwhile; the prompt opens after the wizard', async () => {
+    const s = await open({ core: { identity: 'blank' } });
+    await text(heading(s.page), 'Who are you?');
+    await s.page.waitForTimeout(1000);
+    expect(await prompt(s.page).count()).toBe(0);
+    await shot(s.page, 'fresh-install', 'Wizard asks who you are, prompt waits');
+    await clickAt(s.page, btn(wizard(s.page), 'Skip'));
+    await text(heading(s.page), 'Add NodeSpace to your terminal?');
+    await clickAt(s.page, btn(wizard(s.page), 'Next'));
+    await text(heading(s.page), "You're all set!");
+    expect(await prompt(s.page).count()).toBe(0);
+    await clickAt(s.page, btn(wizard(s.page), 'Open NodeSpace'));
+    await gone(wizard(s.page));
+    await text(prompt(s.page), 'Sign in to sync');
+    await finish(s);
+  }, 60_000);
+
+  test('as on the install test: the identity read fails, the daemon link arrives 3 s after the wizard; the wizard works, the prompt opens after it, Settings and Labs offer Sign in', async () => {
+    const s = await open({ core: { identity: 'unavailable' }, mock: { linkLater: true } });
     await text(heading(s.page), 'Add NodeSpace to your terminal?');
     await text(wizard(s.page), 'Already configured');
     expect(await prompt(s.page).count()).toBe(0);
@@ -207,7 +224,7 @@ describe('a fresh install: core\'s first-launch wizard and the Sync UI', () => {
   }, 60_000);
 
   test('the wizard closed with its X, then Escape on the next launch: the prompt and Sign in are there each time', async () => {
-    const s = await open({ mock: { linkLater: true } });
+    const s = await open({ core: { identity: 'filled' }, mock: { linkLater: true } });
     await text(heading(s.page), 'Add NodeSpace to your terminal?');
     await mock(s.page, 'link');
     await clickAt(s.page, wizard(s.page).getByRole('button', { name: 'Close dialog' }));
@@ -233,14 +250,14 @@ describe('a fresh install: core\'s first-launch wizard and the Sync UI', () => {
     await finish(s);
   }, 60_000);
 
-  test('while the wizard stays open the Sync UI adds no layer over it; Sign in is reachable once it is closed', async () => {
-    const s = await open({});
+  test('while the wizard stays open the Sync UI adds no layer over it; once it is closed the prompt offers Sign in', async () => {
+    const s = await open({ core: { identity: 'filled' } });
     await text(heading(s.page), 'Add NodeSpace to your terminal?');
     await s.page.waitForTimeout(1500);
     // The signed-out report came at once; the prompt waits behind no lock.
     expect(await prompt(s.page).count()).toBe(0);
     expect(await bodyPointerEvents(s.page)).not.toBe('none');
-    for (const name of ['Next']) expect(await hitTest(btn(wizard(s.page), name))).toMatchObject({ hits: true });
+    expect(await hitTest(btn(wizard(s.page), 'Next'))).toMatchObject({ hits: true });
     expect(await hitTest(wizard(s.page).getByRole('button', { name: 'Close dialog' }))).toMatchObject({ hits: true });
     // Core's own wizard is modal: the sidebar behind it is covered by its backdrop, not by Sync.
     const behind = await hitTest(s.page.locator('.navigation-sidebar').getByText('Settings', { exact: true }));
