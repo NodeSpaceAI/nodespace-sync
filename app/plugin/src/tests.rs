@@ -363,16 +363,27 @@ fn open(events: Vec<SyncStatusEvent>) -> Script {
 
 /// A mock app whose plugin is connected to `fake`.
 fn app_connected_to(fake: &Arc<Fake>) -> tauri::AppHandle<MockRuntime> {
+    let handle = app_not_connected();
+    connect_to(&handle, fake);
+    handle
+}
+
+/// A mock app whose plugin core has not connected yet (its daemon start attempt still runs).
+fn app_not_connected() -> tauri::AppHandle<MockRuntime> {
     let app = mock_app();
     let handle = app.handle().clone();
-    let channel = channel_to(fake);
-    crate::connect(&handle, move || {
-        let channel = channel.clone();
-        Box::pin(async move { channel })
-    });
     // The mock app must outlive the test body; leaking one per test is fine.
     std::mem::forget(app);
     handle
+}
+
+/// What core's daemon-ready hook does: hands the plugin its source of the channel to `fake`.
+fn connect_to(handle: &tauri::AppHandle<MockRuntime>, fake: &Arc<Fake>) {
+    let channel = channel_to(fake);
+    crate::connect(handle, move || {
+        let channel = channel.clone();
+        Box::pin(async move { channel })
+    });
 }
 
 /// Collects the payloads of `sync:status` events.
@@ -491,10 +502,6 @@ async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
         Err(not_connected.into())
     );
     assert_eq!(
-        commands::subscribe_status(handle.clone()).await,
-        Err(not_connected.into())
-    );
-    assert_eq!(
         commands::sign_in(handle.clone()).await,
         Err(not_connected.into())
     );
@@ -514,12 +521,82 @@ async fn every_command_fails_cleanly_before_the_daemon_is_connected() {
         commands::confirm_first_sync(handle.clone()).await,
         Err(not_connected.into())
     );
-    assert_eq!(
-        commands::subscribe_conflicts(handle.clone()).await,
-        Err(not_connected.into())
-    );
     // And a rebuild notice before connect is harmless.
     crate::channel_rebuilt(&handle);
+}
+
+// ─── Subscriptions asked before core connects the plugin ──────────────────────────────────
+//
+// Core connects the plugin to the daemon only after its daemon start attempt; on a first launch
+// the webview mounts the Sync UI, which subscribes, seconds before that.
+
+#[tokio::test]
+async fn a_status_subscription_asked_before_the_daemon_is_connected_starts_at_connect() {
+    let fake = Arc::new(Fake::default());
+    fake.script(open(vec![event(State::AuthRequired, "")]));
+    let app = app_not_connected();
+    let mut events = collect_status_events(&app);
+
+    assert_eq!(commands::subscribe_status(app.clone()).await, Ok(()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        events.try_recv().is_err(),
+        "nothing is forwarded before connect"
+    );
+
+    connect_to(&app, &fake);
+
+    // The forwarder's first event is the daemon's current state: the frontend needs no new call.
+    assert_eq!(next_event(&mut events).await["state_name"], "AUTH_REQUIRED");
+    // A later subscribe (a component mounted after connect) starts no second forwarder.
+    commands::subscribe_status(app).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_conflict_subscription_asked_before_the_daemon_is_connected_starts_at_connect() {
+    let fake = Arc::new(Fake::default());
+    fake.conflict_watches
+        .lock()
+        .unwrap()
+        .push_back((vec![conflict("n1", Cause::Occ)], true));
+    let app = app_not_connected();
+    let mut events = collect_conflicts(&app);
+
+    assert_eq!(commands::subscribe_conflicts(app.clone()).await, Ok(()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.conflict_watch_calls.load(Ordering::SeqCst), 0);
+
+    connect_to(&app, &fake);
+
+    assert_eq!(next_event(&mut events).await["node_id"], "n1");
+    assert_eq!(fake.conflict_watch_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn connecting_starts_only_the_forwarders_the_frontend_asked_for() {
+    let fake = Arc::new(Fake::default());
+    fake.script(open(vec![event(State::Connected, "")]));
+    let app = app_not_connected();
+    let mut events = collect_status_events(&app);
+    commands::subscribe_status(app.clone()).await.unwrap();
+
+    connect_to(&app, &fake);
+
+    next_event(&mut events).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.watch_calls.load(Ordering::SeqCst), 1);
+    // No conflict subscription was asked for: no conflict stream is opened.
+    assert_eq!(fake.conflict_watch_calls.load(Ordering::SeqCst), 0);
+
+    // And with nothing asked for, connecting opens nothing at all.
+    let quiet = Arc::new(Fake::default());
+    connect_to(&app_not_connected(), &quiet);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(quiet.watch_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(quiet.conflict_watch_calls.load(Ordering::SeqCst), 0);
 }
 
 // ─── current_status ──────────────────────────────────────────────────────────────────────

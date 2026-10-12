@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import AccountCard from './account-card.svelte';
 import listWorkspacesReply from './fixtures/list-workspaces.json';
-import { BIND_FAILURES, SIGN_IN_EXPLANATION, type SyncStatus, type Workspace } from './account';
+import { BIND_FAILURES, SIGN_IN_EXPLANATION, SIGN_IN_NEEDS_SERVICE, SYNC_UNAVAILABLE_TEXT, type SyncStatus, type Workspace } from './account';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -385,8 +385,58 @@ describe('the Sync account card', () => {
     mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
     render(AccountCard);
 
-    expect((await screen.findByTestId('account-unavailable')).textContent).toContain('local database works');
+    expect((await screen.findByTestId('account-unavailable')).textContent?.trim()).toBe(SYNC_UNAVAILABLE_TEXT);
     expect(screen.getByTestId('account-unavailable-detail').textContent).toContain('not connected');
+    // Never a dead end: Sign in and Try again are offered.
+    expect((screen.getByRole('button', { name: 'Sign in' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: 'Try again' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('unavailable, then the daemon is connected: the card turns into the signed-out card by itself', async () => {
+    mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
+    render(AccountCard);
+    await screen.findByTestId('account-unavailable');
+
+    emit(status('AUTH_REQUIRED'));
+
+    await waitFor(() => expect(view()).toBe('signed-out'));
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+  });
+
+  it('Try again reads the status again and shows the signed-out card once the service answers', async () => {
+    mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
+    render(AccountCard);
+    await screen.findByTestId('account-unavailable');
+    plugin(status('AUTH_REQUIRED'));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+
+    await waitFor(() => expect(view()).toBe('signed-out'));
+    expect(calls('sign_in')).toHaveLength(0);
+  });
+
+  it('Sign in from the unavailable card starts the sign-in once the service answers', async () => {
+    mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
+    render(AccountCard);
+    await screen.findByTestId('account-unavailable');
+    plugin(status('AUTH_REQUIRED'));
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => expect(calls('sign_in')).toHaveLength(1));
+    await waitFor(() => expect(view()).toBe('signing-in'));
+  });
+
+  it('Sign in while the service still does not answer says so and starts nothing', async () => {
+    mockInvoke.mockRejectedValue('the Sync daemon is not connected yet');
+    render(AccountCard);
+    await screen.findByTestId('account-unavailable');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect((await screen.findByTestId('account-action-error')).textContent).toBe(SIGN_IN_NEEDS_SERVICE);
+    expect(calls('sign_in')).toHaveLength(0);
+    expect(view()).toBe('unavailable');
   });
 
   it('an event that arrives while the first read is in flight is not overwritten by the older read', async () => {

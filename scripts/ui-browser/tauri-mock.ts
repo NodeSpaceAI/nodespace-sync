@@ -51,8 +51,24 @@ const CHAT_SYNC_DEFAULT: ChatSyncInfo = { value: 'off', upload_count: 3, private
 let chatSync: ChatSyncInfo = { ...CHAT_SYNC_DEFAULT };
 
 export function emit(event: string, payload: unknown) {
+  // Before core connects the plugin to the daemon nothing is forwarded (see `link` below).
+  if (!forwarding(event)) return;
   for (const l of listeners.get(event) ?? []) l({ payload });
 }
+
+/**
+ * Core connects the plugin to the daemon only after its daemon start attempt, seconds after the
+ * webview is up on a first launch. With the preset `linkLater`, the simulation starts in that
+ * window, as the plugin behaves there (app/plugin: `every_command_fails_cleanly_before_the_daemon_is_connected`
+ * and the subscriptions asked before connect): every command fails with NO_LINK except the two
+ * subscriptions, which are kept, and nothing is forwarded. `control.link()` is core's connect: the
+ * kept subscriptions start and the status forwarder's first event is the daemon's current state.
+ */
+const NO_LINK = 'the Sync daemon is not connected yet';
+let linked = true;
+const requested = { status: false, conflicts: false };
+const forwarding = (event: string) => linked && (event === __EVENTS__.status ? requested.status || !linkLater : requested.conflicts || !linkLater);
+let linkLater = false;
 
 /** A status event as the plugin forwards it: `state` is the proto number of `state_name`. */
 function setStatus(next: Partial<SyncStatus>) {
@@ -179,6 +195,9 @@ export async function invoke<T>(command: string, args?: Args): Promise<T> {
   // person_id / email / role, so the frontend must send exactly these keys.
   const keys = Object.keys(args ?? {}).sort().join(',');
   if (keys !== (ARG_KEYS[name] ?? '')) throw `invalid args for command ${name}: got [${keys}], expected [${ARG_KEYS[name] ?? ''}]`;
+  if (name === 'subscribe_status') requested.status = true;
+  if (name === 'subscribe_conflicts') requested.conflicts = true;
+  if (!linked && name !== 'subscribe_status' && name !== 'subscribe_conflicts') throw NO_LINK;
   const held = holds.get(name);
   if (held) {
     holds.delete(name);
@@ -247,6 +266,11 @@ const control = {
     holdReleases.get(command)?.();
     holdReleases.delete(command);
   },
+  /** Core connects the plugin (preset `linkLater`): kept subscriptions start, the status forwarder sends the current state. */
+  link() {
+    linked = true;
+    if (requested.status) emit(__EVENTS__.status, status);
+  },
   calls: () => calls.map((c) => ({ command: c.command, args: c.args })),
   clearCalls: () => void (calls.length = 0)
 };
@@ -254,5 +278,9 @@ const holdReleases = new Map<string, () => void>();
 
 // A journey that needs the very first read to fail sets this before the page loads.
 for (const [command, message] of Object.entries((window as any).__mockPreset?.reject ?? {})) rejections.set(command, String(message));
+if ((window as any).__mockPreset?.linkLater) {
+  linkLater = true;
+  linked = false;
+}
 
 (window as unknown as { __mock: typeof control }).__mock = control;

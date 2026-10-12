@@ -15,7 +15,16 @@ import { join } from 'path';
 import { pathToFileURL } from 'url';
 import { buildHarness, coreApp, pluginSurface, serve } from './harness';
 import { invokedCommands } from '../lib/plugin-commands';
-import { BIND_FAILURES, FIRST_LAUNCH_SEEN_KEY, SIGN_IN_WAIT_MS, SIGN_IN_EXPLANATION, SIGN_IN_TIMED_OUT, UNBIND_CONFIRM_TEXT } from '../../app/frontend/account';
+import {
+  BIND_FAILURES,
+  FIRST_LAUNCH_SEEN_KEY,
+  SIGN_IN_EXPLANATION,
+  SIGN_IN_NEEDS_SERVICE,
+  SIGN_IN_TIMED_OUT,
+  SIGN_IN_WAIT_MS,
+  SYNC_UNAVAILABLE_TEXT,
+  UNBIND_CONFIRM_TEXT
+} from '../../app/frontend/account';
 import {
   CONFLICT_TEXT,
   CONFLICT_TEXT_MANY,
@@ -86,7 +95,7 @@ afterAll(async () => {
 type Session = { page: Page; context: BrowserContext; problems: string[] };
 
 /** Opens the harness. `seen` stores the first-launch flag so that dialog does not cover the page. */
-async function open(opts: { seen?: boolean; viewport?: { width: number; height: number } } = {}): Promise<Session> {
+async function open(opts: { seen?: boolean; viewport?: { width: number; height: number }; preset?: Record<string, unknown> } = {}): Promise<Session> {
   const context = await browser.newContext({ viewport: opts.viewport ?? { width: 1100, height: 900 } });
   const page = await context.newPage();
   const problems: string[] = [];
@@ -95,6 +104,8 @@ async function open(opts: { seen?: boolean; viewport?: { width: number; height: 
     if (m.type() === 'error') problems.push(`console.error: ${m.text()}`);
   });
   if (opts.seen !== false) await page.addInitScript((key) => localStorage.setItem(key, '1'), FIRST_LAUNCH_SEEN_KEY);
+  // The mock's state before the page loads (`reject`, `linkLater`: see tauri-mock.ts).
+  if (opts.preset) await page.addInitScript((preset) => ((window as any).__mockPreset = preset), opts.preset);
   await page.goto(server.url);
   await page.waitForSelector('body[data-ready="true"]');
   return { page, context, problems };
@@ -737,10 +748,59 @@ describe('workspace states', () => {
     });
     await page.goto(server.url);
     await page.waitForSelector('body[data-ready="true"]');
-    await text(page.getByTestId('account-unavailable'), 'Sync is not responding. Your local database works as usual.');
+    await text(page.getByTestId('account-unavailable'), SYNC_UNAVAILABLE_TEXT);
     await text(page.getByTestId('account-unavailable-detail'), 'connection refused');
+    // Never a dead end: Sign in and Try again are there and enabled.
+    const card = page.getByTestId('sync-account-card');
+    expect(await btn(card, 'Sign in').isEnabled()).toBe(true);
+    expect(await btn(card, 'Try again').isEnabled()).toBe(true);
     await shot(page, 'unavailable', 'Daemon not responding');
     await context.close();
+  });
+
+  test('the first launch: the UI is up before core connects the plugin to the daemon, and recovers by itself', async () => {
+    // Core runs the plugin's connect only after its daemon start attempt (model copy, daemon start,
+    // first skill install): the Sync UI mounts first and every command answers NO_LINK.
+    const s = await open({ seen: false, preset: { linkLater: true } });
+    const card = s.page.getByTestId('sync-account-card');
+    await text(s.page.getByTestId('account-unavailable'), SYNC_UNAVAILABLE_TEXT);
+    await text(s.page.getByTestId('account-unavailable-detail'), 'the Sync daemon is not connected yet');
+    expect(await s.page.getByTestId('first-launch-prompt').count()).toBe(0);
+    await shot(s.page, 'first-launch', 'Before the daemon is connected');
+    // Sign in now says what is missing and starts nothing.
+    await btn(card, 'Sign in').click();
+    await text(s.page.getByTestId('account-action-error'), SIGN_IN_NEEDS_SERVICE);
+    expect(await calls(s.page, 'sign_in')).toHaveLength(0);
+
+    await mock(s.page, 'link');
+
+    // The kept subscription starts: the prompt opens and the card offers Sign in, with no reload.
+    const prompt = s.page.getByTestId('first-launch-prompt');
+    await text(prompt, 'Sign in to sync');
+    await btn(prompt, 'Not now').click();
+    await gone(prompt);
+    await text(s.page.getByTestId('account-signed-out'), 'Not signed in. Your local database is in use.');
+    await btn(card, 'Sign in').click();
+    expect(await calls(s.page, 'sign_in')).toHaveLength(1);
+    await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+    await shot(s.page, 'first-launch', 'After the daemon is connected');
+    await finish(s);
+  });
+
+  test('Try again on the unavailable card reads the status again', async () => {
+    const s = await open({ preset: { reject: { current_status: 'connection refused' } } });
+    const card = s.page.getByTestId('sync-account-card');
+    await text(s.page.getByTestId('account-unavailable'), SYNC_UNAVAILABLE_TEXT);
+    const reads = (await calls(s.page, 'current_status')).length;
+    await btn(card, 'Try again').click();
+    await s.page.waitForFunction((n) => (window as any).__mock.calls().filter((c: any) => c.command === 'current_status').length > n, reads, { timeout: T });
+    await text(s.page.getByTestId('account-unavailable-detail'), 'connection refused');
+    // The daemon answers again; nothing changed in it, so no event comes: only the read shows it.
+    await mock(s.page, 'reject', 'current_status', null);
+    await btn(card, 'Try again').click();
+    await text(s.page.getByTestId('account-signed-out'), 'Not signed in. Your local database is in use.');
+    expect(await btn(card, 'Sign in').isEnabled()).toBe(true);
+    await finish(s);
   });
 });
 

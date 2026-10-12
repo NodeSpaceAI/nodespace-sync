@@ -1,7 +1,7 @@
 //! The plugin's commands: status, its subscription, sign-in, sign-out, sign-out-and-unbind,
 //! the first-sync confirmation and the conflict subscription.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -168,18 +168,58 @@ pub async fn current_status<R: Runtime>(app: AppHandle<R>) -> Result<Option<Sync
 /// Starts forwarding the daemon's status changes to the frontend as `sync:status` events.
 /// Idempotent: the forwarder runs once per process, so a reloaded webview calls it again
 /// harmlessly. It re-subscribes by itself when the stream ends or core rebuilds the channel.
+///
+/// Asked before core has connected the plugin to the daemon (core does that only after its
+/// daemon start attempt, which on a first launch takes seconds while the webview is already
+/// up), the subscription is kept and the forwarder starts at [`crate::connect`]; its first
+/// event is the daemon's current state, so the frontend needs no second call.
 #[tauri::command]
 pub async fn subscribe_status<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    let link = link(&app)?;
+    requested(&app).status.store(true, Ordering::SeqCst);
+    start_status_forwarder(&app);
+    Ok(())
+}
+
+/// The subscriptions the frontend asked for, kept so the ones asked before [`crate::connect`]
+/// start when it runs. Managed on first use.
+#[derive(Default)]
+pub(crate) struct Requested {
+    status: AtomicBool,
+    conflicts: AtomicBool,
+}
+
+fn requested<R: Runtime>(app: &AppHandle<R>) -> tauri::State<'_, Requested> {
+    // `manage` keeps the first value; later calls are no-ops.
+    app.manage(Requested::default());
+    app.state::<Requested>()
+}
+
+/// Starts the forwarders the frontend asked for so far; [`crate::connect`] calls it once the
+/// link exists. A subscription asked at the same moment is not lost: it records its request
+/// before it looks for the link, and this looks for requests after the link is in place.
+pub(crate) fn start_requested_forwarders<R: Runtime>(app: &AppHandle<R>) {
+    let requested = requested(app);
+    if requested.status.load(Ordering::SeqCst) {
+        start_status_forwarder(app);
+    }
+    if requested.conflicts.load(Ordering::SeqCst) {
+        start_conflict_forwarder(app);
+    }
+}
+
+/// Spawns the status forwarder unless it runs already; nothing before the link exists.
+fn start_status_forwarder<R: Runtime>(app: &AppHandle<R>) {
+    let Some(link) = app.try_state::<DaemonLink>() else {
+        return;
+    };
     if link.forwarding.swap(true, Ordering::SeqCst) {
-        return Ok(());
+        return;
     }
     let guard = ForwardingGuard(app.clone());
     tauri::async_runtime::spawn(async move {
         forward_status(guard.0.clone(), Timing::default()).await;
         drop(guard);
     });
-    Ok(())
 }
 
 /// Starts the browser sign-in (ADR-096 section 3): the daemon opens the system browser on the
@@ -265,21 +305,30 @@ pub async fn confirm_first_sync<R: Runtime>(app: AppHandle<R>) -> Result<(), Str
 }
 
 /// Starts forwarding the daemon's conflict notifications to the frontend as `sync:conflict`
-/// events. Idempotent like [`subscribe_status`]; it re-subscribes by itself when the stream ends
+/// events. Idempotent like [`subscribe_status`], and like it kept when asked before the plugin is
+/// connected; it re-subscribes by itself when the stream ends
 /// or core rebuilds the channel. A notification missed while the stream was down is not replayed
 /// (the journal holds the record; the toast is a courtesy).
 #[tauri::command]
 pub async fn subscribe_conflicts<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    let link = link(&app)?;
+    requested(&app).conflicts.store(true, Ordering::SeqCst);
+    start_conflict_forwarder(&app);
+    Ok(())
+}
+
+/// Spawns the conflict forwarder unless it runs already; nothing before the link exists.
+fn start_conflict_forwarder<R: Runtime>(app: &AppHandle<R>) {
+    let Some(link) = app.try_state::<DaemonLink>() else {
+        return;
+    };
     if link.forwarding_conflicts.swap(true, Ordering::SeqCst) {
-        return Ok(());
+        return;
     }
     let guard = ConflictForwardingGuard(app.clone());
     tauri::async_runtime::spawn(async move {
         forward_conflicts(guard.0.clone(), Timing::default()).await;
         drop(guard);
     });
-    Ok(())
 }
 
 /// Signs out of the daemon's session: it drops the session and wipes the stored refresh token,

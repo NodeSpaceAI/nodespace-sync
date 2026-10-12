@@ -14,7 +14,9 @@
   import {
     HEALTH_LABELS,
     SIGN_IN_EXPLANATION,
+    SIGN_IN_NEEDS_SERVICE,
     SIGN_IN_TIMED_OUT,
+    SYNC_UNAVAILABLE_TEXT,
     SIGN_IN_WAIT_MS,
     WORKSPACE_STATUS_LABELS,
     boundWorkspace,
@@ -24,6 +26,7 @@
     onStatusEvent,
     onStatusFailed,
     onStatusRead,
+    onStatusRechecked,
     otherWorkspaces,
     roleLabel,
     viewOf,
@@ -133,6 +136,30 @@
     }
   }
 
+  // The unavailable view's actions. The card also recovers by itself: the plugin forwards the
+  // daemon's status as soon as core connects it, and again when a lost daemon comes back.
+  let checking = $state(false);
+
+  /** Reads the status again; whether the Sync service answered. */
+  async function checkAgain(): Promise<boolean> {
+    checking = true;
+    actionError = '';
+    try {
+      account = onStatusRechecked(account, await currentStatus());
+      return true;
+    } catch (error) {
+      account = onStatusFailed(account, failureText(error));
+      return false;
+    } finally {
+      checking = false;
+    }
+  }
+
+  async function signInWhenAnswering() {
+    if (await checkAgain()) await startSignIn();
+    else actionError = SIGN_IN_NEEDS_SERVICE;
+  }
+
   async function switchTo(databaseId: string) {
     await run(async () => {
       try {
@@ -202,10 +229,17 @@
       <p class="text-muted-foreground m-0 text-sm" role="status" data-testid="account-loading">Checking Sync…</p>
     {:else if view.kind === 'unavailable'}
       <p class="text-foreground m-0 text-sm leading-relaxed" data-testid="account-unavailable">
-        Sync is not responding. Your local database works as usual.
+        {SYNC_UNAVAILABLE_TEXT}
       </p>
       {#if view.detail}
         <p class="text-muted-foreground m-0 mt-1 text-xs" data-testid="account-unavailable-detail">{view.detail}</p>
+      {/if}
+      <div class="mt-3 flex flex-wrap gap-2">
+        <Button size="sm" disabled={checking} onclick={signInWhenAnswering}>Sign in</Button>
+        <Button variant="outline" size="sm" disabled={checking} onclick={checkAgain}>Try again</Button>
+      </div>
+      {#if actionError}
+        <p class="text-destructive m-0 mt-2 text-sm" role="alert" data-testid="account-action-error">{actionError}</p>
       {/if}
     {:else if view.kind === 'signed-out'}
       <p class="text-foreground m-0 mb-1 text-sm font-medium" data-testid="account-signed-out">

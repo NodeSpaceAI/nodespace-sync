@@ -97,6 +97,11 @@ export const SIGN_IN_EXPLANATION =
 /** Where the first-launch prompt records that it was shown: a per-device convenience, the prompt works without it. */
 export const FIRST_LAUNCH_SEEN_KEY = 'nodespace-sync:first-launch-prompt-seen';
 
+/** The card when the Sync service does not answer: what it means, before the Sign in and Try again buttons. */
+export const SYNC_UNAVAILABLE_TEXT = 'The Sync service is not running, or is still starting. Your local database works as usual.';
+/** Sign in pressed while the service still does not answer. */
+export const SIGN_IN_NEEDS_SERVICE = 'Sign-in can start once the Sync service answers. Try again in a moment.';
+
 export const SIGN_IN_FAILED_FALLBACK = 'The sign-in did not finish.';
 export const SIGN_IN_TIMED_OUT = 'The browser sign-in took too long. Nothing was changed.';
 
@@ -190,6 +195,12 @@ const ENDS_ATTEMPT = new Set(['ERROR', 'SYNCING', 'CONNECTED', 'EVICTED', 'SUBSC
 export function onStatusRead(state: AccountState, status: SyncStatus | null): AccountState {
   // An event that arrived while the read was in flight is newer than the read.
   if (state.loaded) return state;
+  return { ...state, loaded: true, status, unreachable: null };
+}
+
+/** A read the person asked for from the unavailable view (Try again): it replaces the failure, unless an event already did. */
+export function onStatusRechecked(state: AccountState, status: SyncStatus | null): AccountState {
+  if (state.unreachable === null) return state;
   return { ...state, loaded: true, status, unreachable: null };
 }
 

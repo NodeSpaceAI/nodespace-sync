@@ -54,6 +54,9 @@ where
     if !app.manage(DaemonLink::new(Arc::new(source))) {
         tracing::warn!("nodespace-sync: connect called twice; keeping the first channel source");
     }
+    // The webview is up before core connects the plugin: subscriptions it asked for meanwhile
+    // start now.
+    crate::commands::start_requested_forwarders(app);
 }
 
 /// Tells the plugin core rebuilt the shared channel, so a stream held open on the old one is

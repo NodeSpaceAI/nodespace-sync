@@ -12,6 +12,7 @@ import {
   onStatusEvent,
   onStatusFailed,
   onStatusRead,
+  onStatusRechecked,
   otherWorkspaces,
   roleLabel,
   viewOf,
@@ -181,6 +182,16 @@ describe('the attempt bookkeeping', () => {
       kind: 'unavailable',
       detail: 'the Sync daemon is not connected yet'
     });
+  });
+
+  it('Try again replaces the failure with what the service answers, unless an event already did', () => {
+    const failed = onStatusFailed(initialAccountState, 'the Sync daemon is not connected yet');
+    expect(viewOf(onStatusRechecked(failed, status('AUTH_REQUIRED')))).toEqual({ kind: 'signed-out' });
+    // An event that arrived first stands: the recheck does not overwrite it with its older read.
+    const evented = onStatusEvent(failed, status('CONNECTED', { user_email: 'me@example.com' }));
+    expect(onStatusRechecked(evented, status('AUTH_REQUIRED'))).toBe(evented);
+    // A later status event recovers the card by itself as well.
+    expect(viewOf(onStatusEvent(failed, status('AUTH_REQUIRED')))).toEqual({ kind: 'signed-out' });
   });
 
   it('a started attempt shows the progress over the idle states the daemon keeps reporting', () => {
