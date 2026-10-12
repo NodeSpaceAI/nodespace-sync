@@ -40,7 +40,10 @@ pub(crate) fn report_sync_unavailable(reason: &str) {
 }
 
 fn sync_unavailable_message(reason: &str) -> String {
-    format!("nodespaced: Sync is unavailable: {reason}.\n{}\n", unconfigured_advice())
+    format!(
+        "nodespaced: Sync is unavailable: {reason}.\n{}\n",
+        unconfigured_advice()
+    )
 }
 
 /// `'...'` for a POSIX shell, with embedded single quotes closed, escaped and reopened.
@@ -58,7 +61,11 @@ pub(crate) fn move_aside_command(database: &str, stamp: &str) -> String {
 
 /// What a person who started the daemon by hand reads when it refuses a database another
 /// version of NodeSpace created. `database` is `None` when the marker could not be read.
-pub(crate) fn incompatible_database_advice(reason: &str, database: Option<&str>, stamp: &str) -> String {
+pub(crate) fn incompatible_database_advice(
+    reason: &str,
+    database: Option<&str>,
+    stamp: &str,
+) -> String {
     let step = match database {
         Some(db) => format!(
             "To start fresh, keep the old file and move it aside:\n  {}",
@@ -92,9 +99,17 @@ pub(crate) fn stop_cleanly_on_incompatible_database(result: Result<()>) -> Resul
     if let Err(e) = &result {
         if let Some(mismatch) = SchemaMismatch::find_in(e) {
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-            let advice = incompatible_database_advice(&mismatch.to_string(), marker_database_path().as_deref(), &stamp);
+            let advice = incompatible_database_advice(
+                &mismatch.to_string(),
+                marker_database_path().as_deref(),
+                &stamp,
+            );
             error!(advice = %advice.trim_end(), "the daemon refused an incompatible database");
-            write_if_terminal(&mut std::io::stderr(), std::io::stderr().is_terminal(), &advice);
+            write_if_terminal(
+                &mut std::io::stderr(),
+                std::io::stderr().is_terminal(),
+                &advice,
+            );
         }
     }
     incompatible_database::stop_cleanly_on_incompatible_database(result)
@@ -116,7 +131,10 @@ mod tests {
     #[test]
     fn the_unconfigured_advice_names_the_service_restart_and_opening_the_app() {
         let a = unconfigured_advice();
-        assert!(a.contains("launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon"), "{a}");
+        assert!(
+            a.contains("launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon"),
+            "{a}"
+        );
         assert!(a.contains("open NodeSpace"), "{a}");
         assert!(a.contains("started by hand"), "{a}");
     }
@@ -124,8 +142,16 @@ mod tests {
     #[test]
     fn the_terminal_message_gives_the_reason_then_the_advice() {
         let m = sync_unavailable_message("NODESPACED_SYNC_SUPABASE_URL is not set");
-        assert!(m.starts_with("nodespaced: Sync is unavailable: NODESPACED_SYNC_SUPABASE_URL is not set."), "{m}");
-        assert!(m.contains("launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon"), "{m}");
+        assert!(
+            m.starts_with(
+                "nodespaced: Sync is unavailable: NODESPACED_SYNC_SUPABASE_URL is not set."
+            ),
+            "{m}"
+        );
+        assert!(
+            m.contains("launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon"),
+            "{m}"
+        );
         assert!(m.ends_with('\n'));
     }
 
@@ -140,7 +166,10 @@ mod tests {
 
     #[test]
     fn the_move_aside_command_covers_the_database_and_its_sidecars_under_one_name() {
-        let c = move_aside_command("/Users/me/.nodespace/database/nodespace.db", "20261012-101500");
+        let c = move_aside_command(
+            "/Users/me/.nodespace/database/nodespace.db",
+            "20261012-101500",
+        );
         assert_eq!(
             c,
             "for s in '' -wal -shm; do [ -e '/Users/me/.nodespace/database/nodespace.db'\"$s\" ] && \
@@ -157,10 +186,17 @@ mod tests {
 
     #[test]
     fn the_refusal_advice_gives_the_reason_the_exact_step_and_how_to_restart() {
-        let a = incompatible_database_advice("created by a different version", Some("/h/.nodespace/database/nodespace.db"), "S");
+        let a = incompatible_database_advice(
+            "created by a different version",
+            Some("/h/.nodespace/database/nodespace.db"),
+            "S",
+        );
         assert!(a.contains("created by a different version"), "{a}");
         assert!(a.contains("nodespace.db.incompatible-S"), "{a}");
-        assert!(a.contains("launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon"), "{a}");
+        assert!(
+            a.contains("launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon"),
+            "{a}"
+        );
         assert!(a.contains("open NodeSpace"), "{a}");
     }
 
@@ -176,7 +212,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("startup-advice-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.json");
-        std::fs::write(&good, r#"{"databasePath":"/x/n.db","detail":"d","detectedAt":"t"}"#).unwrap();
+        std::fs::write(
+            &good,
+            r#"{"databasePath":"/x/n.db","detail":"d","detectedAt":"t"}"#,
+        )
+        .unwrap();
         assert_eq!(database_path_in(&good).as_deref(), Some("/x/n.db"));
         let bad = dir.join("bad.json");
         std::fs::write(&bad, "not json").unwrap();
@@ -200,7 +240,9 @@ mod tests {
             tables: vec![],
             core_types: vec![],
         };
-        let r = stop_cleanly_on_incompatible_database(Err(anyhow::Error::new(mismatch).context("open default")));
+        let r = stop_cleanly_on_incompatible_database(Err(
+            anyhow::Error::new(mismatch).context("open default")
+        ));
         assert!(r.is_ok());
     }
 }
