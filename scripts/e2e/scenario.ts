@@ -404,6 +404,7 @@ await step("13", "M edits, then O removes M (RemovePerson): cloud marks M remove
 
 // ADR: a chat that never synced is the person's own and survives the wipe. M's push is refused now, so a chat made
 // right after the removal can never have reached the cloud.
+dM.markNow(); // statuses from here on: only the removal's EVICTED counts (the note written in 13b is the first write the cloud refuses, so the removal can be reported during 13b)
 await step("13b", "M creates an AI chat right after the removal (it can never sync)", "core", async () => {
   const n = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "local chat of M", properties: JSON.stringify({ agent: "e2e" }) });
   mAiChat = n.nodeId; await sleep(3000);
@@ -414,7 +415,6 @@ await step("13b", "M creates an AI chat right after the removal (it can never sy
   return `chat ${mAiChat.slice(0, 8)} and note ${mUnsynced.slice(0, 8)} are local and unsynced`;
 });
 
-dM.markNow(); // statuses from here on: only the removal's EVICTED counts
 await step("14", "M's daemon applies the removed state: wipes workspace data, keeps the local AI chat (detected on the first rejected write, well before the 5-minute timer)", "sync", async () => {
   await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M writes after removal" }).catch(() => {});
   const t0 = Date.now();
