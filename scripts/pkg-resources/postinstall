@@ -11,8 +11,9 @@
 #   Q1  check /Applications/NodeSpace.app declares NodeSpaceProduct = sync; report and stop
 #       before Q2 otherwise (running the installer again retries)
 #   Q2  boot out the shared label for the installing user (ignored if nothing was loaded)
-#   Q3  delete the installing user's per-user app.nodespace.daemon.plist if it runs a program
-#       other than nodespaced (the Sync app writes its own on first launch)
+#   Q3  delete the installing user's per-user app.nodespace.daemon.plist, whatever it runs: the
+#       machine-wide registration serves the label, and two plists under one label leave launchd
+#       to pick one at login (the Sync app registers its own if the service does not answer)
 #   Q4  bootstrap the machine-wide registration, retrying once on an I/O error and treating
 #       "already loaded" as success; a failure is a warning (the app registers the service on
 #       first launch)
@@ -115,15 +116,15 @@ SERVICE_TARGET="gui/${USER_UID}/${LAUNCHD_LABEL}"
 "${LAUNCHCTL}" bootout "${SERVICE_TARGET}" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
-# Q3: a per-user registration that runs another program is removed; the Sync app writes its
-# own on first launch. One that runs nodespaced is left (it is core's or Sync's own).
+# Q3: the installing user's per-user registration under the shared label is removed, whatever
+# it runs. The machine-wide registration below serves the label; with a second plist under the
+# same label launchd picks one of the two at login, and core's own per-user plist runs a daemon
+# without the Sync environment. If the service does not answer when the Sync app starts, the app
+# registers its own.
 # ---------------------------------------------------------------------------
 USER_PLIST="${USER_HOME}/Library/LaunchAgents/app.nodespace.daemon.plist"
-if [[ -n "${USER_HOME}" && -f "${USER_PLIST}" ]]; then
-    PROGRAM="$("${PLUTIL}" -extract ProgramArguments.0 raw -o - "${USER_PLIST}" 2>/dev/null || true)"
-    if [[ "$(basename "${PROGRAM:-}")" != "nodespaced" ]]; then
-        rm -f "${USER_PLIST}" || echo "Warning: could not remove ${USER_PLIST}" >&2
-    fi
+if [[ -n "${USER_HOME}" && ( -f "${USER_PLIST}" || -L "${USER_PLIST}" ) ]]; then
+    rm -f "${USER_PLIST}" || echo "Warning: could not remove ${USER_PLIST}" >&2
 fi
 
 # ---------------------------------------------------------------------------
