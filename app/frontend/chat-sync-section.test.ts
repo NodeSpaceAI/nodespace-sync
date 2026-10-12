@@ -194,4 +194,22 @@ describe('the Sync AI chats section', () => {
     emit(CONNECTED_A);
     await waitFor(() => expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(3));
   });
+
+  it('goes away when the member is removed or suspended, and comes back when they are admitted again', async () => {
+    // The daemon still answers the read here, as it may in the moment after a removal: the section must hide anyway.
+    daemon(reply('off'));
+    render(ChatSyncSection);
+    await screen.findByTestId('chat-sync');
+    await waitFor(() => expect(emit).not.toBe(noEmit));
+    for (const [state, state_name] of [[8, 'EVICTED'], [9, 'SUBSCRIPTION_EXPIRED']] as const) {
+      emit({ ...CONNECTED_A });
+      await screen.findByTestId('chat-sync');
+      emit({ ...CONNECTED_A, state, state_name });
+      await waitFor(() => expect(screen.queryByTestId('chat-sync')).toBeNull());
+      await new Promise((r) => setTimeout(r, 30));
+      expect(screen.queryByTestId('chat-sync')).toBeNull();
+    }
+    emit({ ...CONNECTED_A });
+    expect(await screen.findByTestId('chat-sync')).toBeTruthy();
+  });
 });

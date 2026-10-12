@@ -3,7 +3,7 @@
   While it is off, AI chats never leave this Mac. Turning it on shows how many chats will be
   uploaded and asks for confirmation first; the flow is in chat-sync.ts. The daemon holds the
   setting in the person's own row in the workspace. The section renders nothing when there is
-  no signed-in workspace to read it from.
+  no signed-in workspace to read it from, and while the workspace has stopped for the person (removed or suspended).
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
@@ -63,7 +63,11 @@
         const stop = await onStatus((status) => {
           const next = nextChatSyncWatch(watch, status);
           watch = next.watch;
-          if (next.read) void read();
+          if (next.hide) {
+            // Removed or suspended: drop what was read, and any read still in flight.
+            generation++;
+            state = { kind: 'hidden' };
+          } else if (next.read) void read();
         });
         if (gone) stop();
         else unlisten = stop;
