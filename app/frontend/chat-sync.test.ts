@@ -8,6 +8,8 @@ import {
   chatCountText,
   confirmTurnOn,
   describeChatSync,
+  initialChatSyncWatch,
+  nextChatSyncWatch,
   initialChatSyncState,
   onChatSyncRead,
   parseChatSync,
@@ -149,5 +151,37 @@ describe('reading again', () => {
     expect(onChatSyncRead(ready('on'), null)).toEqual({ kind: 'hidden' });
     const failed: ChatSyncState = { kind: 'failed', info: info('off'), message: 'no' };
     expect(onChatSyncRead(failed, null)).toBe(failed);
+  });
+});
+
+describe('when a status report calls for a new read', () => {
+  const at = (state_name: string, user_email = 'a@acme.test') => ({ state_name, user_email });
+
+  it('reads when the person arrives, and again when the same person moves from pending to syncing', () => {
+    let w = initialChatSyncWatch;
+    const steps = [
+      ['AWAITING_FIRST_SYNC_CONFIRMATION', true],
+      ['SYNCING', true],
+      ['CONNECTED', false],
+      ['SYNCING', false]
+    ] as const;
+    for (const [name, read] of steps) {
+      const n = nextChatSyncWatch(w, at(name));
+      expect([name, n.read]).toEqual([name, read]);
+      w = n.watch;
+    }
+  });
+
+  it('reads on entering a readable state from a problem state, not on leaving it', () => {
+    let w = nextChatSyncWatch(initialChatSyncWatch, at('CONNECTED')).watch;
+    const away = nextChatSyncWatch(w, at('ERROR'));
+    expect(away.read).toBe(false);
+    expect(nextChatSyncWatch(away.watch, at('CONNECTED')).read).toBe(true);
+  });
+
+  it('reads when the person or the signed-in-ness changes', () => {
+    const w = nextChatSyncWatch(initialChatSyncWatch, at('CONNECTED')).watch;
+    expect(nextChatSyncWatch(w, at('CONNECTED', 'b@acme.test')).read).toBe(true);
+    expect(nextChatSyncWatch(w, at('AUTH_REQUIRED', '')).read).toBe(true);
   });
 });

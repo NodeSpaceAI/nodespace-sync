@@ -17,6 +17,33 @@ export const CHAT_SYNC_RETRY = 'Try again';
 export const CHAT_SYNC_OFF_NOTE =
   'Turning this off stops every AI chat upload from all of your devices. Chats already in the workspace stay there; nothing is deleted.';
 
+/** What the section remembers of the last status report to decide whether to read the setting again. */
+export type ChatSyncWatch = { identity: string; ready: boolean };
+
+export const initialChatSyncWatch: ChatSyncWatch = { identity: '', ready: false };
+
+const SIGNED_OUT_STATES = ['AUTH_REQUIRED', 'AUTHENTICATING', 'DISCONNECTED'];
+const READABLE_STATES = ['SYNCING', 'CONNECTED'];
+
+/**
+ * Whether a status report calls for reading the setting again. The setting is readable only
+ * while the session syncs, so a read is due when the person or the signed-in-ness changes, and
+ * when the status moves into SYNCING or CONNECTED from any other state, even for the same
+ * person: the first-sync confirmation of a new workspace ends that way, and the daemon may
+ * report the states in between as one change. Leaving the readable states alone asks for no
+ * read, and a flap between SYNCING and CONNECTED asks for none.
+ */
+export function nextChatSyncWatch(
+  watch: ChatSyncWatch,
+  status: { state_name: string; user_email: string }
+): { read: boolean; watch: ChatSyncWatch } {
+  const signedIn = !SIGNED_OUT_STATES.includes(status.state_name);
+  const identity = `${signedIn}|${status.user_email}`;
+  const ready = READABLE_STATES.includes(status.state_name);
+  const read = identity !== watch.identity || (ready && !watch.ready);
+  return { read, watch: { identity, ready } };
+}
+
 export type ChatSyncValue = 'unread' | 'off' | 'on';
 
 /** The plugin's `get_chat_sync` / `set_chat_sync` reply (`ChatSync` in app/plugin/src/chat_sync.rs). */

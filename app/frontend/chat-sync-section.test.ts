@@ -159,4 +159,39 @@ describe('the Sync AI chats section', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2);
   });
+
+  it('appears when the first-sync confirmation ends for the same person', async () => {
+    let confirmed = false;
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === GET) {
+        if (!confirmed) throw 'the AI chat setting is available while you are signed in to a workspace';
+        return reply('off', 2);
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    render(ChatSyncSection);
+    await waitFor(() => expect(emit).not.toBe(noEmit));
+    const pending: SyncStatus = { ...CONNECTED_A, state: 7, state_name: 'AWAITING_FIRST_SYNC_CONFIRMATION' };
+    emit(pending);
+    await waitFor(() => expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2));
+    expect(screen.queryByTestId('chat-sync')).toBeNull();
+
+    confirmed = true;
+    emit({ ...CONNECTED_A, state: 5, state_name: 'SYNCING' });
+    expect(await screen.findByTestId('chat-sync')).toBeTruthy();
+  });
+
+  it('reads again when the status returns to connected after a problem, for the same person', async () => {
+    daemon(reply('off'));
+    render(ChatSyncSection);
+    await screen.findByTestId('chat-sync');
+    await waitFor(() => expect(emit).not.toBe(noEmit));
+    emit(CONNECTED_A);
+    await waitFor(() => expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2));
+    emit({ ...CONNECTED_A, state: 3, state_name: 'CONNECTING' });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(2);
+    emit(CONNECTED_A);
+    await waitFor(() => expect(mockInvoke.mock.calls.filter((c) => c[0] === GET)).toHaveLength(3));
+  });
 });
