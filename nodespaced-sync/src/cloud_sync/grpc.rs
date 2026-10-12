@@ -4941,6 +4941,14 @@ mod tests {
         assert!(ev.detail.contains("Sync is unavailable"), "{}", ev.detail);
         assert!(ev.detail.contains("NODESPACED_SYNC_HOST"), "{}", ev.detail);
         assert!(ev.detail.contains("local"), "{}", ev.detail);
+        // It says how to start the installed service, not only which variable is missing.
+        assert!(
+            ev.detail
+                .contains("launchctl kickstart -k gui/$(id -u)/app.nodespace.daemon"),
+            "{}",
+            ev.detail
+        );
+        assert!(ev.detail.contains("open NodeSpace"), "{}", ev.detail);
 
         // The database is unaffected: write and read through the same NodeService.
         let content = write_local_note(&svc.node_service, "still works").await;

@@ -87,6 +87,7 @@ mod cloud_sync;
 mod launch;
 #[cfg(target_os = "macos")]
 mod service_log;
+mod startup_advice;
 mod sync_settings;
 
 /// Generated proto types for `nodespace.sync.v1`.
@@ -614,7 +615,7 @@ fn main() -> Result<()> {
     // `KeepAlive{SuccessfulExit:false}` does not respawn it); every other startup
     // failure keeps its non-zero status.
     if !args.tray {
-        return incompatible_database::stop_cleanly_on_incompatible_database(
+        return startup_advice::stop_cleanly_on_incompatible_database(
             runtime.block_on(run(args, socket_path, None)),
         );
     }
@@ -652,7 +653,7 @@ fn main() -> Result<()> {
         );
         std::process::exit(0);
     });
-    let result = incompatible_database::stop_cleanly_on_incompatible_database(
+    let result = startup_advice::stop_cleanly_on_incompatible_database(
         runtime
             .block_on(daemon_task)
             .context("daemon task panicked")
@@ -1075,7 +1076,8 @@ async fn run(
     }
     let sync_unavailable = sync_config.unavailable_reason();
     if let Some(reason) = &sync_unavailable {
-        warn!(%reason, "cloud sync is unavailable; databases keep working as local");
+        warn!(%reason, advice = %startup_advice::unconfigured_advice(), "cloud sync is unavailable; databases keep working as local");
+        startup_advice::report_sync_unavailable(reason);
     }
     // Base directory for this daemon's own local sync-service state (per-database
     // sync-state, the conflict journal) — resolved through `nodespace_dir()`
