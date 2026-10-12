@@ -220,7 +220,7 @@ in short:
   service environment), the update source (the one Sync host) and the plugin. `app/plugin/`
   (`tauri-plugin-nodespace-sync`, `links` key) holds the Sync commands (`current_status`,
   `subscribe_status`, `sign_in`, `cancel_sign_in`, `sign_out`, `sign_out_and_unbind`, and the People commands `list_people`,
-  `list_tenant_members`, `add_person`, `remove_person`, `set_person_role` in `app/plugin/src/people.rs`, `list_workspaces` in `app/plugin/src/workspaces.rs` (discovery rows, the one this database is bound to marked `current`, each with the local database that carries it) and `switch_workspace` (activates that database), plus `confirm_first_sync` and `subscribe_conflicts`, the latter forwarding the daemon's `WatchConflicts` as `sync:conflict` events), generated from the daemon's own proto file. The app crate grants
+  `list_tenant_members`, `add_person`, `remove_person`, `set_person_role` in `app/plugin/src/people.rs`, `list_workspaces` in `app/plugin/src/workspaces.rs` (discovery rows, the one this database is bound to marked `current`, each with the local database that carries it) and `switch_workspace` (activates that database), plus `confirm_first_sync`, `subscribe_conflicts`, the latter forwarding the daemon's `WatchConflicts` as `sync:conflict` events, and `list_saved_copies`, the daemon's `ListSavedCopies` over the local conflict journal), generated from the daemon's own proto file. The app crate grants
   them through its own capability file (`app/capabilities/sync-window.json`) and depends directly on
   every plugin crate a capability names; a test fails when one is missing.
 - **Frontend.** Core's frontend is built in the pinned core checkout `.core/` with
@@ -243,7 +243,10 @@ in short:
   without Svelte or Tauri. The two `app-shell-modal` dialogs take turns with every other modal on screen
   (`app/frontend/modal-turn.ts`): core's dialog locks the page while open, and core's own first-launch wizard
   is not in the slot, so a Sync dialog waits while another `aria-modal` element is shown, steps aside
-  unanswered when one appears, and only one Sync dialog is shown at a time. The People section
+  unanswered when one appears, and only one Sync dialog is shown at a time. The Saved copies section (`saved-copies-section.svelte`, logic in `saved-copies.ts`) lists the texts the
+  conflict journal holds (an edit a later one replaced, a note not yet synced when the person was removed) with a Copy
+  button; it reads the journal file through the daemon, so it shows signed out too, and is hidden while the journal is empty.
+  The People section
   (`people-section.svelte`, logic in `people.ts`) sits below the card in the Sync settings section: it renders for the
   owner and tenant admins only (the viewer's role is read from the roster by the signed-in address; an unknown role
   shows nothing), lists people with a role-aware set of row controls, and shows every refusal as the database's own

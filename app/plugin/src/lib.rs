@@ -14,7 +14,8 @@
 //! workspace) and `uninstall_sync` (signs out, then runs the bundled uninstall script as administrator; see
 //! `uninstall.rs`), `get_chat_sync` and `set_chat_sync` (the "Sync AI chats" setting; see
 //! `chat_sync.rs`) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
-//! `sync:conflict` events).
+//! `sync:conflict` events) and `list_saved_copies` (the texts the local conflict journal holds; see
+//! `saved_copies.rs`).
 //!
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
 //! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs
@@ -27,6 +28,7 @@ mod chat_sync;
 mod commands;
 mod link;
 mod people;
+mod saved_copies;
 mod uninstall;
 mod workspaces;
 
@@ -67,6 +69,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::confirm_first_sync,
             commands::subscribe_conflicts,
             uninstall::uninstall_sync,
+            saved_copies::list_saved_copies,
         ])
         .build()
 }
@@ -75,6 +78,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 mod chat_sync_tests;
 #[cfg(test)]
 mod people_tests;
+#[cfg(test)]
+mod saved_copies_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

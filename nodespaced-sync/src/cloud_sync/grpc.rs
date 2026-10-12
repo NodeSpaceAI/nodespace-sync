@@ -42,13 +42,13 @@ use crate::pb::{
     ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification, GetChatSyncRequest,
     GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse,
     LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse,
-    ListPeopleRequest, ListPeopleResponse, ListTenantMembersRequest, ListTenantMembersResponse,
-    ListWorkspacesRequest, ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent,
-    MigrationRequest, PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest,
-    RemovePersonRequest, RemovePersonResponse, SetChatSyncRequest, SetMemberRequest,
-    SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember,
-    TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest, WatchSyncStatusRequest,
-    WorkspaceInfo,
+    ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
+    ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
+    ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
+    PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
+    RemovePersonResponse, SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
+    SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
+    TriggerSyncResponse, WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -127,6 +127,21 @@ pub fn conflict_notice_to_pb(
         node_id: n.node_id.clone(),
         cause: cause as i32,
         detected_at: n.detected_at.to_rfc3339(),
+    }
+}
+
+/// The wire form of a journal record in the saved-copies list.
+fn saved_copy_to_pb(c: nodespace_sync::conflict_journal::SavedCopy) -> SavedCopy {
+    SavedCopy {
+        kind: c.kind.to_string(),
+        when: c.when.to_rfc3339(),
+        node_id: c.node_id,
+        title: c.title,
+        text: c.text,
+        text_truncated: c.text_truncated,
+        cause: c.cause.to_string(),
+        reason: c.reason.to_string(),
+        workspace: c.workspace,
     }
 }
 
@@ -471,6 +486,27 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             .map(|n| conflict_notice_to_pb(&n))
             .map(Ok);
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    /// The copies in the local conflict journal, newest first. Reads the journal file for
+    /// this user directly (no session, no workspace): it answers signed out and after a
+    /// removal wipe, which is when the person needs the text back.
+    async fn list_saved_copies(
+        &self,
+        req: Request<ListSavedCopiesRequest>,
+    ) -> Result<Response<ListSavedCopiesResponse>, Status> {
+        let limit = req.into_inner().limit as usize;
+        let state_root = self.state_root.clone();
+        let user_id = self.config.user_id.clone();
+        let list = tokio::task::spawn_blocking(move || {
+            nodespace_sync::conflict_journal::list_saved_copies(&state_root, &user_id, limit)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("could not read the saved copies: {e}")))?;
+        Ok(Response::new(ListSavedCopiesResponse {
+            copies: list.copies.into_iter().map(saved_copy_to_pb).collect(),
+            total: u32::try_from(list.total).unwrap_or(u32::MAX),
+        }))
     }
 
     /// Session-liveness check: refresh the token if due (Worker path), else a
@@ -2176,6 +2212,7 @@ mod tests {
             "LeaveWorkspace",
             "GetChatSync",
             "SetChatSync",
+            "ListSavedCopies",
         ];
         expected.sort();
         assert_eq!(rpcs, expected, "daemon RPC surface changed");
@@ -7704,6 +7741,70 @@ mod tests {
         let second = stream.next().await.unwrap().unwrap();
         assert_eq!(second.node_id, "node-2");
         assert_eq!(second.cause, Cause::DeleteWins as i32);
+    }
+
+    /// `ListSavedCopies` answers from the journal file of the daemon's user under the state
+    /// root with no session at all (a fresh service is signed out), lists both kinds newest
+    /// first, passes the limit through and reports the total.
+    #[tokio::test]
+    async fn list_saved_copies_reads_the_journal_with_no_session() {
+        use nodespace_sync::conflict_journal::{
+            notice_channel, ConflictCause, ConflictJournal, SupersededEdit,
+        };
+
+        let (svc, dir) = make_test_svc().await;
+        let empty = svc
+            .list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(empty.copies.is_empty());
+        assert_eq!(empty.total, 0);
+
+        // `make_test_svc` runs as user "alice" with `dir` as its state root.
+        let journal = ConflictJournal::for_user(dir.path(), "alice", notice_channel());
+        let mut first = SupersededEdit::new("n1", ConflictCause::Occ).losing(
+            Some("first line\nmore".into()),
+            None,
+            None,
+        );
+        first.detected_at = chrono::DateTime::from_timestamp(100, 0).unwrap();
+        let mut second = SupersededEdit::new("n2", ConflictCause::DeleteWins);
+        second.detected_at = chrono::DateTime::from_timestamp(200, 0).unwrap();
+        journal.record(&first).unwrap();
+        journal.record(&second).unwrap();
+        // Another user's journal in the same root is not listed.
+        ConflictJournal::for_user(dir.path(), "bob", notice_channel())
+            .record(&SupersededEdit::new("other", ConflictCause::Rls))
+            .unwrap();
+
+        let all = svc
+            .list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(all.total, 2);
+        assert_eq!(
+            all.copies
+                .iter()
+                .map(|c| c.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["n2", "n1"]
+        );
+        let c = &all.copies[1];
+        assert_eq!(c.kind, "superseded_edit");
+        assert_eq!(c.cause, "occ");
+        assert_eq!(c.text, "first line\nmore");
+        assert_eq!(c.title, "first line");
+        assert_eq!(c.when, first.detected_at.to_rfc3339());
+
+        let one = svc
+            .list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 1 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(one.copies.len(), 1);
+        assert_eq!(one.total, 2);
     }
 
     /// Each cause maps to its own wire value.
