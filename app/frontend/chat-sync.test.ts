@@ -179,6 +179,19 @@ describe('when a status report calls for a new read', () => {
     expect(nextChatSyncWatch(away.watch, at('CONNECTED')).read).toBe(true);
   });
 
+  it('hides, and reads nothing, when the workspace has stopped for the person', () => {
+    const w = nextChatSyncWatch(initialChatSyncWatch, at('CONNECTED')).watch;
+    for (const name of ['EVICTED', 'SUBSCRIPTION_EXPIRED']) {
+      const n = nextChatSyncWatch(w, at(name));
+      expect([name, n.hide, n.read]).toEqual([name, true, false]);
+      // the same person coming back reads again
+      expect(nextChatSyncWatch(n.watch, at('CONNECTED')).read).toBe(true);
+    }
+    expect(nextChatSyncWatch(w, at('ERROR')).hide).toBe(false);
+    // a first report that already says so (the page opened after the removal) reads nothing either
+    expect(nextChatSyncWatch(initialChatSyncWatch, at('EVICTED'))).toMatchObject({ hide: true, read: false });
+  });
+
   it('reads when the person or the signed-in-ness changes', () => {
     const w = nextChatSyncWatch(initialChatSyncWatch, at('CONNECTED')).watch;
     expect(nextChatSyncWatch(w, at('CONNECTED', 'b@acme.test')).read).toBe(true);

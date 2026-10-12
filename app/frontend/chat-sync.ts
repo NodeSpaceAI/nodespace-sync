@@ -24,6 +24,8 @@ export const initialChatSyncWatch: ChatSyncWatch = { identity: '', ready: false 
 
 const SIGNED_OUT_STATES = ['AUTH_REQUIRED', 'AUTHENTICATING', 'DISCONNECTED'];
 const READABLE_STATES = ['SYNCING', 'CONNECTED'];
+/** The workspace has stopped for this person (removed, or suspended): there is nothing to set. */
+const STOPPED_STATES = ['EVICTED', 'SUBSCRIPTION_EXPIRED'];
 
 /**
  * Whether a status report calls for reading the setting again. The setting is readable only
@@ -31,17 +33,20 @@ const READABLE_STATES = ['SYNCING', 'CONNECTED'];
  * when the status moves into SYNCING or CONNECTED from any other state, even for the same
  * person: the first-sync confirmation of a new workspace ends that way, and the daemon may
  * report the states in between as one change. Leaving the readable states alone asks for no
- * read, and a flap between SYNCING and CONNECTED asks for none.
+ * read, and a flap between SYNCING and CONNECTED asks for none. When the workspace has stopped
+ * for the person (removed or suspended) the section is to be hidden at once, whatever it last
+ * read, and nothing is read: the setting belongs to a workspace they are not in.
  */
 export function nextChatSyncWatch(
   watch: ChatSyncWatch,
   status: { state_name: string; user_email: string }
-): { read: boolean; watch: ChatSyncWatch } {
+): { read: boolean; hide: boolean; watch: ChatSyncWatch } {
   const signedIn = !SIGNED_OUT_STATES.includes(status.state_name);
   const identity = `${signedIn}|${status.user_email}`;
   const ready = READABLE_STATES.includes(status.state_name);
-  const read = identity !== watch.identity || (ready && !watch.ready);
-  return { read, watch: { identity, ready } };
+  const hide = STOPPED_STATES.includes(status.state_name);
+  const read = !hide && (identity !== watch.identity || (ready && !watch.ready));
+  return { read, hide, watch: { identity, ready } };
 }
 
 export type ChatSyncValue = 'unread' | 'off' | 'on';

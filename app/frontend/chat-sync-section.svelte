@@ -3,7 +3,7 @@
   While it is off, AI chats never leave this Mac. Turning it on shows how many chats will be
   uploaded and asks for confirmation first; the flow is in chat-sync.ts. The daemon holds the
   setting in the person's own row in the workspace. The section renders nothing when there is
-  no signed-in workspace to read it from.
+  no signed-in workspace to read it from, and while the workspace has stopped for the person (removed or suspended).
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
@@ -36,6 +36,10 @@
   // A read replaced by a newer one is dropped, so a slow answer never overwrites a fresh one.
   let generation = 0;
 
+  // Counts the times the workspace stopped for the person (removed or suspended). A turn on or off
+  // that was in flight then must not bring the card back when the plugin call settles.
+  let stops = 0;
+
   async function read() {
     const mine = ++generation;
     let info = null;
@@ -63,7 +67,12 @@
         const stop = await onStatus((status) => {
           const next = nextChatSyncWatch(watch, status);
           watch = next.watch;
-          if (next.read) void read();
+          if (next.hide) {
+            // Removed or suspended: drop what was read, and any read still in flight.
+            generation++;
+            stops++;
+            state = { kind: 'hidden' };
+          } else if (next.read) void read();
         });
         if (gone) stop();
         else unlisten = stop;
@@ -79,9 +88,12 @@
 
   async function confirm() {
     const current = state;
-    state = await confirmTurnOn(state, setChatSync, () => {
+    const stopsAtStart = stops;
+    const next = await confirmTurnOn(state, setChatSync, () => {
       if (current.kind === 'confirming') state = { kind: 'saving', info: current.info };
     });
+    if (stops !== stopsAtStart) return;
+    state = next;
     // A refused confirmation may mean the number changed: read again so the person sees it.
     if (state.kind === 'failed') await read();
   }
@@ -94,9 +106,12 @@
 
   async function off() {
     const current = state;
-    state = await turnOff(state, setChatSync, () => {
+    const stopsAtStart = stops;
+    const next = await turnOff(state, setChatSync, () => {
       if (current.kind === 'ready' || current.kind === 'failed') state = { kind: 'saving', info: current.info };
     });
+    if (stops !== stopsAtStart) return;
+    state = next;
     // A refused or timed-out turn-off may still have been applied: read it again.
     if (state.kind === 'failed') await read();
   }

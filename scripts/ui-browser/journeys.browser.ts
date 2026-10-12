@@ -951,6 +951,20 @@ describe('Sync AI chats', () => {
     await finish(s);
   });
 
+  test('a removed or suspended member sees no Sync AI chats card (and no Turn on); it is back when they are admitted again', async () => {
+    const s = await open();
+    await connectAs(s, OWNER, 'owner');
+    await visible(s.page.getByTestId('chat-sync'));
+    for (const [state, reason] of [['EVICTED', 'REMOVED'], ['SUBSCRIPTION_EXPIRED', 'SUSPENDED']] as const) {
+      await status(s.page, { state_name: state, detail: state === 'EVICTED' ? REMOVED_MESSAGE : SUSPENDED_MESSAGE, reason_name: reason });
+      await gone(s.page.getByTestId('chat-sync'));
+      expect(await s.page.getByRole('button', { name: 'Turn on' }).count()).toBe(0);
+      await status(s.page, { state_name: 'CONNECTED', detail: '', reason_name: 'REASON_UNSPECIFIED' });
+      await visible(s.page.getByTestId('chat-sync'));
+    }
+    await finish(s);
+  });
+
   test('the daemon refuses a stale count: the dialog shows its message and the setting stays off', async () => {
     const s = await open();
     await connectAs(s, OWNER, 'owner');
