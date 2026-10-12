@@ -465,7 +465,10 @@ mod tests {
         assert_eq!(mode(&dir), 0o700);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
-        assert!(text.contains("this run does not write to this file"), "{text}");
+        assert!(
+            text.contains("this run does not write to this file"),
+            "{text}"
+        );
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
     }
 
