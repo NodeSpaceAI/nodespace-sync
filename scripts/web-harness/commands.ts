@@ -183,6 +183,27 @@ export const COMMANDS: Record<string, Command> = {
     args: { enabled: 'boolean', confirmedUploadCount: 'number' },
     run: async (ctx, a) => chatSync(await people(ctx, 'SetChatSync', { enabled: a.enabled, confirmedUploadCount: String(a.confirmedUploadCount) }))
   },
+  list_saved_copies: {
+    args: {},
+    run: async (ctx) => {
+      // saved_copies.rs asks for the newest 100 and renames the fields.
+      const r = await people<any>(ctx, 'ListSavedCopies', { limit: 100 });
+      return {
+        copies: (r.copies ?? []).map((c: any) => ({
+          kind: c.kind,
+          when: c.when,
+          node_id: c.nodeId,
+          title: c.title,
+          text: c.text,
+          text_truncated: Boolean(c.textTruncated),
+          cause: c.cause,
+          reason: c.reason,
+          workspace: c.workspace
+        })),
+        total: Number(r.total ?? 0)
+      };
+    }
+  },
   switch_workspace: {
     args: { databaseId: 'string' },
     run: async (ctx, a) => {
