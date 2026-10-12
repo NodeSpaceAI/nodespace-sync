@@ -335,15 +335,39 @@ async fn record_pushed(
     state: &Option<Arc<Mutex<SyncStateManager>>>,
     node_id: &str,
     cloud_version: i64,
+    local_version: i64,
 ) {
     if cloud_version < 0 {
         return;
     }
     if let Some(state) = state {
-        state
-            .lock()
-            .await
-            .mark_synced(node_id, cloud_version as u64);
+        let mut st = state.lock().await;
+        st.mark_synced(node_id, cloud_version as u64);
+        // The local snapshot that was pushed, in local version space (the cloud
+        // number above runs on its own counter).
+        st.confirm_local(node_id, local_version.max(0) as u64);
+        // The acknowledgement reaches the disk now (a small WAL commit, no fsync, no
+        // state-file rewrite): a crash right after must not leave a pushed note
+        // looking never-synced to the removal journal.
+        if let Err(e) = st.flush_node_marks() {
+            tracing::warn!(node_id, error = %e, "push: could not persist the sync mark");
+        }
+    }
+}
+
+/// The cloud holds the snapshot at `local_version` although the sweep mark is
+/// withheld on purpose (a parent-edge move did not finish): remember that, durably.
+async fn record_confirmed_only(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    node_id: &str,
+    local_version: i64,
+) {
+    if let Some(state) = state {
+        let mut st = state.lock().await;
+        st.confirm_local(node_id, local_version.max(0) as u64);
+        if let Err(e) = st.flush_node_marks() {
+            tracing::warn!(node_id, error = %e, "push: could not persist the confirmed version");
+        }
     }
 }
 
@@ -985,7 +1009,7 @@ where
 
     /// Record a successful live push in sync state so the connect-heal
     /// sweep treats this node as already synced. Delegates to [`record_pushed`].
-    async fn mark_pushed(&self, node_id: &str, cloud_version: i64) {
+    async fn mark_pushed(&self, node_id: &str, cloud_version: i64, local_version: i64) {
         // A confirmed push means this node converged with the cloud — drop any
         // lost-conflict debounce so a following edit isn't needlessly held.
         self.lost_lww_debounce.clear(node_id).await;
@@ -993,7 +1017,7 @@ where
         if let Some(conflicts) = &self.conflicts {
             conflicts.rls_insert_cleared(node_id).await;
         }
-        record_pushed(&self.sync_state, node_id, cloud_version).await;
+        record_pushed(&self.sync_state, node_id, cloud_version, local_version).await;
     }
 
     /// Tell the session's owner a write was refused by row-level security. The
@@ -1326,7 +1350,8 @@ where
                 match outcome {
                     InsertNodeOutcome::Inserted { cloud_version } => {
                         debug!(node_id, cloud_version, "supabase push: inserted");
-                        self.mark_pushed(&node_id, cloud_version).await;
+                        self.mark_pushed(&node_id, cloud_version, push.version)
+                            .await;
                     }
                     // A row with this id was already in cloud, and this push wrote
                     // nothing to it. Record NO push: claiming a sync at a version
@@ -1365,7 +1390,8 @@ where
                 match outcome {
                     WriteOutcome::Applied { cloud_version } => {
                         debug!(node_id, cloud_version, "supabase push: updated");
-                        self.mark_pushed(&node_id, cloud_version).await;
+                        self.mark_pushed(&node_id, cloud_version, push.version)
+                            .await;
                     }
                     // OCC miss / RLS reject / absent — probe cloud and run the
                     // ConflictResolver (T8) to rebase-and-re-push or surface a loss.
@@ -1447,7 +1473,7 @@ where
                                 cloud_version,
                                 "supabase push: re-inserted node after cloud-absent (create race)"
                             );
-                            self.mark_pushed(id, cloud_version).await;
+                            self.mark_pushed(id, cloud_version, push.version).await;
                         }
                         // The row reappeared between the probe and the re-insert (a
                         // concurrent create). Nothing of ours was written, so record
@@ -1519,7 +1545,7 @@ where
                                 from = cloud.version,
                                 "supabase push: caught cloud up to local after rapid edits"
                             );
-                            self.mark_pushed(id, cloud_version).await;
+                            self.mark_pushed(id, cloud_version, push.version).await;
                         }
                         Ok(WriteOutcome::NotApplied) => debug!(
                             node_id = id,
@@ -1564,7 +1590,7 @@ where
                                     cloud_version,
                                     "supabase push: zero-row update applied on retry (raced our own earlier write) — no refusal"
                                 );
-                                self.mark_pushed(id, cloud_version).await;
+                                self.mark_pushed(id, cloud_version, push.version).await;
                                 return;
                             }
                             Ok(WriteOutcome::NotApplied) => {}
@@ -1676,8 +1702,9 @@ where
                             }
                         };
                         if move_converged {
-                            self.mark_pushed(id, cloud_version).await;
+                            self.mark_pushed(id, cloud_version, push.version).await;
                         } else {
+                            record_confirmed_only(&self.sync_state, id, push.version).await;
                             warn!(
                                 node_id = id,
                                 cloud_version,
@@ -2085,7 +2112,7 @@ where
                         node_id = missing,
                         cloud_version, "supabase push: inserted missing edge endpoint"
                     );
-                    self.mark_pushed(missing, cloud_version).await;
+                    self.mark_pushed(missing, cloud_version, push.version).await;
                 }
                 // The endpoint row exists after all (it raced in, or the FK named a
                 // row RLS-hidden from the probe) — which is all the edge retry needs.
@@ -3316,7 +3343,7 @@ mod tests {
         assert_eq!(state.lock().await.find_unsynced_nodes(&local), vec!["n1"]);
 
         // A successful push at the local version clears it.
-        record_pushed(&opt, "n1", 5).await;
+        record_pushed(&opt, "n1", 5, 5).await;
         assert!(state.lock().await.find_unsynced_nodes(&local).is_empty());
 
         // A later local edit (v6) makes it unsynced again until that push lands.
@@ -3327,8 +3354,46 @@ mod tests {
         );
 
         // Negative version and a None handle are both no-ops (no panic).
-        record_pushed(&opt, "n1", -1).await;
-        record_pushed(&None, "n1", 9).await;
+        record_pushed(&opt, "n1", -1, 1).await;
+        record_pushed(&None, "n1", 9, 9).await;
+    }
+
+    /// An acknowledged push reaches the disk at once, not at some later state save:
+    /// a daemon that dies right after the acknowledgement must still know the cloud
+    /// holds the note (the removal journal reads this mark at the next start).
+    #[tokio::test]
+    async fn record_pushed_survives_a_restart_without_a_state_save() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let state = Arc::new(Mutex::new(SyncStateManager::load(path.clone()).unwrap()));
+        record_pushed(&Some(state.clone()), "n1", 5, 5).await;
+        // No save(): the process "dies" here.
+        drop(state);
+
+        let reloaded = SyncStateManager::load(path).unwrap();
+        let n = reloaded.get_node_state("n1").expect("the ack was lost");
+        assert_eq!(n.last_synced_cloud_version, 5);
+        assert_eq!(n.confirmed_local_version, 5);
+    }
+
+    /// The confirmed version is the LOCAL snapshot that was pushed, never the cloud's
+    /// number: after a rebase the cloud counter can sit above (or below) the local one.
+    #[tokio::test]
+    async fn record_pushed_confirms_the_local_version_not_the_cloud_one() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        // Rebased onto a busy cloud row: cloud v8, local snapshot v3.
+        record_pushed(&Some(state.clone()), "n1", 8, 3).await;
+        let st = state.lock().await;
+        let n = st.get_node_state("n1").unwrap();
+        assert_eq!(n.last_synced_cloud_version, 8);
+        assert_eq!(n.confirmed_local_version, 3);
     }
 
     // ── Pending-delete outbox ────────────────────────────────────────────────

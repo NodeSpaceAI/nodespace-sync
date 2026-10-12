@@ -14,7 +14,7 @@ use nodespace_sync::pull::replay::replay_nodes_by_ids;
 use nodespace_sync::pull::supabase::{synced_mark_version, RemoteApply};
 use nodespace_sync::state::SyncStateManager;
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::apply::{
     apply_node_upsert_forced, collect_subtree, has_user_data, reconcile_mentions, UpsertApplied,
@@ -162,10 +162,24 @@ impl LocalResolver for DaemonLocalResolver {
             if let Ok(hook) = BETWEEN_CHECK_AND_WRITE.try_with(Arc::clone) {
                 hook().await;
             }
+            // Write-ahead, as on every path that writes the cloud's text locally.
+            {
+                let mut st = self.sync_state.lock().await;
+                st.note_incoming(std::slice::from_ref(&core.id));
+                if let Err(e) = st.flush_node_marks() {
+                    warn!(node_id, error = %e, "conflict resolved: could not persist the incoming-row flag");
+                }
+            }
             let outcome =
-                apply_node_upsert_forced(&self.ns, &core.id, &core, core.version, at_version)
-                    .await
-                    .context("replace the local node with the cloud version")?;
+                apply_node_upsert_forced(&self.ns, &core.id, &core, core.version, at_version).await;
+            if !matches!(outcome, Ok(UpsertApplied::Written(_))) {
+                // Nothing of the cloud's text was written: the flag must not outlive
+                // the attempt.
+                let mut st = self.sync_state.lock().await;
+                st.settle_incoming(std::slice::from_ref(&core.id));
+                let _ = st.flush_node_marks();
+            }
+            let outcome = outcome.context("replace the local node with the cloud version")?;
             if outcome == UpsertApplied::LocalRetained {
                 // The row moved past the journaled snapshot while the cloud version
                 // was being fetched: its newer text is not in the journal, so it
@@ -176,10 +190,15 @@ impl LocalResolver for DaemonLocalResolver {
             if let UpsertApplied::Written(landed) = outcome {
                 // The local row now holds exactly the cloud content: record the sync
                 // point in LOCAL version space, as the pull apply does.
-                self.sync_state.lock().await.mark_synced(
+                let mut st = self.sync_state.lock().await;
+                st.mark_synced_landed(
                     &core.id,
                     synced_mark_version(landed.max(0) as u64, core.version.max(0) as u64),
+                    landed.max(0) as u64,
                 );
+                if let Err(e) = st.flush_node_marks() {
+                    warn!(node_id, error = %e, "conflict resolved: could not persist the sync mark");
+                }
                 info!(
                     node_id,
                     "conflict resolved: the cloud version replaced the local node"

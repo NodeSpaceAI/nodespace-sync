@@ -64,7 +64,7 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-/// Why an edit lost (ADR-068 §6). Serialised as `occ`, `delete_wins`, `rls`.
+/// Why an edit lost (ADR-068 §6). Serialised as `occ`, `delete_wins`, `rls`, `unsynced_at_removal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictCause {
@@ -76,6 +76,10 @@ pub enum ConflictCause {
     /// The database refused the write (row-level security, SQLSTATE `42501` or a
     /// zero-row UPDATE/DELETE). Not a version conflict (ADR-096 §7).
     Rls,
+    /// A note the person wrote that the cloud never received was kept on this device
+    /// when they were removed from the workspace (ADR-096 §7). Only ever the cause of a
+    /// notice; the record itself is an [`UnsyncedNoteAtRemoval`].
+    UnsyncedAtRemoval,
 }
 
 impl ConflictCause {
@@ -85,6 +89,7 @@ impl ConflictCause {
             ConflictCause::Occ => "occ",
             ConflictCause::DeleteWins => "delete_wins",
             ConflictCause::Rls => "rls",
+            ConflictCause::UnsyncedAtRemoval => "unsynced_at_removal",
         }
     }
 }
@@ -157,13 +162,80 @@ impl SupersededEdit {
     }
 }
 
-/// The on-disk line: a record tagged with its kind so the journal can grow the other
-/// Sync kind (`DuplicateReactiveCreate`, ADR-068 §4) without a format change.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum JournalLine {
-    SupersededEdit(SupersededEdit),
+/// Why a note counted as unsynced when the removal wipe reached it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsyncedReason {
+    /// The cloud never confirmed the note: it was created after the bind and no push
+    /// of it was ever acknowledged (a rejected insert, a push that was still queued).
+    NeverSynced,
+    /// The cloud holds an older version: the person edited the note after the last
+    /// version that was confirmed.
+    EditedSinceLastSync,
 }
+
+/// A note the person wrote that the cloud does not hold, saved on this device just
+/// before the removal wipe deleted it (ADR-096 §7). It carries what is needed to
+/// recover the note by hand: its text, properties, place in the outline and times.
+/// It is never replayed into the workspace automatically, and nothing here ever
+/// reaches a push payload or the cloud.
+///
+/// Only the person's OWN unsynced content is journaled: a note the cloud holds
+/// (everything the synced-state map records, at the version the cloud confirmed) is
+/// wiped without a record, because the person lost access to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnsyncedNoteAtRemoval {
+    pub node_id: String,
+    pub node_type: String,
+    pub content: String,
+    pub properties: Value,
+    /// The note's parent in the local outline when it was saved (`None` for a root).
+    pub parent_id: Option<String>,
+    /// The notes this note mentioned.
+    pub mentions: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub modified_at: DateTime<Utc>,
+    /// The local version the snapshot was read at.
+    pub local_version: i64,
+    /// The sweep mark recorded for this note: a version on the CLOUD's counter, for
+    /// information only (`None`: no mark). Whether the note was edited since the cloud
+    /// last held it is decided from the separate confirmed local version.
+    pub last_synced_version: Option<i64>,
+    pub reason: UnsyncedReason,
+    /// When the removal was detected on this device.
+    pub removed_at: DateTime<Utc>,
+    /// The name of the workspace the person was removed from (the journal is shared by
+    /// every database of this user).
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// When this record was written.
+    pub saved_at: DateTime<Utc>,
+}
+
+impl UnsyncedNoteAtRemoval {
+    /// What makes two records "the same note": its text and properties. Not the times,
+    /// and not the parent: a retried wipe sees the note after its parent was already
+    /// deleted, and that is still the same note.
+    fn fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}|{:?}|{:?}",
+            self.node_id, self.node_type, self.content, self.properties, self.mentions
+        )
+    }
+}
+
+/// Any record the journal holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JournalRecord {
+    SupersededEdit(SupersededEdit),
+    UnsyncedNoteAtRemoval(UnsyncedNoteAtRemoval),
+}
+
+/// The on-disk line is a [`JournalRecord`]: tagged with its kind so the journal can
+/// grow the other Sync kind (`DuplicateReactiveCreate`, ADR-068 §4) without a format
+/// change.
+type JournalLine = JournalRecord;
 
 /// What the app is told when an edit is superseded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +382,10 @@ struct Book {
     /// When each group was first protected (unix seconds), persisted so a group that
     /// is never released expires instead of pinning records forever.
     protected_at: HashMap<String, i64>,
+    /// Fingerprints of the [`UnsyncedNoteAtRemoval`] records on disk, read from the
+    /// files on first use and kept current by every append. A retry of an unfinished
+    /// wipe consults it so a note is never saved twice.
+    unsynced_seen: Option<HashSet<String>>,
 }
 
 impl Book {
@@ -513,7 +589,7 @@ impl ConflictJournal {
 
     /// `Ok(true)` when a line was written, `Ok(false)` for a skipped exact repeat.
     fn append(&self, edit: &SupersededEdit) -> std::io::Result<bool> {
-        let line = serde_json::to_string(&JournalLine::SupersededEdit(edit.clone()))
+        let line = serde_json::to_string(&JournalRecord::SupersededEdit(edit.clone()))
             .map_err(std::io::Error::other)?;
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
         let print = fingerprint(edit);
@@ -527,6 +603,48 @@ impl ConflictJournal {
                 }
             }
         }
+        self.write_line_locked(&line)?;
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        if b.last.len() >= MAX_REMEMBERED {
+            b.last.clear();
+        }
+        let epoch = b.epoch;
+        b.last.insert(edit.node_id.clone(), (print, epoch));
+        Ok(true)
+    }
+
+    /// Open the current file for appending. A crash can leave a torn last line with no
+    /// newline; a record appended to it would fuse with the torn text and neither would
+    /// parse, so the torn line is ended first (it stays unreadable on its own, as
+    /// before, and the new record is a line of its own).
+    fn open_for_append(&self) -> std::io::Result<std::fs::File> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut tail = [0u8; 1];
+        let torn = match std::fs::File::open(&self.path) {
+            Ok(mut f) => {
+                let len = f.metadata()?.len();
+                len > 0 && {
+                    f.seek(SeekFrom::Start(len - 1))?;
+                    f.read_exact(&mut tail)?;
+                    tail[0] != b'\n'
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        if torn {
+            file.write_all(b"\n")?;
+        }
+        Ok(file)
+    }
+
+    /// Rotate if due, then append `line` whole and make it durable. The caller holds
+    /// `self.io`.
+    fn write_line_locked(&self, line: &str) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -539,10 +657,15 @@ impl ConflictJournal {
                 let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
                 for l in old.lines().filter(|l| !l.trim().is_empty()) {
                     total += 1;
-                    if let Ok(JournalLine::SupersededEdit(e)) = serde_json::from_str(l) {
-                        if b.is_protected(&e.node_id) {
-                            carried.push(l.to_string());
+                    match serde_json::from_str::<JournalLine>(l) {
+                        Ok(JournalRecord::SupersededEdit(e)) if b.is_protected(&e.node_id) => {
+                            carried.push(l.to_string())
                         }
+                        // A removed person's unsynced note was deleted from the
+                        // database right after it was written here: this is its only
+                        // copy, so rotation never drops it.
+                        Ok(JournalRecord::UnsyncedNoteAtRemoval(_)) => carried.push(l.to_string()),
+                        _ => {}
                     }
                 }
             }
@@ -550,10 +673,7 @@ impl ConflictJournal {
             // below then moves them into `.1` together with it. Only after that is
             // the old `.1` replaced, so a failed write here leaves it intact.
             if !carried.is_empty() {
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)?;
+                let mut f = self.open_for_append()?;
                 for l in &carried {
                     f.write_all(format!("{l}\n").as_bytes())?;
                 }
@@ -574,10 +694,7 @@ impl ConflictJournal {
             sync_dir(self.path.parent())?;
         }
         let created = !self.path.exists();
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut file = self.open_for_append()?;
         // One write per record so a crash cannot leave half a line followed by a
         // good one.
         file.write_all(format!("{line}\n").as_bytes())?;
@@ -590,18 +707,98 @@ impl ConflictJournal {
             // loss can lose the whole file though its data was flushed.
             sync_dir(self.path.parent())?;
         }
-        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
-        if b.last.len() >= MAX_REMEMBERED {
-            b.last.clear();
+        Ok(())
+    }
+
+    /// Save a removed person's unsynced note (ADR-096 §7) and notify. Called BEFORE
+    /// the removal wipe deletes the note: `Ok` means the line is flushed to disk, so
+    /// the caller may delete; any `Err` means the note must be kept. `Ok(false)` is a
+    /// note whose identical record is already on disk (a retry of an unfinished
+    /// wipe), which counts as saved and is not announced again.
+    pub fn record_unsynced_note(&self, note: &UnsyncedNoteAtRemoval) -> std::io::Result<bool> {
+        let line = serde_json::to_string(&JournalRecord::UnsyncedNoteAtRemoval(note.clone()))
+            .map_err(std::io::Error::other)?;
+        let print = note.fingerprint();
+        let written = {
+            let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
+            let known = self.unsynced_fingerprints_locked();
+            if known.contains(&print) {
+                false
+            } else {
+                self.write_line_locked(&line)?;
+                let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+                b.unsynced_seen
+                    .get_or_insert_with(HashSet::new)
+                    .insert(print);
+                true
+            }
+        };
+        if written {
+            info!(node_id = %note.node_id, "conflict journal: saved a note that was not synced when its writer was removed");
+            let _ = self.notices.send(ConflictNotice {
+                node_id: note.node_id.clone(),
+                cause: ConflictCause::UnsyncedAtRemoval,
+                detected_at: note.saved_at,
+            });
         }
-        let epoch = b.epoch;
-        b.last.insert(edit.node_id.clone(), (print, epoch));
-        Ok(true)
+        Ok(written)
+    }
+
+    /// The fingerprints of the unsynced-note records on disk (read once, then kept
+    /// current). The caller holds `self.io`.
+    fn unsynced_fingerprints_locked(&self) -> HashSet<String> {
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        // A journal file that was removed under a running daemon makes the cache stale.
+        if !self.path.exists() && !self.rotated_path().exists() {
+            b.unsynced_seen = None;
+        }
+        if b.unsynced_seen.is_none() {
+            let mut seen = HashSet::new();
+            for path in [self.rotated_path(), self.path.clone()] {
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for l in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(JournalRecord::UnsyncedNoteAtRemoval(n)) = serde_json::from_str(l) {
+                        seen.insert(n.fingerprint());
+                    }
+                }
+            }
+            b.unsynced_seen = Some(seen);
+        }
+        b.unsynced_seen.clone().unwrap_or_default()
+    }
+
+    /// Every unsynced-note record still on disk, oldest first.
+    pub fn read_unsynced_notes(&self) -> Vec<UnsyncedNoteAtRemoval> {
+        self.read_records()
+            .into_iter()
+            .filter_map(|r| match r {
+                JournalRecord::UnsyncedNoteAtRemoval(n) => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The path of the current generation.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Every record still on disk, oldest first (older generation, then current).
     /// Lines that do not parse (a torn tail, a future kind) are skipped.
     pub fn read_all(&self) -> Vec<SupersededEdit> {
+        self.read_records()
+            .into_iter()
+            .filter_map(|r| match r {
+                JournalRecord::SupersededEdit(e) => Some(e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every record of every kind still on disk, oldest first.
+    pub fn read_records(&self) -> Vec<JournalRecord> {
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = Vec::new();
         for path in [self.rotated_path(), self.path.clone()] {
@@ -610,7 +807,7 @@ impl ConflictJournal {
             };
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
                 match serde_json::from_str::<JournalLine>(line) {
-                    Ok(JournalLine::SupersededEdit(e)) => out.push(e),
+                    Ok(r) => out.push(r),
                     Err(e) => {
                         warn!(error = %e, file = %path.display(), "conflict journal: skipping unreadable line")
                     }
@@ -1049,5 +1246,143 @@ mod tests {
                 code
             )));
         }
+    }
+
+    fn unsynced(id: &str, content: &str) -> UnsyncedNoteAtRemoval {
+        UnsyncedNoteAtRemoval {
+            node_id: id.into(),
+            node_type: "text".into(),
+            content: content.into(),
+            properties: serde_json::json!({"k": 1}),
+            parent_id: Some("parent".into()),
+            mentions: vec!["m1".into()],
+            created_at: DateTime::from_timestamp(1_000, 0).unwrap(),
+            modified_at: DateTime::from_timestamp(2_000, 0).unwrap(),
+            local_version: 2,
+            last_synced_version: None,
+            reason: UnsyncedReason::NeverSynced,
+            removed_at: DateTime::from_timestamp(3_000, 0).unwrap(),
+            workspace: Some("Acme".into()),
+            saved_at: DateTime::from_timestamp(3_001, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_unsynced_note_round_trips_as_its_own_kind_and_stays_out_of_the_edit_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        let n = unsynced("n1", "my note");
+        assert!(j.record_unsynced_note(&n).unwrap());
+        j.record(&edit("n2", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.read_unsynced_notes(), vec![n]);
+        assert_eq!(
+            j.read_all().len(),
+            1,
+            "a superseded-edit reader never sees a note"
+        );
+        let text = std::fs::read_to_string(dir.path().join("j.jsonl")).unwrap();
+        let v: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(v["kind"], "unsynced_note_at_removal");
+        assert_eq!(v["reason"], "never_synced");
+    }
+
+    #[test]
+    fn an_unsynced_note_is_saved_once_even_across_a_restart_and_announced_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = ConflictJournal::for_user(root, "alice", notice_channel());
+        let mut rx = first.subscribe();
+        let n = unsynced("n1", "my note");
+        assert!(first.record_unsynced_note(&n).unwrap());
+        // Same note, different times and parent (the retry saw it after its parent was wiped).
+        let mut again = n.clone();
+        again.parent_id = None;
+        again.saved_at = DateTime::from_timestamp(9_000, 0).unwrap();
+        assert!(!first.record_unsynced_note(&again).unwrap());
+        drop(first);
+        let second = ConflictJournal::for_user(root, "alice", notice_channel());
+        assert!(
+            !second.record_unsynced_note(&again).unwrap(),
+            "read back from disk"
+        );
+        // The note changed: it is a new record.
+        assert!(second
+            .record_unsynced_note(&unsynced("n1", "edited"))
+            .unwrap());
+        assert_eq!(second.read_unsynced_notes().len(), 2);
+        let notice = rx.try_recv().unwrap();
+        assert_eq!(notice.cause, ConflictCause::UnsyncedAtRemoval);
+        assert_eq!(notice.node_id, "n1");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rotation_never_drops_an_unsynced_note() {
+        let dir = tempfile::tempdir().unwrap();
+        // Cap of 1 byte: every append after the first rotates.
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&unsynced("keep", "only copy"))
+            .unwrap();
+        for id in ["a", "b", "c", "d"] {
+            j.record(&edit(id, ConflictCause::Occ)).unwrap();
+        }
+        assert_eq!(
+            j.read_unsynced_notes()
+                .iter()
+                .map(|n| n.node_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep"]
+        );
+        // The ordinary edits rotated out as before.
+        assert!(j.dropped_on_rotation() >= 1);
+        assert_eq!(j.read_all().len(), 2);
+    }
+
+    /// A crash leaves a torn last line with no newline. Rotation then carries the
+    /// protected note onto the end of that file: it must start a line of its own
+    /// instead of fusing with the torn text (which would lose the only copy). A plain
+    /// record appended after a torn tail is a line of its own too.
+    #[test]
+    fn a_carried_note_does_not_fuse_with_a_torn_tail() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, 1);
+        j.record_unsynced_note(&unsynced("keep", "only copy"))
+            .unwrap();
+        j.record(&edit("a", ConflictCause::Occ)).unwrap(); // "keep" now sits in `.1`
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("j.jsonl"))
+            .unwrap();
+        write!(f, "{{\"kind\":\"superseded_edit\",\"node_id\":").unwrap(); // torn, no newline
+        drop(f);
+
+        // Rotates: carries "keep" onto the torn file, then moves it to `.1`.
+        j.record(&edit("b", ConflictCause::Occ)).unwrap();
+        j.record(&edit("c", ConflictCause::Occ)).unwrap(); // and again, to prove it lasts
+
+        let notes = j.read_unsynced_notes();
+        assert_eq!(
+            notes.iter().map(|n| n.node_id.as_str()).collect::<Vec<_>>(),
+            vec!["keep"],
+            "the only copy survived the rotation after a torn tail"
+        );
+        assert_eq!(notes[0].content, "only copy");
+    }
+
+    #[test]
+    fn a_failed_write_is_an_error_and_announces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let j = ConflictJournal::at(
+            blocker.join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        );
+        let mut rx = j.subscribe();
+        assert!(j.record_unsynced_note(&unsynced("n1", "x")).is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(j.read_unsynced_notes().is_empty());
     }
 }

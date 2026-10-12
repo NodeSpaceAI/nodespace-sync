@@ -173,7 +173,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     ));
     set_process_journal(journal.clone());
     let conflicts = ConflictHandling::new(
-        journal,
+        journal.clone(),
         Arc::new(DaemonLocalResolver {
             ns: sync_service_local.clone(),
             sync_state: handles.sync_state.clone(),
@@ -267,6 +267,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             &token.access_token,
             &sync_service_local,
             &handles.sync_state,
+            &journal,
         )
         .await;
         if gate != Gate::Proceed {
@@ -1427,7 +1428,7 @@ impl PushSweepContext {
         // `(id, cloud_version)` marks to record. Kept separate from `landed` because
         // the version to record is the one the CLOUD row holds, which equals the
         // local version only for a genuine INSERT.
-        let mut synced: Vec<(String, u64)> = Vec::new();
+        let mut synced: Vec<(String, u64, u64)> = Vec::new();
         // Ids the cloud already held — reconciled against the live cloud row after
         // the insert pass (below) instead of being recorded as pushed.
         let mut to_reconcile: Vec<String> = Vec::new();
@@ -1477,7 +1478,7 @@ impl PushSweepContext {
                             c.rls_insert_cleared(&id).await;
                         }
                         if let Some(&v) = local_versions.get(&id) {
-                            synced.push((id.clone(), v));
+                            synced.push((id.clone(), v, v));
                         }
                         landed.push(id.clone());
                     }
@@ -1593,7 +1594,10 @@ impl PushSweepContext {
                                 .await
                                 .insert(id.clone(), local_v);
                         }
-                        synced.push((id, v));
+                        // The mark is the cloud's counter; the confirmed version is the
+                        // LOCAL snapshot that was pushed (the two are independent).
+                        let local_v = local_versions.get(&id).copied().unwrap_or(0);
+                        synced.push((id, v, local_v));
                     }
                     // The cloud row stands. Record the local version it was yielded
                     // AT so the node stops being re-probed on every trigger, and
@@ -1704,7 +1708,11 @@ impl PushSweepContext {
     /// memory describe writes that already reached the cloud — losing them is worse
     /// than the extra flush, since the next sweep would then reason from a base it
     /// knows to be stale. `mark_synced` is monotonic, so re-recording is harmless.
-    async fn record_synced(&self, synced: &mut Vec<(String, u64)>, poisoned: &mut Vec<String>) {
+    async fn record_synced(
+        &self,
+        synced: &mut Vec<(String, u64, u64)>,
+        poisoned: &mut Vec<String>,
+    ) {
         if !poisoned.is_empty() {
             let mut p = self.poisoned.lock().await;
             for id in poisoned.drain(..) {
@@ -1715,8 +1723,9 @@ impl PushSweepContext {
             return;
         }
         let mut st = self.sync_state.lock().await;
-        for (id, v) in synced.drain(..) {
+        for (id, v, local_v) in synced.drain(..) {
             st.mark_synced(&id, v);
+            st.confirm_local(&id, local_v);
         }
         if let Err(e) = st.save() {
             warn!(error = %e, "unsynced push sweep: state save failed");
@@ -2018,6 +2027,13 @@ impl PushSweepContext {
                 if move_converged {
                     ReconcileOutcome::Pushed(cloud_version_for_echo(cloud_version, id))
                 } else {
+                    // The content landed although the mark is withheld: remember
+                    // the pushed snapshot (local version space), durably.
+                    {
+                        let mut st = self.sync_state.lock().await;
+                        st.confirm_local(id, node.version.max(0) as u64);
+                        let _ = st.flush_node_marks();
+                    }
                     debug!(node = %id, "unsynced push sweep: has_child edge move did not fully converge (stale edge may remain) — deferring so the push_children_edges backstop keeps a chance to retire the duplicate");
                     ReconcileOutcome::Deferred
                 }
@@ -3162,6 +3178,160 @@ mod tests {
             Some(8),
             "recorded at the version the rebase produced — recording the local version \
              (3) is what hid the unpushed edit from every later sweep"
+        );
+    }
+
+    async fn journal_wipe(
+        ns: &Arc<NodeService>,
+        sync_state: &Arc<Mutex<SyncStateManager>>,
+        dir: &std::path::Path,
+    ) -> Vec<nodespace_sync::conflict_journal::UnsyncedNoteAtRemoval> {
+        let journal = Arc::new(nodespace_sync::conflict_journal::ConflictJournal::at(
+            dir.join("journal.jsonl"),
+            nodespace_sync::conflict_journal::ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        super::super::status::wipe_workspace_data(ns, sync_state, &journal)
+            .await
+            .unwrap();
+        journal.read_unsynced_notes()
+    }
+
+    /// REVIEW REPRO (A): offline edits pushed by the connect-heal sweep. The sweep
+    /// writes the cloud row at cloud+1 and records THAT (cloud-space) number, so
+    /// `confirmed_local_version` (max with it) sits far below the local row, which
+    /// holds exactly the text the cloud just accepted. A removal now journals it.
+    #[tokio::test]
+    async fn journal_sweep_pushed_offline_edits_are_not_journaled_at_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(
+            dir.path(),
+            &["e1", "e2", "e3", "e4", "offline text the cloud now holds"],
+        )
+        .await;
+        assert_eq!(ns.get_node(&id).await.unwrap().unwrap().version, 6);
+        // Cloud row still at the base this device last synced (v1): a plain fast-forward.
+        let script: Arc<CloudScript> = Arc::new(|method, path| {
+            match method {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "GET" => (
+                200,
+                r#"[{"version":1,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#
+                    .to_string(),
+            ),
+            "PATCH" => (200, r#"[{"version":2}]"#.to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&id, 1);
+            st.save().unwrap();
+        }
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let patched =
+            seen.lock().unwrap().iter().any(|(m, _, body)| {
+                m == "PATCH" && body.contains("offline text the cloud now holds")
+            });
+        assert!(patched, "the sweep pushed the offline text to the cloud");
+        let st = sync_state
+            .lock()
+            .await
+            .get_node_state(&id)
+            .cloned()
+            .unwrap();
+        eprintln!(
+            "after sweep: last_synced={} confirmed={} local=6",
+            st.last_synced_cloud_version, st.confirmed_local_version
+        );
+
+        let saved = journal_wipe(&ns, &sync_state, dir.path()).await;
+        assert!(
+            saved.is_empty(),
+            "the text the cloud holds was journaled: {saved:?}"
+        );
+    }
+
+    /// REVIEW REPRO (B): a rebase onto a cloud row a peer advanced records cloud+1 as
+    /// the confirmed version although the local row is BELOW it. Every later local
+    /// edit up to that number then looks cloud-held and is wiped without a record.
+    #[tokio::test]
+    async fn journal_edits_after_a_rebase_onto_a_higher_cloud_version_are_journaled() {
+        use nodespace_core::NodeUpdate;
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) =
+            local_node_with_edits(dir.path(), &["offline edit one", "offline edit two"]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, path| {
+            match method {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "GET" => (
+                200,
+                r#"[{"version":7,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#
+                    .to_string(),
+            ),
+            "PATCH" => (200, r#"[{"version":8}]"#.to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&id, 1);
+            st.save().unwrap();
+        }
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        // The person then types offline (or after the cloud stopped taking writes).
+        let v = ns.get_node(&id).await.unwrap().unwrap().version; // 3
+        ns.update_node(
+            &id,
+            v,
+            NodeUpdate {
+                content: Some("typed after the rebase, never pushed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let st = sync_state
+            .lock()
+            .await
+            .get_node_state(&id)
+            .cloned()
+            .unwrap();
+        eprintln!(
+            "after rebase: last_synced={} confirmed={} local={}",
+            st.last_synced_cloud_version,
+            st.confirmed_local_version,
+            v + 1
+        );
+
+        let saved = journal_wipe(&ns, &sync_state, dir.path()).await;
+        assert!(
+            saved
+                .iter()
+                .any(|n| n.content == "typed after the rebase, never pushed"),
+            "the unsynced edit escaped the journal: {saved:?}"
         );
     }
 

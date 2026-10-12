@@ -267,6 +267,10 @@ message ConflictNotification {
     DELETE_WINS       = 2;
     // The database refused the write (row-level security); not a version conflict.
     RLS               = 3;
+    // A note the person wrote that the cloud never received was saved in the local
+    // journal when they were removed from the workspace, just before its data was
+    // wiped from this device. One notification per saved note.
+    UNSYNCED_AT_REMOVAL = 4;
   }
   string node_id = 1;
   Cause cause = 2;

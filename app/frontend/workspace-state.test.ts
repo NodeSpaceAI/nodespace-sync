@@ -7,6 +7,8 @@ import {
   CONFLICT_TEXT_MANY,
   DELETED_TEXT,
   REFUSED_TEXT,
+  UNSYNCED_TEXT,
+  UNSYNCED_TEXT_MANY,
   REFUSED_TEXT_MANY,
   REMOVED_MESSAGE,
   SUSPENDED_MESSAGE,
@@ -219,6 +221,15 @@ describe('the conflict toast', () => {
 
   it('a delete that won says so', () => {
     expect(toastLines(onConflictEvent(initialToaster, event('n1', 'DELETE_WINS'), 1000))).toEqual([DELETED_TEXT]);
+  });
+
+  it('notes saved at removal say how many and where they are, apart from every other conflict', () => {
+    const one = onConflictEvent(initialToaster, event('n1', 'UNSYNCED_AT_REMOVAL'), 1000);
+    expect(toastLines(one)).toEqual([UNSYNCED_TEXT]);
+    const two = onConflictEvent(onConflictEvent(one, event('n2', 'UNSYNCED_AT_REMOVAL'), 1100), event('n2', 'UNSYNCED_AT_REMOVAL'), 1200);
+    expect(toastLines(two)).toEqual([UNSYNCED_TEXT_MANY(2)]);
+    expect(UNSYNCED_TEXT_MANY(3)).toBe('3 notes you wrote were not yet synced when you were removed from the workspace. They are saved on this device.');
+    expect(toastLines(onConflictEvent(two, event('n3'), 1300))).toEqual([CONFLICT_TEXT, UNSYNCED_TEXT_MANY(2)]);
   });
 
   it('mixed causes give one line per kind in one toast', () => {

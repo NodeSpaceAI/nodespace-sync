@@ -180,6 +180,21 @@ pub struct NodeSyncState {
     pub idempotency_key: Option<String>,
     /// Last error encountered for this node (cleared on success)
     pub last_error: Option<SyncError>,
+    /// The LOCAL row version at which this device's row held exactly the cloud's
+    /// content: set when a pull landed the cloud row (the version it landed at, which
+    /// after a version tie the cloud won is ONE ABOVE `last_synced_cloud_version`) and
+    /// when a push was acknowledged. `0` = never confirmed. Unlike the sweep mark above
+    /// it is never lowered to steer the push sweep, so "the local row is past this" means
+    /// exactly "edited here since the cloud last held its text". The removal journal
+    /// reads it to tell the cloud's own text from the person's unsynced edit.
+    #[serde(default)]
+    pub confirmed_local_version: u64,
+    /// Set durably BEFORE a pulled row is written to the local database and cleared
+    /// once the apply is settled. If the daemon dies in between, the row is present
+    /// locally without a confirmed mark; this flag is then the evidence that it came
+    /// from the cloud, so the removal journal never saves it as a never-synced note.
+    #[serde(default)]
+    pub incoming_from_cloud: bool,
 }
 
 impl NodeSyncState {
@@ -191,6 +206,8 @@ impl NodeSyncState {
             pending_confirmation: None,
             idempotency_key: None,
             last_error: None,
+            confirmed_local_version: 0,
+            incoming_from_cloud: false,
         }
     }
 }
@@ -452,6 +469,8 @@ mod tests {
                 error_codes::QUERY_TIMEOUT,
                 "query stalled",
             )),
+            confirmed_local_version: 0,
+            incoming_from_cloud: false,
         };
 
         let json = serde_json::to_string(&state).expect("serialization failed");

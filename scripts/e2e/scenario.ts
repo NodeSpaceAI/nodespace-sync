@@ -25,7 +25,9 @@ const journalRecords = (d: Daemon) => {
 };
 const page = (b: { status: number; text: string }) => `${b.status} ${b.text.replace(/<style[\s\S]*?<\/style>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 200)}`;
 const dO = new Daemon("o", syncRepo, bin), dM = new Daemon("m", syncRepo, bin);
-let oNode = "", mAiChat = "", mHasNode = false;
+let oNode = "", mAiChat = "", mUnsynced = "", mHasNode = false;
+const M_UNSYNCED_TEXT = "unsynced note M wrote right after the removal";
+const unsyncedRecords = (d: Daemon) => journalRecords(d).filter((r) => r.includes("unsynced_note_at_removal"));
 let m10c: string[] = [];          // the chat, message and note M made while "Sync AI chats" was off (step 10c)
 let uploadedChats: string[] = []; // every chat-family row M's daemon is expected to have uploaded (steps 10g to 10j)
 
@@ -402,14 +404,17 @@ await step("13", "M edits, then O removes M (RemovePerson): cloud marks M remove
 
 // ADR: a chat that never synced is the person's own and survives the wipe. M's push is refused now, so a chat made
 // right after the removal can never have reached the cloud.
+dM.markNow(); // statuses from here on: only the removal's EVICTED counts (the note written in 13b is the first write the cloud refuses, so the removal can be reported during 13b)
 await step("13b", "M creates an AI chat right after the removal (it can never sync)", "core", async () => {
   const n = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "local chat of M", properties: JSON.stringify({ agent: "e2e" }) });
   mAiChat = n.nodeId; await sleep(3000);
   if (await cloudNode(mAiChat)) throw new Error("the chat reached the cloud although M was removed");
-  return `${mAiChat.slice(0, 8)} is local and unsynced`;
+  const t = await dM.client.call("node", "CreateNode", { nodeType: "text", content: M_UNSYNCED_TEXT });
+  mUnsynced = t.nodeId; await sleep(3000);
+  if (await cloudNode(mUnsynced)) throw new Error("the note reached the cloud although M was removed");
+  return `chat ${mAiChat.slice(0, 8)} and note ${mUnsynced.slice(0, 8)} are local and unsynced`;
 });
 
-dM.markNow(); // statuses from here on: only the removal's EVICTED counts
 await step("14", "M's daemon applies the removed state: wipes workspace data, keeps the local AI chat (detected on the first rejected write, well before the 5-minute timer)", "sync", async () => {
   await dM.client.call("node", "CreateNode", { nodeType: "text", content: "M writes after removal" }).catch(() => {});
   const t0 = Date.now();
@@ -422,8 +427,16 @@ await step("14", "M's daemon applies the removed state: wipes workspace data, ke
   const evicted = await until("M evicted status", async () => (dM.statuses.slice(dM.mark).find((x) => x.state === "EVICTED") ?? null), 30000).catch(() => null);
   if (!evicted) throw new Error("no EVICTED status was reported");
   if (evicted.reason !== "REMOVED") throw new Error(`the evicted state carried reason ${evicted.reason}, expected REMOVED (detail "${evicted.detail}")`);
+  // The note M wrote after the removal never reached the cloud: it is wiped from the database but saved in the journal, and
+  // nothing the cloud holds (M's earlier synced note, O's workspace node) is in the journal.
+  if (await dM.client.call("node", "GetNode", { nodeId: mUnsynced }).then(() => true, () => false)) throw new Error("the unsynced note is still in M's database");
+  const saved = unsyncedRecords(dM).filter((r) => r.includes(mUnsynced) && r.includes(M_UNSYNCED_TEXT));
+  if (saved.length !== 1) throw new Error(`expected exactly one journal record of the unsynced note, found ${saved.length} (${unsyncedRecords(dM).length} unsynced records in all)`);
+  const leaked = journalRecords(dM).filter((r) => r.includes("note by M before removal") || r.includes(oNode));
+  if (leaked.length) throw new Error(`the journal holds workspace content the cloud has: ${leaked[0].slice(0, 160)}`);
+  if (!dM.conflicts.some((c: any) => JSON.stringify(c).includes(mUnsynced) && JSON.stringify(c).includes("UNSYNCED_AT_REMOVAL"))) throw new Error(`no UNSYNCED_AT_REMOVAL notice reached the app (notices: ${JSON.stringify(dM.conflicts.slice(-3))})`);
   const sts = [...new Set(dM.statuses.map((x) => `${x.state}${x.reason && x.reason !== "REASON_UNSPECIFIED" ? "/" + x.reason : ""}${x.detail ? ":" + x.detail : ""}`))].slice(-3);
-  return `workspace node gone ${secs}s after M's first rejected write, local AI chat kept; EVICTED with reason ${evicted.reason}; M statuses: ${JSON.stringify(sts)}`;
+  return `workspace node gone ${secs}s after M's first rejected write, local AI chat kept; the unsynced note is in the journal (${unsyncedRecords(dM).length} saved) and was announced; no synced content in the journal; EVICTED with reason ${evicted.reason}; M statuses: ${JSON.stringify(sts)}`;
 });
 
 await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, clean rebind, no data resurrection", "sync", async () => {
@@ -455,6 +468,12 @@ await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, cle
   await dO.client.call("sync", "SetPersonRole", { personId: mrow.personNodeId, role: "member" });
   const demoted = (await q(`select role from ${SCHEMA}.auth_identities where supabase_uid = $1`, [M.id]))[0]?.role;
   if (demoted !== "member") throw new Error(`SetPersonRole with the ListPeople id left M as ${demoted}`);
+
+  // The saved note stays in the journal through the unbind, the re-add and the new sign-in, and is never replayed.
+  if (!unsyncedRecords(dM).some((r) => r.includes(mUnsynced) && r.includes(M_UNSYNCED_TEXT))) throw new Error("the saved note is gone from the journal after readmission");
+  if (await dM.client.call("node", "GetNode", { nodeId: mUnsynced }).then(() => true, () => false)) throw new Error("the saved note was put back into M's database");
+  if (await cloudNode(mUnsynced)) throw new Error("the saved note reached the cloud after readmission");
+
   return `AddPerson=${a.outcome} as tenant_admin (roster showed it before sign-in, then SetPersonRole by the list's id -> ${demoted}); identity ${row0?.status} -> ${row.status} (1 row); ${bound}; M's local copy of its own earlier note was wiped=${wipedNote}; cloud nodes ${cloudCountBeforeRemoval} -> ${cnt.n}, tombstones ${tomb.n} (unchanged), local AI chat kept (reached the cloud after readmission: ${!!chatCloud})`;
 });
 

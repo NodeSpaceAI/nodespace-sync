@@ -280,6 +280,55 @@ fn markable_nodes(page: &[RemoteApply], outcome: &PageApplyOutcome) -> Vec<(Stri
         .collect()
 }
 
+/// Apply one row of the gained-collection replay. The caller holds the apply gate.
+/// Returns `false` when the row failed to apply.
+///
+/// Leaves the evidence the removal journal reads, as every path that writes cloud
+/// rows does: the row is flagged durably before the write, and settled after (the
+/// confirmed version is the landed one when the row holds the cloud's text).
+pub(super) async fn apply_gained_row(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    pending_edges: &Arc<Mutex<Vec<super::apply::PendingEdge>>>,
+    order_cache: &OrderCache,
+    change: &RemoteApply,
+) -> bool {
+    let (incoming_id, cloud_v) = match change.synced_node() {
+        Some((id, v)) => (Some(id), Some(v)),
+        None => (None, None),
+    };
+    if let Some(id) = &incoming_id {
+        let mut st = sync_state.lock().await;
+        st.note_incoming(std::slice::from_ref(id));
+        if let Err(e) = st.flush_node_marks() {
+            warn!(node_id = %id, error = %e, "membership reconcile: could not persist the incoming-row flag");
+        }
+    }
+    let result = apply_change(ns, pending_edges, order_cache, change.clone()).await;
+    if let Some(id) = incoming_id {
+        let landed = match &result {
+            Ok(a) if a.converged => match (a.local_version, cloud_v) {
+                (Some(v), Some(cv)) => Some((v.max(0) as u64, cv)),
+                // Own echo: the gate matched local version == cloud version.
+                (None, Some(cv)) => Some((cv, cv)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut st = sync_state.lock().await;
+        match landed {
+            Some((local_v, cv)) => {
+                st.mark_synced_landed(&id, synced_mark_version(local_v, cv), local_v)
+            }
+            None => st.settle_incoming(std::slice::from_ref(&id)),
+        }
+        if let Err(e) = st.flush_node_marks() {
+            warn!(node_id = %id, error = %e, "membership reconcile: could not persist the confirmed version");
+        }
+    }
+    result.is_ok()
+}
+
 pub async fn run_reconnect_replay(
     config: &SyncConfig,
     jwt: &str,
@@ -352,6 +401,19 @@ pub async fn run_reconnect_replay(
                 // marks below are recorded.
                 let apply_gate = sync_state.lock().await.apply_gate();
                 let apply_step = apply_gate.lock().await;
+                // Write-ahead, durable before the page is written: these rows are
+                // about to come from the cloud (see `note_incoming`).
+                let page_ids: Vec<String> = page
+                    .iter()
+                    .filter_map(|c| c.synced_node().map(|(id, _)| id))
+                    .collect();
+                if !page_ids.is_empty() {
+                    let mut st = sync_state.lock().await;
+                    st.note_incoming(&page_ids);
+                    if let Err(e) = st.flush_node_marks() {
+                        warn!(error = %e, "reconnect: could not persist the incoming-row flags");
+                    }
+                }
                 let page_batch = ns.begin_batch_emit();
                 let outcome =
                     apply_node_upserts_batched(ns, &pending_edges, &order_cache, page).await;
@@ -369,6 +431,8 @@ pub async fn run_reconnect_replay(
                 let marked = markable_nodes(page, &outcome);
                 // A page of nothing but tombstones and declined rows marks nothing —
                 // skip the read and the lock rather than round-trip on an empty id set.
+                let marked_ids: std::collections::HashSet<String> =
+                    marked.iter().map(|(id, _)| id.clone()).collect();
                 if !marked.is_empty() {
                     let ids: Vec<String> = marked.iter().map(|(id, _)| id.clone()).collect();
                     let local_versions =
@@ -387,8 +451,33 @@ pub async fn run_reconnect_replay(
                             // Marking the raw cloud number there would put the node
                             // permanently beyond the sweep's reach.
                             let local_v = node.version.max(0) as u64;
-                            st.mark_synced(&id, synced_mark_version(local_v, cloud_v));
+                            st.mark_synced_landed(
+                                &id,
+                                synced_mark_version(local_v, cloud_v),
+                                local_v,
+                            );
                         }
+                    }
+                }
+                // Settled: drop the write-ahead flags (rows the gate declined keep
+                // their own text) and put the marks on disk now.
+                // A halted page leaves the rows past its applied prefix flagged: some of
+                // them may have been written by the bulk step before the failure, and
+                // the replay that retries them settles them.
+                let settle_ids: Vec<String> = page_ids
+                    .iter()
+                    .filter(|id| {
+                        !outcome.halted
+                            || marked_ids.contains(*id)
+                            || outcome.gate_declined.contains(*id)
+                    })
+                    .cloned()
+                    .collect();
+                if !settle_ids.is_empty() {
+                    let mut st = sync_state.lock().await;
+                    st.settle_incoming(&settle_ids);
+                    if let Err(e) = st.flush_node_marks() {
+                        warn!(error = %e, "reconnect: could not persist the page's sync marks");
                     }
                 }
                 drop(apply_step);
@@ -864,9 +953,7 @@ pub async fn reconcile_membership(
                     // for the length of the whole gained batch.
                     let apply_gate = sync_state.lock().await.apply_gate();
                     let _apply_step = apply_gate.lock().await;
-                    if apply_change(ns, &pending_edges, &order_cache, change.clone())
-                        .await
-                        .is_err()
+                    if !apply_gained_row(ns, sync_state, &pending_edges, &order_cache, change).await
                     {
                         all_applied = false;
                     }
