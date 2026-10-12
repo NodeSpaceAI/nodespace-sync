@@ -12,6 +12,8 @@ export const SCRIPTS = join(REPO, 'scripts');
 export const RES = join(SCRIPTS, 'pkg-resources');
 export const LIB = join(SCRIPTS, 'pkg-lib.sh');
 export const onMac = process.platform === 'darwin';
+/** The Sync release version, read as build-sync-pkg.sh reads it (app/Cargo.toml is the one place it is set). */
+export const SYNC_VERSION = /^version *= *"([^"]+)"/m.exec(readFileSync(join(REPO, 'app', 'Cargo.toml'), 'utf8'))![1];
 
 const cleanups: string[] = [];
 export function tmp(prefix = 'pkgt-'): string {
@@ -86,7 +88,7 @@ export function writeInfoPlist(app: string, o: AppOptions = {}): void {
     join(app, 'Contents', 'Info.plist'),
     `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>${key('CFBundleIdentifier', o.identifier ?? 'com.nodespace.desktop')}${key('CFBundleShortVersionString', o.version ?? '0.1.0')}${key('NodeSpaceProduct', o.product === undefined ? 'sync' : o.product)}${key('NodeSpaceCoreVersion', o.coreVersion === undefined ? '0.3.4' : o.coreVersion)}</dict></plist>
+<plist version="1.0"><dict>${key('CFBundleIdentifier', o.identifier ?? 'com.nodespace.desktop')}${key('CFBundleShortVersionString', o.version ?? SYNC_VERSION)}${key('NodeSpaceProduct', o.product === undefined ? 'sync' : o.product)}${key('NodeSpaceCoreVersion', o.coreVersion === undefined ? '0.3.4' : o.coreVersion)}</dict></plist>
 `,
   );
 }

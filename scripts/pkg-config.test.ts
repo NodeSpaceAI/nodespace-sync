@@ -68,6 +68,37 @@ describe('release configuration', () => {
   });
 });
 
+// One plist in /Library/LaunchAgents serves every user who logs in, and launchd takes its strings
+// literally: no ~, no variables, no working directory to resolve a relative path against. A path it
+// cannot open (the 0.1.0 installer's ~/Library/Logs/... log path) fails every spawn with EX_CONFIG,
+// so the daemon never starts. The daemon opens its own log instead (nodespaced-sync/src/service_log.rs).
+describe('the LaunchAgent plist names only paths launchd can open', () => {
+  const strings = (text: string) => [...text.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]);
+  const looksLikePath = (v: string) => v.includes('/') && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v);
+  const unusable = (text: string) =>
+    strings(text).filter((v) => v.startsWith('~') || v.startsWith('$') || (looksLikePath(v) && !v.startsWith('/')));
+
+  test('no string value starts with ~ or $ or is a relative path', () => {
+    expect(strings(read(TEMPLATE)).length).toBeGreaterThan(0);
+    expect(unusable(read(TEMPLATE))).toEqual([]);
+  });
+
+  test('the check catches each kind of path launchd cannot open', () => {
+    for (const bad of ['~/Library/Logs/com.nodespace/nodespaced.log', '$HOME/x.log', '${HOME}/x.log', 'Library/Logs/x.log']) {
+      expect(unusable(read(TEMPLATE).replace('<string>--tray</string>', `<string>${bad}</string>`))).toEqual([bad]);
+    }
+    expect(unusable('<string>https://abcdef.supabase.co</string><string>/usr/local/bin/nodespaced</string>')).toEqual([]);
+  });
+
+  test('there is no log path at all: one machine-wide plist cannot name a per-user file', () => {
+    expect(read(TEMPLATE)).not.toMatch(/<key>Standard(Out|Error)Path<\/key>/);
+  });
+
+  test('no comment claims launchd expands ~', () => {
+    expect(read(TEMPLATE)).not.toMatch(/expand(s|ed)?\s+~|~[^\n]*\bexpand/i);
+  });
+});
+
 describe.skipIf(!onMac)('the LaunchAgent plist', () => {
   const render = (env: Record<string, string>, template = TEMPLATE) => {
     const out = join(tmp(), 'out.plist');

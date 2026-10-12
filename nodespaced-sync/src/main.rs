@@ -31,6 +31,13 @@
 //! Quit, a signal, the incompatible-database refusal, a held lock) and non-zero
 //! on a crash. See [`launch`] for the pure parts.
 //!
+//! ## Log
+//!
+//! The installer's machine-wide LaunchAgent names no log file, so launchd leaves
+//! stdout and stderr on `/dev/null`; on macOS the daemon then writes to
+//! `<state dir>/logs/nodespaced.log` itself (`service_log`). Core's stdio rotation
+//! keeps whatever regular file is behind stdout and stderr bounded.
+//!
 //! A release binary parses no other flag and reads only the three plist variables
 //! plus `NODESPACED_SOCKET` (see [`Args`]); the dev harnesses that run several
 //! daemons on one machine use the debug-only flags.
@@ -78,6 +85,8 @@ use tracing::{error, info, warn};
 mod auth;
 mod cloud_sync;
 mod launch;
+#[cfg(target_os = "macos")]
+mod service_log;
 mod sync_settings;
 
 /// Generated proto types for `nodespace.sync.v1`.
@@ -561,6 +570,13 @@ fn main() -> Result<()> {
 
     let args = Args::for_process();
 
+    // The installer's machine-wide LaunchAgent names no log file (launchd does not
+    // expand `~`, and one plist serves every user), so launchd leaves stdout and
+    // stderr on /dev/null: point them at this user's log before anything is logged.
+    // After the arguments are accepted, so a refused argument creates nothing.
+    #[cfg(target_os = "macos")]
+    service_log::redirect_null_stdio_to_log();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -582,6 +598,12 @@ fn main() -> Result<()> {
         Some(lock) => lock,
         None => return Ok(()),
     };
+
+    // Keep the regular file behind stdout/stderr bounded, as core's daemon does: the
+    // log opened above, or one a service manager names. After the lock, so only the
+    // daemon that serves rotates it.
+    #[cfg(unix)]
+    nodespace_daemon::stdio_log_rotation::spawn();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
