@@ -173,6 +173,19 @@ await step("10", "M pulls O's node", "sync", async () => {
   mHasNode = true; return `M has "${n.nodeData.content}"`;
 });
 
+await step("10a", "a clean join journals nothing: after O's first sync and M's join, neither device has a conflict journal record or a WatchConflicts notice, and the extension's own schema never reached the cloud", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  await new Promise((r) => setTimeout(r, 8000)); // let a push sweep and a reconnect catch-up run on both devices
+  for (const [label, d] of [["O", dO], ["M", dM]] as const) {
+    const records = journalRecords(d);
+    if (records.length) throw new Error(`${label}'s conflict journal is not empty after a clean join: ${records.join(" | ").slice(0, 600)}`);
+    if (d.conflicts.length) throw new Error(`${label} was notified of conflicts after a clean join: ${JSON.stringify(d.conflicts)}`);
+  }
+  const ext = await cloudNode("sync-database-settings");
+  if (ext) throw new Error(`the extension's own schema reached the cloud: ${JSON.stringify(ext)}`);
+  return "both journals and notice lists empty; no extension schema row in the cloud";
+});
+
 await step("10b", "M edits O's node in the open default collection (a member editing content it did not create)", "cloud", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   await dM.client.call("node", "UpdateNode", { nodeId: oNode, content: "edit by M of O's open node" });
