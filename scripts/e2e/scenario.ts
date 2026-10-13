@@ -263,8 +263,9 @@ await step("10j", "a markdown document imported on O while connected arrives as 
   if (onO.length < 2) throw new Error(`O itself shows ${onO.length} children: ${JSON.stringify(onO)}`);
   await until("the has_child rows in the cloud", async () => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and relationship_type = 'has_child'`, [root]))[0].n) >= 2, 90000, 1000);
   const onM = await until("M sees the children under the heading", async () => { const k = await kids(dM); return k.length >= 2 ? k : null; }, 90000, 1000);
-  const flat = Number((await q(`select count(*)::int n from ${SCHEMA}.nodes n where n.content in ('child one', 'child two') and not exists (select 1 from ${SCHEMA}.relationships r where r.out_node = n.id and r.relationship_type = 'has_child')`))[0].n);
-  if (flat) throw new Error(`${flat} imported notes have no parent link in the cloud`);
+  const ids = ((await dO.client.call("node", "GetChildren", { nodeId: root })).nodes ?? []).map((n: any) => n.id as string);
+  const linked = Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and relationship_type = 'has_child' and out_node = any(string_to_array($2, ','))`, [root, ids.join(",")]))[0].n);
+  if (linked !== ids.length) throw new Error(`${ids.length - linked} of the ${ids.length} imported notes have no parent link in the cloud`);
   return `${onO.length} children on O, ${onM.length} on M under ${root.slice(0, 8)}; the cloud has the links and no imported note is parentless`;
 });
 

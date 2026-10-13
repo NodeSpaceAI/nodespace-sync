@@ -1109,8 +1109,12 @@ fn created_node_id(env: &EventEnvelope) -> Option<String> {
 }
 
 /// When to retry the children a heal pass deferred: soon, until the attempts run out.
-fn next_heal_retry(deferred: &HashSet<String>, attempts: u32) -> Option<tokio::time::Instant> {
-    (!deferred.is_empty() && attempts < PARENT_EDGE_HEAL_RETRIES)
+fn next_heal_retry(
+    deferred: &HashSet<String>,
+    full_pending: bool,
+    attempts: u32,
+) -> Option<tokio::time::Instant> {
+    ((!deferred.is_empty() || full_pending) && attempts < PARENT_EDGE_HEAL_RETRIES)
         .then(|| tokio::time::Instant::now() + PARENT_EDGE_HEAL_RETRY_DELAY)
 }
 
@@ -1127,7 +1131,11 @@ struct ParentEdgeHeal {
 /// the next connect-time heal.
 const PARENT_EDGE_HEAL_RETRIES: u32 = 20;
 /// Pause between those retries.
-const PARENT_EDGE_HEAL_RETRY_DELAY: Duration = Duration::from_secs(15);
+const PARENT_EDGE_HEAL_RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(15)
+};
 
 /// Post-import "push unsynced" sweep state: the writer/node-service/
 /// sync-state/collection every pass needs, grouped so `run` and its helper don't
@@ -1257,6 +1265,9 @@ impl PushSweepContext {
         // next connect-time heal.
         let mut deferred_children: HashSet<String> = HashSet::new();
         let mut deferred_attempts = 0u32;
+        // A workspace-wide check that could not finish (the cloud was unreachable),
+        // retried on the same timer.
+        let mut full_pending = false;
         // When the next timed retry of `deferred_children` is due.
         let mut retry_at: Option<tokio::time::Instant>;
         // Connect-time heal: push anything imported while the socket was down. Runs
@@ -1278,10 +1289,11 @@ impl PushSweepContext {
             match self.heal_parent_edges(&jwt, &cancel, None).await {
                 Ok(h) => deferred_children = h.deferred,
                 Err(e) => {
-                    warn!(error = %e, "parent link heal (connect heal) errored — sync unaffected")
+                    warn!(error = %e, "parent link heal (connect heal) errored — retried shortly");
+                    full_pending = true;
                 }
             }
-            retry_at = next_heal_retry(&deferred_children, deferred_attempts);
+            retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
         }
         // Mark the current enable-sync generation seen so the first `changed()` waits
         // for a genuine EnableSync bump, not the initial value.
@@ -1358,16 +1370,23 @@ impl PushSweepContext {
             }
             // The parent links of whatever this burst created (or an earlier pass
             // could not finish). Nothing to do when no node was created.
-            if heal_all || !created.is_empty() {
-                let only = (!heal_all).then_some(&created);
+            let full = heal_all || full_pending;
+            if full || !created.is_empty() {
+                let only = (!full).then_some(&created);
                 match self.heal_parent_edges(&jwt, &cancel, only).await {
-                    Ok(h) => deferred_children = h.deferred,
+                    Ok(h) => {
+                        deferred_children = h.deferred;
+                        if full {
+                            full_pending = false;
+                        }
+                    }
                     Err(e) => {
-                        warn!(error = %e, "parent link heal errored — sync unaffected");
+                        warn!(error = %e, "parent link heal errored — retried shortly");
                         deferred_children = created;
+                        full_pending = full;
                     }
                 }
-                retry_at = next_heal_retry(&deferred_children, deferred_attempts);
+                retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
             }
         }
     }
@@ -7200,5 +7219,45 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         cond()
+    }
+    /// A connect-time check that cannot reach the cloud is retried, not dropped: the
+    /// workspace-wide read fails once, then the timer runs it again and the links land.
+    #[tokio::test]
+    async fn a_failed_connect_time_heal_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let script: Arc<CloudScript> =
+            Arc::new(
+                move |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                    ("POST", _) => (201, String::new()),
+                    ("GET", "/rest/v1/relationships")
+                        if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
+                    {
+                        (503, "down".to_string())
+                    }
+                    _ => (200, "[]".to_string()),
+                },
+            );
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (_root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+        let events = ns.subscribe_to_events();
+
+        let (cancel, task) = spawn_sweep_loop(ctx, events);
+        let landed = until_true(|| {
+            let posts = edge_posts(&seen.lock().unwrap());
+            kids.iter().all(|k| posts.iter().any(|b| b.contains(k)))
+        })
+        .await;
+        cancel.cancel();
+        let _ = task.await;
+        assert!(
+            landed,
+            "the retry wrote the links after the first read failed"
+        );
+        assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 }
