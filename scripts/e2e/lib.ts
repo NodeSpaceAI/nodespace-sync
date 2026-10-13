@@ -100,7 +100,10 @@ export class Daemon {
 export type Result = { id: string; step: string; status: "PASS" | "FAIL" | "BLOCKED"; detail: string; owner: string };
 export class Blocked extends Error { constructor(public reason: string, public owner: string) { super(reason); } }
 export const results: Result[] = [];
+let stopped = false; // E2E_STOP_AFTER=<step id>: run the scenario only up to and including that step
 export async function step(id: string, title: string, owner: string, fn: () => Promise<string | void>) {
+  if (stopped) return;
+  if (process.env.E2E_STOP_AFTER === id) stopped = true;
   const t0 = Date.now(); process.stdout.write(`[${id}] ${title} ... `);
   try { const d = (await fn()) ?? ""; results.push({ id, step: title, status: "PASS", detail: String(d), owner: "" }); console.log(`PASS ${d ? "(" + d + ")" : ""} ${Date.now() - t0}ms`); }
   catch (e: any) {
