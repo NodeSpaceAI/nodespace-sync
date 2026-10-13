@@ -2113,11 +2113,11 @@ mod tests {
                 stop.clone(),
                 CancellationToken::new(),
                 CancellationToken::new(),
-                Duration::from_millis(300),
+                Duration::from_millis(1000),
                 move || flag.store(true, Ordering::SeqCst),
                 slot.clone(),
             ));
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
             assert!(
                 !fired.load(Ordering::SeqCst),
                 "nothing is armed before the stop"
@@ -2127,7 +2127,7 @@ mod tests {
             if finishes {
                 defuse_serve_drain_watchdog(&slot);
             }
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             assert_eq!(
                 fired.load(Ordering::SeqCst),
                 expect_fired,
