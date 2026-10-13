@@ -325,6 +325,11 @@ pub struct CloudSyncSvc {
     /// `WatchConflicts` stream survives a database switch (each orchestrator
     /// session writes its own journal but reports on this channel).
     conflict_tx: broadcast::Sender<ConflictNotice>,
+    /// Cancelled when the daemon stops serving. Both streaming RPCs (`WatchSyncStatus`,
+    /// `WatchConflicts`) end on it: their senders live in this service, which tonic
+    /// holds until the drain finishes, so without it an open window would hold the
+    /// drain open. Never cancelled unless [`CloudSyncSvc::with_serving_ended`] sets it.
+    pub(crate) serving_ended: CancellationToken,
     /// Multi-database manager (ADR-053). A database switch re-targets the
     /// cloud-sync session through it: [`CloudSyncSvc::activate`] opens the target
     /// database and reads its bound tenant via `resolve_database_id` +
@@ -652,6 +657,7 @@ impl CloudSyncSvc {
             chat_policy: ChatPolicyHub::default(),
             user_email_tx,
             conflict_tx,
+            serving_ended: CancellationToken::new(),
             manager,
             default_db_id,
             active: Arc::new(Mutex::new(None)),
@@ -662,6 +668,13 @@ impl CloudSyncSvc {
             first_sync,
             signin: signin_cancel::SigninSlot::default(),
         }
+    }
+
+    /// Hand the service the token the daemon cancels when it stops serving, so the
+    /// status and conflict streams end with it.
+    pub fn with_serving_ended(mut self, serving_ended: CancellationToken) -> Self {
+        self.serving_ended = serving_ended;
+        self
     }
 
     /// The gate every session start goes through: a database whose first sync the
