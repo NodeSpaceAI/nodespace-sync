@@ -70,8 +70,13 @@ try {
   check(appliedO2 === appliedO, `the peer applies nothing (${appliedO} -> ${appliedO2})`);
   check(journal(dM).length === jM, `M's conflict journal gains nothing (${jM} -> ${journal(dM).length})`);
   check(journal(dO).length === jO, `O's conflict journal gains nothing (${jO} -> ${journal(dO).length})`);
+  // Rows a pull landed one version above the cloud's meet the cloud's next edit on a version tie; that edit
+  // replaces the cloud's own previous text, which is not an edit of M's: nothing is set aside (#735).
+  for (const id of kids) await dO.client.call("node", "UpdateNode", { nodeId: id, content: `second edit of ${id}` });
+  await sleep(15000); await quiet("after O's second round of edits");
+  check(journal(dM).length === jM, `M's conflict journal stays empty after O edits the same notes again (${journal(dM).length})`);
   const c = await dM.client.call("node", "GetNode", { nodeId: kids[0] });
-  check(c.nodeData?.content === "edited child 0", "M still holds O's edit after the restart");
+  check(c.nodeData?.content === `second edit of ${kids[0]}`, "M holds O's latest edit");
 } catch (e) { console.error("ERROR", e); fails.push(String(e)); }
 finally { for (const d of [dO, dM]) await d.stop().catch(() => {}); await pg.close?.(); }
 process.exit(fails.length ? 1 : 0);
