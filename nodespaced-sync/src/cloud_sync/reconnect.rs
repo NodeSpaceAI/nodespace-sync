@@ -198,7 +198,13 @@ pub async fn run_catch_up_cycle(
     // The workspace person is local now (it is the first row a member's replay
     // brings): fold the member's own seeded person into it, closing any collision
     // an earlier build left open.
-    super::seed_adoption::adopt_local_seed_best_effort(ns, sync_state, None).await;
+    super::seed_adoption::adopt_local_seed_best_effort(
+        ns,
+        sync_state,
+        None,
+        super::seed_adoption::Phase::AfterReplay,
+    )
+    .await;
     // Membership reconcile: catch collections gained/lost while offline (T9). A
     // kicked user's collection drops out of my_collection_ids here → the lost path
     // wipes its local subtree. Returns the witness that releases the withheld

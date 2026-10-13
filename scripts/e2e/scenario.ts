@@ -201,7 +201,10 @@ await step("10a", "a clean join journals nothing: after O's first sync and M's j
 
 await step("10a2", "M's seeded person (same email as the workspace person add_person made) is adopted into it: no unique_field_collision is ever open, exactly one active person carries M's email and it is the workspace person, the seed is archived not deleted and keeps its name on the workspace person", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
-  await new Promise((r) => setTimeout(r, 8000)); // the catch-up merge runs once the workspace person is pulled
+  // The catch-up merge runs once the workspace person is pulled: wait until the seed is the archived one (only the workspace person is active with M's email).
+  const personsWithEmail = async () => ((await dM.client.call("node", "QueryNodesSimple", { nodeType: "person", limit: 25 }))?.nodes ?? []).filter((n: any) => (typeof n.properties === "string" ? JSON.parse(n.properties || "{}") : n.properties ?? {}).person?.email === M.email);
+  await until("the workspace person is M's only active person with M's email", async () => (await personsWithEmail()).some((n: any) => n.id === mPersonNode) && (await personsWithEmail()).length === 1, 60000);
+  await new Promise((r) => setTimeout(r, 3000)); // let a later push sweep and catch-up run: nothing may reopen
   const all = await dM.client.call("node", "ListConflicts", { status: "open" });
   const collisions = (all?.conflicts ?? []).filter((c: any) => c.kind === "unique_field_collision");
   if (collisions.length) throw new Error(`M has a person-email collision: ${JSON.stringify(collisions).slice(0, 600)}`);

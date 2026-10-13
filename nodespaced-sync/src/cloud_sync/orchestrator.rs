@@ -311,6 +311,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             &sync_service_local,
             &handles.sync_state,
             jwt_email(&token.access_token).as_deref(),
+            super::seed_adoption::Phase::SessionStart,
         )
         .await;
 

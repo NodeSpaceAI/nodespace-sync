@@ -58,6 +58,17 @@ pub(crate) enum Adoption {
     },
 }
 
+/// When a pass runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Before the session pulls anything: the workspace person may not be local yet.
+    SessionStart,
+    /// After a catch-up replay: the workspace person is local if the cloud has it. A
+    /// seed archived ahead of it is given back when it did not arrive, so the
+    /// person's identity is never left archived by a pull that brought nothing.
+    AfterReplay,
+}
+
 /// The lower-cased, trimmed `person.email` of `node`, if it has a non-empty one.
 fn person_email(node: &Node) -> Option<String> {
     node.properties
@@ -76,6 +87,7 @@ pub(crate) async fn adopt_local_seed(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     account_email: Option<&str>,
+    phase: Phase,
 ) -> anyhow::Result<Adoption> {
     let (bound, seed) = {
         let st = sync_state.lock().await;
@@ -110,6 +122,10 @@ pub(crate) async fn adopt_local_seed(
         .await
         .map_err(|e| anyhow!("read the bound person: {e}"))?
         .filter(|n| n.node_type == "person");
+    if cloud.is_none() && phase == Phase::AfterReplay {
+        // The replay brought no workspace person: do not leave the seed archived.
+        return restore_seed(ns, &seed_node, Adoption::Pending).await;
+    }
     if let Some(seed_email) = person_email(&seed_node) {
         let cloud_email = match &cloud {
             Some(c) => person_email(c),
@@ -119,14 +135,18 @@ pub(crate) async fn adopt_local_seed(
         };
         match cloud_email {
             Some(e) if e == seed_email => {}
-            Some(_) => return Ok(Adoption::Distinct),
-            None if cloud.is_some() => return Ok(Adoption::Distinct),
+            Some(_) => return restore_seed(ns, &seed_node, Adoption::Distinct).await,
+            None if cloud.is_some() => {
+                return restore_seed(ns, &seed_node, Adoption::Distinct).await
+            }
             None => return Ok(Adoption::Pending),
         }
     }
 
-    // Step 1: out of the duplicate scan before the workspace person lands.
-    if seed_node.lifecycle_status != "archived" {
+    // Step 1: out of the duplicate scan before the workspace person lands. A seed with
+    // no email cannot collide, so it waits for the workspace person instead.
+    let can_collide = person_email(&seed_node).is_some();
+    if seed_node.lifecycle_status != "archived" && (can_collide || cloud.is_some()) {
         ns.update_node(
             &seed,
             seed_node.version,
@@ -157,13 +177,21 @@ pub(crate) async fn adopt_local_seed(
         .await
         .map_err(|e| anyhow!("merge the local seeded person into the bound person: {e}"))?;
 
+    // The union raised the local version of a row the member cannot write in the
+    // cloud (person rows are creator-scoped): keep it local, never push it. Marked
+    // on every merge, not only the one that added properties, so a pass repeated
+    // after a crash between the merge and this save still covers the bump. A later
+    // cloud edit of the row is applied by the normal version rule; the archived seed
+    // keeps whatever the union put on it.
+    let after_version = ns
+        .get_node(&bound)
+        .await
+        .ok()
+        .flatten()
+        .map(|n| n.version.max(0) as u64);
     let mut st = sync_state.lock().await;
-    if merged.properties_merged > 0 {
-        // The union raised the local version of a row the member cannot write in the
-        // cloud: keep it local, never push it.
-        if let Ok(Some(after)) = ns.get_node(&bound).await {
-            st.mark_synced(&bound, after.version.max(0) as u64);
-        }
+    if let Some(v) = after_version {
+        st.mark_synced(&bound, v);
     }
     st.set_local_seed_adopted(true);
     st.save().context("persist the seed adoption")?;
@@ -182,14 +210,35 @@ pub(crate) async fn adopt_local_seed(
     })
 }
 
+/// Give an archived seed back (it was archived ahead of a workspace person that did
+/// not turn out to be the same person, or did not arrive) and answer `outcome`.
+async fn restore_seed(
+    ns: &Arc<NodeService>,
+    seed: &Node,
+    outcome: Adoption,
+) -> anyhow::Result<Adoption> {
+    if seed.lifecycle_status == "archived" {
+        ns.update_node(
+            &seed.id,
+            seed.version,
+            NodeUpdate::new().with_lifecycle_status("active".to_string()),
+        )
+        .await
+        .map_err(|e| anyhow!("restore the local seeded person: {e}"))?;
+        info!(seed = %seed.id, "seed adoption: gave the local seeded person back (no matching workspace person)");
+    }
+    Ok(outcome)
+}
+
 /// [`adopt_local_seed`] for call sites that must never fail the sync: an error is
 /// logged and the next pass retries.
 pub(crate) async fn adopt_local_seed_best_effort(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     account_email: Option<&str>,
+    phase: Phase,
 ) -> Adoption {
-    match adopt_local_seed(ns, sync_state, account_email).await {
+    match adopt_local_seed(ns, sync_state, account_email, phase).await {
         Ok(a) => a,
         Err(e) => {
             warn!(error = %e, "seed adoption failed — sync unaffected, retried on the next pass");
@@ -292,9 +341,14 @@ mod tests {
         let r = rig(Some(EMAIL)).await;
         // Session start: the workspace person is not local yet; the account's
         // address stands in for its email. Mixed case and padding still match.
-        let first = adopt_local_seed(&r.ns, &r.state, Some("  Member@Example.com "))
-            .await
-            .unwrap();
+        let first = adopt_local_seed(
+            &r.ns,
+            &r.state,
+            Some("  Member@Example.com "),
+            Phase::SessionStart,
+        )
+        .await
+        .unwrap();
         assert_eq!(first, Adoption::Pending);
         let seed = r.ns.get_node(&r.seed).await.unwrap().unwrap();
         assert_eq!(seed.lifecycle_status, "archived");
@@ -306,7 +360,9 @@ mod tests {
             "the pull created no collision"
         );
 
-        let done = adopt_local_seed(&r.ns, &r.state, None).await.unwrap();
+        let done = adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+            .await
+            .unwrap();
         assert!(matches!(done, Adoption::Adopted { .. }), "{done:?}");
         assert_eq!(open_collisions(&r.ns).await, 0);
 
@@ -334,7 +390,9 @@ mod tests {
         drop(st);
         // Once adopted, later passes do nothing.
         assert_eq!(
-            adopt_local_seed(&r.ns, &r.state, None).await.unwrap(),
+            adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+                .await
+                .unwrap(),
             Adoption::AlreadyAdopted
         );
     }
@@ -347,7 +405,9 @@ mod tests {
         pull_cloud_person(&r.ns, EMAIL).await;
         assert_eq!(open_collisions(&r.ns).await, 1);
 
-        let out = adopt_local_seed(&r.ns, &r.state, None).await.unwrap();
+        let out = adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+            .await
+            .unwrap();
         assert!(
             matches!(
                 out,
@@ -369,11 +429,13 @@ mod tests {
     #[tokio::test]
     async fn pulling_the_workspace_person_again_stays_clean() {
         let r = rig(Some(EMAIL)).await;
-        adopt_local_seed(&r.ns, &r.state, Some(EMAIL))
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
             .await
             .unwrap();
         pull_cloud_person(&r.ns, EMAIL).await;
-        adopt_local_seed(&r.ns, &r.state, None).await.unwrap();
+        adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+            .await
+            .unwrap();
 
         pull_cloud_person(&r.ns, EMAIL).await;
         assert_eq!(open_collisions(&r.ns).await, 0);
@@ -386,14 +448,16 @@ mod tests {
     async fn a_seed_with_another_email_is_left_alone() {
         let r = rig(Some("someone.else@example.com")).await;
         assert_eq!(
-            adopt_local_seed(&r.ns, &r.state, Some(EMAIL))
+            adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
                 .await
                 .unwrap(),
             Adoption::Distinct
         );
         pull_cloud_person(&r.ns, EMAIL).await;
         assert_eq!(
-            adopt_local_seed(&r.ns, &r.state, None).await.unwrap(),
+            adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+                .await
+                .unwrap(),
             Adoption::Distinct
         );
         let seed = r.ns.get_node(&r.seed).await.unwrap().unwrap();
@@ -407,12 +471,16 @@ mod tests {
     async fn a_seed_without_an_email_is_adopted_too() {
         let r = rig(None).await;
         assert_eq!(
-            adopt_local_seed(&r.ns, &r.state, None).await.unwrap(),
+            adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+                .await
+                .unwrap(),
             Adoption::Pending
         );
         pull_cloud_person(&r.ns, EMAIL).await;
         assert_eq!(open_collisions(&r.ns).await, 0);
-        let out = adopt_local_seed(&r.ns, &r.state, None).await.unwrap();
+        let out = adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+            .await
+            .unwrap();
         assert!(matches!(out, Adoption::Adopted { .. }), "{out:?}");
         let seed = r.ns.get_node(&r.seed).await.unwrap().unwrap();
         assert_eq!(seed.lifecycle_status, "archived");
@@ -426,7 +494,9 @@ mod tests {
     async fn with_no_address_to_compare_nothing_is_archived() {
         let r = rig(Some(EMAIL)).await;
         assert_eq!(
-            adopt_local_seed(&r.ns, &r.state, None).await.unwrap(),
+            adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+                .await
+                .unwrap(),
             Adoption::Pending
         );
         let seed = r.ns.get_node(&r.seed).await.unwrap().unwrap();
@@ -444,7 +514,7 @@ mod tests {
             st.set_bind_record("W", None);
         }
         assert_eq!(
-            adopt_local_seed(&r.ns, &r.state, Some(EMAIL))
+            adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
                 .await
                 .unwrap(),
             Adoption::NotApplicable
@@ -471,7 +541,7 @@ mod tests {
                     .is_empty(),
                 "core seeds no local collection that could share a name with a workspace one"
             );
-            adopt_local_seed(&r.ns, &r.state, Some(EMAIL))
+            adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
                 .await
                 .unwrap();
             for (id, ty, content, props) in [
@@ -505,9 +575,122 @@ mod tests {
                 apply_node_upsert(&r.ns, id, &node, 1).await.unwrap();
             }
             pull_cloud_person(&r.ns, EMAIL).await;
-            adopt_local_seed(&r.ns, &r.state, None).await.unwrap();
+            adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)
+                .await
+                .unwrap();
             let all = r.ns.list_conflicts(None, None, None).await.unwrap();
             assert!(all.is_empty(), "seed {seed_email:?}: {all:?}");
         }
+    }
+
+    /// The workspace person turns out to be someone else (the account's address was an
+    /// alias): the seed archived ahead of it is given back.
+    #[tokio::test]
+    async fn an_archived_seed_is_given_back_when_the_workspace_person_differs() {
+        let r = rig(Some(EMAIL)).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "archived"
+        );
+        pull_cloud_person(&r.ns, "alias@example.com").await;
+        let out = adopt_local_seed(&r.ns, &r.state, None, Phase::AfterReplay)
+            .await
+            .unwrap();
+        assert_eq!(out, Adoption::Distinct);
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "active"
+        );
+        assert!(!r.state.lock().await.local_seed_adopted());
+    }
+
+    /// The replay brought no workspace person (offline, a failed pull): the seed
+    /// archived at session start is not left archived.
+    #[tokio::test]
+    async fn an_archived_seed_is_given_back_when_the_replay_brings_no_workspace_person() {
+        let r = rig(Some(EMAIL)).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        let out = adopt_local_seed(&r.ns, &r.state, None, Phase::AfterReplay)
+            .await
+            .unwrap();
+        assert_eq!(out, Adoption::Pending);
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "active"
+        );
+        // The next session archives it again and the pull then merges it.
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        pull_cloud_person(&r.ns, EMAIL).await;
+        assert_eq!(open_collisions(&r.ns).await, 0);
+        let done = adopt_local_seed(&r.ns, &r.state, None, Phase::AfterReplay)
+            .await
+            .unwrap();
+        assert!(matches!(done, Adoption::Adopted { .. }), "{done:?}");
+    }
+
+    /// A seed with no email cannot collide, so it is not archived ahead of the pull.
+    #[tokio::test]
+    async fn a_blank_seed_waits_for_the_workspace_person_before_it_is_archived() {
+        let r = rig(None).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.ns.get_node(&r.seed)
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_status,
+            "active"
+        );
+    }
+
+    /// A pass repeated after a crash between the merge and the saved flag (nothing new
+    /// to merge) still marks the version bump as synced, so it is never pushed.
+    #[tokio::test]
+    async fn a_repeated_merge_still_marks_the_version_synced() {
+        let r = rig(Some(EMAIL)).await;
+        adopt_local_seed(&r.ns, &r.state, Some(EMAIL), Phase::SessionStart)
+            .await
+            .unwrap();
+        pull_cloud_person(&r.ns, EMAIL).await;
+        // The merge committed but the process died before the flag and the mark.
+        r.ns.merge_nodes(CLOUD, &r.seed, None).await.unwrap();
+        let version = r.ns.get_node(CLOUD).await.unwrap().unwrap().version as u64;
+        let local_versions = std::collections::HashMap::from([(CLOUD.to_string(), version)]);
+        assert!(!r
+            .state
+            .lock()
+            .await
+            .find_unsynced_nodes(&local_versions)
+            .is_empty());
+        adopt_local_seed(&r.ns, &r.state, None, Phase::AfterReplay)
+            .await
+            .unwrap();
+        assert!(r
+            .state
+            .lock()
+            .await
+            .find_unsynced_nodes(&local_versions)
+            .is_empty());
     }
 }
