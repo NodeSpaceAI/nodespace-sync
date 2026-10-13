@@ -5724,6 +5724,68 @@ mod tests {
         svc.deactivate_locked().await;
     }
 
+    /// A bind that gets no answer from the cloud must not unbind the database that already
+    /// carries the workspace, or the next sign-in would create a duplicate database for it.
+    /// A refusal the cloud does answer still unbinds.
+    #[tokio::test]
+    async fn a_bind_with_no_answer_keeps_the_existing_database_bound_and_a_refusal_unbinds_it() {
+        let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
+        let (svc, _dir, pg) = svc_for_worker(&worker, "").await;
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        let beta_db = database_of(&svc, "tenant_beta").await.unwrap();
+        assert_eq!(database_count(&svc).await, 2);
+
+        // Back to acme's database, then a transient failure while returning to beta.
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let beta_ns = registry_ns(&svc, &beta_db).await;
+        // What the database carried before the failed attempt: a landing collection and
+        // the person's consent to sync.
+        crate::sync_settings::set_bound_tenant(&beta_ns, "tenant_beta", "c-landing")
+            .await
+            .unwrap();
+        crate::sync_settings::set_sync_enabled(&beta_ns, true)
+            .await
+            .unwrap();
+        pg.rpc("bind_identity", "503 Service Unavailable", "{}");
+        browser_sign_in(&svc, &worker, "tenant_beta")
+            .await
+            .expect_err("the bind got no answer");
+        assert_eq!(database_count(&svc).await, 2);
+        assert_eq!(
+            database_of(&svc, "tenant_beta").await,
+            Some(beta_db.clone())
+        );
+        assert_eq!(
+            crate::sync_settings::get_bound_tenant(&beta_ns)
+                .await
+                .unwrap(),
+            Some(("tenant_beta".to_string(), "c-landing".to_string())),
+            "the binding is exactly as it was"
+        );
+        assert!(crate::sync_settings::get_sync_enabled(&beta_ns)
+            .await
+            .unwrap());
+
+        // The next sign-in goes to that database, not to a new one.
+        pg.rpc("bind_identity", "200 OK", BOUND_AS_MEMBER);
+        browser_sign_in(&svc, &worker, "tenant_beta").await.unwrap();
+        assert_eq!(database_count(&svc).await, 2, "no duplicate was created");
+        assert_eq!(
+            database_of(&svc, "tenant_beta").await,
+            Some(beta_db.clone())
+        );
+
+        // A refusal the cloud does answer means the person cannot belong: unbound.
+        browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        pg.rpc("bind_identity", "200 OK", r#"{"outcome":"refused"}"#);
+        browser_sign_in(&svc, &worker, "tenant_beta")
+            .await
+            .expect_err("refused");
+        assert!(database_of(&svc, "tenant_beta").await.is_none());
+        svc.deactivate_locked().await;
+    }
+
     /// Cancelling a sign-in for a second workspace ends the browser step and touches
     /// nothing: no database is created, the first workspace keeps its session and status.
     #[tokio::test]

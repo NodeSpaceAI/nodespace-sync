@@ -405,7 +405,9 @@ fn lifts_removal(status: Option<&str>) -> bool {
 
 /// Bind `ctx.db_id` to `workspace` with the person's own session `jwt`: discovery,
 /// local bind, `bind_identity`, outcome handling. On a failing outcome (or any
-/// error after the local bind) the database is unbound again. Nothing is pushed.
+/// error after the local bind) the database is unbound again, except when
+/// `bind_identity` gives no answer at all for a database that was already bound to
+/// this workspace: that binding stays as it was. Nothing is pushed.
 ///
 /// `person_hint` is the `person_node_id` a `BindTenant` caller named; it must agree
 /// with discovery (members) or be a local person (the owner).
@@ -442,10 +444,12 @@ pub(crate) async fn bind_workspace(
     // the session's: a plain sign-out ends the session and keeps the binding, so the
     // same account signing in again to the same workspace keeps its consent. An
     // unbind, a removal, another account or another workspace asks again.
-    let bound_here = matches!(
-        crate::sync_settings::get_bound_tenant(ctx.ns).await,
-        Ok(Some((bound, _))) if bound == workspace
-    );
+    // The landing collection it carries, kept when a failed bind leaves the binding as it was.
+    let prior_collection = match crate::sync_settings::get_bound_tenant(ctx.ns).await {
+        Ok(Some((bound, collection))) if bound == workspace => Some(collection),
+        _ => None,
+    };
+    let bound_here = prior_collection.is_some();
     let same_account = ctx.sync_state.lock().await.account_uid() == Some(uid.as_str());
     if was_removed || !(bound_here && same_account) {
         crate::sync_settings::set_sync_enabled(ctx.ns, false)
@@ -470,7 +474,28 @@ pub(crate) async fn bind_workspace(
     {
         Ok(r) => r,
         Err(e) => {
-            roll_back(ctx).await;
+            // No answer from the cloud (transport error, any non-2xx reply, an unreadable one) proves
+            // nothing about the person's access. A database that already carried this
+            // workspace keeps its binding: unbinding it would send the next sign-in to a
+            // new, duplicate database while this one holds the person's unsynced notes.
+            // A database bound by this attempt is unbound again.
+            if let Some(collection) = &prior_collection {
+                warn!(workspace, error = %e, "bind: no answer from bind_identity, the database keeps its binding");
+                // The local bind above cleared the landing collection: put it back.
+                if let Err(restore) = super::write_tenant_binding(
+                    ctx.manager,
+                    ctx.db_id,
+                    workspace,
+                    collection,
+                    false,
+                )
+                .await
+                {
+                    warn!(error = %restore, "bind: could not restore the landing collection");
+                }
+            } else {
+                roll_back(ctx).await;
+            }
             return Err(e);
         }
     };
