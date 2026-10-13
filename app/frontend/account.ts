@@ -185,6 +185,9 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
       // first keeps syncing) is a problem of that session, not a signed-out sign-in.
       if (email && outcome) return { kind: 'signed-in', email, health: 'problem', detail };
       if (outcome) return { kind: 'bind-failed', outcome, message: detail || BIND_FAILURES[outcome] };
+      // A browser sign-in that did not finish while a session is live (a second workspace): the
+      // attempt failed, the session did not, so its card stays and shows the failure.
+      if (status.reason_name === 'SIGN_IN_FAILED' && email) return { kind: 'signed-in', email, health: 'problem', detail };
       if (status.reason_name === 'SIGN_IN_FAILED') return { kind: 'sign-in-failed', message: SIGN_IN_FAILED_FALLBACK };
       // Any other error while nobody is signed in is a sign-in that could not finish (the
       // daemon's refusals such as "the active database changed"); with a session it is a
@@ -265,7 +268,13 @@ export function onSignInEnded(state: AccountState, error: string | null): Accoun
 
 /** The one view the card renders. A pending attempt hides the idle states the daemon keeps reporting. */
 export function viewOf(state: AccountState): AccountView {
-  if (state.error) return { kind: 'sign-in-failed', message: state.error };
+  if (state.error) {
+    // A sign-in that failed on this side (the wait ran out, the daemon refused to start it)
+    // while a session is live is that attempt's failure, not the session's: the card stays.
+    const live = state.unreachable === null && state.loaded ? viewOfStatus(state.status) : null;
+    if (live?.kind === 'signed-in') return { ...live, health: 'problem', detail: state.error };
+    return { kind: 'sign-in-failed', message: state.error };
+  }
   if (state.unreachable !== null) return { kind: 'unavailable', detail: state.unreachable };
   if (!state.loaded) return { kind: 'loading' };
   const view = viewOfStatus(state.status);

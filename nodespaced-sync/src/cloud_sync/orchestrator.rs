@@ -242,7 +242,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     ) {
                         warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
                     }
-                    let _ = status_tx.send(session_expired_event());
+                    announce_session_expired(&handles.user_email_tx, &status_tx);
                     wait_or_cancel(&cancel, backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_CAP);
                     continue;
@@ -1048,6 +1048,17 @@ fn session_expired_event() -> SyncStatusEvent {
         reason: PbReason::SessionExpired as i32,
         ..Default::default()
     }
+}
+
+/// Reports the rejected sign-in. The session's email is cleared first: nobody is signed in
+/// any more, and the status stream stamps this email on every later event, so a failed
+/// sign-in after the expiry would otherwise look like a failure on a live session.
+fn announce_session_expired(
+    user_email_tx: &tokio::sync::watch::Sender<String>,
+    status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>,
+) {
+    let _ = user_email_tx.send(String::new());
+    let _ = status_tx.send(session_expired_event());
 }
 
 /// The pill state and copy for a state that stops the session. The app pairs the
@@ -2563,6 +2574,15 @@ mod tests {
         let ev = session_expired_event();
         assert_eq!(ev.state, PbState::AuthRequired as i32);
         assert_eq!(ev.reason, PbReason::SessionExpired as i32);
+    }
+
+    #[test]
+    fn an_expired_session_clears_the_email_the_stream_stamps() {
+        let (email_tx, email_rx) = tokio::sync::watch::channel("me@example.com".to_string());
+        let (status_tx, status_rx) = tokio::sync::watch::channel(SyncStatusEvent::default());
+        announce_session_expired(&email_tx, &status_tx);
+        assert!(email_rx.borrow().is_empty());
+        assert_eq!(status_rx.borrow().reason, PbReason::SessionExpired as i32);
     }
 
     #[test]
