@@ -78,6 +78,18 @@ describe('the Sync AI chats section', () => {
     expect(sets()).toHaveLength(0);
   });
 
+  it('Escape closes the confirmation like Cancel, without sending anything', async () => {
+    daemon(reply('off'));
+    render(ChatSyncSection);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }));
+    expect(screen.queryByTestId('chat-sync-confirm')).not.toBeNull();
+    await fireEvent.keyDown(window, { key: 'Enter' });
+    expect(screen.queryByTestId('chat-sync-confirm')).not.toBeNull();
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('chat-sync-confirm')).toBeNull();
+    expect(sets()).toHaveLength(0);
+  });
+
   it('Upload and turn on sends the shown count once and shows the setting on', async () => {
     daemon(reply('off', 3));
     render(ChatSyncSection);

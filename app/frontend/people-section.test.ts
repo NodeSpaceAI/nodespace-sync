@@ -309,6 +309,20 @@ describe('the People section', () => {
     expect(calls('remove_person')).toHaveLength(0);
   });
 
+  it('Escape closes the Remove confirmation like Cancel, with nothing sent', async () => {
+    plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
+    render(PeopleSection);
+    await screen.findAllByTestId('people-row');
+    await fireEvent.click(within(rowFor('bound@example.com')).getByRole('button', { name: 'Remove' }));
+    await screen.findByTestId('people-confirm');
+
+    await fireEvent.keyDown(window, { key: 'Enter' });
+    expect(screen.queryByTestId('people-confirm')).not.toBeNull();
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('people-confirm')).toBeNull();
+    expect(calls('remove_person')).toHaveLength(0);
+  });
+
   it('confirming a removal calls remove_person with the address and reads the list again', async () => {
     plugin({ me: 'owner@example.com', roster: ROSTER, people: LIST });
     render(PeopleSection);
