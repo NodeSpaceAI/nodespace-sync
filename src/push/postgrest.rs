@@ -186,15 +186,35 @@ pub fn is_rls_rejection(status: u16, body: &str) -> bool {
     body.contains(SQLSTATE_RLS_VIOLATION)
 }
 
+/// The `hint` the tenant database attaches to every refusal of a caller's standing (a removed,
+/// suspended or otherwise unauthorized caller) next to SQLSTATE `42501`. PostgREST returns it as
+/// the `hint` field of the error body. A stable value, so rewording a message in a later
+/// tenant migration cannot change how a refusal is read.
+pub const ACCESS_REFUSED_HINT: &str = "access_refused";
+
+/// Does this PostgREST error body carry the tenant database's access-refusal marker
+/// ([`ACCESS_REFUSED_HINT`])?
+pub fn has_access_refused_hint(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("hint")
+                .and_then(Value::as_str)
+                .map(|h| h == ACCESS_REFUSED_HINT)
+        })
+        .unwrap_or(false)
+}
+
 /// Is this `42501` body a refusal of THIS PERSON's access rather than a plain privilege
-/// error ("permission denied for ...", a missed GRANT)? Two texts say it: the
-/// row-level-security policy refusal ("new row violates row-level security policy ...")
-/// and the refusals `insert_node_with_member_of` raises itself, which is how a removed or
-/// suspended member's insert is turned away ("not authorized to add nodes to collection
-/// ...", "... to add a person to collection ...", "... to insert a person node ...").
+/// error ("permission denied for ...", a missed GRANT)? Two things say it: the tenant
+/// database's marker ([`ACCESS_REFUSED_HINT`]), which the refusals of
+/// `insert_node_with_member_of` carry (how a removed or suspended member's insert is turned
+/// away), and the row-level-security policy refusal, which Postgres raises itself without a
+/// hint ("new row violates row-level security policy ..."; that text is Postgres', stable
+/// across versions, and the only text still read). The SQLSTATE test in
+/// [`is_rls_rejection`] stays the first gate.
 pub fn is_policy_refusal(body: &str) -> bool {
-    let body = body.to_ascii_lowercase();
-    body.contains("row-level security") || body.contains("not authorized to ")
+    has_access_refused_hint(body) || body.to_ascii_lowercase().contains("row-level security")
 }
 
 /// Classify an INSERT response. Success (2xx) → `Applied` at the version we
@@ -1952,26 +1972,42 @@ mod tests {
     }
 
     #[test]
-    fn policy_refusal_covers_the_rls_text_and_the_rpcs_own_refusals_but_not_a_missed_grant() {
+    fn policy_refusal_covers_the_rls_text_and_the_marker_but_not_a_missed_grant() {
         assert!(is_policy_refusal(
             r#"{"code":"42501","message":"new row violates row-level security policy for table \"nodes\""}"#
         ));
+        // The tenant database's refusals carry the marker whatever their wording.
         for text in [
             "not authorized to add nodes to collection c0000000-0000-0000-0000-000000000001",
             "not authorized to add a person to collection c1",
             "not authorized to insert a person node via insert_node_with_member_of",
+            "any other wording a later migration chooses",
         ] {
             assert!(
-                is_policy_refusal(&format!(r#"{{"code":"42501","message":"{text}"}}"#)),
+                is_policy_refusal(&format!(
+                    r#"{{"code":"42501","message":"{text}","details":null,"hint":"access_refused"}}"#
+                )),
                 "{text}"
             );
         }
+        // The message alone is no longer read: the same wording without the marker is not a refusal.
+        assert!(!is_policy_refusal(
+            r#"{"code":"42501","message":"not authorized to add nodes to collection c1","hint":null}"#
+        ));
         assert!(!is_policy_refusal(
             r#"{"code":"42501","message":"permission denied for function insert_node_with_member_of"}"#
         ));
         assert!(!is_policy_refusal(
             r#"{"code":"42501","message":"permission denied for schema tenant_x"}"#
         ));
+        // A different hint is not the marker; a hint that is not a string is not either.
+        assert!(!is_policy_refusal(
+            r#"{"code":"42501","message":"x","hint":"Perhaps you meant something else"}"#
+        ));
+        assert!(!is_policy_refusal(
+            r#"{"code":"42501","hint":["access_refused"]}"#
+        ));
+        assert!(!is_policy_refusal("42501 access_refused"));
     }
 
     #[test]

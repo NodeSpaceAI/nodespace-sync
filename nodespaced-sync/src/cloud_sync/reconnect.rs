@@ -1601,7 +1601,7 @@ mod tests {
                 .unwrap(),
         ));
 
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate(format!("http://{addr}")).await;
         ns.set_subtree_access_gate(Arc::new(gate));
@@ -1688,7 +1688,7 @@ mod tests {
                 .unwrap(),
         ));
 
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate(format!("http://{addr}")).await;
         ns.set_subtree_access_gate(Arc::new(gate));
