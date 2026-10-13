@@ -459,6 +459,66 @@ pub(super) fn superseded_local_edit(
         .winning(Some(winning_version), Some(winning_modified_at))
 }
 
+/// Remove the local node `existing` and its subtree because the cloud deleted it
+/// (a tombstone, or a hard `nodes` DELETE): the delete wins, but each node that carries
+/// data is journaled first so the text is recoverable. `winning_*` describe the cloud
+/// row when there is one (a hard DELETE carries none). `what` names the change in the
+/// log lines. On `Err` nothing further is deleted and the next replay retries.
+async fn drop_local_subtree_journaled(
+    ns: &Arc<NodeService>,
+    existing: &nodespace_core::Node,
+    winning_version: Option<i64>,
+    winning_modified_at: Option<DateTime<Utc>>,
+    what: &str,
+) -> Result<(), ()> {
+    let id = &existing.id;
+    // A local AI chat under the node leaves it first: the cascade must
+    // not take a chat that exists only on this device.
+    if !move_chats_to_root(ns, id).await {
+        error!(node_id = %id, "apply: {what} not applied — an AI chat in the subtree could not be moved out");
+        return Err(());
+    }
+    // The delete cascades over the local subtree, including children the cloud never
+    // deleted: journal the node AND each descendant that carries data before anything
+    // is deleted.
+    let root_unjournaled = has_user_data(&existing.content, &existing.properties)
+        && !record_superseded_edit(
+            SupersededEdit::new(id.clone(), ConflictCause::DeleteWins)
+                .losing(
+                    Some(existing.content.clone()),
+                    Some(existing.properties.clone()),
+                    Some(existing.modified_at),
+                )
+                .winning(winning_version, winning_modified_at),
+        );
+    let journaled = if root_unjournaled {
+        None
+    } else {
+        journal_subtree_until_stable(ns, id, ConflictCause::DeleteWins).await
+    };
+    let Some(journaled) = journaled else {
+        // Not journaled: keep the node, retry on the next replay.
+        error!(node_id = %id, "apply: {what} not applied — the superseded edit could not be journaled");
+        return Err(());
+    };
+    if !protect_held_tombstone(id, &journaled) {
+        error!(node_id = %id, "apply: {what} not applied — the journal protection could not be persisted");
+        return Err(());
+    }
+    // Delete node by node, re-checking each against the journal right before it goes: a
+    // cascade would also remove a descendant edited after the last verification (the
+    // access-gate round trip alone can take seconds).
+    if super::reconnect::drop_journaled_subtree(ns, id, &journaled, Some(existing.version), false)
+        .await
+        != super::reconnect::JournaledDrop::Dropped
+    {
+        error!(node_id = %id, "apply: {what} not applied — the subtree changed or a delete failed; retried on the next replay");
+        return Err(());
+    }
+    release_tombstone(id);
+    Ok(())
+}
+
 /// Pull-apply: write a decoded [`RemoteApply`] to the local DB via a
 /// `sync-service`-tagged NodeService so the resulting domain event is L1-skipped
 /// on push. Also advances the in-memory `sync_seq` cursor on each applied node
@@ -891,53 +951,14 @@ pub async fn apply_change(
             // not).
             if node.is_deleted {
                 if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
-                    // A local AI chat under the node leaves it first: the cascade must
-                    // not take a chat that exists only on this device.
-                    if !move_chats_to_root(ns, &node.id).await {
-                        error!(node_id = %node.id, "apply: tombstone not applied — an AI chat in the subtree could not be moved out");
-                        return Err(());
-                    }
-                    // The tombstone cascades over the local subtree, including children
-                    // the cloud never tombstoned: journal the node AND each descendant
-                    // that carries data before anything is deleted.
-                    let journaled = if has_user_data(&existing.content, &existing.properties)
-                        && !record_superseded_edit(superseded_local_edit(
-                            &existing,
-                            ConflictCause::DeleteWins,
-                            node.version,
-                            node.modified_at,
-                        )) {
-                        None
-                    } else {
-                        journal_subtree_until_stable(ns, &node.id, ConflictCause::DeleteWins).await
-                    };
-                    let Some(journaled) = journaled else {
-                        // Not journaled: keep the node, retry on the next replay.
-                        error!(node_id = %node.id, "apply: tombstone not applied — the superseded edit could not be journaled");
-                        return Err(());
-                    };
-                    if !protect_held_tombstone(&node.id, &journaled) {
-                        error!(node_id = %node.id, "apply: tombstone not applied — the journal protection could not be persisted");
-                        return Err(());
-                    }
-                    // Delete node by node, re-checking each against the journal right
-                    // before it goes: a cascade would also remove a descendant edited
-                    // after the last verification (the access-gate round trip alone
-                    // can take seconds).
-                    if super::reconnect::drop_journaled_subtree(
+                    drop_local_subtree_journaled(
                         ns,
-                        &node.id,
-                        &journaled,
-                        Some(existing.version),
-                        false,
+                        &existing,
+                        Some(node.version),
+                        Some(node.modified_at),
+                        "tombstone",
                     )
-                    .await
-                        != super::reconnect::JournaledDrop::Dropped
-                    {
-                        error!(node_id = %node.id, "apply: tombstone not applied — the subtree changed or a delete failed; retried on the next replay");
-                        return Err(());
-                    }
-                    release_tombstone(&node.id);
+                    .await?;
                 }
                 return Ok(Applied::no_node(true));
             }
@@ -970,15 +991,10 @@ pub async fn apply_change(
             drain_pending_edges(ns, pending_edges, order_cache, &core.id).await;
         }
         RemoteApply::NodeDelete { id } => {
+            // A hard DELETE wins like a tombstone: same journaled cascade, so the
+            // typed text under the node is recoverable.
             if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
-                if !move_chats_to_root(ns, &id).await {
-                    error!(node_id = %id, "apply: node delete not applied — an AI chat in the subtree could not be moved out");
-                    return Err(());
-                }
-                if let Err(e) = ns.delete_node(&id, existing.version).await {
-                    error!(node_id = %id, error = %e, "apply: node delete failed");
-                    return Err(());
-                }
+                drop_local_subtree_journaled(ns, &existing, None, None, "node delete").await?;
             }
         }
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
@@ -6320,6 +6336,59 @@ mod tests {
                 "batched={batched}"
             );
         }
+    }
+
+    /// A hard `nodes` DELETE wins like a tombstone and cascades the same way: the node
+    /// and every descendant that carries data are journaled before they go.
+    #[tokio::test]
+    async fn hard_delete_journals_the_whole_cascaded_subtree() {
+        let (ns, dir) = test_ns().await;
+        let journal = test_journal(dir.path());
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (root, child, grandchild) = tree(&ns).await;
+
+        with_task_journal(journal.clone(), async {
+            apply_change(&ns, &pe, &oc, RemoteApply::NodeDelete { id: root.clone() })
+                .await
+                .unwrap();
+        })
+        .await;
+
+        for id in [&root, &child, &grandchild] {
+            assert!(ns.get_node(id).await.unwrap().is_none(), "{id} deleted");
+        }
+        let rows = journal.read_all();
+        let ids: std::collections::HashSet<_> = rows.iter().map(|e| e.node_id.clone()).collect();
+        assert_eq!(ids, [root, child, grandchild].into_iter().collect());
+        assert!(rows.iter().all(|e| e.cause == ConflictCause::DeleteWins));
+    }
+
+    /// A hard DELETE is held back while the text cannot be journaled.
+    #[tokio::test]
+    async fn hard_delete_is_held_back_when_the_journal_cannot_be_written() {
+        let (ns, dir) = test_ns().await;
+        let blocked = dir.path().join("blocked.jsonl");
+        std::fs::create_dir(&blocked).unwrap();
+        let journal = Arc::new(ConflictJournal::at(
+            blocked,
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ));
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        local_text(&ns, JID, "my unsent edit").await;
+
+        let applied = with_task_journal(journal, async {
+            apply_change(&ns, &pe, &oc, RemoteApply::NodeDelete { id: JID.into() }).await
+        })
+        .await;
+
+        assert!(applied.is_err(), "reported as failed so the replay retries");
+        assert_eq!(
+            ns.get_node(JID).await.unwrap().unwrap().content,
+            "my unsent edit"
+        );
     }
 
     /// A failure while journaling a DESCENDANT holds the whole cascade back.
