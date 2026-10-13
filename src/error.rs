@@ -195,6 +195,18 @@ pub struct NodeSyncState {
     /// from the cloud, so the removal journal never saves it as a never-synced note.
     #[serde(default)]
     pub incoming_from_cloud: bool,
+    /// The LOCAL row version at which a push sweep found the cloud row already holding
+    /// exactly this device's content, so nothing needed writing. `0` = never.
+    ///
+    /// It exists because no other counter can say this. The sweep mark
+    /// (`last_synced_cloud_version`) is the OCC base against the CLOUD's counter, so it
+    /// must stay at or below the cloud version it was recorded at; a row that a pull
+    /// landed one version above the cloud's (a version tie the cloud won) therefore
+    /// reads ahead of its mark for good. `confirmed_local_version` cannot stand in: a
+    /// sweep that wrote the content but left a structural retry owing records it too.
+    /// The sweep skips a row whose local version has not moved past this.
+    #[serde(default)]
+    pub converged_local_version: u64,
 }
 
 impl NodeSyncState {
@@ -208,6 +220,7 @@ impl NodeSyncState {
             last_error: None,
             confirmed_local_version: 0,
             incoming_from_cloud: false,
+            converged_local_version: 0,
         }
     }
 }
@@ -471,6 +484,7 @@ mod tests {
             )),
             confirmed_local_version: 0,
             incoming_from_cloud: false,
+            converged_local_version: 7,
         };
 
         let json = serde_json::to_string(&state).expect("serialization failed");
@@ -482,6 +496,7 @@ mod tests {
             deserialized.last_synced_cloud_version,
             state.last_synced_cloud_version
         );
+        assert_eq!(deserialized.converged_local_version, 7);
         assert_eq!(
             deserialized.pending_confirmation,
             state.pending_confirmation

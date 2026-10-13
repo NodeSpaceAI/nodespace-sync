@@ -5,6 +5,8 @@
 #   scripts/e2e/run.sh up        scratch Postgres 16 + PostgREST + fake Supabase (auth/rest/realtime) + the real Worker (wrangler dev --local)
 #   scripts/e2e/run.sh scenario <sync-repo> <nodespaced-binary>
 #                                run the scenario (scenario.ts) against a daemon you built (debug build, via the machine slot wrapper)
+#   scripts/e2e/run.sh restart <sync-repo> <nodespaced-binary>
+#                                the idle-restart check (restart.ts): a restart of a synced, idle device pushes and journals nothing
 #   scripts/e2e/run.sh down      stop everything started here and delete the scratch databases ($E2E/pg, homes, sockets); keeps $E2E/log
 #
 # Needs: Postgres 16 (brew postgresql@16), PostgREST (brew install postgrest), bun, node + a cached wrangler (npx wrangler),
@@ -34,6 +36,11 @@ case "${1:-}" in
   scenario)
     shift; export SUPA_URL ANON_KEY WORKER_ORIGIN PGPORT JWT_SECRET
     cd "$HERE" && exec bun scenario.ts "$@"
+    ;;
+  restart)
+    # an idle restart pushes nothing and journals nothing (#734, #735); needs a freshly provisioned rig like `scenario`
+    shift; export SUPA_URL ANON_KEY WORKER_ORIGIN PGPORT JWT_SECRET
+    cd "$HERE" && exec bun restart.ts "$@"
     ;;
   down)
     # daemons started by scenario.ts (identified by their scratch socket under $E2E)

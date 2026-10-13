@@ -484,15 +484,16 @@ impl SyncStateManager {
                     "INSERT INTO node_sync_state \
                         (node_id, last_synced_cloud_version, pending_confirmation, \
                          idempotency_key, last_error, confirmed_local_version, \
-                         incoming_from_cloud) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                         incoming_from_cloud, converged_local_version) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                      ON CONFLICT(node_id) DO UPDATE SET \
                         last_synced_cloud_version = excluded.last_synced_cloud_version, \
                         pending_confirmation      = excluded.pending_confirmation, \
                         idempotency_key           = excluded.idempotency_key, \
                         last_error                = excluded.last_error, \
                         confirmed_local_version   = excluded.confirmed_local_version, \
-                        incoming_from_cloud       = excluded.incoming_from_cloud",
+                        incoming_from_cloud       = excluded.incoming_from_cloud, \
+                        converged_local_version   = excluded.converged_local_version",
                     params![
                         node.node_id,
                         node.last_synced_cloud_version as i64,
@@ -501,6 +502,7 @@ impl SyncStateManager {
                         last_error,
                         node.confirmed_local_version as i64,
                         node.incoming_from_cloud as i64,
+                        node.converged_local_version as i64,
                     ],
                 )
                 .context("failed to upsert node sync state row")?;
@@ -1194,6 +1196,21 @@ impl SyncStateManager {
         self.mark_dirty(node_id);
     }
 
+    /// Record that a push sweep found the cloud row already holding exactly this
+    /// device's content at LOCAL version `local_version`, so the row needs no write
+    /// until it changes. Local-space number, monotonic. Does not touch the sweep mark,
+    /// which is the OCC base against the cloud's own counter.
+    pub fn mark_converged(&mut self, node_id: &str, local_version: u64) {
+        let entry = self
+            .nodes
+            .entry(node_id.to_owned())
+            .or_insert_with(|| NodeSyncState::new(node_id));
+        if local_version > entry.converged_local_version {
+            entry.converged_local_version = local_version;
+        }
+        self.mark_dirty(node_id);
+    }
+
     /// Record, before a pulled row is written locally, that these nodes are about to
     /// come from the cloud. Call [`Self::flush_node_marks`] before the write; settle
     /// with [`Self::settle_incoming`] after it.
@@ -1351,16 +1368,21 @@ impl SyncStateManager {
     /// DB. Nodes absent from the sync state are treated as `synced_v = 0`. Since
     /// the local DB starts node versions at 1, any new local node satisfies
     /// `local_v > 0` and is correctly flagged as unsynced.
+    ///
+    /// A node is also left out while its local version has not moved past
+    /// [`NodeSyncState::converged_local_version`]: a sweep already found the cloud row
+    /// holding exactly its content at that version. The sweep mark lives in the cloud's
+    /// counter space and the two counters run independently, so a row a pull landed
+    /// one version above the cloud's never reaches its mark; without this a restart
+    /// would probe every such row again.
     pub fn find_unsynced_nodes(&self, local_versions: &HashMap<String, u64>) -> Vec<String> {
         local_versions
             .iter()
             .filter(|(id, &local_v)| {
-                let synced_v = self
-                    .nodes
-                    .get(*id)
-                    .map(|n| n.last_synced_cloud_version)
-                    .unwrap_or(0);
-                local_v > synced_v
+                let state = self.nodes.get(*id);
+                let synced_v = state.map_or(0, |n| n.last_synced_cloud_version);
+                let converged_v = state.map_or(0, |n| n.converged_local_version);
+                local_v > synced_v && local_v > converged_v
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -1557,7 +1579,8 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             idempotency_key           TEXT,
             last_error                TEXT,
             confirmed_local_version   INTEGER NOT NULL DEFAULT 0,
-            incoming_from_cloud       INTEGER NOT NULL DEFAULT 0
+            incoming_from_cloud       INTEGER NOT NULL DEFAULT 0,
+            converged_local_version   INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS has_child_edge_endpoints (
             edge_id   TEXT PRIMARY KEY,
@@ -1578,7 +1601,11 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         rows.collect::<Result<_, _>>()
             .context("failed to read node_sync_state columns")?
     };
-    for col in ["confirmed_local_version", "incoming_from_cloud"] {
+    for col in [
+        "confirmed_local_version",
+        "incoming_from_cloud",
+        "converged_local_version",
+    ] {
         if !have.iter().any(|c| c == col) {
             conn.execute(
                 &format!("ALTER TABLE node_sync_state ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"),
@@ -1621,7 +1648,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
         .prepare(
             "SELECT node_id, last_synced_cloud_version, pending_confirmation, \
                     idempotency_key, last_error, confirmed_local_version, \
-                    incoming_from_cloud \
+                    incoming_from_cloud, converged_local_version \
              FROM node_sync_state",
         )
         .context("failed to prepare node_sync_state read")?;
@@ -1635,6 +1662,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             let last_error_json: Option<String> = row.get(4)?;
             let confirmed: i64 = row.get(5)?;
             let incoming: i64 = row.get(6)?;
+            let converged: i64 = row.get(7)?;
             Ok((
                 node_id,
                 last_synced_cloud_version,
@@ -1643,14 +1671,23 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 last_error_json,
                 confirmed,
                 incoming,
+                converged,
             ))
         })
         .context("failed to query node_sync_state")?;
 
     let mut nodes = HashMap::new();
     for row in rows {
-        let (node_id, version, pending, idempotency_key, last_error_json, confirmed, incoming) =
-            row.context("failed to read node_sync_state row")?;
+        let (
+            node_id,
+            version,
+            pending,
+            idempotency_key,
+            last_error_json,
+            confirmed,
+            incoming,
+            converged,
+        ) = row.context("failed to read node_sync_state row")?;
         let last_error = last_error_json
             .map(|json| serde_json::from_str::<SyncError>(&json))
             .transpose()
@@ -1665,6 +1702,7 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 last_error,
                 confirmed_local_version: confirmed.max(0) as u64,
                 incoming_from_cloud: incoming != 0,
+                converged_local_version: converged.max(0) as u64,
             },
         );
     }
@@ -2744,6 +2782,42 @@ mod tests {
         let local: HashMap<String, u64> = [("node-new".to_owned(), 1)].into();
         let unsynced = mgr.find_unsynced_nodes(&local);
         assert_eq!(unsynced, vec!["node-new"]);
+    }
+
+    /// A row a sweep found equal to the cloud's is not unsynced again until it changes,
+    /// even though its local counter reads above the sweep mark (the two counters are
+    /// independent). The "confirmed" version, which a write that still owes a structural
+    /// retry also records, does not hide a row.
+    #[test]
+    fn find_unsynced_nodes_skips_a_row_the_sweep_found_equal_to_the_cloud() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        // A pull landed the cloud's v1 text at local v2: mark 1, then a sweep found it equal.
+        mgr.mark_synced_landed("equal", 1, 2);
+        mgr.mark_converged("equal", 2);
+        mgr.mark_synced_landed("edited", 1, 2);
+        mgr.mark_converged("edited", 2);
+        // Confirmed but never found equal (a write whose edge retry is still owed).
+        mgr.mark_synced_landed("owes_retry", 1, 3);
+        mgr.mark_synced("legacy", 1);
+        mgr.save().unwrap();
+
+        let local: HashMap<String, u64> = [
+            ("equal".to_owned(), 2),
+            ("edited".to_owned(), 3), // edited after the match
+            ("owes_retry".to_owned(), 3),
+            ("legacy".to_owned(), 2),
+        ]
+        .into();
+        let check = |mgr: &SyncStateManager| {
+            let mut unsynced = mgr.find_unsynced_nodes(&local);
+            unsynced.sort();
+            assert_eq!(unsynced, vec!["edited", "legacy", "owes_retry"]);
+        };
+        check(&mgr);
+        // And after a restart: the record is durable.
+        check(&SyncStateManager::load(path).unwrap());
     }
 
     // ── pending deletes ───────────────────────────────────────────────────────

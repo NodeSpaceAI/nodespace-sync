@@ -1298,6 +1298,29 @@ impl PostgrestWriter {
     /// edge most likely to still be correct, not a coin flip between the two.
     pub async fn probe_node(&self, jwt: &str, id: &str) -> Result<Option<CloudNodeProbe>> {
         self.permit_id(id).await?;
+        self.probe_node_selecting(jwt, id, "").await
+    }
+
+    /// [`Self::probe_node`] that also reads the row's replicated content columns
+    /// (`content`, `properties`, `node_type`, `lifecycle_status`), so a caller can tell
+    /// whether the cloud already holds exactly what it was about to write. Costs the
+    /// row's size, so only the connect-heal reconcile asks for it.
+    pub async fn probe_node_with_content(
+        &self,
+        jwt: &str,
+        id: &str,
+    ) -> Result<Option<CloudNodeProbe>> {
+        self.permit_id(id).await?;
+        self.probe_node_selecting(jwt, id, "content,properties,node_type,lifecycle_status,")
+            .await
+    }
+
+    async fn probe_node_selecting(
+        &self,
+        jwt: &str,
+        id: &str,
+        extra_columns: &str,
+    ) -> Result<Option<CloudNodeProbe>> {
         let resp = self
             .auth(
                 self.http.get(table_url(&self.config.base_url, "nodes")),
@@ -1307,8 +1330,7 @@ impl PostgrestWriter {
                 ("id".to_string(), format!("eq.{id}")),
                 (
                     "select".to_string(),
-                    "version,modified_at,is_deleted,relationships!out_node(in_node,created_at,sync_seq)"
-                        .to_string(),
+                    format!("{extra_columns}version,modified_at,is_deleted,relationships!out_node(in_node,created_at,sync_seq)"),
                 ),
                 (
                     "relationships.relationship_type".to_string(),
@@ -1367,7 +1389,7 @@ impl PostgrestWriter {
                 ("relationship_type".to_string(), "eq.has_child".to_string()),
                 (
                     "select".to_string(),
-                    "in_node,created_at,sync_seq".to_string(),
+                    "in_node,created_at,sync_seq,properties".to_string(),
                 ),
             ])
             .header("Accept-Profile", &self.config.schema)
@@ -1480,10 +1502,23 @@ impl PostgrestWriter {
     }
 }
 
+/// The replicated content columns of a cloud `nodes` row (see
+/// [`PostgrestWriter::probe_node_with_content`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudNodeBody {
+    pub content: String,
+    pub properties: Value,
+    pub node_type: String,
+    pub lifecycle_status: String,
+}
+
 /// The cloud-side fields the [`ConflictResolver`](crate::conflict::ConflictResolver)
 /// needs to resolve an OCC miss: version + `modified_at` (LWW) + parent (structural).
 #[derive(Debug, Clone)]
 pub struct CloudNodeProbe {
+    /// The row's replicated content columns, present only for a probe made with
+    /// [`PostgrestWriter::probe_node_with_content`].
+    pub body: Option<CloudNodeBody>,
     pub version: i64,
     pub modified_at: DateTime<Utc>,
     /// `true` when the cloud row is a soft-delete tombstone (ADR-042). Drives the
@@ -1591,7 +1626,18 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
     let parent_edge_sync_seq = parent_edge
         .and_then(|edge| edge.get("sync_seq"))
         .and_then(Value::as_i64);
+    // Only a probe that asked for the content columns carries them; a row missing
+    // any one of them is treated as "no evidence" (None), never as an empty value.
+    let body = (|| {
+        Some(CloudNodeBody {
+            content: row.get("content")?.as_str()?.to_owned(),
+            properties: row.get("properties")?.clone(),
+            node_type: row.get("node_type")?.as_str()?.to_owned(),
+            lifecycle_status: row.get("lifecycle_status")?.as_str()?.to_owned(),
+        })
+    })();
     Ok(Some(CloudNodeProbe {
+        body,
         version,
         modified_at,
         is_deleted,
@@ -1603,7 +1649,7 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
 
 /// One live `has_child` edge into a child, as returned by
 /// [`PostgrestWriter::parent_edges`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParentEdge {
     pub in_node: String,
     /// The edge row's `created_at` — see `CloudNodeProbe::parent_edge_created_at`
@@ -1627,6 +1673,8 @@ pub struct ParentEdge {
     /// see [`parse_parent_edges_response`]. Pass this (never `created_at`) to
     /// [`PostgrestWriter::delete_relationship_if_sync_seq`].
     pub sync_seq: i64,
+    /// The sibling `order` the edge carries in its `properties`; `None` when absent.
+    pub order: Option<f64>,
 }
 
 /// Parse a `parent_edges` response body — a plain (un-embedded) `relationships`
@@ -1677,10 +1725,15 @@ fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
                 .and_then(Value::as_str)
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc));
+            let order = row
+                .get("properties")
+                .and_then(|p| p.get("order"))
+                .and_then(Value::as_f64);
             Some(ParentEdge {
                 in_node,
                 created_at,
                 sync_seq,
+                order,
             })
         })
         .collect())
@@ -2011,6 +2064,54 @@ mod tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].in_node, "p3");
         assert_eq!(edges[0].sync_seq, 3);
+    }
+
+    #[test]
+    fn parent_edges_response_reads_the_sibling_order() {
+        let body = json!([
+            { "in_node": "p1", "sync_seq": 1, "properties": { "order": 2.5 } },
+            { "in_node": "p2", "sync_seq": 2, "properties": {} },
+            { "in_node": "p3", "sync_seq": 3 },
+        ])
+        .to_string();
+        let edges = parse_parent_edges_response(&body).unwrap();
+        assert_eq!(
+            edges.iter().map(|e| e.order).collect::<Vec<_>>(),
+            vec![Some(2.5), None, None]
+        );
+    }
+
+    #[test]
+    fn probe_response_carries_the_content_columns_only_when_all_are_present() {
+        let full = json!([{
+            "version": 3, "modified_at": "2026-07-20T00:00:00+00:00", "is_deleted": false,
+            "content": "text", "properties": {"k": 1}, "node_type": "text",
+            "lifecycle_status": "active", "relationships": [],
+        }])
+        .to_string();
+        let probe = parse_probe_response(&full).unwrap().unwrap();
+        assert_eq!(
+            probe.body,
+            Some(CloudNodeBody {
+                content: "text".into(),
+                properties: json!({"k": 1}),
+                node_type: "text".into(),
+                lifecycle_status: "active".into(),
+            })
+        );
+        // A plain probe (metadata only), or a row missing one column: no evidence.
+        let plain = json!([{ "version": 3, "relationships": [] }]).to_string();
+        assert!(parse_probe_response(&plain)
+            .unwrap()
+            .unwrap()
+            .body
+            .is_none());
+        let partial = json!([{ "version": 3, "content": "text", "relationships": [] }]).to_string();
+        assert!(parse_probe_response(&partial)
+            .unwrap()
+            .unwrap()
+            .body
+            .is_none());
     }
 
     #[test]
