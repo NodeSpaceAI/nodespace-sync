@@ -54,14 +54,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// tests) with its repository-relative path.
 fn all_sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
-    for dir in [
-        "src",
-        "nodespaced-sync",
-        "app/src",
-        "app/plugin/src",
-        "examples",
-        "tests",
-    ] {
+    for dir in ["src", "nodespaced-sync", "app", "examples", "tests"] {
         rust_files(&root().join(dir), &mut files);
     }
     files
@@ -72,7 +65,9 @@ fn all_sources() -> Vec<(String, String)> {
                 .unwrap_or(&p)
                 .to_string_lossy()
                 .replace('\\', "/");
-            (rel, fs::read_to_string(&p).unwrap_or_default())
+            let text = fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("the guard cannot read {rel}: {e}"));
+            (rel, text)
         })
         .collect()
 }
@@ -121,6 +116,58 @@ impl Tok {
     }
 }
 
+/// The value of a string literal's body: `\x2d`, `\u{2d}`, `\n`, `\\` and a backslash-newline
+/// continuation (which also drops the next line's leading whitespace) are resolved, so an
+/// escaped spelling of the Sync id reads as the id.
+fn unescape(raw: &str) -> String {
+    let c: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '\\' || i + 1 >= c.len() {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match c[i] {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push('\0'),
+            'x' => {
+                let hex: String = c[i + 1..].iter().take(2).collect();
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+                i += hex.chars().count();
+            }
+            'u' if c.get(i + 1) == Some(&'{') => {
+                let close = c[i..]
+                    .iter()
+                    .position(|&x| x == '}')
+                    .map_or(c.len(), |p| i + p);
+                let hex: String = c[i + 2..close.min(c.len())]
+                    .iter()
+                    .filter(|x| **x != '_')
+                    .collect();
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+                i = close;
+            }
+            '\n' | '\r' => {
+                while i + 1 < c.len() && c[i + 1].is_whitespace() {
+                    i += 1;
+                }
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    out
+}
+
 fn lex(src: &str) -> Vec<Tok> {
     let b: Vec<char> = src.chars().collect();
     let at = |i: usize| b.get(i).copied().unwrap_or('\0');
@@ -161,21 +208,22 @@ fn lex(src: &str) -> Vec<Tok> {
             let start = i;
             let first_line = line;
             i += if c == 'b' { 2 } else { 1 };
-            let mut text = String::new();
+            let mut raw = String::new();
             while i < b.len() && b[i] != '"' {
                 if b[i] == '\\' {
-                    text.push(b[i]);
+                    raw.push(b[i]);
                     i += 1;
                 }
                 if i < b.len() {
                     if b[i] == '\n' {
                         line += 1;
                     }
-                    text.push(b[i]);
+                    raw.push(b[i]);
                     i += 1;
                 }
             }
             i += 1;
+            let text = unescape(&raw);
             out.push(Tok {
                 kind: Kind::Str,
                 text,
@@ -285,13 +333,35 @@ fn attribute_end(t: &[Tok], i: usize) -> Option<usize> {
 }
 
 /// Does the attribute in `t[from..to]` gate its item to tests: `#[test]`, or a `cfg`
-/// naming `test` without a `not`?
+/// naming `test` with neither `not` nor `any` (an `any(test, feature = ..)` item is
+/// compiled into other builds)?
 fn is_test_attribute(t: &[Tok], from: usize, to: usize) -> bool {
     let body = &t[from..to];
     let names = |n: &str| body.iter().any(|x| x.ident(n));
     let bare_test = body.len() == 4 && body[2].ident("test"); // # [ test ]
-    bare_test || (names("cfg") && names("test") && !names("not"))
+    bare_test || (names("cfg") && names("test") && !names("not") && !names("any"))
 }
+
+/// What may follow the attributes of an item we can cut by brace matching. Anything else
+/// (a struct field, an enum variant, a statement, a match arm) is left as production,
+/// which can only make the guard stricter.
+const ITEM_KEYWORDS: &[&str] = &[
+    "mod",
+    "fn",
+    "impl",
+    "use",
+    "const",
+    "static",
+    "struct",
+    "enum",
+    "trait",
+    "type",
+    "async",
+    "unsafe",
+    "pub",
+    "extern",
+    "macro_rules",
+];
 
 /// For every token: is it inside an item gated to tests? Items are cut by brace matching,
 /// so production code that follows an inline test module is still production, and a test
@@ -299,21 +369,31 @@ fn is_test_attribute(t: &[Tok], from: usize, to: usize) -> bool {
 fn test_flags(t: &[Tok]) -> Vec<bool> {
     let mut flags = vec![false; t.len()];
     let mut i = 0;
+    // Inner attributes count only in the file's leading run of attributes.
+    let mut leading = true;
     while i < t.len() {
         let Some(mut end) = attribute_end(t, i) else {
+            leading = false;
             i += 1;
             continue;
         };
-        // An inner attribute `#![cfg(test)]` gates the whole file.
-        if t[i + 1].punct('!') && is_test_attribute(t, i, end) {
-            return vec![true; t.len()];
+        if t[i + 1].punct('!') {
+            if leading && is_test_attribute(t, i, end) {
+                return vec![true; t.len()];
+            }
+            i = end;
+            continue;
         }
+        leading = false;
         let mut gated = is_test_attribute(t, i, end);
         while let Some(next) = attribute_end(t, end) {
             gated |= is_test_attribute(t, end, next);
             end = next;
         }
-        if !gated {
+        let is_item = t
+            .get(end)
+            .is_some_and(|x| x.kind == Kind::Ident && ITEM_KEYWORDS.contains(&x.text.as_str()));
+        if !gated || !is_item {
             i = end;
             continue;
         }
@@ -393,7 +473,17 @@ const TEST_SPELLINGS: &[(&str, &str)] = &[
 
 /// The store-level writers that take a `source` argument and notify with the default
 /// write context. Sync never calls them.
-const STORE_LEVEL_WRITERS: &[&str] = &["create_child_node_atomic", "switch_node_type_atomic"];
+const STORE_LEVEL_WRITERS: &[&str] = &[
+    "create_child_node_atomic",
+    "switch_node_type_atomic",
+    "update_node_with_version_check",
+    "delete_subtree_atomic",
+    "bulk_delete",
+];
+
+/// Macros that build a string from pieces, which would let the id be assembled without
+/// spelling it. Nothing in the workspace needs them.
+const STRING_BUILDING_MACROS: &[&str] = &["concat", "stringify"];
 
 /// The directories whose sources run in production (the rest are tests and examples).
 fn is_production_path(rel: &str) -> bool {
@@ -509,6 +599,15 @@ fn check_file(rel: &str, text: &str) -> Vec<String> {
                 "store-level writers take a source directly and are never called from Sync",
             );
         }
+        if x.kind == Kind::Ident
+            && STRING_BUILDING_MACROS.contains(&x.text.as_str())
+            && t.get(i + 1).is_some_and(|y| y.punct('!'))
+        {
+            flag(
+                i,
+                "concat!/stringify! could assemble the Sync id without spelling it",
+            );
+        }
         if x.ident("with_write_context") && is_production_path(rel) && !in_test[i] {
             flag(
                 i,
@@ -595,6 +694,24 @@ fn every_bypass_is_caught_and_the_reads_are_not() {
     // A grant inside a test module, and braces in strings, raw strings and chars, are lexed correctly.
     ok("#[cfg(test)]\nmod tests { fn t(ns: &N) { let _ = \"}{\"; let _ = r#\"}\"#; let _ = '}'; ns.with_write_context(C); } }\nfn f<'a>(x: &'a str) -> &'a str { x }");
     ok("#[cfg(test)]\nuse crate::x;\n#[cfg(test)]\nfn t(a: [u8; 3]) { ns.with_write_context(C); }\nfn p() {}");
+    // Escaped spellings of the id read as the id.
+    bad(r#"fn f(ns: &N) { ns.with_client("sync\x2dservice"); }"#);
+    bad(r#"fn f(ns: &N) { ns.with_client("sync\u{2d}service"); }"#);
+    bad("fn f(ns: &N) { let s = \"sync-\\\n        service\"; }");
+    bad(r#"fn f(s: &S) { s.delete_node(id, Some("sync\x2dservice".into())); }"#);
+    // A string built from pieces, or a store writer under another name.
+    bad(r#"fn f(s: &S) { s.create_node(n, Some(concat!("sync-", "service")), c); }"#);
+    bad(r#"fn f(s: &S) { let _ = stringify!(x); }"#);
+    bad("fn f(s: &S) { s.bulk_delete(ids, src); }");
+    bad("fn f(s: &S) { s.update_node_with_version_check(a, b, src); }");
+    // A cfg(test) field is not an item: the closing brace of the struct is not swallowed.
+    bad("struct S { #[cfg(test)] a: u8 }\nfn f(ns: &N) { ns.with_write_context(C); }");
+    // An inner cfg(test) attribute inside a module does not turn the file into test code,
+    // and a cfg(any(test, ..)) item is compiled into other builds.
+    bad("mod m { #![cfg(test)] }\nfn f(ns: &N) { ns.with_write_context(C); }");
+    bad("#[cfg(any(test, feature = \"x\"))]\nfn f(ns: &N) { ns.with_write_context(C); }");
+    // The file's own leading inner attribute still gates the whole file.
+    ok("#![cfg(test)]\nfn f(ns: &N) { ns.with_write_context(C); }");
     // A `cfg(not(test))` item is production.
     bad("#[cfg(not(test))]\nfn f(ns: &N) { ns.with_write_context(C); }");
 }
