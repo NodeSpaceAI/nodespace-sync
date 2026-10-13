@@ -15,7 +15,8 @@
 #     user (service nodespace.<tenant schema>), even offline; the best-effort sign-out at the
 #     server (scope local) is the app's step, made through the running daemon before this runs
 #   - removes the Sync registrations (/Library/LaunchAgents and each user's own) and the Sync
-#     daemon binaries (/usr/local/bin/nodespaced and each user's ~/.nodespace/bin/nodespaced)
+#     daemon binaries (/usr/local/bin/nodespaced and each user's ~/.nodespace/bin/nodespaced), and
+#     each user's ~/.nodespace/bin/nodespace when it is identical to the app's bundled CLI
 #   - removes /Applications/NodeSpace.app only when it declares NodeSpaceProduct = sync, and the
 #     package receipt
 #   - removes the two symlinks the package adds beside the CLI so `nodespace skill ...` works
@@ -263,6 +264,14 @@ if [[ "${DAEMON_OURS}" == 1 ]]; then
             remove_file "${plist}" "${plist}"
         fi
         remove_file "${home}/.nodespace/bin/nodespaced" "${home}/.nodespace/bin/nodespaced"
+        # The app also put a plain copy of its bundled CLI there at launch. It goes only when it
+        # is byte-for-byte the bundled one (proof this app made it); a CLI copy of any other
+        # version, or one core's own app put there, stays.
+        bundled_cli="${APP}/Contents/MacOS/nodespace"
+        if [[ -f "${bundled_cli}" ]] && exists "${home}/.nodespace/bin/nodespace" \
+            && cmp -s "${bundled_cli}" "${home}/.nodespace/bin/nodespace"; then
+            remove_file "${home}/.nodespace/bin/nodespace" "${home}/.nodespace/bin/nodespace"
+        fi
         rmdir "${home}/.nodespace/bin" 2>/dev/null || true
         remove_file "${home}/.nodespace/daemon.sock" "${home}/.nodespace/daemon.sock"
         remove_file "${home}/.nodespace/daemon.lock" "${home}/.nodespace/daemon.lock"
