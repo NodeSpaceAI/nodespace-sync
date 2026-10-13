@@ -185,6 +185,9 @@ export function viewOfStatus(status: SyncStatus | null): AccountView {
       // first keeps syncing) is a problem of that session, not a signed-out sign-in.
       if (email && outcome) return { kind: 'signed-in', email, health: 'problem', detail };
       if (outcome) return { kind: 'bind-failed', outcome, message: detail || BIND_FAILURES[outcome] };
+      // A browser sign-in that did not finish while a session is live (a second workspace): the
+      // attempt failed, the session did not, so its card stays and shows the failure.
+      if (status.reason_name === 'SIGN_IN_FAILED' && email) return { kind: 'signed-in', email, health: 'problem', detail };
       if (status.reason_name === 'SIGN_IN_FAILED') return { kind: 'sign-in-failed', message: SIGN_IN_FAILED_FALLBACK };
       // Any other error while nobody is signed in is a sign-in that could not finish (the
       // daemon's refusals such as "the active database changed"); with a session it is a

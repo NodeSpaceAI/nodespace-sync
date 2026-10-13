@@ -370,6 +370,25 @@ describe('a bind failure that arrives with a session', () => {
   });
 });
 
+describe('a browser sign-in that did not finish while a session is live', () => {
+  it('is a problem the signed-in card shows, not the signed-out sign-in failure', () => {
+    const failed = status('ERROR', { user_email: 'me@example.com', detail: 'PKCE failed: timed out', reason_name: 'SIGN_IN_FAILED' });
+    expect(viewOfStatus(failed)).toEqual({ kind: 'signed-in', email: 'me@example.com', health: 'problem', detail: 'PKCE failed: timed out' });
+    // Nobody signed in: still the sign-in failure.
+    expect(viewOfStatus({ ...failed, user_email: '' }).kind).toBe('sign-in-failed');
+  });
+
+  it('ends the second-workspace wait and leaves the live card showing the failure', () => {
+    const live = status('CONNECTED', { user_email: 'me@example.com' });
+    const waiting = onSignInStarted(onStatusRead(initialAccountState, live));
+    const ended = onStatusEvent(waiting, { ...live, state_name: 'ERROR', detail: 'PKCE failed: closed', reason_name: 'SIGN_IN_FAILED' });
+    expect(ended.attempt).toBe(false);
+    expect(viewOf(ended)).toMatchObject({ kind: 'signed-in', health: 'problem', detail: 'PKCE failed: closed' });
+    // Sign in again from there starts a fresh wait.
+    expect(viewOf(onSignInStarted(ended))).toEqual({ kind: 'signing-in' });
+  });
+});
+
 describe('a second workspace sign-in on a live session', () => {
   const live = (name: string, extra: Partial<SyncStatus> = {}) => status(name, { user_email: 'me@example.com', ...extra });
   const started = () => onSignInStarted(onStatusRead(initialAccountState, live('CONNECTED')));

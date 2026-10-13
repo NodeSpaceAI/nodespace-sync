@@ -313,6 +313,17 @@ describe('first launch and sign-in', () => {
     await text(s.page.getByTestId('account-workspace'), 'Acme Inc');
     await text(s.page.getByTestId('account-status'), 'Connected');
 
+    // A second-workspace browser sign-in that fails (timeout, closed window) shows its error
+    // beside the card of the session that is still live; it does not replace that card.
+    await btn(row, 'Sign in').click();
+    await text(s.page.getByTestId('account-signing-in'), 'Waiting for you to sign in in your browser');
+    await status(s.page, { state_name: 'ERROR', detail: 'PKCE failed: the browser sign-in timed out', reason_name: 'SIGN_IN_FAILED', user_email: OWNER });
+    await text(s.page.getByTestId('account-problem'), 'the browser sign-in timed out');
+    await text(s.page.getByTestId('account-workspace'), 'Acme Inc');
+    expect(await s.page.getByTestId('account-sign-in-failed').count()).toBe(0);
+    await btn(s.page.getByTestId('account-workspace-row'), 'Sign in').waitFor({ timeout: T });
+    await status(s.page, { state_name: 'CONNECTED', user_email: OWNER, detail: '' });
+
     // Signed in to it here earlier: its database is on this device, so Switch activates it.
     const fixture = await mock<any[]>(s.page, 'workspacesFixture');
     await mock(s.page, 'seed', {
