@@ -10,6 +10,7 @@ import {
   boundWorkspace,
   initialAccountState,
   onSignInEnded,
+  SIGN_IN_TIMED_OUT,
   onSignInStarted,
   onStatusEvent,
   onStatusFailed,
@@ -386,6 +387,23 @@ describe('a browser sign-in that did not finish while a session is live', () => 
     expect(viewOf(ended)).toMatchObject({ kind: 'signed-in', health: 'problem', detail: 'PKCE failed: closed' });
     // Sign in again from there starts a fresh wait.
     expect(viewOf(onSignInStarted(ended))).toEqual({ kind: 'signing-in' });
+  });
+});
+
+describe('a sign-in that failed on this side while a session is live', () => {
+  const live = status('CONNECTED', { user_email: 'me@example.com' });
+  it('keeps the signed-in card with the error, for a wait that ran out or a refused start', () => {
+    const started = onSignInStarted(onStatusRead(initialAccountState, live));
+    expect(viewOf(onSignInEnded(started, SIGN_IN_TIMED_OUT))).toEqual({
+      kind: 'signed-in',
+      email: 'me@example.com',
+      health: 'problem',
+      detail: SIGN_IN_TIMED_OUT
+    });
+  });
+  it('is still the sign-in failure when nobody is signed in', () => {
+    const started = onSignInStarted(onStatusRead(initialAccountState, status('AUTH_REQUIRED')));
+    expect(viewOf(onSignInEnded(started, SIGN_IN_TIMED_OUT))).toEqual({ kind: 'sign-in-failed', message: SIGN_IN_TIMED_OUT });
   });
 });
 

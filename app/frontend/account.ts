@@ -268,7 +268,13 @@ export function onSignInEnded(state: AccountState, error: string | null): Accoun
 
 /** The one view the card renders. A pending attempt hides the idle states the daemon keeps reporting. */
 export function viewOf(state: AccountState): AccountView {
-  if (state.error) return { kind: 'sign-in-failed', message: state.error };
+  if (state.error) {
+    // A sign-in that failed on this side (the wait ran out, the daemon refused to start it)
+    // while a session is live is that attempt's failure, not the session's: the card stays.
+    const live = state.unreachable === null && state.loaded ? viewOfStatus(state.status) : null;
+    if (live?.kind === 'signed-in') return { ...live, health: 'problem', detail: state.error };
+    return { kind: 'sign-in-failed', message: state.error };
+  }
   if (state.unreachable !== null) return { kind: 'unavailable', detail: state.unreachable };
   if (!state.loaded) return { kind: 'loading' };
   const view = viewOfStatus(state.status);
