@@ -625,6 +625,41 @@ await step("11d", "removals made while a side is away converge: M, cut off, remo
   return "both offline removals converged; the cloud and both devices agree the collection is empty";
 });
 
+// #741: a change made while the cloud refuses requests must be sent again once it answers, with no further create, edit
+// or restart to nudge it. M edits existing notes and creates new ones during the outage; nothing is touched after it ends.
+async function outage(label: string, down: () => Promise<void>, up: () => Promise<void>) {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) ids.push(await shared(`${label} ${i}`));
+  await down();
+  await sleep(1500);
+  const edits = ids.map((id, i) => ({ id, text: `${label} edit ${i} made during the outage` }));
+  for (const e of edits) await dM.client.call("node", "UpdateNode", { nodeId: e.id, content: e.text });
+  const created: { id: string; text: string }[] = [];
+  for (let i = 0; i < 3; i++) { const text = `${label} create ${i} made during the outage`; created.push({ id: (await dM.client.call("node", "CreateNode", { nodeType: "text", content: text })).nodeId, text }); }
+  await sleep(8000); // long enough for every live push to have failed at least once
+  for (const e of [...edits, ...created]) { const row = await cloudNode(e.id); if (row && row.content === e.text) throw new Error(`"${e.text}" reached the cloud during the outage: the fault was not applied`); }
+  await up();
+  // No new create, no edit, no restart: the daemon must find the waiting changes by itself, within its backoff.
+  await until("every change made during the outage in the cloud", async () => { for (const e of [...edits, ...created]) { if ((await cloudNode(e.id))?.content !== e.text) return false; } return true; }, 240000, 1500);
+  for (const e of created) { const n = (await q(`select count(*)::int n from ${SCHEMA}.nodes where content = $1`, [e.text]))[0].n; if (n !== 1) throw new Error(`"${e.text}" is in the cloud ${n} times`); }
+  // And quiet afterwards: no push keeps repeating once everything landed.
+  const v0 = await Promise.all(created.map(async (e) => (await cloudNode(e.id)).version));
+  await sleep(20000);
+  const v1 = await Promise.all(created.map(async (e) => (await cloudNode(e.id)).version));
+  if (JSON.stringify(v0) !== JSON.stringify(v1)) throw new Error(`cloud versions kept moving after the outage: ${v0} -> ${v1}`);
+  return `${edits.length} edits and ${created.length} creates made during the outage all reached the cloud on their own, once each; versions steady after (${v1})`;
+}
+await step("11e", "the cloud answers 503 to M's writes while M edits and creates, then recovers: nothing else happens => every change is sent again by itself (#741)", "sync",
+  () => outage("503 outage", () => partition("m", true).then(() => {}), () => partition("m", false).then(() => {})));
+const postgrestPid = () => Number(readFileSync(`${env("E2E")}/pids/postgrest`, "utf8").trim());
+await step("11f", "the database service behind the cloud is killed while M edits and creates (refused connections / 5xx), then restarted => every change is sent again by itself (#741)", "sync", async () => {
+  const conf = `${env("E2E")}/postgrest.conf`;
+  return outage("killed backend",
+    async () => { process.kill(postgrestPid()); await sleep(1000); },
+    async () => { const p = Bun.spawn(["postgrest", conf], { stdout: Bun.file(`${env("E2E")}/log/postgrest-2.log`), stderr: Bun.file(`${env("E2E")}/log/postgrest-2.log`), stdin: "ignore" }); p.unref(); await Bun.write(`${env("E2E")}/pids/postgrest`, String(p.pid)); await until("PostgREST answers again", async () => (await fetch(`${env("SUPA_URL")}/rest/v1/`, { headers: { apikey: env("ANON_KEY"), authorization: `Bearer ${env("ANON_KEY")}` } })).ok, 60000, 500); });
+});
+
 let mNote = "", cloudCountBeforeRemoval = 0, tombstonesBefore = 0;
 await step("13", "M edits, then O removes M (RemovePerson): cloud marks M removed, nothing deleted", "sync", async () => {
   const n = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "note by M before removal" });

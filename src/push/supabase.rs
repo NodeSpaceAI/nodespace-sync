@@ -1155,6 +1155,9 @@ pub struct SupabasePushConsumer<F, Fut> {
     /// Raised when the database refuses a write (row-level security), so the owner of
     /// the session can re-read the person's workspace status. `None` raises nothing.
     rls_rejection: Option<Arc<Notify>>,
+    /// Raised when a change could not be sent for a reason that may clear, so the sweep
+    /// schedules a retry. `None` raises nothing.
+    push_failed: Option<Arc<Notify>>,
     /// Keeps core's built-in items (and edges to them) off the wire (ADR-037).
     built_in_gate: BuiltInGate,
     /// Suppresses the immediate re-push of a node that just lost LWW and was moved
@@ -1191,6 +1194,9 @@ pub struct SupabasePushConsumerParams<F> {
     /// Where a losing write is recorded and how the local node is brought into line.
     pub conflicts: Option<ConflictHandling>,
     pub rls_rejection: Option<Arc<Notify>>,
+    /// Raised when a live push could not send a change for a reason that may clear
+    /// (see [`SupabasePushConsumer::note_push_failed`]).
+    pub push_failed: Option<Arc<Notify>>,
     /// Core's built-in items stay on the device; the live push drops their events.
     pub built_in_gate: BuiltInGate,
 }
@@ -1213,6 +1219,7 @@ where
             sync_state,
             conflicts,
             rls_rejection,
+            push_failed,
             built_in_gate,
         } = params;
         Self {
@@ -1228,6 +1235,7 @@ where
             lost_lww_debounce: LostLwwDebounce::new(LOST_LWW_REPUSH_DEBOUNCE),
             conflicts,
             rls_rejection,
+            push_failed,
             built_in_gate,
             last_delete_drain: Mutex::new(None),
             _phantom: PhantomData,
@@ -1259,6 +1267,16 @@ where
     /// is refused on every write, and only that status says which.
     fn note_rls_rejection(&self) {
         if let Some(notify) = &self.rls_rejection {
+            notify.notify_one();
+        }
+    }
+
+    /// Tell the sweep a change could not be sent for a reason that may clear (the cloud
+    /// refused the connection or answered 5xx, or the change was handed to the sweep):
+    /// the sweep arms a backed-off retry. Not raised for a refusal of the person's
+    /// access, which is not a fault and has its own signal.
+    fn note_push_failed(&self) {
+        if let Some(notify) = &self.push_failed {
             notify.notify_one();
         }
     }
@@ -1350,6 +1368,7 @@ where
                     return;
                 }
                 if let Err(e) = self.handle_event(env).await {
+                    self.note_push_failed();
                     error!(error = %e, "supabase push: event handler errored");
                 }
             }
@@ -1601,6 +1620,8 @@ where
                     // connect-heal sweep. Leaving it unsynced routes it to that
                     // sweep, which probes the cloud row and reconciles under LWW.
                     InsertNodeOutcome::AlreadyPresent => {
+                        // Only the sweep reconciles it, and nothing else would ask for one.
+                        self.note_push_failed();
                         debug!(
                             node_id,
                             "supabase push: cloud already holds this id — membership ensured, \
@@ -1620,6 +1641,7 @@ where
                     // GRANT, a schema not exposed yet): a deployment fault, never a
                     // reason to touch the local node. Retried on the next event/sweep.
                     InsertNodeOutcome::PermissionDenied => {
+                        self.note_push_failed();
                         warn!(node_id, "supabase push: insert denied (42501, not an RLS policy refusal) — local node untouched, will retry")
                     }
                 }
@@ -1730,6 +1752,7 @@ where
                             warn!(node_id = id, "supabase push: re-insert denied (42501, not an RLS policy refusal) — local node untouched")
                         }
                         Err(e) => {
+                            self.note_push_failed();
                             error!(error = %e, node_id = id, "supabase push: re-insert after cloud-absent errored")
                         }
                     }
@@ -1737,6 +1760,7 @@ where
                 return;
             }
             Err(e) => {
+                self.note_push_failed();
                 error!(error = %e, node_id = id, "supabase push conflict: probe failed");
                 return;
             }
@@ -1829,6 +1853,7 @@ where
                             "supabase push: catch-up still 0 rows (cloud moved) — next event/sweep"
                         ),
                         Err(e) => {
+                            self.note_push_failed();
                             error!(error = %e, node_id = id, "supabase push: catch-up re-push errored")
                         }
                     }
@@ -1872,6 +1897,7 @@ where
                             }
                             Ok(WriteOutcome::NotApplied) => {}
                             Err(e) => {
+                                self.note_push_failed();
                                 error!(error = %e, node_id = id, "supabase push: retry after a zero-row update errored — not treated as a refusal");
                                 return;
                             }
@@ -1950,7 +1976,10 @@ where
                         node_id = id,
                         "supabase push: rebase re-push still 0 rows (cloud moved again) — deferring to next event / sweep"
                     ),
-                    Err(e) => error!(error = %e, node_id = id, "supabase push: rebase re-push errored"),
+                    Err(e) => {
+                        self.note_push_failed();
+                        error!(error = %e, node_id = id, "supabase push: rebase re-push errored")
+                    }
                 }
             }
             ResolutionOutcome::CloudWins { reason } => {
@@ -2089,7 +2118,7 @@ where
             ),
             _ => false,
         };
-        settle_structure(
+        let converged = settle_structure(
             &self.writer,
             || self.token(),
             self.conflicts.as_ref(),
@@ -2104,7 +2133,12 @@ where
             },
             cloud,
         )
-        .await
+        .await;
+        if !converged {
+            // A stale parent edge may remain; the edge sweep retires it and needs a pass to do so.
+            self.note_push_failed();
+        }
+        converged
     }
 
     /// A node INSERT refused by row-level security (`42501`): the person has no
@@ -2269,6 +2303,9 @@ where
     /// daemon stopping before it ever reconnects, so an in-memory mark would be lost
     /// exactly when it matters. No sync-state handle (tests) ⇒ nothing to park.
     async fn queue_delete_retry(&self, node_id: &str) {
+        // A delete the cloud did not take is owed a retry, and the outbox is only drained
+        // by a sweep pass or the next burst: ask for one.
+        self.note_push_failed();
         let Some(state) = &self.sync_state else {
             return;
         };
@@ -2794,6 +2831,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            push_failed: None,
             built_in_gate: BuiltInGate::default(),
         });
         let handle = tokio::spawn(consumer.run());
@@ -3035,6 +3073,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            push_failed: None,
             built_in_gate: BuiltInGate::default(),
         });
         let handle = tokio::spawn(consumer.run());
@@ -3147,6 +3186,7 @@ mod tests {
             sync_state,
             conflicts,
             rls_rejection,
+            push_failed: None,
             built_in_gate: BuiltInGate::default(),
         })
     }
@@ -6494,6 +6534,125 @@ mod tests {
         );
     }
 
+    // ── A change the live push could not send tells the sweep to retry (#741) ─────
+
+    /// A delete the cloud did not take is parked in the outbox; nothing else would drain it
+    /// without a create, so the failure asks the sweep for a retry pass.
+    #[tokio::test]
+    async fn a_failed_live_delete_raises_the_push_failed_signal() {
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_nth, _path| (503, "upstream unavailable".to_string()));
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let signal = Arc::new(Notify::new());
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.push_failed = Some(signal.clone());
+        consumer
+            .handle_node_delete("n-del".to_string(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), signal.notified())
+            .await
+            .expect("a parked delete must ask for a retry pass");
+    }
+
+    fn fetch_new_node(id: String) -> GateFut {
+        Box::pin(async move {
+            Ok(Some(PushNode {
+                row: json!({ "id": id, "node_type": "text", "content": "x", "version": 1 }),
+                expected_cloud_version: None,
+                collection_id: Some("c0000000-0000-0000-0000-000000000001".into()),
+                version: 1,
+                local_modified_at: Utc::now(),
+                local_parent_id: LocalParent::Root,
+                local_parent_edge_modified_at: None,
+            }))
+        })
+    }
+
+    /// Run the consumer's real loop over one event against a scripted cloud and report
+    /// whether it raised the push-failed signal within a short window.
+    async fn run_loop_raises_push_failed(status: u16, body: &'static str) -> bool {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> =
+            Arc::new(move |_nth, _path: &str| (status, body.to_string()));
+        let (base, _seen) = test_server::spawn(script).await;
+        let (event_tx, event_rx) = broadcast::channel::<EventEnvelope>(8);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let signal = Arc::new(Notify::new());
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: event_rx,
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
+            writer: PostgrestWriter::new(
+                crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test"),
+                Arc::new(EchoGuard::new()),
+            ),
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: fetch_new_node as fn(String) -> GateFut,
+            cancel: cancel.clone(),
+            sync_state: None,
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: Some(signal.clone()),
+            built_in_gate: BuiltInGate::default(),
+        });
+        let handle = tokio::spawn(consumer.run());
+        event_tx.send(env_upsert("n-fail")).unwrap();
+        let raised = tokio::time::timeout(Duration::from_millis(700), signal.notified())
+            .await
+            .is_ok();
+        cancel.cancel();
+        let _ = handle.await;
+        raised
+    }
+
+    #[tokio::test]
+    async fn a_5xx_on_a_live_push_raises_the_push_failed_signal() {
+        assert!(run_loop_raises_push_failed(503, "{}").await);
+    }
+
+    #[tokio::test]
+    async fn an_access_refusal_on_a_live_push_does_not_raise_the_push_failed_signal() {
+        assert!(
+            !run_loop_raises_push_failed(
+                403,
+                r#"{"code":"42501","message":"not authorized","hint":"access_refused"}"#
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn an_insert_deferred_to_the_sweep_raises_the_push_failed_signal() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_nth, _path: &str| {
+            (
+                409,
+                r#"{"code":"23505","message":"duplicate key value violates unique constraint"}"#
+                    .to_string(),
+            )
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let signal = Arc::new(Notify::new());
+        let mut consumer = test_consumer(&base, fetch_new_node as fn(String) -> GateFut);
+        consumer.push_failed = Some(signal.clone());
+        consumer
+            .handle_node_upsert("n-dup".into(), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), signal.notified())
+            .await
+            .expect("only the sweep reconciles an already-present row, so it is asked to run");
+    }
+
     // ── AI chats never leave the device unless chat sync is on (ADR-085 §3) ──────
 
     /// A stand-in cloud that counts connections, so "no bytes left" is observable.
@@ -6555,6 +6714,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            push_failed: None,
             built_in_gate,
         });
         (event_tx, cancel, tokio::spawn(consumer.run()))

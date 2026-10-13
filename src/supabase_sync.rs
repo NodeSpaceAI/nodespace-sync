@@ -124,6 +124,10 @@ where
     /// removed or suspended identity is refused on every write. `None` raises
     /// nothing (tests).
     pub rls_rejection: Option<Arc<Notify>>,
+    /// Raised each time the live push could not send a change for a reason that may
+    /// clear (a transport fault, a 5xx, a deferral to the sweep), so the caller can
+    /// schedule a retry pass. `None` raises nothing (tests).
+    pub push_failed: Option<Arc<Notify>>,
     /// The database's AI-chat gate (ADR-085). The push writer is built with it, so
     /// every request the live push sends passes the chat policy first.
     pub chat_gate: ChatGate,
@@ -193,6 +197,7 @@ where
             sync_state,
             conflicts,
             rls_rejection,
+            push_failed,
             chat_gate,
             built_in_gate,
         } = config;
@@ -247,6 +252,7 @@ where
             sync_state,
             conflicts,
             rls_rejection,
+            push_failed,
             built_in_gate,
         });
 
@@ -393,6 +399,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            push_failed: None,
             chat_gate: ChatGate::by_type_only(),
             built_in_gate: BuiltInGate::default(),
         })
@@ -433,6 +440,7 @@ mod tests {
             sync_state: None,
             conflicts: None,
             rls_rejection: None,
+            push_failed: None,
             chat_gate: ChatGate::by_type_only(),
             built_in_gate: BuiltInGate::default(),
         });
