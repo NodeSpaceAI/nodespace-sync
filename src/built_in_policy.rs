@@ -55,7 +55,16 @@ pub fn is_built_in_root(node: &Node) -> bool {
         // The schemas the Sync extension registers itself are created identically on
         // every install, so they are built in for the same reason.
         || (node.node_type == "schema" && crate::device_local::is_extension_schema_id(&node.id))
+        // The cloud's erasure placeholder (`deleted_<token>`, type `deleted_person`) is
+        // read-only for every client and hidden from them, so a device never receives
+        // one. If one ever exists locally it is never pushed (a refused write would
+        // only look like a sync failure) and never offered as a person or contact.
+        || node.node_type == DELETED_PERSON_TYPE
 }
+
+/// The node type of the placeholder the cloud leaves as the creator of the people an
+/// erased person added.
+pub const DELETED_PERSON_TYPE: &str = "deleted_person";
 
 /// What the gate concluded about a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +331,19 @@ mod tests {
         assert!(!is_built_in_root(&own_schema));
         let not_an_object = Node::new("text".into(), "t".into(), json!({"_seed": "x"}));
         assert!(!is_built_in_root(&not_an_object));
+        let placeholder = Node::new("deleted_person".into(), "deleted_ab12".into(), json!({}));
+        assert!(is_built_in_root(&placeholder));
+        // Only the exact type: a person, or a text that merely says so, is pushed.
+        assert!(!is_built_in_root(&Node::new(
+            "person".into(),
+            "deleted_ab12".into(),
+            json!({})
+        )));
+        assert!(!is_built_in_root(&Node::new(
+            "text".into(),
+            "deleted_person".into(),
+            json!({})
+        )));
         let core_flag_on_a_text = Node::new("text".into(), "t".into(), json!({"isCore": true}));
         assert!(!is_built_in_root(&core_flag_on_a_text));
     }
