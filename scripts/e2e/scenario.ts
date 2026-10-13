@@ -249,6 +249,25 @@ await step("10d", "typed nodes (a task) push from O, pull to M, and M can edit t
   return `task ${t.nodeId.slice(0, 8)} type=${on.nodeType} pushed, pulled, edited by M; schema nodes in the cloud: ${schemaRows}`;
 });
 
+// A document brought in with `nodespace import` while connected: core emits one NodeCreated per node and no RelationshipCreated for the
+// parent/child links, so the links reach the cloud and the other device only through the push's parent link heal (#733).
+await step("10j", "a markdown document imported on O while connected arrives as a tree: the cloud has the has_child rows and M sees the same children under the same heading, not flat parentless notes", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const file = `${E2E}/import-733-${Date.now()}.md`;
+  await Bun.write(file, "# Imported heading\n\nchild one\n\nchild two\n");
+  const results = await dO.client.importMarkdown(file);
+  const root = results[0]?.rootId as string | undefined;
+  if (!root || !results[0]?.success) throw new Error(`import result ${JSON.stringify(results)}`);
+  const kids = async (d: Daemon) => ((await d.client.call("node", "GetChildren", { nodeId: root }).catch(() => ({ nodes: [] }))).nodes ?? []).map((n: any) => n.content as string);
+  const onO = await kids(dO);
+  if (onO.length < 2) throw new Error(`O itself shows ${onO.length} children: ${JSON.stringify(onO)}`);
+  await until("the has_child rows in the cloud", async () => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and relationship_type = 'has_child'`, [root]))[0].n) >= 2, 90000, 1000);
+  const onM = await until("M sees the children under the heading", async () => { const k = await kids(dM); return k.length >= 2 ? k : null; }, 90000, 1000);
+  const flat = Number((await q(`select count(*)::int n from ${SCHEMA}.nodes n where n.content in ('child one', 'child two') and not exists (select 1 from ${SCHEMA}.relationships r where r.out_node = n.id and r.relationship_type = 'has_child')`))[0].n);
+  if (flat) throw new Error(`${flat} imported notes have no parent link in the cloud`);
+  return `${onO.length} children on O, ${onM.length} on M under ${root.slice(0, 8)}; the cloud has the links and no imported note is parentless`;
+});
+
 await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an AI chat with a message and a note filed under it: none of the three reaches the cloud, while an ordinary note made at the same time does", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const chat = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "private chat of M", properties: JSON.stringify({ agent: "e2e" }) });

@@ -1382,6 +1382,60 @@ impl PostgrestWriter {
         parse_parent_edges_response(&body)
     }
 
+    /// Which of `child_ids` already have a `has_child` edge pointing at them in the
+    /// cloud, whoever the parent is. One batched read (`out_node=in.(...)`) per 100
+    /// ids, so checking a whole workspace costs a handful of requests.
+    ///
+    /// The push-side edge heal uses this to find children whose parent link never
+    /// reached the cloud (a bulk import emits a node event per node but no edge
+    /// event) without re-writing every edge, which would also overwrite the real
+    /// fractional sibling order of the links that are already there.
+    pub async fn children_with_parent_edge(
+        &self,
+        jwt: &str,
+        child_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        // A list naming a chat (or anything the gate withholds) is refused whole.
+        for id in child_ids {
+            self.permit_id(id).await?;
+        }
+        const BATCH: usize = 100;
+        let mut found = std::collections::HashSet::new();
+        for chunk in child_ids.chunks(BATCH) {
+            let resp = self
+                .auth(
+                    self.http
+                        .get(table_url(&self.config.base_url, "relationships")),
+                    jwt,
+                )
+                .query(&[
+                    (
+                        "out_node".to_string(),
+                        crate::postgrest_filter::in_filter(chunk),
+                    ),
+                    ("relationship_type".to_string(), "eq.has_child".to_string()),
+                    ("select".to_string(), "out_node".to_string()),
+                ])
+                .header("Accept-Profile", &self.config.schema)
+                .send()
+                .await
+                .context("children_with_parent_edge request")?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                bail!("PostgREST children_with_parent_edge failed: HTTP {status}: {body}");
+            }
+            let rows: Vec<Value> =
+                serde_json::from_str(&body).context("decode children_with_parent_edge response")?;
+            found.extend(
+                rows.iter()
+                    .filter_map(|r| r.get("out_node").and_then(Value::as_str))
+                    .map(str::to_string),
+            );
+        }
+        Ok(found)
+    }
+
     /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
     /// by the Core→Sync migration (T16) to verify the **migrated set** specifically
     /// landed — scoped to the pushed ids so unrelated pre-existing rows can't mask
@@ -2828,12 +2882,73 @@ mod tests {
             .await
             .unwrap_err();
         assert!(is_withheld(&e), "count_present: {e:#}");
+        let e = writer
+            .children_with_parent_edge("jwt", &["n-1".to_string(), "chat-1".to_string()])
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "children_with_parent_edge: {e:#}");
 
         assert!(
             requests.lock().unwrap().is_empty(),
             "no request reached the cloud: {:?}",
             requests.lock().unwrap()
         );
+    }
+
+    /// The heal asks the cloud, in batches of 100, which children already hold a
+    /// `has_child` edge, and returns exactly the ids it answers with.
+    #[tokio::test]
+    async fn children_with_parent_edge_reads_in_batches_and_returns_the_answered_ids() {
+        use crate::push::test_server;
+        // The second batch is the one that names c-150 (the first holds c-0 to c-99).
+        let script: Arc<test_server::Script> = Arc::new(|_, path| {
+            if path.contains("c-150") {
+                (200, r#"[{"out_node":"c-150"}]"#.to_string())
+            } else {
+                (
+                    200,
+                    r#"[{"out_node":"c-0"},{"out_node":"c-7"}]"#.to_string(),
+                )
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let ids: Vec<String> = (0..160).map(|i| format!("c-{i}")).collect();
+        let found = writer.children_with_parent_edge("jwt", &ids).await.unwrap();
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort();
+        assert_eq!(found, ["c-0", "c-150", "c-7"]);
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "160 ids are two batches of at most 100");
+        assert!(reqs[0].head.contains("relationship_type=eq.has_child"));
+        assert!(reqs[0].head.contains("select=out_node"));
+        assert!(
+            reqs[0].head.contains("Accept-Profile: tenant_test")
+                || reqs[0]
+                    .head
+                    .to_lowercase()
+                    .contains("accept-profile: tenant_test")
+        );
+    }
+
+    /// A failed read is an error, never an empty answer: an empty answer would make
+    /// the heal believe every edge is missing.
+    #[tokio::test]
+    async fn children_with_parent_edge_errors_on_a_failed_read() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        assert!(writer
+            .children_with_parent_edge("jwt", &["c-1".to_string()])
+            .await
+            .is_err());
     }
 
     /// A gate with chat sync on and the member's private collection known.

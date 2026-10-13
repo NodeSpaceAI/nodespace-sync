@@ -260,7 +260,9 @@ pub async fn push_children_edges_except(
     push_children_edges_skipping(ns, writer, jwt, parent_id, false, &limiter, absent_children).await
 }
 
-async fn push_children_edges_skipping(
+/// [`push_children_edges_limited`] leaving out every child in `skip_children` (nodes the
+/// cloud does not hold yet, whose link the foreign key would refuse and fail the pass).
+pub async fn push_children_edges_skipping(
     ns: &NodeService,
     writer: &PostgrestWriter,
     jwt: &str,
