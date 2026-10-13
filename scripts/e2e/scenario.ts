@@ -891,9 +891,12 @@ await step("20b", "second workspace: a note made while B is active reaches B onl
   return `B's note reached B only (${bNode.slice(0, 8)}), A's reached A only (${nA.nodeId.slice(0, 8)}); A -> B -> A switches answered synced=true with the right schema`;
 });
 
+// A bind_identity that gets no answer (a 503) says nothing about O's access: the database that already carries the workspace stays bound,
+// so the next sign-in goes to it and no duplicate database appears. (#650 / #722)
 await step("20d", "bind_identity fails with a 503 on a second-workspace sign-in to A while B is the active database: A's local database keeps its binding (same database id, still listed for A) and the retry binds that same database (no duplicate database) and syncs", "sync", async () => {
   if (!dbA || !dbB) throw new Blocked("the two workspace databases are unknown (steps 20/20b)", "sync");
   // The sign-in starts on B's database and finds A's other database by its workspace (the Existing target): a failed bind there must not unbind it.
+  dO.markNow();
   const toB = await dO.client.call("sync", "ActivateDatabase", { databaseId: dbB });
   if (!toB.synced) throw new Error(`switch to B answered ${JSON.stringify(toB)}`);
   await dO.state(...syncing); await sleep(5000);
@@ -903,7 +906,8 @@ await step("20d", "bind_identity fails with a 503 on a second-workspace sign-in 
     dO.markNow();
     const b = await dO.signIn(O, SCHEMA);
     const ev = await until("O's state after the failed bind", async () => dO.statuses.find((x, i) => i >= dO.mark && x.state === "ERROR"), 30000).catch(() => null);
-    err = `browser ${b.final}/${b.status}; ${ev ? `ERROR "${ev.detail}"` : "no ERROR status"}`;
+    if (!ev || !String(ev.detail).includes("bind_identity")) throw new Error(`the failed bind_identity never reached the daemon (browser ${b.final}/${b.status}; status ${ev ? ev.state + ' "' + ev.detail + '"' : "none"})`);
+    err = `browser ${b.final}/${b.status}; ERROR "${ev.detail}"`;
     await sleep(2000);
     during = await workspaces(dO);
   } finally { await failRpc("o", "bind_identity", false); }
@@ -925,7 +929,7 @@ await step("20d", "bind_identity fails with a 503 on a second-workspace sign-in 
 
 await step("20c", "second workspace: sign-out is device-local (scope=local logout at the auth server, never global) and ends the session of both workspaces", "sync", async () => {
   // A SignOut within milliseconds of ActivateDatabase can lose its AUTH_REQUIRED status to the cancelled session's own late SYNCING (#726): settle first.
-  await dO.state(...syncing); await sleep(5000);
+  await sleep(5000);
   dO.markNow();
   await dO.client.call("sync", "SignOut");
   await dO.state("AUTH_REQUIRED");
@@ -936,9 +940,6 @@ await step("20c", "second workspace: sign-out is device-local (scope=local logou
   for (const t of [SCHEMA, B_SCHEMA]) await $`security delete-generic-password -s nodespace.${t}`.quiet().nothrow(); // the rig's own keychain items, if the sandbox allowed the write
   return `${logouts.length} logout call(s), all ${logouts[0]}; status AUTH_REQUIRED`;
 });
-
-// A bind_identity that gets no answer (a 503) says nothing about O's access: the database that already carries the workspace stays bound,
-// so the next sign-in goes to it and no duplicate database appears. (#650 / #722)
 }
 
 try { await main(); } finally {
