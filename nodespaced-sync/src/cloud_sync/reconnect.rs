@@ -195,6 +195,10 @@ pub async fn run_catch_up_cycle(
     // and runtime-checked, not an artifact of the call order here.
     let cycle = CycleToken::mint();
     let pending = run_reconnect_replay(config, jwt, ns, sync_state, cycle, progress_tx).await;
+    // The workspace person is local now (it is the first row a member's replay
+    // brings): fold the member's own seeded person into it, closing any collision
+    // an earlier build left open.
+    super::seed_adoption::adopt_local_seed_best_effort(ns, sync_state, None).await;
     // Membership reconcile: catch collections gained/lost while offline (T9). A
     // kicked user's collection drops out of my_collection_ids here → the lost path
     // wipes its local subtree. Returns the witness that releases the withheld

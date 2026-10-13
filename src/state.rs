@@ -166,6 +166,13 @@ pub struct SyncStateData {
     #[serde(default)]
     pub local_seed_person_id: Option<String>,
 
+    /// Set once the member's local seeded person has been adopted into the
+    /// workspace person node the member is bound to (same email = same person):
+    /// the seed is archived and merged into the bound person, so there is nothing
+    /// left to reconcile. Cleared with the bind record.
+    #[serde(default)]
+    pub local_seed_adopted: bool,
+
     /// When this database first bound a person to its workspace. Nodes created at or
     /// after this instant and never pushed are the "locally created never-synced nodes
     /// of that workspace" a removal wipes (ADR-096 §7); everything older is the
@@ -894,6 +901,17 @@ impl SyncStateManager {
         self.state.local_seed_person_id.as_deref()
     }
 
+    /// Whether the local seeded person was already adopted into the bound person.
+    pub fn local_seed_adopted(&self) -> bool {
+        self.state.local_seed_adopted
+    }
+
+    /// Record that the local seeded person was adopted into the bound person.
+    /// Caller persists via `save`.
+    pub fn set_local_seed_adopted(&mut self, adopted: bool) {
+        self.state.local_seed_adopted = adopted;
+    }
+
     /// Record what the bind step learned about the workspace and the local
     /// person this device must not push. Caller persists via `save`.
     pub fn set_bind_record(&mut self, workspace_name: &str, local_seed_person_id: Option<&str>) {
@@ -910,6 +928,7 @@ impl SyncStateManager {
         self.clear_bound_person_id();
         self.state.workspace_name = None;
         self.state.local_seed_person_id = None;
+        self.state.local_seed_adopted = false;
     }
 
     /// The collection set recorded at the last reconnect (T9 membership reconcile).
@@ -2391,9 +2410,16 @@ mod tests {
         reloaded.set_bind_record("Acme Inc", Some("another-person"));
         assert_eq!(reloaded.local_seed_person_id(), Some("seed-person"));
 
-        reloaded.clear_bind_record();
+        // The adoption of the seed survives a restart; an unbind forgets it.
+        assert!(!reloaded.local_seed_adopted());
+        reloaded.set_local_seed_adopted(true);
         reloaded.save().unwrap();
+        let mut again = SyncStateManager::load(path.clone()).unwrap();
+        assert!(again.local_seed_adopted());
+        again.clear_bind_record();
+        again.save().unwrap();
         let cleared = SyncStateManager::load(path).unwrap();
+        assert!(!cleared.local_seed_adopted());
         assert_eq!(cleared.bound_person_id(), None);
         assert_eq!(cleared.workspace_name(), None);
         assert_eq!(cleared.local_seed_person_id(), None);

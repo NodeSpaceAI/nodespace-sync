@@ -303,6 +303,17 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             continue;
         }
 
+        // --- Step 1.8 — retire the member's seeded person (same email = same person) ---
+        // Before the workspace person is pulled, so the pull creates no duplicate-email
+        // collision. The session only starts once the person has confirmed the first
+        // sync, so nothing here runs ahead of consent.
+        super::seed_adoption::adopt_local_seed_best_effort(
+            &sync_service_local,
+            &handles.sync_state,
+            jwt_email(&token.access_token).as_deref(),
+        )
+        .await;
+
         // --- Step 2 — start the live service, then run the heavy startup catch-up
         //     (reconnect replay + relationship reconciliation + membership
         //     reconcile) in the BACKGROUND so first paint isn't gated on it. ---

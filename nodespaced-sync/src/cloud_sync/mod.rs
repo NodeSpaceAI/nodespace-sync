@@ -33,6 +33,7 @@ mod grpc;
 mod identity;
 mod orchestrator;
 mod reconnect;
+mod seed_adoption;
 mod signin_cancel;
 mod status;
 mod subtree_gate;

@@ -137,11 +137,13 @@ await step("6b", "built-in items never reach the cloud: none of core's seeded sc
   return `${found.length} seeded items checked (${[...new Set(found.map((f) => f.type))].join(",")}), none in the cloud before or after; ${pick.type} ${pick.id.slice(0, 8)} ${edit}; the control note reached the cloud`;
 });
 
+let mPersonNode = "";
 await step("7", "O adds member M with AddPerson (database add_person)", "sync", async () => {
   const r = await dO.client.call("sync", "AddPerson", { email: M.email.toUpperCase(), role: "member" });
   const p = await dO.client.call("sync", "ListPeople");
   const ae = await q(`select email, role, status, person_node_id from ${SCHEMA}.allowed_emails`);
   if (r.outcome !== "added" || r.email !== M.email) throw new Error(`AddPerson answered ${JSON.stringify(r)}`);
+  mPersonNode = r.personNodeId;
   const mrow = p.people.find((x: any) => x.email === M.email);
   if (!mrow || mrow.role !== "member" || mrow.claimed) throw new Error(`ListPeople: ${JSON.stringify(p.people)}`);
   // The fifth column: every row carries its person node id (M has not signed in, yet it has one) and the owner is the first row.
@@ -153,6 +155,15 @@ await step("7", "O adds member M with AddPerson (database add_person)", "sync", 
 });
 
 await step("8", "daemon M starts (second scratch home and socket)", "sync", async () => { await dM.start(); return dM.sock; });
+
+// What the first-run "Who are you?" step does: M's seeded local person gets M's own address (and a name) before M signs in.
+await step("8b", "M's seeded local person is given M's email, as the first-run wizard does", "sync", async () => {
+  const r = await dM.client.call("node", "QueryNodesSimple", { nodeType: "person", limit: 25 });
+  const seeds = (r?.nodes ?? []).filter((n: any) => n.id !== mPersonNode);
+  if (seeds.length !== 1) throw new Error(`expected exactly one seeded person on M, got ${seeds.length}`);
+  await dM.client.call("node", "UpdateNode", { nodeId: seeds[0].id, properties: JSON.stringify({ person: { first_name: "M Wizard", email: M.email } }) });
+  return `seed ${String(seeds[0].id).slice(0, 8)} now carries ${M.email}`;
+});
 
 async function bindAs(d: Daemon, who: typeof M, label: string) {
   const b = await d.signIn(who);
@@ -186,6 +197,34 @@ await step("10a", "a clean join journals nothing: after O's first sync and M's j
   const ext = await cloudNode("sync-database-settings");
   if (ext) throw new Error(`the extension's own schema reached the cloud: ${JSON.stringify(ext)}`);
   return "both journals and notice lists empty; no extension schema row in the cloud";
+});
+
+await step("10a2", "M's seeded person (same email as the workspace person add_person made) is adopted into it: no unique_field_collision is ever open, exactly one active person carries M's email and it is the workspace person, the seed is archived not deleted and keeps its name on the workspace person", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  await new Promise((r) => setTimeout(r, 8000)); // the catch-up merge runs once the workspace person is pulled
+  const all = await dM.client.call("node", "ListConflicts", { status: "open" });
+  const collisions = (all?.conflicts ?? []).filter((c: any) => c.kind === "unique_field_collision");
+  if (collisions.length) throw new Error(`M has a person-email collision: ${JSON.stringify(collisions).slice(0, 600)}`);
+  const r = await dM.client.call("node", "QueryNodesSimple", { nodeType: "person", limit: 25 });
+  const props = (n: any) => (typeof n.properties === "string" ? JSON.parse(n.properties || "{}") : n.properties ?? {});
+  const withEmail = (r?.nodes ?? []).filter((n: any) => props(n).person?.email === M.email);
+  if (withEmail.length !== 1 || withEmail[0].id !== mPersonNode) throw new Error(`active persons with M's email: ${JSON.stringify(withEmail.map((n: any) => n.id))}, want only ${mPersonNode}`);
+  if (props(withEmail[0]).person?.first_name !== "M Wizard") throw new Error(`the seed's name did not reach the workspace person locally: ${JSON.stringify(props(withEmail[0]))}`);
+  const cloudRow = (await q(`select properties from ${SCHEMA}.nodes where id = $1`, [mPersonNode]))[0];
+  if (cloudRow?.properties?.person?.first_name) throw new Error(`the local-only name leaked into the cloud: ${JSON.stringify(cloudRow)}`);
+  return `no collision; the workspace person ${mPersonNode.slice(0, 8)} is the only active person with M's email and holds the wizard name locally only`;
+});
+
+await step("10a3", "cloud to device with the second daemon: a row written straight into the cloud database (no daemon involved) reaches both M (live) and O, and a later cloud-side edit of it reaches both too", "cloud+sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const id = crypto.randomUUID();
+  await q(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'text', 'written in the cloud', '{}'::jsonb, 1, $2::uuid)`, [id, O.id]);
+  await until("the cloud row on M", async () => (await content(dM, id)) === "written in the cloud", 60000);
+  await until("the cloud row on O", async () => (await content(dO, id)) === "written in the cloud", 60000);
+  await q(`update ${SCHEMA}.nodes set content = 'edited in the cloud', version = version + 1 where id = $1`, [id]);
+  await until("the cloud edit on M", async () => (await content(dM, id)) === "edited in the cloud", 60000);
+  await until("the cloud edit on O", async () => (await content(dO, id)) === "edited in the cloud", 60000);
+  return `row ${id.slice(0, 8)} written and edited in the cloud arrived on both devices`;
 });
 
 await step("10b", "M edits O's node in the open default collection (a member editing content it did not create)", "cloud", async () => {
