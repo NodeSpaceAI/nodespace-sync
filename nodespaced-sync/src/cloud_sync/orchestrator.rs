@@ -20,7 +20,8 @@ use nodespace_sync::conflict_handling::{ConflictHandling, LocalAction};
 use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::echo::{cloud_version_for_echo, replicated_apply_service, EchoGuard};
 use nodespace_sync::migration::push::{
-    is_migratable_id, node_row, push_children_edges_limited, push_node, NodePushOutcome,
+    is_migratable_id, node_row, push_children_edges_limited, push_children_edges_skipping,
+    push_node, NodePushOutcome,
 };
 use nodespace_sync::pull::membership::TerminalState;
 use nodespace_sync::pull::realtime::RealtimeConfig;
@@ -1099,6 +1100,43 @@ fn is_local_node_create(env: &EventEnvelope) -> bool {
         && !EchoGuard::is_own_event(env.metadata.source_client_id.as_deref())
 }
 
+/// The node a `NodeCreated` event names.
+fn created_node_id(env: &EventEnvelope) -> Option<String> {
+    match &env.event {
+        DomainEvent::NodeCreated { node_id, .. } => Some(node_id.clone()),
+        _ => None,
+    }
+}
+
+/// When to retry the children a heal pass deferred: soon, until the attempts run out.
+fn next_heal_retry(
+    deferred: &HashSet<String>,
+    full_pending: bool,
+    attempts: u32,
+) -> Option<tokio::time::Instant> {
+    ((!deferred.is_empty() || full_pending) && attempts < PARENT_EDGE_HEAL_RETRIES)
+        .then(|| tokio::time::Instant::now() + PARENT_EDGE_HEAL_RETRY_DELAY)
+}
+
+/// What one [`PushSweepContext::heal_parent_edges`] pass did.
+#[derive(Debug, Default)]
+struct ParentEdgeHeal {
+    /// Links newly written.
+    pushed: usize,
+    /// Children whose link could not be pushed yet, to try again.
+    deferred: HashSet<String>,
+}
+
+/// How many times a deferred parent link is retried on a timer before it is left to
+/// the next connect-time heal.
+const PARENT_EDGE_HEAL_RETRIES: u32 = 20;
+/// Pause between those retries.
+const PARENT_EDGE_HEAL_RETRY_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(15)
+};
+
 /// Post-import "push unsynced" sweep state: the writer/node-service/
 /// sync-state/collection every pass needs, grouped so `run` and its helper don't
 /// thread five params by hand. The bulk-import path
@@ -1222,6 +1260,16 @@ impl PushSweepContext {
         mut enable_sync_rx: watch::Receiver<u64>,
         cancel: CancellationToken,
     ) {
+        // Children whose parent link could not be pushed yet (the child or its parent
+        // is not in the cloud), retried a few times on a timer and then left to the
+        // next connect-time heal.
+        let mut deferred_children: HashSet<String> = HashSet::new();
+        let mut deferred_attempts = 0u32;
+        // A workspace-wide check that could not finish (the cloud was unreachable),
+        // retried on the same timer.
+        let mut full_pending = false;
+        // When the next timed retry of `deferred_children` is due.
+        let mut retry_at: Option<tokio::time::Instant>;
         // Connect-time heal: push anything imported while the socket was down. Runs
         // even when sync is disabled (`push_unsynced_once` gates on `sync_enabled`
         // internally and no-ops); the enable-sync arm below re-runs it once the user
@@ -1235,6 +1283,17 @@ impl PushSweepContext {
             if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
                 warn!(error = %e, "unsynced membership sweep (connect heal) errored — sync unaffected");
             }
+            // Then every parent link the cloud lacks, workspace-wide: a bulk import
+            // announces each node but no link, so a node pushed live is marked synced
+            // without its parent and the passes above never look at it again.
+            match self.heal_parent_edges(&jwt, &cancel, None).await {
+                Ok(h) => deferred_children = h.deferred,
+                Err(e) => {
+                    warn!(error = %e, "parent link heal (connect heal) errored — retried shortly");
+                    full_pending = true;
+                }
+            }
+            retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
         }
         // Mark the current enable-sync generation seen so the first `changed()` waits
         // for a genuine EnableSync bump, not the initial value.
@@ -1245,6 +1304,10 @@ impl PushSweepContext {
             // descendants, or the user opting into sync on this live connection. The
             // enable-sync kick sweeps immediately; a node-create debounces first.
             let mut immediate = false;
+            // Nodes this burst created locally: the candidates for the parent link
+            // heal below. `heal_all` when events were missed (then every node is one).
+            let mut created: HashSet<String> = std::mem::take(&mut deferred_children);
+            let mut heal_all = false;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -1256,11 +1319,22 @@ impl PushSweepContext {
                     immediate = true;
                 }
                 ev = events.recv() => match ev {
-                    Ok(env) if is_local_node_create(&env) => {}
-                    Ok(_) => continue, // sync-applied / update / edge / delete — not our trigger
-                    Err(broadcast::error::RecvError::Lagged(_)) => {} // missed events — sweep to be safe
+                    Ok(env) if is_local_node_create(&env) => {
+                        created.extend(created_node_id(&env));
+                        deferred_attempts = 0;
+                    }
+                    Ok(_) => {
+                        // Not a trigger: put the retry set back and wait again.
+                        deferred_children = created;
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => heal_all = true, // missed events — sweep to be safe
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
+                _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() => {
+                    deferred_attempts += 1;
+                    immediate = true;
+                }
             }
             // Debounce: drain the rest of the burst until the stream is quiet for the
             // window, so a 1000-node import sweeps once, not 1000 times. Skipped for the
@@ -1271,8 +1345,16 @@ impl PushSweepContext {
                         biased;
                         _ = cancel.cancelled() => return,
                         drained = events.recv() => match drained {
-                            Ok(_) => continue,
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Ok(env) => {
+                                if is_local_node_create(&env) {
+                                    created.extend(created_node_id(&env));
+                                }
+                                continue;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                heal_all = true;
+                                continue;
+                            }
                             Err(broadcast::error::RecvError::Closed) => break,
                         },
                         _ = tokio::time::sleep(UNSYNCED_SWEEP_DEBOUNCE) => break,
@@ -1286,7 +1368,229 @@ impl PushSweepContext {
             if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
                 warn!(error = %e, "unsynced membership sweep errored — sync unaffected");
             }
+            // The parent links of whatever this burst created (or an earlier pass
+            // could not finish). Nothing to do when no node was created.
+            let full = heal_all || full_pending;
+            if full || !created.is_empty() {
+                let only = (!full).then_some(&created);
+                match self.heal_parent_edges(&jwt, &cancel, only).await {
+                    Ok(h) => {
+                        deferred_children = h.deferred;
+                        if full {
+                            full_pending = false;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "parent link heal errored — retried shortly");
+                        deferred_children = created;
+                        full_pending = full;
+                    }
+                }
+                retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
+            }
         }
+    }
+
+    /// Push the `has_child` link of every node whose parent link the cloud lacks.
+    ///
+    /// Core's bulk paths (`nodespace import`) emit one `NodeCreated` per node and no
+    /// `RelationshipCreated`, and the live push of a child is a plain row insert: the
+    /// node lands and is marked synced, and nothing ever sends its link. The passes
+    /// that do send links only cover nodes they push themselves in the same pass, so a
+    /// node already marked synced never gets one — the workspace shows the imported
+    /// notes as flat, parentless roots.
+    ///
+    /// `only` limits the pass to those nodes (a burst of local creates); `None` checks
+    /// every local node, which is the connect-time heal and also repairs links lost
+    /// before this pass existed. Only parents with at least one child missing its link
+    /// are visited; their links are then written as the sweep writes them (the child's
+    /// position among its siblings as `order`, idempotent by the deterministic edge id).
+    /// A child or parent the cloud does not hold yet is deferred, not pushed (the
+    /// foreign key would refuse it, and one refusal would fail the parent's pass).
+    async fn heal_parent_edges(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+        only: Option<&HashSet<String>>,
+    ) -> anyhow::Result<ParentEdgeHeal> {
+        let mut heal = ParentEdgeHeal::default();
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(heal);
+        }
+        let candidates: Vec<nodespace_core::Node> = match only {
+            None => self
+                .node_service
+                .query_nodes(NodeFilter::default())
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?,
+            Some(ids) => {
+                let mut nodes = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(n) = self
+                        .node_service
+                        .get_node(id)
+                        .await
+                        .map_err(|e| anyhow!(e.to_string()))?
+                    {
+                        nodes.push(n);
+                    }
+                }
+                nodes
+            }
+        };
+        if candidates.is_empty() {
+            return Ok(heal);
+        }
+        let seed = self
+            .sync_state
+            .lock()
+            .await
+            .local_seed_person_id()
+            .map(str::to_string);
+        let built_in = super::bind::built_in_node_ids(&self.node_service, &candidates).await?;
+        let mut local_versions: HashMap<String, u64> = candidates
+            .iter()
+            .map(|n| (n.id.clone(), n.version.max(0) as u64))
+            .collect();
+        let mut children: Vec<(String, String)> = Vec::new(); // (child, parent)
+        for node in &candidates {
+            if cancel.is_cancelled() {
+                return Ok(heal);
+            }
+            if !super::bind::is_pushable(&node.id, seed.as_deref())
+                || built_in.contains(&node.id)
+                || !self.chat_gate.permits_node(node).await
+            {
+                continue;
+            }
+            let Some(parent) = self
+                .node_service
+                .get_parent(&node.id)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+            else {
+                continue;
+            };
+            if !super::bind::is_pushable(&parent.id, seed.as_deref())
+                || !self.chat_gate.permits_node(&parent).await
+            {
+                continue;
+            }
+            local_versions.insert(parent.id.clone(), parent.version.max(0) as u64);
+            children.push((node.id.clone(), parent.id));
+        }
+        if children.is_empty() {
+            return Ok(heal);
+        }
+        // A node the cloud may not hold yet (never pushed, or edited since) cannot take
+        // a link: defer it and its children.
+        let unsynced: HashSet<String> = self
+            .sync_state
+            .lock()
+            .await
+            .find_unsynced_nodes(&local_versions)
+            .into_iter()
+            .collect();
+        let (ready, waiting): (Vec<_>, Vec<_>) = children
+            .into_iter()
+            .partition(|(c, p)| !unsynced.contains(c) && !unsynced.contains(p));
+        heal.deferred.extend(waiting.into_iter().map(|(c, _)| c));
+        if ready.is_empty() {
+            return Ok(heal);
+        }
+        let ready_ids: Vec<String> = ready.iter().map(|(c, _)| c.clone()).collect();
+        let linked = self
+            .writer
+            .children_with_parent_edge(jwt, &ready_ids)
+            .await?;
+        let mut parents: HashSet<String> = HashSet::new();
+        for (child, parent) in &ready {
+            if !linked.contains(child) {
+                parents.insert(parent.clone());
+            }
+        }
+        if parents.is_empty() {
+            return Ok(heal);
+        }
+        let parents: Vec<String> = parents.into_iter().collect();
+        // A parent's pass writes the links of ALL its children, so the siblings the
+        // cloud does not hold yet are left out too (the candidates above are only part
+        // of them).
+        let mut unsynced = unsynced;
+        let mut sibling_versions: HashMap<String, u64> = HashMap::new();
+        for parent in &parents {
+            for child in self
+                .node_service
+                .get_children(parent)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+            {
+                sibling_versions.insert(child.id.clone(), child.version.max(0) as u64);
+            }
+        }
+        unsynced.extend(
+            self.sync_state
+                .lock()
+                .await
+                .find_unsynced_nodes(&sibling_versions),
+        );
+        let limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(PUSH_CONCURRENCY));
+        let unsynced = std::sync::Arc::new(unsynced);
+        let mut failed_parents: HashSet<String> = HashSet::new();
+        for page in parents.chunks(PUSH_PAGE_SIZE) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let ns = self.node_service.clone();
+            let writer = self.writer.clone();
+            let jwt_owned = jwt.to_string();
+            let limiter = limiter.clone();
+            let unsynced = unsynced.clone();
+            let results: Vec<(String, anyhow::Result<usize>)> =
+                futures::stream::iter(page.iter().cloned())
+                    .map(move |parent| {
+                        let ns = ns.clone();
+                        let writer = writer.clone();
+                        let jwt = jwt_owned.clone();
+                        let limiter = limiter.clone();
+                        let unsynced = unsynced.clone();
+                        async move {
+                            let r = push_children_edges_skipping(
+                                &ns, &writer, &jwt, &parent, true, &limiter, &unsynced,
+                            )
+                            .await;
+                            (parent, r)
+                        }
+                    })
+                    .buffer_unordered(PUSH_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (parent, r) in results {
+                match r {
+                    Ok(n) => heal.pushed += n,
+                    Err(e) => {
+                        warn!(parent = %parent, error = %e, "parent link heal: edge push errored — retried later");
+                        failed_parents.insert(parent);
+                    }
+                }
+            }
+        }
+        for (child, parent) in &ready {
+            if !linked.contains(child) && failed_parents.contains(parent) {
+                heal.deferred.insert(child.clone());
+            }
+        }
+        if heal.pushed > 0 || !heal.deferred.is_empty() {
+            info!(
+                pushed = heal.pushed,
+                deferred = heal.deferred.len(),
+                "parent link heal: complete"
+            );
+        }
+        Ok(heal)
     }
 
     /// One sweep pass: find every local node the cloud may be missing
@@ -6591,5 +6895,369 @@ mod tests {
                 );
             }
         }
+    }
+    // ── Parent link heal (#733) ───────────────────────────────────────────────────
+
+    /// A document imported the way `nodespace import` writes it: one bulk insert of a
+    /// root and two children. Returns `(root, [child, child])`, every one marked synced
+    /// at its local version, as the live push leaves them (it inserts each node as a
+    /// plain row and never sends the link).
+    async fn imported_document_marked_synced(
+        ns: &Arc<NodeService>,
+        sync_state: &Arc<Mutex<SyncStateManager>>,
+    ) -> (String, Vec<String>) {
+        let rows = vec![
+            (
+                "00000000-0000-4000-8000-0000000000a1".to_string(),
+                "text".to_string(),
+                "# Heading".to_string(),
+                None,
+                1.0,
+                serde_json::json!({}),
+            ),
+            (
+                "00000000-0000-4000-8000-0000000000a2".to_string(),
+                "text".to_string(),
+                "child one".to_string(),
+                Some("00000000-0000-4000-8000-0000000000a1".to_string()),
+                1.0,
+                serde_json::json!({}),
+            ),
+            (
+                "00000000-0000-4000-8000-0000000000a3".to_string(),
+                "text".to_string(),
+                "child two".to_string(),
+                Some("00000000-0000-4000-8000-0000000000a1".to_string()),
+                2.0,
+                serde_json::json!({}),
+            ),
+        ];
+        ns.bulk_create_hierarchy_trusted(rows).await.unwrap();
+        let ids = [
+            "00000000-0000-4000-8000-0000000000a1",
+            "00000000-0000-4000-8000-0000000000a2",
+            "00000000-0000-4000-8000-0000000000a3",
+        ];
+        for id in ids {
+            let node = ns.get_node(id).await.unwrap().expect("imported node");
+            let mut st = sync_state.lock().await;
+            st.mark_synced(id, node.version.max(1) as u64);
+            st.confirm_local(id, node.version.max(1) as u64);
+        }
+        (
+            ids[0].to_string(),
+            vec![ids[1].to_string(), ids[2].to_string()],
+        )
+    }
+
+    fn edge_posts(seen: &[(String, String, String)]) -> Vec<String> {
+        seen.iter()
+            .filter(|(m, p, _)| m == "POST" && p.contains("/relationships"))
+            .map(|(_, _, b)| b.clone())
+            .collect()
+    }
+
+    /// The imported children are synced rows with no parent link in the cloud: the heal
+    /// writes the link for each, under the parent, and reports nothing deferred.
+    #[tokio::test]
+    async fn parent_link_heal_writes_the_links_a_bulk_import_never_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+
+        let heal = ctx
+            .heal_parent_edges("jwt", &CancellationToken::new(), None)
+            .await
+            .unwrap();
+
+        let posts = edge_posts(&seen.lock().unwrap());
+        for kid in &kids {
+            assert!(
+                posts.iter().any(|b| b.contains(kid) && b.contains(&root)),
+                "the link {root} -> {kid} is written: {posts:?}"
+            );
+        }
+        assert_eq!(heal.pushed, 2);
+        assert!(heal.deferred.is_empty(), "{:?}", heal.deferred);
+    }
+
+    /// A child the cloud already links is left alone: re-writing it would replace the
+    /// link's real sibling order with a position.
+    #[tokio::test]
+    async fn parent_link_heal_leaves_existing_links_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _path| {
+            match method {
+            "POST" => (201, String::new()),
+            _ => (
+                200,
+                r#"[{"out_node":"00000000-0000-4000-8000-0000000000a2"},{"out_node":"00000000-0000-4000-8000-0000000000a3"}]"#
+                    .to_string(),
+            ),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        imported_document_marked_synced(&ns, &sync_state).await;
+
+        let heal = ctx
+            .heal_parent_edges("jwt", &CancellationToken::new(), None)
+            .await
+            .unwrap();
+
+        assert!(edge_posts(&seen.lock().unwrap()).is_empty());
+        assert_eq!(heal.pushed, 0);
+    }
+
+    /// A child (or parent) the cloud may not hold yet takes no link: the foreign key
+    /// would refuse it. It is deferred for a later pass and nothing is sent.
+    #[tokio::test]
+    async fn parent_link_heal_defers_children_the_cloud_does_not_hold_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (_root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+        // The second child's push has not landed (its mark is gone).
+        sync_state.lock().await.remove_node(&kids[1]);
+
+        let heal = ctx
+            .heal_parent_edges("jwt", &CancellationToken::new(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(heal.deferred, HashSet::from([kids[1].clone()]));
+        let posts = edge_posts(&seen.lock().unwrap());
+        assert!(
+            posts.iter().all(|b| !b.contains(&kids[1])),
+            "no link for the child the cloud lacks: {posts:?}"
+        );
+    }
+
+    /// Restricted to a burst's nodes, the heal looks at those and nothing else: a root
+    /// has no parent link to heal, so no request is made.
+    #[tokio::test]
+    async fn parent_link_heal_for_a_burst_only_looks_at_the_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(Arc::new(|_, _| (200, "[]".to_string()))).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+
+        let only_root = HashSet::from([root.clone()]);
+        let heal = ctx
+            .heal_parent_edges("jwt", &CancellationToken::new(), Some(&only_root))
+            .await
+            .unwrap();
+        assert_eq!(heal.pushed, 0);
+        assert!(seen.lock().unwrap().is_empty(), "a root needs no link");
+
+        let only_kid = HashSet::from([kids[0].clone()]);
+        ctx.heal_parent_edges("jwt", &CancellationToken::new(), Some(&only_kid))
+            .await
+            .unwrap();
+        assert!(
+            !edge_posts(&seen.lock().unwrap()).is_empty(),
+            "a created child with no link gets one"
+        );
+    }
+
+    /// Nothing is pushed until the person has opted in to sync.
+    #[tokio::test]
+    async fn parent_link_heal_sends_nothing_while_sync_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(Arc::new(|_, _| (200, "[]".to_string()))).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        imported_document_marked_synced(&ns, &sync_state).await;
+        crate::sync_settings::set_sync_enabled(&ns, false)
+            .await
+            .unwrap();
+
+        ctx.heal_parent_edges("jwt", &CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+    }
+    /// A parent's pass writes the links of all its children: a sibling the cloud does
+    /// not hold yet must not be among them, or its foreign key fails the whole pass.
+    #[tokio::test]
+    async fn parent_link_heal_leaves_an_unsynced_sibling_out_of_the_parents_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (_root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+        sync_state.lock().await.remove_node(&kids[1]);
+
+        // Only the first child is a candidate; the second is its unsynced sibling.
+        let only = HashSet::from([kids[0].clone()]);
+        ctx.heal_parent_edges("jwt", &CancellationToken::new(), Some(&only))
+            .await
+            .unwrap();
+
+        let posts = edge_posts(&seen.lock().unwrap());
+        assert!(posts.iter().any(|b| b.contains(&kids[0])), "{posts:?}");
+        assert!(
+            posts.iter().all(|b| !b.contains(&kids[1])),
+            "no link for the sibling the cloud lacks: {posts:?}"
+        );
+    }
+
+    /// Spawn the sweep loop over a scripted cloud and return what it needs to be driven.
+    fn spawn_sweep_loop(
+        ctx: PushSweepContext,
+        events: broadcast::Receiver<EventEnvelope>,
+    ) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_enable_tx, enable_rx) = watch::channel(0u64);
+        let cancel = CancellationToken::new();
+        let task = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let _keep = (_token_tx, _enable_tx);
+                ctx.run(token_rx, events, enable_rx, cancel).await
+            })
+        };
+        (cancel, task)
+    }
+
+    /// The connect-time heal repairs links lost before this fix: a database whose
+    /// imported notes were all marked synced without a link gets them on connect.
+    #[tokio::test]
+    async fn the_connect_time_heal_restores_links_missing_in_the_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (_root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+        let events = ns.subscribe_to_events();
+
+        let (cancel, task) = spawn_sweep_loop(ctx, events);
+        let landed = until_true(|| {
+            let posts = edge_posts(&seen.lock().unwrap());
+            kids.iter().all(|k| posts.iter().any(|b| b.contains(k)))
+        })
+        .await;
+        cancel.cancel();
+        let _ = task.await;
+        assert!(
+            landed,
+            "the connect heal wrote both links: {:?}",
+            edge_posts(&seen.lock().unwrap())
+        );
+    }
+
+    /// A document imported while connected: the live push marks every node synced and
+    /// sends no link, and the loop's heal (after the burst settles) sends them.
+    #[tokio::test]
+    async fn the_loop_heals_the_links_of_a_burst_of_created_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let events = ns.subscribe_to_events();
+        let (cancel, task) = spawn_sweep_loop(ctx, events);
+        // Past the connect-time heal, which finds nothing to do.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(edge_posts(&seen.lock().unwrap()).is_empty());
+
+        // The import (a bulk insert: node events only), then the live push's marks.
+        let (_root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+
+        let landed = until_true(|| {
+            let posts = edge_posts(&seen.lock().unwrap());
+            kids.iter().all(|k| posts.iter().any(|b| b.contains(k)))
+        })
+        .await;
+        cancel.cancel();
+        let _ = task.await;
+        assert!(
+            landed,
+            "the burst heal wrote both links: {:?}",
+            edge_posts(&seen.lock().unwrap())
+        );
+    }
+
+    /// Poll `cond` for up to 15 seconds (the burst debounce is 3).
+    async fn until_true(cond: impl Fn() -> bool) -> bool {
+        for _ in 0..150 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        cond()
+    }
+    /// A connect-time check that cannot reach the cloud is retried, not dropped: the
+    /// workspace-wide read fails once, then the timer runs it again and the links land.
+    #[tokio::test]
+    async fn a_failed_connect_time_heal_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let script: Arc<CloudScript> =
+            Arc::new(
+                move |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                    ("POST", _) => (201, String::new()),
+                    ("GET", "/rest/v1/relationships")
+                        if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
+                    {
+                        (503, "down".to_string())
+                    }
+                    _ => (200, "[]".to_string()),
+                },
+            );
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (_root, kids) = imported_document_marked_synced(&ns, &sync_state).await;
+        let events = ns.subscribe_to_events();
+
+        let (cancel, task) = spawn_sweep_loop(ctx, events);
+        let landed = until_true(|| {
+            let posts = edge_posts(&seen.lock().unwrap());
+            kids.iter().all(|k| posts.iter().any(|b| b.contains(k)))
+        })
+        .await;
+        cancel.cancel();
+        let _ = task.await;
+        assert!(
+            landed,
+            "the retry wrote the links after the first read failed"
+        );
+        assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     }
 }

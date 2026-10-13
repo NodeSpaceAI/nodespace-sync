@@ -46,6 +46,19 @@ export class Client {
     const cred = grpc.credentials.createInsecure();
     this.sync = new s.nodespace.sync.v1.CloudSyncService(`unix:${sock}`, cred);
     this.node = new n.nodespace.NodeService(`unix:${sock}`, cred);
+    const i: any = load([`${core}/import_service.proto`], [core]);
+    this.importer = new i.nodespace.ImportService(`unix:${sock}`, cred);
+  }
+  importer: any;
+  // `nodespace import file <path>`: the import RPC the CLI calls. Resolves with the per-file results of the final progress event.
+  importMarkdown(filePath: string): Promise<any[]> {
+    return new Promise((res, rej) => {
+      let results: any[] = [];
+      const st = this.importer.ImportMarkdown({ filePath, options: {} });
+      st.on("data", (e: any) => { if (e.results?.length) results = e.results; });
+      st.on("error", (e: any) => rej(new Error(`ImportMarkdown: ${e.code} ${e.details}`)));
+      st.on("end", () => res(results));
+    });
   }
   // `database`: route a node call to that registry database (core's x-ns-database-id header); without it the daemon serves its default database.
   call<T = any>(svc: "sync" | "node", method: string, request: object = {}, database?: string): Promise<T> {
