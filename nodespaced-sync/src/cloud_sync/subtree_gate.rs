@@ -40,6 +40,7 @@ use nodespace_core::services::node_service::access_gate::{
 };
 use nodespace_sync::chat_policy::{ChatGate, Subject};
 use nodespace_sync::pull::membership::call_membership_rpc;
+use nodespace_sync::push::postgrest::ACCESS_REFUSED_HINT;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
@@ -51,19 +52,16 @@ const INACCESSIBLE_COUNT_RPC: &str = "subtree_inaccessible_count";
 
 /// PostgREST surfaces this SQLSTATE (`insufficient_privilege`) when the caller cannot read the
 /// subtree root itself — the RPC raises rather than returning a count. Postgres raises the same
-/// SQLSTATE for missing privileges generally, so the message below disambiguates.
-const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
-
-/// The RPC's own refusal message. Pairing it with the SQLSTATE separates "you may not read this
-/// subtree" from a generic insufficient_privilege — a missing EXECUTE grant or no USAGE on the
-/// schema, which reads `permission denied for schema …` and must fail open.
+/// SQLSTATE for missing privileges generally, so the RPC's refusal also carries the tenant
+/// database's access-refusal marker ([`ACCESS_REFUSED_HINT`]) in the error's `hint`. The pair
+/// separates "you may not read this subtree" from a generic insufficient_privilege — a missing
+/// EXECUTE grant or no USAGE on the schema (`permission denied for schema …`), which carries no
+/// marker and must fail open. The message text is not read.
 ///
-/// An actor with no identity row in this tenant used to raise this same message — the access
-/// predicate's open-by-default branch is `EXISTS(auth_identities WHERE supabase_uid = …)`, which
-/// an unbound uid fails — so a delete during the identity-bind window was refused as though the
-/// subtree were genuinely hidden. The tenant schema now raises [`SQLSTATE_UNBOUND_IDENTITY`] for
-/// that case instead, and it is handled below as an unanswerable check rather than a refusal.
-const ROOT_UNREADABLE_MSG: &str = "cannot delete a node you cannot access";
+/// An actor with no identity row in this tenant does not raise it: the tenant schema raises
+/// [`SQLSTATE_UNBOUND_IDENTITY`] for that case, handled below as an unanswerable check rather
+/// than a refusal.
+const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 
 /// The tenant raises this (`invalid_authorization_specification`) when the caller has no bound
 /// identity in this tenant at all — distinct from being refused a subtree they may not read.
@@ -373,7 +371,7 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
         let code = field("code");
         // `42501` alone is too coarse to refuse on: Postgres raises insufficient_privilege
         // whenever the role lacks EXECUTE/USAGE, which says nothing about this subtree. Refuse
-        // only on the RPC's own raise, identified by its message; a generic privilege error is a
+        // only on the RPC's own raise, identified by the access-refusal marker in its hint; a generic privilege error is a
         // failure to get an answer, which allows (the tenant's RLS still enforces on push).
         //
         // Checked before the refusal so the two cannot be confused: an unbound caller is not a
@@ -385,8 +383,7 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
             );
             return SubtreeAccessDecision::Allowed;
         }
-        if code == SQLSTATE_INSUFFICIENT_PRIVILEGE && field("message").contains(ROOT_UNREADABLE_MSG)
-        {
+        if code == SQLSTATE_INSUFFICIENT_PRIVILEGE && field("hint") == ACCESS_REFUSED_HINT {
             // The root itself is unreadable, so nothing under it is either — the whole set the
             // caller asked to delete is inaccessible. `inaccessible_count` is the only detail
             // that leaves this boundary; no ids or names accompany it.
@@ -567,7 +564,7 @@ mod tests {
     /// armed with the RPC's own refusal, so a stray call would flip the decision to Denied.
     #[tokio::test]
     async fn another_database_active_allows_without_calling_out() {
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate_with_schema(
             format!("http://{addr}"),
@@ -652,7 +649,7 @@ mod tests {
     /// refusing. Guards against "fix the false positive by allowing everything".
     #[tokio::test]
     async fn genuine_root_refusal_still_denies_after_the_split() {
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate(format!("http://{addr}")).await;
 
@@ -667,13 +664,39 @@ mod tests {
         );
     }
 
+    /// The refusal is read from the marker, not from the message: a reworded message that still
+    /// carries the marker denies, and the old wording without the marker is a generic privilege
+    /// error that fails open.
+    #[tokio::test]
+    async fn the_refusal_is_read_from_the_marker_not_the_message() {
+        let reworded =
+            r#"{"code":"42501","message":"you may not delete that","hint":"access_refused"}"#;
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", reworded)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        assert_eq!(
+            gate.check_subtree_access(&ids(&["root", "kid-1"])).await,
+            SubtreeAccessDecision::Denied {
+                inaccessible_count: 2
+            }
+        );
+
+        let unmarked =
+            r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":null}"#;
+        let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", unmarked)).await;
+        let gate = signed_in_gate(format!("http://{addr}")).await;
+        assert_eq!(
+            gate.check_subtree_access(&ids(&["root", "kid-1"])).await,
+            SubtreeAccessDecision::Allowed
+        );
+    }
+
     /// sync#426: the reconcile-wipe bypass returns `Allowed` without ever asking the tenant —
     /// even when the tenant is armed with the RPC's own genuine refusal. This is the fix: the
     /// wipe's caller already holds an access-loss signal the RPC could only confirm, so asking
     /// it would just reproduce the same refusal on every reconnect, forever.
     #[tokio::test]
     async fn reconcile_wipe_bypass_allows_without_calling_out() {
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate(format!("http://{addr}")).await;
         let target_ids = ids(&["root", "kid-1", "kid-2"]);
@@ -696,7 +719,7 @@ mod tests {
     /// every other caller.
     #[tokio::test]
     async fn reconcile_wipe_bypass_does_not_leak_outside_its_scope() {
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate(format!("http://{addr}")).await;
         let bypassed_ids = ids(&["root"]);
@@ -728,7 +751,7 @@ mod tests {
     /// An active session on a local-only (unbound) database has no tenant to ask.
     #[tokio::test]
     async fn local_only_active_database_allows_without_calling_out() {
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate_with_schema(
             format!("http://{addr}"),
@@ -801,7 +824,7 @@ mod tests {
     /// root is reachable either, so the entire requested set counts as inaccessible.
     #[tokio::test]
     async fn root_permission_denied_denies_whole_set() {
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","details":null,"hint":null}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","details":null,"hint":"access_refused"}"#;
         let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = signed_in_gate(format!("http://{addr}")).await;
         let decision = gate
@@ -849,7 +872,7 @@ mod tests {
     /// to deny, so a stray call would flip the decision.
     #[tokio::test]
     async fn no_session_allows_without_calling_out() {
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         let gate = SyncSubtreeAccessGate::new(
             &test_config(format!("http://{addr}")),
@@ -924,7 +947,7 @@ mod tests {
     const PTY_CHAT: &str = "cccccccc-0000-0000-0000-000000000011";
     const PTY_NOTE: &str = "cccccccc-0000-0000-0000-000000000012";
     const PRIVATE_COLLECTION: &str = "eeeeeeee-0000-0000-0000-00000000000a";
-    const REFUSAL: &str = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+    const REFUSAL: &str = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
 
     /// A local store holding an ordinary page, a native chat (a message and a note under
     /// it) and a pty chat (a note under it; a pty chat has no messages).

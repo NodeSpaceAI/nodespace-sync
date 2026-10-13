@@ -5064,9 +5064,10 @@ mod tests {
     }
 
     /// The refusal a removed or suspended member actually gets from
-    /// `insert_node_with_member_of` is its own `42501` text, not the row-level-security
-    /// one: it must take the same rls path (not the deployment-fault "retry" branch),
-    /// which is what hands the write to the workspace status check.
+    /// `insert_node_with_member_of` is its own `42501` carrying the tenant database's
+    /// access-refusal marker, not the row-level-security text: it must take the same rls
+    /// path (not the deployment-fault "retry" branch), which is what hands the write to the
+    /// workspace status check.
     #[tokio::test]
     async fn rpc_not_authorized_insert_takes_the_rls_path() {
         let (base, _seen) = crate::push::test_server::spawn(scripted(
@@ -5074,7 +5075,7 @@ mod tests {
             "[]",
             (
                 403,
-                r#"{"code":"42501","message":"not authorized to add nodes to collection c0000000-0000-0000-0000-000000000001"}"#,
+                r#"{"code":"42501","message":"not authorized to add nodes to collection c0000000-0000-0000-0000-000000000001","hint":"access_refused"}"#,
             ),
         ))
         .await;

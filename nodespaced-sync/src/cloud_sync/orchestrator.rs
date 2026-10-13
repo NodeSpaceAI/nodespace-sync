@@ -6444,7 +6444,7 @@ mod tests {
                 match method {
                 "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => (
                     403,
-                    r#"{"code":"42501","message":"not authorized to insert a person node via insert_node_with_member_of"}"#
+                    r#"{"code":"42501","message":"not authorized to insert a person node via insert_node_with_member_of","hint":"access_refused"}"#
                         .to_string(),
                 ),
                 "GET" if cloud_holds_it

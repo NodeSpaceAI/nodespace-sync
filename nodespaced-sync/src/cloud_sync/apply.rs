@@ -7571,7 +7571,7 @@ mod tests {
             let journal = test_journal(dir.path());
             let pe = Arc::new(Mutex::new(Vec::new()));
             let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
-            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
             let (addr, _rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
             ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
             local_text(&ns, JID, "kept by the gate").await;
@@ -7617,7 +7617,7 @@ mod tests {
             if let Ok((sock, _)) = listener.accept().await {
                 drop(sock);
             }
-            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
             let resp = format!(
                 "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()

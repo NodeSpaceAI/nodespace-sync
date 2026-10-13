@@ -1229,7 +1229,7 @@ mod tests {
             http_response, mock_postgrest, signed_in_gate,
         };
         let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
-        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access"}"#;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
         let (addr, mut req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
         ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
         local(&ns, ID, "parent").await;
