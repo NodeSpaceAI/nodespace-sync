@@ -1280,6 +1280,25 @@ impl CloudSyncSvc {
             .ok_or_else(|| anyhow!("no registry entry for database {db_id}"))
     }
 
+    /// The active database's node service, or `None` when it cannot be opened (no
+    /// database yet, or it is gone). For callers that only improve an answer with it.
+    async fn active_node_service_best_effort(&self) -> Option<Arc<NodeService>> {
+        let db_id = self.active_or_default_db_id().await;
+        let resolved = self
+            .manager
+            .resolve_database_id(Some(db_id.as_str()))
+            .await
+            .ok()?;
+        Some(
+            self.manager
+                .get_or_open(&resolved)
+                .await
+                .ok()?
+                .node_service_grpc
+                .node_service(),
+        )
+    }
+
     /// The currently-active database id, or the default when none is active.
     async fn active_or_default_db_id(&self) -> String {
         self.active

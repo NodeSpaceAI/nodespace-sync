@@ -131,6 +131,24 @@ pub fn conflict_notice_to_pb(
     }
 }
 
+/// Is `copy` a superseded edit whose text the note still holds, unchanged? Such a copy
+/// keeps nothing the note lacks, and showing it only buries the ones that do. Only a
+/// whole text that was not cut for the list counts, and only a note that exists: a
+/// deleted note's text is exactly what the copy is for.
+async fn copy_matches_current_note(
+    ns: &Arc<nodespace_core::NodeService>,
+    copy: &nodespace_sync::conflict_journal::SavedCopy,
+) -> bool {
+    use nodespace_sync::conflict_journal::KIND_SUPERSEDED_EDIT;
+    if copy.kind != KIND_SUPERSEDED_EDIT || copy.cause != "occ" || copy.text_truncated {
+        return false;
+    }
+    matches!(
+        ns.get_node(&copy.node_id).await,
+        Ok(Some(node)) if node.content == copy.text
+    )
+}
+
 /// The wire form of a journal record in the saved-copies list.
 fn saved_copy_to_pb(c: nodespace_sync::conflict_journal::SavedCopy) -> SavedCopy {
     SavedCopy {
@@ -507,17 +525,48 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         req: Request<ListSavedCopiesRequest>,
     ) -> Result<Response<ListSavedCopiesResponse>, Status> {
+        use nodespace_sync::conflict_journal::{
+            list_saved_copies, SAVED_COPIES_DEFAULT_LIMIT, SAVED_COPIES_MAX_LIMIT,
+        };
         let limit = req.into_inner().limit as usize;
+        let want = match limit {
+            0 => SAVED_COPIES_DEFAULT_LIMIT,
+            n => n.min(SAVED_COPIES_MAX_LIMIT),
+        };
         let state_root = self.state_root.clone();
         let user_id = self.config.user_id.clone();
-        let list = tokio::task::spawn_blocking(move || {
-            nodespace_sync::conflict_journal::list_saved_copies(&state_root, &user_id, limit)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("could not read the saved copies: {e}")))?;
+        // The active database's notes, to leave out copies of text the note still has.
+        // Best effort: the list also answers signed out and after a removal wipe, when
+        // there may be no database to ask, and then nothing is left out.
+        let node_service = self.active_node_service_best_effort().await;
+        // Records already on disk from before a copy of unchanged text stopped being
+        // made are left out here, not deleted: they hold nothing the note lacks, and the
+        // journal itself stays append-only.
+        let fetch = if node_service.is_some() {
+            SAVED_COPIES_MAX_LIMIT
+        } else {
+            want
+        };
+        let list =
+            tokio::task::spawn_blocking(move || list_saved_copies(&state_root, &user_id, fetch))
+                .await
+                .map_err(|e| Status::internal(format!("could not read the saved copies: {e}")))?;
+        let mut copies = Vec::with_capacity(list.copies.len());
+        let mut hidden = 0usize;
+        for copy in list.copies {
+            if let Some(ns) = &node_service {
+                if copy_matches_current_note(ns, &copy).await {
+                    hidden += 1;
+                    continue;
+                }
+            }
+            if copies.len() < want {
+                copies.push(copy);
+            }
+        }
         Ok(Response::new(ListSavedCopiesResponse {
-            copies: list.copies.into_iter().map(saved_copy_to_pb).collect(),
-            total: u32::try_from(list.total).unwrap_or(u32::MAX),
+            copies: copies.into_iter().map(saved_copy_to_pb).collect(),
+            total: u32::try_from(list.total.saturating_sub(hidden)).unwrap_or(u32::MAX),
         }))
     }
 
@@ -8201,6 +8250,62 @@ mod tests {
             .into_inner();
         assert_eq!(one.copies.len(), 1);
         assert_eq!(one.total, 2);
+    }
+
+    /// #735: a superseded-edit copy whose text the note still holds says nothing the note
+    /// does not, so the list leaves it out (records written before the cause was fixed
+    /// stay on disk). A copy of text the note no longer has, a copy of a note that is gone
+    /// and every other cause stay.
+    #[tokio::test]
+    async fn list_saved_copies_leaves_out_copies_of_text_the_note_still_has() {
+        use nodespace_sync::conflict_journal::{
+            notice_channel, ConflictCause, ConflictJournal, SupersededEdit,
+        };
+
+        let (svc, dir) = make_test_svc().await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let mut ids = Vec::new();
+        for text in ["still here", "was changed since"] {
+            ids.push(
+                ns.create_node(nodespace_core::Node::new(
+                    "text".into(),
+                    text.into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap(),
+            );
+        }
+        let journal = ConflictJournal::for_user(dir.path(), "alice", notice_channel());
+        let record = |id: &str, cause, text: &str, secs: i64| {
+            let mut e = SupersededEdit::new(id, cause).losing(Some(text.into()), None, None);
+            e.detected_at = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+            journal.record(&e).unwrap();
+        };
+        record(&ids[0], ConflictCause::Occ, "still here", 100); // same text: left out
+        record(&ids[1], ConflictCause::Occ, "an older text", 200); // note changed: kept
+        record("gone", ConflictCause::Occ, "was deleted", 300); // note gone: kept
+        record(&ids[0], ConflictCause::DeleteWins, "still here", 400); // other cause: kept
+
+        let list = svc
+            .list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+        let texts: Vec<_> = list.copies.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["still here", "was deleted", "an older text"]);
+        assert_eq!(
+            list.total, 3,
+            "the total does not count what the list left out"
+        );
+
+        // The limit applies to what is shown.
+        let one = svc
+            .list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 1 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(one.copies.len(), 1);
     }
 
     /// Each cause maps to its own wire value.
