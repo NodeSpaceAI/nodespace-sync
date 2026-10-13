@@ -28,21 +28,20 @@ async fn service() -> (Arc<NodeService>, TempDir) {
 }
 
 async fn schema(ns: &NodeService, node_type: &str) {
-    ns.create_node(Node::new_with_id(
-        node_type.to_string(),
-        "schema".to_string(),
-        node_type.to_string(),
+    // Core refuses a schema's fields through the generic node create, so the schema
+    // goes through its own entry point, as the daemon does.
+    let ns = Arc::new(ns.clone());
+    nodespace_core::schema::handle_create_schema(
+        &ns,
         json!({
-            "isCore": false,
-            "schemaVersion": 1,
+            "name": node_type,
             "description": "test schema",
             "fields": [
                 { "name": "status", "type": "text" },
                 { "name": "approved", "type": "boolean" }
-            ],
-            "relationships": []
+            ]
         }),
-    ))
+    )
     .await
     .unwrap();
 }
