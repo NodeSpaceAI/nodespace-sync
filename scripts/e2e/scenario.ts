@@ -18,6 +18,7 @@ const cloudNode = async (id: string) => (await q(`select id, content, version, i
 const post = (path: string, body: object) => fetch(`${env("SUPA_URL")}/__e2e/${path}`, { method: "POST", body: JSON.stringify(body) });
 const ttl = (seconds: number) => post("ttl", { seconds }); // access-token lifetime for tokens issued from now on
 const partition = (dev: string, on: boolean) => post("partition", { dev, on });
+const failRpc = (dev: string, name: string, on: boolean) => post("failrpc", { dev, name, on });
 const delay = (dev: string, ms: number) => post("delay", { dev, ms });
 const content = async (d: Daemon, id: string) => (await d.client.call("node", "GetNode", { nodeId: id }).catch(() => null))?.nodeData?.content;
 const journalRecords = (d: Daemon) => {
@@ -890,7 +891,41 @@ await step("20b", "second workspace: a note made while B is active reaches B onl
   return `B's note reached B only (${bNode.slice(0, 8)}), A's reached A only (${nA.nodeId.slice(0, 8)}); A -> B -> A switches answered synced=true with the right schema`;
 });
 
+await step("20d", "bind_identity fails with a 503 on a second-workspace sign-in to A while B is the active database: A's local database keeps its binding (same database id, still listed for A) and the retry binds that same database (no duplicate database) and syncs", "sync", async () => {
+  if (!dbA || !dbB) throw new Blocked("the two workspace databases are unknown (steps 20/20b)", "sync");
+  // The sign-in starts on B's database and finds A's other database by its workspace (the Existing target): a failed bind there must not unbind it.
+  const toB = await dO.client.call("sync", "ActivateDatabase", { databaseId: dbB });
+  if (!toB.synced) throw new Error(`switch to B answered ${JSON.stringify(toB)}`);
+  await dO.state(...syncing); await sleep(5000);
+  await failRpc("o", "bind_identity", true);
+  let err = "", during: any[] = [];
+  try {
+    dO.markNow();
+    const b = await dO.signIn(O, SCHEMA);
+    const ev = await until("O's state after the failed bind", async () => dO.statuses.find((x, i) => i >= dO.mark && x.state === "ERROR"), 30000).catch(() => null);
+    err = `browser ${b.final}/${b.status}; ${ev ? `ERROR "${ev.detail}"` : "no ERROR status"}`;
+    await sleep(2000);
+    during = await workspaces(dO);
+  } finally { await failRpc("o", "bind_identity", false); }
+  const a = rowOf(during, SCHEMA);
+  if (during.length !== 2 || a?.databaseId !== dbA) throw new Error(`A's database lost its binding or another appeared after a bind that got no answer (${err}): ${JSON.stringify(during)}`);
+  dO.markNow();
+  const b = await dO.signIn(O, SCHEMA);
+  if (b.final !== "callback" || b.status !== 200) throw new Error(`the sign-in after the call works again: ${page(b)}`);
+  const s = await until("O's state after the retry", async () => dO.statuses.find((x, i) => i >= dO.mark && ["AWAITING_FIRST_SYNC_CONFIRMATION", "CONNECTED", "SYNCING", "ERROR"].includes(x.state)), 60000);
+  if (s.state === "ERROR") throw new Error(`the retry ended in ERROR: ${s.detail}`);
+  if (s.state === "AWAITING_FIRST_SYNC_CONFIRMATION") await dO.client.call("sync", "ConfirmFirstSync");
+  await dO.state(...syncing);
+  const after = await workspaces(dO);
+  if (after.length !== 2 || rowOf(after, SCHEMA)?.databaseId !== dbA || rowOf(after, B_SCHEMA)?.databaseId !== dbB) throw new Error(`the retry did not reuse A's database or created another: ${JSON.stringify(after)}`);
+  const n = await dO.client.call("node", "CreateNode", { nodeType: "text", content: "O writes after the failed bind and the retry" }, dbA);
+  await until("the note in A's cloud", async () => cloudNode(n.nodeId), 60000);
+  return `bind refused with 503 -> ${err}; A stayed on database ${dbA.slice(0, 8)} (2 databases throughout, B's ${dbB.slice(0, 8)} untouched); the retry reused it and pushed`;
+});
+
 await step("20c", "second workspace: sign-out is device-local (scope=local logout at the auth server, never global) and ends the session of both workspaces", "sync", async () => {
+  // A SignOut within milliseconds of ActivateDatabase can lose its AUTH_REQUIRED status to the cancelled session's own late SYNCING (#726): settle first.
+  await dO.state(...syncing); await sleep(5000);
   dO.markNow();
   await dO.client.call("sync", "SignOut");
   await dO.state("AUTH_REQUIRED");
@@ -901,6 +936,9 @@ await step("20c", "second workspace: sign-out is device-local (scope=local logou
   for (const t of [SCHEMA, B_SCHEMA]) await $`security delete-generic-password -s nodespace.${t}`.quiet().nothrow(); // the rig's own keychain items, if the sandbox allowed the write
   return `${logouts.length} logout call(s), all ${logouts[0]}; status AUTH_REQUIRED`;
 });
+
+// A bind_identity that gets no answer (a 503) says nothing about O's access: the database that already carries the workspace stays bound,
+// so the next sign-in goes to it and no duplicate database appears. (#650 / #722)
 }
 
 try { await main(); } finally {

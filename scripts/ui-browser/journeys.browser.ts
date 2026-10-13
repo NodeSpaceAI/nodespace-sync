@@ -146,8 +146,9 @@ const btn = (scope: Page | Locator, name: string | RegExp) => scope.getByRole('b
  * dialog itself, and the secondary button does not look like the primary one.
  */
 async function expectConsentFocus(page: Page, dialog: Locator, secondary: string, primary: string) {
-  // Focus settles a tick after the dialog opens.
-  await page.waitForFunction(() => document.activeElement?.tagName !== 'BODY', null, { timeout: T }).catch(() => undefined);
+  // Focus settles a tick after the dialog opens: wait until it reached the dialog itself (an element focused on the way,
+  // such as a button of the wizard behind it, is not the settled state). A dialog that never gets focus fails below.
+  await page.waitForFunction(() => document.activeElement?.getAttribute('data-slot') === 'dialog-content', null, { timeout: T }).catch(() => undefined);
   const focused = await page.evaluate(() => {
     const el = document.activeElement as HTMLElement | null;
     return { tag: el?.tagName ?? '', slot: el?.getAttribute('data-slot') ?? '', testid: el?.getAttribute('data-testid') ?? '' };

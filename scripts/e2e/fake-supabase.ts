@@ -4,6 +4,7 @@
 //   /realtime/v1/*  Phoenix-channels shim: phx_join / heartbeat / postgres_changes fed by Postgres NOTIFY
 //   /__e2e/user     control: POST {id,email} picks the account the next authorize signs in as
 //   /__e2e/delay     control: POST {dev,ms} holds that device's REST writes for ms (a stale push); ms=0 clears
+//   /__e2e/failrpc  control: POST {dev,name,on} makes REST calls of rpc/<name> from that device fail (503) while the rest of REST works
 //   /__e2e/ttl       control: POST {seconds} sets the lifetime of the access tokens issued from now on (default 3600)
 //   /__e2e/logouts  control: GET the query strings of the /auth/v1/logout calls so far (the daemon must send scope=local)
 //   /__e2e/partition control: POST {dev,on} makes REST/realtime for that device (anon-key `dev` claim) fail (503), to simulate being offline
@@ -20,6 +21,7 @@ const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 type User = { id: string; email: string };
 let current: User | null = null;
 const partitioned = new Set<string>();
+const failedRpc = new Set<string>(); // `${dev}:${rpc name}`
 const delays = new Map<string, number>(); // dev -> ms to hold REST writes (POST/PATCH/DELETE), to make a push arrive stale
 // A device is identified by the `dev` claim in the anon key it was started with (run per daemon by lib.ts), so two
 // devices of the SAME person can be cut off / delayed independently.
@@ -88,6 +90,10 @@ Bun.serve({
       if (b.on) for (const s of [...subs]) if (s.dev === b.dev) { s.ws.close(); subs.delete(s); }
       log("partition", b.dev, b.on); return json({ ok: true });
     }
+    if (p === "/__e2e/failrpc" && req.method === "POST") {
+      const b: any = await req.json(); const k = `${b.dev}:${b.name}`; b.on ? failedRpc.add(k) : failedRpc.delete(k);
+      log("failrpc", k, b.on); return json({ ok: true });
+    }
     if (p === "/__e2e/ttl" && req.method === "POST") {
       const b: any = await req.json(); ttl = b.seconds > 0 ? b.seconds : 3600; log("ttl", ttl); return json({ ok: true });
     }
@@ -126,6 +132,7 @@ Bun.serve({
     if (p === "/__e2e/logouts") return json(logouts);
     if (p === "/auth/v1/logout") { logouts.push(url.search); return new Response(null, { status: 204 }); }
     if (p.startsWith("/rest/v1/") && partitioned.has(devOf(req))) return json({ message: "e2e partition" }, 503);
+    if (p.startsWith("/rest/v1/rpc/") && failedRpc.has(`${devOf(req)}:${p.slice("/rest/v1/rpc/".length)}`)) return json({ message: "e2e rpc failure" }, 503);
     if (p.startsWith("/rest/v1/")) {
       if (req.method !== "GET" && delays.has(devOf(req))) await new Promise((r) => setTimeout(r, delays.get(devOf(req))));
       const target = REST + p.slice("/rest/v1".length) + url.search;
