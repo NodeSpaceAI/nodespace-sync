@@ -352,6 +352,7 @@ fn own_log(home: &Home) -> PathBuf {
 
 /// A run whose output goes elsewhere leaves the daemon's own log with one line saying so (so
 /// `nodespace logs` never falls back to another install's log) and none of the run's output.
+#[cfg(target_os = "macos")]
 fn assert_own_log_is_only_the_note(home: &Home, why: &str) {
     let text = std::fs::read_to_string(own_log(home)).unwrap_or_default();
     assert_eq!(text.lines().count(), 1, "{why}: {text:?}");
