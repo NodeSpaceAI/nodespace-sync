@@ -5738,6 +5738,15 @@ mod tests {
 
         // Back to acme's database, then a transient failure while returning to beta.
         browser_sign_in(&svc, &worker, "tenant_acme").await.unwrap();
+        let beta_ns = registry_ns(&svc, &beta_db).await;
+        // What the database carried before the failed attempt: a landing collection and
+        // the person's consent to sync.
+        crate::sync_settings::set_bound_tenant(&beta_ns, "tenant_beta", "c-landing")
+            .await
+            .unwrap();
+        crate::sync_settings::set_sync_enabled(&beta_ns, true)
+            .await
+            .unwrap();
         pg.rpc("bind_identity", "503 Service Unavailable", "{}");
         browser_sign_in(&svc, &worker, "tenant_beta")
             .await
@@ -5747,15 +5756,16 @@ mod tests {
             database_of(&svc, "tenant_beta").await,
             Some(beta_db.clone())
         );
-        let beta_ns = registry_ns(&svc, &beta_db).await;
         assert_eq!(
             crate::sync_settings::get_bound_tenant(&beta_ns)
                 .await
-                .unwrap()
-                .unwrap()
-                .0,
-            "tenant_beta"
+                .unwrap(),
+            Some(("tenant_beta".to_string(), "c-landing".to_string())),
+            "the binding is exactly as it was"
         );
+        assert!(crate::sync_settings::get_sync_enabled(&beta_ns)
+            .await
+            .unwrap());
 
         // The next sign-in goes to that database, not to a new one.
         pg.rpc("bind_identity", "200 OK", BOUND_AS_MEMBER);
