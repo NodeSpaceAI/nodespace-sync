@@ -78,7 +78,7 @@ pub const REPLICATED_APPLY_WRITE_CONTEXT: nodespace_core::db::WriteContext =
 /// - [`REPLICATED_APPLY_WRITE_CONTEXT`], a typed in-process value core honours.
 ///
 /// No call site outside this module may spell the client id: a source-level test
-/// (`only_this_module_builds_the_sync_service_handle`) enforces it. The id alone
+/// (`no_source_spells_the_sync_client_id_where_it_could_label_a_write`) enforces it. The id alone
 /// is only a label; it no longer skips anything in core.
 pub fn replicated_apply_service(
     node_service: &nodespace_core::NodeService,
