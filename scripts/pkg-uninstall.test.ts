@@ -2,7 +2,7 @@
 // fixture root with shims for launchctl, security, pkgutil, sudo and id, so nothing real is
 // stopped, removed or read: not the launchd job, not the keychain, not /Applications.
 import { afterAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, symlinkSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { SCRIPTS, cleanupAll, fakeMachO, onMac, plainFile, read, runFile, shims, tmp, writeInfoPlist } from './pkg-test-helpers';
 
@@ -59,6 +59,7 @@ function setup(o: Opts = {}) {
   if (appKind !== 'none') {
     writeInfoPlist(app, { product: appKind });
     plainFile(join(app, 'Contents/Resources/uninstall-sync.sh'), '#!/bin/bash\n', 0o755);
+    fakeMachO(join(app, 'Contents/MacOS/nodespace')); // the bundled CLI the app copies into ~/.nodespace/bin
   }
   if (!o.noSystemDaemon) fakeMachO(join(root, 'usr/local/bin/nodespaced'));
   fakeMachO(join(root, 'usr/local/bin/nodespace'));
@@ -172,7 +173,15 @@ describe.skipIf(!onMac)('uninstall-sync.sh', () => {
     expect(read(join(t.me, '.nodespace/database/nodespace.db'))).toBe('precious');
     expect(read(join(t.me, '.nodespace/databases.toml'))).toBe('registry');
     expect(read(join(t.me, '.nodespace/models/m.gguf'))).toBe('model');
-    expect(existsSync(join(t.me, '.nodespace/bin/nodespace'))).toBe(true); // the CLI copy stays too
+  });
+
+  test('removes the CLI copy the app made (identical to the bundled one) and keeps any other CLI in ~/.nodespace/bin', () => {
+    const t = setup({ root: true, otherUser: true });
+    writeFileSync(join(t.other, '.nodespace/bin/nodespace'), 'a different CLI version, not this app\'s copy');
+    t.run();
+    expect(existsSync(join(t.me, '.nodespace/bin/nodespace'))).toBe(false);
+    expect(existsSync(join(t.other, '.nodespace/bin/nodespace'))).toBe(true);
+    expect(existsSync(join(t.root, 'usr/local/bin/nodespace'))).toBe(true); // core's own CLI is never touched
   });
 
   test('handles every user on the Mac when run as an administrator', () => {
