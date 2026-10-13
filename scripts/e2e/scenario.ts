@@ -464,6 +464,53 @@ async function conflict(loser: Daemon, loserDev: string, winner: Daemon, how: "o
 await step("11a", "two people, offline: M edits while cut off, O edits meanwhile, M reconnects => newer edit wins, M's older edit journaled + notice", "sync", () => conflict(dM, "m", dO, "offline"));
 await step("11b", "two people, stale push: O's older write is held, M's newer edit lands first (version OCC) => M wins, O's older edit journaled + notice", "sync", () => conflict(dO, "o", dM, "held"));
 
+// Collection removals replicate (#737): a membership is a cloud edge with no tombstone, so the delete itself is the event.
+const memberRows = async (coll: string, note: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and out_node = $2 and relationship_type = 'member_of'`, [coll, note]))[0].n);
+const collectionsOf = async (d: Daemon, note: string) => ((await d.client.call("node", "GetNodeCollections", { nodeId: note })).collectionIds ?? []) as string[];
+let coll737 = "", notes737: string[] = [];
+await step("11c", "a note taken out of a collection on one device leaves it in the cloud and on the other device: O files three notes in a new collection, M sees them; O removes one: the member_of row is deleted, M drops it live, the other two stay, and the default collection membership is untouched", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  coll737 = (await dO.client.call("node", "CreateCollection", { name: "Coll 737" })).collectionId;
+  for (let i = 0; i < 3; i++) {
+    const n = await dO.client.call("node", "CreateNode", { nodeType: "text", content: `filed note ${i}` });
+    notes737.push(n.nodeId);
+    await dO.client.call("node", "AddNodeToCollection", { nodeId: n.nodeId, collectionId: coll737 });
+  }
+  for (const n of notes737) {
+    await until(`membership of ${n.slice(0, 8)} in the cloud`, async () => (await memberRows(coll737, n)) === 1, 40000);
+    await until(`M sees ${n.slice(0, 8)} in the collection`, async () => (await collectionsOf(dM, n).catch(() => [])).includes(coll737), 60000);
+  }
+  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: notes737[0], collectionId: coll737 });
+  await until("the member_of row deleted in the cloud", async () => (await memberRows(coll737, notes737[0])) === 0, 40000);
+  await until("M drops the membership", async () => !(await collectionsOf(dM, notes737[0])).includes(coll737), 60000);
+  if ((await memberRows(coll737, notes737[1])) !== 1 || !(await collectionsOf(dM, notes737[1])).includes(coll737)) throw new Error("the other notes left the collection too");
+  return `removed ${notes737[0].slice(0, 8)}: cloud row gone, M dropped it; the two others stay`;
+});
+
+await step("11d", "removals made while a side is away converge: M, cut off, removes a note from the collection and O removes another; M signs in again: both removals reach the cloud and both devices, and nothing comes back", "sync", async () => {
+  if (notes737.length < 3) throw new Blocked("step 11c did not set up the collection", "sync");
+  await partition("m", true);
+  await sleep(1500);
+  await dM.client.call("node", "RemoveNodeFromCollection", { nodeId: notes737[1], collectionId: coll737 });
+  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: notes737[2], collectionId: coll737 });
+  await until("O's removal in the cloud", async () => (await memberRows(coll737, notes737[2])) === 0, 40000);
+  await partition("m", false);
+  // The reconnect: M missed O's delete (live) and could not send its own. A new session runs the connect-time heal.
+  await dM.client.call("sync", "SignOut");
+  dM.markNow();
+  const b = await dM.signIn(M);
+  if (b.final !== "callback" || b.status !== 200) throw new Error(`M's sign-in: ${page(b)}`);
+  await dM.state("CONNECTED", "SYNCING");
+  await until("M's removal reaches the cloud", async () => (await memberRows(coll737, notes737[1])) === 0, 150000, 1000);
+  await until("M drops O's removal", async () => !(await collectionsOf(dM, notes737[2])).includes(coll737), 150000, 1000);
+  await until("O drops M's removal", async () => !(await collectionsOf(dO, notes737[1])).includes(coll737), 150000, 1000);
+  await sleep(8000);
+  for (const [label, d] of [["O", dO], ["M", dM]] as const) for (const n of notes737) if ((await collectionsOf(d, n)).includes(coll737)) throw new Error(`${label} has ${n.slice(0, 8)} back in the collection`);
+  const left = (await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and relationship_type = 'member_of'`, [coll737]))[0].n;
+  if (Number(left) !== 0) throw new Error(`${left} member_of rows came back in the cloud`);
+  return "both offline removals converged; the cloud and both devices agree the collection is empty";
+});
+
 let mNote = "", cloudCountBeforeRemoval = 0, tombstonesBefore = 0;
 await step("13", "M edits, then O removes M (RemovePerson): cloud marks M removed, nothing deleted", "sync", async () => {
   const n = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "note by M before removal" });

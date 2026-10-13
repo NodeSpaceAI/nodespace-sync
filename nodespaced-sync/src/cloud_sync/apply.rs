@@ -122,6 +122,21 @@ async fn cache_edge_endpoint(order_cache: &OrderCache, id: &str, parent: &str, c
     }
 }
 
+/// Is a delete of this `member_of` edge still owed to the cloud? A removal made here
+/// that has not been sent yet must not be undone by a pull of the same edge (a
+/// reconnect replay that starts over re-delivers it): the pull skips it, and the
+/// delete settles the question. Only a persistent cache knows; a default one has none.
+async fn member_removal_owed(order_cache: &OrderCache, collection: &str, member: &str) -> bool {
+    let durable = order_cache.lock().await.durable_handle();
+    match durable {
+        Some(state) => state
+            .lock()
+            .await
+            .has_pending_member_removal(collection, member),
+        None => false,
+    }
+}
+
 /// Resolve a has_child edge's cloud id to its `(parent, child)` endpoints, if
 /// this cache (this session, or — for a persistent instance — a prior one)
 /// has ever recorded an upsert for it.
@@ -1102,6 +1117,21 @@ pub async fn apply_change(
         // has_child edge) is a no-op; the relationship sweep reconciles it on
         // the next reconnect.
         RemoteApply::RelDeleteById { id } => match resolve_edge_endpoint(order_cache, &id).await {
+            // A recorded member_of edge (collection, member): the note left the
+            // collection on another device. The id tells the two kinds apart, as
+            // both are derived from their endpoints.
+            Some((collection, member))
+                if nodespace_sync::push::postgrest::member_of_edge_id(&collection, &member)
+                    == id =>
+            {
+                if let Err(e) = ns
+                    .delete_relationship(&member, "member_of", &collection)
+                    .await
+                {
+                    debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge delete (by id) — local edge absent, skipping");
+                }
+                forget_edge_endpoint(order_cache, &id).await;
+            }
             Some((parent, child)) => {
                 detach_has_child(ns, &parent, &child).await;
                 forget_edge_endpoint(order_cache, &id).await;
@@ -1130,6 +1160,10 @@ pub async fn apply_change(
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "member_of" => {
             let member = rel.out_node.clone();
             let collection = rel.in_node.clone();
+            if member_removal_owed(order_cache, &collection, &member).await {
+                debug!(member = %member, collection = %collection, "apply: member_of edge skipped — its removal here is still owed to the cloud");
+                return Ok(Applied::no_node(true));
+            }
             if let Err(e) = ns
                 .create_relationship(&member, "member_of", &collection, serde_json::json!({}))
                 .await
@@ -1160,6 +1194,10 @@ pub async fn apply_change(
                 debug!(member = %member, collection = %collection, error = %e, "apply: member_of edge create failed (endpoint not landed yet) — deferring");
                 return Ok(Applied::no_node(false));
             }
+            // Remember the cloud edge: a PK-only realtime DELETE of it can then be
+            // resolved to (collection, member), and the connect-time reconcile has
+            // a base to judge a removal made while this device was offline against.
+            cache_edge_endpoint(order_cache, &rel.id, &collection, &member).await;
         }
         // A remote member_of DELETE (a node left / was removed from a collection
         // elsewhere) → drop the local edge so the collection's contents match.
@@ -1418,6 +1456,9 @@ pub async fn apply_cold_rel_sweep_batched(
     // (which holds the cursor via its gap machinery) rather than risking a skip.
     let mut first_deferred_seq: Option<u64> = None;
     for (member, collection, seq) in member_of {
+        if member_removal_owed(order_cache, &collection, &member).await {
+            continue;
+        }
         if present.contains_key(&member) && present.contains_key(&collection) {
             member_of_ready.push((member, collection));
         } else {
@@ -1447,6 +1488,11 @@ pub async fn apply_cold_rel_sweep_batched(
             warn!(error = %e, "cold rel sweep: bulk member_of failed — falling back to per-row");
         }
         return ColdRelSweep::FellBack;
+    }
+    // Record each landed membership as a cloud edge (see the per-row path).
+    for (member, collection) in &member_of_ready {
+        let id = nodespace_sync::push::postgrest::member_of_edge_id(collection, member);
+        cache_edge_endpoint(order_cache, &id, collection, member).await;
     }
     // The present-endpoint edges landed. Defer the genuinely-early ones (member or
     // collection not local yet) to the pending-edge buffer, so `drain_pending_edges`
@@ -1721,12 +1767,20 @@ async fn drain_pending_edges(
                 }
             }
             PendingEdge::MemberOf { member, collection } => {
+                if member_removal_owed(order_cache, collection, member).await {
+                    continue;
+                }
                 match ns
                     .create_relationship(member, "member_of", collection, serde_json::json!({}))
                     .await
                 {
                     Ok(_) => {
-                        debug!(member = %member, collection = %collection, "apply: attached buffered member_of edge after node landed")
+                        debug!(member = %member, collection = %collection, "apply: attached buffered member_of edge after node landed");
+                        // A membership that waited for its node is a cloud edge too: record
+                        // it like the direct path does (see the member_of upsert above).
+                        let id =
+                            nodespace_sync::push::postgrest::member_of_edge_id(collection, member);
+                        cache_edge_endpoint(order_cache, &id, collection, member).await;
                     }
                     Err(e) if is_permanent_relationship_rejection(&e.to_string()) => {
                         // A non-root member (ADR-059 §2): identical on every retry, so
@@ -3877,6 +3931,104 @@ mod tests {
         );
     }
 
+    /// Realtime delivers a relationship DELETE as the primary key alone. A `member_of`
+    /// edge applied from the cloud is recorded under its id, so that bare delete takes
+    /// the note out of the collection here too; an id never recorded changes nothing.
+    #[tokio::test]
+    async fn a_pk_only_delete_of_a_member_of_edge_removes_the_membership() {
+        use nodespace_sync::pull::supabase::SupabaseRelationship;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        ));
+        let pending_edges = Arc::new(Mutex::new(Vec::new()));
+        let order_cache: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00010";
+        ns.create_node(Node::new_with_id(
+            coll.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            member.into(),
+            "text".into(),
+            "a document".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let id = nodespace_sync::push::postgrest::member_of_edge_id(coll, member);
+        let rel: Box<SupabaseRelationship> = Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "in_node": coll,
+                "out_node": member,
+                "relationship_type": "member_of",
+            }))
+            .unwrap(),
+        );
+        apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelUpsert { rel },
+        )
+        .await
+        .unwrap();
+        let members = || async {
+            ns.get_related_nodes(coll, "member_of", "in")
+                .await
+                .unwrap()
+                .len()
+        };
+        assert_eq!(members().await, 1);
+
+        // An id this device never recorded: nothing to remove.
+        apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelDeleteById {
+                id: "not-a-recorded-edge".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(members().await, 1, "an unknown id removes nothing");
+
+        apply_change(
+            &ns,
+            &pending_edges,
+            &order_cache,
+            RemoteApply::RelDeleteById { id: id.clone() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            members().await,
+            0,
+            "the recorded edge's bare delete removes it"
+        );
+        assert!(
+            resolve_edge_endpoint(&order_cache, &id).await.is_none(),
+            "and it is forgotten"
+        );
+    }
+
     /// A `member_of` edge whose member node hasn't landed yet must defer
     /// (`Ok(false)`) so the reconnect sweep holds its cursor and re-pulls it —
     /// never silently drop the membership.
@@ -4942,6 +5094,78 @@ mod tests {
         assert_eq!(members[0].id, "00000000-0000-4000-8000-000000b00010");
     }
 
+    /// A removal made here that is still owed to the cloud must not be undone by a pull
+    /// of the same edge, whichever apply path delivers it: the per-row apply, the cold
+    /// sweep's bulk, and the buffered edge that waited for its member.
+    #[tokio::test]
+    async fn a_pull_does_not_put_back_a_membership_whose_removal_is_still_owed() {
+        let (ns, dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::persistent(&state).await));
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00010";
+        for (id, ty) in [(coll, "collection"), (member, "text")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                ty.into(),
+                "x".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        let edge = || RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": nodespace_sync::push::postgrest::member_of_edge_id(coll, member),
+                    "in_node": coll,
+                    "out_node": member,
+                    "relationship_type": "member_of",
+                    "properties": {},
+                    "sync_seq": 5,
+                }))
+                .unwrap(),
+            ),
+        };
+        let members = || async {
+            ns.get_related_nodes(coll, "member_of", "in")
+                .await
+                .unwrap()
+                .len()
+        };
+        state.lock().await.mark_pending_member_removal(coll, member);
+
+        // Per row.
+        let applied = apply_change(&ns, &pe, &oc, edge()).await.unwrap();
+        assert!(
+            applied.durable,
+            "skipped, not retried: the cursor may move on"
+        );
+        assert_eq!(members().await, 0, "per-row apply left it removed");
+        // The cold sweep's bulk.
+        let _ = apply_cold_rel_sweep_batched(&ns, &pe, &oc, &[edge()]).await;
+        assert_eq!(members().await, 0, "the bulk left it removed");
+        // The buffered edge.
+        pe.lock().await.push(PendingEdge::MemberOf {
+            member: member.into(),
+            collection: coll.into(),
+        });
+        drain_pending_edges(&ns, &pe, &oc, member).await;
+        assert_eq!(members().await, 0, "the drained edge left it removed");
+        assert!(pe.lock().await.is_empty(), "and it is not kept for retry");
+
+        // Once the delete has settled, the same edge applies again.
+        state
+            .lock()
+            .await
+            .clear_pending_member_removal(coll, member);
+        apply_change(&ns, &pe, &oc, edge()).await.unwrap();
+        assert_eq!(members().await, 1);
+    }
+
     /// A mixed page: some `member_of` edges have both endpoints present, one is
     /// missing its member. The present ones bulk-land, the missing one defers to
     /// `pending_edges` (it does NOT roll the whole page back to per-row), and once
@@ -5191,6 +5415,40 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the non-root member is not added to the collection"
+        );
+    }
+
+    /// A membership that arrived before its member and was buffered is recorded as a
+    /// cloud edge when it finally attaches, so a later bare delete or an offline
+    /// removal can be told from a membership that never synced.
+    #[tokio::test]
+    async fn a_drained_member_of_edge_is_recorded_as_a_cloud_edge() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let coll = "00000000-0000-4000-8000-000000b00001";
+        let member = "00000000-0000-4000-8000-000000b00010";
+        for (id, ty) in [(coll, "collection"), (member, "text")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                ty.into(),
+                "x".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        pe.lock().await.push(PendingEdge::MemberOf {
+            member: member.into(),
+            collection: coll.into(),
+        });
+
+        drain_pending_edges(&ns, &pe, &oc, member).await;
+
+        let id = nodespace_sync::push::postgrest::member_of_edge_id(coll, member);
+        assert_eq!(
+            resolve_edge_endpoint(&oc, &id).await,
+            Some((coll.to_string(), member.to_string()))
         );
     }
 

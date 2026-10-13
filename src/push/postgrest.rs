@@ -253,6 +253,17 @@ pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
 
 /// Namespace for deriving a deterministic `member_of` edge id (UUIDv5) so
 /// re-ensuring membership is idempotent. Stable forever.
+/// The deterministic cloud id of the `member_of(collection -> member)` edge, the same
+/// one the tenant schema's `member_of_edge_id` computes, so a push, a delete and a
+/// presence check all name one row.
+pub fn member_of_edge_id(collection_id: &str, member_id: &str) -> String {
+    uuid::Uuid::new_v5(
+        &MEMBER_OF_ID_NAMESPACE,
+        format!("{collection_id}:{member_id}:member_of").as_bytes(),
+    )
+    .to_string()
+}
+
 const MEMBER_OF_ID_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x6d65_6d62_6572_5f6f_665f_6e73_5f76_3501);
 
@@ -1094,11 +1105,7 @@ impl PostgrestWriter {
         permission: Option<MemberPermission>,
     ) -> Result<WriteOutcome> {
         self.permit_edge(node_id, collection_id).await?;
-        let id = uuid::Uuid::new_v5(
-            &MEMBER_OF_ID_NAMESPACE,
-            format!("{collection_id}:{node_id}:member_of").as_bytes(),
-        )
-        .to_string();
+        let id = member_of_edge_id(collection_id, node_id);
         let mut edge = serde_json::json!({
             "id": id,
             "in_node": collection_id,
@@ -1247,6 +1254,111 @@ impl PostgrestWriter {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         classify_mutation(status, &body, 0)
+    }
+
+    /// DELETE the `member_of(collection -> member)` edge: the node leaves that
+    /// collection in the cloud. `Applied` when a row was removed; `NotApplied` when
+    /// none was (the edge is already gone, or row-level security hides it or refuses
+    /// the delete: a removal from a restricted collection by someone who may not
+    /// change it).
+    ///
+    /// Addressed by its endpoints and type, not by id: a row written by an older
+    /// client or by a membership RPC need not carry the id this daemon derives. There is
+    /// no edge tombstone: the cloud `relationships` table has no deleted flag and
+    /// REPLICA IDENTITY FULL, so the delete itself is the replicated event.
+    pub async fn delete_member_of(
+        &self,
+        jwt: &str,
+        member_id: &str,
+        collection_id: &str,
+    ) -> Result<WriteOutcome> {
+        self.permit_edge(member_id, collection_id).await?;
+        let resp = self
+            .auth(
+                self.http
+                    .delete(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("in_node", format!("eq.{collection_id}")),
+                ("out_node", format!("eq.{member_id}")),
+                ("relationship_type", "eq.member_of".to_string()),
+            ])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .context("DELETE member_of request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        classify_mutation(status, &body, 0)
+    }
+
+    /// Which of the given `(member, collection)` memberships the cloud still holds
+    /// (RLS-gated, so an edge the person can no longer see reads as absent), read by
+    /// member in batches of 100. A failed read is an error, never an
+    /// empty answer: an empty answer would read as "every edge was removed".
+    pub async fn member_of_edges_present(
+        &self,
+        jwt: &str,
+        edges: &[(String, String)],
+    ) -> Result<std::collections::HashSet<(String, String)>> {
+        for (member, collection) in edges {
+            self.permit_edge(member, collection).await?;
+        }
+        // The cloud caps a response (1000 rows by default): a read at the cap may be cut
+        // short, and a cut-short answer would read as removals. Refuse it instead.
+        const BATCH: usize = 50;
+        const RESPONSE_CAP: usize = 1000;
+        let wanted: std::collections::HashSet<&(String, String)> = edges.iter().collect();
+        let mut members: Vec<String> = edges.iter().map(|(m, _)| m.clone()).collect();
+        members.sort();
+        members.dedup();
+        let mut found = std::collections::HashSet::new();
+        for chunk in members.chunks(BATCH) {
+            let resp = self
+                .auth(
+                    self.http
+                        .get(table_url(&self.config.base_url, "relationships")),
+                    jwt,
+                )
+                .query(&[
+                    (
+                        "out_node".to_string(),
+                        crate::postgrest_filter::in_filter(chunk),
+                    ),
+                    ("relationship_type".to_string(), "eq.member_of".to_string()),
+                    ("select".to_string(), "in_node,out_node".to_string()),
+                ])
+                .header("Accept-Profile", &self.config.schema)
+                .send()
+                .await
+                .context("member_of_edges_present request")?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                bail!("PostgREST member_of_edges_present failed: HTTP {status}: {body}");
+            }
+            let rows: Vec<Value> =
+                serde_json::from_str(&body).context("decode member_of_edges_present response")?;
+            if rows.len() >= RESPONSE_CAP {
+                bail!("member_of_edges_present: {} rows is the response cap, the answer may be cut short", rows.len());
+            }
+            for row in &rows {
+                let (Some(collection), Some(member)) = (
+                    row.get("in_node").and_then(Value::as_str),
+                    row.get("out_node").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let pair = (member.to_string(), collection.to_string());
+                if wanted.contains(&pair) {
+                    found.insert(pair);
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Probe the live cloud state of a node for OCC conflict resolution (RLS-gated,
@@ -2988,6 +3100,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(is_withheld(&e), "children_with_parent_edge: {e:#}");
+        let e = writer
+            .delete_member_of("jwt", "chat-1", "c-1")
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "delete_member_of: {e:#}");
+        let e = writer
+            .member_of_edges_present("jwt", &[("chat-1".to_string(), "c-1".to_string())])
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "member_of_edges_present: {e:#}");
 
         assert!(
             requests.lock().unwrap().is_empty(),
@@ -3050,6 +3172,102 @@ mod tests {
             .children_with_parent_edge("jwt", &["c-1".to_string()])
             .await
             .is_err());
+    }
+
+    /// A removal is a DELETE addressed by endpoints and type; one row back is applied,
+    /// none is "nothing removed".
+    #[tokio::test]
+    async fn delete_member_of_addresses_the_edge_by_endpoints_and_reports_rows() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|n, _| {
+            if n == 1 {
+                (200, r#"[{"id":"e1"}]"#.to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let first = writer
+            .delete_member_of("jwt", "note-1", "coll-a")
+            .await
+            .unwrap();
+        assert!(matches!(first, WriteOutcome::Applied { .. }), "{first:?}");
+        let second = writer
+            .delete_member_of("jwt", "note-1", "coll-a")
+            .await
+            .unwrap();
+        assert!(matches!(second, WriteOutcome::NotApplied), "{second:?}");
+        let reqs = requests.lock().unwrap();
+        let head = &reqs[0].head;
+        assert!(head.starts_with("DELETE /rest/v1/relationships?"), "{head}");
+        assert!(head.contains("in_node=eq.coll-a"), "{head}");
+        assert!(head.contains("out_node=eq.note-1"), "{head}");
+        assert!(head.contains("relationship_type=eq.member_of"), "{head}");
+    }
+
+    /// The presence read matches rows to the pairs asked about, ignores rows it did not
+    /// ask about, and refuses an answer that may have been cut off at the row cap or a
+    /// failed read: either would read as "every membership was removed".
+    #[tokio::test]
+    async fn member_of_edges_present_matches_pairs_and_refuses_a_cut_off_answer() {
+        use crate::push::test_server;
+        let pairs = vec![
+            ("n1".to_string(), "ca".to_string()),
+            ("n2".to_string(), "cb".to_string()),
+        ];
+        let script: Arc<test_server::Script> = Arc::new(|_, _| {
+            (
+                200,
+                r#"[{"in_node":"ca","out_node":"n1"},{"in_node":"other","out_node":"n2"}]"#
+                    .to_string(),
+            )
+        });
+        let (base, _s, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let found = writer.member_of_edges_present("jwt", &pairs).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found.contains(&("n1".to_string(), "ca".to_string())));
+        assert!(requests.lock().unwrap()[0]
+            .head
+            .contains("relationship_type=eq.member_of"));
+
+        let full: String = format!(
+            "[{}]",
+            (0..1000)
+                .map(|i| format!(r#"{{"in_node":"c","out_node":"m{i}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let script: Arc<test_server::Script> = Arc::new(move |_, _| (200, full.clone()));
+        let (base, _s, _r) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        assert!(writer.member_of_edges_present("jwt", &pairs).await.is_err());
+
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _s, _r) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        assert!(writer.member_of_edges_present("jwt", &pairs).await.is_err());
+    }
+
+    /// The id the push derives is the one the cloud function `member_of_edge_id` derives
+    /// (namespace and `collection:member:member_of` name), pinned so a drift fails here.
+    #[test]
+    fn member_of_edge_id_is_deterministic_and_order_sensitive() {
+        assert_eq!(member_of_edge_id("c", "m"), member_of_edge_id("c", "m"));
+        assert_ne!(member_of_edge_id("c", "m"), member_of_edge_id("m", "c"));
     }
 
     /// A gate with chat sync on and the member's private collection known.

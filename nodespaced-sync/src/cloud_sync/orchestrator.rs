@@ -1311,6 +1311,12 @@ impl PushSweepContext {
             if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
                 warn!(error = %e, "unsynced push sweep (connect heal) errored — node/edge sync unaffected");
             }
+            // Removals made while one side was offline, BEFORE the membership sweep
+            // below: that sweep re-sends every local membership, so a membership
+            // another device removed in the cloud would otherwise be put straight back.
+            if let Err(e) = self.reconcile_member_of_removals(&jwt, &cancel).await {
+                warn!(error = %e, "membership removal reconcile (connect heal) errored — sync unaffected");
+            }
             // Then converge any secondary memberships the live/event path missed.
             if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
                 warn!(error = %e, "unsynced membership sweep (connect heal) errored — sync unaffected");
@@ -1326,6 +1332,11 @@ impl PushSweepContext {
                 }
             }
             retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
+            // And remember which memberships the cloud now holds: the base the next
+            // reconcile judges a removal against.
+            if let Err(e) = self.record_synced_memberships(&jwt, &cancel).await {
+                warn!(error = %e, "membership base record (connect heal) errored — sync unaffected");
+            }
         }
         // Mark the current enable-sync generation seen so the first `changed()` waits
         // for a genuine EnableSync bump, not the initial value.
@@ -2691,6 +2702,322 @@ impl PushSweepContext {
         }
         info!(pushed, rls_rejected, "unsynced membership sweep: complete");
         Ok(())
+    }
+}
+
+/// What the removal reconcile did, for the log and the tests.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MemberOfReconcile {
+    /// Memberships removed in the cloud that were taken out of this device.
+    removed_locally: usize,
+    /// Memberships removed on this device that were taken out of the cloud.
+    removed_in_cloud: usize,
+}
+
+impl PushSweepContext {
+    /// Converge the collection removals that happened while one side could not hear
+    /// the other (the device was offline, or the live delete failed).
+    ///
+    /// A cloud edge delete is a hard delete with no tombstone, so a device that missed
+    /// the live DELETE can only find out by comparing. The comparison needs a base:
+    /// the memberships recorded as synced (`record_edge_endpoints`, written by the pull
+    /// apply and the push, and by [`Self::record_synced_memberships`]). For each:
+    ///
+    /// - here and in the cloud: nothing to do;
+    /// - gone here, still in the cloud: removed on this device, so the cloud edge is
+    ///   deleted (the database may refuse: restricted collection, logged and kept);
+    /// - here, gone from the cloud: removed elsewhere, so the local edge is deleted,
+    ///   but only when both nodes are still visible in the cloud (an edge hidden by
+    ///   lost access is the access reconcile's business, not a removal);
+    /// - gone from both: forgotten.
+    ///
+    /// A membership not in the base (added here and not yet pushed, or not yet
+    /// pulled) is never touched. The default collection and a person's membership are
+    /// never removed by a reconcile.
+    async fn reconcile_member_of_removals(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<MemberOfReconcile> {
+        let mut done = MemberOfReconcile::default();
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(done);
+        }
+        // First the removals made here that the cloud has not heard of (the live delete
+        // could not be sent). They are owed, so a pull cannot undo them meanwhile.
+        let owed: Vec<(String, String)> = self
+            .sync_state
+            .lock()
+            .await
+            .pending_member_removals()
+            .to_vec();
+        let mut still_owed: HashSet<(String, String)> = HashSet::new();
+        let mut settled = false;
+        for (collection, member) in owed {
+            if cancel.is_cancelled() {
+                return Ok(done);
+            }
+            let sendable = self
+                .node_service
+                .get_node(&member)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+                .is_some_and(|n| n.node_type != "person")
+                && self
+                    .chat_gate
+                    .permits(Subject::Edge {
+                        from: &member,
+                        to: &collection,
+                    })
+                    .await;
+            if sendable {
+                match self
+                    .writer
+                    .delete_member_of(jwt, &member, &collection)
+                    .await
+                {
+                    Ok(WriteOutcome::Applied { .. }) => done.removed_in_cloud += 1,
+                    // Already gone, or refused by the database: nothing more to send.
+                    Ok(WriteOutcome::NotApplied) => {}
+                    Err(e) => {
+                        warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: owed delete errored — retried next connect");
+                        still_owed.insert((collection, member));
+                        continue;
+                    }
+                }
+            }
+            let mut st = self.sync_state.lock().await;
+            st.clear_pending_member_removal(&collection, &member);
+            st.forget_edge_endpoints(&nodespace_sync::push::postgrest::member_of_edge_id(
+                &collection,
+                &member,
+            ));
+            settled = true;
+        }
+        let base: Vec<(String, String)> = self
+            .sync_state
+            .lock()
+            .await
+            .edge_endpoints_snapshot()
+            .into_iter()
+            .filter(|(id, (collection, member))| {
+                *id == nodespace_sync::push::postgrest::member_of_edge_id(collection, member)
+                    && collection != nodespace_sync::push::DEFAULT_COLLECTION_ID
+            })
+            .map(|(_, (collection, member))| (member, collection))
+            .filter(|(member, collection)| {
+                !still_owed.contains(&(collection.clone(), member.clone()))
+            })
+            .collect();
+        if base.is_empty() {
+            if settled {
+                if let Err(e) = self.sync_state.lock().await.save() {
+                    warn!(error = %e, "membership removal reconcile: state save failed");
+                }
+            }
+            return Ok(done);
+        }
+        let collections = nodespace_core::services::CollectionService::new(
+            self.node_service.store(),
+            &self.node_service,
+        );
+        // (member, collection, still a member here)
+        let mut judged: Vec<(String, String, bool)> = Vec::new();
+        let mut forgotten = false;
+        for (member, collection) in base {
+            if cancel.is_cancelled() {
+                return Ok(done);
+            }
+            if !self
+                .chat_gate
+                .permits(Subject::Edge {
+                    from: &member,
+                    to: &collection,
+                })
+                .await
+            {
+                continue;
+            }
+            let node = self
+                .node_service
+                .get_node(&member)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?;
+            match node {
+                // The node is gone: its own delete took the edge.
+                None => {
+                    self.forget_member_of(&collection, &member).await;
+                    forgotten = true;
+                }
+                // A person's membership is the roster, changed only by the people flows.
+                Some(n) if n.node_type == "person" => {}
+                Some(_) => {
+                    let here = collections
+                        .get_node_collections(&member)
+                        .await
+                        .map_err(|e| anyhow!(e.to_string()))?
+                        .contains(&collection);
+                    judged.push((member, collection, here));
+                }
+            }
+        }
+        if !judged.is_empty() {
+            let pairs: Vec<(String, String)> = judged
+                .iter()
+                .map(|(m, c, _)| (m.clone(), c.clone()))
+                .collect();
+            let in_cloud = self.writer.member_of_edges_present(jwt, &pairs).await?;
+            for (member, collection, here) in judged {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let there = in_cloud.contains(&(member.clone(), collection.clone()));
+                match (here, there) {
+                    (true, true) => {}
+                    (false, false) => {
+                        self.forget_member_of(&collection, &member).await;
+                        forgotten = true;
+                    }
+                    // Removed on this device.
+                    (false, true) => match self
+                        .writer
+                        .delete_member_of(jwt, &member, &collection)
+                        .await
+                    {
+                        Ok(WriteOutcome::Applied { .. }) => {
+                            self.forget_member_of(&collection, &member).await;
+                            forgotten = true;
+                            done.removed_in_cloud += 1;
+                        }
+                        Ok(WriteOutcome::NotApplied) => {
+                            warn!(member = %member, collection = %collection, "membership removal reconcile: the database refused the removal — kept in the cloud")
+                        }
+                        Err(e) => {
+                            warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: delete errored — retried next connect")
+                        }
+                    },
+                    // Removed elsewhere.
+                    (true, false) => {
+                        let visible = self
+                            .writer
+                            .count_present(jwt, &[member.clone(), collection.clone()])
+                            .await;
+                        if !matches!(visible, Ok(2)) {
+                            debug!(member = %member, collection = %collection, "membership removal reconcile: an endpoint is not visible in the cloud — not treated as a removal");
+                            continue;
+                        }
+                        // Through the sync-tagged service, like the pull apply: the removal
+                        // is the cloud's, so the push must not send it back.
+                        match replicated_apply_service(&self.node_service)
+                            .delete_relationship(&member, "member_of", &collection)
+                            .await
+                        {
+                            Ok(()) => {
+                                self.forget_member_of(&collection, &member).await;
+                                forgotten = true;
+                                done.removed_locally += 1;
+                            }
+                            Err(e) => {
+                                warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: local removal errored — retried next connect")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if forgotten || settled {
+            if let Err(e) = self.sync_state.lock().await.save() {
+                warn!(error = %e, "membership removal reconcile: state save failed");
+            }
+        }
+        if done != MemberOfReconcile::default() {
+            info!(
+                removed_locally = done.removed_locally,
+                removed_in_cloud = done.removed_in_cloud,
+                "membership removal reconcile: complete"
+            );
+        }
+        Ok(done)
+    }
+
+    /// Record, for every membership of a content node that this device holds and the
+    /// cloud holds too, that it is synced: the base [`Self::reconcile_member_of_removals`]
+    /// judges a later removal against. Covers what a push by another path left
+    /// unrecorded (the connect-time sweeps, memberships from before the base existed).
+    async fn record_synced_memberships(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(());
+        }
+        let edges = self
+            .node_service
+            .store()
+            .member_of_edges(1, &["person"])
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?;
+        let known: HashSet<String> = self
+            .sync_state
+            .lock()
+            .await
+            .edge_endpoints_snapshot()
+            .into_keys()
+            .collect();
+        let mut unknown: Vec<(String, String)> = Vec::new();
+        for (member, collection) in edges {
+            if collection == nodespace_sync::push::DEFAULT_COLLECTION_ID
+                || !is_migratable_id(&member)
+                || !is_migratable_id(&collection)
+                || known.contains(&nodespace_sync::push::postgrest::member_of_edge_id(
+                    &collection,
+                    &member,
+                ))
+            {
+                continue;
+            }
+            if self
+                .chat_gate
+                .permits(Subject::Edge {
+                    from: &member,
+                    to: &collection,
+                })
+                .await
+            {
+                unknown.push((member, collection));
+            }
+        }
+        if unknown.is_empty() || cancel.is_cancelled() {
+            return Ok(());
+        }
+        let present = self.writer.member_of_edges_present(jwt, &unknown).await?;
+        let mut st = self.sync_state.lock().await;
+        for (member, collection) in &present {
+            st.record_edge_endpoints(
+                &nodespace_sync::push::postgrest::member_of_edge_id(collection, member),
+                collection,
+                member,
+            );
+        }
+        if !present.is_empty() {
+            if let Err(e) = st.save() {
+                warn!(error = %e, "membership base record: state save failed");
+            }
+        }
+        Ok(())
+    }
+
+    async fn forget_member_of(&self, collection: &str, member: &str) {
+        self.sync_state.lock().await.forget_edge_endpoints(
+            &nodespace_sync::push::postgrest::member_of_edge_id(collection, member),
+        );
     }
 }
 
@@ -7693,5 +8020,449 @@ mod tests {
             "the retry wrote the links after the first read failed"
         );
         assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    // ── Collection removals while a side was away (#737) ──────────────────────────
+
+    const COLL: &str = "00000000-0000-4000-8000-0000000000c1";
+    const MEMBER: &str = "00000000-0000-4000-8000-0000000000d1";
+
+    /// A collection and a note, the note filed in it locally; the membership is
+    /// recorded in the sync state as a synced cloud edge (`recorded`).
+    async fn filed_note(
+        ns: &Arc<NodeService>,
+        sync_state: &Arc<Mutex<SyncStateManager>>,
+        recorded: bool,
+        still_filed: bool,
+    ) {
+        use nodespace_core::Node;
+        ns.create_node(Node::new_with_id(
+            COLL.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            MEMBER.into(),
+            "text".into(),
+            "a note".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(MEMBER, "member_of", COLL, serde_json::json!({}))
+            .await
+            .unwrap();
+        if !still_filed {
+            ns.delete_relationship(MEMBER, "member_of", COLL)
+                .await
+                .unwrap();
+        }
+        if recorded {
+            sync_state.lock().await.record_edge_endpoints(
+                &nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER),
+                COLL,
+                MEMBER,
+            );
+        }
+    }
+
+    /// A cloud stand-in: `relationships` reads answer `cloud_has` (the membership or
+    /// nothing), `nodes` count reads answer `visible`, DELETEs answer `delete_rows`.
+    fn membership_cloud(
+        cloud_has: bool,
+        visible: u32,
+        delete_rows: &'static str,
+    ) -> Arc<CloudScript> {
+        Arc::new(
+            move |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                ("DELETE", _) => (200, delete_rows.to_string()),
+                ("GET", "/rest/v1/relationships") if cloud_has => (
+                    200,
+                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                ),
+                ("GET", "/rest/v1/nodes") => (200, format!(r#"[{{"count":{visible}}}]"#)),
+                _ => (200, "[]".to_string()),
+            },
+        )
+    }
+
+    fn deletes(seen: &[(String, String, String)]) -> Vec<String> {
+        seen.iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .map(|(_, p, _)| p.clone())
+            .collect()
+    }
+
+    async fn member_collections(ns: &Arc<NodeService>) -> Vec<String> {
+        nodespace_core::services::CollectionService::new(ns.store(), ns)
+            .get_node_collections(MEMBER)
+            .await
+            .unwrap()
+    }
+
+    /// Removed here while the cloud could not be told: the connect-time reconcile
+    /// deletes the cloud edge and forgets the base.
+    #[tokio::test]
+    async fn reconcile_sends_a_removal_made_here_while_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, false).await;
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done.removed_in_cloud, 1);
+        let d = deletes(&seen.lock().unwrap());
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(
+            d[0].contains(&format!("in_node=eq.{COLL}"))
+                && d[0].contains(&format!("out_node=eq.{MEMBER}"))
+        );
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(st.lock().await.edge_endpoints(&edge).is_none());
+    }
+
+    /// Removed elsewhere while this device was away (the cloud edge is gone, both
+    /// nodes still visible): the local membership is dropped, nothing is sent.
+    #[tokio::test]
+    async fn reconcile_applies_a_removal_made_elsewhere_while_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(false, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, true).await;
+        assert!(member_collections(&ns).await.contains(&COLL.to_string()));
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done.removed_locally, 1);
+        assert!(!member_collections(&ns).await.contains(&COLL.to_string()));
+        assert!(
+            deletes(&seen.lock().unwrap()).is_empty(),
+            "nothing is sent for it"
+        );
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(st.lock().await.edge_endpoints(&edge).is_none());
+    }
+
+    /// A cloud edge that reads as absent only because an endpoint is no longer visible
+    /// (lost access) is not a removal: the local membership stays.
+    #[tokio::test]
+    async fn reconcile_does_not_mistake_a_hidden_edge_for_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, _seen) = spawn_scripted_cloud(membership_cloud(false, 1, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, true).await;
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(member_collections(&ns).await.contains(&COLL.to_string()));
+    }
+
+    /// A membership that is not a recorded cloud edge (added here, not pushed yet) is
+    /// never removed, whatever the cloud says, and costs no request.
+    #[tokio::test]
+    async fn reconcile_leaves_a_membership_it_has_no_base_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(false, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, false, true).await;
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(member_collections(&ns).await.contains(&COLL.to_string()));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// The database refusing the removal (a restricted collection the person may not
+    /// change) leaves the cloud edge and the base alone, so it is not forgotten.
+    #[tokio::test]
+    async fn reconcile_keeps_the_base_when_the_database_refuses_the_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, _seen) = spawn_scripted_cloud(membership_cloud(true, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, false).await;
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(st.lock().await.edge_endpoints(&edge).is_some());
+    }
+
+    /// A failed presence read stops the reconcile: it must not read "no answer" as
+    /// "removed everywhere".
+    #[tokio::test]
+    async fn reconcile_does_nothing_when_the_cloud_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(Arc::new(|_, _| (503, "down".to_string()))).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, true).await;
+
+        let r = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await;
+
+        assert!(r.is_err());
+        assert!(member_collections(&ns).await.contains(&COLL.to_string()));
+        assert!(deletes(&seen.lock().unwrap()).is_empty());
+    }
+
+    /// The base is learned from the cloud: a local membership the cloud holds is
+    /// recorded, one it does not hold is not.
+    #[tokio::test]
+    async fn synced_memberships_are_recorded_only_when_the_cloud_holds_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+
+        let (base, _seen) = spawn_scripted_cloud(membership_cloud(false, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, false, true).await;
+        ctx.record_synced_memberships("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(st.lock().await.edge_endpoints(&edge).is_none());
+
+        let (base, _seen) = spawn_scripted_cloud(membership_cloud(true, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state2.json"));
+        ctx.record_synced_memberships("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(st.lock().await.edge_endpoints(&edge), Some((COLL, MEMBER)));
+    }
+    /// A membership gone from both sides is only forgotten: nothing is sent or removed.
+    #[tokio::test]
+    async fn reconcile_forgets_a_membership_gone_from_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(false, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, false).await;
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(deletes(&seen.lock().unwrap()).is_empty());
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(st.lock().await.edge_endpoints(&edge).is_none());
+    }
+
+    /// The default collection is never touched by a reconcile, whichever side lacks the
+    /// edge: a note with no collection is invisible to everyone else.
+    #[tokio::test]
+    async fn reconcile_never_touches_the_default_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, false, true).await;
+        ns.delete_relationship(MEMBER, "member_of", COLL)
+            .await
+            .unwrap();
+        let default = nodespace_sync::push::DEFAULT_COLLECTION_ID;
+        st.lock().await.record_edge_endpoints(
+            &nodespace_sync::push::postgrest::member_of_edge_id(default, MEMBER),
+            default,
+            MEMBER,
+        );
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(deletes(&seen.lock().unwrap()).is_empty(), "nothing deleted");
+    }
+
+    /// A person's membership is the roster: a reconcile never deletes it in the cloud,
+    /// even when the person has no local edge.
+    #[tokio::test]
+    async fn reconcile_never_removes_a_persons_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        // Core seeds a person node in every database.
+        let person = super::super::bind::first_local_person(&ns)
+            .await
+            .unwrap()
+            .expect("core seeds a person")
+            .id;
+        let cloud_row = format!(r#"[{{"in_node":"{COLL}","out_node":"{person}"}}]"#);
+        let (base, seen) = spawn_scripted_cloud(Arc::new(move |method, path| {
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("DELETE", _) => (200, r#"[{"id":"e"}]"#.to_string()),
+                ("GET", "/rest/v1/relationships") => (200, cloud_row.clone()),
+                ("GET", "/rest/v1/nodes") => (200, r#"[{"count":2}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            }
+        }))
+        .await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ns.create_node(nodespace_core::Node::new_with_id(
+            COLL.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        st.lock().await.record_edge_endpoints(
+            &nodespace_sync::push::postgrest::member_of_edge_id(COLL, &person),
+            COLL,
+            &person,
+        );
+
+        ctx.reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            deletes(&seen.lock().unwrap()).is_empty(),
+            "the roster is not edited by a reconcile"
+        );
+    }
+
+    /// The order on connect matters: a membership another device removed in the cloud is
+    /// dropped locally BEFORE the membership sweep, which re-sends every membership of a
+    /// note that is in two or more collections and would otherwise put the edge back.
+    #[tokio::test]
+    async fn the_connect_heal_does_not_resurrect_a_membership_removed_in_the_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(false, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, true, true).await;
+        // A second collection: the sweep only re-sends the memberships of notes in two or more.
+        let other = "00000000-0000-4000-8000-0000000000c2";
+        ns.create_node(nodespace_core::Node::new_with_id(
+            other.into(),
+            "collection".into(),
+            "Other".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_relationship(MEMBER, "member_of", other, serde_json::json!({}))
+            .await
+            .unwrap();
+        let events = ns.subscribe_to_events();
+
+        let (cancel, task) = spawn_sweep_loop(ctx, events);
+        let dropped = until_true_async(|| async {
+            !member_collections(&ns).await.contains(&COLL.to_string())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+        let _ = task.await;
+
+        assert!(dropped, "the removal made elsewhere was applied locally");
+        let resent = seen.lock().unwrap().iter().any(|(m, p, b)| {
+            m == "POST" && p.contains("/relationships") && b.contains(COLL) && b.contains(MEMBER)
+        });
+        assert!(!resent, "the membership removed in the cloud was sent back");
+    }
+
+    /// Every connect records the memberships the cloud holds, so a removal made while
+    /// offline can be told from a membership that was never synced.
+    #[tokio::test]
+    async fn the_connect_heal_records_the_memberships_the_cloud_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, _seen) = spawn_scripted_cloud(membership_cloud(true, 2, "[]")).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, false, true).await;
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        let events = ns.subscribe_to_events();
+
+        let (cancel, task) = spawn_sweep_loop(ctx, events);
+        let recorded =
+            until_true_async(|| async { st.lock().await.edge_endpoints(&edge).is_some() }).await;
+        cancel.cancel();
+        let _ = task.await;
+        assert!(recorded);
+    }
+
+    async fn until_true_async<F, Fut>(cond: F) -> bool
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        for _ in 0..100 {
+            if cond().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        cond().await
+    }
+    /// A removal made here that could not be sent (offline) is flushed on connect: the
+    /// cloud edge is deleted, and nothing is owed afterwards.
+    #[tokio::test]
+    async fn reconcile_flushes_a_removal_that_was_owed_to_the_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, false, false).await;
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done.removed_in_cloud, 1);
+        let d = deletes(&seen.lock().unwrap());
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+    }
+
+    /// An owed removal the cloud cannot take yet stays owed for the next connect.
+    #[tokio::test]
+    async fn reconcile_keeps_an_owed_removal_when_it_cannot_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, _seen) = spawn_scripted_cloud(Arc::new(|_, _| (503, "down".to_string()))).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, false, false).await;
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(st.lock().await.has_pending_member_removal(COLL, MEMBER));
     }
 }
