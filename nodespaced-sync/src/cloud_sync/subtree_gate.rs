@@ -371,7 +371,7 @@ impl SubtreeAccessGate for SyncSubtreeAccessGate {
         let code = field("code");
         // `42501` alone is too coarse to refuse on: Postgres raises insufficient_privilege
         // whenever the role lacks EXECUTE/USAGE, which says nothing about this subtree. Refuse
-        // only on the RPC's own raise, identified by its message; a generic privilege error is a
+        // only on the RPC's own raise, identified by the access-refusal marker in its hint; a generic privilege error is a
         // failure to get an answer, which allows (the tenant's RLS still enforces on push).
         //
         // Checked before the refusal so the two cannot be confused: an unbound caller is not a
