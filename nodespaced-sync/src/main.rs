@@ -1123,7 +1123,9 @@ async fn run(
             state_root,
         },
         cancel.clone(),
-    );
+    )
+    // The status and conflict streams end with the rest at a stop, or they hold the drain.
+    .with_serving_ended(shared.context.serving_ended.clone());
     let status_tx_for_auto = cloud_sync.status_tx_handle();
 
     // ADR-041: teach core's cascade delete to refuse a subtree the actor cannot read
@@ -1226,7 +1228,15 @@ async fn run(
     }
 
     // --- gRPC bind: TCP (dev/test) or UDS (production, ADR-033) ------
-    let shutdown = shutdown_signal(stop, cancel.clone(), shared.context.serving_ended.clone());
+    let drain_watchdog = DrainWatchdogSlot::default();
+    let shutdown = shutdown_signal(
+        stop,
+        cancel.clone(),
+        shared.context.serving_ended.clone(),
+        SHUTDOWN_WATCHDOG_TIMEOUT,
+        force_exit_on_serve_drain_timeout,
+        drain_watchdog.clone(),
+    );
     // All base (community) services come from `build_base_router`; the Sync
     // daemon only chains its own CloudSyncService on top. `BaseServices` is the
     // contract — a new community service added to it breaks this build until wired,
@@ -1271,10 +1281,9 @@ async fn run(
             .parse()
             .with_context(|| format!("invalid --grpc-addr {addr:?}"))?;
         info!(%sock, "gRPC: serving base community services + CloudSyncService on TCP (dev/test)");
-        router
-            .serve_with_shutdown(sock, shutdown)
-            .await
-            .context("tonic server (tcp)")?;
+        let served = router.serve_with_shutdown(sock, shutdown).await;
+        defuse_serve_drain_watchdog(&drain_watchdog);
+        served.context("tonic server (tcp)")?;
     } else {
         // Bind owner-only. The socket's directory was restricted to 0o700 above,
         // so nobody else can reach the socket at any point; the helper enforces
@@ -1286,10 +1295,11 @@ async fn run(
             socket = %socket_path.display(),
             "gRPC: serving base community services + CloudSyncService on UDS"
         );
-        router
+        let served = router
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
-            .await
-            .context("tonic server")?;
+            .await;
+        defuse_serve_drain_watchdog(&drain_watchdog);
+        served.context("tonic server")?;
     }
 
     // Drain every open database's compute (drops each EmbeddingProcessor task),
@@ -1327,20 +1337,53 @@ async fn release_shared_gpu(
     info!("GPU context released");
 }
 
+/// Where the serve-drain watchdog's defuse flag waits once [`shutdown_signal`] has armed it.
+type DrainWatchdogSlot = Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>>;
+
 /// The server's shutdown future: resolves once `stop` is cancelled, after stopping
 /// the sync tasks (`cancel`) and ending every open stream (`serving_ended`). Tonic's
 /// drain waits for open streams, so a subscriber that stays connected (a window's
-/// WatchNodes stream, a `nodespace wait`) would otherwise hold the drain until the
-/// watchdog forces the exit and skips `shutdown_all` and the GPU release. Core's
-/// daemon cancels the same token at the same point.
+/// WatchNodes stream, a `nodespace wait`, this daemon's own status and conflict
+/// streams) would otherwise hold the drain. Core's daemon cancels the same token at
+/// the same point.
+///
+/// It also arms a watchdog that runs `on_timeout` if the drain has not finished after
+/// `timeout`, so a stuck drain is bounded on every path (the tray's own watchdog only
+/// covers a tray run; a headless run has none). The flag that defuses it waits in
+/// `slot` for [`defuse_serve_drain_watchdog`], which the caller runs once the server
+/// has returned.
 async fn shutdown_signal(
     stop: CancellationToken,
     cancel: CancellationToken,
     serving_ended: CancellationToken,
+    timeout: Duration,
+    on_timeout: impl FnOnce() + Send + 'static,
+    slot: DrainWatchdogSlot,
 ) {
     stop.cancelled().await;
     cancel.cancel();
     serving_ended.cancel();
+    let defused = arm_shutdown_watchdog(timeout, on_timeout);
+    if let Ok(mut held) = slot.lock() {
+        *held = Some(defused);
+    }
+}
+
+/// Defuses the watchdog [`shutdown_signal`] armed, once the server has returned.
+fn defuse_serve_drain_watchdog(slot: &DrainWatchdogSlot) {
+    if let Some(defused) = slot.lock().ok().and_then(|mut held| held.take()) {
+        defused.store(true, Ordering::SeqCst);
+    }
+}
+
+/// `on_timeout` of the serve-drain watchdog: a deliberate stop that cannot drain ends
+/// the process with status 0, so launchd does not respawn what the person just quit.
+fn force_exit_on_serve_drain_timeout() {
+    error!(
+        timeout_secs = SHUTDOWN_WATCHDOG_TIMEOUT.as_secs(),
+        "the gRPC server did not finish draining in time after the stop; forcing exit"
+    );
+    std::process::exit(0);
 }
 
 /// Starts listening for a deliberate stop (SIGTERM, SIGINT, or the tray's Quit) and
@@ -2036,10 +2079,14 @@ mod tests {
         let stop = CancellationToken::new();
         let cancel = CancellationToken::new();
         let serving_ended = CancellationToken::new();
+        let slot = DrainWatchdogSlot::default();
         let shutdown = tokio::spawn(shutdown_signal(
             stop.clone(),
             cancel.clone(),
             serving_ended.clone(),
+            Duration::from_secs(3600),
+            || {},
+            slot.clone(),
         ));
         tokio::task::yield_now().await;
         assert!(!cancel.is_cancelled() && !serving_ended.is_cancelled());
@@ -2050,6 +2097,43 @@ mod tests {
 
         assert!(cancel.is_cancelled(), "the sync tasks are stopped");
         assert!(serving_ended.is_cancelled(), "the open streams are ended");
+        defuse_serve_drain_watchdog(&slot);
+    }
+
+    // A drain that never finishes is bounded: the watchdog armed at the stop fires, and
+    // a drain that does finish defuses it. A stop that never arrives arms nothing.
+    #[tokio::test]
+    async fn the_serve_drain_watchdog_fires_on_a_stuck_drain_and_not_on_a_finished_one() {
+        for (finishes, expect_fired) in [(false, true), (true, false)] {
+            let stop = CancellationToken::new();
+            let fired = Arc::new(AtomicBool::new(false));
+            let slot = DrainWatchdogSlot::default();
+            let flag = fired.clone();
+            let shutdown = tokio::spawn(shutdown_signal(
+                stop.clone(),
+                CancellationToken::new(),
+                CancellationToken::new(),
+                Duration::from_millis(1000),
+                move || flag.store(true, Ordering::SeqCst),
+                slot.clone(),
+            ));
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert!(
+                !fired.load(Ordering::SeqCst),
+                "nothing is armed before the stop"
+            );
+            stop.cancel();
+            shutdown.await.unwrap();
+            if finishes {
+                defuse_serve_drain_watchdog(&slot);
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(
+                fired.load(Ordering::SeqCst),
+                expect_fired,
+                "finishes={finishes}"
+            );
+        }
     }
 
     // The owner-only socket directory is what makes the window between `bind` and

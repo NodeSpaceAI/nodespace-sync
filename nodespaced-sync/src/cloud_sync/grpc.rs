@@ -467,6 +467,12 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 ev
             })
             .map(Ok);
+        // Ends when the daemon stops serving: the sender lives in this service, which
+        // tonic holds until the drain finishes, so it would otherwise hold the drain.
+        let stream = futures::stream::StreamExt::take_until(
+            stream,
+            self.serving_ended.clone().cancelled_owned(),
+        );
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -486,6 +492,11 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             .filter_map(Result::ok)
             .map(|n| conflict_notice_to_pb(&n))
             .map(Ok);
+        // Ends when the daemon stops serving (see `watch_sync_status`).
+        let stream = futures::stream::StreamExt::take_until(
+            stream,
+            self.serving_ended.clone().cancelled_owned(),
+        );
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -8037,6 +8048,55 @@ mod tests {
             .await
             .expect_err("roster refusal surfaces");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    /// A deliberate stop ends both of this service's own streams: their senders live in
+    /// the service, which tonic holds until the drain finishes, so a stream that ignored
+    /// the stop would hold Quit open until the watchdog forced the exit. A stream opened
+    /// after the stop ends at once.
+    #[tokio::test]
+    async fn the_status_and_conflict_streams_end_when_the_daemon_stops_serving() {
+        use tokio_stream::StreamExt;
+
+        let serving_ended = tokio_util::sync::CancellationToken::new();
+        let (svc, _dir) = make_test_svc().await;
+        let svc = svc.with_serving_ended(serving_ended.clone());
+        let mut status = svc
+            .watch_sync_status(Request::new(WatchSyncStatusRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut conflicts = svc
+            .watch_conflicts(Request::new(WatchConflictsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        // The status stream replays the current value, then both idle open.
+        assert!(status.next().await.is_some());
+        let idle = std::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(idle, status.next()).await.is_err());
+        assert!(tokio::time::timeout(idle, conflicts.next()).await.is_err());
+
+        serving_ended.cancel();
+        let five = std::time::Duration::from_secs(5);
+        assert!(tokio::time::timeout(five, status.next())
+            .await
+            .expect("the status stream ends")
+            .is_none());
+        assert!(tokio::time::timeout(five, conflicts.next())
+            .await
+            .expect("the conflict stream ends")
+            .is_none());
+
+        let mut late = svc
+            .watch_conflicts(Request::new(WatchConflictsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(tokio::time::timeout(five, late.next())
+            .await
+            .expect("a stream opened after the stop ends")
+            .is_none());
     }
 
     /// The conflict notification reaches an app subscribed through the gRPC stream:
