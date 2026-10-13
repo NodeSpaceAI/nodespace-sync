@@ -77,8 +77,10 @@ export class Daemon {
   constructor(public name: string, public syncRepo: string, public bin: string) {
     this.home = `${E2E}/h-${name}`; this.sock = `${E2E}/s-${name}.sock`; this.urlFile = `${E2E}/open-${name}.url`; this.log = `${E2E}/log/daemon-${name}.log`;
   }
-  async start() {
-    rmSync(this.home, { recursive: true, force: true }); mkdirSync(this.home, { recursive: true }); mkdirSync(`${E2E}/shim`, { recursive: true });
+  // `keepHome`: a restart of the same device (database, sync state and journal stay; the session does not, there is no keychain in the rig).
+  async start(keepHome = false) {
+    if (!keepHome) rmSync(this.home, { recursive: true, force: true });
+    mkdirSync(this.home, { recursive: true }); mkdirSync(`${E2E}/shim`, { recursive: true });
     writeFileSync(`${E2E}/shim/open`, `#!/bin/sh\n# e2e rig: never open a real browser; record the URL for the scripted "browser"\necho "$1" > "$E2E_OPEN_OUT"\n`, { mode: 0o755 });
     rmSync(this.sock, { force: true }); rmSync(this.urlFile, { force: true });
     this.proc = Bun.spawn([this.bin], {
@@ -93,7 +95,7 @@ export class Daemon {
     this.stopWatch.push(this.client.watch("WatchSyncStatus", (e) => this.statuses.push({ ...e, at: Date.now() })));
     if (this.client.sync.WatchConflicts) this.stopWatch.push(this.client.watch("WatchConflicts", (e) => this.conflicts.push(e))); // absent before the conflict-journal PR
   }
-  async stop() { if (!this.proc) return; this.stopWatch.forEach((f) => f()); this.proc?.kill(); await this.proc?.exited; }
+  async stop() { if (!this.proc) return; this.stopWatch.forEach((f) => f()); this.stopWatch = []; this.proc?.kill(); await this.proc?.exited; this.proc = null; this.statuses = []; this.mark = 0; }
   lastState() { return this.statuses.at(-1)?.state; }
   async state(...wanted: string[]) { return until(`${this.name} state ${wanted.join("|")} (last: ${this.lastState()} ${this.statuses.at(-1)?.detail ?? ""})`, async () => this.statuses.find((s, i) => i >= this.mark && wanted.includes(s.state)), 60000); }
   mark = 0; markNow() { this.mark = this.statuses.length; }

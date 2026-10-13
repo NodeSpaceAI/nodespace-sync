@@ -408,7 +408,7 @@ async fn push_one_child_edge(
     // edge at all, and which of the child's OTHER cloud edges (if any) this
     // device has evidence to retire regardless — see `plan_edge_write`.
     let plan = if retire_stale_parents {
-        plan_edge_write(ns, writer, jwt, parent_id, child_id).await
+        plan_edge_write(ns, writer, jwt, parent_id, child_id, (position + 1) as f64).await
     } else {
         EdgeWritePlan::Write
     };
@@ -416,6 +416,7 @@ async fn push_one_child_edge(
         EdgeWritePlan::Write => (true, Vec::new()),
         EdgeWritePlan::WriteAndRetire(stale) => (true, stale),
         EdgeWritePlan::RetireOnly(stale) => (false, stale),
+        EdgeWritePlan::InPlace => (false, Vec::new()),
     };
 
     let mut pushed = 0;
@@ -526,6 +527,10 @@ enum EdgeWritePlan {
     /// undecidable edge is no reason to also leave a genuinely-stale, unrelated
     /// edge in place. May be empty when every stale edge found was undecidable.
     RetireOnly(Vec<ParentEdge>),
+    /// The cloud already holds exactly this edge (same parent, same sibling order) and
+    /// no other parent edge for the child: writing it again would change nothing but the
+    /// row's sequence number, which every peer then receives and applies again.
+    InPlace,
 }
 
 /// The edge-delete backstop's decision step for one child of `parent_id`. See
@@ -541,6 +546,7 @@ async fn plan_edge_write(
     jwt: &str,
     parent_id: &str,
     child_id: &str,
+    order: f64,
 ) -> EdgeWritePlan {
     let cloud_edges = match writer.parent_edges(jwt, child_id).await {
         Ok(edges) => edges,
@@ -551,12 +557,19 @@ async fn plan_edge_write(
     };
     // The overwhelming common case: the cloud already agrees (or has no edge yet
     // besides the one about to be written). No local read, no further requests.
+    let in_place = cloud_edges
+        .iter()
+        .any(|e| e.in_node == parent_id && e.order.is_some_and(|o| (o - order).abs() < 1e-9));
     let stale: Vec<_> = cloud_edges
         .into_iter()
         .filter(|e| e.in_node != parent_id)
         .collect();
     if stale.is_empty() {
-        return EdgeWritePlan::Write;
+        return if in_place {
+            EdgeWritePlan::InPlace
+        } else {
+            EdgeWritePlan::Write
+        };
     }
     let local_edge_modified_at = match ns.get_parent_edge_modified_at(child_id).await {
         Ok(v) => v,
