@@ -117,6 +117,9 @@
   }
 </script>
 
+<!-- Escape leaves the open confirmation the way Cancel does; nothing is uploaded. -->
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && !e.defaultPrevented && state.kind === 'confirming') state = cancelTurnOn(state); }} />
+
 {#if state.kind !== 'hidden'}
   <Card class="mb-4 gap-0 rounded-lg py-0" data-testid="chat-sync" data-state={state.kind} data-value={state.info.value}>
     <CardHeader class="p-5 pb-2">

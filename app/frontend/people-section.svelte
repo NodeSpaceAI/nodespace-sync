@@ -245,6 +245,9 @@
   }
 </script>
 
+<!-- Escape leaves the open confirmation the way Cancel does; nothing is sent. -->
+<svelte:window onkeydown={(e) => { if (e.key === 'Escape' && !e.defaultPrevented && confirming) confirming = null; }} />
+
 {#if view.kind === 'ready' || view.kind === 'failed'}
   <section class="mt-6 mb-6" data-testid="people-section" data-viewer={view.viewer}>
     <h3 class="text-foreground m-0 mb-1 text-[0.9375rem] font-semibold">People</h3>
