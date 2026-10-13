@@ -15,7 +15,7 @@
   {
     "workaround": "app/src/daemon_copies.rs:RELIES ON core's up-to-date checks",
     "mirrors": "packages/desktop-app/app-lib/src/daemon_setup.rs",
-    "lines": [1330, 1364],
+    "lines": [1357, 1391],
     "sha256": "5963a2f5dbb9c8f11f6b9cea610b777eea2fe1b0dfc83c8df8f631eb000fe611",
     "note": "extract_sidecar_if_changed treats ~/.nodespace/bin's copy as current when it has the bundled size and a verifying signature; its own ad-hoc re-sign never has the size of a Developer ID signed bundle, so the app puts plain copies there first. If core changes the comparison, check that a plain copy still passes (or drop the module when core compares something re-signing keeps)."
   },
