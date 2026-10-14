@@ -48,7 +48,7 @@ use super::apply::{
     record_superseded_edit, set_process_journal, set_process_sync_state, superseded_local_edit,
     DaemonApply, EdgeCache,
 };
-use super::bulk_catch_up::{take_burst, CountingApply, BURST_CHECK_EVERY};
+use super::bulk_catch_up::{BurstWatch, CountingApply, BURST_CHECK_EVERY};
 use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
 use super::identity::jwt_email;
@@ -892,8 +892,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // folder: thousands of nodes and as many parent links) late, in pieces or not at
         // all, and the live cursor has moved past what it missed, so a device that stayed
         // online would show the documents as empty pages until its next reconnect. After a
-        // burst of live changes the same catch-up cycle a reconnect runs replays the nodes
-        // and every parent link past the cursors (idempotent: what already landed is a no-op).
+        // burst of live changes has eased, the same catch-up cycle a reconnect runs replays the
+        // parent links (and the nodes past the cursor) the live pull did not deliver (idempotent).
         let bulk_catch_up_task = {
             let config = config.clone();
             let sync_service_local = sync_service_local.clone();
@@ -903,6 +903,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let mut sweep_done_rx = sweep_done_rx.clone();
             let catch_up_lock = catch_up_lock.clone();
             let task_token_rx = token_rx.clone();
+            let rls_rejection = rls_rejection.clone();
             tokio::spawn(async move {
                 // The startup cycle runs the same replay against the same state: wait it out.
                 loop {
@@ -918,22 +919,23 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         }
                     }
                 }
+                let mut watch = BurstWatch::default();
                 loop {
                     tokio::select! {
                         _ = task_cancel.cancelled() => return,
                         _ = tokio::time::sleep(BURST_CHECK_EVERY) => {}
                     }
-                    if !take_burst(&live_applied) {
+                    if !watch.look(live_applied.swap(0, std::sync::atomic::Ordering::Relaxed)) {
                         continue;
                     }
-                    let jwt = task_token_rx.borrow().clone();
                     info!(
                         "bulk change catch-up: replaying what the live pull may not have delivered"
                     );
                     let cycle = catch_up_lock.lock().await;
-                    // A cycle that does not complete holds the cursor, and the gap catch-up
-                    // task above retries it; nothing more to do here.
-                    let _ = run_catch_up_cycle(
+                    // The token is read once the lock is held: a cycle ahead of this one
+                    // may have run for a while.
+                    let jwt = task_token_rx.borrow().clone();
+                    let completed = run_catch_up_cycle(
                         &config,
                         &jwt,
                         &sync_service_local,
@@ -942,6 +944,12 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     )
                     .await;
                     drop(cycle);
+                    if !completed {
+                        // Owed again at the next look; and the workspace being stopped is
+                        // reported the way the other catch-up tasks report it.
+                        watch.retry();
+                        rls_rejection.notify_one();
+                    }
                 }
             })
         };
