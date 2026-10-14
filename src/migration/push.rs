@@ -412,8 +412,22 @@ async fn push_one_child_edge(
     } else {
         EdgeWritePlan::Write
     };
+    // A write over a stale parent edge is a move made on this device: say when, so the
+    // cloud's arrival time (long after the move for a device that was offline) is not
+    // what another device's move is compared against.
+    let moved_at = if matches!(
+        plan,
+        EdgeWritePlan::WriteAndRetire(_) | EdgeWritePlan::WriteNew
+    ) {
+        ns.get_parent_edge_modified_at(child_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let (should_write, stale_edges) = match plan {
-        EdgeWritePlan::Write => (true, Vec::new()),
+        EdgeWritePlan::Write | EdgeWritePlan::WriteNew => (true, Vec::new()),
         EdgeWritePlan::WriteAndRetire(stale) => (true, stale),
         EdgeWritePlan::RetireOnly(stale) => (false, stale),
         EdgeWritePlan::InPlace => (false, Vec::new()),
@@ -435,7 +449,10 @@ async fn push_one_child_edge(
             "in_node": parent_id,
             "out_node": child_id,
             "relationship_type": "has_child",
-            "properties": { "order": (position + 1) as f64 },
+            "properties": match moved_at {
+                Some(at) => json!({ "order": (position + 1) as f64, "moved_at": at.to_rfc3339() }),
+                None => json!({ "order": (position + 1) as f64 }),
+            },
         });
         match writer.insert_relationship(jwt, &edge).await? {
             WriteOutcome::Applied { .. } => pushed += 1,
@@ -473,12 +490,20 @@ async fn push_one_child_edge(
             )
             .await
         {
-            Ok(WriteOutcome::Applied { .. }) => info!(
-                parent = %parent_id,
-                child = %child_id,
-                stale_parent = %stale_edge.in_node,
-                "push sweep: retired a stale has_child edge left by an untracked offline move"
-            ),
+            Ok(WriteOutcome::Applied { .. }) => {
+                info!(
+                    parent = %parent_id,
+                    child = %child_id,
+                    stale_parent = %stale_edge.in_node,
+                    "push sweep: retired a stale has_child edge left by an untracked offline move"
+                );
+                crate::push::supabase::forget_held_parent_edge(
+                    writer,
+                    &stale_edge.in_node,
+                    child_id,
+                )
+                .await;
+            }
             // The guard caught a race (the row's sync_seq moved — most
             // likely a peer re-affirming or itself retiring it — or the
             // row is already gone) since `plan_edge_write`'s snapshot —
@@ -508,6 +533,9 @@ enum EdgeWritePlan {
     /// No divergence found (or the backstop is disabled) — write this device's
     /// own edge, nothing to retire.
     Write,
+    /// The cloud holds no parent edge for the child at all: this device's is the first.
+    /// Written like [`Self::Write`], and stamped with when it was made.
+    WriteNew,
     /// Every stale cloud edge found has evidence (per [`local_parent_edge_wins`])
     /// that this device's local move supersedes it. Write this device's own
     /// edge AND retire all of them — carried whole (not just `in_node`) so the
@@ -560,6 +588,7 @@ async fn plan_edge_write(
     let in_place = cloud_edges
         .iter()
         .any(|e| e.in_node == parent_id && e.order.is_some_and(|o| (o - order).abs() < 1e-9));
+    let has_same_parent_edge = cloud_edges.iter().any(|e| e.in_node == parent_id);
     let stale: Vec<_> = cloud_edges
         .into_iter()
         .filter(|e| e.in_node != parent_id)
@@ -567,9 +596,33 @@ async fn plan_edge_write(
     if stale.is_empty() {
         return if in_place {
             EdgeWritePlan::InPlace
-        } else {
+        } else if has_same_parent_edge {
+            // The cloud's edge for this parent only differs in its order: a reorder, which
+            // must not be stamped as a move.
             EdgeWritePlan::Write
+        } else {
+            EdgeWritePlan::WriteNew
         };
+    }
+    // This device's parent edge is one it got from the cloud: the cloud has another
+    // parent edge for the child, so ANOTHER device moved it and this one did not. Its
+    // edge time (also bumped by a reorder or by applying the edge) is no evidence of a
+    // move made here, and the other device's edge stands.
+    let local_edge_is_the_clouds = match writer.known_edges() {
+        Some(state) => !crate::push::supabase::local_parent_edge_is_local_only(
+            &*state.lock().await,
+            &crate::push::supabase::LocalParent::Under(parent_id.to_string()),
+            child_id,
+        ),
+        None => false,
+    };
+    if local_edge_is_the_clouds {
+        debug!(
+            parent = %parent_id,
+            child = %child_id,
+            "push sweep: the local parent edge is the cloud's own and the cloud now holds another — a peer moved the child, leaving it alone"
+        );
+        return EdgeWritePlan::RetireOnly(Vec::new());
     }
     let local_edge_modified_at = match ns.get_parent_edge_modified_at(child_id).await {
         Ok(v) => v,
@@ -597,7 +650,7 @@ async fn plan_edge_write(
         // ALSO marks the whole decision undecidable (see `EdgeWritePlan::RetireOnly`)
         // — but a declined edge does NOT stop some OTHER, unambiguously-stale
         // edge found in the same batch from being retired.
-        if local_parent_edge_wins(local_edge_modified_at, edge.created_at) {
+        if local_parent_edge_wins(local_edge_modified_at, edge.at()) {
             retire.push(edge);
         } else {
             undecidable = true;
@@ -945,6 +998,155 @@ mod tests {
         // Guards the assertion above against passing vacuously (e.g. a
         // sequential regression): the limit must actually have been reached.
         assert_eq!(peak, LIMIT, "expected the shared limit to be saturated");
+    }
+
+    // ── Move time on the edges the pass writes ────────────────────────────────────
+
+    /// The edge pass writes a child's parent edge against a cloud that answers the
+    /// parent-edge probe with `cloud_edges` (a JSON array), and returns the body of the
+    /// edge it wrote.
+    async fn edge_written_against(cloud_edges: String, parent_of_child: bool) -> String {
+        use crate::push::postgrest::PostgrestConfig;
+        use crate::push::test_server;
+        use nodespace_core::{InsertPosition, SqliteStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        let parent = ns
+            .create_node(Node::new("text".into(), "parent".into(), json!({})))
+            .await
+            .unwrap();
+        let child = ns
+            .create_node(Node::new("text".into(), "child".into(), json!({})))
+            .await
+            .unwrap();
+        ns.create_parent_edge(&child, &parent, InsertPosition::End)
+            .await
+            .unwrap();
+        let edges = if parent_of_child {
+            cloud_edges.replace("PARENT", &parent)
+        } else {
+            cloud_edges
+        };
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if path.starts_with("/rest/v1/relationships?") {
+                (200, edges.clone())
+            } else if path.starts_with("/rest/v1/relationships") {
+                (201, String::new())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        );
+
+        let pushed = push_children_edges(&ns, &writer, "jwt", &parent, true)
+            .await
+            .unwrap();
+
+        assert_eq!(pushed, 1);
+        let sent = requests.lock().unwrap();
+        sent.iter()
+            .find(|r| r.head.starts_with("POST /rest/v1/relationships"))
+            .map(|r| r.body.clone())
+            .expect("the parent edge is written")
+    }
+
+    /// The first parent edge of a child says when it was made (the cloud's receipt time
+    /// is only when this device got to push it); a reorder of an edge the cloud already
+    /// holds does not, or it would make an old move look new.
+    #[tokio::test]
+    async fn only_a_new_parent_edge_is_stamped_with_the_time_it_was_made() {
+        let fresh = edge_written_against("[]".to_string(), false).await;
+        assert!(fresh.contains("\"moved_at\""), "{fresh}");
+
+        let reorder = edge_written_against(
+            r#"[{"in_node":"PARENT","created_at":"2026-01-01T00:00:00Z","sync_seq":3,"properties":{"order":99}}]"#
+                .to_string(),
+            true,
+        )
+        .await;
+        assert!(!reorder.contains("moved_at"), "{reorder}");
+    }
+
+    /// The edge pass retires a stale parent edge left by a move made here: the device
+    /// stops treating that edge as one it holds from the cloud.
+    #[tokio::test]
+    async fn retiring_a_stale_parent_edge_makes_the_device_forget_it_holds_it() {
+        use crate::push::postgrest::PostgrestConfig;
+        use crate::push::supabase::edge_id;
+        use crate::push::test_server;
+        use crate::state::SyncStateManager;
+        use nodespace_core::{InsertPosition, SqliteStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        let parent = ns
+            .create_node(Node::new("text".into(), "parent".into(), json!({})))
+            .await
+            .unwrap();
+        let child = ns
+            .create_node(Node::new("text".into(), "child".into(), json!({})))
+            .await
+            .unwrap();
+        ns.create_parent_edge(&child, &parent, InsertPosition::End)
+            .await
+            .unwrap();
+        // The cloud still holds an older edge for the child under another parent.
+        let stale =
+            r#"[{"in_node":"old-parent","created_at":"2020-01-01T00:00:00Z","sync_seq":5}]"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if path.starts_with("/rest/v1/relationships?") && !path.contains("sync_seq=eq.") {
+                (200, stale.to_string())
+            } else if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else {
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let state = Arc::new(tokio::sync::Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let stale_edge = edge_id("old-parent", &child, "has_child");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&stale_edge, "old-parent", &child);
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        )
+        .with_known_edges(state.clone());
+
+        push_children_edges(&ns, &writer, "jwt", &parent, true)
+            .await
+            .unwrap();
+
+        assert!(state.lock().await.edge_endpoints(&stale_edge).is_none());
     }
 
     // ── AI chats in the has_child edge pass (ADR-085 §3) ──────────────────────────

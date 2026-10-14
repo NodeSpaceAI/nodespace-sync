@@ -238,6 +238,120 @@ await step("10b", "M edits O's node in the open default collection (a member edi
   return `cloud v${(await cloudNode(oNode)).version}; O sees M's edit`;
 });
 
+// A move (reparent) and a text edit touch different fields of one note, so made on two devices while both are cut off they
+// must both survive, whichever came last. The cloud parent is the note's has_child edge.
+const cloudParent = async (id: string) => (await q(`select p.content c from ${SCHEMA}.relationships r join ${SCHEMA}.nodes p on p.id = r.in_node where r.out_node = $1 and r.relationship_type = 'has_child'`, [id])).map((r: any) => r.c as string).sort().join("+") || "(none)";
+const localParent = async (d: Daemon, id: string, parents: { id: string; c: string }[]) => {
+  for (const p of parents) if (((await d.client.call("node", "GetChildren", { nodeId: p.id }).catch(() => ({ nodes: [] }))).nodes ?? []).some((x: any) => x.id === id)) return p.c;
+  return "(none)";
+};
+const moveTo = async (d: Daemon, id: string, parent: string) =>
+  d.client.call("node", "MoveNode", { nodeId: id, version: (await d.client.call("node", "GetNode", { nodeId: id })).nodeData.version, newParentId: parent });
+// One round of the reparent-vs-edit check, for one order of reconnecting: both devices at once, O (the mover) first, or M (the
+// editor) first. n1 is edited earlier than it is moved, n2 moved earlier than it is edited.
+async function reparentVsEdit(round: string, reconnect: "both" | "o first" | "m first", edits = 1) {
+  const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
+  const A = `${round} parent A`, B = `${round} parent B`;
+  const pA = await mk(A), pB = await mk(B);
+  const n1 = await mk(`${round} n1 (base)`, pA), n2 = await mk(`${round} n2 (base)`, pA);
+  const parents = [{ id: pA, c: A }, { id: pB, c: B }];
+  for (const id of [pA, pB, n1, n2]) await until("node on M", async () => (await content(dM, id)) !== undefined, 120000, 1000);
+  await until("cloud holds the tree", async () => (await cloudParent(n1)) === A && (await cloudParent(n2)) === A, 60000, 500);
+  await until("M holds the tree", async () => (await localParent(dM, n1, parents)) === A && (await localParent(dM, n2, parents)) === A, 60000, 500);
+  const jo = journalRecords(dO).length, jm = journalRecords(dM).length;
+  const text1 = `${round} n1 edited by M (earlier)`, text2 = `${round} n2 edited by M (later)`;
+  await partition("o", true); await partition("m", true); await sleep(1500);
+  // The editor's text moves the cloud's row up by `edits` versions, past the single bump a move leaves on the mover's row.
+  const edit = async (id: string, text: string) => { for (let i = 1; i < edits; i++) { await dM.client.call("node", "UpdateNode", { nodeId: id, content: `${text} (draft ${i})` }); await sleep(400); } await dM.client.call("node", "UpdateNode", { nodeId: id, content: text }); };
+  await edit(n1, text1); await sleep(1500);
+  await moveTo(dO, n1, pB);                                         // n1: edit earlier, move later
+  await moveTo(dO, n2, pB); await sleep(1500);                      // n2: move earlier, edit later
+  await edit(n2, text2);
+  const back = async (d: "o" | "m") => {
+    await partition(d, false); await sleep(1500);
+    await (d === "o" ? dO : dM).client.call("node", "CreateNode", { nodeType: "text", content: `${round} kick ${d}` });
+  };
+  if (reconnect === "both") { await partition("o", false); await partition("m", false); await sleep(1500); for (const d of [dO, dM]) await d.client.call("node", "CreateNode", { nodeType: "text", content: `${round} kick ${d.name}` }); }
+  else if (reconnect === "o first") {
+    await back("o");
+    await until("O's moves in the cloud", async () => (await cloudParent(n1)) === B && (await cloudParent(n2)) === B, 90000, 1000);
+    await back("m");
+  } else {
+    await back("m");
+    await until("M's edits in the cloud", async () => (await cloudNode(n1))?.content === text1 && (await cloudNode(n2))?.content === text2, 90000, 1000);
+    await back("o");
+  }
+  const want = [[n1, text1], [n2, text2]] as const;
+  const state = async () => {
+    const out: string[] = [];
+    for (const [id, text] of want) {
+      out.push(`${id.slice(0, 6)}: cloud ${await cloudParent(id)} / "${(await cloudNode(id))?.content}"; O ${await localParent(dO, id, parents)} / "${await content(dO, id)}"; M ${await localParent(dM, id, parents)} / "${await content(dM, id)}" (want ${B} / "${text}")`);
+    }
+    return out;
+  };
+  const settled = async () => {
+    for (const [id, text] of want) {
+      if ((await cloudParent(id)) !== B || (await cloudNode(id))?.content !== text) return false;
+      for (const d of [dO, dM]) if ((await localParent(d, id, parents)) !== B || (await content(d, id)) !== text) return false;
+    }
+    return true;
+  };
+  try { await until("both notes under B with M's text everywhere", settled, 150000, 2000); }
+  catch (e) { throw new Error(`[${round}, ${reconnect}] ${(e as Error).message}; ${(await state()).join(" | ")}`); }
+  const extra = [...journalRecords(dO).slice(jo), ...journalRecords(dM).slice(jm)];
+  if (extra.length) throw new Error(`[${round}, ${reconnect}] converged, but ${extra.length} record(s) were journaled although nothing was lost: ${extra.join(" ").slice(0, 200)}`);
+  return `${reconnect}: ${(await state()).join(" | ")}`;
+}
+await step("10k", "a move made on one device while both are offline survives a text edit of the same note on the other, in both orders (move earlier / move later) and whichever device reconnects first: the note ends under the new parent with the edited text in the cloud and on both devices, and nothing is journaled", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const out: string[] = [];
+  for (const [round, reconnect, edits] of [["r1", "both", 1], ["r2", "o first", 1], ["r3", "m first", 1], ["r4", "both", 4], ["r5", "m first", 4]] as const) out.push(await reparentVsEdit(round, reconnect, edits));
+  return out.join(" || ");
+});
+
+// Two moves of one note while both devices are cut off: M moves it to C (earlier), O to B (later). The edge a device pushes says
+// when its move was made, so the later move wins whichever device reconnects first.
+async function moveVsMove(round: string, first: "later mover first" | "earlier mover first") {
+  const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
+  const A = `${round} parent A`, B = `${round} parent B`, C = `${round} parent C`;
+  const pA = await mk(A), pB = await mk(B), pC = await mk(C);
+  const n3 = await mk(`${round} n3 (base)`, pA);
+  const parents = [{ id: pA, c: A }, { id: pB, c: B }, { id: pC, c: C }];
+  for (const id of [pA, pB, pC, n3]) await until("node on M", async () => (await content(dM, id)) !== undefined, 120000, 1000);
+  await until("cloud and M hold the tree", async () => (await cloudParent(n3)) === A && (await localParent(dM, n3, parents)) === A, 60000, 500);
+  const jm = journalRecords(dM).length, jo = journalRecords(dO).length;
+  await partition("o", true); await partition("m", true); await sleep(1500);
+  await moveTo(dM, n3, pC); await sleep(1500);      // the earlier move
+  await moveTo(dO, n3, pB);                         // the later move
+  const back = async (d: "o" | "m") => { await partition(d, false); await sleep(1500); await (d === "o" ? dO : dM).client.call("node", "CreateNode", { nodeType: "text", content: `${round} kick ${d}` }); };
+  if (first === "later mover first") {
+    await back("o");
+    await until("O's later move in the cloud", async () => (await cloudParent(n3)) === B, 90000, 1000);
+    await back("m");
+  } else {
+    await back("m");
+    await until("M's earlier move in the cloud", async () => (await cloudParent(n3)) === C, 90000, 1000);
+    await back("o");
+  }
+  try {
+    await until("everything under B", async () => (await cloudParent(n3)) === B && (await localParent(dO, n3, parents)) === B && (await localParent(dM, n3, parents)) === B, 150000, 2000);
+  } catch (e) {
+    throw new Error(`[${round}] ${(e as Error).message}; cloud ${await cloudParent(n3)} / O ${await localParent(dO, n3, parents)} / M ${await localParent(dM, n3, parents)}`);
+  }
+  const odd = journalRecords(dO).slice(jo);
+  if (odd.length) throw new Error(`[${round}] O, whose move won, journaled ${odd.length} record(s): ${odd.join(" ").slice(0, 200)}`);
+  const lost = journalRecords(dM).slice(jm).filter((r) => r.includes(`"losing_parent_id":"${pC}"`) && r.includes(`"winning_parent_id":"${pB}"`));
+  // M saw its own move lose only when it had not been accepted by the cloud yet (it reconnected second).
+  if (first === "later mover first" && lost.length !== 1) throw new Error(`[${round}] M's journal holds ${lost.length} record(s) of the lost move to C (new records: ${journalRecords(dM).slice(jm).join(" ").slice(0, 300)})`);
+  return `${first}: note ended under B everywhere; O journaled nothing; M ${lost.length ? "journaled its lost move to C" : "had its move accepted first and replaced it"}`;
+}
+await step("10l", "two moves of one note made while both devices are offline: the later move wins on the cloud and on both devices whichever device reconnects first, the device whose earlier move lost before the cloud accepted it saves it in its journal with where it put the note and where the note ended, and the device whose move won journals nothing", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const out: string[] = [];
+  for (const [round, first] of [["m1", "later mover first"], ["m2", "earlier mover first"]] as const) out.push(await moveVsMove(round, first));
+  return out.join(" || ");
+});
+
 await step("10d", "typed nodes (a task) push from O, pull to M, and M can edit them (schema nodes no longer travel)", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const t = await dO.client.call("node", "CreateNode", { nodeType: "task", content: "typed task by O", properties: JSON.stringify({ task: { status: "open" } }) });

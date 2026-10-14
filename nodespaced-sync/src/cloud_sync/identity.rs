@@ -341,7 +341,14 @@ pub async fn adopt_cloud_person(
     uid: &str,
 ) -> Result<(), NodeServiceError> {
     // 1. Land the adopted person locally (create, or update if already pulled).
-    apply_node_upsert(ns, &cloud_person.id, cloud_person, cloud_person.version).await?;
+    apply_node_upsert(
+        ns,
+        &cloud_person.id,
+        cloud_person,
+        cloud_person.version,
+        None,
+    )
+    .await?;
     // 2. Mark it bound + persist it as this device's identity. Re-read to use the
     //    just-written version (apply_node_upsert may have created/updated it).
     let adopted = ns

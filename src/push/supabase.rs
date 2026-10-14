@@ -48,9 +48,11 @@ use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, Resolut
 use crate::conflict_handling::{ConflictHandling, LocalAction};
 use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
+use crate::merge::{ContentMerge, StructuralVerdict};
 use crate::push::postgrest::{
-    BuiltInNotClassified, BuiltInWithheld, ChatNotClassified, ChatWithheld, FkViolation,
-    InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
+    BuiltInNotClassified, BuiltInWithheld, ChatNotClassified, ChatWithheld, CloudNodeProbe,
+    FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome, COL_IN_NODE,
+    COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -141,6 +143,11 @@ pub struct PushNode {
     /// AND, on a resolved structural win, the move repair below. See
     /// [`LocalParent`] for why this is not a bare `Option<String>`.
     pub local_parent_id: LocalParent,
+    /// The local parent `has_child` edge's own `modified_at` (`None` for a root or an
+    /// unreadable edge). Together with the cloud edge's `created_at` it decides which
+    /// side's move is newer; the node's own time cannot, it also moves with every text
+    /// edit. See [`crate::merge::structural_verdict`].
+    pub local_parent_edge_modified_at: Option<DateTime<Utc>>,
 }
 
 /// The outcome of resolving a node's local parent, as seen by the push path.
@@ -336,6 +343,7 @@ async fn record_pushed(
     node_id: &str,
     cloud_version: i64,
     local_version: i64,
+    row: &Value,
 ) {
     if cloud_version < 0 {
         return;
@@ -343,6 +351,11 @@ async fn record_pushed(
     if let Some(state) = state {
         let mut st = state.lock().await;
         st.mark_synced(node_id, cloud_version as u64);
+        // The cloud now holds this row's content: the base the field-wise merge
+        // compares both sides against from here on.
+        if let Some(fingerprint) = crate::merge::fingerprint_of_row(row) {
+            st.record_synced_content(node_id, fingerprint, cloud_version as u64);
+        }
         // The local snapshot that was pushed, in local version space (the cloud
         // number above runs on its own counter).
         st.confirm_local(node_id, local_version.max(0) as u64);
@@ -512,6 +525,159 @@ pub async fn retry_pending_deletes(
     cleared.len()
 }
 
+/// Did this device already know the cloud's current parent edge of `child`? Every cloud
+/// parent edge applied here, and every one of ours that came back from the cloud, is in
+/// the durable edge table under its deterministic id; an edge missing from it is a write
+/// this device has not seen (another device's newer move).
+pub fn cloud_parent_edge_known(
+    state: &SyncStateManager,
+    cloud_parent: Option<&str>,
+    child: &str,
+) -> bool {
+    cloud_parent.is_some_and(|parent| {
+        state
+            .edge_endpoints(&edge_id(parent, child, "has_child"))
+            .is_some()
+    })
+}
+
+/// The cloud no longer holds `child`'s parent edge from `parent` (this device just
+/// retired it): the device stops treating it as an edge it holds. Only the realtime
+/// delete would otherwise clear it, and a missed one would leave a stale entry that
+/// makes a later move of the note back under `parent` look like the cloud's own edge.
+pub async fn forget_held_parent_edge(writer: &PostgrestWriter, parent: &str, child: &str) {
+    if let Some(state) = writer.known_edges() {
+        state
+            .lock()
+            .await
+            .forget_edge_endpoints(&edge_id(parent, child, "has_child"));
+    }
+}
+
+/// Is the local parent edge of `child` one that exists on this device only (a move made
+/// here)? An edge the cloud gave this device, or one of ours that came back, is in the
+/// durable edge table; such an edge is no move made here, whatever its local time says.
+pub fn local_parent_edge_is_local_only(
+    state: &SyncStateManager,
+    local_parent: &LocalParent,
+    child: &str,
+) -> bool {
+    match local_parent {
+        LocalParent::Under(parent) => state
+            .edge_endpoints(&edge_id(parent, child, "has_child"))
+            .is_none(),
+        LocalParent::Root | LocalParent::Unknown => true,
+    }
+}
+
+/// What [`settle_structure`] needs to know about the local side of one note.
+pub struct StructureInput<'a> {
+    pub id: &'a str,
+    /// The note's local text, kept with a journaled lost move.
+    pub content: Option<&'a str>,
+    pub local_parent: &'a LocalParent,
+    /// The local parent edge's own `modified_at`.
+    pub local_edge_modified_at: Option<DateTime<Utc>>,
+    /// Whether this device already knew the cloud's current parent edge of the note
+    /// (see [`cloud_parent_edge_known`]): the evidence for a move to the root, which
+    /// leaves no local edge to time.
+    pub cloud_edge_known: bool,
+    /// Whether the local parent edge exists on this device only (see
+    /// [`local_parent_edge_is_local_only`]).
+    pub local_edge_local_only: bool,
+    /// Whether this device moved the note since it last synced it (see
+    /// [`crate::merge::moved_without_edit`]): only then does losing the place to a newer
+    /// move count as a lost move of its own.
+    pub moved_since_sync: bool,
+}
+
+/// Settle the PLACE of a note whose local and cloud parents may differ, from the
+/// parent edges' own times (never the nodes', which also move with every text edit).
+/// A newer local move moves the cloud's parent edge; a newer cloud move is adopted
+/// through the relationship replay, and a move this device made since its last sync
+/// that lost is journaled. `true` when nothing is left half done (a move whose stale
+/// edge may remain is `false`, so the caller keeps the node eligible for the sweep's
+/// stale-edge backstop).
+pub async fn settle_structure(
+    writer: &PostgrestWriter,
+    token: impl Fn() -> String,
+    conflicts: Option<&ConflictHandling>,
+    input: &StructureInput<'_>,
+    cloud: &CloudNodeProbe,
+) -> bool {
+    let verdict = crate::merge::structural_verdict(
+        input.local_parent,
+        cloud.parent_id.as_deref(),
+        input.local_edge_modified_at,
+        cloud.parent_edge_time(),
+        input.cloud_edge_known,
+        input.local_edge_local_only,
+    );
+    match (verdict, input.local_parent) {
+        (StructuralVerdict::Nothing, _) => true,
+        (StructuralVerdict::LocalWins, local_parent) => {
+            let new_parent = match local_parent {
+                LocalParent::Under(parent) => Some(parent.as_str()),
+                LocalParent::Root | LocalParent::Unknown => None,
+            };
+            repush_parent_move(
+                writer,
+                token,
+                input.id,
+                cloud.parent_id.as_deref(),
+                cloud.parent_edge_sync_seq,
+                new_parent,
+                input.local_edge_modified_at,
+            )
+            .await
+                == ParentMoveOutcome::Converged
+        }
+        (StructuralVerdict::CloudWins, _) => {
+            journal_lost_move(conflicts, input, cloud);
+            true
+        }
+    }
+}
+
+/// Record that a move made on this device since its last sync lost to a newer move of
+/// the same note, so the person can see why the note is not where they put it. Nothing
+/// is recorded for a note this device never moved (its parent merely differs because
+/// the cloud's moved).
+fn journal_lost_move(
+    conflicts: Option<&ConflictHandling>,
+    input: &StructureInput<'_>,
+    cloud: &CloudNodeProbe,
+) {
+    let Some(conflicts) = conflicts else {
+        return;
+    };
+    // A parent edge the cloud gave this device is no move of its own, whatever bumped
+    // the node.
+    if !input.moved_since_sync || !input.local_edge_local_only {
+        return;
+    }
+    let losing_parent = match input.local_parent {
+        LocalParent::Under(parent) => Some(parent.clone()),
+        LocalParent::Root | LocalParent::Unknown => None,
+    };
+    let edit = SupersededEdit::new(input.id, ConflictCause::Occ)
+        .losing(
+            input.content.map(str::to_owned),
+            None,
+            input.local_edge_modified_at,
+        )
+        // No winning node version: the place is decided by the edges, and the same loss
+        // is recorded once whether the pull or the sweep sees it first.
+        .winning(None, cloud.parent_edge_time())
+        .moved(losing_parent, cloud.parent_id.clone());
+    if conflicts.journal().record(&edit).is_err() {
+        warn!(
+            node_id = input.id,
+            "supabase push: could not journal the lost move"
+        );
+    }
+}
+
 /// Re-propagate a structural move after an LWW content win.
 ///
 /// A content write carries no edge change, so when the local parent differs from
@@ -562,6 +728,7 @@ pub async fn repush_parent_move(
     old_parent: Option<&str>,
     old_parent_edge_sync_seq: Option<i64>,
     new_parent: Option<&str>,
+    moved_at: Option<DateTime<Utc>>,
 ) -> ParentMoveOutcome {
     let old = old_parent.map(strip_thing);
     let new = new_parent.map(strip_thing);
@@ -582,7 +749,13 @@ pub async fn repush_parent_move(
             "in_node": parent,
             "out_node": id,
             "relationship_type": "has_child",
-            "properties": json!({}),
+            // When the move was made (this device's clock): the cloud's own time for the
+            // edge is only its arrival, which for a device that was offline is long
+            // after the move, and another device's move is compared against it.
+            "properties": match moved_at {
+                Some(at) => json!({ "moved_at": at.to_rfc3339() }),
+                None => json!({}),
+            },
         });
         match writer.insert_relationship(&token(), &edge).await {
             Ok(WriteOutcome::Applied { .. }) => {
@@ -615,11 +788,14 @@ pub async fn repush_parent_move(
                     .delete_relationship_if_sync_seq(&token(), &stale, parent, id, sync_seq)
                     .await
                 {
-                    Ok(WriteOutcome::Applied { .. }) => debug!(
-                        node_id = id,
-                        old_parent = parent,
-                        "supabase push: retired stale move-edge"
-                    ),
+                    Ok(WriteOutcome::Applied { .. }) => {
+                        debug!(
+                            node_id = id,
+                            old_parent = parent,
+                            "supabase push: retired stale move-edge"
+                        );
+                        forget_held_parent_edge(writer, parent, id).await;
+                    }
                     // The guard caught a race: something wrote this edge id
                     // (most likely a peer re-affirming it) between the probe
                     // that gave us `old_parent` and this DELETE landing. Leave
@@ -1060,7 +1236,7 @@ where
 
     /// Record a successful live push in sync state so the connect-heal
     /// sweep treats this node as already synced. Delegates to [`record_pushed`].
-    async fn mark_pushed(&self, node_id: &str, cloud_version: i64, local_version: i64) {
+    async fn mark_pushed(&self, node_id: &str, cloud_version: i64, push: &PushNode) {
         // A confirmed push means this node converged with the cloud — drop any
         // lost-conflict debounce so a following edit isn't needlessly held.
         self.lost_lww_debounce.clear(node_id).await;
@@ -1068,7 +1244,14 @@ where
         if let Some(conflicts) = &self.conflicts {
             conflicts.rls_insert_cleared(node_id).await;
         }
-        record_pushed(&self.sync_state, node_id, cloud_version, local_version).await;
+        record_pushed(
+            &self.sync_state,
+            node_id,
+            cloud_version,
+            push.version,
+            &push.row,
+        )
+        .await;
     }
 
     /// Tell the session's owner a write was refused by row-level security. The
@@ -1401,8 +1584,7 @@ where
                 match outcome {
                     InsertNodeOutcome::Inserted { cloud_version } => {
                         debug!(node_id, cloud_version, "supabase push: inserted");
-                        self.mark_pushed(&node_id, cloud_version, push.version)
-                            .await;
+                        self.mark_pushed(&node_id, cloud_version, &push).await;
                         // A root went in with its membership (a child has none).
                         if matches!(push.local_parent_id, LocalParent::Root) {
                             record_member_of(
@@ -1450,8 +1632,7 @@ where
                 match outcome {
                     WriteOutcome::Applied { cloud_version } => {
                         debug!(node_id, cloud_version, "supabase push: updated");
-                        self.mark_pushed(&node_id, cloud_version, push.version)
-                            .await;
+                        self.mark_pushed(&node_id, cloud_version, &push).await;
                     }
                     // OCC miss / RLS reject / absent — probe cloud and run the
                     // ConflictResolver (T8) to rebase-and-re-push or surface a loss.
@@ -1533,7 +1714,7 @@ where
                                 cloud_version,
                                 "supabase push: re-inserted node after cloud-absent (create race)"
                             );
-                            self.mark_pushed(id, cloud_version, push.version).await;
+                            self.mark_pushed(id, cloud_version, push).await;
                         }
                         // The row reappeared between the probe and the re-insert (a
                         // concurrent create). Nothing of ours was written, so record
@@ -1576,11 +1757,47 @@ where
             cloud.is_deleted, // tombstone → DeleteConflict (cloud-delete wins)
             cloud.parent_id.clone(),
         );
-        match ConflictResolver::detect_and_resolve(
-            &local_info,
-            &cloud_info,
-            cloud_version_for_echo(base, id),
-        ) {
+        let base_version = cloud_version_for_echo(base, id);
+        // Content and place are merged separately (see `crate::merge`): a move and a
+        // text edit made apart touch different fields and both stand. Only a write the
+        // cloud took past the base can be one of those; everything else is the
+        // ordinary resolution below.
+        let content_merge = if !cloud.is_deleted
+            && ConflictResolver::detect(&local_info, &cloud_info, base_version).is_some()
+        {
+            self.content_merge(id, push, &cloud).await
+        } else {
+            None
+        };
+        let resolution = match content_merge {
+            // The cloud holds what this device last synced: only this device edited the
+            // content, so it stands whatever the clocks say.
+            Some(ContentMerge::PushLocal) => ResolutionOutcome::PushMerged {
+                target_version: cloud_version_for_echo(cloud.version, id),
+            },
+            // This device edited nothing the cloud lacks (its version moved by a move,
+            // not a text edit): the cloud's content stands and nothing is lost.
+            Some(ContentMerge::TakeCloud) => {
+                self.take_cloud_content(id, push, &cloud).await;
+                return;
+            }
+            // The text is the same on both sides, so there is nothing to push or to
+            // lose: only the place can differ, and that is decided from the parent
+            // edges. The cloud already holds this device's content at its version.
+            Some(ContentMerge::Same) => {
+                let converged = self.settle_structure(id, push, &cloud).await;
+                if converged {
+                    self.mark_pushed(id, cloud.version, push).await;
+                } else {
+                    record_confirmed_only(&self.sync_state, id, push.version).await;
+                }
+                return;
+            }
+            Some(ContentMerge::Conflict) | None => {
+                ConflictResolver::detect_and_resolve(&local_info, &cloud_info, base_version)
+            }
+        };
+        match resolution {
             ResolutionOutcome::NoConflict => {
                 // Single-writer catch-up (the "trailing words don't sync" bug).
                 // Our OCC base = local.version-1 overshot cloud because rapid
@@ -1605,7 +1822,7 @@ where
                                 from = cloud.version,
                                 "supabase push: caught cloud up to local after rapid edits"
                             );
-                            self.mark_pushed(id, cloud_version, push.version).await;
+                            self.mark_pushed(id, cloud_version, push).await;
                         }
                         Ok(WriteOutcome::NotApplied) => debug!(
                             node_id = id,
@@ -1650,7 +1867,7 @@ where
                                     cloud_version,
                                     "supabase push: zero-row update applied on retry (raced our own earlier write) — no refusal"
                                 );
-                                self.mark_pushed(id, cloud_version, push.version).await;
+                                self.mark_pushed(id, cloud_version, push).await;
                                 return;
                             }
                             Ok(WriteOutcome::NotApplied) => {}
@@ -1704,65 +1921,22 @@ where
                 {
                     Ok(WriteOutcome::Applied { cloud_version }) => {
                         debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)");
-                        // The content patch landed; now move the has_child edge
-                        // if the local parent differs from cloud's — but ONLY
-                        // when the local parent lookup itself succeeded.
-                        // `LocalParent::Unknown` (the lookup failed) must NOT be
-                        // read as "this node is now a root": that would delete
-                        // the node's real cloud parent edge on nothing more
-                        // than a transient local read failure, orphaning it for
-                        // every peer until something re-pushes the edge.
+                        // The content patch landed. The place is decided apart from the
+                        // content, by the parent edges' own times (`settle_structure`):
+                        // winning the text does not win a move the other side made
+                        // later, and losing it does not lose this side's later move.
                         //
-                        // Only mark this node synced once the edge move is known
-                        // to have fully converged — a `StaleEdgeMayRemain` result
-                        // means the insert landed but the stale-edge delete did
-                        // not, so a duplicate `has_child` edge may be live in the
-                        // cloud right now. Marking synced anyway would drop the
-                        // node from `find_unsynced_nodes`, and this live-push
-                        // path has no has_child-edges backstop of its own — the
-                        // node staying unsynced is the ONLY thing that gives a
-                        // later connect-heal sweep's `push_children_edges`
-                        // backstop (`crate::migration::push`) a chance to ever
-                        // retire the duplicate. This function itself does NOT
-                        // retry the delete on a later attempt: once the new edge
-                        // has landed, `probe_node`'s `created_at DESC LIMIT 1`
-                        // ordering makes it the only parent any later probe sees,
-                        // so `repush_parent_move` short-circuits to `Converged`
-                        // with zero network calls. Withholding the mark costs at
-                        // most a redundant re-push of already-correct content
-                        // next sweep (`ConflictResolver`'s `NoConflict`
-                        // fast-forward).
-                        let move_converged = match &push.local_parent_id {
-                            LocalParent::Unknown => {
-                                warn!(
-                                    node_id = id,
-                                    "supabase push: local parent unreadable — leaving the cloud parent edge alone rather than guessing this node is a root"
-                                );
-                                true // no edge write attempted — no duplicate risk
-                            }
-                            LocalParent::Root => {
-                                self.repush_parent_move(
-                                    id,
-                                    cloud.parent_id.as_deref(),
-                                    cloud.parent_edge_sync_seq,
-                                    None,
-                                )
-                                .await
-                                    == ParentMoveOutcome::Converged
-                            }
-                            LocalParent::Under(parent) => {
-                                self.repush_parent_move(
-                                    id,
-                                    cloud.parent_id.as_deref(),
-                                    cloud.parent_edge_sync_seq,
-                                    Some(parent.as_str()),
-                                )
-                                .await
-                                    == ParentMoveOutcome::Converged
-                            }
-                        };
+                        // Only mark this node synced once any edge move is known to
+                        // have fully converged: a `StaleEdgeMayRemain` result means the
+                        // new edge landed but the stale one's delete did not, so a
+                        // duplicate `has_child` edge may be live in the cloud. Marking
+                        // synced anyway would drop the node from `find_unsynced_nodes`,
+                        // and the node staying unsynced is the only thing that gives a
+                        // later sweep's `push_children_edges` backstop a chance to
+                        // retire the duplicate.
+                        let move_converged = self.settle_structure(id, push, &cloud).await;
                         if move_converged {
-                            self.mark_pushed(id, cloud_version, push.version).await;
+                            self.mark_pushed(id, cloud_version, push).await;
                         } else {
                             record_confirmed_only(&self.sync_state, id, push.version).await;
                             warn!(
@@ -1818,10 +1992,119 @@ where
                                 .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(push.version))
                                 .await;
                         }
+                        // The text lost, the place is a separate question: a move made
+                        // here after the cloud's parent edge was written still stands.
+                        self.settle_structure(id, push, &cloud).await;
                     }
                 }
             }
         }
+    }
+
+    /// The content verdict for a note both sides took past the base, from the content
+    /// this device last synced. `None` when it cannot be decided (no sync state, no
+    /// recorded base, the probe carried no content): the ordinary last-writer-wins
+    /// resolution then applies, as it did before the merge existed.
+    async fn content_merge(
+        &self,
+        id: &str,
+        push: &PushNode,
+        cloud: &CloudNodeProbe,
+    ) -> Option<ContentMerge> {
+        let base = self.synced_base(id).await?.0;
+        let local = crate::merge::fingerprint_of_row(&push.row)?;
+        // The cloud's text is only read now that a foreign write is known to have
+        // taken the row past the base: a row can be large, and the common OCC miss
+        // (our own earlier write) never needs it.
+        let full = self
+            .writer
+            .probe_node_with_content(&self.token(), id)
+            .await
+            .ok()
+            .flatten()?;
+        // The row moved on between the two reads: decide on the next event or sweep.
+        if full.version != cloud.version || full.is_deleted {
+            return None;
+        }
+        let body = full.body.as_ref()?;
+        let cloud_fp = crate::merge::content_fingerprint(
+            &body.node_type,
+            &body.content,
+            &body.properties,
+            &body.lifecycle_status,
+        );
+        Some(crate::merge::merge_content(Some(&base), &local, &cloud_fp))
+    }
+
+    /// The content fingerprint this device last synced for `id`, and the local version
+    /// that content was confirmed at.
+    async fn synced_base(&self, id: &str) -> Option<(String, u64)> {
+        let state = self.sync_state.as_ref()?.lock().await;
+        let entry = state.get_node_state(id)?;
+        Some((entry.synced_content.clone()?, entry.confirmed_local_version))
+    }
+
+    /// This device edited nothing the cloud lacks, and the cloud holds newer content:
+    /// settle the place, then replace the local node by the cloud's. Nothing is
+    /// journaled, nothing is lost. A move that could not finish leaves the node as it
+    /// is, unsynced, for the next sweep to decide again.
+    async fn take_cloud_content(&self, id: &str, push: &PushNode, cloud: &CloudNodeProbe) {
+        let converged = self.settle_structure(id, push, cloud).await;
+        if !converged {
+            warn!(
+                node_id = id,
+                "supabase push: this device edited no text, but its move did not finish (a stale edge may remain) — keeping the node unsynced for the next sweep"
+            );
+            return;
+        }
+        // The replacement is the cloud's own row coming back: do not push it again.
+        self.lost_lww_debounce.note_loss(id).await;
+        if let Some(conflicts) = &self.conflicts {
+            conflicts.adopt_cloud(id, Some(push.version)).await;
+        }
+    }
+
+    /// [`settle_structure`] for the node `push` describes. `true` when nothing is left
+    /// half done.
+    async fn settle_structure(&self, id: &str, push: &PushNode, cloud: &CloudNodeProbe) -> bool {
+        let (cloud_edge_known, local_edge_local_only) = match &self.sync_state {
+            Some(state) => {
+                let st = state.lock().await;
+                (
+                    cloud_parent_edge_known(&st, cloud.parent_id.as_deref(), id),
+                    local_parent_edge_is_local_only(&st, &push.local_parent_id, id),
+                )
+            }
+            None => (false, true),
+        };
+        let moved_since_sync = match (
+            self.synced_base(id).await,
+            crate::merge::fingerprint_of_row(&push.row),
+        ) {
+            (Some((synced, confirmed)), Some(local)) => crate::merge::moved_without_edit(
+                Some(&synced),
+                &local,
+                push.version.max(0) as u64,
+                confirmed,
+            ),
+            _ => false,
+        };
+        settle_structure(
+            &self.writer,
+            || self.token(),
+            self.conflicts.as_ref(),
+            &StructureInput {
+                id,
+                content: push.row.get("content").and_then(Value::as_str),
+                local_parent: &push.local_parent_id,
+                local_edge_modified_at: push.local_parent_edge_modified_at,
+                cloud_edge_known,
+                local_edge_local_only,
+                moved_since_sync,
+            },
+            cloud,
+        )
+        .await
     }
 
     /// A node INSERT refused by row-level security (`42501`): the person has no
@@ -1885,27 +2168,6 @@ where
                 debug!(node_id = id, error = %e, "supabase push delete: probe after a no-op delete failed")
             }
         }
-    }
-
-    /// Re-propagate a structural move after this consumer's LWW content win.
-    /// Delegates to the free [`repush_parent_move`] so the connect-heal sweep,
-    /// which resolves the same conflict class, runs the identical repair.
-    async fn repush_parent_move(
-        &self,
-        id: &str,
-        old_parent: Option<&str>,
-        old_parent_edge_sync_seq: Option<i64>,
-        new_parent: Option<&str>,
-    ) -> ParentMoveOutcome {
-        repush_parent_move(
-            &self.writer,
-            || self.token(),
-            id,
-            old_parent,
-            old_parent_edge_sync_seq,
-            new_parent,
-        )
-        .await
     }
 
     async fn handle_node_delete(&self, node_id: String, source: Option<String>) -> Result<()> {
@@ -2182,7 +2444,7 @@ where
                         node_id = missing,
                         cloud_version, "supabase push: inserted missing edge endpoint"
                     );
-                    self.mark_pushed(missing, cloud_version, push.version).await;
+                    self.mark_pushed(missing, cloud_version, &push).await;
                 }
                 // The endpoint row exists after all (it raced in, or the FK named a
                 // row RLS-hidden from the probe) — which is all the edge retry needs.
@@ -2482,6 +2744,7 @@ mod tests {
                 version: 1,
                 local_modified_at: Utc::now(),
                 local_parent_id: LocalParent::Root,
+                local_parent_edge_modified_at: None,
             }))
         })
     }
@@ -2937,6 +3200,7 @@ mod tests {
                     version: 3,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };
@@ -2983,6 +3247,7 @@ mod tests {
                     version,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         }
@@ -2999,6 +3264,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Under("parent-1".into()),
+                    local_parent_edge_modified_at: None,
                 }))
             })
         }
@@ -3202,6 +3468,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };
@@ -3267,6 +3534,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };
@@ -3346,6 +3614,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         }
@@ -3674,7 +3943,7 @@ mod tests {
         assert_eq!(state.lock().await.find_unsynced_nodes(&local), vec!["n1"]);
 
         // A successful push at the local version clears it.
-        record_pushed(&opt, "n1", 5, 5).await;
+        record_pushed(&opt, "n1", 5, 5, &Value::Null).await;
         assert!(state.lock().await.find_unsynced_nodes(&local).is_empty());
 
         // A later local edit (v6) makes it unsynced again until that push lands.
@@ -3685,8 +3954,8 @@ mod tests {
         );
 
         // Negative version and a None handle are both no-ops (no panic).
-        record_pushed(&opt, "n1", -1, 1).await;
-        record_pushed(&None, "n1", 9, 9).await;
+        record_pushed(&opt, "n1", -1, 1, &Value::Null).await;
+        record_pushed(&None, "n1", 9, 9, &Value::Null).await;
     }
 
     /// An acknowledged push reaches the disk at once, not at some later state save:
@@ -3699,7 +3968,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.json");
         let state = Arc::new(Mutex::new(SyncStateManager::load(path.clone()).unwrap()));
-        record_pushed(&Some(state.clone()), "n1", 5, 5).await;
+        record_pushed(&Some(state.clone()), "n1", 5, 5, &Value::Null).await;
         // No save(): the process "dies" here.
         drop(state);
 
@@ -3720,7 +3989,7 @@ mod tests {
             SyncStateManager::load(dir.path().join("s.json")).unwrap(),
         ));
         // Rebased onto a busy cloud row: cloud v8, local snapshot v3.
-        record_pushed(&Some(state.clone()), "n1", 8, 3).await;
+        record_pushed(&Some(state.clone()), "n1", 8, 3, &Value::Null).await;
         let st = state.lock().await;
         let n = st.get_node_state("n1").unwrap();
         assert_eq!(n.last_synced_cloud_version, 8);
@@ -4357,6 +4626,7 @@ mod tests {
                         version: 5,
                         local_modified_at: older,
                         local_parent_id: LocalParent::Root,
+                        local_parent_edge_modified_at: None,
                     }))
                 } else {
                     Ok(Some(PushNode {
@@ -4366,6 +4636,7 @@ mod tests {
                         version: 1,
                         local_modified_at: Utc::now(),
                         local_parent_id: LocalParent::Root,
+                        local_parent_edge_modified_at: None,
                     }))
                 }
             })
@@ -4462,6 +4733,7 @@ mod tests {
                     // The lookup FAILED (e.g. store contention) — this is NOT
                     // "the node has no parent."
                     local_parent_id: LocalParent::Unknown,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };
@@ -4482,6 +4754,23 @@ mod tests {
              the cloud's has_child edge to old-parent must stand exactly as it was: {:?}",
             seen.lock().unwrap()
         );
+    }
+
+    /// A sync state in which this device already knows the cloud's `old-parent` edge of
+    /// the note `moved` (it applied it before): a root move made here over it is this
+    /// device's own.
+    async fn state_knowing_the_old_parent_edge(
+        dir: &std::path::Path,
+    ) -> Option<Arc<Mutex<SyncStateManager>>> {
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("s.json")).unwrap(),
+        ));
+        state.lock().await.record_edge_endpoints(
+            &edge_id("old-parent", "moved", "has_child"),
+            "old-parent",
+            "moved",
+        );
+        Some(state)
     }
 
     /// Companion to the regression above, pinning the case the fix must NOT
@@ -4526,10 +4815,16 @@ mod tests {
                     local_modified_at: newer,
                     // The lookup SUCCEEDED and correctly found no local parent.
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };
-        let consumer = test_consumer(&base, fetch);
+        let dir = tempfile::tempdir().unwrap();
+        let consumer = test_consumer_with_state(
+            &base,
+            fetch,
+            state_knowing_the_old_parent_edge(dir.path()).await,
+        );
 
         consumer
             .handle_node_upsert("moved".into(), None)
@@ -4609,6 +4904,7 @@ mod tests {
                     version: 5,
                     local_modified_at: newer,
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };
@@ -4674,10 +4970,16 @@ mod tests {
                     version: 5,
                     local_modified_at: newer,
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };
-        let consumer = test_consumer(&base, fetch);
+        let dir = tempfile::tempdir().unwrap();
+        let consumer = test_consumer_with_state(
+            &base,
+            fetch,
+            state_knowing_the_old_parent_edge(dir.path()).await,
+        );
 
         // Must complete without erroring — a declined delete is not a failure.
         consumer
@@ -4738,6 +5040,7 @@ mod tests {
             Some("old-parent"),
             Some(7),
             Some("new-parent"),
+            None,
         )
         .await;
         assert_eq!(outcome, ParentMoveOutcome::Converged);
@@ -4772,6 +5075,7 @@ mod tests {
             Some("old-parent"),
             Some(7),
             Some("new-parent"),
+            None,
         )
         .await;
         assert_eq!(
@@ -4809,6 +5113,7 @@ mod tests {
             Some("old-parent"),
             Some(7),
             Some("new-parent"),
+            None,
         )
         .await;
         assert_eq!(outcome, ParentMoveOutcome::StaleEdgeMayRemain);
@@ -4843,6 +5148,7 @@ mod tests {
             Some("old-parent"),
             Some(7),
             Some("new-parent"),
+            None,
         )
         .await;
         assert_eq!(outcome, ParentMoveOutcome::Converged);
@@ -4907,6 +5213,8 @@ mod tests {
                     version: 5,
                     local_modified_at: newer,
                     local_parent_id: LocalParent::Under("new-parent".into()),
+                    // This device's move is the newer: after the cloud edge's creation.
+                    local_parent_edge_modified_at: Some(newer),
                 }))
             })
         };
@@ -4997,6 +5305,7 @@ mod tests {
             version,
             local_modified_at: ts(modified_secs),
             local_parent_id: LocalParent::Root,
+            local_parent_edge_modified_at: None,
         })
     }
 
@@ -5014,6 +5323,7 @@ mod tests {
                 version: p.version,
                 local_modified_at: p.local_modified_at,
                 local_parent_id: LocalParent::Root,
+                local_parent_edge_modified_at: None,
             });
             Box::pin(async move { Ok(node) })
         };
@@ -5197,6 +5507,577 @@ mod tests {
 
         assert!(journaled(&h).is_empty());
         assert!(local.calls().is_empty());
+    }
+
+    // ── Field-wise merge of a move and a text edit made apart ─────────────────────
+
+    const BASE_TEXT: &str = "base text";
+
+    /// A sync state that last synced `n1` at cloud v1 with `BASE_TEXT`, the local row
+    /// confirmed at local version `confirmed`.
+    async fn state_synced_at_base(
+        dir: &std::path::Path,
+        confirmed: u64,
+    ) -> Arc<Mutex<SyncStateManager>> {
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("s.json")).unwrap(),
+        ));
+        {
+            let mut st = state.lock().await;
+            st.mark_synced("n1", 1);
+            st.confirm_local("n1", confirmed);
+            st.record_synced_content(
+                "n1",
+                crate::merge::content_fingerprint("text", BASE_TEXT, &json!({}), "active"),
+                1,
+            );
+        }
+        state
+    }
+
+    /// The local side of the merge tests: `n1` at local v2 holding `content`, under
+    /// `parent`, whose parent edge was last touched at `edge_at`.
+    fn merge_push(content: &str, parent: &str, edge_at: &str) -> PushNode {
+        PushNode {
+            row: json!({ "id": "n1", "node_type": "text", "content": content,
+                         "properties": {}, "lifecycle_status": "active", "version": 2 }),
+            expected_cloud_version: Some(1),
+            collection_id: Some(COLLECTION.into()),
+            version: 2,
+            local_modified_at: DateTime::parse_from_rfc3339("2027-01-20T00:00:00+00:00")
+                .unwrap()
+                .with_timezone(&Utc),
+            local_parent_id: LocalParent::Under(parent.into()),
+            local_parent_edge_modified_at: Some(
+                DateTime::parse_from_rfc3339(edge_at)
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+        }
+    }
+
+    /// The cloud row of `n1` at v5, written 2027-01-15, with `content`, under
+    /// `parent` whose edge was created at 2027-01-15T08:00:05.
+    fn merge_probe(content: &str, parent: &str) -> String {
+        format!(
+            r#"[{{"content":"{content}","properties":{{}},"node_type":"text","lifecycle_status":"active","version":5,"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false,"relationships":[{{"in_node":"{parent}","created_at":"2027-01-15T08:00:05+00:00","sync_seq":9}}]}}]"#
+        )
+    }
+
+    /// The cloud moved the note (its parent edge is `parent-b`, newer) and this device
+    /// did not: the parent edge it holds is the one the cloud gave it (`parent-a`), whose
+    /// local time was bumped later (a reorder, applying it). That time is no move made
+    /// here: the other device's edge is neither retired nor replaced, and no lost move
+    /// is journaled.
+    #[tokio::test]
+    async fn a_parent_edge_the_cloud_gave_this_device_never_overrides_another_devices_move() {
+        let (seen, h, _local, _state, _dir) = run_merge_knowing(
+            merge_push(BASE_TEXT, "parent-a", "2027-02-01T00:00:00+00:00"),
+            merge_probe(BASE_TEXT, "parent-b"),
+            1,
+            Some("parent-a"),
+        )
+        .await;
+
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships")),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+        assert!(journaled(&h).is_empty());
+    }
+
+    /// A cloud that serves `probe`, refuses the OCC PATCH made at the base (0 rows: the
+    /// cloud moved past it) and accepts a rebased one.
+    fn merge_cloud(probe: String) -> Arc<crate::push::test_server::Script> {
+        Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (200, probe.clone())
+            } else if path.starts_with("/rest/v1/nodes") {
+                if path.contains("version=eq.1&") {
+                    // The first OCC attempt, at the base: the cloud moved past it.
+                    (200, "[]".to_string())
+                } else {
+                    (200, r#"[{"version":6}]"#.to_string())
+                }
+            } else if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else if path.starts_with("/rest/v1/relationships") {
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    async fn run_merge(
+        push: PushNode,
+        probe: String,
+        confirmed: u64,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<String>>>,
+        ConflictHandling,
+        Arc<crate::conflict_handling::test_support::FakeLocal>,
+        Arc<Mutex<SyncStateManager>>,
+        (tempfile::TempDir, tempfile::TempDir),
+    ) {
+        run_merge_knowing(push, probe, confirmed, None).await
+    }
+
+    /// [`run_merge`] for a device that already knows the cloud's parent edge from
+    /// `known_edge_parent` to the note (it applied that edge, or it is its own that came
+    /// back): such an edge is the cloud's, not a move made here.
+    async fn run_merge_knowing(
+        push: PushNode,
+        probe: String,
+        confirmed: u64,
+        known_edge_parent: Option<&str>,
+    ) -> (
+        Arc<std::sync::Mutex<Vec<String>>>,
+        ConflictHandling,
+        Arc<crate::conflict_handling::test_support::FakeLocal>,
+        Arc<Mutex<SyncStateManager>>,
+        (tempfile::TempDir, tempfile::TempDir),
+    ) {
+        let (base, seen) = crate::push::test_server::spawn(merge_cloud(probe)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_synced_at_base(dir.path(), confirmed).await;
+        if let Some(parent) = known_edge_parent {
+            state.lock().await.record_edge_endpoints(
+                &edge_id(parent, "n1", "has_child"),
+                parent,
+                "n1",
+            );
+        }
+        let (h, local, journal_dir) = handling(true);
+        let consumer = consumer_with_push(&base, push, Some(h.clone()), Some(state.clone()));
+        consumer
+            .handle_node_upsert("n1".into(), None)
+            .await
+            .unwrap();
+        (seen, h, local, state, (dir, journal_dir))
+    }
+
+    fn consumer_with_push(
+        base: &str,
+        push: PushNode,
+        conflicts: Option<ConflictHandling>,
+        sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    ) -> SupabasePushConsumer<impl Fn(String) -> GateFut + Send + Sync + 'static, GateFut> {
+        let fetch = move |_id: String| -> GateFut {
+            let node = PushNode {
+                row: push.row.clone(),
+                expected_cloud_version: push.expected_cloud_version,
+                collection_id: push.collection_id.clone(),
+                version: push.version,
+                local_modified_at: push.local_modified_at,
+                local_parent_id: push.local_parent_id.clone(),
+                local_parent_edge_modified_at: push.local_parent_edge_modified_at,
+            };
+            Box::pin(async move { Ok(Some(node)) })
+        };
+        test_consumer_full(base, fetch, sync_state, conflicts)
+    }
+
+    fn node_patches(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/rest/v1/nodes") && !p.contains("select="))
+            .count()
+    }
+
+    /// This device only MOVED the note (its text is still the last synced one) while
+    /// another device edited the text: the cloud's text stands without a conflict, the
+    /// move is pushed (insert the new parent edge, retire the old), no text is written
+    /// over the cloud's and nothing is journaled.
+    #[tokio::test]
+    async fn a_move_here_and_a_text_edit_elsewhere_both_stand_move_first_in_time() {
+        let (seen, h, local, _state, _dir) = run_merge(
+            merge_push(BASE_TEXT, "parent-b", "2027-02-01T00:00:00+00:00"),
+            merge_probe("cloud text", "parent-a"),
+            1,
+        )
+        .await;
+
+        let seen_paths = seen.lock().unwrap().clone();
+        assert!(
+            seen_paths.iter().any(|p| p == "/rest/v1/relationships"),
+            "the move is pushed (new parent edge): {seen_paths:?}"
+        );
+        let stale = edge_id("parent-a", "n1", "has_child");
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p.contains(&stale) && p.contains("sync_seq=eq.9")),
+            "the old parent edge is retired under its sync_seq guard: {seen_paths:?}"
+        );
+        assert_eq!(
+            node_patches(&seen),
+            1,
+            "only the first OCC attempt wrote to the node row; the cloud's text is not overwritten: {seen_paths:?}"
+        );
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)],
+            "the device adopts the cloud's text"
+        );
+        assert!(journaled(&h).is_empty(), "nothing was lost");
+    }
+
+    /// This device edited the text; another device only moved the note (the cloud still
+    /// holds the last synced text under a newer parent edge): the text is pushed
+    /// whatever the clocks say, and the other device's move is left alone.
+    #[tokio::test]
+    async fn a_text_edit_here_and_a_move_elsewhere_both_stand() {
+        let (seen, h, local, state, _dir) = run_merge(
+            merge_push("local edit", "parent-a", "2026-01-01T00:00:00+00:00"),
+            // The cloud row is the LATER write here: the clock alone would have
+            // chosen it, but it holds only the synced text, so the local edit wins.
+            merge_probe(BASE_TEXT, "parent-b")
+                .replace("2027-01-15T08:00:10", "2027-03-01T00:00:00"),
+            1,
+        )
+        .await;
+
+        let seen_paths = seen.lock().unwrap().clone();
+        assert_eq!(
+            node_patches(&seen),
+            2,
+            "the first OCC attempt missed, the text is rebased onto the cloud row: {seen_paths:?}"
+        );
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/nodes") && p.contains("version=eq.5")),
+            "the rebase is against the cloud's v5: {seen_paths:?}"
+        );
+        assert!(
+            !seen_paths
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships")),
+            "the other device's newer move is not touched: {seen_paths:?}"
+        );
+        assert!(local.calls().is_empty() && journaled(&h).is_empty());
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .get_node_state("n1")
+                .map(|s| s.last_synced_cloud_version),
+            Some(6),
+            "the push is recorded"
+        );
+    }
+
+    /// Both devices edited the text: the merge has nothing to decide, last-writer-wins
+    /// by time does, and the loser is journaled — as before.
+    #[tokio::test]
+    async fn both_edited_the_text_so_the_later_write_wins_and_the_loser_is_journaled() {
+        let (seen, h, _local, _state, _dir) = run_merge(
+            merge_push("local edit", "parent-a", "2026-01-01T00:00:00+00:00"),
+            // The cloud row is the later write (the local node is dated 2027-01-20).
+            merge_probe("cloud edit", "parent-a")
+                .replace("2027-01-15T08:00:10", "2027-03-01T00:00:00"),
+            1,
+        )
+        .await;
+
+        assert_eq!(node_patches(&seen), 1, "the cloud's later text stands");
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("local edit"));
+    }
+
+    /// Both devices moved the note and the text is the same: the cloud's parent edge is
+    /// the newer one, so it stands; the move made here that lost is journaled with
+    /// where it put the note and where it ended, and nothing is written.
+    #[tokio::test]
+    async fn a_move_that_lost_to_a_newer_move_is_journaled() {
+        let (seen, h, local, _state, _dir) = run_merge(
+            merge_push(BASE_TEXT, "parent-b", "2027-01-01T00:00:00+00:00"),
+            merge_probe(BASE_TEXT, "parent-a"),
+            1,
+        )
+        .await;
+
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships")),
+            "the newer cloud move stands: nothing is pushed over it"
+        );
+        assert_eq!(node_patches(&seen), 1);
+        assert!(local.calls().is_empty());
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].losing_parent_id.as_deref(), Some("parent-b"));
+        assert_eq!(rows[0].winning_parent_id.as_deref(), Some("parent-a"));
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+    }
+
+    /// This device only moved the note to the root (no parent edge is left to time) and
+    /// the parent edge the cloud still holds is one this device already knew: the cloud
+    /// has not changed since this device last saw it, so the difference is this device's
+    /// own move and it stands, whatever the node times say (the cloud's text edit is the
+    /// later write).
+    #[tokio::test]
+    async fn a_move_to_the_root_made_here_stands_over_a_cloud_edge_this_device_knew() {
+        let mut push = merge_push(BASE_TEXT, "unused", "2027-02-01T00:00:00+00:00");
+        push.local_parent_id = LocalParent::Root;
+        push.local_parent_edge_modified_at = None;
+        let (seen, h, local, _state, _dir) = run_merge_knowing(
+            push,
+            merge_probe("cloud text", "parent-a")
+                .replace("2027-01-15T08:00:10", "2027-03-01T00:00:00"),
+            1,
+            Some("parent-a"),
+        )
+        .await;
+
+        let seen_paths = seen.lock().unwrap().clone();
+        let stale = edge_id("parent-a", "n1", "has_child");
+        assert!(
+            seen_paths
+                .iter()
+                .any(|p| p.contains(&stale) && p.contains("sync_seq=eq.9")),
+            "the cloud's old parent edge is retired: {seen_paths:?}"
+        );
+        assert_eq!(
+            node_patches(&seen),
+            1,
+            "the cloud's text is not overwritten"
+        );
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+        assert!(journaled(&h).is_empty());
+    }
+
+    /// The same root move, but the cloud's parent edge is one this device never saw:
+    /// another device moved the note since. That move stands; nothing is deleted.
+    #[tokio::test]
+    async fn a_move_to_the_root_made_here_gives_way_to_a_cloud_edge_it_never_saw() {
+        let mut push = merge_push(BASE_TEXT, "unused", "2027-02-01T00:00:00+00:00");
+        push.local_parent_id = LocalParent::Root;
+        push.local_parent_edge_modified_at = None;
+        let (seen, _h, _local, _state, _dir) =
+            run_merge(push, merge_probe("cloud text", "parent-a"), 1).await;
+
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.starts_with("/rest/v1/relationships")),
+            "the other device's edge is left alone: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// The cloud edge was pushed LATER than this device made its move (the other device
+    /// was offline and arrived after), but says when ITS move was made, which is earlier:
+    /// this device's move is the newer and wins. The arrival time must not decide.
+    #[tokio::test]
+    async fn a_later_move_made_here_beats_an_earlier_one_that_arrived_after_it() {
+        let probe = merge_probe(BASE_TEXT, "parent-a").replace(
+            r#""sync_seq":9"#,
+            r#""sync_seq":9,"properties":{"moved_at":"2026-12-31T00:00:00+00:00"}"#,
+        );
+        let (seen, h, _local, _state, _dir) = run_merge(
+            // This device's edge (2027-01-01) is after the other's move (2026-12-31) and
+            // before the cloud's `created_at` (2027-01-15).
+            merge_push(BASE_TEXT, "parent-b", "2027-01-01T00:00:00+00:00"),
+            probe,
+            1,
+        )
+        .await;
+
+        let seen_paths = seen.lock().unwrap().clone();
+        assert!(
+            seen_paths.iter().any(|p| p == "/rest/v1/relationships"),
+            "this device's later move is pushed: {seen_paths:?}"
+        );
+        assert!(
+            journaled(&h).is_empty(),
+            "nothing of this device's was lost"
+        );
+    }
+
+    /// Retiring a parent edge in the cloud clears the device's record of holding it: only
+    /// the realtime delete would otherwise, and a missed one would leave an entry that
+    /// makes a later move back under that parent look like the cloud's own edge.
+    #[tokio::test]
+    async fn retiring_a_parent_edge_makes_the_device_forget_it_holds_it() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else {
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let old = edge_id("old-parent", "moved", "has_child");
+        let kept = edge_id("other-parent", "moved", "has_child");
+        {
+            let mut st = state.lock().await;
+            st.record_edge_endpoints(&old, "old-parent", "moved");
+            st.record_edge_endpoints(&kept, "other-parent", "moved");
+        }
+        let writer = direct_writer(&base).with_known_edges(state.clone());
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            Some("new-parent"),
+            None,
+        )
+        .await;
+
+        assert_eq!(outcome, ParentMoveOutcome::Converged);
+        let st = state.lock().await;
+        assert!(
+            st.edge_endpoints(&old).is_none(),
+            "the retired edge is forgotten"
+        );
+        assert!(
+            st.edge_endpoints(&kept).is_some(),
+            "another entry is untouched"
+        );
+    }
+
+    /// The edge a move writes says when the move was made.
+    #[tokio::test]
+    async fn the_edge_a_move_writes_carries_the_time_of_the_move() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (201, String::new())
+            } else {
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = direct_writer(&base);
+        let at = DateTime::parse_from_rfc3339("2027-01-01T00:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            Some("new-parent"),
+            Some(at),
+        )
+        .await;
+        assert_eq!(outcome, ParentMoveOutcome::Converged);
+
+        let bodies: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.body.clone())
+            .collect();
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("\"moved_at\":\"2027-01-01T00:00:00+00:00\"")),
+            "{bodies:?}"
+        );
+    }
+
+    /// Both devices hold the same text and this device's move is the newer: only the
+    /// parent edge is moved in the cloud, no text is written, and the note is recorded
+    /// as synced at the cloud's own version.
+    #[tokio::test]
+    async fn a_newer_move_here_over_the_same_text_is_pushed_without_a_text_write() {
+        let (seen, h, local, state, _dir) = run_merge(
+            merge_push(BASE_TEXT, "parent-b", "2027-02-01T00:00:00+00:00"),
+            merge_probe(BASE_TEXT, "parent-a"),
+            1,
+        )
+        .await;
+
+        let seen_paths = seen.lock().unwrap().clone();
+        assert!(
+            seen_paths.iter().any(|p| p == "/rest/v1/relationships"),
+            "the move is pushed: {seen_paths:?}"
+        );
+        assert_eq!(node_patches(&seen), 1, "no text is written: {seen_paths:?}");
+        assert!(local.calls().is_empty() && journaled(&h).is_empty());
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .get_node_state("n1")
+                .map(|s| s.last_synced_cloud_version),
+            Some(5),
+            "synced at the cloud's own version"
+        );
+    }
+
+    /// The parent only differs because ANOTHER device moved the note: this device never
+    /// moved it since its last sync, so nothing of its own was lost and nothing is
+    /// journaled.
+    #[tokio::test]
+    async fn a_move_this_device_never_made_is_not_journaled() {
+        let (_seen, h, _local, _state, _dir) = run_merge(
+            merge_push(BASE_TEXT, "parent-a", "2026-01-01T00:00:00+00:00"),
+            merge_probe(BASE_TEXT, "parent-b"),
+            // Confirmed at the version the row is at: it was last synced as it is, so
+            // this device did not move it.
+            2,
+        )
+        .await;
+
+        assert!(journaled(&h).is_empty());
+    }
+
+    /// An acknowledged push also records the content it left in the cloud, the base of
+    /// every later merge, together with the cloud's own version of that row.
+    #[tokio::test]
+    async fn record_pushed_records_the_merge_base() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let row = json!({ "id": "n1", "node_type": "text", "content": "pushed",
+                          "properties": {"a": 1}, "lifecycle_status": "active" });
+        record_pushed(&Some(state.clone()), "n1", 8, 3, &row).await;
+
+        let st = state.lock().await;
+        let n = st.get_node_state("n1").unwrap();
+        assert_eq!(
+            n.synced_content.as_deref(),
+            Some(
+                crate::merge::content_fingerprint("text", "pushed", &json!({"a": 1}), "active")
+                    .as_str()
+            )
+        );
+        assert_eq!(n.synced_cloud_version, 8);
     }
 
     /// A PostgREST whose probe shows the row at our OCC base and whose PATCH
@@ -5572,6 +6453,7 @@ mod tests {
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
+                    local_parent_edge_modified_at: None,
                 }))
             })
         };

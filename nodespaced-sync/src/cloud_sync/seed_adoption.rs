@@ -311,7 +311,7 @@ mod tests {
             String::new(),
             json!({ "person": { "email": email } }),
         );
-        apply_node_upsert(ns, CLOUD, &node, 1).await.unwrap();
+        apply_node_upsert(ns, CLOUD, &node, 1, None).await.unwrap();
     }
 
     async fn open_collisions(ns: &Arc<NodeService>) -> usize {
@@ -572,7 +572,7 @@ mod tests {
             ] {
                 let node =
                     nodespace_core::Node::new_with_id(id.into(), ty.into(), content.into(), props);
-                apply_node_upsert(&r.ns, id, &node, 1).await.unwrap();
+                apply_node_upsert(&r.ns, id, &node, 1, None).await.unwrap();
             }
             pull_cloud_person(&r.ns, EMAIL).await;
             adopt_local_seed(&r.ns, &r.state, None, Phase::SessionStart)

@@ -52,6 +52,9 @@ moka = { version = "0.12", features = ["sync"] }
 # Time
 chrono = { version = "0.4", features = ["serde"] }
 
+# Content fingerprints of synced notes (field-wise merge of a move and an edit)
+sha2 = "0.10"
+
 # Embedded per-node sync-state table. Uses the libsql SQLite fork (exposed as the
 # `rusqlite` crate) so it links the same bundled C library already pulled in
 # transitively via `nodespace-core`, rather than a second SQLite build whose

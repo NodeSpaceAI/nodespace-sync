@@ -28,6 +28,7 @@
 //! `insert_node_with_member_of` RPC.
 
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -456,6 +457,12 @@ pub struct PostgrestWriter {
     /// that classifies nothing; the daemon attaches the database's own with
     /// [`Self::with_built_in_gate`].
     built_in_gate: BuiltInGate,
+    /// The device's durable record of the cloud parent edges it has seen (applied from
+    /// the cloud, or its own that came back). An edge missing from it exists on this
+    /// device only: the evidence that the device itself moved the note, which the
+    /// stale-edge backstop needs before it retires another device's parent edge. `None`
+    /// (tests, tools) answers "unknown".
+    known_edges: Option<Arc<Mutex<crate::state::SyncStateManager>>>,
 }
 
 /// A request was not sent because it names an AI chat (or something under one) while
@@ -553,7 +560,22 @@ impl PostgrestWriter {
             echo,
             chat_gate: ChatGate::by_type_only(),
             built_in_gate: BuiltInGate::default(),
+            known_edges: None,
         }
+    }
+
+    /// Attach the device's record of the cloud parent edges it knows (see
+    /// [`Self::known_edges`]). The daemon's sweep writer is built with one.
+    pub fn with_known_edges(mut self, state: Arc<Mutex<crate::state::SyncStateManager>>) -> Self {
+        self.known_edges = Some(state);
+        self
+    }
+
+    /// The device's record of the cloud parent edges it knows, for the callers that
+    /// decide whether a local parent edge is a move made here (see
+    /// `crate::push::supabase::local_parent_edge_is_local_only`). `None`: none kept.
+    pub fn known_edges(&self) -> Option<&Arc<Mutex<crate::state::SyncStateManager>>> {
+        self.known_edges.as_ref()
     }
 
     /// Attach the database's chat gate (its setting and local store). Every
@@ -1449,7 +1471,7 @@ impl PostgrestWriter {
                 ("id".to_string(), format!("eq.{id}")),
                 (
                     "select".to_string(),
-                    format!("{extra_columns}version,modified_at,is_deleted,relationships!out_node(in_node,created_at,sync_seq)"),
+                    format!("{extra_columns}version,modified_at,is_deleted,relationships!out_node(in_node,created_at,sync_seq,properties)"),
                 ),
                 (
                     "relationships.relationship_type".to_string(),
@@ -1656,6 +1678,10 @@ pub struct CloudNodeProbe {
     /// sweep toward deleting a peer's real edge on nothing more than a parse
     /// failure. Treat `None` as "no evidence, leave it alone".
     ///
+    /// This is when the cloud RECEIVED the edge; a move pushed long after it was made has
+    /// the move's own time in [`Self::parent_edge_moved_at`], which decides a move
+    /// comparison (see [`Self::parent_edge_time`]).
+    ///
     /// `created_at`, not `modified_at`: the `relationships` table has no
     /// `modified_at` column (confirmed against `nodespace-cloud`'s tenant
     /// schema — only `id, in_node, out_node, relationship_type, properties,
@@ -1673,6 +1699,11 @@ pub struct CloudNodeProbe {
     /// skew), unlike the client-set `modified_at` the top-level `nodes` row
     /// carries.
     pub parent_edge_created_at: Option<DateTime<Utc>>,
+    /// When the device that wrote the parent edge made the move (`properties.moved_at`,
+    /// that device's clock), when it recorded one. A move pushed long after it was made
+    /// (the device was offline) has a `created_at` that is only its arrival time; this is
+    /// the move's own. See [`Self::parent_edge_time`].
+    pub parent_edge_moved_at: Option<DateTime<Utc>>,
     /// The parent `has_child` edge's own `sync_seq` — the row's write-generation
     /// counter, bumped by a `relationships_sync_seq` `BEFORE INSERT OR UPDATE`
     /// trigger on EVERY write to the row, including an ordinary same-edge UPSERT
@@ -1685,6 +1716,38 @@ pub struct CloudNodeProbe {
     /// `crate::push::supabase::repush_parent_move`) must decline to delete
     /// rather than guess when it has no snapshot to guard against a race.
     pub parent_edge_sync_seq: Option<i64>,
+}
+
+impl CloudNodeProbe {
+    /// How old the cloud's parent edge is, for comparing against a move made on
+    /// another device: when its writer made the move if it said so, else when the
+    /// cloud wrote the edge. `None` = no evidence.
+    pub fn parent_edge_time(&self) -> Option<DateTime<Utc>> {
+        earlier_of_move_and_arrival(self.parent_edge_moved_at, self.parent_edge_created_at)
+    }
+}
+
+/// The time of an edge for a move comparison: when its writer says the move was made, but
+/// never later than the cloud received it (a move cannot arrive before it is made, so a
+/// later claim is a clock running ahead and is held to the arrival), else the arrival.
+pub fn earlier_of_move_and_arrival(
+    moved_at: Option<DateTime<Utc>>,
+    created_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match (moved_at, created_at) {
+        (Some(moved), Some(arrived)) => Some(moved.min(arrived)),
+        (moved, arrived) => moved.or(arrived),
+    }
+}
+
+/// The time a pushed `has_child` edge says its move was made, read from its
+/// `properties` (`moved_at`, RFC 3339). `None` when absent or unreadable.
+pub fn edge_moved_at(properties: &Value) -> Option<DateTime<Utc>> {
+    properties
+        .get("moved_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
 }
 
 /// Parse a `probe_node` embedded-select response body into a [`CloudNodeProbe`].
@@ -1740,6 +1803,9 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc));
+    let parent_edge_moved_at = parent_edge
+        .and_then(|edge| edge.get("properties"))
+        .and_then(edge_moved_at);
     // Same "no evidence, never guess" posture as `parent_edge_created_at` —
     // see the field doc on `parent_edge_sync_seq`.
     let parent_edge_sync_seq = parent_edge
@@ -1762,6 +1828,7 @@ fn parse_probe_response(body: &str) -> Result<Option<CloudNodeProbe>> {
         is_deleted,
         parent_id,
         parent_edge_created_at,
+        parent_edge_moved_at,
         parent_edge_sync_seq,
     }))
 }
@@ -1782,6 +1849,8 @@ pub struct ParentEdge {
     /// it is deliberately stable across a same-parent reorder UPSERT. It must
     /// NOT be used to guard the DELETE itself; see `sync_seq` below.
     pub created_at: Option<DateTime<Utc>>,
+    /// When the writing device made the move (`properties.moved_at`), when it said so.
+    pub moved_at: Option<DateTime<Utc>>,
     /// The edge row's `sync_seq` — its write-generation counter, bumped by ANY
     /// write to the row (a `relationships_sync_seq` `BEFORE INSERT OR UPDATE`
     /// trigger), including an ordinary same-edge UPSERT re-affirmation that
@@ -1794,6 +1863,14 @@ pub struct ParentEdge {
     pub sync_seq: i64,
     /// The sibling `order` the edge carries in its `properties`; `None` when absent.
     pub order: Option<f64>,
+}
+
+impl ParentEdge {
+    /// How old the edge is for a move comparison: its writer's own move time if it
+    /// said so, else when the cloud wrote it.
+    pub fn at(&self) -> Option<DateTime<Utc>> {
+        earlier_of_move_and_arrival(self.moved_at, self.created_at)
+    }
 }
 
 /// Parse a `parent_edges` response body — a plain (un-embedded) `relationships`
@@ -1848,9 +1925,11 @@ fn parse_parent_edges_response(body: &str) -> Result<Vec<ParentEdge>> {
                 .get("properties")
                 .and_then(|p| p.get("order"))
                 .and_then(Value::as_f64);
+            let moved_at = row.get("properties").and_then(edge_moved_at);
             Some(ParentEdge {
                 in_node,
                 created_at,
+                moved_at,
                 sync_seq,
                 order,
             })
@@ -1969,6 +2048,64 @@ mod tests {
             )
         );
         assert_eq!(probe.parent_edge_sync_seq, Some(42));
+    }
+
+    /// A move cannot arrive before it was made: a move time later than the cloud's own
+    /// receipt time is a clock running ahead and is held to the receipt time, so such a
+    /// device cannot out-vote later moves until real time catches up.
+    #[test]
+    fn a_move_time_later_than_its_arrival_is_held_to_the_arrival() {
+        let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let early = Some(ts("2026-07-20T00:00:00+00:00"));
+        let late = Some(ts("2026-07-28T00:00:00+00:00"));
+        assert_eq!(earlier_of_move_and_arrival(early, late), early);
+        assert_eq!(earlier_of_move_and_arrival(late, early), early);
+        assert_eq!(earlier_of_move_and_arrival(None, late), late);
+        assert_eq!(earlier_of_move_and_arrival(early, None), early);
+        assert_eq!(earlier_of_move_and_arrival(None, None), None);
+    }
+
+    /// The move time an edge says (`properties.moved_at`) wins over the time the cloud
+    /// wrote it, in the probe and in the parent-edge list alike; absent or unreadable
+    /// it falls back to the cloud's write time.
+    #[test]
+    fn a_pushed_move_time_is_the_edge_time_when_present() {
+        let probe = parse_probe_response(
+            &json!([{
+                "version": 1, "modified_at": "2026-07-20T00:00:00+00:00", "is_deleted": false,
+                "relationships": [{
+                    "in_node": "p", "created_at": "2026-07-28T00:00:00+00:00", "sync_seq": 3,
+                    "properties": { "moved_at": "2026-07-21T00:00:00+00:00" }
+                }]
+            }])
+            .to_string(),
+        )
+        .unwrap()
+        .unwrap();
+        let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        assert_eq!(
+            probe.parent_edge_time(),
+            Some(ts("2026-07-21T00:00:00+00:00"))
+        );
+        assert_eq!(
+            probe.parent_edge_created_at,
+            Some(ts("2026-07-28T00:00:00+00:00"))
+        );
+
+        let edges = parse_parent_edges_response(
+            &json!([
+                { "in_node": "p1", "created_at": "2026-07-28T00:00:00+00:00", "sync_seq": 1,
+                  "properties": { "moved_at": "2026-07-21T00:00:00+00:00" } },
+                { "in_node": "p2", "created_at": "2026-07-28T00:00:00+00:00", "sync_seq": 2,
+                  "properties": { "moved_at": "garbage" } },
+                { "in_node": "p3", "created_at": "2026-07-28T00:00:00+00:00", "sync_seq": 3 },
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(edges[0].at(), Some(ts("2026-07-21T00:00:00+00:00")));
+        assert_eq!(edges[1].at(), Some(ts("2026-07-28T00:00:00+00:00")));
+        assert_eq!(edges[2].at(), Some(ts("2026-07-28T00:00:00+00:00")));
     }
 
     #[test]

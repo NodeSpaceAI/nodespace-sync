@@ -207,6 +207,26 @@ pub struct NodeSyncState {
     /// The sweep skips a row whose local version has not moved past this.
     #[serde(default)]
     pub converged_local_version: u64,
+    /// Digest of the content (text, properties, type, lifecycle) this device and the
+    /// cloud last held in common, set wherever a pull landed the cloud's row or a push
+    /// was acknowledged. It is the base of the three-way merge that lets a text edit on
+    /// one device and a move on another both survive (`crate::merge`). `None` = unknown,
+    /// which reads as "edited here", the behaviour before the merge existed.
+    #[serde(default)]
+    pub synced_content: Option<String>,
+    /// The cloud's own version of the row that held `synced_content` (`0` = unknown).
+    /// Unlike the sweep mark it is never lowered into local version space, so a cloud
+    /// row with a higher number is certainly a newer one, never a stale re-delivery.
+    #[serde(default)]
+    pub synced_cloud_version: u64,
+    /// A pull landed the cloud's row over a local row that had changed since it was
+    /// last confirmed (a move not yet pushed, or an edit the cloud's text replaced). The
+    /// landing confirms the row, so nothing else says the local PLACE may still be
+    /// ahead of the cloud's: this flag keeps the node in the push sweep, and keeps a
+    /// replayed older cloud parent edge from moving it back, until the sweep has
+    /// settled its parent edge.
+    #[serde(default)]
+    pub pending_move: bool,
 }
 
 impl NodeSyncState {
@@ -221,6 +241,9 @@ impl NodeSyncState {
             confirmed_local_version: 0,
             incoming_from_cloud: false,
             converged_local_version: 0,
+            synced_content: None,
+            synced_cloud_version: 0,
+            pending_move: false,
         }
     }
 }
@@ -485,6 +508,9 @@ mod tests {
             confirmed_local_version: 0,
             incoming_from_cloud: false,
             converged_local_version: 7,
+            synced_content: Some("digest".to_string()),
+            synced_cloud_version: 9,
+            pending_move: true,
         };
 
         let json = serde_json::to_string(&state).expect("serialization failed");

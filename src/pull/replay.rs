@@ -29,7 +29,7 @@ pub const NODE_SELECT: &str =
 /// Explicit column projection for the relationship replay — only the columns
 /// [`crate::pull::supabase::SupabaseRelationship`] deserializes. `select=*` also
 /// streamed the unused `version` and `created_at`.
-pub const REL_SELECT: &str = "id,in_node,out_node,relationship_type,properties,sync_seq";
+pub const REL_SELECT: &str = "id,in_node,out_node,relationship_type,properties,sync_seq,created_at";
 
 /// PostgREST query params selecting the half-open `sync_seq` window `(lo, hi]`,
 /// projected to `select` (the caller passes [`NODE_SELECT`] / [`REL_SELECT`]),

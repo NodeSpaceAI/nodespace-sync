@@ -102,14 +102,31 @@ pub struct SupabaseRelationship {
     pub in_node: String,
     pub out_node: String,
     pub relationship_type: String,
-    /// Edge properties (currently always `{}` for `has_child` — TEXT ids removed
-    /// the `__sym_*` markers the symbolic bridge used).
+    /// Edge properties: a `has_child` edge carries its sibling `order` and, when a
+    /// device moved the note, `moved_at` (see [`Self::edge_time`]).
     #[serde(default)]
     pub properties: Value,
     /// Server-assigned monotonic cursor (T1 `sync_seq`), used by the relationship
     /// replay to page and advance independent of the node cursor.
     #[serde(default)]
     pub sync_seq: i64,
+    /// When the cloud wrote this edge row (server time; a reparent is always a new row, a
+    /// same-parent reorder keeps it). The evidence of how old the edge is, against a local
+    /// move of the same note. `None` when the transport carried none.
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+impl SupabaseRelationship {
+    /// How old this edge is for a move comparison: when its writer made the move if it
+    /// said so (`properties.moved_at`), else when the cloud wrote it. `None` = no
+    /// evidence.
+    pub fn edge_time(&self) -> Option<DateTime<Utc>> {
+        crate::push::postgrest::earlier_of_move_and_arrival(
+            crate::push::postgrest::edge_moved_at(&self.properties),
+            self.created_at,
+        )
+    }
 }
 
 /// A decoded, Core-shaped change ready for the apply closure. The Supabase
@@ -232,6 +249,23 @@ impl RemoteApply {
         match self {
             RemoteApply::NodeUpsert { node } if !node.is_deleted => {
                 Some((node.id.clone(), node.version.max(0) as u64))
+            }
+            _ => None,
+        }
+    }
+
+    /// The content fingerprint (see [`crate::merge::content_fingerprint`]) of the live
+    /// node row this change carries: what a device that applied it holds in common with
+    /// the cloud. `None` for edges, deletes and tombstones.
+    pub fn synced_content(&self) -> Option<String> {
+        match self {
+            RemoteApply::NodeUpsert { node } if !node.is_deleted => {
+                Some(crate::merge::content_fingerprint(
+                    &node.node_type,
+                    &node.content,
+                    &node.properties,
+                    &node.lifecycle_status,
+                ))
             }
             _ => None,
         }
@@ -713,6 +747,31 @@ mod tests {
         del.table = "relationships".into();
         let apply = map_change(&del).unwrap().unwrap();
         assert!(matches!(&apply, RemoteApply::RelDelete { rel } if rel.id == "r1"));
+    }
+
+    /// The edge row's own age travels with it, from the replay select and the realtime
+    /// record alike: the pull compares it with a move made here.
+    #[test]
+    fn a_relationship_carries_the_age_of_its_edge() {
+        let rel: SupabaseRelationship = serde_json::from_value(serde_json::json!({
+            "id": "e1", "in_node": "p", "out_node": "c", "relationship_type": "has_child",
+            "properties": {}, "sync_seq": 3, "created_at": "2026-10-14T05:12:55.661745+00:00",
+        }))
+        .unwrap();
+        assert_eq!(
+            rel.created_at.map(|t| t.timestamp()),
+            Some(1_791_954_775),
+            "{rel:?}"
+        );
+        let bare: SupabaseRelationship = serde_json::from_value(serde_json::json!({
+            "id": "e1", "in_node": "p", "out_node": "c", "relationship_type": "has_child",
+        }))
+        .unwrap();
+        assert!(
+            bare.created_at.is_none(),
+            "an edge without a time is no evidence"
+        );
+        assert!(crate::pull::replay::REL_SELECT.contains("created_at"));
     }
 
     #[test]

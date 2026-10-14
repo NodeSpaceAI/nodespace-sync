@@ -196,6 +196,11 @@ impl LocalResolver for DaemonLocalResolver {
                     synced_mark_version(landed.max(0) as u64, core.version.max(0) as u64),
                     landed.max(0) as u64,
                 );
+                st.record_synced_content(
+                    &core.id,
+                    nodespace_sync::merge::fingerprint_of_node(&core),
+                    core.version.max(0) as u64,
+                );
                 if let Err(e) = st.flush_node_marks() {
                     warn!(node_id, error = %e, "conflict resolved: could not persist the sync mark");
                 }
