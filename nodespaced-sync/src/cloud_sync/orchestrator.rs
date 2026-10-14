@@ -528,6 +528,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Raised by the live push path when the database refuses a write (row-level
         // security); the status watcher answers it with a status check.
         let rls_rejection = Arc::new(Notify::new());
+        // Raised by the live push when a change could not be sent for a reason that may
+        // clear, and by the realtime gap catch-up once the channels are re-joined and
+        // replayed: the unsynced-push sweep (below) answers both with a retry pass.
+        let push_failed = Arc::new(Notify::new());
+        let push_recovered = Arc::new(Notify::new());
         // Held while a catch-up cycle or the timed collection reconcile runs, so the
         // three never overlap on the shared sync state.
         let catch_up_lock = Arc::new(Mutex::new(()));
@@ -556,6 +561,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             sync_state: Some(handles.sync_state.clone()),
             conflicts: Some(conflicts.clone()),
             rls_rejection: Some(rls_rejection.clone()),
+            push_failed: Some(push_failed.clone()),
             chat_gate: chat_gate.clone(),
             built_in_gate: built_in_gate.clone(),
         });
@@ -759,6 +765,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let mut sweep_done_rx = sweep_done_rx.clone();
             let catch_up_lock = catch_up_lock.clone();
             let rls_rejection = rls_rejection.clone();
+            let push_recovered = push_recovered.clone();
             // The LIVE token bus, not the seed JWT: a gap caused by a token rotation
             // is reported after the new identity joined, so the seed may already be
             // expired by the time this replays.
@@ -805,6 +812,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         // escalated the backoff to no longer describes anything. A
                         // later gap deserves its first retry promptly.
                         retry = GAP_CATCH_UP_RETRY;
+                        // The channels were (re-)joined with nothing to replay, so the
+                        // cloud is reachable and the pull side is level: whatever the
+                        // push side owes is offered again now (an outage that only
+                        // refused writes opens no gap).
+                        push_recovered.notify_one();
                         continue;
                     }
                     // Keep two cycles from running back to back. Every failed live
@@ -840,6 +852,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     }
                     if completed {
                         retry = GAP_CATCH_UP_RETRY;
+                        // Only now: a push pass that ran before the replay would
+                        // reconcile this device's stale edits against cloud rows whose
+                        // newer content it has not pulled yet, and win the comparison
+                        // it should lose.
+                        push_recovered.notify_one();
                         continue;
                     }
                     // The cycle did not fully catch up, so the cursor is still held and
@@ -906,9 +923,17 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let sweep_cancel = cancel.clone();
             let sweep_token_rx = token_rx.clone();
             let enable_sync_rx = handles.enable_sync_rx.clone();
+            let sweep_push_failed = push_failed.clone();
+            let sweep_recovered = push_recovered.clone();
             tokio::spawn(async move {
                 sweep_ctx
-                    .run(sweep_token_rx, events, enable_sync_rx, sweep_cancel)
+                    .run(
+                        sweep_token_rx,
+                        events,
+                        enable_sync_rx,
+                        PushRetrySignals::new(sweep_push_failed, sweep_recovered),
+                        sweep_cancel,
+                    )
                     .await
             })
         };
@@ -1215,6 +1240,87 @@ struct PushSweepContext {
     chat_gate: ChatGate,
 }
 
+/// First wait before a failed push is offered again.
+const PUSH_RETRY_BASE: Duration = Duration::from_secs(2);
+/// Ceiling the wait grows to.
+const PUSH_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
+/// Failed attempts in a row after which the timer stops. A fault that has outlasted
+/// this many capped waits is not an outage the next attempt will find over; the next
+/// recovery signal, local create, failed live push or a restart starts the schedule
+/// again, so nothing is retried forever on a timer.
+const PUSH_RETRY_MAX_ATTEMPTS: u32 = 24;
+/// Floor on the spacing between a `recovered`-triggered pass and the previous pass.
+const PUSH_RETRY_MIN_SPACING: Duration = Duration::from_secs(2);
+
+/// What the live push consumer and the realtime catch-up tell the sweep.
+pub(crate) struct PushRetrySignals {
+    /// A live push could not send a change (transport fault, 5xx, anything left for the
+    /// sweep): arm the retry schedule.
+    pub push_failed: Arc<Notify>,
+    /// The realtime channels were re-joined and the pull gap replayed: push now.
+    pub recovered: Arc<Notify>,
+    /// First retry wait ([`PUSH_RETRY_BASE`] in production).
+    pub base: Duration,
+    /// Floor between a `recovered` pass and the previous one
+    /// ([`PUSH_RETRY_MIN_SPACING`] in production).
+    pub min_spacing: Duration,
+}
+
+impl PushRetrySignals {
+    pub(crate) fn new(push_failed: Arc<Notify>, recovered: Arc<Notify>) -> Self {
+        Self {
+            push_failed,
+            recovered,
+            base: PUSH_RETRY_BASE,
+            min_spacing: PUSH_RETRY_MIN_SPACING,
+        }
+    }
+}
+
+/// Exponential backoff with jitter for re-offering pushes that failed. Pure apart from
+/// the clock read in [`Self::next_deadline`], so the schedule is unit-testable.
+#[derive(Debug)]
+struct PushRetryBackoff {
+    attempts: u32,
+    base: Duration,
+}
+
+impl PushRetryBackoff {
+    fn new(base: Duration) -> Self {
+        Self { attempts: 0, base }
+    }
+
+    /// The wait before attempt number `attempts + 1`: `base * 2^attempts` capped, then
+    /// scaled by `jitter_unit` in `[0, 1)` to a factor in `[0.75, 1.25)` so devices that
+    /// failed together do not return together. `None` when the attempts are spent.
+    fn delay(&self, jitter_unit: f64) -> Option<Duration> {
+        if self.attempts >= PUSH_RETRY_MAX_ATTEMPTS {
+            return None;
+        }
+        let exp = self
+            .base
+            .saturating_mul(1u32 << self.attempts.min(16))
+            .min(PUSH_RETRY_CAP);
+        let factor = 0.75 + 0.5 * jitter_unit.clamp(0.0, 1.0);
+        Some(exp.mul_f64(factor))
+    }
+
+    /// Consume one attempt and return the instant the retry is due.
+    fn next_deadline(&mut self) -> Option<tokio::time::Instant> {
+        let wait = self.delay(rand::random::<f64>())?;
+        self.attempts += 1;
+        Some(tokio::time::Instant::now() + wait)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.attempts >= PUSH_RETRY_MAX_ATTEMPTS
+    }
+
+    fn reset(&mut self) {
+        self.attempts = 0;
+    }
+}
+
 /// What the sweep decided about a node the cloud already held.
 ///
 /// Only `Pushed` carries a version to record as synced, and it is the version the
@@ -1252,6 +1358,10 @@ enum ReconcileOutcome {
     /// Undecidable this pass (probe failed, row unreadable, or the OCC write
     /// raced). The node stays unsynced so the next sweep retries it.
     Deferred,
+    /// The probe or the write hit a fault that may clear (a transport error, a 5xx).
+    /// Not settled, so the node is offered again by the next attempt; the caller
+    /// schedules one.
+    Failed,
 }
 
 /// A push that fails with a class-23 CHECK-constraint violation (e.g. 23514
@@ -1282,16 +1392,86 @@ fn is_permanent_push_rejection(err: &anyhow::Error) -> bool {
 }
 
 impl PushSweepContext {
+    /// Is the pull side behind the cloud: a realtime gap whose replay has not run, or a
+    /// live apply that failed and is held for replay.
+    async fn pull_is_behind(&self) -> bool {
+        let st = self.sync_state.lock().await;
+        st.pull_gap().is_some() || st.failed_live_apply_floor().is_some()
+    }
+
+    /// Run both sweep passes once and report whether anything is worth another attempt
+    /// (a transport fault or a 5xx left work undone). An `Err` (the local store was
+    /// unreadable) counts as such: it is as likely to clear as a network fault.
+    async fn run_pass(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+        what: &str,
+        reconcile_pending: &mut bool,
+    ) -> bool {
+        let mut retry = false;
+        match self.push_unsynced_once(jwt, cancel).await {
+            Ok(r) => retry |= r,
+            Err(e) => {
+                retry = true;
+                warn!(error = %e, "unsynced push sweep ({what}) errored — node/edge sync unaffected");
+            }
+        }
+        // Removals made while one side was offline, BEFORE the membership sweep below:
+        // that sweep re-sends every local membership, so a membership another device
+        // removed in the cloud would otherwise be put straight back. Owed from the
+        // connect heal until one reconcile could judge; while it could not (cloud
+        // unreadable, answer cut short) the membership sweep is skipped, and the retry
+        // timer runs the reconcile again instead of waiting for the next connect.
+        if *reconcile_pending {
+            match self.reconcile_member_of_removals(jwt, cancel).await {
+                Ok(_) => *reconcile_pending = false,
+                Err(e) => {
+                    retry = true;
+                    warn!(error = %e, "membership removal reconcile ({what}) errored — membership sweep skipped this pass");
+                }
+            }
+        }
+        // Then converge any secondary memberships the live/event path missed.
+        if !*reconcile_pending {
+            match self.push_unsynced_memberships_once(jwt, cancel).await {
+                Ok(r) => retry |= r,
+                Err(e) => {
+                    retry = true;
+                    warn!(error = %e, "unsynced membership sweep ({what}) errored — sync unaffected");
+                }
+            }
+        }
+        retry
+    }
+
     /// Drive both sweep passes until cancelled. `token_rx`/`events`/`cancel` are
     /// per-invocation, not shared state, so they stay as run() args rather than
     /// context fields.
+    ///
+    /// Passes run on: the connect heal, a debounced local node-create, an EnableSync
+    /// bump, `push_failed` (the live push could not send something), `recovered` (the
+    /// realtime channels were re-joined and caught up) and the retry timer. The last is
+    /// armed whenever a pass leaves work undone and backs off exponentially with jitter
+    /// ([`PushRetryBackoff`]); the live-failure signal only ARMS that timer, so a stream
+    /// of failing live pushes cannot run passes back to back.
     async fn run(
         &self,
         token_rx: watch::Receiver<String>,
         mut events: broadcast::Receiver<EventEnvelope>,
         mut enable_sync_rx: watch::Receiver<u64>,
+        signals: PushRetrySignals,
         cancel: CancellationToken,
     ) {
+        let PushRetrySignals {
+            push_failed,
+            recovered,
+            base,
+            min_spacing,
+        } = signals;
+        let mut backoff = PushRetryBackoff::new(base);
+        // When the next retry pass of failed pushes is due; `None` while nothing is owed.
+        let mut retry_at: Option<tokio::time::Instant> = None;
         // Children whose parent link could not be pushed yet (the child or its parent
         // is not in the cloud), retried a few times on a timer and then left to the
         // next connect-time heal.
@@ -1301,34 +1481,20 @@ impl PushSweepContext {
         // retried on the same timer.
         let mut full_pending = false;
         // When the next timed retry of `deferred_children` is due.
-        let mut retry_at: Option<tokio::time::Instant>;
+        let mut heal_retry_at: Option<tokio::time::Instant>;
+        // The connect heal's removal reconcile has not judged yet (see `run_pass`).
+        let mut reconcile_pending = true;
         // Connect-time heal: push anything imported while the socket was down. Runs
         // even when sync is disabled (`push_unsynced_once` gates on `sync_enabled`
         // internally and no-ops); the enable-sync arm below re-runs it once the user
         // opts in on this already-live connection.
         {
             let jwt = token_rx.borrow().clone();
-            if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
-                warn!(error = %e, "unsynced push sweep (connect heal) errored — node/edge sync unaffected");
-            }
-            // Removals made while one side was offline, BEFORE the membership sweep
-            // below: that sweep re-sends every local membership, so a membership
-            // another device removed in the cloud would otherwise be put straight back.
-            // When the reconcile could not judge (cloud unreadable, answer cut short) the
-            // membership sweep is skipped for this connect: it would re-send a membership
-            // another device removed. The next connect retries both.
-            let reconciled = match self.reconcile_member_of_removals(&jwt, &cancel).await {
-                Ok(_) => true,
-                Err(e) => {
-                    warn!(error = %e, "membership removal reconcile (connect heal) errored — membership sweep skipped this connect");
-                    false
-                }
-            };
-            // Then converge any secondary memberships the live/event path missed.
-            if reconciled {
-                if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
-                    warn!(error = %e, "unsynced membership sweep (connect heal) errored — sync unaffected");
-                }
+            if self
+                .run_pass(&jwt, &cancel, "connect heal", &mut reconcile_pending)
+                .await
+            {
+                retry_at = backoff.next_deadline();
             }
             // Then every parent link the cloud lacks, workspace-wide: a bulk import
             // announces each node but no link, so a node pushed live is marked synced
@@ -1340,7 +1506,7 @@ impl PushSweepContext {
                     full_pending = true;
                 }
             }
-            retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
+            heal_retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
             // And remember which memberships the cloud now holds: the base the next
             // reconcile judges a removal against.
             if let Err(e) = self.record_synced_memberships(&jwt, &cancel).await {
@@ -1350,6 +1516,7 @@ impl PushSweepContext {
         // Mark the current enable-sync generation seen so the first `changed()` waits
         // for a genuine EnableSync bump, not the initial value.
         enable_sync_rx.borrow_and_update();
+        let mut last_pass = tokio::time::Instant::now();
 
         loop {
             // Wait for a trigger: a local node-create that may have left unsynced
@@ -1360,6 +1527,15 @@ impl PushSweepContext {
             // heal below. `heal_all` when events were missed (then every node is one).
             let mut created: HashSet<String> = std::mem::take(&mut deferred_children);
             let mut heal_all = false;
+            let mut from_timer = false;
+            let mut from_recovered = false;
+            let due = retry_at;
+            let timer = async move {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -1368,6 +1544,41 @@ impl PushSweepContext {
                     if res.is_err() {
                         return;
                     }
+                    immediate = true;
+                }
+                _ = recovered.notified() => {
+                    from_recovered = true;
+                    // The cloud is reachable again and the pull side has caught up:
+                    // whatever the push side owes goes now, spaced
+                    // from the previous pass so a flapping socket cannot spin it.
+                    immediate = true;
+                    // Not a fresh start: while passes keep failing a flapping socket
+                    // must not hold the schedule at its first step. A spent schedule
+                    // starts over, since this signal is itself the reason to try.
+                    if backoff.exhausted() {
+                        backoff.reset();
+                    }
+                    let spacing = min_spacing;
+                    let since = last_pass.elapsed();
+                    if since < spacing {
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = tokio::time::sleep(spacing - since) => {}
+                        }
+                    }
+                }
+                _ = push_failed.notified() => {
+                    // Arm a retry if none is pending; never sooner than the backoff
+                    // already scheduled.
+                    if retry_at.is_none() {
+                        backoff.reset();
+                        retry_at = backoff.next_deadline();
+                    }
+                    deferred_children = created;
+                    continue;
+                }
+                _ = timer => {
+                    from_timer = true;
                     immediate = true;
                 }
                 ev = events.recv() => match ev {
@@ -1383,7 +1594,7 @@ impl PushSweepContext {
                     Err(broadcast::error::RecvError::Lagged(_)) => heal_all = true, // missed events — sweep to be safe
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
-                _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() => {
+                _ = tokio::time::sleep_until(heal_retry_at.unwrap_or_else(tokio::time::Instant::now)), if heal_retry_at.is_some() => {
                     deferred_attempts += 1;
                     immediate = true;
                 }
@@ -1413,12 +1624,40 @@ impl PushSweepContext {
                     }
                 }
             }
-            let jwt = token_rx.borrow().clone();
-            if let Err(e) = self.push_unsynced_once(&jwt, &cancel).await {
-                warn!(error = %e, "unsynced push sweep errored — node/edge sync unaffected");
+            // A retry that fires while the pull side is behind (a realtime gap not yet
+            // replayed, a failed live apply) would reconcile stale local edits against
+            // cloud rows whose newer content has not arrived, and win the comparison it
+            // should lose. The replay's completion raises `recovered`, which runs the
+            // pass; this just waits another step.
+            if (from_timer || from_recovered) && self.pull_is_behind().await {
+                debug!("unsynced push sweep: retry deferred until the pull side has caught up");
+                // A `recovered` pass needs no timer: the replay that closes the gap
+                // raises the signal again.
+                if from_timer {
+                    retry_at = backoff.next_deadline();
+                }
+                deferred_children = created;
+                continue;
             }
-            if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
-                warn!(error = %e, "unsynced membership sweep errored — sync unaffected");
+            let jwt = token_rx.borrow().clone();
+            let again = self
+                .run_pass(&jwt, &cancel, "trigger", &mut reconcile_pending)
+                .await;
+            last_pass = tokio::time::Instant::now();
+            if again {
+                // Still owed: back off (a pass that was itself a retry escalates, a
+                // fresh trigger starts from the first step). `None` once the attempts
+                // are spent; the next signal or restart starts over.
+                // A fresh trigger (a create, an opt-in) starts the schedule only when
+                // none is running: during an outage each create must not hold the
+                // wait at its first step.
+                if !from_timer && !from_recovered && retry_at.is_none() {
+                    backoff.reset();
+                }
+                retry_at = backoff.next_deadline();
+            } else {
+                backoff.reset();
+                retry_at = None;
             }
             // The parent links of whatever this burst created (or an earlier pass
             // could not finish). Nothing to do when no node was created.
@@ -1438,7 +1677,8 @@ impl PushSweepContext {
                         full_pending = full;
                     }
                 }
-                retry_at = next_heal_retry(&deferred_children, full_pending, deferred_attempts);
+                heal_retry_at =
+                    next_heal_retry(&deferred_children, full_pending, deferred_attempts);
             }
         }
     }
@@ -1666,7 +1906,7 @@ impl PushSweepContext {
         &self,
         jwt: &str,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         // Defense in depth: never upload this database's graph unless the user opted in.
         // The GUI flips `sync_enabled` via the first-sync consent modal's EnableSync at
         // consent time (after sign-in); `--auto-signin` sets it at boot. If neither ran,
@@ -1677,8 +1917,12 @@ impl PushSweepContext {
             .await
             .map_err(|e| anyhow!(e.to_string()))?
         {
-            return Ok(());
+            return Ok(false);
         }
+        // Set when something this pass could not finish is worth another attempt later
+        // (a transport fault or a 5xx). A refusal of the person's access is not one: it
+        // is an answer, not a fault, and the status watcher decides what it means.
+        let mut retry = false;
 
         // Re-issue deletes the live push could not send (offline, a 5xx). This has to
         // run BEFORE the unsynced-node scan and outside its early return: a deleted
@@ -1686,6 +1930,12 @@ impl PushSweepContext {
         // surface it and an empty unsynced set says nothing about outstanding deletes.
         nodespace_sync::push::supabase::retry_pending_deletes(&self.writer, jwt, &self.sync_state)
             .await;
+        // A delete the cloud still has not taken stays in the outbox; nothing else would
+        // ask again, so the retry schedule has to. Refused and withheld deletes leave the
+        // outbox, so this cannot loop on them.
+        if !self.sync_state.lock().await.pending_deletes().is_empty() {
+            retry = true;
+        }
 
         // Snapshot local nodes. Symbolic/system scaffolding the UUID-keyed cloud can't
         // hold is skipped (same gate the migration push uses).
@@ -1782,7 +2032,7 @@ impl PushSweepContext {
                     "unsynced push sweep: every unsynced node is permanently rejected or already settled this connection — converged, nothing to push"
                 );
             }
-            return Ok(());
+            return Ok(retry);
         }
         info!(
             count = unsynced.len(),
@@ -1840,7 +2090,7 @@ impl PushSweepContext {
             let mut settled_here: HashSet<String> = HashSet::new();
             for page in known.chunks(PUSH_PAGE_SIZE) {
                 if cancel.is_cancelled() {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let owned: Vec<(String, nodespace_core::Node)> = page
                     .iter()
@@ -1896,7 +2146,7 @@ impl PushSweepContext {
             .collect();
         for page in present.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
-                return Ok(());
+                return Ok(false);
             }
             // Own the shared handles (cheap Arc-backed writer clone, owned jwt /
             // collection) and `move` them into the mapping closure so it captures
@@ -1990,6 +2240,7 @@ impl PushSweepContext {
                         newly_poisoned.push(id.clone());
                     }
                     Err(e) => {
+                        retry = true;
                         warn!(node = %id, error = %e, "unsynced push sweep: node push errored — retry next sweep")
                     }
                 }
@@ -2015,9 +2266,10 @@ impl PushSweepContext {
         let mut reconcile_pushed = 0;
         let mut cloud_won = 0;
         let mut deferred = 0;
+        let mut failed = 0;
         for page in to_reconcile.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
-                return Ok(());
+                return Ok(false);
             }
             // Materialise owned pairs before streaming, for the same reason the
             // insert pass does: a stream item borrowed from `by_id` trips the
@@ -2099,6 +2351,13 @@ impl PushSweepContext {
                     // Undecidable this pass. Record the local version it was
                     // undecidable AT, so the node stops being re-probed on every
                     // trigger but starts again the moment a real local edit lands.
+                    // A transport fault or 5xx while probing or writing. Unlike a deferral
+                    // it is NOT recorded as settled: the node must be picked up again
+                    // on the next attempt, with no new local edit to re-arm it.
+                    ReconcileOutcome::Failed => {
+                        retry = true;
+                        failed += 1;
+                    }
                     ReconcileOutcome::Deferred => {
                         deferred += 1;
                         if let Some(&local_v) = local_versions.get(&id) {
@@ -2157,7 +2416,7 @@ impl PushSweepContext {
         let edge_limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(PUSH_CONCURRENCY));
         for page in edge_parents.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
-                return Ok(());
+                return Ok(false);
             }
             let ns = self.node_service.clone();
             let writer = self.writer.clone();
@@ -2197,6 +2456,7 @@ impl PushSweepContext {
                         }
                     }
                     Err(e) => {
+                        retry = true;
                         warn!(parent = %parent, error = %e, "unsynced push sweep: edge push errored")
                     }
                 }
@@ -2214,11 +2474,13 @@ impl PushSweepContext {
             converged,
             cloud_won,
             deferred,
+            failed,
             rls_rejected,
             edges,
+            retry,
             "unsynced push sweep: complete"
         );
-        Ok(())
+        Ok(retry)
     }
 
     /// Drain a page's accumulated sync marks and poison entries into the durable
@@ -2342,7 +2604,7 @@ impl PushSweepContext {
             }
             Err(e) => {
                 warn!(node = %id, error = %e, "unsynced push sweep: cloud probe failed — deferring");
-                return ReconcileOutcome::Deferred;
+                return ReconcileOutcome::Failed;
             }
         };
         let cloud_v = cloud_version_for_echo(cloud.version, id);
@@ -2578,7 +2840,7 @@ impl PushSweepContext {
             }
             Err(e) => {
                 warn!(node = %id, error = %e, "unsynced push sweep: reconcile update errored — retry next sweep");
-                ReconcileOutcome::Deferred
+                ReconcileOutcome::Failed
             }
         }
     }
@@ -2790,13 +3052,13 @@ impl PushSweepContext {
         &self,
         jwt: &str,
         cancel: &CancellationToken,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         // Same consent gate as the node sweep — never upload this graph unopted-in.
         if !crate::sync_settings::get_sync_enabled(&self.node_service)
             .await
             .map_err(|e| anyhow!(e.to_string()))?
         {
-            return Ok(());
+            return Ok(false);
         }
 
         let edges = self
@@ -2834,19 +3096,20 @@ impl PushSweepContext {
             }
         }
         if to_push.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         info!(
             count = to_push.len(),
             "unsynced membership sweep: pushing secondary memberships"
         );
 
+        let mut retry = false;
         let mut pushed = 0usize;
         let mut rls_rejected = 0usize;
         let mut newly_swept: Vec<String> = Vec::new();
         for page in to_push.chunks(PUSH_PAGE_SIZE) {
             if cancel.is_cancelled() {
-                return Ok(());
+                return Ok(false);
             }
             let writer = self.writer.clone();
             let jwt_owned = jwt.to_string();
@@ -2879,6 +3142,7 @@ impl PushSweepContext {
                     // Leave unswept so a later pass retries if access is granted.
                     Ok(WriteOutcome::NotApplied) => rls_rejected += 1,
                     Err(e) => {
+                        retry = true;
                         warn!(member = %member, collection = %collection, error = %e, "unsynced membership sweep: push errored — retry next sweep")
                     }
                 }
@@ -2890,8 +3154,11 @@ impl PushSweepContext {
                 swept.insert(k);
             }
         }
-        info!(pushed, rls_rejected, "unsynced membership sweep: complete");
-        Ok(())
+        info!(
+            pushed,
+            rls_rejected, retry, "unsynced membership sweep: complete"
+        );
+        Ok(retry)
     }
 }
 
@@ -7742,7 +8009,16 @@ mod tests {
         let cancel = CancellationToken::new();
         let sweep = {
             let cancel = cancel.clone();
-            tokio::spawn(async move { ctx.run(token_rx, events, enable_sync_rx, cancel).await })
+            tokio::spawn(async move {
+                ctx.run(
+                    token_rx,
+                    events,
+                    enable_sync_rx,
+                    PushRetrySignals::new(Arc::new(Notify::new()), Arc::new(Notify::new())),
+                    cancel,
+                )
+                .await
+            })
         };
 
         // Let the loop run its connect-time heal (gated → no-op) and park in the
@@ -7772,6 +8048,455 @@ mod tests {
 
         cancel.cancel();
         let _ = sweep.await;
+    }
+
+    // ── Pushes that fail are offered again (#741) ──────────────────────────────────
+
+    const ACCESS_REFUSED_BODY: &str =
+        r#"{"code":"42501","message":"not authorized to insert a node","hint":"access_refused"}"#;
+
+    /// A cloud that answers `status`/`body` to every request while `down` is set and
+    /// 201 (nodes), 200 (everything else) once it is cleared. Counts mutating requests.
+    fn flaky_cloud_script(
+        down: Arc<std::sync::atomic::AtomicBool>,
+        posts: Arc<std::sync::atomic::AtomicUsize>,
+        down_status: u16,
+        down_body: &'static str,
+    ) -> Arc<CloudScript> {
+        use std::sync::atomic::Ordering;
+        Arc::new(move |method, _path| {
+            if method == "POST" {
+                posts.fetch_add(1, Ordering::SeqCst);
+            }
+            if down.load(Ordering::SeqCst) {
+                return (down_status, down_body.to_string());
+            }
+            match method {
+                "POST" => (201, String::new()),
+                _ => (200, "[]".to_string()),
+            }
+        })
+    }
+
+    async fn wait_for(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+        for _ in 0..(secs * 100) {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    #[test]
+    fn retry_backoff_doubles_to_the_cap_with_bounded_jitter_and_runs_out() {
+        let mut b = PushRetryBackoff::new(Duration::from_secs(2));
+        // jitter 0.5 is the exact midpoint: factor 1.0.
+        assert_eq!(b.delay(0.5), Some(Duration::from_secs(2)));
+        assert_eq!(b.delay(0.0), Some(Duration::from_millis(1500)));
+        assert_eq!(b.delay(1.0), Some(Duration::from_millis(2500)));
+        let mut prev = Duration::ZERO;
+        let mut hit_cap = false;
+        for _ in 0..PUSH_RETRY_MAX_ATTEMPTS {
+            let d = b.delay(0.5).expect("attempts remain");
+            assert!(d >= prev, "never shrinks");
+            assert!(d <= PUSH_RETRY_CAP, "capped: {d:?}");
+            hit_cap |= d == PUSH_RETRY_CAP;
+            prev = d;
+            b.attempts += 1;
+        }
+        assert!(hit_cap, "the wait reaches the cap");
+        assert_eq!(b.delay(0.5), None, "a spent schedule stops the timer");
+        b.reset();
+        assert_eq!(b.delay(0.5), Some(Duration::from_secs(2)));
+        // jitter is clamped even for an out-of-range draw.
+        assert_eq!(b.delay(7.0), b.delay(1.0));
+    }
+
+    #[tokio::test]
+    async fn a_5xx_on_the_node_push_asks_for_a_retry_and_a_clean_pass_does_not() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _id) = local_node_with_edits(dir.path(), &[]).await;
+        let down = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let (base, _seen) =
+            spawn_scripted_cloud(flaky_cloud_script(down.clone(), posts.clone(), 503, "{}")).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        assert!(
+            ctx.push_unsynced_once("jwt", &cancel).await.unwrap(),
+            "a 503 leaves work to retry"
+        );
+        down.store(false, Ordering::SeqCst);
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(
+            !ctx.push_unsynced_once("jwt", &cancel).await.unwrap(),
+            "once everything landed nothing is owed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_access_refusal_is_an_answer_not_a_fault_and_never_asks_for_a_retry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _id) = local_node_with_edits(dir.path(), &[]).await;
+        let down = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let (base, _seen) =
+            spawn_scripted_cloud(flaky_cloud_script(down, posts, 403, ACCESS_REFUSED_BODY)).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+        for _ in 0..3 {
+            assert!(
+                !ctx.push_unsynced_once("jwt", &cancel).await.unwrap(),
+                "a refused insert is not retried on a timer"
+            );
+            assert!(
+                !ctx.push_unsynced_memberships_once("jwt", &cancel)
+                    .await
+                    .unwrap(),
+                "nor is a refused membership"
+            );
+        }
+    }
+
+    /// The probe of an already-present row failing with a 5xx used to settle the node
+    /// at its local version ("deferred"), which hid it from every later pass until a new
+    /// local edit. It must stay eligible and be reconciled once the cloud answers.
+    #[tokio::test]
+    async fn a_failed_probe_is_offered_again_instead_of_settled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &["offline edit"]).await;
+        let probe_down = Arc::new(AtomicBool::new(true));
+        let down = probe_down.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "POST" => (409, DUPLICATE_PK.to_string()),
+            "GET" if down.load(Ordering::SeqCst) => (503, "{}".to_string()),
+            "GET" => (
+                200,
+                r#"[{"version":7,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#.to_string(),
+            ),
+            "PATCH" => (200, r#"[{"version":8}]"#.to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&id, 1);
+            st.save().unwrap();
+        }
+        let cancel = CancellationToken::new();
+
+        assert!(
+            ctx.push_unsynced_once("jwt", &cancel).await.unwrap(),
+            "a probe that hit a 5xx asks for a retry"
+        );
+        assert!(
+            !seen.lock().unwrap().iter().any(|(m, _, _)| m == "PATCH"),
+            "nothing was written while the probe failed"
+        );
+        probe_down.store(false, Ordering::SeqCst);
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "PATCH" && p.contains(&format!("id=eq.{id}"))),
+            "the next pass reconciles the node although it was not edited again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_the_cloud_will_not_take_asks_for_a_retry_but_a_refused_one_does_not() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _id) = local_node_with_edits(dir.path(), &[]).await;
+        let gone = uuid::Uuid::new_v4().to_string();
+        let down = Arc::new(AtomicBool::new(true));
+        let refused = Arc::new(AtomicBool::new(false));
+        let (d, r) = (down.clone(), refused.clone());
+        let script: Arc<CloudScript> = Arc::new(move |method, _path| {
+            if method == "PATCH" && d.load(Ordering::SeqCst) {
+                return (503, "{}".to_string());
+            }
+            if method == "PATCH" && r.load(Ordering::SeqCst) {
+                return (403, ACCESS_REFUSED_BODY.to_string());
+            }
+            match method {
+                "POST" => (201, String::new()),
+                _ => (200, "[]".to_string()),
+            }
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_delete(&gone);
+            st.save().unwrap();
+        }
+        let cancel = CancellationToken::new();
+        assert!(
+            ctx.push_unsynced_once("jwt", &cancel).await.unwrap(),
+            "a delete stuck in the outbox is owed a retry"
+        );
+        // The cloud now refuses the person's access: the delete leaves the outbox and
+        // nothing is owed.
+        down.store(false, Ordering::SeqCst);
+        refused.store(true, Ordering::SeqCst);
+        ctx.push_unsynced_once("jwt", &cancel).await.unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(!ctx.push_unsynced_once("jwt", &cancel).await.unwrap());
+    }
+
+    /// A tuned run loop over a fresh sweep context, for the schedule tests.
+    struct RetryRig {
+        ns: Arc<NodeService>,
+        state: Arc<Mutex<SyncStateManager>>,
+        id: String,
+        failed: Arc<Notify>,
+        recovered: Arc<Notify>,
+        _enable_tx: watch::Sender<u64>,
+        cancel: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn retry_rig(
+        script: Arc<CloudScript>,
+        base: Duration,
+        sync_on: bool,
+    ) -> (RetryRig, Arc<std::sync::Mutex<Vec<SeenRequest>>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
+        if !sync_on {
+            crate::sync_settings::set_sync_enabled(&ns, false)
+                .await
+                .unwrap();
+        }
+        let (url, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&url, ns.clone(), dir.path().join("state.json"));
+        let failed = Arc::new(Notify::new());
+        let recovered = Arc::new(Notify::new());
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        std::mem::forget(_token_tx);
+        let events = ns.subscribe_to_events();
+        let (enable_tx, enable_rx) = watch::channel(0u64);
+        let cancel = CancellationToken::new();
+        let signals = PushRetrySignals {
+            push_failed: failed.clone(),
+            recovered: recovered.clone(),
+            base,
+            min_spacing: Duration::ZERO,
+        };
+        let task = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { ctx.run(token_rx, events, enable_rx, signals, cancel).await })
+        };
+        (
+            RetryRig {
+                ns,
+                state,
+                id,
+                failed,
+                recovered,
+                _enable_tx: enable_tx,
+                cancel,
+                task,
+                _dir: dir,
+            },
+            seen,
+        )
+    }
+
+    impl RetryRig {
+        async fn stop(self) {
+            self.cancel.cancel();
+            let _ = self.task.await;
+        }
+    }
+
+    /// The change reached the cloud and was recorded as synced there (a failed attempt records
+    /// nothing).
+    fn landed(rig: &RetryRig, _seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>) -> bool {
+        rig.state.try_lock().is_ok_and(|s| {
+            s.get_node_state(&rig.id)
+                .is_some_and(|n| n.last_synced_cloud_version > 0)
+        })
+    }
+
+    /// The reported bug: the cloud answers 5xx while a change waits, then recovers, and
+    /// nothing else happens (no create, no restart). The retry timer must send it,
+    /// without a hot loop in between.
+    #[tokio::test]
+    async fn a_change_that_failed_is_sent_after_the_cloud_recovers_without_a_new_create() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let down = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let script = flaky_cloud_script(down.clone(), posts.clone(), 503, "{}");
+        let (rig, seen) = retry_rig(script, Duration::from_millis(40), true).await;
+
+        // While down, attempts back off instead of spinning.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let attempts = posts.load(Ordering::SeqCst);
+        assert!(attempts >= 2, "failed pushes are retried: {attempts}");
+        assert!(attempts <= 12, "and backed off, not spun: {attempts}");
+
+        down.store(false, Ordering::SeqCst);
+        wait_for(
+            "the waiting change to reach the recovered cloud",
+            15,
+            || landed(&rig, &seen) && posts.load(Ordering::SeqCst) > attempts,
+        )
+        .await;
+        // Converged: no further attempts once it landed.
+        let after = posts.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            after,
+            "nothing re-sent once landed"
+        );
+        rig.stop().await;
+    }
+
+    /// A refusal of the person's access is not retried on a timer.
+    #[tokio::test]
+    async fn a_refused_push_is_not_retried_by_the_timer() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let down = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let script = flaky_cloud_script(down, posts.clone(), 403, ACCESS_REFUSED_BODY);
+        let (rig, _seen) = retry_rig(script, Duration::from_millis(20), true).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let first = posts.load(Ordering::SeqCst);
+        assert!(first >= 1, "the connect heal tried once");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            first,
+            "no timer retries after a refusal"
+        );
+        rig.stop().await;
+    }
+
+    /// The realtime catch-up finishing is the "cloud is back" signal: it sends what is
+    /// owed at once, ahead of the (here, hour-long) backoff.
+    #[tokio::test]
+    async fn the_recovery_signal_sends_what_is_owed_ahead_of_the_backoff() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let down = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let script = flaky_cloud_script(down.clone(), posts.clone(), 503, "{}");
+        let (rig, _seen) = retry_rig(script, Duration::from_secs(3600), true).await;
+        wait_for("the connect heal to fail once", 10, || {
+            posts.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        down.store(false, Ordering::SeqCst);
+        rig.recovered.notify_one();
+        wait_for("the recovery pass to send the change", 10, || {
+            posts.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        let mut recorded = false;
+        for _ in 0..500 {
+            if rig.state.lock().await.get_node_state(&rig.id).is_some() {
+                recorded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(recorded, "the change is recorded as synced");
+        rig.stop().await;
+    }
+
+    /// A retry that fires while a realtime gap is unreplayed would reconcile stale local
+    /// edits against cloud rows whose newer content has not been pulled, and win a
+    /// comparison it should lose. The timer waits; the replay finishing (`recovered`) runs
+    /// the pass.
+    #[tokio::test]
+    async fn a_retry_waits_for_the_pull_gap_replay_then_the_recovery_signal_sends() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let down = Arc::new(AtomicBool::new(true));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let script = flaky_cloud_script(down.clone(), posts.clone(), 503, "{}");
+        let (rig, seen) = retry_rig(script, Duration::from_millis(400), true).await;
+        wait_for("the connect heal to fail once", 10, || {
+            posts.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        rig.state.lock().await.open_pull_gap();
+        let before = posts.load(Ordering::SeqCst);
+        // The cloud is back, but the gap is still open: timer passes must not push.
+        down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            before,
+            "no retry pass runs while the pull side is behind"
+        );
+        assert!(!landed(&rig, &seen));
+        // A recovery signal that arrives while the gap is still open waits too.
+        rig.recovered.notify_one();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !landed(&rig, &seen),
+            "the recovery pass waits for the replay"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), before);
+        // The replay completes (the gap closes) and raises the signal again.
+        {
+            let mut st = rig.state.lock().await;
+            st.mark_subscription_covering();
+            let snapshot = st.capture_freezes();
+            st.release_freezes(snapshot);
+            assert!(st.pull_gap().is_none());
+        }
+        rig.recovered.notify_one();
+        wait_for("the replay's completion to run the pass", 10, || {
+            landed(&rig, &seen)
+        })
+        .await;
+        rig.stop().await;
+    }
+
+    /// A live push that could not send arms the retry even though no pass was running
+    /// and none was scheduled.
+    #[tokio::test]
+    async fn a_failed_live_push_arms_a_retry_pass() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let down = Arc::new(AtomicBool::new(false));
+        let posts = Arc::new(AtomicUsize::new(0));
+        let script = flaky_cloud_script(down, posts.clone(), 503, "{}");
+        // Sync starts off, so the connect heal does nothing and nothing is scheduled.
+        let (rig, seen) = retry_rig(script, Duration::from_millis(40), false).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
+        // Consent arrives without an EnableSync bump (the live path owns that case).
+        crate::sync_settings::set_sync_enabled(&rig.ns, true)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            0,
+            "no timer is armed before a failure is reported"
+        );
+        rig.failed.notify_one();
+        wait_for("the reported failure to schedule a pass", 10, || {
+            landed(&rig, &seen)
+        })
+        .await;
+        rig.stop().await;
     }
 
     /// A minimal `OrchestratorHandles` for the in-session-refresh tests.
@@ -8601,7 +9326,14 @@ mod tests {
             let cancel = cancel.clone();
             tokio::spawn(async move {
                 let _keep = (_token_tx, _enable_tx);
-                ctx.run(token_rx, events, enable_rx, cancel).await
+                ctx.run(
+                    token_rx,
+                    events,
+                    enable_rx,
+                    PushRetrySignals::new(Arc::new(Notify::new()), Arc::new(Notify::new())),
+                    cancel,
+                )
+                .await
             })
         };
         (cancel, task)
@@ -8959,6 +9691,61 @@ mod tests {
             .unwrap();
         assert_eq!(st.lock().await.edge_endpoints(&edge), Some((COLL, MEMBER)));
     }
+    /// While the removal reconcile could not judge (the cloud answers 500 to the read), a
+    /// pass asks for a retry and keeps the reconcile owed (so the membership sweep, which
+    /// would put a membership another device removed straight back, stays held back); the
+    /// retry reconciles again and clears it.
+    #[tokio::test]
+    async fn run_pass_holds_the_membership_sweep_until_the_reconcile_has_judged() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let unreadable = Arc::new(AtomicBool::new(true));
+        let flag = unreadable.clone();
+        let (base, _seen) = spawn_scripted_cloud(Arc::new(move |method, path| {
+            match (method, path.split('?').next().unwrap_or("")) {
+                ("GET", "/rest/v1/relationships") if flag.load(Ordering::SeqCst) => {
+                    (500, r#"{"message":"down"}"#.to_string())
+                }
+                ("GET", "/rest/v1/relationships") => (
+                    200,
+                    format!(r#"[{{"in_node":"{COLL}","out_node":"{MEMBER}"}}]"#),
+                ),
+                ("GET", "/rest/v1/nodes") => (200, r#"[{"count":2}]"#.to_string()),
+                _ => (200, "[]".to_string()),
+            }
+        }))
+        .await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        filed_note(&ns, &st, false, true).await;
+        // A synced membership of another note: the base the reconcile has to judge.
+        const OTHER: &str = "00000000-0000-4000-8000-0000000000d2";
+        ns.create_node(nodespace_core::Node::new_with_id(
+            OTHER.into(),
+            "text".into(),
+            "another note".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        st.lock().await.record_edge_endpoints(
+            &nodespace_sync::push::postgrest::member_of_edge_id(COLL, OTHER),
+            COLL,
+            OTHER,
+        );
+        let mut pending = true;
+        let again = ctx
+            .run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
+            .await;
+        assert!(again, "an unjudged reconcile asks for a retry");
+        assert!(pending, "the reconcile is still owed");
+
+        unreadable.store(false, Ordering::SeqCst);
+        ctx.run_pass("jwt", &CancellationToken::new(), "test", &mut pending)
+            .await;
+        assert!(!pending, "the retry reconciled");
+    }
+
     /// A membership gone from both sides is only forgotten: nothing is sent or removed.
     #[tokio::test]
     async fn reconcile_forgets_a_membership_gone_from_both_sides() {
