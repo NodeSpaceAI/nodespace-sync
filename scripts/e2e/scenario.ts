@@ -955,6 +955,12 @@ await step("20", "second workspace: O (also owner of workspace B) cancels one se
   dO.markNow();
   await dO.client.call("sync", "InitiateOAuth", { userHint: O.email });
   await until("the sign-in is reported", async () => dO.statuses.find((x, i) => i >= dO.mark && x.state === "AUTHENTICATING"), 15000);
+  // The daemon reports the attempt before it has opened the browser, and `open` (the rig's shim, which writes the URL
+  // file) runs to completion even when the cancel arrives meanwhile. Cancelling first and removing the file after
+  // leaves a window in which the shim writes the cancelled attempt's URL after the removal, and the next sign-in
+  // reads it: the browser then follows a redirect to a listener that is already closed ("Unable to connect").
+  // The person cancels a browser that is open, so wait for it, as a person would.
+  await until("the browser is opened for the attempt", async () => existsSync(dO.urlFile), 15000, 5);
   const cancelled = await dO.client.call("sync", "CancelSignIn");
   if (!cancelled.wasInProgress) throw new Error("CancelSignIn did not find the second-workspace attempt");
   await until("workspace A's status is back", async () => syncing.includes(dO.lastState()), 15000);
