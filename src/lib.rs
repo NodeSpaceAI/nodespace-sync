@@ -24,6 +24,7 @@ pub mod device_local;
 pub mod echo;
 pub mod error;
 pub mod local_only;
+pub mod merge;
 pub mod migration;
 mod postgrest_filter;
 pub mod pull;

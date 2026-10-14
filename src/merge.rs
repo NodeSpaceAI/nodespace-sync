@@ -1,0 +1,380 @@
+//! Field-wise merge of one note that two devices changed while apart.
+//!
+//! A note carries two independent kinds of state: its **content** (text, properties,
+//! type, lifecycle) and its **place** in the outline (the parent `has_child` edge).
+//! Core bumps a node's version and `modified_at` for BOTH kinds of change (a move
+//! writes the node row too), so comparing node versions or node times cannot tell
+//! which kind changed. Treating the node as one unit let a move wipe out a text edit
+//! made on another device, and a text edit send a move back, depending on which side
+//! pushed first.
+//!
+//! The two kinds are decided separately here:
+//!
+//! * **Content** is a three-way merge against the content the device last synced with
+//!   the cloud (its [fingerprint](content_fingerprint), kept in the per-node sync
+//!   state). A side that still holds the base content did not edit it, so the other
+//!   side's content stands without any conflict. Only when both sides changed it does
+//!   last-writer-wins by `modified_at` apply, with the loser journaled.
+//! * **Place** is decided from the parent edges' own timestamps, never the nodes'
+//!   (see [`structural_verdict`]).
+//!
+//! The fingerprint only ever errs towards "edited": a missing or outdated one reads as
+//! a local edit, which is the behaviour before the merge existed.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::push::supabase::{local_parent_edge_wins, LocalParent};
+
+/// Append `value` to `out` as canonical JSON: object keys sorted at every depth, so
+/// two equal values serialise identically whatever order their keys were built in.
+fn write_canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(key.clone()).to_string());
+                out.push(':');
+                write_canonical(&map[key], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// A stable digest of everything a pushed node row replicates as content: its type,
+/// text, properties (as pushed: the machine-bound ones already stripped) and
+/// lifecycle. The same inputs always give the same digest on every device.
+pub fn content_fingerprint(
+    node_type: &str,
+    content: &str,
+    properties: &Value,
+    lifecycle_status: &str,
+) -> String {
+    let mut canonical = String::new();
+    canonical.push('[');
+    for part in [
+        Value::String(node_type.to_owned()),
+        Value::String(content.to_owned()),
+        properties.clone(),
+        Value::String(lifecycle_status.to_owned()),
+    ] {
+        write_canonical(&part, &mut canonical);
+        canonical.push(',');
+    }
+    canonical.push(']');
+    let digest = Sha256::digest(canonical.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The fingerprint of a cloud-shaped node row (what `node_row` builds, or what a
+/// probe reads back). `None` when the row lacks one of the content columns.
+pub fn fingerprint_of_row(row: &Value) -> Option<String> {
+    Some(content_fingerprint(
+        row.get("node_type")?.as_str()?,
+        row.get("content")?.as_str()?,
+        row.get("properties")?,
+        row.get("lifecycle_status")?.as_str()?,
+    ))
+}
+
+/// The fingerprint of a local node, as it would be pushed.
+pub fn fingerprint_of_node(node: &nodespace_core::Node) -> String {
+    // The properties as they are pushed (the machine-bound ones stripped).
+    let row = crate::migration::push::node_row(node);
+    content_fingerprint(
+        &node.node_type,
+        &node.content,
+        row.get("properties").unwrap_or(&Value::Null),
+        &node.lifecycle_status,
+    )
+}
+
+/// How the content of a note that both sides hold at different content resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentMerge {
+    /// Both sides hold the same content: there is no content to merge, only the place
+    /// can differ.
+    Same,
+    /// This device still holds the content it last synced: it edited nothing, so the
+    /// cloud's content stands. Nothing is pushed and nothing is lost.
+    TakeCloud,
+    /// The cloud still holds the content this device last synced: only this device
+    /// edited it, so its content stands whatever the clocks say.
+    PushLocal,
+    /// Both sides changed the content (or the base is unknown): last-writer-wins by
+    /// `modified_at`, the loser journaled.
+    Conflict,
+}
+
+/// Three-way merge of content fingerprints. `base` is the fingerprint this device
+/// last synced; `local` and `cloud` are the current sides.
+pub fn merge_content(base: Option<&str>, local: &str, cloud: &str) -> ContentMerge {
+    if local == cloud {
+        return ContentMerge::Same;
+    }
+    match base {
+        Some(base) if local == base && cloud != base => ContentMerge::TakeCloud,
+        Some(base) if cloud == base && local != base => ContentMerge::PushLocal,
+        _ => ContentMerge::Conflict,
+    }
+}
+
+/// Did this device move the note since it last synced it? Core bumps a node's version
+/// for a move as it does for a text edit, so the version alone cannot say: but a row
+/// whose version is past the one it was last confirmed at while its content is still
+/// exactly the synced content carries no edit, so what bumped it was a change of place.
+/// A row that also changed text says nothing about its place and counts as not moved
+/// (a loss is then simply not recorded as a lost move; the text decides on its own).
+pub fn moved_without_edit(
+    synced_content: Option<&str>,
+    local_content: &str,
+    local_version: u64,
+    confirmed_local_version: u64,
+) -> bool {
+    synced_content == Some(local_content) && local_version > confirmed_local_version
+}
+
+/// How the place of a note that sits under different parents locally and in the cloud
+/// resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuralVerdict {
+    /// Same parent on both sides, or nothing readable to compare.
+    Nothing,
+    /// This device's move is the newer one: the cloud's parent edge is moved to it.
+    LocalWins,
+    /// The cloud's parent edge is the newer one: the device adopts it (the
+    /// relationship replay moves the note locally).
+    CloudWins,
+}
+
+/// Decide the place of a note from its parent edges. Compares the LOCAL edge's own
+/// `modified_at` with the age of the CLOUD edge (when its writer made the move, else
+/// when the cloud wrote it); a node's time conflates content and place and is never
+/// used. A move to the root leaves no local edge to time: it wins exactly when the
+/// cloud's current parent edge is one this device already knew (`cloud_edge_known`),
+/// i.e. the cloud has not changed since this device last saw it, so the difference
+/// is this device's own move; an edge it never saw is another device's newer move.
+///
+/// A local parent edge the cloud gave this device (`local_edge_local_only` false) is no
+/// move made here and never wins. A tie or missing evidence declines (see
+/// [`local_parent_edge_wins`]).
+pub fn structural_verdict(
+    local_parent: &LocalParent,
+    cloud_parent: Option<&str>,
+    local_edge_modified_at: Option<DateTime<Utc>>,
+    cloud_edge_at: Option<DateTime<Utc>>,
+    cloud_edge_known: bool,
+    local_edge_local_only: bool,
+) -> StructuralVerdict {
+    match local_parent {
+        LocalParent::Unknown => StructuralVerdict::Nothing,
+        LocalParent::Under(parent) if Some(parent.as_str()) == cloud_parent => {
+            StructuralVerdict::Nothing
+        }
+        LocalParent::Root if cloud_parent.is_none() => StructuralVerdict::Nothing,
+        LocalParent::Root => {
+            if cloud_edge_known {
+                StructuralVerdict::LocalWins
+            } else {
+                StructuralVerdict::CloudWins
+            }
+        }
+        // The local parent edge is one the cloud gave this device: the cloud has since
+        // moved the note elsewhere and this device did not, whatever the edge's local
+        // time says (applying or reordering an edge bumps it).
+        LocalParent::Under(_) if !local_edge_local_only => StructuralVerdict::CloudWins,
+        LocalParent::Under(_) => {
+            if local_parent_edge_wins(local_edge_modified_at, cloud_edge_at) {
+                StructuralVerdict::LocalWins
+            } else {
+                StructuralVerdict::CloudWins
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_key_order_and_sees_every_content_column() {
+        let a = content_fingerprint(
+            "text",
+            "hi",
+            &json!({"a": 1, "b": {"x": 1, "y": 2}}),
+            "active",
+        );
+        let b = content_fingerprint(
+            "text",
+            "hi",
+            &json!({"b": {"y": 2, "x": 1}, "a": 1}),
+            "active",
+        );
+        assert_eq!(a, b);
+        assert_ne!(
+            a,
+            content_fingerprint(
+                "task",
+                "hi",
+                &json!({"a": 1, "b": {"x": 1, "y": 2}}),
+                "active"
+            )
+        );
+        assert_ne!(
+            a,
+            content_fingerprint(
+                "text",
+                "ho",
+                &json!({"a": 1, "b": {"x": 1, "y": 2}}),
+                "active"
+            )
+        );
+        assert_ne!(
+            a,
+            content_fingerprint(
+                "text",
+                "hi",
+                &json!({"a": 2, "b": {"x": 1, "y": 2}}),
+                "active"
+            )
+        );
+        assert_ne!(
+            a,
+            content_fingerprint(
+                "text",
+                "hi",
+                &json!({"a": 1, "b": {"x": 1, "y": 2}}),
+                "archived"
+            )
+        );
+    }
+
+    #[test]
+    fn a_row_fingerprints_like_its_columns() {
+        let row = json!({"node_type": "text", "content": "hi", "properties": {}, "lifecycle_status": "active", "id": "n"});
+        assert_eq!(
+            fingerprint_of_row(&row).unwrap(),
+            content_fingerprint("text", "hi", &json!({}), "active")
+        );
+        assert!(fingerprint_of_row(&json!({"content": "hi"})).is_none());
+    }
+
+    #[test]
+    fn the_side_that_kept_the_base_content_yields() {
+        assert_eq!(merge_content(Some("b"), "b", "c"), ContentMerge::TakeCloud);
+        assert_eq!(merge_content(Some("b"), "l", "b"), ContentMerge::PushLocal);
+    }
+
+    #[test]
+    fn both_sides_changed_or_no_base_is_a_conflict() {
+        assert_eq!(merge_content(Some("b"), "l", "c"), ContentMerge::Conflict);
+        assert_eq!(merge_content(None, "l", "c"), ContentMerge::Conflict);
+        assert_eq!(merge_content(None, "b", "c"), ContentMerge::Conflict);
+    }
+
+    #[test]
+    fn equal_sides_have_no_content_to_merge() {
+        assert_eq!(merge_content(Some("b"), "x", "x"), ContentMerge::Same);
+        assert_eq!(merge_content(None, "x", "x"), ContentMerge::Same);
+    }
+
+    #[test]
+    fn only_an_unedited_row_past_its_confirmed_version_has_moved() {
+        assert!(moved_without_edit(Some("b"), "b", 3, 2));
+        assert!(
+            !moved_without_edit(Some("b"), "b", 2, 2),
+            "nothing happened since the sync"
+        );
+        assert!(
+            !moved_without_edit(Some("b"), "x", 3, 2),
+            "the text changed: ambiguous"
+        );
+        assert!(!moved_without_edit(None, "b", 3, 2), "no base");
+    }
+
+    #[test]
+    fn the_newer_parent_edge_decides_the_place() {
+        let local = LocalParent::Under("b".into());
+        let old = Some(ts("2026-01-01T00:00:00Z"));
+        let new = Some(ts("2026-01-02T00:00:00Z"));
+        assert_eq!(
+            structural_verdict(&local, Some("a"), new, old, false, true),
+            StructuralVerdict::LocalWins
+        );
+        assert_eq!(
+            structural_verdict(&local, Some("a"), old, new, true, true),
+            StructuralVerdict::CloudWins,
+            "a known cloud edge does not override the edge times for a parent"
+        );
+        assert_eq!(
+            structural_verdict(&local, Some("b"), old, new, false, true),
+            StructuralVerdict::Nothing
+        );
+        assert_eq!(
+            structural_verdict(&local, Some("a"), old, None, false, true),
+            StructuralVerdict::CloudWins,
+            "missing evidence declines"
+        );
+    }
+
+    #[test]
+    fn a_local_parent_edge_the_cloud_gave_this_device_is_no_move_made_here() {
+        let local = LocalParent::Under("b".into());
+        let old = Some(ts("2026-01-01T00:00:00Z"));
+        let new = Some(ts("2026-01-02T00:00:00Z"));
+        // Its local time is later (applying or reordering an edge bumps it), but the
+        // cloud moved the note and this device did not.
+        assert_eq!(
+            structural_verdict(&local, Some("a"), new, old, false, false),
+            StructuralVerdict::CloudWins
+        );
+        assert_eq!(
+            structural_verdict(&local, Some("a"), new, old, false, true),
+            StructuralVerdict::LocalWins
+        );
+    }
+
+    #[test]
+    fn unknown_parents_and_root_moves() {
+        assert_eq!(
+            structural_verdict(&LocalParent::Unknown, Some("a"), None, None, true, true),
+            StructuralVerdict::Nothing
+        );
+        assert_eq!(
+            structural_verdict(&LocalParent::Root, None, None, None, true, true),
+            StructuralVerdict::Nothing
+        );
+        assert_eq!(
+            structural_verdict(&LocalParent::Root, Some("a"), None, None, true, true),
+            StructuralVerdict::LocalWins
+        );
+        assert_eq!(
+            structural_verdict(&LocalParent::Root, Some("a"), None, None, false, true),
+            StructuralVerdict::CloudWins
+        );
+    }
+}

@@ -495,8 +495,9 @@ impl SyncStateManager {
                     "INSERT INTO node_sync_state \
                         (node_id, last_synced_cloud_version, pending_confirmation, \
                          idempotency_key, last_error, confirmed_local_version, \
-                         incoming_from_cloud, converged_local_version) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                         incoming_from_cloud, converged_local_version, \
+                         synced_content, synced_cloud_version, pending_move) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                      ON CONFLICT(node_id) DO UPDATE SET \
                         last_synced_cloud_version = excluded.last_synced_cloud_version, \
                         pending_confirmation      = excluded.pending_confirmation, \
@@ -504,7 +505,10 @@ impl SyncStateManager {
                         last_error                = excluded.last_error, \
                         confirmed_local_version   = excluded.confirmed_local_version, \
                         incoming_from_cloud       = excluded.incoming_from_cloud, \
-                        converged_local_version   = excluded.converged_local_version",
+                        converged_local_version   = excluded.converged_local_version, \
+                        synced_content            = excluded.synced_content, \
+                        synced_cloud_version      = excluded.synced_cloud_version, \
+                        pending_move              = excluded.pending_move",
                     params![
                         node.node_id,
                         node.last_synced_cloud_version as i64,
@@ -514,6 +518,9 @@ impl SyncStateManager {
                         node.confirmed_local_version as i64,
                         node.incoming_from_cloud as i64,
                         node.converged_local_version as i64,
+                        node.synced_content,
+                        node.synced_cloud_version as i64,
+                        node.pending_move as i64,
                     ],
                 )
                 .context("failed to upsert node sync state row")?;
@@ -1196,7 +1203,32 @@ impl SyncStateManager {
     /// cloud won) and `landed_local_version` the version the local row now holds with
     /// the cloud's content. The second is recorded as the confirmed version, so a
     /// removal before the next push sweep still sees the row as the cloud's text.
+    ///
+    /// A landing normally bumps the local version by exactly one. When the row had moved
+    /// further than that past the version last confirmed, it had local changes the
+    /// landing did not account for (a move not yet pushed, or an edit the cloud's text
+    /// replaced): the node is flagged `pending_move` so the push sweep still visits it.
     pub fn mark_synced_landed(
+        &mut self,
+        node_id: &str,
+        mark_version: u64,
+        landed_local_version: u64,
+    ) {
+        let prior_confirmed = self
+            .nodes
+            .get(node_id)
+            .map_or(0, |n| n.confirmed_local_version);
+        self.mark_synced_echo(node_id, mark_version, landed_local_version);
+        if prior_confirmed > 0 && landed_local_version > prior_confirmed + 1 {
+            if let Some(entry) = self.nodes.get_mut(node_id) {
+                entry.pending_move = true;
+            }
+        }
+    }
+
+    /// [`Self::mark_synced_landed`] for a cloud row the local row already held (this
+    /// device's own write coming back): nothing was overwritten, so nothing is pending.
+    pub fn mark_synced_echo(
         &mut self,
         node_id: &str,
         mark_version: u64,
@@ -1204,6 +1236,24 @@ impl SyncStateManager {
     ) {
         self.mark_synced(node_id, mark_version);
         self.confirm_landed(node_id, landed_local_version);
+    }
+
+    /// Does `node_id` have a local change the push sweep must still settle (see
+    /// [`NodeSyncState::pending_move`])?
+    pub fn has_pending_move(&self, node_id: &str) -> bool {
+        self.nodes.get(node_id).is_some_and(|n| n.pending_move)
+    }
+
+    /// The sweep has settled the parent edges of these nodes: the flag goes.
+    pub fn clear_pending_moves<'a>(&mut self, node_ids: impl IntoIterator<Item = &'a String>) {
+        for id in node_ids {
+            if let Some(entry) = self.nodes.get_mut(id) {
+                if entry.pending_move {
+                    entry.pending_move = false;
+                    self.mark_dirty(id);
+                }
+            }
+        }
     }
 
     /// A pull landed the cloud's text at LOCAL version `landed_local_version`: the
@@ -1250,6 +1300,31 @@ impl SyncStateManager {
         if local_version > entry.converged_local_version {
             entry.converged_local_version = local_version;
         }
+        self.mark_dirty(node_id);
+    }
+
+    /// Record the content (see [`crate::merge::content_fingerprint`]) this device and
+    /// the cloud now hold in common for `node_id` and the cloud's own version of that
+    /// row. Call it wherever a pull
+    /// landed the cloud's row or a push was acknowledged, next to the sync mark: it is
+    /// the base the field-wise merge compares both sides against.
+    pub fn record_synced_content(
+        &mut self,
+        node_id: &str,
+        fingerprint: String,
+        cloud_version: u64,
+    ) {
+        let entry = self
+            .nodes
+            .entry(node_id.to_owned())
+            .or_insert_with(|| NodeSyncState::new(node_id));
+        // Acknowledgements and landings can be recorded out of order: an older row never
+        // replaces the base of a newer one.
+        if cloud_version < entry.synced_cloud_version {
+            return;
+        }
+        entry.synced_content = Some(fingerprint);
+        entry.synced_cloud_version = cloud_version;
         self.mark_dirty(node_id);
     }
 
@@ -1424,7 +1499,8 @@ impl SyncStateManager {
                 let state = self.nodes.get(*id);
                 let synced_v = state.map_or(0, |n| n.last_synced_cloud_version);
                 let converged_v = state.map_or(0, |n| n.converged_local_version);
-                local_v > synced_v && local_v > converged_v
+                state.is_some_and(|n| n.pending_move)
+                    || (local_v > synced_v && local_v > converged_v)
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -1622,7 +1698,10 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             last_error                TEXT,
             confirmed_local_version   INTEGER NOT NULL DEFAULT 0,
             incoming_from_cloud       INTEGER NOT NULL DEFAULT 0,
-            converged_local_version   INTEGER NOT NULL DEFAULT 0
+            converged_local_version   INTEGER NOT NULL DEFAULT 0,
+            synced_content            TEXT,
+            synced_cloud_version      INTEGER NOT NULL DEFAULT 0,
+            pending_move              INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS has_child_edge_endpoints (
             edge_id   TEXT PRIMARY KEY,
@@ -1643,14 +1722,17 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         rows.collect::<Result<_, _>>()
             .context("failed to read node_sync_state columns")?
     };
-    for col in [
-        "confirmed_local_version",
-        "incoming_from_cloud",
-        "converged_local_version",
+    for (col, definition) in [
+        ("confirmed_local_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("incoming_from_cloud", "INTEGER NOT NULL DEFAULT 0"),
+        ("converged_local_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("synced_content", "TEXT"),
+        ("synced_cloud_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("pending_move", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !have.iter().any(|c| c == col) {
             conn.execute(
-                &format!("ALTER TABLE node_sync_state ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"),
+                &format!("ALTER TABLE node_sync_state ADD COLUMN {col} {definition}"),
                 [],
             )
             .with_context(|| format!("failed to add node_sync_state.{col}"))?;
@@ -1690,7 +1772,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
         .prepare(
             "SELECT node_id, last_synced_cloud_version, pending_confirmation, \
                     idempotency_key, last_error, confirmed_local_version, \
-                    incoming_from_cloud, converged_local_version \
+                    incoming_from_cloud, converged_local_version, \
+                    synced_content, synced_cloud_version, pending_move \
              FROM node_sync_state",
         )
         .context("failed to prepare node_sync_state read")?;
@@ -1705,6 +1788,9 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             let confirmed: i64 = row.get(5)?;
             let incoming: i64 = row.get(6)?;
             let converged: i64 = row.get(7)?;
+            let synced_content: Option<String> = row.get(8)?;
+            let synced_cloud_version: i64 = row.get(9)?;
+            let pending_move: i64 = row.get(10)?;
             Ok((
                 node_id,
                 last_synced_cloud_version,
@@ -1714,6 +1800,9 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 confirmed,
                 incoming,
                 converged,
+                synced_content,
+                synced_cloud_version,
+                pending_move,
             ))
         })
         .context("failed to query node_sync_state")?;
@@ -1729,6 +1818,9 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             confirmed,
             incoming,
             converged,
+            synced_content,
+            synced_cloud_version,
+            pending_move,
         ) = row.context("failed to read node_sync_state row")?;
         let last_error = last_error_json
             .map(|json| serde_json::from_str::<SyncError>(&json))
@@ -1745,6 +1837,9 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 confirmed_local_version: confirmed.max(0) as u64,
                 incoming_from_cloud: incoming != 0,
                 converged_local_version: converged.max(0) as u64,
+                synced_content,
+                synced_cloud_version: synced_cloud_version.max(0) as u64,
+                pending_move: pending_move != 0,
             },
         );
     }
@@ -1821,6 +1916,110 @@ mod tests {
             mgr.get_node_state("n1").unwrap().last_synced_cloud_version,
             3
         );
+    }
+
+    /// The merge base (content digest and when it was recorded) is durable: a restart
+    /// between a sync and a later offline edit must not forget what was synced, and a
+    /// node table from the previous build (no such columns) loads with none.
+    #[test]
+    fn the_merge_base_survives_a_restart_and_an_old_table_loads_without_one() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        {
+            let c = Connection::open(dir.path().join("sync_state.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE node_sync_state (node_id TEXT PRIMARY KEY, \
+                 last_synced_cloud_version INTEGER NOT NULL, pending_confirmation INTEGER, \
+                 idempotency_key TEXT, last_error TEXT); \
+                 INSERT INTO node_sync_state VALUES ('old', 3, NULL, NULL, NULL);",
+            )
+            .unwrap();
+        }
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        let old = mgr.get_node_state("old").unwrap();
+        assert_eq!(
+            (old.synced_content.as_deref(), old.synced_cloud_version),
+            (None, 0)
+        );
+
+        mgr.mark_synced("n1", 4);
+        mgr.record_synced_content("n1", "digest-a".to_string(), 7);
+        mgr.flush_node_marks().unwrap();
+        drop(mgr);
+
+        let reloaded = SyncStateManager::load(path).unwrap();
+        let n1 = reloaded.get_node_state("n1").unwrap();
+        assert_eq!(n1.synced_content.as_deref(), Some("digest-a"));
+        assert_eq!(n1.synced_cloud_version, 7);
+        assert_eq!(
+            reloaded.get_node_state("old").unwrap().synced_content,
+            None,
+            "a row that predates the base has none"
+        );
+    }
+
+    /// An acknowledgement of an older cloud row, arriving late, never replaces the base
+    /// recorded for a newer one.
+    #[test]
+    fn an_older_cloud_row_never_replaces_the_merge_base_of_a_newer_one() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        mgr.record_synced_content("n", "newer".to_string(), 5);
+        mgr.record_synced_content("n", "older".to_string(), 4);
+        let entry = mgr.get_node_state("n").unwrap();
+        assert_eq!(entry.synced_content.as_deref(), Some("newer"));
+        assert_eq!(entry.synced_cloud_version, 5);
+        mgr.record_synced_content("n", "newest".to_string(), 6);
+        assert_eq!(
+            mgr.get_node_state("n").unwrap().synced_content.as_deref(),
+            Some("newest")
+        );
+    }
+
+    /// A pull that lands the cloud's row over a row that had moved further than the
+    /// landing's own bump flags the node, so the sweep still settles its place; a
+    /// landing over an untouched row, or the echo of our own write, does not. The flag
+    /// persists and is cleared once the sweep has settled the parent edge.
+    #[test]
+    fn a_landing_over_local_changes_keeps_the_node_in_the_sweep_until_it_is_settled() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        for id in ["moved", "untouched", "echo"] {
+            mgr.mark_synced(id, 1);
+            mgr.confirm_local(id, 1);
+        }
+        // `moved` went to local v2 (a move), then the landing wrote it to v3.
+        mgr.mark_synced_landed("moved", 3, 3);
+        // `untouched` was at the confirmed v1; the landing is the one bump to v2.
+        mgr.mark_synced_landed("untouched", 2, 2);
+        // `echo` is the cloud's copy of what this device wrote.
+        mgr.mark_synced_echo("echo", 9, 9);
+
+        assert!(mgr.has_pending_move("moved"));
+        assert!(!mgr.has_pending_move("untouched"));
+        assert!(!mgr.has_pending_move("echo"));
+        let local = HashMap::from([
+            ("moved".to_string(), 3u64),
+            ("untouched".to_string(), 2u64),
+            ("echo".to_string(), 9u64),
+        ]);
+        assert_eq!(
+            mgr.find_unsynced_nodes(&local),
+            vec!["moved".to_string()],
+            "the marks alone call all three synced; the flag keeps `moved` in the sweep"
+        );
+
+        mgr.flush_node_marks().unwrap();
+        drop(mgr);
+        let mut reloaded = SyncStateManager::load(path).unwrap();
+        assert!(
+            reloaded.has_pending_move("moved"),
+            "the flag survives a restart"
+        );
+        reloaded.clear_pending_moves(["moved".to_string()].iter());
+        assert!(!reloaded.has_pending_move("moved"));
+        assert!(reloaded.find_unsynced_nodes(&local).is_empty());
     }
 
     #[test]

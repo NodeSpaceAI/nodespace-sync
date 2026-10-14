@@ -26,6 +26,17 @@ use tracing::{debug, error, info, warn};
 
 use super::SyncSubtreeAccessGate;
 
+/// The content digest (see `nodespace_sync::merge::content_fingerprint`) of each live
+/// node row a replay page carries, by id: what the cloud's rows hold, read from the rows
+/// themselves. A tombstone and anything that is not a node row has none.
+fn page_content_fingerprints(
+    page: &[nodespace_sync::pull::supabase::RemoteApply],
+) -> std::collections::HashMap<String, String> {
+    page.iter()
+        .filter_map(|change| Some((change.id().to_string(), change.synced_content()?)))
+        .collect()
+}
+
 /// Emit a catch-up progress count to the sync pill at most once per this many
 /// rows applied, so a large replay (tens of thousands of rows) advances the
 /// counter without formatting and sending a string per row.
@@ -307,6 +318,7 @@ pub(super) async fn apply_gained_row(
         Some((id, v)) => (Some(id), Some(v)),
         None => (None, None),
     };
+    let synced_content = change.synced_content();
     if let Some(id) = &incoming_id {
         let mut st = sync_state.lock().await;
         st.note_incoming(std::slice::from_ref(id));
@@ -316,19 +328,28 @@ pub(super) async fn apply_gained_row(
     }
     let result = apply_change(ns, pending_edges, order_cache, change.clone()).await;
     if let Some(id) = incoming_id {
+        // `(local version, cloud version, wrote the row)`.
         let landed = match &result {
             Ok(a) if a.converged => match (a.local_version, cloud_v) {
-                (Some(v), Some(cv)) => Some((v.max(0) as u64, cv)),
+                (Some(v), Some(cv)) => Some((v.max(0) as u64, cv, true)),
                 // Own echo: the gate matched local version == cloud version.
-                (None, Some(cv)) => Some((cv, cv)),
+                (None, Some(cv)) => Some((cv, cv, false)),
                 _ => None,
             },
             _ => None,
         };
         let mut st = sync_state.lock().await;
         match landed {
-            Some((local_v, cv)) => {
-                st.mark_synced_landed(&id, synced_mark_version(local_v, cv), local_v)
+            Some((local_v, cv, wrote)) => {
+                let mark = synced_mark_version(local_v, cv);
+                if wrote {
+                    st.mark_synced_landed(&id, mark, local_v);
+                } else {
+                    st.mark_synced_echo(&id, mark, local_v);
+                }
+                if let Some(fingerprint) = synced_content {
+                    st.record_synced_content(&id, fingerprint, cv);
+                }
             }
             None => st.settle_incoming(std::slice::from_ref(&id)),
         }
@@ -439,6 +460,10 @@ pub async fn run_reconnect_replay(
                 // reads unsynced and is pushed, so this never suppresses a genuine
                 // local change.
                 let marked = markable_nodes(page, &outcome);
+                // The content the cloud's rows hold, from the rows themselves: a key typed
+                // between the bulk write and the read of the local row below must not become
+                // the base of the field-wise merge.
+                let page_content = page_content_fingerprints(page);
                 // A page of nothing but tombstones and declined rows marks nothing —
                 // skip the read and the lock rather than round-trip on an empty id set.
                 let marked_ids: std::collections::HashSet<String> =
@@ -466,6 +491,11 @@ pub async fn run_reconnect_replay(
                                 synced_mark_version(local_v, cloud_v),
                                 local_v,
                             );
+                            // The landed row is the cloud's: the base of the
+                            // field-wise merge.
+                            if let Some(fingerprint) = page_content.get(&id) {
+                                st.record_synced_content(&id, fingerprint.clone(), cloud_v);
+                            }
                         }
                     }
                 }
@@ -1326,6 +1356,47 @@ mod tests {
                 .unwrap(),
             ),
         }
+    }
+
+    /// The merge base a replay page records is the digest of the cloud's own row, not of
+    /// whatever the local row holds when it is read afterwards (a key typed in between
+    /// would become the "synced" text). A tombstone has none.
+    #[test]
+    fn the_page_base_is_the_cloud_rows_own_content() {
+        let live = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "n1", "node_type": "text", "content": "cloud text",
+                    "properties": {}, "version": 3, "sync_seq": 7,
+                }))
+                .unwrap(),
+            ),
+        };
+        let tombstone = RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "n2", "node_type": "text", "content": "", "properties": {},
+                    "version": 4, "sync_seq": 8, "is_deleted": true,
+                }))
+                .unwrap(),
+            ),
+        };
+
+        let fingerprints = page_content_fingerprints(&[live, tombstone]);
+
+        assert_eq!(fingerprints.len(), 1);
+        assert_eq!(
+            fingerprints.get("n1").map(String::as_str),
+            Some(
+                nodespace_sync::merge::content_fingerprint(
+                    "text",
+                    "cloud text",
+                    &serde_json::json!({}),
+                    "active"
+                )
+                .as_str()
+            )
+        );
     }
 
     /// The replay marks a page's converged nodes and NOTHING else.

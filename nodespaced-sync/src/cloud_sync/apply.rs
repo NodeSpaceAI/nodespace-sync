@@ -103,6 +103,59 @@ impl EdgeCache {
 /// really does start cold every time.
 pub type OrderCache = Arc<Mutex<EdgeCache>>;
 
+/// What this device last synced of a node: the content both sides held and the
+/// cloud's own version of that row (see `SyncStateManager::record_synced_content`).
+#[derive(Debug, Clone)]
+pub(super) struct SyncedBase {
+    fingerprint: String,
+    cloud_version: u64,
+}
+
+impl SyncedBase {
+    /// Does `local` still hold exactly the content last synced? Then overwriting it with
+    /// the cloud's row loses nothing the person typed, whatever the gate decides.
+    fn is_held_by(&self, local: &nodespace_core::Node) -> bool {
+        nodespace_sync::merge::fingerprint_of_node(local) == self.fingerprint
+    }
+
+    /// Should the local row yield to this incoming cloud row although the version /
+    /// time gate would keep it? Yes when the cloud row is certainly a newer one than
+    /// the content this device last synced (a higher cloud version of the same row,
+    /// never a stale re-delivery) AND the local row still holds exactly that synced
+    /// content: it carries no edit of the person's, only the bump of a move (core
+    /// writes the node row for a move too), so keeping it would strand the device on
+    /// text the cloud has already replaced, with nothing left to push it.
+    fn yields_to(&self, local: &nodespace_core::Node, incoming: &nodespace_core::Node) -> bool {
+        self.cloud_version > 0
+            && incoming.version.max(0) as u64 > self.cloud_version
+            && self.is_held_by(local)
+            && !self.is_held_by(incoming)
+    }
+}
+
+fn synced_base_of_state(state: &SyncStateManager, id: &str) -> Option<SyncedBase> {
+    let entry = state.get_node_state(id)?;
+    Some(SyncedBase {
+        fingerprint: entry.synced_content.clone()?,
+        cloud_version: entry.synced_cloud_version,
+    })
+}
+
+/// The bases of `ids`, read from the durable sync state behind `order_cache` (none
+/// for a cache without one: nothing yields then, the gate decides alone).
+async fn synced_bases_of(order_cache: &OrderCache, ids: &[String]) -> HashMap<String, SyncedBase> {
+    // Clone the handle out of the cache lock and drop it before locking the state:
+    // the two locks are never nested (see `EdgeCache::durable_handle`).
+    let durable = order_cache.lock().await.durable_handle();
+    let Some(state) = durable else {
+        return HashMap::new();
+    };
+    let state = state.lock().await;
+    ids.iter()
+        .filter_map(|id| synced_base_of_state(&state, id).map(|b| (id.clone(), b)))
+        .collect()
+}
+
 /// Record a has_child edge's cloud id → `(parent, child)` endpoints in
 /// `order_cache` (this session) and, if it is a persistent instance, the
 /// durable table (survives a restart) — see [`EdgeCache::persistent`].
@@ -169,7 +222,14 @@ async fn forget_edge_endpoint(order_cache: &OrderCache, id: &str) {
 pub enum PendingEdge {
     /// `child` attaches under `parent`. The sibling `order` is recovered from the
     /// order cache on retry (the edge cached it on its first, failed attempt).
-    HasChild { child: String, parent: String },
+    ///
+    /// `edge_at` is how old the cloud's edge is (see `SupabaseRelationship::edge_time`),
+    /// kept for the check against a move made here once the edge applies.
+    HasChild {
+        child: String,
+        parent: String,
+        edge_at: Option<DateTime<Utc>>,
+    },
     /// `member` joins `collection` (collection membership).
     MemberOf { member: String, collection: String },
 }
@@ -179,7 +239,7 @@ impl PendingEdge {
     /// makes the edge worth retrying.
     fn references(&self, node_id: &str) -> bool {
         match self {
-            PendingEdge::HasChild { child, parent } => child == node_id || parent == node_id,
+            PendingEdge::HasChild { child, parent, .. } => child == node_id || parent == node_id,
             PendingEdge::MemberOf { member, collection } => {
                 member == node_id || collection == node_id
             }
@@ -636,6 +696,9 @@ impl ApplySupabase for DaemonApply {
             // successful upsert must be recorded synced so the push sweep doesn't
             // re-upload it (#332 non-convergence). `None` for edges/deletes.
             let synced_node = change.synced_node();
+            // The content the cloud's row holds, kept as the base of the field-wise
+            // merge once the row has landed (or was recognised as our own echo).
+            let synced_content = change.synced_content();
             // Advance the cursor only on a SUCCESSFUL apply. In-memory only
             // (monotonic); persisting per change would thrash the state file under
             // bursts — the reconnect path flushes it. `advance_live_cursor` (not
@@ -739,7 +802,10 @@ impl ApplySupabase for DaemonApply {
                     // Own echo: nothing was written, but the local row sits at
                     // exactly this cloud version (that is what the gate matched
                     // on), so the cloud number IS the local one here.
-                    None => st.mark_synced_landed(&id, cloud_v, cloud_v),
+                    None => st.mark_synced_echo(&id, cloud_v, cloud_v),
+                }
+                if let Some(fingerprint) = synced_content {
+                    st.record_synced_content(&id, fingerprint, cloud_v);
                 }
             }
             // Settled: the write-ahead flag goes (a declined row keeps its own text),
@@ -1031,7 +1097,10 @@ pub async fn apply_change(
                 return Ok(Applied::no_node(true));
             }
             let core = node.to_core_node();
-            match apply_node_upsert(ns, &core.id, &core, core.version).await {
+            let base = synced_bases_of(order_cache, std::slice::from_ref(&core.id))
+                .await
+                .remove(&core.id);
+            match apply_node_upsert(ns, &core.id, &core, core.version, base.as_ref()).await {
                 Ok(UpsertApplied::Written(landed)) => {
                     local_version = Some(landed);
                     converged = true;
@@ -1070,14 +1139,23 @@ pub async fn apply_change(
             // `2026-06-08` etc.) — no symbolic restore needed (ADR-037).
             let parent = rel.in_node.clone();
             let child = rel.out_node.clone();
-            // Remember the deterministic edge id → endpoints (write-through to
-            // the durable table for a persistent cache) so a later PK-only
-            // realtime DELETE for this edge can be resolved — even from a
-            // process that restarted since this upsert (S4).
-            cache_edge_endpoint(order_cache, &rel.id, &parent, &child).await;
             // The sender's authoritative sibling order (S2). Absent on
             // legacy edges → apply_has_child falls back to append-at-end.
             let order = rel.properties.get("order").and_then(|v| v.as_f64());
+            // An older cloud parent edge replayed over a move made here and not yet
+            // pushed (the cloud still holds the edge from before the move) must not
+            // move the note back: it is the cloud that is behind. The sweep pushes the
+            // move; settled without effect so the cursor passes this edge. Judged before
+            // the edge is recorded as known below: whether this device has already
+            // applied it is part of the evidence.
+            let incoming =
+                classify_incoming_parent_edge(ns, order_cache, &parent, &child, rel.edge_time())
+                    .await;
+            let previous_parent = ns.get_parent(&child).await.ok().flatten().map(|p| p.id);
+            if matches!(incoming, IncomingParentEdge::KeepLocalMove) {
+                debug!(parent = %parent, child = %child, "apply: a cloud parent edge older than this device's own move of the note — keeping the move for the sweep to push");
+                return Ok(Applied::no_node(true));
+            }
             if let Err(e) = apply_has_child(ns, order_cache, &parent, &child, order).await {
                 // Node and relationship realtime streams are independent — the edge
                 // can beat its node rows. Buffer it and retry when the missing node
@@ -1094,9 +1172,39 @@ pub async fn apply_change(
                         "apply: pending-edge buffer full — dropped oldest orphan"
                     );
                 }
-                buf.push(PendingEdge::HasChild { child, parent });
+                buf.push(PendingEdge::HasChild {
+                    child,
+                    parent,
+                    edge_at: rel.edge_time(),
+                });
                 // deferred — buffered, not durably applied
                 return Ok(Applied::no_node(false));
+            }
+            // Remember the deterministic edge id → endpoints (write-through to
+            // the durable table for a persistent cache) so a later PK-only
+            // realtime DELETE for this edge can be resolved — even from a
+            // process that restarted since this upsert (S4). Only once it APPLIED: an
+            // edge in the table is one this device holds, which is what tells a move
+            // made here from a parent the cloud gave it.
+            cache_edge_endpoint(order_cache, &rel.id, &parent, &child).await;
+            forget_replaced_parent_edge(order_cache, previous_parent.as_deref(), &parent, &child)
+                .await;
+            // The cloud's move is the newer: it applied above, and the move made here that
+            // lost is saved in the journal.
+            if let IncomingParentEdge::CloudMoveWins {
+                local_parent,
+                local_edge_at,
+            } = &incoming
+            {
+                journal_lost_local_move(
+                    ns,
+                    &parent,
+                    &child,
+                    rel.edge_time(),
+                    local_parent,
+                    *local_edge_at,
+                )
+                .await;
             }
         }
         // A remote has_child edge DELETE (a node moved/unparented on another
@@ -1430,7 +1538,9 @@ pub async fn apply_cold_rel_sweep_batched(
     // The batch landed — record each edge's cloud id → endpoints so a later
     // PK-only realtime DELETE resolves, even from a process that restarts
     // before ever seeing another upsert for it. This is the reconnect/cold-sweep
-    // counterpart of the live per-row RelUpsert path.
+    // counterpart of the live per-row RelUpsert path. (Only a from-scratch sweep runs
+    // here, on a database with no parent edges of its own, so there is no move made
+    // here for these edges to be checked against.)
     for (id, parent, child, _) in &has_child {
         cache_edge_endpoint(order_cache, id, parent, child).await;
     }
@@ -1603,6 +1713,119 @@ pub async fn reconcile_mentions_sweep(ns: &Arc<NodeService>, applies: &[RemoteAp
     }
 }
 
+/// What an incoming cloud parent edge means for a note this device may have moved.
+enum IncomingParentEdge {
+    /// Nothing of this device's own to protect: the cloud's edge applies.
+    Apply,
+    /// The local parent is a move made here that the cloud has not seen, and it is newer
+    /// than the cloud's edge (the cloud is behind): the edge is left alone.
+    KeepLocalMove,
+    /// The local parent is a move made here that the cloud has not seen, but the cloud's
+    /// edge is the newer one: the edge applies and the move that lost is recorded.
+    CloudMoveWins {
+        local_parent: String,
+        local_edge_at: DateTime<Utc>,
+    },
+}
+
+/// Classify `rel`, a cloud parent edge arriving for its child, against a move made on
+/// this device that the cloud has not seen yet.
+///
+/// "Not seen" is read from the edge cache: every cloud parent edge applied here (and
+/// every one of ours that came back from the cloud) is recorded there under its
+/// deterministic id, so a local parent edge missing from it exists on this device only.
+/// That is what separates a move from a parent edge that was merely applied from the
+/// cloud a moment ago (whose local time is also later than an older cloud edge's).
+/// No evidence (no time on the cloud edge, an unreadable local edge) is [`Apply`]: the
+/// cloud's edge applies, as it did before.
+///
+/// [`Apply`]: IncomingParentEdge::Apply
+async fn classify_incoming_parent_edge(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    parent: &str,
+    child: &str,
+    cloud_edge_at: Option<DateTime<Utc>>,
+) -> IncomingParentEdge {
+    let local_parent = match ns.get_parent(child).await {
+        Ok(Some(local_parent)) => local_parent,
+        // No parent here. If this edge is one this device already holds from the cloud,
+        // it has since taken the note out from under it (a move to the root not yet
+        // pushed) and the replayed edge is the cloud being behind; an edge never held
+        // before is another device's newer move and applies. An edge is recorded as held
+        // only once it APPLIED, so one that waited for its node (a node that has only
+        // just landed is a root) is not mistaken for it.
+        Ok(None) => {
+            let edge = nodespace_sync::push::supabase::edge_id(parent, child, "has_child");
+            return if resolve_edge_endpoint(order_cache, &edge).await.is_some() {
+                IncomingParentEdge::KeepLocalMove
+            } else {
+                IncomingParentEdge::Apply
+            };
+        }
+        Err(_) => return IncomingParentEdge::Apply,
+    };
+    let Some(cloud_edge_at) = cloud_edge_at else {
+        return IncomingParentEdge::Apply;
+    };
+    if local_parent.id == parent {
+        return IncomingParentEdge::Apply;
+    }
+    let local_edge_id =
+        nodespace_sync::push::supabase::edge_id(&local_parent.id, child, "has_child");
+    if resolve_edge_endpoint(order_cache, &local_edge_id)
+        .await
+        .is_some()
+    {
+        return IncomingParentEdge::Apply;
+    }
+    let Ok(Some(local_edge_at)) = ns.get_parent_edge_modified_at(child).await else {
+        return IncomingParentEdge::Apply;
+    };
+    if local_edge_at > cloud_edge_at {
+        IncomingParentEdge::KeepLocalMove
+    } else {
+        IncomingParentEdge::CloudMoveWins {
+            local_parent: local_parent.id,
+            local_edge_at,
+        }
+    }
+}
+
+/// The cloud gave `child` a new parent: the edge it had from its previous parent is gone
+/// from the cloud, so this device stops treating it as the cloud's. Otherwise a note moved
+/// back to that parent here would read as the cloud's own edge and the move be dropped.
+async fn forget_replaced_parent_edge(
+    order_cache: &OrderCache,
+    previous_parent: Option<&str>,
+    parent: &str,
+    child: &str,
+) {
+    if let Some(previous) = previous_parent.filter(|previous| *previous != parent) {
+        let edge = nodespace_sync::push::supabase::edge_id(previous, child, "has_child");
+        forget_edge_endpoint(order_cache, &edge).await;
+    }
+}
+
+/// Record a move made here that lost to a newer cloud move, so the person can see why
+/// the note is not where they put it (the same record the push sweep writes).
+async fn journal_lost_local_move(
+    ns: &Arc<NodeService>,
+    parent: &str,
+    child: &str,
+    cloud_edge_at: Option<DateTime<Utc>>,
+    local_parent: &str,
+    local_edge_at: DateTime<Utc>,
+) {
+    let content = ns.get_node(child).await.ok().flatten().map(|n| n.content);
+    record_superseded_edit(
+        SupersededEdit::new(child, ConflictCause::Occ)
+            .losing(content, None, Some(local_edge_at))
+            .winning(None, cloud_edge_at)
+            .moved(Some(local_parent.to_string()), Some(parent.to_string())),
+    );
+}
+
 /// Remove the local has_child edge `parent → child` (a remote unparent / move-to-
 /// root). Best-effort: an absent local edge (already gone, or never landed) is a
 /// no-op. Endpoints are raw TEXT ids, matching the local ids.
@@ -1756,7 +1979,20 @@ async fn drain_pending_edges(
     };
     for edge in ready {
         match &edge {
-            PendingEdge::HasChild { child, parent } => {
+            PendingEdge::HasChild {
+                child,
+                parent,
+                edge_at,
+            } => {
+                // The same check as for a live edge: an older cloud edge that waited for
+                // its node must not move the note back over a move made here meanwhile.
+                let incoming =
+                    classify_incoming_parent_edge(ns, order_cache, parent, child, *edge_at).await;
+                let previous_parent = ns.get_parent(child).await.ok().flatten().map(|p| p.id);
+                if matches!(incoming, IncomingParentEdge::KeepLocalMove) {
+                    debug!(parent = %parent, child = %child, "apply: a buffered cloud parent edge older than this device's own move of the note — keeping the move for the sweep to push");
+                    continue;
+                }
                 // order=None → apply_has_child reuses the order it cached when the edge
                 // was first attempted (before it buffered), so it keeps its slot.
                 if let Err(e) = apply_has_child(ns, order_cache, parent, child, None).await {
@@ -1764,6 +2000,35 @@ async fn drain_pending_edges(
                     pending_edges.lock().await.push(edge);
                 } else {
                     debug!(parent = %parent, child = %child, "apply: attached buffered has_child edge after node landed");
+                    cache_edge_endpoint(
+                        order_cache,
+                        &nodespace_sync::push::supabase::edge_id(parent, child, "has_child"),
+                        parent,
+                        child,
+                    )
+                    .await;
+                    forget_replaced_parent_edge(
+                        order_cache,
+                        previous_parent.as_deref(),
+                        parent,
+                        child,
+                    )
+                    .await;
+                    if let IncomingParentEdge::CloudMoveWins {
+                        local_parent,
+                        local_edge_at,
+                    } = &incoming
+                    {
+                        journal_lost_local_move(
+                            ns,
+                            parent,
+                            child,
+                            *edge_at,
+                            local_parent,
+                            *local_edge_at,
+                        )
+                        .await;
+                    }
                 }
             }
             PendingEdge::MemberOf { member, collection } => {
@@ -1906,13 +2171,19 @@ pub enum UpsertApplied {
 /// write coalesced several edits. The distinction is load-bearing — the pull loop
 /// keys its local-echo cache on this number, and a cloud-space key is one a later
 /// genuine user edit can reach, at which point that edit is dropped as an echo.
-pub async fn apply_node_upsert(
+///
+/// `base` is what the device last synced of the node: the gate's "the local row is
+/// newer, keep it" does not hold against a newer cloud row while the local row still
+/// carries only the synced content (see [`SyncedBase::yields_to`]). `None` leaves the
+/// gate alone.
+pub(super) async fn apply_node_upsert(
     ns: &Arc<NodeService>,
     id: &str,
     core: &nodespace_core::Node,
     cloud_version: i64,
+    base: Option<&SyncedBase>,
 ) -> Result<UpsertApplied, NodeServiceError> {
-    apply_node_upsert_inner(ns, id, core, cloud_version, false, None).await
+    apply_node_upsert_inner(ns, id, core, cloud_version, false, None, base).await
 }
 
 /// [`apply_node_upsert`] without the stale/LWW gate: the cloud row replaces the
@@ -1933,7 +2204,7 @@ pub async fn apply_node_upsert_forced(
     cloud_version: i64,
     at_version: Option<i64>,
 ) -> Result<UpsertApplied, NodeServiceError> {
-    apply_node_upsert_inner(ns, id, core, cloud_version, true, at_version).await
+    apply_node_upsert_inner(ns, id, core, cloud_version, true, at_version, None).await
 }
 
 async fn apply_node_upsert_inner(
@@ -1943,6 +2214,7 @@ async fn apply_node_upsert_inner(
     cloud_version: i64,
     force: bool,
     at_version: Option<i64>,
+    base: Option<&SyncedBase>,
 ) -> Result<UpsertApplied, NodeServiceError> {
     // The local version the write below lands on. Assigned on every branch that
     // reaches the end; the two gate-skip branches return before that.
@@ -2009,6 +2281,9 @@ async fn apply_node_upsert_inner(
                     core.modified_at,
                 )
             };
+            // The local row is "newer" only by a move's bump while it still holds the
+            // content last synced: there is no edit of the person's to defend, and the
+            // newer cloud text applies (and nothing is journaled, nothing is lost).
             match gate {
                 UpsertGate::Apply => {}
                 UpsertGate::AlreadyConverged => {
@@ -2016,8 +2291,12 @@ async fn apply_node_upsert_inner(
                     return Ok(UpsertApplied::AlreadyConverged);
                 }
                 UpsertGate::LocalRetained => {
-                    debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale re-delivery / local-newer on version tie — the local row keeps its own content)");
-                    return Ok(UpsertApplied::LocalRetained);
+                    if base.is_some_and(|b| b.yields_to(&existing, core)) {
+                        debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: the local row holds only the synced content (a move, no edit) — the newer cloud text applies");
+                    } else {
+                        debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (stale re-delivery / local-newer on version tie — the local row keeps its own content)");
+                        return Ok(UpsertApplied::LocalRetained);
+                    }
                 }
             }
             // We're applying. On a version TIE with differing content, a genuine
@@ -2025,6 +2304,7 @@ async fn apply_node_upsert_inner(
             // local conflict journal before it is overwritten, so the
             // loser's content is preserved rather than silently dropped.
             if !force
+                && !base.is_some_and(|b| b.is_held_by(&existing))
                 && existing.version == cloud_version
                 && existing.content != core.content
                 && !local_row_unchanged_since_cloud(&existing)
@@ -2525,6 +2805,16 @@ pub async fn apply_node_upserts_batched(
         }
     }
 
+    // What the device last synced of each existing row, for the gate's move-only case.
+    let bases = synced_bases_of(
+        order_cache,
+        &ids.iter()
+            .filter(|id| existing.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
+    .await;
+
     // 2) Partition in-memory using the SAME gate as the per-row path.
     let mut creates: Vec<nodespace_core::Node> = Vec::new();
     let mut updates: Vec<(String, NodeUpdate)> = Vec::new();
@@ -2588,11 +2878,17 @@ pub async fn apply_node_upserts_batched(
                     // purposes, but the caller must NOT mark it synced at a cloud
                     // version it declined to apply.
                     UpsertGate::LocalRetained => {
-                        gate_declined.insert(id);
-                        continue;
+                        // Newer only by a move's bump (see `SyncedBase`): applies.
+                        if !bases.get(&id).is_some_and(|b| b.yields_to(ex, &core)) {
+                            gate_declined.insert(id);
+                            continue;
+                        }
                     }
                 }
-                if ex.version == core.version && ex.content != core.content {
+                if !bases.get(&id).is_some_and(|b| b.is_held_by(ex))
+                    && ex.version == core.version
+                    && ex.content != core.content
+                {
                     recovered_upserts.push(superseded_local_edit(
                         ex,
                         ConflictCause::Occ,
@@ -4643,6 +4939,573 @@ mod tests {
         );
     }
 
+    // ── A move's bump never shields stale text from a newer cloud edit ────────────
+
+    const MOVED: &str = "00000000-0000-4000-8000-000000b00031";
+    const NEW_PARENT: &str = "00000000-0000-4000-8000-000000b00032";
+
+    /// A local row moved under a parent after it was last synced with `BASE`: core
+    /// bumps the node's version and time for a move, so the row now reads "newer" than
+    /// a cloud row of the same version although its content never changed. With
+    /// `edited`, the person also changed the text before moving it.
+    /// Returns the digest of the synced content (the text as first stored).
+    async fn moved_local_row(ns: &Arc<NodeService>, edited: bool) -> String {
+        seed_local(ns, NEW_PARENT, "new parent", 1).await;
+        seed_local(ns, MOVED, "base text", 1).await;
+        let synced =
+            nodespace_sync::merge::fingerprint_of_node(&ns.get_node(MOVED).await.unwrap().unwrap());
+        let mut version = 1;
+        if edited {
+            version = ns
+                .update_node(
+                    MOVED,
+                    version,
+                    NodeUpdate {
+                        content: Some("my edit".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .version;
+        }
+        ns.move_node(MOVED, version, Some(NEW_PARENT), InsertPosition::End)
+            .await
+            .unwrap();
+        synced
+    }
+
+    fn base_of(fingerprint: &str, cloud_version: u64) -> SyncedBase {
+        SyncedBase {
+            fingerprint: fingerprint.to_string(),
+            cloud_version,
+        }
+    }
+
+    /// The cloud edited the text while this device only moved the note: a cloud row of
+    /// the same version number and an OLDER time used to be "kept as the newer local
+    /// edit", stranding this device on stale text with nothing left to push it. The
+    /// local row holds only the synced content, so the newer cloud row applies and
+    /// nothing is journaled.
+    #[tokio::test]
+    async fn a_newer_cloud_text_replaces_a_row_that_only_moved() {
+        let (ns, dir) = test_ns().await;
+        let synced = moved_local_row(&ns, false).await;
+        let moved = ns.get_node(MOVED).await.unwrap().unwrap();
+        let journal = fresh_journal(&dir);
+        let core = nodespace_core::Node {
+            content: "cloud text".into(),
+            version: moved.version,
+            modified_at: ts("2000-01-01T00:00:00Z"),
+            ..moved.clone()
+        };
+
+        // Without the base the gate keeps the local row (its time is the later one).
+        let gate_only = with_task_journal(journal.clone(), async {
+            apply_node_upsert(&ns, MOVED, &core, core.version, None)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(gate_only, UpsertApplied::LocalRetained);
+
+        let applied = with_task_journal(journal.clone(), async {
+            apply_node_upsert(&ns, MOVED, &core, core.version, Some(&base_of(&synced, 1)))
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        assert_eq!(
+            ns.get_node(MOVED).await.unwrap().unwrap().content,
+            "cloud text"
+        );
+        assert!(
+            journal.read_all().is_empty(),
+            "no edit of the person's was superseded"
+        );
+    }
+
+    /// The cloud's row is simply the newer on a version tie (the gate applies it
+    /// without the base): the tie rule used to file the local text as "a superseded
+    /// edit" although the person edited nothing, only moved the note.
+    #[tokio::test]
+    async fn overwriting_a_row_that_only_moved_is_not_journaled() {
+        for with_base in [true, false] {
+            let (ns, dir) = test_ns().await;
+            let synced = moved_local_row(&ns, false).await;
+            let moved = ns.get_node(MOVED).await.unwrap().unwrap();
+            let journal = fresh_journal(&dir);
+            let core = nodespace_core::Node {
+                content: "cloud text".into(),
+                version: moved.version,
+                modified_at: ts("2099-01-01T00:00:00Z"),
+                ..moved.clone()
+            };
+            let base = base_of(&synced, 1);
+
+            let applied = with_task_journal(journal.clone(), async {
+                apply_node_upsert(&ns, MOVED, &core, core.version, with_base.then_some(&base))
+                    .await
+                    .unwrap()
+            })
+            .await;
+
+            assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+            assert_eq!(
+                journal.read_all().len(),
+                usize::from(!with_base),
+                "journaled only without the base (with_base: {with_base})"
+            );
+        }
+    }
+
+    /// The person did edit the text before moving it: the local row is theirs, and the
+    /// gate keeps it exactly as before.
+    #[tokio::test]
+    async fn a_row_edited_here_is_still_kept_over_an_older_cloud_row() {
+        let (ns, _dir) = test_ns().await;
+        let synced = moved_local_row(&ns, true).await;
+        let moved = ns.get_node(MOVED).await.unwrap().unwrap();
+        let core = nodespace_core::Node {
+            content: "cloud text".into(),
+            version: moved.version,
+            modified_at: ts("2000-01-01T00:00:00Z"),
+            ..moved.clone()
+        };
+
+        let applied =
+            apply_node_upsert(&ns, MOVED, &core, core.version, Some(&base_of(&synced, 1)))
+                .await
+                .unwrap();
+
+        assert_eq!(applied, UpsertApplied::LocalRetained);
+        assert_eq!(
+            ns.get_node(MOVED).await.unwrap().unwrap().content,
+            "my edit"
+        );
+    }
+
+    /// A re-delivery of a cloud row this device already holds (or an older one) is not
+    /// a newer cloud edit, whatever the local row looks like.
+    #[tokio::test]
+    async fn a_redelivered_cloud_row_does_not_replace_a_moved_row() {
+        let (ns, _dir) = test_ns().await;
+        let synced = moved_local_row(&ns, false).await;
+        let moved = ns.get_node(MOVED).await.unwrap().unwrap();
+        // The cloud's v2 comes round again, an older text than the device's base of v3.
+        let core = nodespace_core::Node {
+            content: "older cloud text".into(),
+            version: 2,
+            modified_at: ts("2000-01-01T00:00:00Z"),
+            ..moved.clone()
+        };
+
+        let applied = apply_node_upsert(&ns, MOVED, &core, 2, Some(&base_of(&synced, 3)))
+            .await
+            .unwrap();
+
+        assert_eq!(applied, UpsertApplied::LocalRetained);
+        assert_eq!(
+            ns.get_node(MOVED).await.unwrap().unwrap().content,
+            "base text"
+        );
+    }
+
+    /// The live pull path reads the base from the durable sync state behind its cache,
+    /// applies the newer cloud text over a row that only moved, and records the cloud's
+    /// row as the new base.
+    #[tokio::test]
+    async fn the_live_pull_applies_a_newer_cloud_text_over_a_moved_row_and_records_it() {
+        let (mut apply, dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let synced = moved_local_row(&apply.ns, false).await;
+        let moved = apply.ns.get_node(MOVED).await.unwrap().unwrap();
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MOVED, 1);
+            st.record_synced_content(MOVED, synced, 1);
+        }
+        let journal = fresh_journal(&dir);
+
+        let landed = with_task_journal(journal.clone(), async {
+            apply
+                .apply(upsert(
+                    MOVED,
+                    moved.version,
+                    "cloud text",
+                    "2000-01-01T00:00:00Z",
+                    9,
+                ))
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert!(landed.is_some(), "the cloud row was written locally");
+        assert_eq!(
+            apply.ns.get_node(MOVED).await.unwrap().unwrap().content,
+            "cloud text"
+        );
+        let st = apply.sync_state.lock().await;
+        let entry = st.get_node_state(MOVED).unwrap();
+        assert_eq!(
+            entry.synced_content.as_deref(),
+            Some(
+                nodespace_sync::merge::content_fingerprint(
+                    "text",
+                    "cloud text",
+                    &serde_json::json!({}),
+                    "active"
+                )
+                .as_str()
+            ),
+            "the landed cloud text is the new merge base"
+        );
+        assert_eq!(entry.synced_cloud_version, moved.version.max(0) as u64);
+        assert!(journal.read_all().is_empty());
+    }
+
+    // ── An older cloud parent edge never undoes a move not yet pushed ─────────────
+
+    const EDGE_A: &str = "00000000-0000-4000-8000-000000b00041";
+    const EDGE_B: &str = "00000000-0000-4000-8000-000000b00042";
+    const EDGE_CHILD: &str = "00000000-0000-4000-8000-000000b00043";
+
+    fn parent_edge_at(parent: &str, child: &str, created_at: &str) -> RemoteApply {
+        RemoteApply::RelUpsert {
+            rel: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": nodespace_sync::push::supabase::edge_id(parent, child, "has_child"),
+                    "in_node": parent,
+                    "out_node": child,
+                    "relationship_type": "has_child",
+                    "properties": { "order": 1.0 },
+                    "sync_seq": 7,
+                    "created_at": created_at,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    async fn apply_with_edge_cache() -> (DaemonApply, tempfile::TempDir) {
+        let (apply, dir) = apply_with_edge_cache_and_parents().await;
+        seed_local(&apply.ns, EDGE_CHILD, "child", 1).await;
+        (apply, dir)
+    }
+
+    /// [`apply_with_edge_cache`] with the two parents only: the child's node has not
+    /// landed.
+    async fn apply_with_edge_cache_and_parents() -> (DaemonApply, tempfile::TempDir) {
+        let (mut apply, dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        for (id, content) in [(EDGE_A, "parent a"), (EDGE_B, "parent b")] {
+            seed_local(&apply.ns, id, content, 1).await;
+        }
+        (apply, dir)
+    }
+
+    async fn parent_of(ns: &Arc<NodeService>, child: &str) -> Option<String> {
+        ns.get_parent(child).await.unwrap().map(|p| p.id)
+    }
+
+    /// The child is under A as the cloud has it, then this device moves it under B
+    /// while offline. The cloud still holds the old A edge; replayed after
+    /// the reconnect it used to move the note straight back, and the move was lost.
+    #[tokio::test]
+    async fn an_older_cloud_parent_edge_does_not_move_back_a_note_moved_here() {
+        let (apply, _dir) = apply_with_edge_cache().await;
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_A)
+        );
+        let version = apply
+            .ns
+            .get_node(EDGE_CHILD)
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        apply
+            .ns
+            .move_node(EDGE_CHILD, version, Some(EDGE_B), InsertPosition::End)
+            .await
+            .unwrap();
+
+        // The cloud's A edge, older than the move.
+        let landed = apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+
+        assert_eq!(landed, None);
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_B),
+            "the move made here stands until the sweep pushes it"
+        );
+    }
+
+    /// A cloud edge written AFTER the local move is the newer move: it applies, and the
+    /// move made here that lost is saved in the journal with where it put the note and
+    /// where the note ended.
+    #[tokio::test]
+    async fn a_newer_cloud_parent_edge_moves_a_note_moved_here() {
+        let (apply, dir) = apply_with_edge_cache().await;
+        let journal = fresh_journal(&dir);
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let version = apply
+            .ns
+            .get_node(EDGE_CHILD)
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        apply
+            .ns
+            .move_node(EDGE_CHILD, version, Some(EDGE_B), InsertPosition::End)
+            .await
+            .unwrap();
+
+        with_task_journal(journal.clone(), async {
+            apply
+                .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2099-01-01T00:00:00Z"))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_A)
+        );
+        let recorded = journal.read_all();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].node_id, EDGE_CHILD);
+        assert_eq!(recorded[0].losing_parent_id.as_deref(), Some(EDGE_B));
+        assert_eq!(recorded[0].winning_parent_id.as_deref(), Some(EDGE_A));
+    }
+
+    /// A parent edge this device itself applied from the cloud moments ago has a LOCAL
+    /// time later than an older cloud edge's, but it is not a move made here: the
+    /// replay's next edge (the peer's real move, written a little earlier than it was
+    /// applied here) must still apply.
+    #[tokio::test]
+    async fn a_parent_edge_applied_from_the_cloud_is_not_mistaken_for_a_local_move() {
+        let (apply, dir) = apply_with_edge_cache().await;
+        let journal = fresh_journal(&dir);
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+
+        with_task_journal(journal.clone(), async {
+            apply
+                .apply(parent_edge_at(EDGE_B, EDGE_CHILD, "2020-01-02T00:00:00Z"))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_B)
+        );
+        assert!(
+            journal.read_all().is_empty(),
+            "the edge this device had was the cloud's own: no move of its own was lost"
+        );
+    }
+
+    /// This device took the note out from under its parent (a move to the root, not yet
+    /// pushed), and the cloud's old edge for that parent is replayed: the edge is one this
+    /// device already held, so it is the cloud being behind and the note stays a root. An
+    /// edge it never held is another device's newer move and applies.
+    #[tokio::test]
+    async fn a_replayed_parent_edge_does_not_put_a_note_moved_to_the_root_back() {
+        let (apply, _dir) = apply_with_edge_cache().await;
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let version = apply
+            .ns
+            .get_node(EDGE_CHILD)
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        apply
+            .ns
+            .move_node(EDGE_CHILD, version, None, InsertPosition::End)
+            .await
+            .unwrap();
+        assert_eq!(parent_of(&apply.ns, EDGE_CHILD).await, None);
+
+        // The old edge the cloud still holds: already applied here once.
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await,
+            None,
+            "the move to the root stands until the sweep pushes it"
+        );
+
+        // A parent edge this device never held: another device moved the note.
+        apply
+            .apply(parent_edge_at(EDGE_B, EDGE_CHILD, "2099-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_B)
+        );
+    }
+
+    /// An edge that waited for its node attaches a node that has only just landed as a
+    /// root: that is the normal state of such a node, not a move made here.
+    #[tokio::test]
+    async fn a_buffered_parent_edge_attaches_the_node_that_just_landed() {
+        let (apply, _dir) = apply_with_edge_cache_and_parents().await;
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(apply.pending_edges.lock().await.len(), 1);
+        seed_local(&apply.ns, EDGE_CHILD, "child", 1).await;
+
+        drain_pending_edges(
+            &apply.ns,
+            &apply.pending_edges,
+            &apply.order_cache,
+            EDGE_CHILD,
+        )
+        .await;
+
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_A)
+        );
+    }
+
+    /// The cloud gave the note a new parent: the edge from the previous parent is gone
+    /// from the cloud, so this device no longer treats it as the cloud's. A move back to
+    /// that parent made here is then a move made here (a stale entry would read as the
+    /// cloud's own edge and the move be dropped).
+    #[tokio::test]
+    async fn a_new_cloud_parent_makes_the_device_forget_the_replaced_edge() {
+        let (apply, _dir) = apply_with_edge_cache().await;
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        apply
+            .apply(parent_edge_at(EDGE_B, EDGE_CHILD, "2020-01-02T00:00:00Z"))
+            .await
+            .unwrap();
+
+        let st = apply.sync_state.lock().await;
+        let a_edge = nodespace_sync::push::supabase::edge_id(EDGE_A, EDGE_CHILD, "has_child");
+        let b_edge = nodespace_sync::push::supabase::edge_id(EDGE_B, EDGE_CHILD, "has_child");
+        assert!(
+            st.edge_endpoints(&a_edge).is_none(),
+            "the replaced edge is forgotten"
+        );
+        assert!(st.edge_endpoints(&b_edge).is_some(), "the new one is held");
+    }
+
+    /// A cloud parent edge that arrived before its node and waited in the buffer gets the
+    /// same protection once it applies: older than a move made here meanwhile, it is
+    /// dropped; newer, it applies and the move that lost is journaled.
+    #[tokio::test]
+    async fn a_buffered_cloud_parent_edge_respects_a_move_made_here_meanwhile() {
+        for (edge_at, cloud_wins) in [
+            ("2020-01-01T00:00:00Z", false),
+            ("2099-01-01T00:00:00Z", true),
+        ] {
+            let (apply, dir) = apply_with_edge_cache_and_parents().await;
+            let journal = fresh_journal(&dir);
+            // The child's node has not landed when the cloud's A edge arrives: buffered.
+            apply
+                .apply(parent_edge_at(EDGE_A, EDGE_CHILD, edge_at))
+                .await
+                .unwrap();
+            assert_eq!(apply.pending_edges.lock().await.len(), 1);
+            // The node lands (without the buffer draining) and is moved under B here.
+            seed_local(&apply.ns, EDGE_CHILD, "child", 1).await;
+            apply
+                .ns
+                .create_parent_edge(EDGE_CHILD, EDGE_B, InsertPosition::End)
+                .await
+                .unwrap();
+
+            with_task_journal(journal.clone(), async {
+                drain_pending_edges(
+                    &apply.ns,
+                    &apply.pending_edges,
+                    &apply.order_cache,
+                    EDGE_CHILD,
+                )
+                .await;
+            })
+            .await;
+
+            let expected = if cloud_wins { EDGE_A } else { EDGE_B };
+            assert_eq!(
+                parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+                Some(expected),
+                "cloud edge at {edge_at}"
+            );
+            assert_eq!(journal.read_all().len(), usize::from(cloud_wins));
+            assert!(apply.pending_edges.lock().await.is_empty());
+        }
+    }
+
+    /// The reconnect replay's batched gate honours the same base.
+    #[tokio::test]
+    async fn the_batched_replay_applies_a_newer_cloud_text_over_a_moved_row() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(_dir.path().join("sync_state.json")).unwrap(),
+        ));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::persistent(&state).await));
+        let synced = moved_local_row(&ns, false).await;
+        let moved = ns.get_node(MOVED).await.unwrap().unwrap();
+        state.lock().await.record_synced_content(MOVED, synced, 1);
+
+        let page = vec![upsert(
+            MOVED,
+            moved.version,
+            "cloud text",
+            "2000-01-01T00:00:00Z",
+            9,
+        )];
+        let out = apply_node_upserts_batched(&ns, &pe, &oc, &page).await;
+
+        assert!(!out.halted);
+        assert!(
+            out.gate_declined.is_empty(),
+            "the row was applied, not declined: {:?}",
+            out.gate_declined
+        );
+        assert_eq!(
+            ns.get_node(MOVED).await.unwrap().unwrap().content,
+            "cloud text"
+        );
+    }
+
     /// The batched replay reports which rows the gate DECLINED, so the reconnect
     /// caller can keep them out of its mark-synced pass.
     ///
@@ -6600,7 +7463,7 @@ mod tests {
 
         // The ordinary path declines: local is ahead.
         assert_eq!(
-            apply_node_upsert(&ns, JID, &core, core.version)
+            apply_node_upsert(&ns, JID, &core, core.version, None)
                 .await
                 .unwrap(),
             UpsertApplied::LocalRetained

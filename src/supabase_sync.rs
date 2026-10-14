@@ -229,9 +229,12 @@ where
             SupabaseApplyLoop::new(rx, echo.clone(), cloud_time.clone(), apply, cancel.clone());
 
         // Push: domain events → PostgREST writer. Reads its JWT from the bus.
-        let writer = PostgrestWriter::new(postgrest, echo.clone())
+        let mut writer = PostgrestWriter::new(postgrest, echo.clone())
             .with_chat_gate(chat_gate)
             .with_built_in_gate(built_in_gate.clone());
+        if let Some(state) = &sync_state {
+            writer = writer.with_known_edges(state.clone());
+        }
         let push = SupabasePushConsumer::new(SupabasePushConsumerParams {
             rx: domain_events,
             echo,

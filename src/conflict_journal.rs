@@ -116,6 +116,14 @@ pub struct SupersededEdit {
     pub winning_modified_at: Option<DateTime<Utc>>,
     /// The cloud version this edit was based on (the OCC expectation).
     pub local_base_version: Option<i64>,
+    /// For a move that lost to another move of the same note: the parent this device
+    /// moved the note under, and the parent that won (`None` = the root). A record of a
+    /// move has at least one of the two (they differ); both are `None` for an edit of
+    /// text. The note itself stays as the winner placed it.
+    #[serde(default)]
+    pub losing_parent_id: Option<String>,
+    #[serde(default)]
+    pub winning_parent_id: Option<String>,
     pub detected_at: DateTime<Utc>,
 }
 
@@ -131,6 +139,8 @@ impl SupersededEdit {
             winning_version: None,
             winning_modified_at: None,
             local_base_version: None,
+            losing_parent_id: None,
+            winning_parent_id: None,
             detected_at: Utc::now(),
         }
     }
@@ -158,6 +168,17 @@ impl SupersededEdit {
     /// Attach the OCC base version the losing edit was written against.
     pub fn base(mut self, local_base_version: Option<i64>) -> Self {
         self.local_base_version = local_base_version;
+        self
+    }
+
+    /// Mark the loser as a move: the parent it chose and the parent that won.
+    pub fn moved(
+        mut self,
+        losing_parent_id: Option<String>,
+        winning_parent_id: Option<String>,
+    ) -> Self {
+        self.losing_parent_id = losing_parent_id;
+        self.winning_parent_id = winning_parent_id;
         self
     }
 }
@@ -397,11 +418,13 @@ impl Book {
 /// What makes two records "the same loss": everything but the timestamps.
 fn fingerprint(edit: &SupersededEdit) -> String {
     format!(
-        "{}|{:?}|{:?}|{:?}",
+        "{}|{:?}|{:?}|{:?}|{:?}|{:?}",
         edit.cause.as_str(),
         edit.losing_content,
         edit.losing_properties,
-        edit.winning_version
+        edit.winning_version,
+        edit.losing_parent_id,
+        edit.winning_parent_id
     )
 }
 

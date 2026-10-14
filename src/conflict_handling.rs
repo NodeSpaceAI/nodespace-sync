@@ -224,6 +224,28 @@ impl ConflictHandling {
         self.resolve_at(edit, action, None).await
     }
 
+    /// Replace the local node with the cloud's version of it when this device edited
+    /// nothing the cloud lacks (the content merge found the local content equal to the
+    /// last synced one): nothing is journaled because nothing is lost. `at_version` has
+    /// the meaning it has for [`LocalResolver::replace_with_cloud`]. `false` when the
+    /// identity is no longer active or there was nothing to replace it with.
+    pub async fn adopt_cloud(&self, node_id: &str, at_version: Option<i64>) -> bool {
+        if !self.local.identity_active().await {
+            debug!(
+                node_id,
+                "conflict handling: identity is not an active member — leaving the local node alone"
+            );
+            return false;
+        }
+        match self.local.replace_with_cloud(node_id, at_version).await {
+            Ok(replaced) => replaced,
+            Err(e) => {
+                warn!(node_id, error = %e, "conflict handling: adopting the cloud version failed — the next event or sweep retries");
+                false
+            }
+        }
+    }
+
     /// [`Self::resolve`] for a loser read from a local snapshot at `at_version`; see
     /// [`LocalResolver::replace_with_cloud`] for what the version guards.
     pub async fn resolve_at(
