@@ -48,6 +48,7 @@ use super::apply::{
     record_superseded_edit, set_process_journal, set_process_sync_state, superseded_local_edit,
     DaemonApply, EdgeCache,
 };
+use super::bulk_catch_up::{take_burst, CountingApply, BURST_CHECK_EVERY};
 use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
 use super::identity::jwt_email;
@@ -540,6 +541,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let catch_up_lock = Arc::new(Mutex::new(()));
         // One built-in gate for the live push and the sweep, so what one learns the other knows.
         let built_in_gate = nodespace_sync::built_in_policy::BuiltInGate::new(node_service.clone());
+        // Counts what the live pull applies, for the burst catch-up task below.
+        let (apply, live_applied) = CountingApply::new(apply);
         let svc = SupabaseSyncService::new(SupabaseSyncConfig {
             realtime,
             postgrest,
@@ -885,6 +888,64 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             })
         };
 
+        // Bulk-change catch-up. Realtime delivers a burst (a `nodespace import` of a docs
+        // folder: thousands of nodes and as many parent links) late, in pieces or not at
+        // all, and the live cursor has moved past what it missed, so a device that stayed
+        // online would show the documents as empty pages until its next reconnect. After a
+        // burst of live changes the same catch-up cycle a reconnect runs replays the nodes
+        // and every parent link past the cursors (idempotent: what already landed is a no-op).
+        let bulk_catch_up_task = {
+            let config = config.clone();
+            let sync_service_local = sync_service_local.clone();
+            let sync_state = handles.sync_state.clone();
+            let task_cancel = cancel.clone();
+            let progress_tx = progress_tx.clone();
+            let mut sweep_done_rx = sweep_done_rx.clone();
+            let catch_up_lock = catch_up_lock.clone();
+            let task_token_rx = token_rx.clone();
+            tokio::spawn(async move {
+                // The startup cycle runs the same replay against the same state: wait it out.
+                loop {
+                    if *sweep_done_rx.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = task_cancel.cancelled() => return,
+                        changed = sweep_done_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                loop {
+                    tokio::select! {
+                        _ = task_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(BURST_CHECK_EVERY) => {}
+                    }
+                    if !take_burst(&live_applied) {
+                        continue;
+                    }
+                    let jwt = task_token_rx.borrow().clone();
+                    info!(
+                        "bulk change catch-up: replaying what the live pull may not have delivered"
+                    );
+                    let cycle = catch_up_lock.lock().await;
+                    // A cycle that does not complete holds the cursor, and the gap catch-up
+                    // task above retries it; nothing more to do here.
+                    let _ = run_catch_up_cycle(
+                        &config,
+                        &jwt,
+                        &sync_service_local,
+                        &sync_state,
+                        &progress_tx,
+                    )
+                    .await;
+                    drop(cycle);
+                }
+            })
+        };
+
         // Post-import push-unsynced sweep. The bulk-import path
         // (`NodeService::bulk_create_hierarchy_trusted`) used to notify root-only,
         // so the live event-driven push never saw the child content nodes and they
@@ -993,6 +1054,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         status_watch.abort();
         startup_sweep.abort();
         gap_catch_up_task.abort();
+        bulk_catch_up_task.abort();
         push_gate.abort();
         chat_policy.abort();
         // Await the aborted sweep before the next iteration spawns a replacement
@@ -1010,6 +1072,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         let _ = status_watch.await;
         let _ = startup_sweep.await;
         let _ = gap_catch_up_task.await;
+        let _ = bulk_catch_up_task.await;
         let _ = push_gate.await;
         let _ = chat_policy.await;
         let uptime = iter_start.elapsed();
