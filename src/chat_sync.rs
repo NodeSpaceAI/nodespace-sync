@@ -469,6 +469,9 @@ pub async fn chat_family_nodes(ns: &NodeService) -> Result<Vec<Node>> {
         let nodes = ns
             .query_nodes(NodeFilter {
                 node_type: Some(t),
+                // An archived chat is still a chat (archiving crosses devices): leaving
+                // it out would also leave out the messages read below its root.
+                include_archived: true,
                 ..Default::default()
             })
             .await
@@ -576,6 +579,50 @@ pub async fn lift_chats_to_root(ns: &Arc<NodeService>, chats: &[Node]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An archived chat and the message under it are part of the chat family: a scan
+    /// that hid the chat would lose both.
+    #[tokio::test]
+    async fn the_chat_family_includes_an_archived_chat_and_its_messages() {
+        use crate::chat_policy::test_support::{local_store, put};
+        let (_dir, ns) = local_store().await;
+        put(
+            &ns,
+            "cccccccc-0000-0000-0000-000000000001",
+            "ai-chat-native",
+            "chat",
+            None,
+        )
+        .await;
+        put(
+            &ns,
+            "cccccccc-0000-0000-0000-000000000002",
+            "ai-chat-message",
+            "hi",
+            Some("cccccccc-0000-0000-0000-000000000001"),
+        )
+        .await;
+        let chat = ns
+            .get_node("cccccccc-0000-0000-0000-000000000001")
+            .await
+            .unwrap()
+            .unwrap();
+        ns.update_node(
+            &chat.id,
+            chat.version,
+            nodespace_core::NodeUpdate::default().with_lifecycle_status("archived".to_string()),
+        )
+        .await
+        .unwrap();
+        let ids: HashSet<String> = chat_family_nodes(&ns)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert!(ids.contains("cccccccc-0000-0000-0000-000000000001"));
+        assert!(ids.contains("cccccccc-0000-0000-0000-000000000002"));
+    }
 
     #[test]
     fn a_missing_row_reads_off_and_a_boolean_reads_as_itself() {

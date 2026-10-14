@@ -421,8 +421,10 @@ await step("10m", "an archived document root is pushed with its children: O crea
   }, 120000, 1000);
   const orphans = await q(`select n.id from ${SCHEMA}.nodes n where n.id in (${idList}) and n.id not in (${roots.map((r) => `'${r}'`).join(",")}) and not exists (select 1 from ${SCHEMA}.relationships r where r.relationship_type = 'has_child' and r.out_node = n.id)`);
   if (orphans.length) throw new Error(`${orphans.length} parentless children in the cloud: ${JSON.stringify(orphans)}`);
+  // The device that was online all along must also end with every root archived (the cloud insert and the follow-up that sets the state arrive as two events).
+  await until("M holds all three roots archived", async () => { for (const r of roots) { if ((await dM.client.call("node", "GetNode", { nodeId: r }).catch(() => null))?.nodeData?.lifecycleStatus !== "archived") return null; } return true; }, 90000, 1000);
   const onM = await until("M sees the children of the archived root", async () => { const k = ((await dM.client.call("node", "GetChildren", { nodeId: rootA }).catch(() => ({ nodes: [] }))).nodes ?? []); return k.length >= kidsA.length ? k : null; }, 90000, 1000);
-  return `archived roots ${rootA.slice(0, 8)} (created archived), ${rootB.slice(0, 8)} (archived later) and ${rootC!.slice(0, 8)} (imported from archived/) and their ${nKids} lines are in the cloud as archived with ${nKids} has_child rows, no parentless child; M sees ${onM.length} lines under the first`;
+  return `archived roots ${rootA.slice(0, 8)} (created archived), ${rootB.slice(0, 8)} (archived later) and ${rootC!.slice(0, 8)} (imported from archived/) and their ${nKids} lines are in the cloud as archived with ${nKids} has_child rows, no parentless child; M holds all three roots archived and sees ${onM.length} lines under the first`;
 });
 
 await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an AI chat with a message and a note filed under it: none of the three reaches the cloud, while an ordinary note made at the same time does", "sync", async () => {
