@@ -952,6 +952,7 @@ await step("20", "second workspace: O (also owner of workspace B) cancels one se
   const [a0] = await q(`select count(*)::int n from ${SCHEMA}.nodes`);
   // CancelSignIn must end a second-workspace sign-in and leave workspace A running.
   await fetch(`${env("SUPA_URL")}/__e2e/user`, { method: "POST", body: JSON.stringify(O) });
+  rmSync(dO.urlFile, { force: true });
   dO.markNow();
   await dO.client.call("sync", "InitiateOAuth", { userHint: O.email });
   await until("the sign-in is reported", async () => dO.statuses.find((x, i) => i >= dO.mark && x.state === "AUTHENTICATING"), 15000);
@@ -964,7 +965,7 @@ await step("20", "second workspace: O (also owner of workspace B) cancels one se
   const cancelled = await dO.client.call("sync", "CancelSignIn");
   if (!cancelled.wasInProgress) throw new Error("CancelSignIn did not find the second-workspace attempt");
   await until("workspace A's status is back", async () => syncing.includes(dO.lastState()), 15000);
-  rmSync(`${E2E}/open-o.url`, { force: true });
+  rmSync(dO.urlFile, { force: true });
   const afterCancel = await workspaces(dO);
   if (afterCancel.length !== 2 || rowOf(afterCancel, B_SCHEMA).databaseId) throw new Error(`a cancelled sign-in left a database: ${JSON.stringify(afterCancel)}`);
   // The real sign-in for B.
