@@ -1292,6 +1292,13 @@ impl PostgrestWriter {
             .context("DELETE member_of request")?;
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
+        // A client error other than a timeout or a rate limit (a last-admin trigger, a
+        // policy check) is the database's final answer: retrying cannot change it, and an
+        // `Err` would keep the removal owed and block the pull of this edge for ever.
+        if (400..500).contains(&status) && status != 408 && status != 429 {
+            tracing::warn!(status, "member_of delete refused by the database: {body}");
+            return Ok(WriteOutcome::NotApplied);
+        }
         classify_mutation(status, &body, 0)
     }
 
@@ -3207,6 +3214,35 @@ mod tests {
         assert!(head.contains("in_node=eq.coll-a"), "{head}");
         assert!(head.contains("out_node=eq.note-1"), "{head}");
         assert!(head.contains("relationship_type=eq.member_of"), "{head}");
+    }
+
+    /// A client error from the database is its final answer (not an `Err` that would keep
+    /// the removal owed for ever); a server error or a rate limit stays an error to retry.
+    #[tokio::test]
+    async fn delete_member_of_settles_a_client_error_and_retries_a_server_one() {
+        use crate::push::test_server;
+        for (status, settled) in [(400u16, true), (409, true), (429, false), (503, false)] {
+            let script: Arc<test_server::Script> = Arc::new(move |_, _| {
+                (
+                    status,
+                    r#"{"code":"P0001","message":"last admin"}"#.to_string(),
+                )
+            });
+            let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base, "anon", "tenant_test"),
+                Arc::new(EchoGuard::new()),
+            );
+            let out = writer.delete_member_of("jwt", "note-1", "coll-a").await;
+            if settled {
+                assert!(
+                    matches!(out, Ok(WriteOutcome::NotApplied)),
+                    "{status}: {out:?}"
+                );
+            } else {
+                assert!(out.is_err(), "{status}: {out:?}");
+            }
+        }
     }
 
     /// The presence read matches rows to the pairs asked about, ignores rows it did not

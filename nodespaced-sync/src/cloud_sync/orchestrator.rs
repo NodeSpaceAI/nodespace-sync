@@ -1314,12 +1314,21 @@ impl PushSweepContext {
             // Removals made while one side was offline, BEFORE the membership sweep
             // below: that sweep re-sends every local membership, so a membership
             // another device removed in the cloud would otherwise be put straight back.
-            if let Err(e) = self.reconcile_member_of_removals(&jwt, &cancel).await {
-                warn!(error = %e, "membership removal reconcile (connect heal) errored — sync unaffected");
-            }
+            // When the reconcile could not judge (cloud unreadable, answer cut short) the
+            // membership sweep is skipped for this connect: it would re-send a membership
+            // another device removed. The next connect retries both.
+            let reconciled = match self.reconcile_member_of_removals(&jwt, &cancel).await {
+                Ok(_) => true,
+                Err(e) => {
+                    warn!(error = %e, "membership removal reconcile (connect heal) errored — membership sweep skipped this connect");
+                    false
+                }
+            };
             // Then converge any secondary memberships the live/event path missed.
-            if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
-                warn!(error = %e, "unsynced membership sweep (connect heal) errored — sync unaffected");
+            if reconciled {
+                if let Err(e) = self.push_unsynced_memberships_once(&jwt, &cancel).await {
+                    warn!(error = %e, "unsynced membership sweep (connect heal) errored — sync unaffected");
+                }
             }
             // Then every parent link the cloud lacks, workspace-wide: a bulk import
             // announces each node but no link, so a node pushed live is marked synced
