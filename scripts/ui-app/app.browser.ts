@@ -18,6 +18,7 @@ import { pathToFileURL } from 'url';
 import { coreApp } from '../ui-browser/harness';
 import { buildCoreApp, buildShim, serveSite } from './app';
 import type { CorePreset } from './core-commands';
+import { DEFAULT_COLLECTION_ID } from '../../app/frontend';
 import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, SIGN_IN_NEEDS_SERVICE, SYNC_UNAVAILABLE_TEXT } from '../../app/frontend/account';
 import { CONFLICT_TEXT, FIRST_SYNC_TITLE, REMOVED_MESSAGE, SUSPENDED_MESSAGE } from '../../app/frontend/workspace-state';
 
@@ -377,6 +378,43 @@ describe('signed in, in the real shell', () => {
     await status(s.page, { state_name: 'EVICTED', user_email: OWNER, reason_name: 'REMOVED', detail: '' });
     await text(s.page.getByTestId('workspace-notice-message'), REMOVED_MESSAGE);
     await shot(s.page, 'states', 'Removed notice');
+    await finish(s);
+  }, 60_000);
+  // What a workspace looks like after `nodespace import dir --auto-collection-routing`: sync files every
+  // collection under the workspace's default collection as well as under the import's own tree, so the
+  // daemon reports the default collection as one more parent of each of them.
+  test('the sidebar shows an imported tree at the top level, not one level down behind the default collection', async () => {
+    const DOCS = 'docs-sync-smoke';
+    const row = (id: string, name: string, memberCount: number, ...parents: string[]) => ({ id, name, memberCount, parentCollectionIds: parents });
+    const s = await open({
+      core: {
+        onboardingCompleted: true,
+        collections: [
+          row(DEFAULT_COLLECTION_ID, 'Default Collection', 21),
+          row(DOCS, 'Docs Sync Smoke', 1, DEFAULT_COLLECTION_ID),
+          row('adr', 'ADR', 9, DOCS, DEFAULT_COLLECTION_ID),
+          row('architecture', 'Architecture', 3, DOCS, DEFAULT_COLLECTION_ID),
+          row('strategy', 'Strategy', 1, DOCS, DEFAULT_COLLECTION_ID),
+          row('alternatives', 'Alternatives', 2, 'strategy', DEFAULT_COLLECTION_ID)
+        ]
+      },
+      seen: true
+    });
+    const sidebar = s.page.locator('.navigation-sidebar').first();
+    await clickAt(s.page, sidebar.getByText('Collections', { exact: true }));
+    const topLevel = sidebar.locator('.collection-item:not(.level-2):not(.level-3) .collection-name-btn');
+    await visible(topLevel.first());
+    // (the row that makes a new collection is not a collection)
+    expect((await topLevel.allInnerTexts()).map((t: string) => t.trim()).filter((t: string) => !t.startsWith('+'))).toEqual(['Docs Sync Smoke']);
+    expect(await sidebar.innerText()).not.toContain('Default Collection');
+    await shot(s.page, 'sidebar', 'Imported tree at the top level');
+    await clickAt(s.page, sidebar.getByRole('button', { name: 'Expand', exact: true }).first());
+    const level2 = sidebar.locator('.collection-item.level-2 .collection-name-btn');
+    await visible(level2.first());
+    expect((await level2.allInnerTexts()).map((t: string) => t.trim()).sort()).toEqual(['ADR', 'Architecture', 'Strategy']);
+    await clickAt(s.page, sidebar.locator('.collection-item.level-2').filter({ hasText: 'Strategy' }).getByRole('button', { name: 'Expand', exact: true }));
+    await text(sidebar.locator('.collection-item.level-3'), 'Alternatives');
+    await shot(s.page, 'sidebar', 'The tree expanded: ADR, Architecture, Strategy and Alternatives under it');
     await finish(s);
   }, 60_000);
 });

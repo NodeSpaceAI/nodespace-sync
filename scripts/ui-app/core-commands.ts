@@ -28,6 +28,11 @@ export interface CorePreset {
    * prompt (daemon reported signed out) is already open when core decides to show its wizard.
    */
   holdOnboarding?: boolean;
+  /**
+   * The collections core's sidebar lists (`get_all_collections`): the node plus the member count and the
+   * collections it is a member of, as the daemon reports them. Empty by default (an empty database).
+   */
+  collections?: { id: string; name: string; memberCount: number; parentCollectionIds: string[] }[];
 }
 
 const preset = (): CorePreset => ((globalThis as any).__uiAppPreset ?? {}) as CorePreset;
@@ -99,7 +104,19 @@ const answers: Record<string, (args: Args) => unknown> = {
   list_conflicts: () => [],
   // An empty database (the node stores and viewers)
   get_all_schemas: () => [],
-  get_all_collections: () => [],
+  get_all_collections: () =>
+    (preset().collections ?? []).map((c) => ({
+      id: c.id,
+      content: c.name,
+      nodeType: 'collection',
+      createdAt: '2026-10-14T09:00:00Z',
+      modifiedAt: '2026-10-14T09:00:00Z',
+      version: 1,
+      lifecycleStatus: 'active',
+      properties: {},
+      memberCount: c.memberCount,
+      parentCollectionIds: c.parentCollectionIds
+    })),
   query_nodes_simple: () => [],
   get_node: () => null,
   get_children_tree: () => ({}),
