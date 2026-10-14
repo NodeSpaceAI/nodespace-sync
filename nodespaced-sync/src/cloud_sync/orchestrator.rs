@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
-use nodespace_core::{DomainEvent, EventEnvelope, NodeFilter, NodeService};
+use nodespace_core::{DomainEvent, EventEnvelope, NodeService};
 use nodespace_sync::chat_policy::{ChatGate, Subject};
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
@@ -26,7 +26,9 @@ use nodespace_sync::migration::push::{
 };
 use nodespace_sync::pull::membership::TerminalState;
 use nodespace_sync::pull::realtime::RealtimeConfig;
-use nodespace_sync::push::postgrest::{PostgrestConfig, PostgrestWriter, WriteOutcome};
+use nodespace_sync::push::postgrest::{
+    FkViolation, PostgrestConfig, PostgrestWriter, WriteOutcome,
+};
 use nodespace_sync::push::supabase::{settle_structure, LocalParent, PushNode, StructureInput};
 use nodespace_sync::push::PUSH_CONCURRENCY;
 use nodespace_sync::state::SyncStateManager;
@@ -1715,7 +1717,7 @@ impl PushSweepContext {
         let candidates: Vec<nodespace_core::Node> = match only {
             None => self
                 .node_service
-                .query_nodes(NodeFilter::default())
+                .query_nodes(nodespace_sync::built_in_policy::every_local_node())
                 .await
                 .map_err(|e| anyhow!(e.to_string()))?,
             Some(ids) => {
@@ -1941,7 +1943,7 @@ impl PushSweepContext {
         // hold is skipped (same gate the migration push uses).
         let mut all = self
             .node_service
-            .query_nodes(NodeFilter::default())
+            .query_nodes(nodespace_sync::built_in_policy::every_local_node())
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
         // A listing of every node leaves out a chat's messages, so they are read by
@@ -2377,13 +2379,33 @@ impl PushSweepContext {
         // PARENT (which may already be synced and thus not in `landed`), so sweep edges
         // for the landed set ∪ their parents. Idempotent via the deterministic edge id
         // (a 23505 / zero-row result is a no-op).
-        let mut edge_parents: std::collections::HashSet<String> = landed.iter().cloned().collect();
+        let landed_set: HashSet<String> = landed.iter().cloned().collect();
+        let mut edge_parents: std::collections::HashSet<String> = landed_set.clone();
         for id in &landed {
             if let Ok(Some(parent)) = self.node_service.get_parent(id).await {
                 edge_parents.insert(parent.id);
             }
         }
-        let edge_parents: Vec<String> = edge_parents.into_iter().collect();
+        // An edge belongs to its parent, and the cloud refuses it (a foreign key) while
+        // the parent row is missing. A parent this device will not send, or that the
+        // cloud permanently refused, never gets a row, so its children's edges can
+        // only fail and be retried for ever: leave them out. A parent that is simply
+        // already in the cloud (synced earlier) is not a candidate here and stays.
+        let edge_parents: Vec<String> = {
+            let poisoned = self.poisoned.lock().await;
+            let st = self.sync_state.lock().await;
+            edge_parents
+                .into_iter()
+                .filter(|p| {
+                    landed_set.contains(p)
+                        || (by_id.contains_key(p)
+                            && (!poisoned.contains(p)
+                                || st
+                                    .get_node_state(p)
+                                    .is_some_and(|n| n.last_synced_cloud_version > 0)))
+                })
+                .collect()
+        };
         // Nodes a pull landed over local changes (a move not yet pushed) are flagged so
         // this sweep visits them; the edge pass below settles their parent edge, then
         // the flag goes. A node with no parent has no edge to settle.
@@ -2454,6 +2476,12 @@ impl PushSweepContext {
                                 .await;
                             self.sync_state.lock().await.clear_pending_moves(&settled);
                         }
+                    }
+                    // The cloud has no row for the parent (a foreign key): a new try
+                    // cannot change that. The parent's own landing pushes its edges,
+                    // so this is not a reason to keep the sweep retrying.
+                    Err(e) if e.downcast_ref::<FkViolation>().is_some() => {
+                        warn!(parent = %parent, error = %e, "unsynced push sweep: edge push refused, the parent is not in the cloud; not retried")
                     }
                     Err(e) => {
                         retry = true;
@@ -3816,6 +3844,7 @@ impl AutoSignin {
 mod tests {
     use super::*;
     use crate::auth::{ReauthReason, RefreshGate, TokenStore};
+    use nodespace_core::NodeFilter;
     use nodespace_sync::migration::push::push_children_edges;
     use nodespace_sync::state::SyncStateManager;
     use std::time::Instant;
@@ -4208,6 +4237,224 @@ mod tests {
             "the child is inserted as a plain row: {requests:?}"
         );
     }
+
+    /// An archived document root is workspace content like any other: archiving is a
+    /// synced state, not a reason to keep a node home. The sweep sends the root, its
+    /// children and the edges, so no child reaches the cloud without its parent.
+    #[tokio::test]
+    async fn push_sweep_sends_an_archived_root_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let params = |parent: Option<String>, content: &str, lifecycle: Option<&str>| {
+            nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: content.into(),
+                parent_id: parent,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: lifecycle.map(str::to_string),
+            }
+        };
+        let root = ns
+            .create_node_with_parent(params(None, "archived document", Some("archived")))
+            .await
+            .unwrap();
+        let child = ns
+            .create_node_with_parent(params(Some(root.clone()), "a line under it", None))
+            .await
+            .unwrap();
+        assert_eq!(
+            ns.get_node(&root).await.unwrap().unwrap().lifecycle_status,
+            "archived"
+        );
+
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            "PATCH" => (200, r#"[{"version":1}]"#.to_string()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|(m, path, body)| m == "POST"
+                && path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                && body.contains(&root)),
+            "the archived root is sent: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(m, path, body)| m == "POST"
+                && path.starts_with("/rest/v1/nodes")
+                && body.contains(&child)),
+            "its child is sent: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|(m, path, body)| m == "POST"
+                && path.starts_with("/rest/v1/relationships")
+                && body.contains(&root)
+                && body.contains(&child)),
+            "the edge between them is sent: {requests:?}"
+        );
+        // The atomic insert does not carry the state, so it is set by an update.
+        assert!(
+            requests.iter().any(|(m, path, body)| m == "PATCH"
+                && path.contains(&root)
+                && body.contains("\"lifecycle_status\":\"archived\"")),
+            "the root keeps its archived state in the cloud: {requests:?}"
+        );
+    }
+
+    /// Core's default listing hides archived nodes; the scan every push decision starts
+    /// from must not.
+    #[tokio::test]
+    async fn every_local_node_scan_includes_an_archived_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let root = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "archived".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: Some("archived".into()),
+            })
+            .await
+            .unwrap();
+        let default_scan = ns.query_nodes(NodeFilter::default()).await.unwrap();
+        assert!(
+            default_scan.iter().all(|n| n.id != root),
+            "core's default listing hides archived nodes (the trap this guards)"
+        );
+        let scan = ns
+            .query_nodes(nodespace_sync::built_in_policy::every_local_node())
+            .await
+            .unwrap();
+        assert!(scan.iter().any(|n| n.id == root));
+    }
+
+    /// A parent the cloud permanently refused has no row there, so its children's
+    /// edges could only fail on the foreign key: they are not attempted, and the
+    /// sweep does not ask for a retry on their account.
+    #[tokio::test]
+    async fn push_sweep_skips_the_edges_of_a_parent_that_cannot_be_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let create =
+            |parent: Option<String>, content: &str| nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: content.into(),
+                parent_id: parent,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            };
+        let parent = ns
+            .create_node_with_parent(create(None, "refused parent"))
+            .await
+            .unwrap();
+        let child = ns
+            .create_node_with_parent(create(Some(parent.clone()), "its child"))
+            .await
+            .unwrap();
+
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (409, FK_IN_NODE.to_string()),
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        ctx.poisoned.lock().await.insert(parent.clone());
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|(_, path, body)| path.starts_with("/rest/v1/nodes") && body.contains(&child)),
+            "the child itself is sent: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(
+                |(_, path, body)| !(path.starts_with("/rest/v1/relationships")
+                    && body.contains(&parent))
+            ),
+            "no edge from the refused parent is attempted: {requests:?}"
+        );
+        assert!(!retry, "nothing here is worth another attempt");
+    }
+
+    /// A foreign-key refusal of an edge (the parent row is not in the cloud) is an
+    /// answer, not a fault: the sweep does not keep retrying on it.
+    #[tokio::test]
+    async fn push_sweep_does_not_retry_an_edge_the_cloud_refuses_on_its_foreign_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let parent = ns
+            .create_node_with_parent(nodespace_core::services::CreateNodeParams {
+                id: None,
+                node_type: "text".into(),
+                content: "parent".into(),
+                parent_id: None,
+                position: nodespace_core::services::InsertPositionOwned::End,
+                properties: serde_json::json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .unwrap();
+        ns.create_node_with_parent(nodespace_core::services::CreateNodeParams {
+            id: None,
+            node_type: "text".into(),
+            content: "child".into(),
+            parent_id: Some(parent.clone()),
+            position: nodespace_core::services::InsertPositionOwned::End,
+            properties: serde_json::json!({}),
+            lifecycle_status: None,
+        })
+        .await
+        .unwrap();
+
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (409, FK_IN_NODE.to_string()),
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(_, path, _)| path.starts_with("/rest/v1/relationships")),
+            "the edge was attempted and refused"
+        );
+        assert!(!retry, "a foreign-key refusal is not retried by the sweep");
+    }
+
+    /// Cloud body for a `23503` on the edge's parent endpoint.
+    const FK_IN_NODE: &str = r#"{"code":"23503","details":"Key (in_node)=(x) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
 
     /// Cloud body for a `23505` duplicate-PK on the atomic node insert.
     const DUPLICATE_PK: &str = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
