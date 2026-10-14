@@ -2293,7 +2293,11 @@ async fn apply_node_upsert_inner(
             let lifecycle_only = !force
                 && gate == UpsertGate::LocalRetained
                 && existing.version == cloud_version
-                && existing.lifecycle_status != core.lifecycle_status
+                // Only the direction #756 makes: a row the insert left active becomes
+                // archived. A late copy of the insert (active) over an archived row is a
+                // stale re-delivery and keeps the gate's answer.
+                && existing.lifecycle_status == "active"
+                && core.lifecycle_status != "active"
                 && existing.content == core.content
                 && local_row_unchanged_since_cloud(&existing);
             match gate {
@@ -3535,6 +3539,69 @@ mod tests {
         let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
         assert_eq!(row.content, "typed here");
         assert_eq!(row.lifecycle_status, "active");
+    }
+
+    /// The tie exception needs the row to be what the cloud last held: a row edited
+    /// here (unconfirmed) keeps its state even when the text still reads the same.
+    #[tokio::test]
+    async fn the_archived_state_at_a_tied_version_waits_for_a_row_not_yet_confirmed() {
+        let (apply, _dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        seed_local(&apply.ns, PEER, "archived doc", 1).await;
+        // never marked or confirmed: nothing says the row holds what the cloud held
+        let state = apply.sync_state.clone();
+        with_task_sync_state(state, async {
+            apply
+                .apply(upsert_archived(
+                    PEER,
+                    1,
+                    "archived doc",
+                    "2000-01-01T00:00:00Z",
+                    10,
+                ))
+                .await
+                .unwrap();
+        })
+        .await;
+        let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+        assert_eq!(row.lifecycle_status, "active");
+    }
+
+    /// A late copy of the insert (active) over a row that already holds the archived
+    /// state at the same version is a stale re-delivery, not an un-archive.
+    #[tokio::test]
+    async fn a_late_active_copy_does_not_unarchive_the_row() {
+        let (apply, _dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        seed_local(&apply.ns, PEER, "archived doc", 1).await;
+        apply
+            .ns
+            .update_node(
+                PEER,
+                1,
+                NodeUpdate {
+                    lifecycle_status: Some("archived".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let v = apply.ns.get_node(PEER).await.unwrap().unwrap().version;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(PEER, v as u64);
+            st.confirm_local(PEER, v as u64);
+        }
+        let state = apply.sync_state.clone();
+        with_task_sync_state(state, async {
+            apply
+                .apply(upsert(PEER, v, "archived doc", "2000-01-01T00:00:00Z", 10))
+                .await
+                .unwrap();
+        })
+        .await;
+        let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+        assert_eq!(row.lifecycle_status, "archived");
     }
 
     /// The other side of the same tie: text the person typed here since the row last
