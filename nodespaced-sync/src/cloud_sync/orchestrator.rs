@@ -44,7 +44,8 @@ use crate::pb::SyncStatusEvent;
 #[cfg(test)]
 use super::apply::with_task_journal;
 use super::apply::{
-    record_superseded_edit, set_process_journal, superseded_local_edit, DaemonApply, EdgeCache,
+    record_superseded_edit, set_process_journal, set_process_sync_state, superseded_local_edit,
+    DaemonApply, EdgeCache,
 };
 use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
@@ -175,6 +176,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         handles.conflict_tx.clone(),
     ));
     set_process_journal(journal.clone());
+    set_process_sync_state(handles.sync_state.clone());
     let conflicts = ConflictHandling::new(
         journal.clone(),
         Arc::new(DaemonLocalResolver {

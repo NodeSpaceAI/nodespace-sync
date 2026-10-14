@@ -191,6 +191,59 @@ pub fn set_process_journal(journal: Arc<ConflictJournal>) {
     *PROCESS_JOURNAL.write().unwrap_or_else(|p| p.into_inner()) = Some(journal);
 }
 
+tokio::task_local! {
+    /// The sync state for the current task; a test scopes its own (see `TASK_JOURNAL`).
+    static TASK_SYNC_STATE: Arc<Mutex<SyncStateManager>>;
+}
+
+/// The signed-in session's sync state, for the free-function pull-apply path to ask
+/// whether a local row has changed since it last held the cloud's content. Replaced on
+/// each orchestrator session start, like [`set_process_journal`].
+static PROCESS_SYNC_STATE: std::sync::RwLock<Option<Arc<Mutex<SyncStateManager>>>> =
+    std::sync::RwLock::new(None);
+
+/// Install `state` as the process-wide sync state.
+pub fn set_process_sync_state(state: Arc<Mutex<SyncStateManager>>) {
+    *PROCESS_SYNC_STATE
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = Some(state);
+}
+
+/// Run `fut` with `state` as the current task's sync state (tests).
+#[cfg(test)]
+pub(super) async fn with_task_sync_state<F: Future>(
+    state: Arc<Mutex<SyncStateManager>>,
+    fut: F,
+) -> F::Output {
+    TASK_SYNC_STATE.scope(state, fut).await
+}
+
+/// Is `node` still exactly what this device last held of the cloud's row, i.e. has it
+/// not been edited since a pull landed it (or a push was acknowledged)?
+///
+/// The local version counter and the cloud's run independently, and a pull that lands
+/// a row can leave the local one a step above the cloud's. A later cloud edit then
+/// arrives at the same number as the untouched local row, and the version-tie rule
+/// reads the row as a concurrent local edit that lost: it would file the cloud's own
+/// previous text as a "superseded edit" of this person. `confirmed_local_version`
+/// is the evidence that separates the two. Unknown (no state handle, no entry, lock
+/// busy) answers `false`, which keeps the old behaviour of recording the text.
+fn local_row_unchanged_since_cloud(node: &nodespace_core::Node) -> bool {
+    let state = TASK_SYNC_STATE.try_with(Arc::clone).ok().or_else(|| {
+        PROCESS_SYNC_STATE
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    });
+    let Some(state) = state else { return false };
+    let Ok(guard) = state.try_lock() else {
+        return false;
+    };
+    guard.get_node_state(&node.id).is_some_and(|s| {
+        s.confirmed_local_version > 0 && node.version.max(0) as u64 <= s.confirmed_local_version
+    })
+}
+
 fn current_journal() -> Option<Arc<ConflictJournal>> {
     TASK_JOURNAL.try_with(Arc::clone).ok().or_else(|| {
         PROCESS_JOURNAL
@@ -1917,7 +1970,11 @@ async fn apply_node_upsert_inner(
             // local edit is being superseded by the LWW winner — snapshot it to the
             // local conflict journal before it is overwritten, so the
             // loser's content is preserved rather than silently dropped.
-            if !force && existing.version == cloud_version && existing.content != core.content {
+            if !force
+                && existing.version == cloud_version
+                && existing.content != core.content
+                && !local_row_unchanged_since_cloud(&existing)
+            {
                 record_superseded_edit(superseded_local_edit(
                     &existing,
                     ConflictCause::Occ,
@@ -3006,6 +3063,100 @@ mod tests {
 
         assert!(saved.is_empty(), "{saved:?}");
         assert!(apply.ns.get_node(PEER).await.unwrap().is_none());
+    }
+
+    /// #735: a pull that lands a row one version above the cloud's (a version tie the
+    /// cloud won) leaves the untouched local copy at the number the cloud's NEXT edit
+    /// arrives at. That edit looks like a concurrent one on a version tie, but the
+    /// local text is the cloud's own previous text, not something the person typed:
+    /// nothing is set aside.
+    #[tokio::test]
+    async fn the_next_cloud_edit_after_a_tie_won_pull_does_not_journal_the_cloud_text() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        let journal = fresh_journal(&dir);
+        // A pull landed the cloud's v1 text one version above it (a tie the cloud won):
+        // local v2, marked synced at 1, confirmed matching the cloud at local v2.
+        seed_local(&apply.ns, PEER, "the cloud text", 2).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(PEER, 1);
+            st.confirm_local(PEER, 2);
+        }
+        let state = apply.sync_state.clone();
+        with_task_journal(journal.clone(), async {
+            with_task_sync_state(state, async {
+                // The cloud's next edit arrives as v2: a tie with the untouched local row.
+                apply
+                    .apply(upsert(
+                        PEER,
+                        2,
+                        "the cloud edited",
+                        "2099-01-02T00:00:00Z",
+                        10,
+                    ))
+                    .await
+                    .unwrap();
+            })
+            .await
+        })
+        .await;
+        let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+        assert_eq!(row.content, "the cloud edited");
+        assert!(
+            journal.read_all().is_empty(),
+            "the local text was the cloud's own, so there is nothing to set aside: {:?}",
+            journal.read_all()
+        );
+    }
+
+    /// The other side of the same tie: text the person typed here since the row last
+    /// matched the cloud IS set aside when the cloud's edit wins.
+    #[tokio::test]
+    async fn a_local_edit_on_a_version_tie_is_still_journaled() {
+        let (apply, dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        let journal = fresh_journal(&dir);
+        seed_local(&apply.ns, PEER, "synced text", 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(PEER, 1);
+            st.confirm_local(PEER, 1);
+        }
+        // The person edits here: local v2, never pushed.
+        let v = apply.ns.get_node(PEER).await.unwrap().unwrap().version;
+        apply
+            .ns
+            .update_node(
+                PEER,
+                v,
+                NodeUpdate {
+                    content: Some("typed offline".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let state = apply.sync_state.clone();
+        with_task_journal(journal.clone(), async {
+            with_task_sync_state(state, async {
+                apply
+                    .apply(upsert(
+                        PEER,
+                        2,
+                        "the cloud edited",
+                        "2099-01-02T00:00:00Z",
+                        10,
+                    ))
+                    .await
+                    .unwrap();
+            })
+            .await
+        })
+        .await;
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].losing_content.as_deref(), Some("typed offline"));
     }
 
     /// A version tie the cloud won: the local row lands one above the sweep mark until
