@@ -3,7 +3,7 @@
 // environment (its setup files, rune mocks and the @nodespace/extension-api alias).
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
-import extensions, { SYNC_EXTENSION_ID } from './index';
+import extensions, { DEFAULT_COLLECTION_ID, SYNC_EXTENSION_ID } from './index';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -30,6 +30,11 @@ describe('the Sync frontend extension', () => {
       ['first-sync-dialog', 'app-shell-modal'],
       ['state-notices', 'app-shell-overlay']
     ]);
+  });
+
+  it("hides the workspace's default collection from the sidebar tree, so what was imported under it shows at the top level", () => {
+    expect(DEFAULT_COLLECTION_ID).toBe('c0000000-0000-0000-0000-000000000001');
+    expect(extensions[0].collectionTreeRoots?.()).toEqual([DEFAULT_COLLECTION_ID]);
   });
 
   it('calls nothing at import time', () => {
