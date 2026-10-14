@@ -7,6 +7,7 @@
 //   /__e2e/failrpc  control: POST {dev,name,on} makes REST calls of rpc/<name> from that device fail (503) while the rest of REST works
 //   /__e2e/ttl       control: POST {seconds} sets the lifetime of the access tokens issued from now on (default 3600)
 //   /__e2e/logouts  control: GET the query strings of the /auth/v1/logout calls so far (the daemon must send scope=local)
+//   /__e2e/rtdrop    control: POST {dev,table,on} stops Realtime rows of that table reaching that device (the REST side is untouched)
 //   /__e2e/partition control: POST {dev,on} makes REST/realtime for that device (anon-key `dev` claim) fail (503), to simulate being offline
 // NOT real Supabase: no email flows, no rate limits, no real Google. Local use only; never contacts the internet.
 import { createHash, createHmac, randomBytes } from "node:crypto";
@@ -21,6 +22,7 @@ const log = (...a: unknown[]) => console.log(new Date().toISOString(), ...a);
 type User = { id: string; email: string };
 let current: User | null = null;
 const partitioned = new Set<string>();
+const dropRt = new Set<string>(); // `${dev}:${table}`: realtime rows of that table are not delivered to that device
 const failedRpc = new Set<string>(); // `${dev}:${rpc name}`
 const delays = new Map<string, number>(); // dev -> ms to hold REST writes (POST/PATCH/DELETE), to make a push arrive stale
 // A device is identified by the `dev` claim in the anon key it was started with (run per daemon by lib.ts), so two
@@ -67,6 +69,7 @@ async function visibleRow(sub: Sub, id: string) {
 async function dispatch(n: any) {
   for (const sub of subs) {
     if (sub.schema !== n.s || sub.table !== n.t) continue;
+    if (dropRt.has(`${sub.dev}:${n.t}`)) continue;
     try {
       let record: unknown = null, old: unknown = null;
       if (n.type === "DELETE") old = n.old; else { record = await visibleRow(sub, n.id); if (!record) continue; }
@@ -89,6 +92,10 @@ Bun.serve({
       const b: any = await req.json(); b.on ? partitioned.add(b.dev) : partitioned.delete(b.dev);
       if (b.on) for (const s of [...subs]) if (s.dev === b.dev) { s.ws.close(); subs.delete(s); }
       log("partition", b.dev, b.on); return json({ ok: true });
+    }
+    if (p === "/__e2e/rtdrop" && req.method === "POST") {
+      const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? dropRt.add(k) : dropRt.delete(k);
+      log("rtdrop", k, b.on); return json({ ok: true });
     }
     if (p === "/__e2e/failrpc" && req.method === "POST") {
       const b: any = await req.json(); const k = `${b.dev}:${b.name}`; b.on ? failedRpc.add(k) : failedRpc.delete(k);

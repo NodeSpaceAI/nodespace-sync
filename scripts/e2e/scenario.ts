@@ -427,6 +427,29 @@ await step("10m", "an archived document root is pushed with its children: O crea
   return `archived roots ${rootA.slice(0, 8)} (created archived), ${rootB.slice(0, 8)} (archived later) and ${rootC!.slice(0, 8)} (imported from archived/) and their ${nKids} lines are in the cloud as archived with ${nKids} has_child rows, no parentless child; M holds all three roots archived and sees ${onM.length} lines under the first`;
 });
 
+
+// A bulk import is many nodes and as many parent links in one burst. Realtime delivers the two tables separately and can run late or drop rows
+// under that load (it checks row access for every row and every subscriber), so a device that stayed online would hold the document roots as
+// empty pages until its next reconnect. The daemon replays what the live stream did not deliver once a burst has happened.
+await step("10n", "a bulk import reaches the device that stayed online complete and in the same order even when Realtime delivers none of the parent links: M's relationships channel is cut, O imports a 150-line document, M ends with every line under the heading in O's order without any reconnect", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  await post("rtdrop", { dev: "m", table: "relationships", on: true });
+  try {
+    const lines = Array.from({ length: 150 }, (_, i) => `bulk line ${String(i + 1).padStart(3, "0")}`);
+    const file = `${E2E}/import-bulk-${Date.now()}.md`;
+    await Bun.write(file, `# Bulk import heading\n\n${lines.join("\n\n")}\n`);
+    const results = await dO.client.importMarkdown(file);
+    const root = results[0]?.rootId as string | undefined;
+    if (!root || !results[0]?.success) throw new Error(`import result ${JSON.stringify(results)}`);
+    const kids = async (d: Daemon) => ((await d.client.call("node", "GetChildren", { nodeId: root }).catch(() => ({ nodes: [] }))).nodes ?? []).map((n: any) => n.content as string);
+    const onO = await kids(dO);
+    if (onO.length < 150) throw new Error(`O itself shows ${onO.length} lines`);
+    const onM = await until("M has the lines under the heading (no relationships event was delivered to it)", async () => { const k = await kids(dM); return k.length >= onO.length ? k : null; }, 120000, 2000);
+    if (JSON.stringify(onM) !== JSON.stringify(onO)) throw new Error(`M holds the lines in another order: first difference at ${onM.findIndex((l, i) => l !== onO[i])}`);
+    return `${onO.length} lines under ${root.slice(0, 8)} on O and on M in the same order, with M's relationships channel cut`;
+  } finally { await post("rtdrop", { dev: "m", table: "relationships", on: false }); }
+});
+
 await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an AI chat with a message and a note filed under it: none of the three reaches the cloud, while an ordinary note made at the same time does", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const chat = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "private chat of M", properties: JSON.stringify({ agent: "e2e" }) });
