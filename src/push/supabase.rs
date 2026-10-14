@@ -355,6 +355,57 @@ async fn record_pushed(
     }
 }
 
+/// Remember that the `member_of(collection -> member)` edge is in the cloud, as the
+/// base the connect-time reconcile judges a removal against. Held in memory and
+/// written with the next state save.
+async fn record_member_of(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    collection: &str,
+    member: &str,
+) {
+    if let Some(state) = state {
+        state.lock().await.record_edge_endpoints(
+            &crate::push::postgrest::member_of_edge_id(collection, member),
+            collection,
+            member,
+        );
+    }
+}
+
+/// A removal made here is owed to the cloud: remember it durably until it is sent.
+async fn owe_member_removal(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    collection: &str,
+    member: &str,
+) {
+    if let Some(state) = state {
+        let mut st = state.lock().await;
+        st.mark_pending_member_removal(collection, member);
+        if let Err(e) = st.save() {
+            tracing::warn!(collection, member, error = %e, "push: could not persist the owed membership removal");
+        }
+    }
+}
+
+/// The owed removal is settled (sent, already gone, or refused) or no longer true (the
+/// note went back into the collection): drop it and the edge's base entry.
+async fn settle_member_removal(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    collection: &str,
+    member: &str,
+) {
+    if let Some(state) = state {
+        let mut st = state.lock().await;
+        st.clear_pending_member_removal(collection, member);
+        st.forget_edge_endpoints(&crate::push::postgrest::member_of_edge_id(
+            collection, member,
+        ));
+        if let Err(e) = st.save() {
+            tracing::warn!(collection, member, error = %e, "push: could not persist the settled membership removal");
+        }
+    }
+}
+
 /// The cloud holds the snapshot at `local_version` although the sweep mark is
 /// withheld on purpose (a parent-edge move did not finish): remember that, durably.
 async fn record_confirmed_only(
@@ -1352,6 +1403,15 @@ where
                         debug!(node_id, cloud_version, "supabase push: inserted");
                         self.mark_pushed(&node_id, cloud_version, push.version)
                             .await;
+                        // A root went in with its membership (a child has none).
+                        if matches!(push.local_parent_id, LocalParent::Root) {
+                            record_member_of(
+                                &self.sync_state,
+                                crate::push::landing_collection(Some(collection)),
+                                &node_id,
+                            )
+                            .await;
+                        }
                     }
                     // A row with this id was already in cloud, and this push wrote
                     // nothing to it. Record NO push: claiming a sync at a version
@@ -2002,6 +2062,15 @@ where
             let collection = strip_thing(&rel.to_id);
             let permission = MemberPermission::from_edge_properties(&rel.properties)
                 .with_context(|| format!("member_of edge {} not pushed", rel.id))?;
+            // Put back after a removal that was still owed: the cloud edge was never
+            // deleted, so the removal no longer applies.
+            if let Some(state) = &self.sync_state {
+                let mut st = state.lock().await;
+                if st.has_pending_member_removal(collection, member) {
+                    st.clear_pending_member_removal(collection, member);
+                    let _ = st.save();
+                }
+            }
             return match self
                 .writer
                 .ensure_member_of(&self.token(), member, collection, permission)
@@ -2009,6 +2078,7 @@ where
             {
                 Ok(WriteOutcome::Applied { .. }) => {
                     debug!(rel_id = %rel.id, "supabase push: member_of edge applied");
+                    record_member_of(&self.sync_state, collection, member).await;
                     Ok(())
                 }
                 Ok(WriteOutcome::NotApplied) => {
@@ -2165,6 +2235,79 @@ where
     /// correlate" blocker doesn't apply to has_child). Only has_child is pushed
     /// (member_of is owned by the membership RPC; mentions/custom aren't pushed). A
     /// zero-row delete (already gone / never landed) is idempotent success.
+    /// A note was taken out of a collection here: delete its `member_of` edge in the
+    /// cloud, so the other devices drop it too.
+    ///
+    /// Core emits `from_id` = member, `to_id` = collection. Three removals stay
+    /// local on purpose:
+    ///
+    /// - out of the workspace's default open collection: the cloud schema lets the
+    ///   edge be deleted, and a note with no collection is invisible to everyone
+    ///   else (a node never goes in without one, see `landing_collection`);
+    /// - a person (the roster): membership of a person is changed through the
+    ///   add/remove-person flows, never by an edge delete;
+    /// - a node that no longer exists locally: its node delete takes the edge with it.
+    ///
+    /// A failure (offline, a 5xx) is returned and the live push logs it; the
+    /// connect-time membership reconcile re-sends any removal the cloud still lacks
+    /// (`reconcile_member_of_removals` in the orchestrator), judged against the
+    /// memberships recorded as synced. A delete the database refuses (a restricted
+    /// collection the person may not change) comes back as nothing removed and is
+    /// logged, never retried in a loop.
+    async fn handle_member_of_delete(&self, from_id: &str, to_id: &str) -> Result<()> {
+        let member = strip_thing(from_id);
+        let collection = strip_thing(to_id);
+        if collection == crate::push::DEFAULT_COLLECTION_ID {
+            debug!(
+                member,
+                "supabase push: removal from the default collection stays local"
+            );
+            return Ok(());
+        }
+        match (self.fetch)(member.to_string()).await? {
+            None => {
+                debug!(
+                    member,
+                    "supabase push: member gone locally — its delete carries the edge"
+                );
+                return Ok(());
+            }
+            Some(p) if p.row.get("node_type").and_then(Value::as_str) == Some("person") => {
+                debug!(
+                    member,
+                    "supabase push: a person's membership is not changed by an edge delete"
+                );
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+        // Owe the delete durably BEFORE sending it: if it cannot be sent (offline, a 5xx)
+        // it is the only record of the removal, and while it is owed a pull of this edge
+        // must not put the membership back (see `pending_member_removals`).
+        owe_member_removal(&self.sync_state, collection, member).await;
+        match self
+            .writer
+            .delete_member_of(&self.token(), member, collection)
+            .await?
+        {
+            WriteOutcome::Applied { .. } => {
+                debug!(member, collection, "supabase push: member_of edge deleted");
+            }
+            WriteOutcome::NotApplied => {
+                warn!(
+                    member,
+                    collection,
+                    "supabase push: member_of delete removed nothing (already gone, or the database refused it)"
+                );
+            }
+        }
+        // Landed, already gone, or refused: nothing more is owed. A refused removal
+        // leaves the edge in the cloud and the pull may bring the membership back, which
+        // is the database's decision standing.
+        settle_member_removal(&self.sync_state, collection, member).await;
+        Ok(())
+    }
+
     async fn handle_rel_delete(
         &self,
         from_id: &str,
@@ -2176,10 +2319,13 @@ where
             debug!(from = %from_id, to = %to_id, "supabase push skip rel delete: L1 origin tag = sync-service");
             return Ok(());
         }
+        if relationship_type == "member_of" {
+            return self.handle_member_of_delete(from_id, to_id).await;
+        }
         if relationship_type != "has_child" {
             debug!(
                 relationship_type,
-                "supabase push: rel delete type not pushed (only has_child)"
+                "supabase push: rel delete type not pushed (only has_child and member_of)"
             );
             return Ok(());
         }
@@ -3185,6 +3331,191 @@ mod tests {
             *seen.lock().unwrap(),
             vec!["/rest/v1/relationships".to_string()],
             "a member_of event now pushes its edge (previously it was dropped)",
+        );
+    }
+
+    // ── Collection removals (#737) ────────────────────────────────────────────────
+
+    fn typed_fetch(node_type: &'static str) -> impl Fn(String) -> GateFut + Send + Sync + 'static {
+        move |id: String| -> GateFut {
+            Box::pin(async move {
+                Ok(Some(PushNode {
+                    row: json!({ "id": id, "node_type": node_type, "content": "x", "version": 1 }),
+                    expected_cloud_version: None,
+                    collection_id: None,
+                    version: 1,
+                    local_modified_at: Utc::now(),
+                    local_parent_id: LocalParent::Root,
+                }))
+            })
+        }
+    }
+
+    fn delete_requests(requests: &[crate::push::test_server::Recorded]) -> Vec<String> {
+        requests
+            .iter()
+            .filter(|r| r.head.starts_with("DELETE "))
+            .map(|r| r.head.lines().next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// Taking a note out of a collection deletes its `member_of` edge in the cloud, and
+    /// the edge stops being a base to judge later removals against.
+    #[tokio::test]
+    async fn removing_a_note_from_a_collection_deletes_the_cloud_edge() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> =
+            Arc::new(|_, _| (200, r#"[{"id":"e1"}]"#.to_string()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let edge = crate::push::postgrest::member_of_edge_id("coll-a", "note-1");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&edge, "coll-a", "note-1");
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        consumer
+            .handle_rel_delete("node:note-1", "node:coll-a", "member_of", None)
+            .await
+            .unwrap();
+
+        let deletes = delete_requests(&requests.lock().unwrap());
+        assert_eq!(deletes.len(), 1, "{deletes:?}");
+        assert!(deletes[0].contains("in_node=eq.coll-a"), "{deletes:?}");
+        assert!(deletes[0].contains("out_node=eq.note-1"), "{deletes:?}");
+        assert!(
+            deletes[0].contains("relationship_type=eq.member_of"),
+            "{deletes:?}"
+        );
+        assert!(
+            state.lock().await.edge_endpoints(&edge).is_none(),
+            "the removed edge is no longer a synced base"
+        );
+    }
+
+    /// Three removals never reach the cloud: out of the default collection (the note
+    /// would become invisible to everyone else), a person's membership (the roster is
+    /// changed through the people flows), and a node that is gone locally (its own
+    /// delete carries the edge).
+    #[tokio::test]
+    async fn removals_that_must_stay_local_send_nothing() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (200, "[]".to_string()));
+
+        let (base, _seen, requests) = test_server::spawn_recording(script.clone()).await;
+        let consumer = test_consumer(&base, typed_fetch("text"));
+        consumer
+            .handle_rel_delete(
+                "node:note-1",
+                &format!("node:{}", crate::push::DEFAULT_COLLECTION_ID),
+                "member_of",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(requests.lock().unwrap().is_empty(), "default collection");
+
+        let (base, _seen, requests) = test_server::spawn_recording(script.clone()).await;
+        let consumer = test_consumer(&base, typed_fetch("person"));
+        consumer
+            .handle_rel_delete("node:person-1", "node:coll-a", "member_of", None)
+            .await
+            .unwrap();
+        assert!(requests.lock().unwrap().is_empty(), "a person");
+
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let consumer = test_consumer(&base, no_fetch);
+        consumer
+            .handle_rel_delete("node:gone-1", "node:coll-a", "member_of", None)
+            .await
+            .unwrap();
+        assert!(requests.lock().unwrap().is_empty(), "a node gone locally");
+    }
+
+    /// A removal the database refuses (nothing deleted) is not an error and is not owed
+    /// any longer: the edge stays in the cloud and the pull may restore the membership.
+    #[tokio::test]
+    async fn a_refused_removal_is_no_longer_owed() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        consumer
+            .handle_rel_delete("node:note-1", "node:coll-a", "member_of", None)
+            .await
+            .unwrap();
+        assert!(!state
+            .lock()
+            .await
+            .has_pending_member_removal("coll-a", "note-1"));
+    }
+
+    /// A removal that cannot be sent (the cloud is down) stays owed, durably, so the
+    /// connect-time flush can send it and a pull cannot put the membership back first.
+    /// Putting the note back into the collection withdraws it.
+    #[tokio::test]
+    async fn a_removal_that_cannot_be_sent_stays_owed_until_it_is_withdrawn() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let state = Arc::new(Mutex::new(SyncStateManager::load(path.clone()).unwrap()));
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        let r = consumer
+            .handle_rel_delete("node:note-1", "node:coll-a", "member_of", None)
+            .await;
+        assert!(r.is_err(), "the failed send is reported");
+        assert!(state
+            .lock()
+            .await
+            .has_pending_member_removal("coll-a", "note-1"));
+        // It survives a restart.
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert!(reloaded.has_pending_member_removal("coll-a", "note-1"));
+
+        // The note goes back into the collection before the delete was ever sent.
+        let _ = consumer
+            .handle_rel_upsert(rel("m1", "node:note-1", "node:coll-a", "member_of"), None)
+            .await;
+        assert!(!state
+            .lock()
+            .await
+            .has_pending_member_removal("coll-a", "note-1"));
+    }
+
+    /// A membership the live push writes is recorded as a cloud edge, so a removal made
+    /// while offline can be found later.
+    #[tokio::test]
+    async fn a_pushed_membership_is_recorded_as_a_cloud_edge() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen) = test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        consumer
+            .handle_rel_upsert(rel("m1", "node:note-1", "node:coll-a", "member_of"), None)
+            .await
+            .unwrap();
+
+        let edge = crate::push::postgrest::member_of_edge_id("coll-a", "note-1");
+        assert_eq!(
+            state.lock().await.edge_endpoints(&edge),
+            Some(("coll-a", "note-1"))
         );
     }
 

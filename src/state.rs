@@ -124,6 +124,17 @@ pub struct SyncStateData {
     #[serde(default)]
     pub pending_deletes: Vec<String>,
 
+    /// Collection memberships taken away on this device and not yet deleted in the cloud,
+    /// as `(collection, member)`, kept until the cloud delete lands (or is refused).
+    ///
+    /// Same reason as `pending_deletes`: an edge delete leaves no trace the sweep can
+    /// rediscover. It also guards the other direction: while a removal is owed, a pull
+    /// of that very edge (a reconnect replay that starts again from the beginning) must
+    /// not put the membership back before the delete has been sent. Durable, so it
+    /// survives the restart an offline removal is likely to meet.
+    #[serde(default)]
+    pub pending_member_removals: Vec<(String, String)>,
+
     /// Ids seen to be an AI chat or something under one (ADR-085 §3), kept so a chat
     /// deleted locally, or an edge or descendant of one, is still recognised after a
     /// restart: the node can no longer be looked up, and its deletes must not be sent
@@ -1037,6 +1048,7 @@ impl SyncStateManager {
         self.state.last_full_sync = None;
         self.state.known_collections.clear();
         self.state.pending_deletes.clear();
+        self.state.pending_member_removals.clear();
         self.pull_gap_open = false;
         self.subscription_covering = false;
         self.failed_live_apply_floor = None;
@@ -1116,6 +1128,36 @@ impl SyncStateManager {
     /// Node ids still owed a cloud delete, oldest first.
     pub fn pending_deletes(&self) -> &[String] {
         &self.state.pending_deletes
+    }
+
+    /// Park a collection removal made here: `member` left `collection`, and the cloud
+    /// edge is still owed a delete. Idempotent. Caller persists via `save`.
+    pub fn mark_pending_member_removal(&mut self, collection: &str, member: &str) {
+        if !self.has_pending_member_removal(collection, member) {
+            self.state
+                .pending_member_removals
+                .push((collection.to_owned(), member.to_owned()));
+        }
+    }
+
+    /// The owed delete landed, was refused, or no longer applies.
+    pub fn clear_pending_member_removal(&mut self, collection: &str, member: &str) {
+        self.state
+            .pending_member_removals
+            .retain(|(c, m)| !(c == collection && m == member));
+    }
+
+    /// Is a delete of this membership still owed to the cloud?
+    pub fn has_pending_member_removal(&self, collection: &str, member: &str) -> bool {
+        self.state
+            .pending_member_removals
+            .iter()
+            .any(|(c, m)| c == collection && m == member)
+    }
+
+    /// Every removal still owed to the cloud, as `(collection, member)`, oldest first.
+    pub fn pending_member_removals(&self) -> &[(String, String)] {
+        &self.state.pending_member_removals
     }
 
     // ── Per-node state ────────────────────────────────────────────────────────
@@ -2851,6 +2893,38 @@ mod tests {
             ["node-b"],
             "a delete owed at shutdown is still owed on the next start"
         );
+    }
+
+    /// A removal owed to the cloud is the only record that a membership was taken away
+    /// here: idempotent, per pair, durable across a restart, and dropped with the
+    /// workspace data.
+    #[test]
+    fn pending_member_removals_are_deduped_cleared_persisted_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.pending_member_removals().is_empty());
+
+        mgr.mark_pending_member_removal("coll-a", "note-1");
+        mgr.mark_pending_member_removal("coll-a", "note-1");
+        mgr.mark_pending_member_removal("coll-b", "note-1");
+        assert_eq!(mgr.pending_member_removals().len(), 2);
+        assert!(mgr.has_pending_member_removal("coll-a", "note-1"));
+        assert!(!mgr.has_pending_member_removal("coll-a", "note-2"));
+
+        mgr.clear_pending_member_removal("coll-b", "note-1");
+        mgr.clear_pending_member_removal("coll-z", "note-9"); // never queued: a no-op
+        assert_eq!(
+            mgr.pending_member_removals(),
+            [("coll-a".to_string(), "note-1".to_string())]
+        );
+
+        mgr.save().unwrap();
+        let mut reloaded = SyncStateManager::load(path).unwrap();
+        assert!(reloaded.has_pending_member_removal("coll-a", "note-1"));
+
+        reloaded.reset_workspace_data();
+        assert!(reloaded.pending_member_removals().is_empty());
     }
 
     // ── remove_node ───────────────────────────────────────────────────────────
