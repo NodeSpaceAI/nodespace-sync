@@ -2284,8 +2284,23 @@ async fn apply_node_upsert_inner(
             // The local row is "newer" only by a move's bump while it still holds the
             // content last synced: there is no edit of the person's to defend, and the
             // newer cloud text applies (and nothing is journaled, nothing is lost).
+            // An archived root is inserted by the atomic RPC (which writes no lifecycle
+            // state) and then updated to archived at the SAME version (the pushing device
+            // keeps one version number for it), so the update reaches a device that
+            // already holds the insert as a version tie that this device's row wins.
+            // When only the lifecycle state differs and the row is exactly what was last
+            // pulled from the cloud there is nothing local to defend: the state applies.
+            let lifecycle_only = !force
+                && gate == UpsertGate::LocalRetained
+                && existing.version == cloud_version
+                && existing.lifecycle_status != core.lifecycle_status
+                && existing.content == core.content
+                && local_row_unchanged_since_cloud(&existing);
             match gate {
                 UpsertGate::Apply => {}
+                UpsertGate::LocalRetained if lifecycle_only => {
+                    debug!(node_id = %id, version = cloud_version, from = %existing.lifecycle_status, to = %core.lifecycle_status, "apply: the cloud changed only the lifecycle state at the same version — applying it");
+                }
                 UpsertGate::AlreadyConverged => {
                     debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (own echo — the local row already holds this cloud content)");
                     return Ok(UpsertApplied::AlreadyConverged);
@@ -3458,6 +3473,68 @@ mod tests {
             "the local text was the cloud's own, so there is nothing to set aside: {:?}",
             journal.read_all()
         );
+    }
+
+    /// An archived root reaches a device that is online in two events at ONE version:
+    /// the insert (active) and the update that sets the state. The row is what the cloud
+    /// last held, so the second event applies although it ties the local version.
+    #[tokio::test]
+    async fn the_archived_state_set_at_the_inserted_version_reaches_the_device() {
+        let (apply, _dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        seed_local(&apply.ns, PEER, "archived doc", 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(PEER, 1);
+            st.confirm_local(PEER, 1);
+        }
+        let state = apply.sync_state.clone();
+        with_task_sync_state(state, async {
+            // an older stamp than the local row's, so the tie is one the local row wins
+            apply
+                .apply(upsert_archived(
+                    PEER,
+                    1,
+                    "archived doc",
+                    "2000-01-01T00:00:00Z",
+                    10,
+                ))
+                .await
+                .unwrap();
+        })
+        .await;
+        let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+        assert_eq!(row.lifecycle_status, "archived");
+    }
+
+    /// The same tie with text typed here since the last sync is not overwritten.
+    #[tokio::test]
+    async fn the_archived_state_at_a_tied_version_does_not_replace_text_typed_here() {
+        let (apply, _dir) = daemon_apply(0).await;
+        bind_now(&apply).await;
+        seed_local(&apply.ns, PEER, "typed here", 1).await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(PEER, 1);
+            st.confirm_local(PEER, 1);
+        }
+        let state = apply.sync_state.clone();
+        with_task_sync_state(state, async {
+            apply
+                .apply(upsert_archived(
+                    PEER,
+                    1,
+                    "the cloud text",
+                    "2000-01-01T00:00:00Z",
+                    10,
+                ))
+                .await
+                .unwrap();
+        })
+        .await;
+        let row = apply.ns.get_node(PEER).await.unwrap().unwrap();
+        assert_eq!(row.content, "typed here");
+        assert_eq!(row.lifecycle_status, "active");
     }
 
     /// The other side of the same tie: text the person typed here since the row last
@@ -4764,6 +4841,30 @@ mod tests {
                     "properties": {},
                     "content": content,
                     "version": version,
+                    "modified_at": modified_at,
+                    "sync_seq": sync_seq,
+                }))
+                .unwrap(),
+            ),
+        }
+    }
+
+    fn upsert_archived(
+        id: &str,
+        version: i64,
+        content: &str,
+        modified_at: &str,
+        sync_seq: i64,
+    ) -> RemoteApply {
+        RemoteApply::NodeUpsert {
+            node: Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "node_type": "text",
+                    "properties": {},
+                    "content": content,
+                    "version": version,
+                    "lifecycle_status": "archived",
                     "modified_at": modified_at,
                     "sync_seq": sync_seq,
                 }))
