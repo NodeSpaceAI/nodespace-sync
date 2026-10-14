@@ -9,7 +9,7 @@
 //! [`MigrationPhase`] onto the `MigrationProgressEvent::Phase` proto enum.
 
 use anyhow::{anyhow, bail, Context, Result};
-use nodespace_core::{NodeFilter, NodeService};
+use nodespace_core::NodeService;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -247,7 +247,7 @@ impl MigrationPlan {
         // pages) that the UUID-keyed cloud schema can't hold; skip those — the Sync
         // tenant provides its own scaffolding.
         let all = ns
-            .query_nodes(NodeFilter::default())
+            .query_nodes(crate::built_in_policy::every_local_node())
             .await
             .map_err(|e| anyhow!(e.to_string()))
             .context("migration: scan local nodes")?;

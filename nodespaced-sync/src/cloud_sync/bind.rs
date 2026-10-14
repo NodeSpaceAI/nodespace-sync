@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context};
-use nodespace_core::{Node, NodeFilter, NodeService};
+use nodespace_core::{Node, NodeService};
 use nodespace_daemon::DatabaseManager;
 use nodespace_sync::chat_policy::ChatGate;
 use nodespace_sync::migration::push::is_migratable_id;
@@ -243,7 +243,7 @@ pub(crate) async fn count_nodes_to_share(
     sync_state: &Arc<Mutex<SyncStateManager>>,
 ) -> anyhow::Result<u64> {
     let all = ns
-        .query_nodes(NodeFilter::default())
+        .query_nodes(nodespace_sync::built_in_policy::every_local_node())
         .await
         .map_err(|e| anyhow!("read local nodes: {e}"))?;
     let built_in = built_in_node_ids(ns, &all).await?;
@@ -561,6 +561,7 @@ pub(crate) async fn bind_workspace(
 mod tests {
     use super::*;
     use crate::cloud_sync::fake_postgrest::FakePostgrest;
+    use nodespace_core::NodeFilter;
     use nodespace_core::SqliteStore;
 
     #[test]
@@ -734,6 +735,30 @@ mod tests {
             count_nodes_to_share(&ns, &state).await.unwrap(),
             with_seed - 1
         );
+    }
+
+    /// An archived note is shared like any other (archiving crosses devices), so the
+    /// number the person confirms includes it.
+    #[tokio::test]
+    async fn the_count_includes_an_archived_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let base = count_nodes_to_share(&ns, &state).await.unwrap();
+        ns.create_node_with_parent(nodespace_core::services::CreateNodeParams {
+            id: None,
+            node_type: "text".into(),
+            content: "archived".into(),
+            parent_id: None,
+            position: nodespace_core::services::InsertPositionOwned::End,
+            properties: json!({}),
+            lifecycle_status: Some("archived".into()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), base + 1);
     }
 
     /// A built-in item the way core seeds one: a root carrying `_seed`, with an

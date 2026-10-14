@@ -40,6 +40,21 @@ use serde_json::Value;
 
 use crate::chat_policy::bare;
 
+/// The filter for a scan of the whole local graph that decides what syncs.
+///
+/// Core's default listing leaves archived nodes out (ADR-087: an archived node takes
+/// part in nothing). That is a display rule, not a sync rule: archiving crosses
+/// devices (`lifecycle_status` is a synced column), so an archived node, an archived
+/// document root above all, must be seen by every push scan. A scan that missed it
+/// would push the root's children (read by parent, which ignores the rule) and leave
+/// them in the cloud with no parent.
+pub fn every_local_node() -> nodespace_core::NodeFilter {
+    nodespace_core::NodeFilter {
+        include_archived: true,
+        ..nodespace_core::NodeFilter::default()
+    }
+}
+
 /// How far up the `has_child` ancestry the gate looks for a built-in root. A deeper
 /// chain is treated as unclassifiable, which withholds: a cycle must not loop.
 const MAX_ANCESTRY_DEPTH: usize = 128;

@@ -867,12 +867,43 @@ impl PostgrestWriter {
             WriteOutcome::Applied { cloud_version } => {
                 self.echo
                     .record_cloud_write(id, cloud_version_for_echo(version, id));
+                self.carry_lifecycle_past_the_rpc(jwt, node, version)
+                    .await?;
                 Ok(InsertNodeOutcome::Inserted { cloud_version })
             }
             WriteOutcome::NotApplied if is_policy_refusal(&body) => {
                 Ok(InsertNodeOutcome::RlsRejected)
             }
             WriteOutcome::NotApplied => Ok(InsertNodeOutcome::PermissionDenied),
+        }
+    }
+
+    /// The atomic insert RPC writes the row's type, content, properties and version
+    /// only: an archived root would land `active` in the cloud and come back to every
+    /// other device as live. The state is set with a follow-up update at the same
+    /// version. An error here is returned so the caller does not record the node as
+    /// settled; the next sweep finds the row present and reconciles the state like any
+    /// other difference.
+    async fn carry_lifecycle_past_the_rpc(
+        &self,
+        jwt: &str,
+        node: &Value,
+        version: i64,
+    ) -> Result<()> {
+        let Some(lifecycle) = node
+            .get("lifecycle_status")
+            .and_then(Value::as_str)
+            .filter(|l| *l != "active")
+        else {
+            return Ok(());
+        };
+        let id = require_id(node)?;
+        let patch = serde_json::json!({ "lifecycle_status": lifecycle });
+        match self.update_node(jwt, id, &patch, version, version).await? {
+            WriteOutcome::Applied { .. } => Ok(()),
+            WriteOutcome::NotApplied => {
+                bail!("could not set lifecycle_status={lifecycle} on the node just inserted: {id}")
+            }
         }
     }
 
@@ -2678,6 +2709,71 @@ mod tests {
             ],
             "RPC → seed collection → RPC retry, in order, exactly once each"
         );
+    }
+
+    /// The atomic insert RPC does not write `lifecycle_status`, so an archived root
+    /// needs a follow-up update at the same version; an active one needs none.
+    #[tokio::test]
+    async fn an_archived_root_gets_its_state_after_the_atomic_insert() {
+        use crate::push::test_server;
+
+        for (lifecycle, expect_patch) in [("archived", true), ("active", false)] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+                p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":3}]"#.to_string()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base, "anon", "tenant_test"),
+                Arc::new(EchoGuard::new()),
+            );
+            let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 3,
+                               "lifecycle_status": lifecycle });
+
+            let out = writer
+                .insert_node_with_member_of("jwt", &node, "c-own", 3)
+                .await
+                .unwrap();
+
+            assert!(matches!(out, InsertNodeOutcome::Inserted { .. }));
+            let requests = requests.lock().unwrap();
+            let patches: Vec<_> = requests
+                .iter()
+                .filter(|r| r.head.starts_with("PATCH /rest/v1/nodes"))
+                .collect();
+            assert_eq!(patches.len(), usize::from(expect_patch), "{lifecycle}");
+            if expect_patch {
+                let body: Value = serde_json::from_str(&patches[0].body).unwrap();
+                assert_eq!(body["lifecycle_status"], "archived");
+                assert_eq!(body["version"], 3, "the version is not moved");
+                assert!(patches[0].head.contains("version=eq.3"));
+            }
+        }
+    }
+
+    /// When that follow-up cannot be applied the insert is reported as a fault, so the
+    /// caller does not settle a node the cloud holds in the wrong state.
+    #[tokio::test]
+    async fn a_lifecycle_update_that_does_not_apply_fails_the_insert() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+            p if p.starts_with("/rest/v1/nodes") => (200, "[]".to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 3,
+                           "lifecycle_status": "archived" });
+        assert!(writer
+            .insert_node_with_member_of("jwt", &node, "c-own", 3)
+            .await
+            .is_err());
     }
 
     /// An atomic node insert never sends an empty collection: the writer files the node

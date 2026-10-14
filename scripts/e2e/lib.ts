@@ -51,10 +51,10 @@ export class Client {
   }
   importer: any;
   // `nodespace import file <path>`: the import RPC the CLI calls. Resolves with the per-file results of the final progress event.
-  importMarkdown(filePath: string): Promise<any[]> {
+  importMarkdown(filePath: string, options: object = {}): Promise<any[]> {
     return new Promise((res, rej) => {
       let results: any[] = [];
-      const st = this.importer.ImportMarkdown({ filePath, options: {} });
+      const st = this.importer.ImportMarkdown({ filePath, options });
       st.on("data", (e: any) => { if (e.results?.length) results = e.results; });
       st.on("error", (e: any) => rej(new Error(`ImportMarkdown: ${e.code} ${e.details}`)));
       st.on("end", () => res(results));

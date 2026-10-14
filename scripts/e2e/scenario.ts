@@ -383,6 +383,48 @@ await step("10j", "a markdown document imported on O while connected arrives as 
   return `${onO.length} children on O, ${onM.length} on M under ${root.slice(0, 8)}; the cloud has the links and no imported note is parentless`;
 });
 
+// Archived is a synced state, not a reason to keep a node home (cloud-sync.md: `lifecycle_status` crosses devices). A scan that left an archived
+// document root out used to push its children anyway, leaving parentless rows in the cloud and edge pushes the foreign key refused for ever.
+await step("10m", "an archived document root is pushed with its children: O creates a root already archived with three children, another root that is archived after its children reached the cloud, and imports a document from an archived/ folder; the cloud has all three roots (archived), every child, every has_child row and no parentless child, and M sees the children", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const mk = async (content: string, lifecycleStatus?: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content, parentId, ...(lifecycleStatus ? { lifecycleStatus } : {}) })).nodeId as string;
+  const rootB = await mk("document root archived after its lines synced");
+  const kidsB = [await mk("later archived doc line 1", undefined, rootB), await mk("later archived doc line 2", undefined, rootB)];
+  await until("root B and its lines in the cloud", async () => (await Promise.all([rootB, ...kidsB].map(cloudNode))).every(Boolean), 90000, 1000);
+  // O is cut off from the cloud while the archived documents are made, so nothing is pushed live: the push sweep after the reconnect is what sends them
+  // (the real report: a document brought in with `nodespace import` from an `archived/` folder arrived through the sweep alone).
+  await partition("o", true); await sleep(1500);
+  let rootA: string, kidsA: string[], rootC: string | undefined, kidsC: string[];
+  try {
+    await dO.client.call("node", "UpdateNode", { nodeId: rootB, lifecycleStatus: "archived" });
+    rootA = await mk("archived document root (created archived)", "archived");
+    kidsA = [await mk("archived doc line 1", undefined, rootA), await mk("archived doc line 2", undefined, rootA), await mk("archived doc line 3", undefined, rootA)];
+    await Bun.$`mkdir -p ${E2E}/archived`;
+    const file = `${E2E}/archived/import-archived-${Date.now()}.md`;
+    await Bun.write(file, "# Imported archived heading\n\narchived import line one\n\narchived import line two\n");
+    const imported = await dO.client.importMarkdown(file, { autoCollectionRouting: true, baseDirectory: E2E });
+    rootC = imported[0]?.rootId as string | undefined;
+    if (!rootC || !imported[0]?.success) throw new Error(`import result ${JSON.stringify(imported)}`);
+    if (!imported[0]?.archived) throw new Blocked(`the importer did not archive a document from an archived/ folder (${JSON.stringify(imported[0])})`, "core");
+    kidsC = ((await dO.client.call("node", "GetChildren", { nodeId: rootC })).nodes ?? []).map((n: any) => n.id as string);
+    if (kidsC.length < 2) throw new Error(`the import made ${kidsC.length} children`);
+  } finally { await partition("o", false); }
+  const all = [rootA, ...kidsA, rootB, ...kidsB, rootC!, ...kidsC];
+  const roots = [rootA, rootB, rootC!];
+  const nKids = kidsA.length + kidsB.length + kidsC.length;
+  const idList = all.map((i) => `'${i}'`).join(","); // uuids from the daemon
+  await until("every node and has_child row in the cloud, all three roots archived", async () => {
+    const n = Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where id in (${idList})`))[0].n);
+    const e = Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'has_child' and out_node in (${idList}) and in_node in (${idList})`))[0].n);
+    const a = Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where id in (${roots.map((r) => `'${r}'`).join(",")}) and lifecycle_status = 'archived'`))[0].n);
+    return n === all.length && e === nKids && a === 3;
+  }, 120000, 1000);
+  const orphans = await q(`select n.id from ${SCHEMA}.nodes n where n.id in (${idList}) and n.id not in (${roots.map((r) => `'${r}'`).join(",")}) and not exists (select 1 from ${SCHEMA}.relationships r where r.relationship_type = 'has_child' and r.out_node = n.id)`);
+  if (orphans.length) throw new Error(`${orphans.length} parentless children in the cloud: ${JSON.stringify(orphans)}`);
+  const onM = await until("M sees the children of the archived root", async () => { const k = ((await dM.client.call("node", "GetChildren", { nodeId: rootA }).catch(() => ({ nodes: [] }))).nodes ?? []); return k.length >= kidsA.length ? k : null; }, 90000, 1000);
+  return `archived roots ${rootA.slice(0, 8)} (created archived), ${rootB.slice(0, 8)} (archived later) and ${rootC!.slice(0, 8)} (imported from archived/) and their ${nKids} lines are in the cloud as archived with ${nKids} has_child rows, no parentless child; M sees ${onM.length} lines under the first`;
+});
+
 await step("10c", "M, signed in and bound with 'Sync AI chats' off, creates an AI chat with a message and a note filed under it: none of the three reaches the cloud, while an ordinary note made at the same time does", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   const chat = await dM.client.call("node", "CreateNode", { nodeType: "ai-chat-native", content: "private chat of M", properties: JSON.stringify({ agent: "e2e" }) });
