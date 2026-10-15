@@ -234,6 +234,16 @@ pub struct NodeSyncState {
     /// cloud shows the note under its local parent.
     #[serde(default)]
     pub pending_move: bool,
+    /// The parent a local write last placed the note under (a move; never a plain
+    /// reorder), and when that move was made. Core stamps the parent edge's `modified_at`
+    /// on a same-parent reorder just as on a move, so that time cannot say when the
+    /// note was last moved; this record can. `None` = no local move observed, and the
+    /// edge's own time is all there is. See [`crate::state::SyncStateManager::reparented_at`].
+    #[serde(default)]
+    pub local_parent: Option<String>,
+    /// When the move recorded in [`Self::local_parent`] was made (this device's clock).
+    #[serde(default)]
+    pub local_parent_since: Option<DateTime<Utc>>,
 }
 
 impl NodeSyncState {
@@ -251,6 +261,8 @@ impl NodeSyncState {
             synced_content: None,
             synced_cloud_version: 0,
             pending_move: false,
+            local_parent: None,
+            local_parent_since: None,
         }
     }
 }
@@ -518,6 +530,8 @@ mod tests {
             synced_content: Some("digest".to_string()),
             synced_cloud_version: 9,
             pending_move: true,
+            local_parent: Some("node:p".to_string()),
+            local_parent_since: Some(Utc::now()),
         };
 
         let json = serde_json::to_string(&state).expect("serialization failed");

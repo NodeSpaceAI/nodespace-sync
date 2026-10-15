@@ -311,18 +311,22 @@ await step("10k", "a move made on one device while both are offline survives a t
 
 // Two moves of one note while both devices are cut off: M moves it to C (earlier), O to B (later). The edge a device pushes says
 // when its move was made, so the later move wins whichever device reconnects first.
-async function moveVsMove(round: string, first: "later mover first" | "earlier mover first") {
+// With `reorder`, M (the earlier mover) reorders the note among its new siblings after O's later move: core stamps that on the same
+// parent edge as the move, but it is no move, so the later move (O's) must still win.
+async function moveVsMove(round: string, first: "later mover first" | "earlier mover first", reorder = false) {
   const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
   const A = `${round} parent A`, B = `${round} parent B`, C = `${round} parent C`;
   const pA = await mk(A), pB = await mk(B), pC = await mk(C);
   const n3 = await mk(`${round} n3 (base)`, pA);
+  const sibling = reorder ? await mk(`${round} sibling under C`, pC) : undefined;
   const parents = [{ id: pA, c: A }, { id: pB, c: B }, { id: pC, c: C }];
-  for (const id of [pA, pB, pC, n3]) await until("node on M", async () => (await content(dM, id)) !== undefined, 120000, 1000);
+  for (const id of sibling ? [pA, pB, pC, n3, sibling] : [pA, pB, pC, n3]) await until("node on M", async () => (await content(dM, id)) !== undefined, 120000, 1000);
   await until("cloud and M hold the tree", async () => (await cloudParent(n3)) === A && (await localParent(dM, n3, parents)) === A, 60000, 500);
   const jm = journalRecords(dM).length, jo = journalRecords(dO).length;
   await partition("o", true); await partition("m", true); await sleep(1500);
   await moveTo(dM, n3, pC); await sleep(1500);      // the earlier move
   await moveTo(dO, n3, pB);                         // the later move
+  if (reorder) { await sleep(1500); await moveTo(dM, n3, pC); } // M reorders n3 among C's children: no new move
   const back = async (d: "o" | "m") => { await partition(d, false); await sleep(1500); await (d === "o" ? dO : dM).client.call("node", "CreateNode", { nodeType: "text", content: `${round} kick ${d}` }); };
   if (first === "later mover first") {
     await back("o");
@@ -349,6 +353,15 @@ await step("10l", "two moves of one note made while both devices are offline: th
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const out: string[] = [];
   for (const [round, first] of [["m1", "later mover first"], ["m2", "earlier mover first"]] as const) out.push(await moveVsMove(round, first));
+  return out.join(" || ");
+});
+
+await step("10l2", "a reorder is not a move: M moves a note, O moves it later, M then only reorders it among its new siblings while both are cut off; the later move (O's) still wins on the cloud and on both devices, whichever device reconnects first", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const out: string[] = [];
+  try {
+    for (const [round, first] of [["r1", "later mover first"], ["r2", "earlier mover first"]] as const) out.push(await moveVsMove(round, first, true));
+  } finally { await partition("o", false); await partition("m", false); }
   return out.join(" || ");
 });
 

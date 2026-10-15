@@ -1779,7 +1779,12 @@ async fn classify_incoming_parent_edge(
     {
         return IncomingParentEdge::Apply;
     }
-    let Ok(Some(local_edge_at)) = ns.get_parent_edge_modified_at(child).await else {
+    // When this device moved the note under its local parent: a reorder among its new
+    // siblings stamps the same edge but is no move.
+    let durable = order_cache.lock().await.durable_handle();
+    let Ok(Some(local_edge_at)) =
+        nodespace_sync::push::supabase::local_parent_edge_time(ns, durable.as_deref(), child).await
+    else {
         return IncomingParentEdge::Apply;
     };
     if local_edge_at > cloud_edge_at {
@@ -5461,6 +5466,73 @@ mod tests {
         assert_eq!(recorded[0].node_id, EDGE_CHILD);
         assert_eq!(recorded[0].losing_parent_id.as_deref(), Some(EDGE_B));
         assert_eq!(recorded[0].winning_parent_id.as_deref(), Some(EDGE_A));
+    }
+
+    /// This device moved the note under B, a peer then moved it back under A (the cloud's
+    /// edge is newer than the move), and this device only REORDERED the note among B's
+    /// children afterwards, which core stamps on the same edge. The reorder is no move:
+    /// the peer's newer edge applies.
+    #[tokio::test]
+    async fn a_reorder_after_a_move_does_not_beat_a_newer_cloud_parent_edge() {
+        let (apply, dir) = apply_with_edge_cache().await;
+        let journal = fresh_journal(&dir);
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let version = apply
+            .ns
+            .get_node(EDGE_CHILD)
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        apply
+            .ns
+            .move_node(EDGE_CHILD, version, Some(EDGE_B), InsertPosition::End)
+            .await
+            .unwrap();
+        let moved_at = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let peer_move_at = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let version = apply
+            .ns
+            .get_node(EDGE_CHILD)
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        apply
+            .ns
+            .move_node(EDGE_CHILD, version, Some(EDGE_B), InsertPosition::End)
+            .await
+            .unwrap();
+        {
+            // The live push saw the move and the reorder.
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(EDGE_CHILD, 1);
+            st.note_local_parent_edge(EDGE_CHILD, EDGE_B, false, moved_at);
+            st.note_local_parent_edge(EDGE_CHILD, EDGE_B, false, Utc::now());
+        }
+
+        with_task_journal(journal.clone(), async {
+            apply
+                .apply(parent_edge_at(
+                    EDGE_A,
+                    EDGE_CHILD,
+                    &peer_move_at.to_rfc3339(),
+                ))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_A),
+            "the peer's move is the newer one"
+        );
     }
 
     /// A parent edge this device itself applied from the cloud moments ago has a LOCAL

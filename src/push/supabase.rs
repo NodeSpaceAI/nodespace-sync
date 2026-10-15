@@ -635,7 +635,8 @@ pub struct StructureInput<'a> {
     /// The note's local text, kept with a journaled lost move.
     pub content: Option<&'a str>,
     pub local_parent: &'a LocalParent,
-    /// The local parent edge's own `modified_at`.
+    /// When this device moved the note under its local parent (see
+    /// [`local_parent_edge_time`]).
     pub local_edge_modified_at: Option<DateTime<Utc>>,
     /// Whether this device already knew the cloud's current parent edge of the note
     /// (see [`cloud_parent_edge_known`]): the evidence for a move to the root, which
@@ -986,6 +987,54 @@ pub fn local_parent_edge_wins(
     match (local_edge_modified_at, cloud_edge_modified_at) {
         (Some(local), Some(cloud)) => local > cloud,
         _ => false,
+    }
+}
+
+/// When this device last MOVED `child` under its current local parent, for comparing
+/// with the time of the cloud's parent edge. Core stamps the parent edge's own
+/// `modified_at` on a same-parent reorder just as on a move, so that time alone would
+/// let a later reorder make an old move look newer than a peer's move in between. The
+/// move's own time, when this device saw the move (`state`), stands in for it, never later
+/// than the edge's time; otherwise the edge's time is all there is. `None` for a root
+/// (no edge) or an unreadable edge.
+pub async fn local_parent_edge_time(
+    ns: &nodespace_core::services::NodeService,
+    state: Option<&Mutex<SyncStateManager>>,
+    child: &str,
+) -> Result<Option<DateTime<Utc>>, nodespace_core::services::NodeServiceError> {
+    let Some(edge_at) = ns.get_parent_edge_modified_at(child).await? else {
+        return Ok(None);
+    };
+    let Some(state) = state else {
+        return Ok(Some(edge_at));
+    };
+    let Ok(Some(parent)) = ns.get_parent(child).await else {
+        return Ok(Some(edge_at));
+    };
+    let moved_at = state.lock().await.reparented_at(child, &parent.id);
+    Ok(Some(moved_at.map_or(edge_at, |at| at.min(edge_at))))
+}
+
+/// Record a local write of the `has_child` edge `parent -> child` (`removed` false) or its
+/// removal (`removed` true) for [`local_parent_edge_time`], and persist the record when it
+/// changed. A failed save is only logged: the record is a refinement, and without it the
+/// edge's own time is used, as before.
+async fn note_local_parent_edge(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    parent: &str,
+    child: &str,
+    removed: bool,
+) {
+    let Some(state) = state else {
+        return;
+    };
+    let mut st = state.lock().await;
+    let before = st.reparented_at(child, parent);
+    st.note_local_parent_edge(child, parent, removed, Utc::now());
+    if st.reparented_at(child, parent) != before {
+        if let Err(e) = st.flush_owed_edge() {
+            tracing::warn!(child, error = %e, "push: could not persist the time of the move");
+        }
     }
 }
 
@@ -2473,6 +2522,8 @@ where
         // L2 echo key for edges (no version column); the pull side re-applies via
         // a sync-tagged NodeService so the L1 origin gate breaks the loop.
         let child = strip_thing(&rel.to_id);
+        // A write under a new parent is a move; under the same parent, a reorder.
+        note_local_parent_edge(&self.sync_state, strip_thing(&rel.from_id), child, false).await;
         let sent = match self.writer.insert_relationship(&self.token(), &edge).await {
             Ok(WriteOutcome::Applied { .. }) => {
                 debug!(rel_id = %rel.id, "supabase push: has_child edge applied");
@@ -2737,6 +2788,7 @@ where
         }
         let in_node = strip_thing(from_id);
         let out_node = strip_thing(to_id);
+        note_local_parent_edge(&self.sync_state, in_node, out_node, true).await;
         let id = edge_id(in_node, out_node, "has_child");
         let deleted = self
             .writer
@@ -4098,6 +4150,80 @@ mod tests {
         // A move to the top level is judged after a restart by whether the device knew
         // the cloud's edge; that record is written with the debt.
         assert!(reloaded.edge_endpoints(&held).is_some());
+    }
+
+    /// The live push records where the person put a note, so a later reorder of the same
+    /// edge cannot pass for the move: a write under the same parent leaves the move's time
+    /// alone, a write under another parent replaces it, and the removal of the edge the
+    /// note sat under starts the record over.
+    #[tokio::test]
+    async fn the_live_push_records_the_move_but_not_a_reorder() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen) = test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_synced_child(dir.path().join("state.json")).await;
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        consumer
+            .handle_rel_upsert(
+                rel("e1", "node:parent-b", "node:child-1", "has_child"),
+                None,
+            )
+            .await
+            .unwrap();
+        let moved_at = state.lock().await.reparented_at("child-1", "parent-b");
+        assert!(moved_at.is_some(), "the move is recorded");
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        consumer
+            .handle_rel_upsert(
+                rel("e1", "node:parent-b", "node:child-1", "has_child"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await.reparented_at("child-1", "parent-b"),
+            moved_at,
+            "a reorder under the same parent is no move"
+        );
+
+        consumer
+            .handle_rel_delete("node:parent-b", "node:child-1", "has_child", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await.reparented_at("child-1", "parent-b"),
+            None,
+            "taken out from under the parent"
+        );
+    }
+
+    /// An echo of the cloud's own change (the pull applying it) is no move made here.
+    #[tokio::test]
+    async fn an_echoed_edge_is_not_recorded_as_a_move() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen) = test_server::spawn(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_synced_child(dir.path().join("state.json")).await;
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        let echo = EventEnvelope {
+            event: DomainEvent::RelationshipUpdated {
+                relationship: rel("e1", "node:parent-b", "node:child-1", "has_child"),
+            },
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                playbook_context: None,
+            },
+        };
+        consumer.handle_event(echo).await.unwrap();
+        assert_eq!(
+            state.lock().await.reparented_at("child-1", "parent-b"),
+            None
+        );
     }
 
     /// An edge the cloud took, or answered with a refusal, is not owed: nothing a retry
