@@ -4,6 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SyncStatus, Workspace } from './account';
+import type { CollectionAdminState, CollectionPermission, CollectionRoster } from './collection-admin';
 import type { AddableRole, AddedPerson, Member, PersonEntry } from './people';
 import type { UninstallReport } from './uninstall';
 import type { ConflictEvent } from './workspace-state';
@@ -44,6 +45,19 @@ export const addPerson = (email: string, role: AddableRole) => invoke<AddedPerso
 export const removePerson = (email: string) => invoke<{ outcome: string; email: string }>(`${PLUGIN}|remove_person`, { email });
 /** Owner only (the database is the gate). Keyed by the person node id from the roster. */
 export const setPersonRole = (personId: string, role: AddableRole) => invoke<void>(`${PLUGIN}|set_person_role`, { personId, role });
+// The collection admin commands (sync#535). The database decides who may do what; a refused call
+// rejects with its own text, and one the daemon does not know rejects with an "update" message.
+/** A collection's members and their tiers, and whether the caller may add a first member or grant admin (`null` when unknown). */
+export const listMembers = (collectionId: string) => invoke<CollectionRoster>(`${PLUGIN}|list_members`, { collectionId });
+/** Gives a person a tier on a collection; on an open collection the first member restricts it. */
+export const setMember = (collectionId: string, personId: string, permission: CollectionPermission) =>
+  invoke<void>(`${PLUGIN}|set_member`, { collectionId, personId, permission });
+/** Removes a person from a collection (the database refuses removing the last admin). */
+export const removeMember = (collectionId: string, personId: string) => invoke<void>(`${PLUGIN}|remove_member`, { collectionId, personId });
+/** Removes every member grant of a collection at once. Never a private collection. Ask the person to confirm first. */
+export const openCollectionToEveryone = (collectionId: string) => invoke<void>(`${PLUGIN}|open_collection_to_everyone`, { collectionId });
+/** What the caller may do on a collection, so the controls offered are the ones that will work. */
+export const collectionAdminState = (collectionId: string) => invoke<CollectionAdminState>(`${PLUGIN}|collection_admin_state`, { collectionId });
 /** The "Sync AI chats" setting (ADR-085 section 4) and how many chats turning it on uploads first. */
 export const getChatSync = () => invoke<unknown>(`${PLUGIN}|get_chat_sync`);
 /** Turns it on (with the number of chats the person was shown and confirmed) or off. A refusal rejects with the daemon's message. */

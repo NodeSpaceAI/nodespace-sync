@@ -96,6 +96,17 @@ service CloudSyncService {
   rpc LeaveCollection (LeaveCollectionRequest) returns (MembershipAck);
   rpc ListMembers (ListMembersRequest) returns (ListMembersResponse);
 
+  // Collection admin (sync#535 plumbing). OpenCollectionToEveryone removes every
+  // member grant of a collection at once (the cloud's open_collection_to_everyone:
+  // a collection admin, a stakeholder of an open one, or the workspace owner as
+  // the backstop of a collection with no active admin; never a private one).
+  // GetCollectionAdminState is the cloud's collection_admin_state probe: what the
+  // CALLER may do on this collection, so a client shows controls instead of
+  // offering them and being refused. Both are new in the release that added them:
+  // an older daemon answers UNIMPLEMENTED, which a newer client reports as "update".
+  rpc OpenCollectionToEveryone (OpenCollectionToEveryoneRequest) returns (MembershipAck);
+  rpc GetCollectionAdminState (GetCollectionAdminStateRequest) returns (CollectionAdminState);
+
   // Caller identity (#238/#239). Returns THIS device's bound PersonNode id (+
   // the signed-in email) so the UI can tell which roster row is "me" and gate
   // admin controls on the caller's own per-collection role. A dedicated one-shot
@@ -434,6 +445,29 @@ message ListMembersResponse {
   // anything on its account and rely on the server's refusal instead. Advisory
   // only; the tenant schema enforces the rule.
   optional bool stakeholder_gate_allows_caller = 2;
+}
+message OpenCollectionToEveryoneRequest {
+  string collection_id = 1;
+}
+message GetCollectionAdminStateRequest {
+  string collection_id = 1;
+}
+// The cloud's collection_admin_state row, one per call. Every flag is false for a
+// collection the caller cannot read (the workspace owner excepted where a backstop
+// is needed), so false never distinguishes "no" from "cannot see it".
+message CollectionAdminState {
+  // The caller holds the admin tier on the collection.
+  bool caller_is_admin = 1;
+  // The collection has at least one active admin.
+  bool has_active_admin = 2;
+  // Someone is a member of it (or it is private): only they can read it.
+  bool is_restricted = 3;
+  // It is private to its owner (an AI-chat collection); it can never be opened.
+  bool is_private = 4;
+  // The caller may add the first member or grant admin here (the stakeholder rule).
+  bool caller_may_restrict = 5;
+  // The caller is the workspace owner acting as the backstop of an admin-less collection.
+  bool caller_is_backstop = 6;
 }
 // Generic ack for membership mutations. `detail` is "ok" for SetMember /
 // RemoveMember / LeaveCollection and the tenant-role calls.

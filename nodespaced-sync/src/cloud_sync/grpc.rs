@@ -40,12 +40,13 @@ use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
     BindTenantRequest, BindTenantResponse, CancelSignInRequest, CancelSignInResponse, ChatSyncInfo,
-    ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification, GetChatSyncRequest,
-    GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest, InitiateOAuthResponse,
-    LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest, ListMembersResponse,
-    ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest, ListSavedCopiesResponse,
-    ListTenantMembersRequest, ListTenantMembersResponse, ListWorkspacesRequest,
-    ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent, MigrationRequest,
+    CollectionAdminState, ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification,
+    GetChatSyncRequest, GetCollectionAdminStateRequest, GetIdentityRequest, GetIdentityResponse,
+    InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest,
+    ListMembersRequest, ListMembersResponse, ListPeopleRequest, ListPeopleResponse,
+    ListSavedCopiesRequest, ListSavedCopiesResponse, ListTenantMembersRequest,
+    ListTenantMembersResponse, ListWorkspacesRequest, ListWorkspacesResponse, Member,
+    MembershipAck, MigrationProgressEvent, MigrationRequest, OpenCollectionToEveryoneRequest,
     PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
     RemovePersonResponse, SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
     SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
@@ -687,6 +688,46 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             members,
             stakeholder_gate_allows_caller: stakeholder_gate_outcome(gate),
         }))
+    }
+
+    /// Remove every member grant of a collection at once (the cloud's
+    /// `open_collection_to_everyone`). The cloud decides who may: a collection admin,
+    /// a stakeholder of an open one, the workspace owner as the backstop of one with no
+    /// active admin; never a private collection. Its refusal reaches the caller as
+    /// PERMISSION_DENIED with the cloud's own text.
+    async fn open_collection_to_everyone(
+        &self,
+        req: Request<OpenCollectionToEveryoneRequest>,
+    ) -> Result<Response<MembershipAck>, Status> {
+        let r = req.into_inner();
+        require_non_empty("collection_id", &r.collection_id)?;
+        self.membership_call(
+            "open_collection_to_everyone",
+            serde_json::json!({"p_collection": r.collection_id}),
+        )
+        .await
+        .map_err(collection_admin_status)?;
+        Ok(Response::new(MembershipAck {
+            detail: "ok".into(),
+        }))
+    }
+
+    /// What the caller may do on a collection (the cloud's `collection_admin_state`
+    /// probe), so a client shows controls instead of offering them and being refused.
+    async fn get_collection_admin_state(
+        &self,
+        req: Request<GetCollectionAdminStateRequest>,
+    ) -> Result<Response<CollectionAdminState>, Status> {
+        let r = req.into_inner();
+        require_non_empty("collection_id", &r.collection_id)?;
+        let body = self
+            .membership_call(
+                "collection_admin_state",
+                serde_json::json!({"p_collection": r.collection_id}),
+            )
+            .await
+            .map_err(collection_admin_status)?;
+        Ok(Response::new(collection_admin_state(&body)?))
     }
 
     async fn list_tenant_members(
@@ -2135,6 +2176,11 @@ impl CloudSyncSvc {
             .and_then(|m| m.as_str())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{rpc}: HTTP {status}"));
+        // The stable refusal marker (HINT access_refused) is a refusal of the caller's
+        // standing whatever SQLSTATE carries it; the text is the database's own.
+        if err.get("hint").and_then(|h| h.as_str()) == Some(ACCESS_REFUSED_HINT) {
+            return Err(Status::permission_denied(msg));
+        }
         Err(match code {
             "42501" => Status::permission_denied(msg),
             "23514" => Status::failed_precondition(msg),
@@ -2144,6 +2190,46 @@ impl CloudSyncSvc {
             _ => Status::internal(format!("{rpc} (HTTP {status}, code {code}): {msg}")),
         })
     }
+}
+
+/// The cloud's stable marker on every refusal of a caller's standing (the HINT of the
+/// PostgREST error), whatever the SQLSTATE.
+const ACCESS_REFUSED_HINT: &str = "access_refused";
+
+/// A tenant that predates the collection-admin functions answers PostgREST `PGRST202`
+/// (no such function); that is "not available here yet", not an internal fault.
+fn collection_admin_status(status: Status) -> Status {
+    if status.code() == tonic::Code::Internal && status.message().contains("PGRST202") {
+        Status::unimplemented("this workspace does not support collection admin yet")
+    } else {
+        status
+    }
+}
+
+/// Decode the one row of `collection_admin_state`. Strict: a missing row, a missing
+/// flag or a non-boolean is an error, because an unknown flag read as `false` would
+/// hide a control the person is entitled to (or `true` would offer one).
+#[allow(clippy::result_large_err)]
+fn collection_admin_state(body: &str) -> Result<CollectionAdminState, Status> {
+    let bad = |what: &str| Status::internal(format!("decode collection_admin_state: {what}"));
+    let rows: serde_json::Value = serde_json::from_str(body).map_err(|e| bad(&e.to_string()))?;
+    let row = rows
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or_else(|| bad("no row"))?;
+    let flag = |key: &str| {
+        row.get(key)
+            .and_then(|v| v.as_bool())
+            .ok_or_else(|| bad(&format!("{key} is not a boolean")))
+    };
+    Ok(CollectionAdminState {
+        caller_is_admin: flag("caller_is_admin")?,
+        has_active_admin: flag("has_active_admin")?,
+        is_restricted: flag("is_restricted")?,
+        is_private: flag("is_private")?,
+        caller_may_restrict: flag("caller_may_restrict")?,
+        caller_is_backstop: flag("caller_is_backstop")?,
+    })
 }
 
 /// Reject an empty (or whitespace-only) required argument before any network call.
@@ -2289,6 +2375,8 @@ mod tests {
             "RemoveMember",
             "LeaveCollection",
             "ListMembers",
+            "OpenCollectionToEveryone",
+            "GetCollectionAdminState",
             "GetIdentity",
             "ListWorkspaces",
             "ConfirmFirstSync",
@@ -8166,6 +8254,299 @@ mod tests {
             .await
             .expect_err("roster refusal surfaces");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    // --- Collection admin (sync#535 plumbing): OpenCollectionToEveryone and
+    // GetCollectionAdminState, against the mock PostgREST. ---
+
+    /// A signed-in service whose cloud is a mock serving `routes`.
+    async fn svc_with_cloud(
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> (
+        CloudSyncSvc,
+        mpsc::UnboundedReceiver<String>,
+        tempfile::TempDir,
+    ) {
+        let (base, rx) = mock_postgrest_routes(routes).await;
+        let (mut svc, dir) = make_test_svc().await;
+        svc.config.base_url = base;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt-abc".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        (svc, rx, dir)
+    }
+
+    fn open_req(id: &str) -> Request<OpenCollectionToEveryoneRequest> {
+        Request::new(OpenCollectionToEveryoneRequest {
+            collection_id: id.into(),
+        })
+    }
+
+    fn probe_req(id: &str) -> Request<GetCollectionAdminStateRequest> {
+        Request::new(GetCollectionAdminStateRequest {
+            collection_id: id.into(),
+        })
+    }
+
+    fn refusal_body(code: &str, hint: Option<&str>) -> String {
+        let mut v = serde_json::json!({"code": code, "message": "not authorized to open collection coll-1"});
+        if let Some(h) = hint {
+            v["hint"] = h.into();
+        }
+        v.to_string()
+    }
+
+    #[tokio::test]
+    async fn open_collection_to_everyone_calls_the_cloud_rpc_with_the_collection() {
+        let (svc, mut rx, _dir) = svc_with_cloud(vec![(
+            "open_collection_to_everyone",
+            "204 No Content",
+            String::new(),
+        )])
+        .await;
+        let ack = svc
+            .open_collection_to_everyone(open_req("coll-1"))
+            .await
+            .expect("opens")
+            .into_inner();
+        assert_eq!(ack.detail, "ok");
+        let req = rx.recv().await.unwrap();
+        assert!(
+            req.starts_with("POST /rest/v1/rpc/open_collection_to_everyone "),
+            "{req}"
+        );
+        assert!(req.contains(r#""p_collection":"coll-1""#), "{req}");
+    }
+
+    #[tokio::test]
+    async fn open_collection_to_everyone_rejects_an_empty_id_before_any_call() {
+        let (svc, mut rx, _dir) = svc_with_cloud(vec![]).await;
+        let err = svc
+            .open_collection_to_everyone(open_req("  "))
+            .await
+            .expect_err("empty id");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(rx.try_recv().is_err(), "no request reached the cloud");
+    }
+
+    #[tokio::test]
+    async fn open_collection_to_everyone_maps_the_refusal_marker_to_permission_denied() {
+        // The marker with its SQLSTATE, and the marker alone (the stable part).
+        for code in ["42501", "P0001"] {
+            let (svc, _rx, _dir) = svc_with_cloud(vec![(
+                "open_collection_to_everyone",
+                "403 Forbidden",
+                refusal_body(code, Some("access_refused")),
+            )])
+            .await;
+            let err = svc
+                .open_collection_to_everyone(open_req("coll-1"))
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "code {code}");
+            assert_eq!(err.message(), "not authorized to open collection coll-1");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_without_the_marker_is_not_a_refusal() {
+        let (svc, _rx, _dir) = svc_with_cloud(vec![(
+            "open_collection_to_everyone",
+            "500 Internal Server Error",
+            refusal_body("XX000", Some("something_else")),
+        )])
+        .await;
+        let err = svc
+            .open_collection_to_everyone(open_req("coll-1"))
+            .await
+            .expect_err("fails");
+        assert_eq!(err.code(), tonic::Code::Internal);
+    }
+
+    #[tokio::test]
+    async fn open_collection_to_everyone_keeps_the_chat_collection_message() {
+        let body = serde_json::json!({
+            "code": "23514",
+            "message": "collection coll-1 holds chat nodes and cannot be opened to everyone"
+        })
+        .to_string();
+        let (svc, _rx, _dir) = svc_with_cloud(vec![(
+            "open_collection_to_everyone",
+            "400 Bad Request",
+            body,
+        )])
+        .await;
+        let err = svc
+            .open_collection_to_everyone(open_req("coll-1"))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("holds chat nodes"));
+    }
+
+    #[tokio::test]
+    async fn open_collection_to_everyone_on_an_old_tenant_is_unimplemented() {
+        let body = serde_json::json!({
+            "code": "PGRST202",
+            "message": "Could not find the function tenant_demo.open_collection_to_everyone(p_collection) in the schema cache"
+        })
+        .to_string();
+        let (svc, _rx, _dir) =
+            svc_with_cloud(vec![("open_collection_to_everyone", "404 Not Found", body)]).await;
+        let err = svc
+            .open_collection_to_everyone(open_req("coll-1"))
+            .await
+            .expect_err("not deployed");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn open_collection_to_everyone_needs_a_session() {
+        let (svc, _dir) = make_test_svc().await;
+        let err = svc
+            .open_collection_to_everyone(open_req("coll-1"))
+            .await
+            .expect_err("signed out");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    const PROBE_ROW: &str = r#"[{"caller_is_admin":true,"has_active_admin":false,"is_restricted":true,"is_private":false,"caller_may_restrict":true,"caller_is_backstop":false}]"#;
+
+    #[tokio::test]
+    async fn collection_admin_state_maps_every_flag_of_the_probe_row() {
+        let (svc, mut rx, _dir) = svc_with_cloud(vec![(
+            "collection_admin_state",
+            "200 OK",
+            PROBE_ROW.to_string(),
+        )])
+        .await;
+        let s = svc
+            .get_collection_admin_state(probe_req("coll-1"))
+            .await
+            .expect("probe")
+            .into_inner();
+        // Six distinct values, so a swapped pair of fields cannot pass.
+        assert!(s.caller_is_admin);
+        assert!(!s.has_active_admin);
+        assert!(s.is_restricted);
+        assert!(!s.is_private);
+        assert!(s.caller_may_restrict);
+        assert!(!s.caller_is_backstop);
+        let req = rx.recv().await.unwrap();
+        assert!(
+            req.starts_with("POST /rest/v1/rpc/collection_admin_state "),
+            "{req}"
+        );
+        assert!(req.contains(r#""p_collection":"coll-1""#), "{req}");
+    }
+
+    /// Each flag alone: a swap of any two fields cannot pass.
+    #[tokio::test]
+    async fn collection_admin_state_maps_each_flag_on_its_own() {
+        let keys = [
+            "caller_is_admin",
+            "has_active_admin",
+            "is_restricted",
+            "is_private",
+            "caller_may_restrict",
+            "caller_is_backstop",
+        ];
+        for on in keys {
+            let mut row = serde_json::Map::new();
+            for k in keys {
+                row.insert(k.into(), (k == on).into());
+            }
+            let body = serde_json::Value::Array(vec![row.into()]).to_string();
+            let (svc, _rx, _dir) =
+                svc_with_cloud(vec![("collection_admin_state", "200 OK", body)]).await;
+            let s = svc
+                .get_collection_admin_state(probe_req("c"))
+                .await
+                .unwrap()
+                .into_inner();
+            let got = [
+                s.caller_is_admin,
+                s.has_active_admin,
+                s.is_restricted,
+                s.is_private,
+                s.caller_may_restrict,
+                s.caller_is_backstop,
+            ];
+            let want: Vec<bool> = keys.iter().map(|k| *k == on).collect();
+            assert_eq!(got.to_vec(), want, "only {on} is set");
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_admin_state_rejects_a_row_that_is_not_the_probe_shape() {
+        // No row, an incomplete row, a non-boolean flag: unknown must not read as "no".
+        for body in [
+            "[]",
+            r#"[{"caller_is_admin":true}]"#,
+            r#"[{"caller_is_admin":"yes","has_active_admin":false,"is_restricted":true,"is_private":false,"caller_may_restrict":true,"caller_is_backstop":false}]"#,
+            "{}",
+        ] {
+            let (svc, _rx, _dir) =
+                svc_with_cloud(vec![("collection_admin_state", "200 OK", body.to_string())]).await;
+            let err = svc
+                .get_collection_admin_state(probe_req("c"))
+                .await
+                .expect_err(body);
+            assert_eq!(err.code(), tonic::Code::Internal, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_admin_state_on_an_old_tenant_is_unimplemented_and_a_refusal_is_denied() {
+        let body =
+            serde_json::json!({"code": "PGRST202", "message": "Could not find the function"})
+                .to_string();
+        let (svc, _rx, _dir) =
+            svc_with_cloud(vec![("collection_admin_state", "404 Not Found", body)]).await;
+        let err = svc
+            .get_collection_admin_state(probe_req("c"))
+            .await
+            .expect_err("old");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        let (svc, _rx, _dir) = svc_with_cloud(vec![(
+            "collection_admin_state",
+            "403 Forbidden",
+            refusal_body("42501", Some("access_refused")),
+        )])
+        .await;
+        let err = svc
+            .get_collection_admin_state(probe_req("c"))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let (svc, mut rx, _dir) = svc_with_cloud(vec![]).await;
+        let err = svc
+            .get_collection_admin_state(probe_req(" "))
+            .await
+            .expect_err("empty");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// ListMembers is unchanged: the roster still answers without touching the probe.
+    #[tokio::test]
+    async fn list_members_does_not_call_the_probe() {
+        let (res, mut rx) = list_members_with_gate("200 OK", "true").await;
+        res.expect("roster");
+        let mut paths = vec![];
+        while let Ok(r) = rx.try_recv() {
+            paths.push(r);
+        }
+        assert!(
+            paths.iter().all(|p| !p.contains("collection_admin_state")),
+            "{paths:?}"
+        );
     }
 
     /// A deliberate stop ends both of this service's own streams: their senders live in

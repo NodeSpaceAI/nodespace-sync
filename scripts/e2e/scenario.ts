@@ -648,6 +648,37 @@ await step("11b", "two people, stale push: O's older write is held, M's newer ed
 // Collection removals replicate (#737): a membership is a cloud edge with no tombstone, so the delete itself is the event.
 const memberRows = async (coll: string, note: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and out_node = $2 and relationship_type = 'member_of'`, [coll, note]))[0].n);
 const collectionsOf = async (d: Daemon, note: string) => ((await d.client.call("node", "GetNodeCollections", { nodeId: note })).collectionIds ?? []) as string[];
+await step("11c0", "collection admin through the daemon (sync#535): the creator probes an open collection, adds M (restricts it, becomes admin), M is refused the open, the admin opens it to everyone, and no grant comes back", "cloud+sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const mPerson = await personOf(M.id);
+  if (!mPerson) throw new Blocked("M has no bound person in the cloud", "sync");
+  const grants = async (coll: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships r join ${SCHEMA}.nodes p on p.id = r.out_node and p.node_type in ('person', 'sync-person') where r.in_node = $1 and r.relationship_type = 'member_of'`, [coll]))[0].n);
+  const coll = (await dO.client.call("node", "CreateCollection", { name: "Coll 535" })).collectionId as string;
+  await until("the collection row in the cloud", async () => (await q(`select 1 from ${SCHEMA}.nodes where id = $1`, [coll])).length === 1, 40000);
+  const probe = (d: Daemon) => d.client.call("sync", "GetCollectionAdminState", { collectionId: coll });
+  const open0 = await probe(dO);
+  if (open0.isRestricted || open0.isPrivate || open0.callerIsAdmin || !open0.callerMayRestrict) throw new Error(`creator's probe of an open collection: ${JSON.stringify(open0)}`);
+  await dO.client.call("sync", "SetMember", { collectionId: coll, personId: mPerson, permission: "modify" });
+  const restricted = await probe(dO);
+  if (!restricted.isRestricted || !restricted.callerIsAdmin || !restricted.hasActiveAdmin || restricted.isPrivate) throw new Error(`creator's probe after adding M: ${JSON.stringify(restricted)}`);
+  const roster = (await dO.client.call("sync", "ListMembers", { collectionId: coll })).members.map((m: any) => `${m.personId}:${m.permission}`);
+  if (!roster.includes(`${mPerson}:modify`) || roster.length !== 2) throw new Error(`roster after adding M: ${JSON.stringify(roster)}`);
+  const asM = await probe(dM);
+  if (asM.callerIsAdmin || asM.callerIsBackstop || !asM.isRestricted) throw new Error(`M's probe: ${JSON.stringify(asM)}`);
+  let refusal = "";
+  await dM.client.call("sync", "OpenCollectionToEveryone", { collectionId: coll }).then(() => { refusal = "NOT REFUSED"; }, (e: any) => { refusal = `${e.grpc?.code}`; });
+  if (refusal !== "7") throw new Error(`M's open was answered ${refusal}, not PERMISSION_DENIED (7)`);
+  if ((await grants(coll)) !== 2) throw new Error(`grants after M's refused open: ${await grants(coll)}`);
+  await dO.client.call("sync", "OpenCollectionToEveryone", { collectionId: coll });
+  if ((await grants(coll)) !== 0) throw new Error(`grants after the admin's open: ${await grants(coll)}`);
+  const opened = await probe(dO);
+  if (opened.isRestricted) throw new Error(`still restricted after the open: ${JSON.stringify(opened)}`);
+  // The devices still hold the old grants locally: they must not push them back (cloud decision 6/open question in migration 21).
+  await new Promise((r) => setTimeout(r, 20000));
+  if ((await grants(coll)) !== 0) throw new Error(`a device pushed a grant back after the open: ${await grants(coll)}`);
+  return `open -> add M (admin ${restricted.callerIsAdmin}, roster ${roster.length}) -> M refused (PERMISSION_DENIED) -> admin opens: 0 grants in the cloud, still 0 after 20 s`;
+});
+
 let coll737 = "", notes737: string[] = [];
 await step("11c", "a note taken out of a collection on one device leaves it in the cloud and on the other device: O files three notes in a new collection, M sees them; O removes one: the member_of row is deleted, M drops it live, the other two stay, and the default collection membership is untouched", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
