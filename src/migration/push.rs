@@ -364,6 +364,19 @@ pub async fn push_children_edges_skipping(
         })
         .map(|(position, child)| (position, child.id.clone()))
         .collect();
+    // The order this pass writes is each child's position among its siblings, not a
+    // value kept from before. After a sibling left the parent, the cloud's orders have a
+    // gap (1, 3, 4) while the positions here do not (1, 2, 3): the children are in the
+    // same order already, and rewriting them would only make the cloud send every peer a
+    // changed row for nothing, once, on the first restart after a move.
+    let order_in_sync = retire_stale_parents && {
+        // The read is one request in flight like any child's, so it holds a permit too.
+        let _permit = limiter
+            .acquire()
+            .await
+            .expect("edge-push limiter is never closed");
+        cloud_sibling_order_matches(writer, jwt, parent_id, &owned).await
+    };
     let outcomes: Vec<Result<usize>> = stream::iter(owned)
         .map(|(position, child_id)| {
             let ns = ns.clone();
@@ -384,7 +397,11 @@ pub async fn push_children_edges_skipping(
                     &parent_id,
                     position,
                     &child_id,
-                    retire_stale_parents,
+                    match (retire_stale_parents, order_in_sync) {
+                        (false, _) => StaleParentBackstop::Off,
+                        (true, false) => StaleParentBackstop::On,
+                        (true, true) => StaleParentBackstop::OnOrderInSync,
+                    },
                 )
                 .await
             }
@@ -401,6 +418,15 @@ pub async fn push_children_edges_skipping(
     Ok(pushed)
 }
 
+/// Whether the stale-parent backstop runs for a child's edge, and whether the cloud was
+/// found to list the parent's children in the local order already.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaleParentBackstop {
+    Off,
+    On,
+    OnOrderInSync,
+}
+
 /// One child's full decide-then-write sequence for the has_child edge-delete
 /// backstop — the per-child body `push_children_edges` fans out concurrently.
 /// Returns `Ok(1)` when this device's own `has_child` edge was newly written
@@ -415,7 +441,7 @@ async fn push_one_child_edge(
     parent_id: &str,
     position: usize,
     child_id: &str,
-    retire_stale_parents: bool,
+    backstop: StaleParentBackstop,
 ) -> Result<usize> {
     // Skip edges to non-migratable children (symbolic/date ids) — their node
     // wasn't pushed, and the cloud `relationships` endpoints are UUID.
@@ -426,10 +452,19 @@ async fn push_one_child_edge(
     // Decide BEFORE writing anything: whether to write this device's own
     // edge at all, and which of the child's OTHER cloud edges (if any) this
     // device has evidence to retire regardless — see `plan_edge_write`.
-    let plan = if retire_stale_parents {
-        plan_edge_write(ns, writer, jwt, parent_id, child_id, (position + 1) as f64).await
-    } else {
+    let plan = if backstop == StaleParentBackstop::Off {
         EdgeWritePlan::Write
+    } else {
+        plan_edge_write(
+            ns,
+            writer,
+            jwt,
+            parent_id,
+            child_id,
+            (position + 1) as f64,
+            backstop == StaleParentBackstop::OnOrderInSync,
+        )
+        .await
     };
     // A write over a stale parent edge is a move made on this device: say when, so the
     // cloud's arrival time (long after the move for a device that was offline) is not
@@ -553,6 +588,33 @@ async fn push_one_child_edge(
     Ok(pushed)
 }
 
+/// Whether the cloud already holds every one of `owned` (local sibling order) under
+/// `parent_id` and lists them in that same order. Only the order of the orders counts:
+/// the values themselves may have gaps. Any child the cloud does not show, a tie, a
+/// reversal or a failed read says no, and the caller then writes the positions as before.
+async fn cloud_sibling_order_matches(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    parent_id: &str,
+    owned: &[(usize, String)],
+) -> bool {
+    let cloud = match writer.child_edge_orders(jwt, parent_id).await {
+        Ok(orders) => orders,
+        Err(e) => {
+            debug!(parent = %parent_id, error = %e, "push sweep: sibling orders in the cloud unreadable — writing the positions");
+            return false;
+        }
+    };
+    let mut previous = f64::NEG_INFINITY;
+    for (_, child_id) in owned {
+        match cloud.get(child_id) {
+            Some(&order) if order > previous => previous = order,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// What `push_children_edges` should do for one child, decided by
 /// [`plan_edge_write`] before anything is written.
 enum EdgeWritePlan {
@@ -605,6 +667,7 @@ async fn plan_edge_write(
     parent_id: &str,
     child_id: &str,
     order: f64,
+    order_in_sync: bool,
 ) -> EdgeWritePlan {
     let cloud_edges = match writer.parent_edges(jwt, child_id).await {
         Ok(edges) => edges,
@@ -615,9 +678,10 @@ async fn plan_edge_write(
     };
     // The overwhelming common case: the cloud already agrees (or has no edge yet
     // besides the one about to be written). No local read, no further requests.
-    let in_place = cloud_edges
-        .iter()
-        .any(|e| e.in_node == parent_id && e.order.is_some_and(|o| (o - order).abs() < 1e-9));
+    let in_place = cloud_edges.iter().any(|e| {
+        e.in_node == parent_id
+            && (order_in_sync || e.order.is_some_and(|o| (o - order).abs() < 1e-9))
+    });
     let same_parent_edge = cloud_edges.iter().find(|e| e.in_node == parent_id).cloned();
     let stale: Vec<_> = cloud_edges
         .into_iter()
