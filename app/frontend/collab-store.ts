@@ -36,10 +36,14 @@ export function lockMayShow(collectionId: string): boolean {
   return entry.phase === 'ready' && controlsOf(entry.state).lock;
 }
 
+/** Collections with a question in flight, however it was started: a waiting first question is not sent on top of it. */
+const asking = new Map<string, number>();
+
 async function ask(collectionId: string): Promise<CollectionAdminState | null> {
   const mine = epoch;
   const question = ++questions;
   newest.set(collectionId, question);
+  asking.set(collectionId, (asking.get(collectionId) ?? 0) + 1);
   const current = () => mine === epoch && newest.get(collectionId) === question;
   try {
     const state = await collectionAdminState(collectionId);
@@ -55,6 +59,10 @@ async function ask(collectionId: string): Promise<CollectionAdminState | null> {
       );
     }
     return null;
+  } finally {
+    const left = (asking.get(collectionId) ?? 1) - 1;
+    if (left > 0) asking.set(collectionId, left);
+    else asking.delete(collectionId);
   }
 }
 
@@ -69,8 +77,8 @@ let running = 0;
 function pump(): void {
   while (running < MAX_PARALLEL_QUESTIONS && waiting.length > 0) {
     const next = waiting.shift()!;
-    // Dropped meanwhile (the session changed), or answered by a refresh that did not wait its turn.
-    if (next.epoch !== epoch || entries.get(next.id)?.phase !== 'loading') continue;
+    // Dropped meanwhile (the session changed), or taken up by a refresh that did not wait its turn (answered, or still on its way).
+    if (next.epoch !== epoch || entries.get(next.id)?.phase !== 'loading' || asking.has(next.id)) continue;
     running++;
     void ask(next.id).finally(() => {
       running--;

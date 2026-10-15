@@ -89,11 +89,37 @@ describe('the answers per collection', () => {
       void refreshState(last); // the roster opened on it: asked at once, not in turn
       await settle();
       expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(1);
+      // The first questions are answered and free their places while the refresh is still on its way.
       for (let round = 0; round < 3; round++) {
-        for (const w of waiting) w.release();
+        for (const w of waiting.filter((w) => w.id !== last)) w.release();
         await settle();
       }
       expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(1);
+      // And once the refresh is answered, the waiting turn is not taken either.
+      for (const w of waiting.filter((w) => w.id === last)) w.release();
+      await settle();
+      expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(1);
+      expect(entryOf(last)?.phase).toBe('ready');
+    });
+
+    it('keeps a waiting collection out of the queue while any of its overlapping refreshes is still on its way', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 1);
+      for (const id of all) ensureState(id);
+      await settle();
+      const last = all[all.length - 1];
+      void refreshState(last);
+      void refreshState(last); // a second one overlaps the first
+      await settle();
+      const mine = waiting.filter((w) => w.id === last);
+      expect(mine).toHaveLength(2);
+      mine[0].release(); // the older one is answered; the newer is still on its way
+      await settle();
+      for (const w of waiting.filter((w) => w.id !== last)) w.release();
+      await settle();
+      expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(2);
+      mine[1].release();
+      await settle();
     });
 
     it('drops the questions still waiting when the answers are dropped', async () => {

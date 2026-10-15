@@ -77,6 +77,7 @@ describe('the lock on a collection row', () => {
     });
     for (let i = 0; i < rows; i++) render(Lock, { nodeId: `c-${i}`, nodeType: 'collection' });
     await waitFor(() => expect(screen.getAllByTestId('collection-lock')).toHaveLength(rows), { timeout: 4000 });
+    expect(MAX_PARALLEL_QUESTIONS).toBeGreaterThan(1); // a few at once, not one at a time
     expect(MAX_PARALLEL_QUESTIONS).toBeLessThanOrEqual(6);
     expect(peak).toBe(MAX_PARALLEL_QUESTIONS);
     expect(new Set(asked).size).toBe(rows);

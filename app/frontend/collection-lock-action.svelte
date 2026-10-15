@@ -24,7 +24,7 @@
     const id = nodeId;
     if (entryOf(id) === undefined) untrack(() => ensureState(id));
   });
-  /** The collection's name from the host's node store, for the label (the host mounts this per row, so the name is usually loaded). */
+  /** The collection's name from the host's node store, for the label (the host's node store is reactive per node, so the label follows the name when it loads or changes). */
   const label = $derived(lockLabel(nodes.getNode(nodeId)?.content ?? null));
   const shown = $derived(entry?.phase === 'ready' && controlsOf(entry.state).lock);
 </script>

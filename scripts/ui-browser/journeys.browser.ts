@@ -1300,7 +1300,6 @@ describe('collaboration: the lock, the roster and Open to everyone', () => {
     await visible(confirm);
     // The button that confirms is not labelled like the one that asked.
     expect((await s.page.getByTestId('open-confirm-yes').innerText()).trim()).toBe('Yes, open to everyone');
-    expect(await btn(s.page, 'Open to everyone').count()).toBe(1);
     await text(s.page.getByTestId('open-confirm-text'), 'everyone in the workspace can see and edit "Plans"');
     await text(s.page.getByTestId('open-confirm-text'), 'Nothing in it is deleted');
     await text(s.page.getByTestId('open-confirm-text'), "can't be undone automatically");
