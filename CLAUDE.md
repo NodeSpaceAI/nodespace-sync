@@ -251,6 +251,16 @@ in short:
   owner and tenant admins only (the viewer's role is read from the roster by the signed-in address; an unknown role
   shows nothing), lists people with a role-aware set of row controls, and shows every refusal as the database's own
   text. The database enforces the rules; the section only hides controls.
+  The collaboration interface (sync#535) is two more contributions: a `treeItemActions` lock on a collection's row
+  (`collection-lock-action.svelte`) and the roster dialog it opens (`collection-roster-dialog.svelte`, an
+  `app-shell-modal` chrome contribution). What shows comes from the database's `collection_admin_state` answer for the
+  collection, kept in `collab-store.ts` (dropped when the session or database changes) and turned into controls by
+  `collection-admin.ts`: the lock for the collection's admin, for the owner only as the backstop of a collection with
+  no active admin, for whoever may restrict an open collection, never for a private one; the first member and the
+  Admin level only where `caller_may_restrict`; "Open to everyone" behind a confirmation. Levels read Admin / Editor /
+  Viewer on `admin` / `modify` / `readOnly`. There are no invite or workspace-removal controls (that is the People
+  section). A refusal is worded by `explainRefusal` from the database's own text; a contribution that throws is
+  isolated (`isolated()`, and a boundary inside the dialog) and logged once.
 - **Config.** `app/tauri.conf.json` and `app/Info.sync.plist` are generated from core's config at the
   pin plus `app/tauri.overlay.json` (`bun run gen:tauri-conf`; it refuses a core checkout that is not at
   the pin). Identifier `com.nodespace.desktop`; the bundle's `NodeSpaceProduct` is `sync`. Core's

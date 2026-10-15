@@ -12,6 +12,7 @@ import './tauri-mock';
 import '@core-app-css';
 import extensions from '../../app/frontend/index';
 import WizardShell from './wizard-shell.svelte';
+import TreeStandIn from './tree-stand-in.svelte';
 
 const settings = document.getElementById('settings')!;
 const labs = document.getElementById('labs')!;
@@ -45,10 +46,27 @@ function mountShell(params: URLSearchParams) {
   modals = document.getElementById('modal-slot')!;
 }
 
+/**
+ * `?tree=c-1:Plans,c-2:Notes` renders a stand-in for core's sidebar collection tree (tree-stand-in.svelte):
+ * one row per collection, with the tree-item actions whose `when()` holds, revealed on hover or focus.
+ */
+function mountTree(spec: string) {
+  const rows = spec.split(',').filter(Boolean).map((entry) => {
+    const [id, name] = entry.split(':');
+    return { id, name: name ?? id };
+  });
+  (window as unknown as { __collectionNames: Record<string, string> }).__collectionNames = Object.fromEntries(rows.map((r) => [r.id, r.name]));
+  const actions = extensions.flatMap((extension) => extension.treeItemActions ?? []);
+  mount(TreeStandIn, { target: document.getElementById('tree')!, props: { rows, actions } });
+}
+
 (async () => {
   const params = new URLSearchParams(location.search);
   if (params.has('shell')) mountShell(params);
+  if (params.get('tree')) mountTree(params.get('tree')!);
   const mounts: Promise<void>[] = [];
+  // Core's shell starts each extension's lifecycle once the Tauri bridge is there.
+  for (const extension of extensions) mounts.push(Promise.resolve(extension.lifecycle?.start?.()).then(() => undefined));
   for (const extension of extensions) {
     for (const section of extension.settingsSections ?? []) mounts.push(load(section, settings, { navigate: () => {} }));
     for (const slot of extension.replaceableSlots ?? []) {

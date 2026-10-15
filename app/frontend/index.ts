@@ -4,6 +4,9 @@
 // files (scripts/check-sync-frontend-imports.ts holds that), and does nothing at import time:
 // no Tauri call, listener or timer (that work belongs in `lifecycle.start`).
 import type { NodespaceExtension } from '@nodespace/extension-api';
+import { isCollectionNodeType } from './collection-admin';
+import { onStatus } from './sync-api';
+import { invalidateStates, isolated, lockMayShow, revalidateStale } from './collab-store';
 
 /** The extension id, also the prefix of its contribution keys in core's registry. */
 export const SYNC_EXTENSION_ID = 'nodespace-sync';
@@ -15,6 +18,10 @@ export const SYNC_EXTENSION_ID = 'nodespace-sync';
  * the tree does not show it: what was imported under it shows at the top level.
  */
 export const DEFAULT_COLLECTION_ID = 'c0000000-0000-0000-0000-000000000001';
+
+let lastStatusKey: string | null = null;
+/** How often the answers are checked for age while the window is visible. */
+const REVALIDATE_EVERY_MS = 60_000;
 
 const syncExtension: NodespaceExtension = {
   id: SYNC_EXTENSION_ID,
@@ -40,7 +47,55 @@ const syncExtension: NodespaceExtension = {
   // collection whose only parent it is shows at the top level, instead of one level down behind a
   // row that holds everything.
   collectionTreeRoots: () => [DEFAULT_COLLECTION_ID],
+  // The lock on a collection's row opens its roster (sync#535). Whether it shows is the database's
+  // answer for that collection (collab-store.ts); a `when()` that throws hides the lock on that row.
+  treeItemActions: [
+    {
+      id: 'collection-lock',
+      when: (item) =>
+        isolated(
+          `collection-lock when() for ${item?.nodeId}`,
+          () => isCollectionNodeType(item.nodeType) && item.nodeId !== DEFAULT_COLLECTION_ID && lockMayShow(item.nodeId),
+          false
+        ),
+      load: () => import('./collection-lock-action.svelte')
+    }
+  ],
+  // What a collection allows is asked per session: when the daemon's state changes (sign-out, another
+  // workspace, a reconnect) every answer is dropped and the rows that still show the lock ask again.
+  lifecycle: {
+    async start() {
+      const stop = await onStatus((status) => {
+        // Only a change of who is signed in, or of whether the session is up, changes the answers.
+        const up = status?.state_name === 'CONNECTED' || status?.state_name === 'SYNCING';
+        const key = `${up}|${status?.user_email ?? ''}`;
+        if (key !== lastStatusKey) {
+          lastStatusKey = key;
+          invalidateStates();
+        }
+      });
+      // What a person may do on a collection also changes through other people's edits, so the answers
+      // are asked again when they are old, while the window is visible and when it gets focus.
+      const again = () => {
+        if (document.visibilityState !== 'hidden') void isolated('revalidating the collection answers', () => revalidateStale(), undefined);
+      };
+      const timer = setInterval(again, REVALIDATE_EVERY_MS);
+      window.addEventListener('focus', again);
+      return () => {
+        stop();
+        clearInterval(timer);
+        window.removeEventListener('focus', again);
+        lastStatusKey = null;
+      };
+    },
+    onDatabaseActivated: () => invalidateStates()
+  },
   chrome: [
+    {
+      id: 'collection-roster',
+      slot: 'app-shell-modal',
+      load: () => import('./collection-roster-dialog.svelte')
+    },
     {
       id: 'first-launch-prompt',
       slot: 'app-shell-modal',

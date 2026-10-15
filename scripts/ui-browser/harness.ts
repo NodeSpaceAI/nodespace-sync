@@ -91,6 +91,8 @@ export async function buildHarness(outDir: string, options: { bridge?: 'mock' | 
       alias: [
         ...svelteAliases(app),
         { find: '$lib', replacement: join(app, 'src/lib') },
+        // The bare entry pulls in core's whole node store; the simulation answers the node lookups from the page.
+        { find: /^@nodespace\/extension-api$/, replacement: join(HARNESS, 'extension-api-stub.ts') },
         { find: '@nodespace/extension-api/ui', replacement: join(app, 'src/lib/extension-api/ui.ts') },
         { find: '@tauri-apps/api/core', replacement: join(HARNESS, options.bridge === 'switch' ? 'bridge.ts' : 'tauri-mock.ts') },
         { find: '@tauri-apps/api/event', replacement: join(HARNESS, options.bridge === 'switch' ? 'bridge.ts' : 'tauri-mock.ts') },

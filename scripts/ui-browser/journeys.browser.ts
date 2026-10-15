@@ -1199,6 +1199,207 @@ describe("next to core's first-launch wizard", () => {
   }, 30_000);
 });
 
+describe('collaboration: the lock, the roster and Open to everyone', () => {
+  const TREE = '?tree=c-plans:Plans,c-notes:Notes,c-diary:Diary,c-open:Open%20notes,c-orphan:Orphan';
+  const collections = [
+    // Mia is its admin; Adam an Editor; Olivia a Viewer.
+    { id: 'c-plans', creator: 'p-member', members: [{ person_id: 'p-member', permission: 'admin' }, { person_id: 'p-admin', permission: 'modify' }, { person_id: 'p-owner', permission: 'readOnly' }] },
+    // Mia is only an Editor here.
+    { id: 'c-notes', creator: 'p-admin', members: [{ person_id: 'p-admin', permission: 'admin' }, { person_id: 'p-member', permission: 'modify' }] },
+    { id: 'c-diary', creator: 'p-member', isPrivate: true, members: [{ person_id: 'p-member', permission: 'admin' }] },
+    // Open: nobody is a member; Adam created it.
+    { id: 'c-open', creator: 'p-admin', members: [] },
+    // Its only admin was removed from the workspace: no active admin, so the owner is the backstop.
+    { id: 'c-orphan', creator: 'p-gone', members: [{ person_id: 'p-gone', permission: 'admin' }, { person_id: 'p-member', permission: 'modify' }] }
+  ];
+  const locks = (page: Page) => page.locator('[data-testid=collection-lock]');
+  const lockOf = (page: Page, id: string) => page.locator(`[data-collection="${id}"] [data-testid=collection-lock]`);
+  const held = async (page: Page, id: string) => (await mock<any[]>(page, 'collections')).find((c) => c.id === id).members as { person_id: string; permission: string }[];
+
+  async function session(email: string, role: 'owner' | 'tenant_admin' | 'member', viewport = { width: 1100, height: 900 }) {
+    const s = await open({ query: TREE, viewport });
+    await mock(s.page, 'seed', { collections });
+    await connectAs(s, email, role);
+    // The rows ask the database once the session is up.
+    await s.page.waitForTimeout(300);
+    return s;
+  }
+
+  test('a member sees the lock only on the collection they administer: not as Editor, not on a private one, not on an open one', async () => {
+    const s = await session(MEMBER, 'member');
+    await visible(lockOf(s.page, 'c-plans'));
+    expect(await locks(s.page).count()).toBe(1);
+    expect(await lockOf(s.page, 'c-notes').count()).toBe(0);
+    expect(await lockOf(s.page, 'c-diary').count()).toBe(0);
+    expect(await lockOf(s.page, 'c-open').count()).toBe(0);
+    expect(await lockOf(s.page, 'c-orphan').count()).toBe(0);
+    await s.page.locator('[data-collection=c-plans]').hover();
+    await shot(s.page, 'collaboration', 'The lock on a collection the member administers');
+    await finish(s);
+  });
+
+  test('the roster lists levels, changes one, shows the last-admin refusal, and removes a person', async () => {
+    const s = await session(MEMBER, 'member');
+    await lockOf(s.page, 'c-plans').click();
+    const dialog = s.page.getByTestId('roster-dialog');
+    await visible(dialog);
+    await text(s.page.getByTestId('roster-title'), 'Who can use "');
+    await text(s.page.getByTestId('roster-explanation'), 'Only the people on this list');
+    const rows = dialog.locator('[data-testid=roster-row]');
+    expect(await rows.count()).toBe(3);
+    await text(rows.nth(0), MEMBER);
+    expect(await rows.nth(0).locator('select').inputValue()).toBe('admin');
+    expect(await rows.nth(1).locator('select').inputValue()).toBe('modify');
+    expect(await rows.nth(2).locator('select').inputValue()).toBe('readOnly');
+    // No invite, no email field, no removal from the workspace.
+    expect(await dialog.locator('input').count()).toBe(0);
+    await text(s.page.getByTestId('roster-people-elsewhere'), 'Settings');
+    await shot(s.page, 'collaboration', 'The roster of a collection');
+
+    // Adam: Editor to Viewer.
+    await rows.nth(1).locator('select').selectOption('readOnly');
+    await text(s.page.getByTestId('roster-notice'), `${ADMIN} is now Viewer.`);
+    expect(await held(s.page, 'c-plans')).toContainEqual({ person_id: 'p-admin', permission: 'readOnly' });
+
+    // Mia is the only admin: demoting herself is refused, in the docs' words, and nothing changes.
+    await dialog.locator(`[data-testid=roster-row]:has-text("${MEMBER}") select`).selectOption('modify');
+    await text(s.page.getByTestId('roster-error-message'), "You can't remove or demote the last admin of this collection.");
+    await text(s.page.getByTestId('roster-error-guidance'), 'Make someone else an admin first');
+    expect(await dialog.locator(`[data-testid=roster-row]:has-text("${MEMBER}") select`).inputValue()).toBe('admin');
+    await shot(s.page, 'collaboration', 'The last-admin refusal');
+
+    // Removing Olivia (Viewer) goes through.
+    await btn(dialog, `Remove ${OWNER} from this collection`).click();
+    await text(s.page.getByTestId('roster-notice'), `${OWNER} was removed from this collection.`);
+    // The Remove button that was used is gone: focus goes to what the change said.
+    await s.page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'roster-notice', null, { timeout: T });
+    expect((await held(s.page, 'c-plans')).map((m) => m.person_id).sort()).toEqual(['p-admin', 'p-member']);
+    // Removing the last admin is refused the same way.
+    await btn(dialog, `Remove ${MEMBER} from this collection`).click();
+    await text(s.page.getByTestId('roster-error-message'), "You can't remove or demote the last admin of this collection.");
+    await finish(s);
+  });
+
+  test('when everyone in the workspace is on the list there is nobody left to add, and the form says so', async () => {
+    const s = await session(MEMBER, 'member');
+    await lockOf(s.page, 'c-plans').click();
+    const dialog = s.page.getByTestId('roster-dialog');
+    await visible(dialog);
+    await text(s.page.getByTestId('roster-nobody-left'), 'Everyone in the workspace is on this list already.');
+    await finish(s);
+  });
+
+  test('Open to everyone asks first: Cancel sends nothing and holds the focus; confirming opens the collection and the member loses the controls', async () => {
+    const s = await session(MEMBER, 'member');
+    await lockOf(s.page, 'c-plans').click();
+    await visible(s.page.getByTestId('roster-dialog'));
+    await btn(s.page, 'Open to everyone').click();
+    const confirm = s.page.getByTestId('open-confirm');
+    await visible(confirm);
+    await text(s.page.getByTestId('open-confirm-text'), 'everyone in the workspace can see and edit "Plans"');
+    await text(s.page.getByTestId('open-confirm-text'), 'Nothing in it is deleted');
+    await text(s.page.getByTestId('open-confirm-text'), "can't be undone automatically");
+    // Focus is on Cancel, not on the destructive button.
+    await s.page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'open-cancel', null, { timeout: T });
+    await shot(s.page, 'collaboration', 'The Open to everyone confirmation');
+    await s.page.keyboard.press('Escape');
+    await gone(confirm);
+    expect((await calls(s.page, 'open_collection_to_everyone')).length).toBe(0);
+    expect((await held(s.page, 'c-plans')).length).toBe(3);
+    // The roster is still open behind it.
+    await visible(s.page.getByTestId('roster-dialog'));
+
+    await btn(s.page, 'Open to everyone').click();
+    await visible(confirm);
+    await s.page.getByTestId('open-confirm-yes').click();
+    await text(s.page.getByTestId('roster-notice'), 'This collection is now open to everyone in the workspace.');
+    expect((await calls(s.page, 'open_collection_to_everyone')).length).toBe(1);
+    expect(await held(s.page, 'c-plans')).toEqual([]);
+    // Mia is an ordinary member of an open collection now: no list, no controls.
+    expect(await s.page.getByTestId('roster-list').count()).toBe(0);
+    expect(await s.page.getByTestId('open-to-everyone').count()).toBe(0);
+    await shot(s.page, 'collaboration', 'After opening to everyone');
+    await finish(s);
+  });
+
+  test('the owner: a lock on an open collection (first member, Admin offered) and, as the backstop, on a collection with no active admin; never where an admin exists', async () => {
+    const s = await session(OWNER, 'owner');
+    await visible(lockOf(s.page, 'c-open'));
+    await visible(lockOf(s.page, 'c-orphan'));
+    expect(await locks(s.page).count()).toBe(2);
+    expect(await lockOf(s.page, 'c-plans').count()).toBe(0);
+    expect(await lockOf(s.page, 'c-diary').count()).toBe(0);
+
+    // The backstop: says why, and lets the owner assign an admin; it cannot be opened by a person who is not it.
+    await lockOf(s.page, 'c-orphan').click();
+    const dialog = s.page.getByTestId('roster-dialog');
+    await text(s.page.getByTestId('roster-backstop'), 'no admin');
+    await shot(s.page, 'collaboration', 'The owner as the backstop');
+    await dialog.locator(`[data-testid=roster-row]:has-text("${MEMBER}") select`).selectOption('admin');
+    await text(s.page.getByTestId('roster-notice'), `${MEMBER} is now Admin.`);
+    // Once an admin exists the owner has nothing more to change here.
+    await text(s.page.getByTestId('roster-not-allowed'), 'nothing more to change');
+    await s.page.keyboard.press('Escape');
+    await gone(dialog);
+    // Mia is the admin now: the owner's backstop is gone, after the rows ask again.
+    await mock(s.page, 'setStatus', { state_name: 'AUTH_REQUIRED', user_email: '' });
+    await mock(s.page, 'setStatus', { state_name: 'CONNECTED', user_email: OWNER });
+    await s.page.waitForTimeout(400);
+    expect(await lockOf(s.page, 'c-orphan').count()).toBe(0);
+
+    // The first member of an open collection: offered because the owner may restrict it; no Open to everyone on an open one.
+    await lockOf(s.page, 'c-open').click();
+    await text(s.page.getByTestId('roster-explanation'), 'you become its admin');
+    expect(await s.page.getByTestId('open-to-everyone').count()).toBe(0);
+    const levels = await s.page.getByTestId('roster-new-level').locator('option').allInnerTexts();
+    expect(levels).toEqual(['Admin', 'Editor', 'Viewer']);
+    await s.page.getByTestId('roster-person').selectOption({ label: MEMBER });
+    await shot(s.page, 'collaboration', 'The first member of an open collection');
+    await btn(s.page.getByTestId('roster-dialog'), 'Add').click();
+    await text(s.page.getByTestId('roster-notice'), `${MEMBER} was added as Editor.`);
+    // The collection is restricted now and the owner is its admin.
+    expect(await held(s.page, 'c-open')).toContainEqual({ person_id: 'p-owner', permission: 'admin' });
+    await finish(s);
+  });
+
+  test('keyboard: Tab reaches the lock, Enter opens the roster, Escape closes it', async () => {
+    const s = await session(MEMBER, 'member');
+    await s.page.locator('[data-collection=c-plans] .name').focus();
+    await s.page.keyboard.press('Tab');
+    expect(await s.page.evaluate(() => document.activeElement?.getAttribute('data-testid'))).toBe('collection-lock');
+    await s.page.keyboard.press('Enter');
+    await visible(s.page.getByTestId('roster-dialog'));
+    // Focus settles a tick after the dialog opens: it ends up on the dialog itself, inside it.
+    await s.page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'roster-dialog', null, { timeout: T });
+    await s.page.keyboard.press('Escape');
+    await gone(s.page.getByTestId('roster-dialog'));
+    // Closing gives the focus back to the lock the dialog was opened from.
+    await s.page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'collection-lock', null, { timeout: T });
+    await finish(s);
+  });
+
+  test('dark mode and a narrow window: the roster and the confirmation stay readable', async () => {
+    const s = await session(MEMBER, 'member', { width: 420, height: 800 });
+    await s.page.evaluate(() => document.documentElement.classList.add('dark'));
+    await lockOf(s.page, 'c-plans').click();
+    await visible(s.page.getByTestId('roster-dialog'));
+    await shot(s.page, 'collaboration', 'The roster in dark mode in a narrow window');
+    await btn(s.page, 'Open to everyone').click();
+    await visible(s.page.getByTestId('open-confirm'));
+    await shot(s.page, 'collaboration', 'The confirmation in dark mode in a narrow window');
+    await finish(s);
+  });
+
+  test('a daemon that cannot answer shows no lock at all', async () => {
+    const s = await open({ query: TREE, preset: { reject: { collection_admin_state: 'This version of NodeSpace Sync does not support that yet. Update NodeSpace Sync and try again.' } } });
+    await mock(s.page, 'seed', { collections });
+    await connectAs(s, MEMBER, 'member');
+    await s.page.waitForTimeout(300);
+    expect(await locks(s.page).count()).toBe(0);
+    await finish(s);
+  });
+});
+
 describe('the mock bridge cannot drift from the plugin', () => {
   const surface = pluginSurface();
 
@@ -1215,7 +1416,7 @@ describe('the mock bridge cannot drift from the plugin', () => {
     const used = new Set((await calls(s.page)).map((c) => c.command));
     for (const name of used) expect(surface.commands).toContain(name);
     await finish(s);
-    const sources = ['account', 'people', 'sync-api', 'uninstall', 'workspace-state'].map((f) =>
+    const sources = ['account', 'people', 'sync-api', 'uninstall', 'workspace-state', 'collection-admin'].map((f) =>
       readFileSync(join(import.meta.dir, `../../app/frontend/${f}.ts`), 'utf8')
     );
     for (const name of sources.flatMap(invokedCommands)) expect(surface.commands).toContain(name);
