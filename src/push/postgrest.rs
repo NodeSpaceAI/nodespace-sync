@@ -1135,6 +1135,11 @@ impl PostgrestWriter {
     /// cloud without its membership edge — otherwise its children's has_child
     /// edges RLS-reject.
     ///
+    /// Both forms are written create-only (`ignore-duplicates`): an edge the cloud
+    /// already holds is left alone. A content membership has no properties to merge,
+    /// and re-writing the row would fire the cloud's `touch_node_on_relationship_change`
+    /// (a new `modified_at` and `sync_seq` on the member node, an event to every peer).
+    ///
     /// `permission` is the tier a PERSON membership carries (`None` for content).
     /// It is sent as `properties.permission`, because a row without it reads as
     /// the cloud default `modify` — a `readOnly` grant would otherwise land one
@@ -1166,7 +1171,17 @@ impl PostgrestWriter {
             "relationship_type": "member_of",
         });
         let Some(permission) = permission else {
-            return self.insert_relationship(jwt, &edge).await;
+            // A content membership carries no properties, so a merge has nothing to
+            // update. Create-only leaves an edge the cloud already holds untouched: an
+            // upsert on it is an UPDATE, which fires the cloud's
+            // `touch_node_on_relationship_change` and so rewrites the member node's
+            // `modified_at` and `sync_seq`. Every connect re-sends memberships the
+            // cloud holds (the membership sweep, the 23505 branch of the atomic insert),
+            // and each re-send would otherwise make the node look freshly written to
+            // every peer and to the last-write-wins check.
+            return self
+                .post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
+                .await;
         };
         edge["properties"] = serde_json::json!({ "permission": permission.as_str() });
         self.post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
@@ -3114,6 +3129,52 @@ mod tests {
             ],
             "a non-collection node takes no title-reconciliation PATCH"
         );
+    }
+
+    /// Re-asserting a membership the cloud already holds must not write it (#764): the
+    /// re-send after a `23505` on the atomic insert, and `ensure_member_of` itself, are
+    /// create-only. An upsert here is an UPDATE of the edge row, which fires the cloud's
+    /// `touch_node_on_relationship_change` and moves the member node's `modified_at` and
+    /// `sync_seq`.
+    #[tokio::test]
+    async fn re_asserting_a_content_membership_is_create_only() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (409, UNIQUE_BODY.to_string()),
+            "/rest/v1/relationships" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let out = writer
+            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .await
+            .unwrap();
+        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
+        writer
+            .ensure_member_of("jwt", "n1", "c-2", None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        let edge_posts: Vec<_> = requests
+            .iter()
+            .filter(|r| r.head.contains("/rest/v1/relationships"))
+            .collect();
+        assert_eq!(edge_posts.len(), 2, "{requests:?}");
+        for r in edge_posts {
+            let prefer = r.header("Prefer").unwrap_or_default();
+            assert!(
+                prefer.contains("resolution=ignore-duplicates"),
+                "a membership already in the cloud is left untouched: {prefer}"
+            );
+        }
     }
 
     #[test]
