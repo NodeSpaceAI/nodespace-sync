@@ -1244,6 +1244,23 @@ impl SyncStateManager {
         self.nodes.get(node_id).is_some_and(|n| n.pending_move)
     }
 
+    /// A change of `node_id`'s parent edge could not be sent to the cloud (the live push
+    /// of the edge failed): keep the node in the push sweep until the cloud shows its
+    /// parent. Only a note the cloud already holds is flagged; a note it does not hold is
+    /// sent whole (with its parent) by the sweep anyway. Held in memory and written by
+    /// [`Self::flush_owed_edge`] or the next state save; the caller flushes, because the
+    /// flag is the only record of the change and has to outlive a restart.
+    pub fn mark_pending_move(&mut self, node_id: &str) {
+        let Some(entry) = self.nodes.get_mut(node_id) else {
+            return;
+        };
+        if entry.last_synced_cloud_version == 0 || entry.pending_move {
+            return;
+        }
+        entry.pending_move = true;
+        self.mark_dirty(node_id);
+    }
+
     /// The sweep has settled the parent edges of these nodes: the flag goes.
     pub fn clear_pending_moves<'a>(&mut self, node_ids: impl IntoIterator<Item = &'a String>) {
         for id in node_ids {
@@ -1374,6 +1391,21 @@ impl SyncStateManager {
     pub fn flush_node_marks(&mut self) -> Result<(), anyhow::Error> {
         self.flush_node_table()
             .with_context(|| format!("failed to flush node sync marks for {:?}", self.file_path))
+    }
+
+    /// [`Self::flush_node_marks`] plus the recorded cloud edges, for an owed parent-edge
+    /// change: the flag has to survive a restart, and so do the cloud edges this device
+    /// knows it holds (recorded in memory when they apply). A move to the top level is
+    /// judged against that record after the restart, and a lost one reads as another
+    /// device's newer move.
+    pub fn flush_owed_edge(&mut self) -> Result<(), anyhow::Error> {
+        self.flush_node_marks()?;
+        self.flush_edge_table().with_context(|| {
+            format!(
+                "failed to flush has_child edge endpoints for {:?}",
+                self.file_path
+            )
+        })
     }
 
     /// The nodes whose text the cloud may hold although no sync mark says so: a
@@ -3092,6 +3124,34 @@ mod tests {
             ["node-b"],
             "a delete owed at shutdown is still owed on the next start"
         );
+    }
+
+    /// A parent-edge change owed to the cloud flags only a note the cloud holds, and the
+    /// flag survives a restart (a note that was never sent goes whole with its parent).
+    #[test]
+    fn an_owed_parent_edge_flags_only_a_synced_note_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("synced", 4);
+        mgr.mark_pending_move("synced");
+        // Never sent to the cloud: the sweep sends the whole note, parent included.
+        mgr.mark_pending_move("unknown");
+        // Known to the state but never acknowledged by the cloud.
+        mgr.confirm_local("fresh", 1);
+        mgr.mark_pending_move("fresh");
+        assert!(mgr.has_pending_move("synced"));
+        assert!(!mgr.has_pending_move("unknown"));
+        assert!(!mgr.has_pending_move("fresh"));
+        mgr.flush_node_marks().unwrap();
+
+        let mut reloaded = SyncStateManager::load(path).unwrap();
+        assert!(reloaded.has_pending_move("synced"));
+        // Only a find_unsynced_nodes candidate while owed, whatever its version did.
+        let versions: HashMap<String, u64> = [("synced".to_string(), 2)].into();
+        assert_eq!(reloaded.find_unsynced_nodes(&versions), vec!["synced"]);
+        reloaded.clear_pending_moves(["synced".to_string()].iter());
+        assert!(reloaded.find_unsynced_nodes(&versions).is_empty());
     }
 
     /// A removal owed to the cloud is the only record that a membership was taken away

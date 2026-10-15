@@ -727,6 +727,38 @@ await step("11f", "the database service behind the cloud is killed while M edits
     async () => { const p = Bun.spawn(["postgrest", conf], { stdout: Bun.file(`${env("E2E")}/log/postgrest-2.log`), stderr: Bun.file(`${env("E2E")}/log/postgrest-2.log`), stdin: "ignore" }); p.unref(); await Bun.write(`${env("E2E")}/pids/postgrest`, String(p.pid)); await until("PostgREST answers again", async () => (await fetch(`${env("SUPA_URL")}/rest/v1/`, { headers: { apikey: env("ANON_KEY"), authorization: `Bearer ${env("ANON_KEY")}` } })).ok, 60000, 500); });
 });
 
+// A move changes only a relationship. The cloud refuses M's relationship writes (the note row is accepted, so the note
+// reads as synced) while M moves a synced note under another parent and another note to the top level; after the cloud recovers
+// nothing else happens and the moves must still reach the cloud and the other device, also across a restart of M.
+const refuseEdges = (on: boolean) => post("failwrites", { dev: "m", table: "relationships", on });
+async function movesWhileEdgesRefused(label: string, restartM: boolean) {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
+  const A = `${label} parent A`, B = `${label} parent B`;
+  const pA = await mk(A), pB = await mk(B);
+  const nested = await mk(`${label} moved under B`, pA), top = await mk(`${label} made top level`, pA);
+  const parents = [{ id: pA, c: A }, { id: pB, c: B }];
+  for (const id of [pA, pB, nested, top]) await until("node on M", async () => (await content(dM, id)) !== undefined, 120000, 1000);
+  await until("cloud and M hold the tree", async () => (await cloudParent(nested)) === A && (await cloudParent(top)) === A && (await localParent(dM, nested, parents)) === A && (await localParent(dM, top, parents)) === A, 60000, 500);
+  await sleep(3000);
+  await refuseEdges(true); await sleep(1500);
+  try {
+    await moveTo(dM, nested, pB);
+    await dM.client.call("node", "MoveNode", { nodeId: top, version: (await dM.client.call("node", "GetNode", { nodeId: top })).nodeData.version });
+    await sleep(8000); // every live edge push has failed at least once
+    if ((await cloudParent(nested)) !== A || (await cloudParent(top)) !== A) throw new Error("a move reached the cloud during the outage: the fault was not applied");
+    if (restartM) { await dM.stop(); await refuseEdges(false); await dM.start(true); dM.markNow(); const b = await dM.signIn(M); if (b.final !== "callback" || b.status !== 200) throw new Error(`M's sign-in after the restart: ${page(b)}`); await dM.state("CONNECTED", "SYNCING"); }
+  } finally { await refuseEdges(false); }
+  // No further user action: the daemon must find the unsent moves by itself.
+  await until("the moves in the cloud", async () => (await cloudParent(nested)) === B && (await cloudParent(top)) === "(none)", 240000, 1500);
+  await until("O shows the moves", async () => (await localParent(dO, nested, parents)) === B && (await localParent(dO, top, parents)) === "(none)", 120000, 1000);
+  const rows = (await q(`select count(*)::int n from ${SCHEMA}.relationships where relationship_type = 'has_child' and out_node in ($1, $2)`, [nested, top]))[0].n;
+  if (Number(rows) !== 1) throw new Error(`${rows} parent edges in the cloud for the two notes, want exactly 1 (a stale edge was left)`);
+  return `${restartM ? "across a restart of M: " : ""}the move under B and the move to the top level reached the cloud and O after the refusal ended`;
+}
+await step("11g", "the cloud refuses M's relationship writes while M moves a synced note under another parent and another to the top level, then recovers: nothing else happens => both moves reach the cloud and the other device", "sync", () => movesWhileEdgesRefused("751", false));
+await step("11h", "the same, with M restarted while the cloud recovers: the owed moves survive the restart and are sent when M signs in again", "sync", () => movesWhileEdgesRefused("751 restart", true));
+
 let mNote = "", cloudCountBeforeRemoval = 0, tombstonesBefore = 0;
 await step("13", "M edits, then O removes M (RemovePerson): cloud marks M removed, nothing deleted", "sync", async () => {
   const n = await dM.client.call("node", "CreateNode", { nodeType: "text", content: "note by M before removal" });
