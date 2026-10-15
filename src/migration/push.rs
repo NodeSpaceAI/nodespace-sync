@@ -1208,6 +1208,120 @@ mod tests {
         assert!(state.lock().await.edge_endpoints(&stale_edge).is_none());
     }
 
+    /// What the edge pass does for a child whose new parent edge is already in the
+    /// durable edge table (the push of it came back from the cloud) while the cloud
+    /// also still holds an older edge under another parent. `moved_here` records, as the
+    /// live push does, that this device put the child under its parent. Returns the
+    /// requests the pass sent.
+    async fn edge_pass_with_old_parent_edge_in_cloud(
+        moved_here: bool,
+    ) -> Vec<crate::push::test_server::Recorded> {
+        use crate::push::postgrest::PostgrestConfig;
+        use crate::push::supabase::edge_id;
+        use crate::push::test_server;
+        use crate::state::SyncStateManager;
+        use nodespace_core::{InsertPosition, SqliteStore};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = NodeService::new(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        let parent = ns
+            .create_node(Node::new("text".into(), "parent".into(), json!({})))
+            .await
+            .unwrap();
+        let child = ns
+            .create_node(Node::new("text".into(), "child".into(), json!({})))
+            .await
+            .unwrap();
+        ns.create_parent_edge(&child, &parent, InsertPosition::End)
+            .await
+            .unwrap();
+        // The cloud holds this device's own edge (it came back) and an older one under
+        // the parent the child was moved away from.
+        let cloud_edges = format!(
+            r#"[{{"in_node":"{parent}","created_at":"2026-01-02T00:00:00Z","sync_seq":9,"properties":{{"order":1}}}},{{"in_node":"old-parent","created_at":"2020-01-01T00:00:00Z","sync_seq":5}}]"#
+        );
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if path.starts_with("/rest/v1/relationships?") && !path.contains("sync_seq=eq.") {
+                (200, cloud_edges.clone())
+            } else if path.starts_with("/rest/v1/relationships") {
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let state = Arc::new(tokio::sync::Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        {
+            let mut st = state.lock().await;
+            st.mark_synced(&child, 1);
+            st.record_edge_endpoints(&edge_id(&parent, &child, "has_child"), &parent, &child);
+            st.record_edge_endpoints(
+                &edge_id("old-parent", &child, "has_child"),
+                "old-parent",
+                &child,
+            );
+            if moved_here {
+                // Recorded by the live push when the person moved the child, long after the old edge.
+                st.note_local_parent_edge(&child, &parent, false, chrono::Utc::now());
+            }
+        }
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(crate::echo::EchoGuard::new()),
+        )
+        .with_known_edges(state.clone());
+
+        push_children_edges(&ns, &writer, "jwt", &parent, true)
+            .await
+            .unwrap();
+        let sent = requests.lock().unwrap().clone();
+        sent
+    }
+
+    /// A move made here whose new edge has already come back from the cloud (so the
+    /// device holds it in its edge table) is still a move made here: the older edge under
+    /// the parent the child was moved away from is retired. (The edge coming back must not
+    /// read as "a peer moved the child", or the old edge stays in the cloud for minutes.)
+    #[tokio::test]
+    async fn the_old_parent_edge_is_retired_when_the_new_one_already_came_back() {
+        let sent = edge_pass_with_old_parent_edge_in_cloud(true).await;
+        assert!(
+            sent.iter()
+                .any(|r| r.head.starts_with("DELETE /rest/v1/relationships")),
+            "the old parent edge is deleted: {:?}",
+            sent.iter()
+                .map(|r| r.head.lines().next())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The same edge table without a move recorded here is the cloud's own edge: another
+    /// device moved the child, and nothing is retired.
+    #[tokio::test]
+    async fn a_parent_edge_the_cloud_gave_this_device_retires_nothing() {
+        let sent = edge_pass_with_old_parent_edge_in_cloud(false).await;
+        assert!(
+            sent.iter()
+                .all(|r| !r.head.starts_with("DELETE /rest/v1/relationships")),
+            "nothing is deleted: {:?}",
+            sent.iter()
+                .map(|r| r.head.lines().next())
+                .collect::<Vec<_>>()
+        );
+    }
+
     // ── AI chats in the has_child edge pass (ADR-085 §3) ──────────────────────────
 
     /// A recording stand-in cloud: every request is stored, every answer is benign.

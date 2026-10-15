@@ -360,10 +360,40 @@ await step("10l2", "a reorder is not a move: M moves a note, O moves it later, M
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const out: string[] = [];
   try {
-    // Only the order that decides the question: O's later move reaches the cloud first, then M (whose edge a reorder stamped later) reconnects.
-    for (const [round, first] of [["r1", "later mover first"]] as const) out.push(await moveVsMove(round, first, true));
+    // Both orders: O's later move reaches the cloud first and then M (whose edge a reorder stamped later) reconnects, and the other way round.
+    for (const [round, first] of [["r1", "later mover first"], ["r2", "earlier mover first"]] as const) out.push(await moveVsMove(round, first, true));
   } finally { await partition("o", false); await partition("m", false); }
   return out.join(" || ");
+});
+
+// One device alone: M, cut off from the cloud, moves a note to a new parent and then re-orders it among that parent's children (a second write
+// to the same edge, so the note's local version is two ahead of the cloud's). When M reconnects, the cloud must end with only the new parent edge
+// promptly: the old one used to stay for minutes (#775).
+await step("10l3", "an offline move followed by a re-order of the same note: when the device reconnects, the cloud holds only the new parent edge within a minute, and the other device shows the note under the new parent", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
+  const A = "q1 parent A", C = "q1 parent C";
+  const pA = await mk(A), pC = await mk(C);
+  const n = await mk("q1 n (base)", pA);
+  const sibling = await mk("q1 sibling under C", pC);
+  const parents = [{ id: pA, c: A }, { id: pC, c: C }];
+  for (const id of [pA, pC, n, sibling]) await until("node on M", async () => (await content(dM, id)) !== undefined, 120000, 1000);
+  await until("cloud and M hold the tree", async () => (await cloudParent(n)) === A && (await localParent(dM, n, parents)) === A, 60000, 500);
+  try {
+    await partition("m", true); await sleep(1500);
+    await moveTo(dM, n, pC); await sleep(1500);   // the move
+    await moveTo(dM, n, pC);                      // the re-order: same parent, the same edge written again
+    await partition("m", false); await sleep(1500);
+    await dM.client.call("node", "CreateNode", { nodeType: "text", content: "q1 kick m" });
+  } finally { await partition("m", false); }
+  const t0 = Date.now();
+  try {
+    await until("only the new parent edge in the cloud", async () => (await cloudParent(n)) === C, 60000, 1000);
+    await until("O shows the note under C", async () => (await localParent(dO, n, parents)) === C, 60000, 1000);
+  } catch (e) {
+    throw new Error(`${(e as Error).message}; cloud ${await cloudParent(n)} / O ${await localParent(dO, n, parents)} / M ${await localParent(dM, n, parents)}`);
+  }
+  return `the cloud held only ${C} ${Math.round((Date.now() - t0) / 1000)} s after M reconnected; O shows it there`;
 });
 
 await step("10d", "typed nodes (a task) push from O, pull to M, and M can edit them (schema nodes no longer travel)", "sync", async () => {
