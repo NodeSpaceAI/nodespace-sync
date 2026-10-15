@@ -143,13 +143,15 @@ export function addablePeople(roster: CollectionRoster, directory: readonly Dire
 
 export const LOCK_LABEL = 'Who can use this collection';
 export const OPEN_EXPLANATION = 'This collection is open: everyone in the workspace can see and edit it. Adding a person limits it to the people on this list, and you become its admin.';
-export const RESTRICTED_EXPLANATION = 'Only the people on this list can see and edit this collection. Admins also decide who is on the list.';
+export const RESTRICTED_EXPLANATION = 'Only the people on this list can open this collection. Their level decides what they can do. Admins decide who is on the list.';
 export const BACKSTOP_NOTE = 'This collection has no admin. You can manage it because you own the workspace: make someone an admin, or open it to everyone.';
 export const PRIVATE_NOTE = 'This collection is private to its owner. Nobody else can see it, and its access cannot be changed here.';
 export const NO_LONGER_ALLOWED = "You can't change who can use this collection. If this changed while the window was open, close it and open it again.";
 /** Shown once a change went through and left the caller with nothing more to do here (the collection has an admin now, or it is open). */
 export const DONE_HERE = 'You have nothing more to change here.';
-export const PEOPLE_ELSEWHERE = 'People are added to the workspace in Settings, under Sync, People.';
+export const PEOPLE_ELSEWHERE = 'To add someone who is not listed, ask a workspace owner or admin to add them in Settings, Sync, People.';
+export const EVERYONE_LISTED = 'Everyone in the workspace is on this list already.';
+export const NOBODY_ELSE = 'There is nobody else in the workspace to add yet.';
 
 /** The last-admin refusal and the way out of it (ADR-037 section 7). */
 export const LAST_ADMIN_MESSAGE = "You can't remove or demote the last admin of this collection.";
@@ -159,12 +161,12 @@ export const LAST_MEMBER_MESSAGE = "You can't remove the last person from this c
 export const LAST_MEMBER_GUIDANCE = 'To open it on purpose, use Open to everyone.';
 
 /** The confirmation before "Open to everyone" (proposed copy: the docs specify none). */
-export const OPEN_CONFIRM_TITLE = 'Open this collection to everyone?';
-export const openConfirmLines = (name: string): string[] => [
-  `After this, everyone in the workspace can see and edit "${name}".`,
+export const OPEN_CONFIRM_TITLE = 'Open this collection to everyone in the workspace?';
+export const openConfirmLines = (name: string | null): string[] => [
+  `After this, everyone in the workspace can see and edit ${name ? `"${name}"` : 'this collection'}.`,
   'Nothing in it is deleted. Every note stays where it is.',
   'The list of people is cleared, so the Admin, Editor and Viewer levels people hold now are lost.',
-  "This can't be undone automatically. To limit the collection again, you add people to it one by one."
+  "This can't be undone automatically. Only the workspace owner, a workspace admin or the person who created the collection can limit it again, by adding people to it."
 ];
 
 export type Refusal = { message: string; guidance: string | null };

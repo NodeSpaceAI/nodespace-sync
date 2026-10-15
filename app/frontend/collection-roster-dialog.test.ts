@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import Dialog from './collection-roster-dialog.svelte';
 import type { CollectionAdminState, CollectionMember } from './collection-admin';
-import { closeRoster, invalidateStates, openRoster } from './collab-store';
+import { closeRoster, invalidateStates, openRoster, rosterTarget } from './collab-store';
 
 const mockInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => mockTauriCore({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
@@ -327,6 +327,104 @@ describe('the roster dialog', () => {
       expect(error).toHaveBeenCalled();
       error.mockRestore();
     });
+  });
+
+  describe('while and after a change', () => {
+    it('can be closed while the answers are being read again, but not while a change is being sent', async () => {
+      plugin();
+      await open();
+      // The write is held: the dialog cannot be closed (Escape does nothing).
+      let release: () => void = () => {};
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const inner = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (command: string, args?: Record<string, string>) => {
+        if (command === `${P}set_member`) await held;
+        return inner(command, args);
+      });
+      await fireEvent.change(levelSelect('bob@example.com'), { target: { value: 'readOnly' } });
+      await waitFor(() => expect(levelSelect('bob@example.com').disabled).toBe(true));
+      await fireEvent.keyDown(screen.getByTestId('roster-dialog'), { key: 'Escape' });
+      expect(screen.queryByTestId('roster-dialog')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: /close/i })).toBeNull();
+      // The write is done; the re-read hangs. Now Escape closes.
+      mockInvoke.mockImplementation(async (command: string, args?: Record<string, string>) => {
+        if (command === `${P}list_members`) return new Promise(() => {});
+        return inner(command, args);
+      });
+      release();
+      await waitFor(() => expect(calls('set_member')).toHaveLength(1));
+      await waitFor(() => expect(calls('list_members').length).toBeGreaterThan(1));
+      // The close button is there and works (it is not there while the write is being sent).
+      await fireEvent.click(screen.getByRole('button', { name: /close/i }));
+      await waitFor(() => expect(screen.queryByTestId('roster-dialog')).toBeNull());
+      // ...and the shared state agrees that it is closed.
+      expect(rosterTarget()).toBeUndefined();
+    });
+
+    it('still says the change went through when the list cannot be read again afterwards', async () => {
+      plugin();
+      await open();
+      const inner = mockInvoke.getMockImplementation()!;
+      let afterWrite = false;
+      mockInvoke.mockImplementation(async (command: string, args?: Record<string, string>) => {
+        if (command === `${P}list_members` && afterWrite) throw 'The request timed out. Try again.';
+        const result = await inner(command, args);
+        if (command === `${P}set_member`) afterWrite = true;
+        return result;
+      });
+      await fireEvent.change(levelSelect('bob@example.com'), { target: { value: 'readOnly' } });
+      await screen.findByTestId('roster-failed');
+      expect(screen.getByTestId('roster-notice').textContent).toContain('bob@example.com is now Viewer');
+    });
+
+    it('moves the keyboard focus to what the change said, since the control that was used may be gone', async () => {
+      plugin();
+      await open();
+      await fireEvent.click(screen.getByRole('button', { name: 'Remove cy@example.com from this collection' }));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('roster-notice')));
+      expect(screen.getByTestId('roster-notice').textContent).toContain('cy@example.com was removed');
+    });
+
+    it('moves the focus to the refusal when the change was refused', async () => {
+      plugin({ refuse: { remove_member: 'cannot remove or demote the last admin of restricted collection c-1' } });
+      await open();
+      await fireEvent.click(screen.getByRole('button', { name: 'Remove ann@example.com from this collection' }));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('roster-error')));
+    });
+  });
+
+  it('gives the focus back to the lock it was opened from when it closes', async () => {
+    plugin();
+    const lock = document.createElement('button');
+    lock.dataset.testid = 'collection-lock';
+    lock.setAttribute('data-testid', 'collection-lock');
+    lock.setAttribute('data-collection-id', 'c-1');
+    document.body.append(lock);
+    await open('c-1');
+    await fireEvent.keyDown(screen.getByTestId('roster-dialog'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('roster-dialog')).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(lock));
+    lock.remove();
+  });
+
+  it('opens with the focus on the dialog itself, not on a button', async () => {
+    plugin();
+    await open();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('roster-dialog')));
+  });
+
+  it('names a collection it cannot find without quotes', async () => {
+    plugin();
+    await open();
+    expect(screen.getByTestId('roster-title').textContent).toBe('Who can use this collection');
+  });
+
+  it('tells an open collection with nobody to add apart from a restricted one with everybody on it', async () => {
+    plugin({ state: { ...admin, is_restricted: false, caller_is_admin: false, has_active_admin: false, caller_may_restrict: true }, members: [] });
+    const inner = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (c: string, a?: Record<string, string>) => (c === `${P}list_tenant_members` ? [] : inner(c, a)));
+    await open();
+    expect(screen.getByTestId('roster-nobody-left').textContent).toBe('There is nobody else in the workspace to add yet.');
   });
 
   it('closes with Escape and forgets the collection', async () => {

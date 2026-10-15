@@ -5,8 +5,8 @@
 // no Tauri call, listener or timer (that work belongs in `lifecycle.start`).
 import type { NodespaceExtension } from '@nodespace/extension-api';
 import { isCollectionNodeType } from './collection-admin';
-import { STATUS_EVENT } from './sync-api';
-import { invalidateStates, isolated, lockMayShow } from './collab-store';
+import { onStatus } from './sync-api';
+import { invalidateStates, isolated, lockMayShow, revalidateStale } from './collab-store';
 
 /** The extension id, also the prefix of its contribution keys in core's registry. */
 export const SYNC_EXTENSION_ID = 'nodespace-sync';
@@ -20,6 +20,8 @@ export const SYNC_EXTENSION_ID = 'nodespace-sync';
 export const DEFAULT_COLLECTION_ID = 'c0000000-0000-0000-0000-000000000001';
 
 let lastStatusKey: string | null = null;
+/** How often the answers are checked for age while the window is visible. */
+const REVALIDATE_EVERY_MS = 60_000;
 
 const syncExtension: NodespaceExtension = {
   id: SYNC_EXTENSION_ID,
@@ -63,18 +65,26 @@ const syncExtension: NodespaceExtension = {
   // workspace, a reconnect) every answer is dropped and the rows that still show the lock ask again.
   lifecycle: {
     async start() {
-      const { listen } = await import('@tauri-apps/api/event');
-      const stop = await listen<{ state_name?: string; user_email?: string }>(STATUS_EVENT, (event) => {
+      const stop = await onStatus((status) => {
         // Only a change of who is signed in, or of whether the session is up, changes the answers.
-        const up = event.payload?.state_name === 'CONNECTED' || event.payload?.state_name === 'SYNCING';
-        const key = `${up}|${event.payload?.user_email ?? ''}`;
+        const up = status?.state_name === 'CONNECTED' || status?.state_name === 'SYNCING';
+        const key = `${up}|${status?.user_email ?? ''}`;
         if (key !== lastStatusKey) {
           lastStatusKey = key;
           invalidateStates();
         }
       });
+      // What a person may do on a collection also changes through other people's edits, so the answers
+      // are asked again when they are old, while the window is visible and when it gets focus.
+      const again = () => {
+        if (document.visibilityState !== 'hidden') void isolated('revalidating the collection answers', () => revalidateStale(), undefined);
+      };
+      const timer = setInterval(again, REVALIDATE_EVERY_MS);
+      window.addEventListener('focus', again);
       return () => {
         stop();
+        clearInterval(timer);
+        window.removeEventListener('focus', again);
         lastStatusKey = null;
       };
     },

@@ -174,6 +174,10 @@ describe('the confirmation copy for Open to everyone', () => {
     expect(text).toContain('Nothing in it is deleted');
     expect(text).toContain("can't be undone automatically");
   });
+  it('says who can limit it again, and does not put quotes round a name it does not know', () => {
+    expect(text).toContain('Only the workspace owner, a workspace admin or the person who created the collection can limit it again');
+    expect(openConfirmLines(null)[0]).toBe('After this, everyone in the workspace can see and edit this collection.');
+  });
   it('says the levels people hold are lost', () => {
     expect(text).toContain('Admin, Editor and Viewer levels people hold now are lost');
   });

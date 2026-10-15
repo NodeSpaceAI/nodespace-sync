@@ -12,7 +12,7 @@
   replaced by a short message; it cannot take the app's UI with it.
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { nodes } from '@nodespace/extension-api';
   import { Button, Dialog } from '@nodespace/extension-api/ui';
   import {
@@ -20,10 +20,12 @@
     BACKSTOP_NOTE,
     controlsOf,
     DONE_HERE,
+    EVERYONE_LISTED,
     explainRefusal,
     isKnownPermission,
     LEVELS,
     NO_LONGER_ALLOWED,
+    NOBODY_ELSE,
     OPEN_CONFIRM_TITLE,
     OPEN_EXPLANATION,
     offeredLevels,
@@ -39,6 +41,7 @@
     type Refusal
   } from './collection-admin';
   import { closeRoster, refreshState, rosterTarget } from './collab-store';
+  import { focusNoButton } from './dialog-focus';
   import { failureText, listMembers, listTenantMembers, openCollectionToEveryone, removeMember, setMember } from './sync-api';
 
   type Phase = 'loading' | 'ready' | 'failed';
@@ -51,11 +54,18 @@
   let directoryFailure = $state('');
   let refusal = $state<Refusal | null>(null);
   let notice = $state('');
+  /** A change is being sent: the dialog cannot be closed (its answer would have no place to be shown). */
   let busy = $state(false);
+  /** The answers are being read again after a change: the controls wait, but the dialog can be closed. */
+  let refreshing = $state(false);
+  const locked = $derived(busy || refreshing);
+  /** The collection the dialog was opened for, to give focus back to its lock when it closes. */
+  let openedFor = '';
   let confirmingOpen = $state(false);
   let pickedPerson = $state('');
   let pickedLevel = $state<CollectionPermission>('modify');
-  let name = $state('this collection');
+  /** The collection's name, or `null` while it is not known (the words then say "this collection"). */
+  let name = $state<string | null>(null);
 
   /** A read replaced by a newer one (or by closing the dialog) is dropped. */
   let generation = 0;
@@ -68,12 +78,12 @@
   const restricted = $derived(adminState?.is_restricted ?? false);
 
   /** The collection's name from the host's node store (read from the daemon when it is not loaded), else a plain stand-in. */
-  async function collectionName(id: string): Promise<string> {
+  async function collectionName(id: string): Promise<string | null> {
     try {
       const node = nodes.getNode(id) ?? (await nodes.fetchNode(id));
-      return node?.content?.trim() || 'this collection';
+      return node?.content?.trim() || null;
     } catch {
-      return 'this collection';
+      return null;
     }
   }
 
@@ -121,6 +131,7 @@
       generation++;
       confirmingOpen = false;
       busy = false;
+      refreshing = false;
       pickedPerson = '';
       pickedLevel = 'modify';
       if (!id) {
@@ -130,7 +141,8 @@
         notice = '';
         return;
       }
-      name = 'this collection';
+      name = null;
+      openedFor = id;
       void collectionName(id).then((found) => {
         if (target === id) name = found;
       });
@@ -142,24 +154,31 @@
   /** One change: sent, then every answer is read again, whether it went through or was refused. */
   async function change(call: () => Promise<unknown>, done: string) {
     const id = target;
-    if (!id || busy) return;
+    if (!id || locked) return;
     busy = true;
     refusal = null;
     notice = '';
     try {
-      try {
-        await call();
-        // The dialog moved to another collection (or closed) meanwhile: the answer belongs to the old one.
-        if (target !== id) return;
-        notice = done;
-      } catch (error) {
-        if (target !== id) return;
-        refusal = explainRefusal(failureText(error));
-      }
+      await call();
+      notice = done;
+    } catch (error) {
+      refusal = explainRefusal(failureText(error));
+    } finally {
+      busy = false;
+    }
+    // The dialog moved to another collection (or closed) meanwhile: the answer belongs to the old one.
+    if (target !== id) return;
+    refreshing = true;
+    try {
       await load(id, true);
     } finally {
-      if (target === id) busy = false;
+      if (target === id) refreshing = false;
     }
+    if (target !== id) return;
+    // The control that was used may be gone (a removed row, a vanished button): focus goes to what the change said.
+    await tick();
+    // The dialog's focus trap may move focus to the dialog when the focused control goes: set it after that.
+    setTimeout(() => document.querySelector<HTMLElement>(refusal ? '[data-testid="roster-error"]' : '[data-testid="roster-notice"]')?.focus(), 0);
   }
 
   const who = (personId: string) => rows.find((r) => r.personId === personId)?.name ?? 'The person';
@@ -191,13 +210,26 @@
     setTimeout(() => document.querySelector<HTMLElement>('[data-testid="open-cancel"]')?.focus(), 0);
   }
 
+  /** Closing gives focus back to the lock the dialog was opened from, when that row still has one. */
+  function returnFocusToLock(event: Event) {
+    const lock = document.querySelector<HTMLElement>(`[data-testid="collection-lock"][data-collection-id="${CSS.escape(openedFor)}"]`);
+    if (!lock) return;
+    event.preventDefault();
+    lock.focus();
+  }
+
   const levelHelp = LEVELS.map((l) => `${l.label} ${l.help}`).join(' ');
 </script>
 
 <Dialog.Root open={target !== undefined} onOpenChange={(next: boolean) => !next && !busy && closeRoster()}>
-  <Dialog.Content class="outline-none sm:max-w-lg" data-testid="roster-dialog" showCloseButton={!busy} escapeKeydownBehavior={busy ? 'ignore' : 'close'} interactOutsideBehavior={busy ? 'ignore' : 'close'}>
+  <Dialog.Content
+    class="outline-none sm:max-w-lg"
+    data-testid="roster-dialog"
+    onOpenAutoFocus={(event: Event) => focusNoButton(event, 'roster-dialog')}
+    onCloseAutoFocus={returnFocusToLock}
+    showCloseButton={!busy} escapeKeydownBehavior={busy ? 'ignore' : 'close'} interactOutsideBehavior={busy ? 'ignore' : 'close'}>
     <Dialog.Header>
-      <Dialog.Title data-testid="roster-title">Who can use "{name}"</Dialog.Title>
+      <Dialog.Title data-testid="roster-title">{name ? `Who can use "${name}"` : 'Who can use this collection'}</Dialog.Title>
       <Dialog.Description data-testid="roster-explanation">
         {#if adminState?.is_private}
           {PRIVATE_NOTE}
@@ -209,22 +241,21 @@
       </Dialog.Description>
     </Dialog.Header>
 
+    <!-- A persistent live region, so a screen reader announces what a change said; focus moves here after a change. -->
+    <p class="text-foreground m-0 text-sm empty:hidden" role="status" aria-live="polite" tabindex="-1" data-testid="roster-notice">{notice}</p>
+    {#if refusal}
+      <div class="text-destructive text-sm" role="alert" tabindex="-1" data-testid="roster-error">
+        <p class="m-0" data-testid="roster-error-message">{refusal.message}</p>
+        {#if refusal.guidance}<p class="m-0 mt-1" data-testid="roster-error-guidance">{refusal.guidance}</p>{/if}
+      </div>
+    {/if}
+
     <svelte:boundary onerror={(error) => console.error('nodespace-sync: the collaboration dialog threw and was replaced by a message', error)}>
       {#if phase === 'loading'}
         <p class="text-muted-foreground m-0 text-sm" role="status" data-testid="roster-loading">Loading…</p>
       {:else if phase === 'failed'}
         <p class="text-destructive m-0 text-sm" role="alert" data-testid="roster-failed">{failure}</p>
       {:else}
-        {#if notice}
-          <p class="text-foreground m-0 text-sm" role="status" data-testid="roster-notice">{notice}</p>
-        {/if}
-        {#if refusal}
-          <div class="text-destructive text-sm" role="alert" data-testid="roster-error">
-            <p class="m-0" data-testid="roster-error-message">{refusal.message}</p>
-            {#if refusal.guidance}<p class="m-0 mt-1" data-testid="roster-error-guidance">{refusal.guidance}</p>{/if}
-          </div>
-        {/if}
-
         {#if !controls.lock}
           {#if adminState?.is_private}
             <p class="text-muted-foreground m-0 text-sm" data-testid="roster-private">{PRIVATE_NOTE}</p>
@@ -248,7 +279,7 @@
                       class="border-input bg-background text-foreground h-8 rounded-md border px-2 text-sm"
                       aria-label={`Level for ${row.name}`}
                       value={row.permission}
-                      disabled={busy}
+                      disabled={locked}
                       data-testid="roster-level"
                       onchange={(event) => {
                         const next = event.currentTarget.value;
@@ -262,7 +293,7 @@
                       {/each}
                       {#if !isKnownPermission(row.permission)}<option value={row.permission} selected>{row.level}</option>{/if}
                     </select>
-                    <Button variant="outline" size="sm" disabled={busy} aria-label={`Remove ${row.name} from this collection`} onclick={() => remove(row.personId)}>Remove</Button>
+                    <Button variant="outline" size="sm" disabled={locked} aria-label={`Remove ${row.name} from this collection`} onclick={() => remove(row.personId)}>Remove</Button>
                   {:else}
                     <span class="text-foreground" data-testid="roster-level-text">{row.level}</span>
                   {/if}
@@ -281,7 +312,7 @@
                   class="border-input bg-background text-foreground h-9 w-full rounded-md border px-2 text-sm"
                   value={pickedPerson}
                   onchange={(event) => (pickedPerson = event.currentTarget.value)}
-                  disabled={busy || candidates.length === 0}
+                  disabled={locked || candidates.length === 0}
                   data-testid="roster-person"
                 >
                   <option value="">Choose a person</option>
@@ -300,7 +331,7 @@
                     const next = event.currentTarget.value;
                     if (isKnownPermission(next)) pickedLevel = next;
                   }}
-                  disabled={busy}
+                  disabled={locked}
                   data-testid="roster-new-level"
                 >
                   {#each levels as l (l.permission)}
@@ -308,14 +339,15 @@
                   {/each}
                 </select>
               </div>
-              <Button type="submit" size="sm" disabled={busy || !pickedPerson}>Add</Button>
+              <Button type="submit" size="sm" disabled={locked || !pickedPerson}>Add</Button>
             </form>
-            {#if directoryFailure}
-              <p class="text-destructive m-0 text-xs" role="alert" data-testid="roster-directory-failed">The list of people in the workspace could not be read: {directoryFailure}</p>
-            {:else if candidates.length === 0}
-              <p class="text-muted-foreground m-0 text-xs" data-testid="roster-nobody-left">Everyone in the workspace is on this list already.</p>
+            {#if !directoryFailure && candidates.length === 0}
+              <p class="text-muted-foreground m-0 text-xs" data-testid="roster-nobody-left">{restricted ? EVERYONE_LISTED : NOBODY_ELSE}</p>
             {/if}
             <p class="text-muted-foreground m-0 text-xs" data-testid="roster-people-elsewhere">{PEOPLE_ELSEWHERE}</p>
+          {/if}
+          {#if directoryFailure}
+            <p class="text-destructive m-0 text-xs" role="alert" data-testid="roster-directory-failed">The list of people in the workspace could not be read: {directoryFailure}</p>
           {/if}
         {/if}
       {/if}
@@ -327,7 +359,7 @@
 
     {#if phase === 'ready' && controls.openToEveryone}
       <Dialog.Footer class="sm:justify-between">
-        <Button variant="outline" disabled={busy} onclick={() => (confirmingOpen = true)} data-testid="open-to-everyone">Open to everyone</Button>
+        <Button variant="outline" disabled={locked} onclick={() => (confirmingOpen = true)} data-testid="open-to-everyone">Open to everyone</Button>
       </Dialog.Footer>
     {/if}
   </Dialog.Content>

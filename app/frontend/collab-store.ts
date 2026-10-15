@@ -6,12 +6,23 @@ import { SvelteMap } from 'svelte/reactivity';
 import { controlsOf, type CollectionAdminState } from './collection-admin';
 import { collectionAdminState } from './sync-api';
 
-export type StateEntry = { phase: 'loading' } | { phase: 'ready'; state: CollectionAdminState } | { phase: 'failed'; message: string };
+/** `at` is when the database last answered (or failed to), for the revalidation below. */
+export type StateEntry =
+  | { phase: 'loading' }
+  | { phase: 'ready'; state: CollectionAdminState; at: number }
+  | { phase: 'failed'; message: string; at: number };
+
+/** How long an answer is trusted before it is asked again, and how soon a failed question is retried. */
+export const READY_TTL_MS = 120_000;
+export const FAILED_TTL_MS = 30_000;
 
 const entries = new SvelteMap<string, StateEntry>();
 const open = new SvelteMap<'collection', string>();
 /** Bumped when the cache is dropped, so an answer to an older question is not stored. */
 let epoch = 0;
+/** The newest question per collection: when two overlap, only the later one's answer is stored. */
+const newest = new Map<string, number>();
+let questions = 0;
 
 export const entryOf = (collectionId: string): StateEntry | undefined => entries.get(collectionId);
 
@@ -27,12 +38,22 @@ export function lockMayShow(collectionId: string): boolean {
 
 async function ask(collectionId: string): Promise<CollectionAdminState | null> {
   const mine = epoch;
+  const question = ++questions;
+  newest.set(collectionId, question);
+  const current = () => mine === epoch && newest.get(collectionId) === question;
   try {
     const state = await collectionAdminState(collectionId);
-    if (mine === epoch) entries.set(collectionId, { phase: 'ready', state });
+    if (current()) entries.set(collectionId, { phase: 'ready', state, at: Date.now() });
     return state;
   } catch (error) {
-    if (mine === epoch) entries.set(collectionId, { phase: 'failed', message: typeof error === 'string' ? error : String(error) });
+    if (current()) {
+      const before = entries.get(collectionId);
+      // A refresh that fails keeps the last answer (a hiccup must not take the lock away); it is asked again later.
+      entries.set(
+        collectionId,
+        before?.phase === 'ready' ? { ...before, at: Date.now() } : { phase: 'failed', message: typeof error === 'string' ? error : String(error), at: Date.now() }
+      );
+    }
     return null;
   }
 }
@@ -52,7 +73,28 @@ export function refreshState(collectionId: string): Promise<CollectionAdminState
 /** Drops every answer (the workspace or the session changed); the rows that still show the lock ask again. */
 export function invalidateStates(): void {
   epoch++;
+  newest.clear();
   entries.clear();
+}
+
+let revalidating = false;
+
+/**
+ * Asks again every answer older than its time limit, one after the other: what a person may do on a collection changes
+ * through other people's edits, which no status event announces. A failed question is retried sooner. Run from the
+ * extension's lifecycle (a timer while the window is visible, and when it gets focus).
+ */
+export async function revalidateStale(now: number = Date.now()): Promise<void> {
+  if (revalidating) return;
+  revalidating = true;
+  try {
+    for (const [id, entry] of [...entries.entries()]) {
+      if (entry.phase === 'loading') continue;
+      if (now - entry.at >= (entry.phase === 'ready' ? READY_TTL_MS : FAILED_TTL_MS)) await ask(id);
+    }
+  } finally {
+    revalidating = false;
+  }
 }
 
 export const openRoster = (collectionId: string) => void open.set('collection', collectionId);

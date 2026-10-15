@@ -1271,6 +1271,8 @@ describe('collaboration: the lock, the roster and Open to everyone', () => {
     // Removing Olivia (Viewer) goes through.
     await btn(dialog, `Remove ${OWNER} from this collection`).click();
     await text(s.page.getByTestId('roster-notice'), `${OWNER} was removed from this collection.`);
+    // The Remove button that was used is gone: focus goes to what the change said.
+    await s.page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'roster-notice', null, { timeout: T });
     expect((await held(s.page, 'c-plans')).map((m) => m.person_id).sort()).toEqual(['p-admin', 'p-member']);
     // Removing the last admin is refused the same way.
     await btn(dialog, `Remove ${MEMBER} from this collection`).click();
@@ -1371,6 +1373,8 @@ describe('collaboration: the lock, the roster and Open to everyone', () => {
     expect(await s.page.evaluate(() => !!document.activeElement?.closest('[data-testid=roster-dialog]'))).toBe(true);
     await s.page.keyboard.press('Escape');
     await gone(s.page.getByTestId('roster-dialog'));
+    // Closing gives the focus back to the lock the dialog was opened from.
+    await s.page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'collection-lock', null, { timeout: T });
     await finish(s);
   });
 

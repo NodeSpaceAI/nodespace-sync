@@ -29,7 +29,7 @@
 {#if shown}
   <button
     type="button"
-    class="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex h-5 w-5 items-center justify-center rounded focus-visible:ring-2 focus-visible:outline-none"
+    class="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex h-6 w-6 items-center justify-center rounded focus-visible:ring-2 focus-visible:outline-none"
     aria-label={LOCK_LABEL}
     title={LOCK_LABEL}
     data-testid="collection-lock"

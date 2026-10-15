@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockTauriCore } from '@nodespace/extension-api/testing';
 import type { CollectionAdminState } from './collection-admin';
-import { closeRoster, ensureState, entryOf, invalidateStates, isolated, lockMayShow, openRoster, resetIsolationLog, rosterTarget } from './collab-store';
+import { closeRoster, ensureState, entryOf, FAILED_TTL_MS, invalidateStates, isolated, lockMayShow, openRoster, READY_TTL_MS, refreshState, resetIsolationLog, revalidateStale, rosterTarget } from './collab-store';
 import extensions from './index';
 
 const mockInvoke = vi.fn();
@@ -67,6 +67,52 @@ describe('the answers per collection', () => {
     release(adminState());
     await settle();
     expect(entryOf('c-4')).toBeUndefined();
+  });
+
+  it('keeps the last answer when a later question fails, so a hiccup does not take the lock away', async () => {
+    mockInvoke.mockImplementation(async () => adminState());
+    ensureState('c-6');
+    await settle();
+    mockInvoke.mockRejectedValue('The request timed out. Try again.');
+    expect(await refreshState('c-6')).toBeNull();
+    expect(entryOf('c-6')?.phase).toBe('ready');
+    expect(lockMayShow('c-6')).toBe(true);
+  });
+
+  it('stores the answer of the newest question when two overlap', async () => {
+    const answers: ((s: CollectionAdminState) => void)[] = [];
+    mockInvoke.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+    const first = refreshState('c-7');
+    const second = refreshState('c-7');
+    answers[1](adminState({ caller_is_admin: false, caller_may_restrict: false }));
+    await second;
+    answers[0](adminState());
+    await first;
+    expect(entryOf('c-7')).toMatchObject({ phase: 'ready', state: { caller_is_admin: false } });
+  });
+
+  it('asks again what is old, a failed question sooner than an answer, and nothing that is fresh', async () => {
+    mockInvoke.mockImplementation(async () => adminState());
+    ensureState('c-old');
+    await settle();
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation(async () => adminState({ caller_is_admin: false, caller_may_restrict: false }));
+    await revalidateStale(Date.now() + 1000);
+    expect(calls()).toHaveLength(0);
+    await revalidateStale(Date.now() + READY_TTL_MS + 1000);
+    expect(calls()).toHaveLength(1);
+    expect(lockMayShow('c-old')).toBe(false);
+    // A failed question is retried after the shorter limit.
+    invalidateStates();
+    mockInvoke.mockReset();
+    mockInvoke.mockRejectedValue('not connected');
+    ensureState('c-bad');
+    await settle();
+    expect(entryOf('c-bad')?.phase).toBe('failed');
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation(async () => adminState());
+    await revalidateStale(Date.now() + FAILED_TTL_MS + 1000);
+    expect(entryOf('c-bad')?.phase).toBe('ready');
   });
 
   it('holds which roster is open', () => {
@@ -142,6 +188,26 @@ describe("the extension's lifecycle drops the answers when the session changes",
     expect(entryOf('c-1')).toBeUndefined();
     stop();
     expect(stopListening).toHaveBeenCalled();
+  });
+
+  it('asks what is old again on a timer while the window is visible, and on focus, and stops when stopped', async () => {
+    vi.useFakeTimers();
+    try {
+      const stop = (await extensions[0].lifecycle!.start!()) as () => void;
+      mockInvoke.mockImplementation(async () => adminState());
+      ensureState('c-t');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls()).toHaveLength(1);
+      // Older than its limit: the timer asks again.
+      await vi.advanceTimersByTimeAsync(READY_TTL_MS + 60_000);
+      expect(calls().length).toBeGreaterThan(1);
+      const asked = calls().length;
+      stop();
+      await vi.advanceTimersByTimeAsync(READY_TTL_MS * 3);
+      expect(calls()).toHaveLength(asked);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('drops them when another database becomes the active one', async () => {
