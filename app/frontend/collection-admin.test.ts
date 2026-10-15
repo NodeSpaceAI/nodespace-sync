@@ -5,12 +5,16 @@ import {
   addablePeople,
   controlsOf,
   explainRefusal,
+  failureParts,
   isCollectionNodeType,
   LAST_ADMIN_GUIDANCE,
   LAST_ADMIN_MESSAGE,
   levelName,
   LEVELS,
+  lockLabel,
   offeredLevels,
+  OPEN_BUTTON_LABEL,
+  OPEN_CONFIRM_BUTTON_LABEL,
   openConfirmLines,
   rosterRows,
   type CollectionAdminState
@@ -148,12 +152,36 @@ describe('the words for a refusal', () => {
     expect(r.guidance).toContain('Open to everyone');
   });
 
-  it('maps the access_refused refusals to one plain sentence without the database ids', () => {
-    for (const text of ['not authorized to open collection c-9', 'permission denied for function set_member', 'The request was refused (PermissionDenied).']) {
-      const r = explainRefusal(text);
+  it('maps a refusal carrying the access_refused marker to one plain sentence, whatever the database wrote', () => {
+    for (const text of ['not authorized to open collection c-9', 'some wording no phrase list knows (c-9)', '']) {
+      const r = explainRefusal({ marker: 'access_refused', message: text });
       expect(r.message).toBe("You don't have permission to change who can use this collection.");
+      expect(r.guidance).toBe('Its access may have changed since you opened this window.');
       expect(r.message).not.toContain('c-9');
     }
+  });
+
+  it('takes only the access_refused marker for a refusal of standing, not any marker', () => {
+    expect(explainRefusal({ marker: 'something_else', message: 'wording' })).toEqual({ message: 'wording', guidance: null });
+  });
+
+  it('does not tell a refusal by its wording: the same words without the marker are shown as the database said them', () => {
+    for (const text of ['not authorized to open collection c-9', 'permission denied for function set_member', 'The request was refused (PermissionDenied).']) {
+      expect(explainRefusal(text)).toEqual({ message: text, guidance: null });
+    }
+  });
+
+  it('still tells the known refusals by their text when the marker is present too', () => {
+    expect(explainRefusal({ marker: 'access_refused', message: 'cannot remove the last admin of restricted collection c-1' }).message).toBe(LAST_ADMIN_MESSAGE);
+    expect(explainRefusal({ marker: 'access_refused', message: 'collection c-1 is private to its owner' }).message).toContain('private to its owner');
+  });
+
+  it('reads a plugin failure of any shape: a string, an Error, or the plugin\'s { message, marker } object', () => {
+    expect(failureParts('plain')).toEqual({ text: 'plain', marker: null });
+    expect(failureParts(new Error('boom'))).toEqual({ text: 'boom', marker: null });
+    expect(failureParts({ message: 'm', marker: 'access_refused' })).toEqual({ text: 'm', marker: 'access_refused' });
+    expect(failureParts({ message: 'm' })).toEqual({ text: 'm', marker: null });
+    expect(failureParts({ message: 7, marker: 3 })).toEqual({ text: '[object Object]', marker: null });
   });
 
   it('explains why a private or chat-holding collection cannot be opened', () => {
@@ -167,7 +195,24 @@ describe('the words for a refusal', () => {
   });
 });
 
+describe('the lock label', () => {
+  it('names the collection, so the locks of different rows are told apart', () => {
+    expect(lockLabel('Plans')).toBe('Who can use "Plans"');
+    expect(lockLabel('Notes')).not.toBe(lockLabel('Plans'));
+  });
+
+  it('falls back to a plain label while the name is not known', () => {
+    expect(lockLabel(null)).toBe('Who can use this collection');
+    expect(lockLabel('   ')).toBe('Who can use this collection');
+  });
+});
+
 describe('the confirmation copy for Open to everyone', () => {
+  it('labels the button that asks and the button that confirms differently, so a screen reader can tell them apart', () => {
+    expect(OPEN_BUTTON_LABEL).toBe('Open to everyone');
+    expect(OPEN_CONFIRM_BUTTON_LABEL).not.toBe(OPEN_BUTTON_LABEL);
+    expect(OPEN_CONFIRM_BUTTON_LABEL).toContain('open');
+  });
   const text = openConfirmLines('Plans').join(' ');
   it('says who can see it afterwards, that nothing is deleted, and that it cannot be undone automatically', () => {
     expect(text).toContain('everyone in the workspace can see and edit "Plans"');

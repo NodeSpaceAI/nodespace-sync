@@ -67,6 +67,15 @@ pub struct Removed {
     pub person_node_id: String,
 }
 
+/// Why a daemon call failed: the text shown, and whether it was a refusal of the caller's standing
+/// (the daemon answers those PERMISSION_DENIED, whichever SQLSTATE or `access_refused` hint the
+/// database sent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallFailure {
+    pub message: String,
+    pub standing_refused: bool,
+}
+
 /// Runs one daemon call on the shared channel, bounded in time; a refusal is the daemon's
 /// message only (no "failed:" prefix, no gRPC code), which is what the person is shown.
 pub(crate) async fn call<R, T, F, Fut>(app: &AppHandle<R>, what: &str, f: F) -> Result<T, String>
@@ -75,16 +84,37 @@ where
     F: FnOnce(CloudSyncServiceClient<tonic::transport::Channel>) -> Fut,
     Fut: Future<Output = Result<T, tonic::Status>>,
 {
+    call_checked(app, what, f).await.map_err(|e| e.message)
+}
+
+/// [`call`], keeping whether the failure was a refusal of the caller's standing.
+pub(crate) async fn call_checked<R, T, F, Fut>(
+    app: &AppHandle<R>,
+    what: &str,
+    f: F,
+) -> Result<T, CallFailure>
+where
+    R: Runtime,
+    F: FnOnce(CloudSyncServiceClient<tonic::transport::Channel>) -> Fut,
+    Fut: Future<Output = Result<T, tonic::Status>>,
+{
+    let plain = |message: String| CallFailure {
+        message,
+        standing_refused: false,
+    };
     let link = app
         .try_state::<DaemonLink>()
-        .ok_or_else(|| NO_LINK.to_string())?;
+        .ok_or_else(|| plain(NO_LINK.to_string()))?;
     let client = CloudSyncServiceClient::new(link.channel().await);
     match tokio::time::timeout(PEOPLE_TIMEOUT, f(client)).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(status)) => Err(refusal(&status)),
+        Ok(Err(status)) => Err(CallFailure {
+            message: refusal(&status),
+            standing_refused: status.code() == tonic::Code::PermissionDenied,
+        }),
         Err(_elapsed) => {
             tracing::warn!("nodespace-sync: {what} timed out");
-            Err("The request timed out. Try again.".to_string())
+            Err(plain("The request timed out. Try again.".to_string()))
         }
     }
 }

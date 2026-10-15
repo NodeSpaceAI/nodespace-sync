@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mockTauriCore } from '@nodespace/extension-api/testing';
 import type { CollectionAdminState } from './collection-admin';
-import { closeRoster, ensureState, entryOf, FAILED_TTL_MS, invalidateStates, isolated, lockMayShow, openRoster, READY_TTL_MS, refreshState, resetIsolationLog, revalidateStale, rosterTarget } from './collab-store';
+import { closeRoster, ensureState, MAX_PARALLEL_QUESTIONS, entryOf, FAILED_TTL_MS, invalidateStates, isolated, lockMayShow, openRoster, READY_TTL_MS, refreshState, resetIsolationLog, revalidateStale, rosterTarget } from './collab-store';
 import extensions from './index';
 
 const mockInvoke = vi.fn();
@@ -41,6 +41,138 @@ describe('the answers per collection', () => {
     expect(calls()).toHaveLength(1);
     expect(entryOf('c-1')?.phase).toBe('ready');
     expect(lockMayShow('c-1')).toBe(true);
+  });
+
+  it('keeps the text of a failed question when the plugin rejects with { message, marker }', async () => {
+    mockInvoke.mockRejectedValue({ message: 'the database said no', marker: 'access_refused' });
+    ensureState('c-obj');
+    await settle();
+    expect(entryOf('c-obj')).toMatchObject({ phase: 'failed', message: 'the database said no' });
+  });
+
+  describe('a burst of first questions', () => {
+    /** Questions that wait until the test lets them answer. */
+    function held() {
+      const waiting: { id: string; release: () => void }[] = [];
+      mockInvoke.mockImplementation(
+        (_c: string, args: { collectionId: string }) =>
+          new Promise((resolve) => waiting.push({ id: args.collectionId, release: () => resolve(adminState()) }))
+      );
+      return waiting;
+    }
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `b-${i}`);
+
+    it('sends only a few at once and the rest as the first ones are answered', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 3);
+      for (const id of all) ensureState(id);
+      await settle();
+      expect(calls()).toHaveLength(MAX_PARALLEL_QUESTIONS);
+      expect(all.slice(MAX_PARALLEL_QUESTIONS).map((id) => entryOf(id)?.phase)).toEqual(['loading', 'loading', 'loading']);
+      waiting[0].release();
+      await settle();
+      expect(calls()).toHaveLength(MAX_PARALLEL_QUESTIONS + 1);
+      for (const w of waiting) w.release();
+      await settle();
+      for (const w of waiting) w.release();
+      await settle();
+      expect(calls().map((c) => c[1].collectionId).sort()).toEqual([...all].sort());
+      expect(all.map((id) => entryOf(id)?.phase)).toEqual(all.map(() => 'ready'));
+    });
+
+    it('does not ask a waiting collection a second time when a refresh already answered it', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 1);
+      for (const id of all) ensureState(id);
+      await settle();
+      const last = all[all.length - 1];
+      void refreshState(last); // the roster opened on it: asked at once, not in turn
+      await settle();
+      expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(1);
+      // The first questions are answered and free their places while the refresh is still on its way.
+      for (let round = 0; round < 3; round++) {
+        for (const w of waiting.filter((w) => w.id !== last)) w.release();
+        await settle();
+      }
+      expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(1);
+      // And once the refresh is answered, the waiting turn is not taken either.
+      for (const w of waiting.filter((w) => w.id === last)) w.release();
+      await settle();
+      expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(1);
+      expect(entryOf(last)?.phase).toBe('ready');
+    });
+
+    it('keeps a waiting collection out of the queue while any of its overlapping refreshes is still on its way', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 1);
+      for (const id of all) ensureState(id);
+      await settle();
+      const last = all[all.length - 1];
+      void refreshState(last);
+      void refreshState(last); // a second one overlaps the first
+      await settle();
+      const mine = waiting.filter((w) => w.id === last);
+      expect(mine).toHaveLength(2);
+      mine[0].release(); // the older one is answered; the newer is still on its way
+      await settle();
+      for (const w of waiting.filter((w) => w.id !== last)) w.release();
+      await settle();
+      expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(2);
+      mine[1].release();
+      await settle();
+      expect(entryOf(last)?.phase).toBe('ready');
+    });
+
+    it('still asks a collection whose refresh was in flight when the answers were dropped', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 1);
+      for (const id of all) ensureState(id);
+      await settle();
+      const last = all[all.length - 1];
+      void refreshState(last);
+      await settle();
+      invalidateStates();
+      ensureState(last); // the row that is still mounted asks again
+      // The old first questions free their places while the old refresh is still on its way.
+      for (let round = 0; round < 3; round++) {
+        for (const w of waiting.filter((w) => w.id !== last)) w.release();
+        await settle();
+      }
+      for (const w of waiting) w.release();
+      await settle();
+      for (const w of waiting) w.release();
+      await settle();
+      expect(entryOf(last)?.phase).toBe('ready');
+    });
+
+    it('drops the questions still waiting when the answers are dropped', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 2);
+      for (const id of all) ensureState(id);
+      await settle();
+      invalidateStates();
+      for (let round = 0; round < 3; round++) {
+        for (const w of waiting) w.release();
+        await settle();
+      }
+      expect(calls()).toHaveLength(MAX_PARALLEL_QUESTIONS);
+      expect(entryOf(all[all.length - 1])).toBeUndefined();
+    });
+
+    it('asks a collection once, not twice, when it asks again after the answers were dropped while it was waiting', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 1);
+      for (const id of all) ensureState(id);
+      await settle();
+      const last = all[all.length - 1];
+      invalidateStates();
+      ensureState(last); // the row that is still mounted asks again
+      for (let round = 0; round < 4; round++) {
+        for (const w of waiting) w.release();
+        await settle();
+      }
+      expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(1);
+    });
   });
 
   it('stops offering the lock when the database says the caller may do nothing here', async () => {

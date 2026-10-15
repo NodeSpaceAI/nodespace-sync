@@ -2,9 +2,10 @@
 // as each kind of caller: what the lock shows follows the database's answer for that collection.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
+import { nodes } from '@nodespace/extension-api';
 import Lock from './collection-lock-action.svelte';
 import type { CollectionAdminState } from './collection-admin';
-import { closeRoster, invalidateStates, rosterTarget } from './collab-store';
+import { closeRoster, invalidateStates, MAX_PARALLEL_QUESTIONS, rosterTarget } from './collab-store';
 import extensions from './index';
 
 const mockInvoke = vi.fn();
@@ -37,6 +38,50 @@ describe('the lock on a collection row', () => {
     expect(mockInvoke).toHaveBeenCalledWith(`${P}collection_admin_state`, { collectionId: 'c-77' });
     expect(lock()).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Who can use this collection' })).toBeTruthy();
+  });
+
+  it("names the collection in the lock's label, so each row's lock is told apart", async () => {
+    const names: Record<string, string> = { 'c-a': 'Plans', 'c-b': 'Notes' };
+    const spy = vi.spyOn(nodes, 'getNode').mockImplementation(((id: string) => (names[id] ? { id, content: names[id] } : undefined)) as typeof nodes.getNode);
+    try {
+      answer({ caller_is_admin: true, caller_may_restrict: true });
+      await mountLock('c-a');
+      await mountLock('c-b');
+      const labels = screen.getAllByTestId('collection-lock').map((b) => b.getAttribute('aria-label'));
+      expect(labels).toEqual(['Who can use "Plans"', 'Who can use "Notes"']);
+      expect(screen.getAllByTestId('collection-lock').map((b) => b.getAttribute('title'))).toEqual(labels);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('falls back to a plain label for a collection whose name the host does not have', async () => {
+    answer({ caller_is_admin: true, caller_may_restrict: true });
+    await mountLock('c-unnamed');
+    expect(screen.getByTestId('collection-lock').getAttribute('aria-label')).toBe('Who can use this collection');
+  });
+
+  it('asks the database about only a few collections at a time when many rows mount at once, and then about all of them', async () => {
+    const rows = MAX_PARALLEL_QUESTIONS * 3;
+    let inFlight = 0;
+    let peak = 0;
+    const asked: string[] = [];
+    mockInvoke.mockImplementation(async (c: string, args: { collectionId: string }) => {
+      if (c !== `${P}collection_admin_state`) return undefined;
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      asked.push(args.collectionId);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight--;
+      return { ...base, caller_is_admin: true, caller_may_restrict: true };
+    });
+    for (let i = 0; i < rows; i++) render(Lock, { nodeId: `c-${i}`, nodeType: 'collection' });
+    await waitFor(() => expect(screen.getAllByTestId('collection-lock')).toHaveLength(rows), { timeout: 4000 });
+    expect(MAX_PARALLEL_QUESTIONS).toBeGreaterThan(1); // a few at once, not one at a time
+    expect(MAX_PARALLEL_QUESTIONS).toBeLessThanOrEqual(6);
+    expect(peak).toBe(MAX_PARALLEL_QUESTIONS);
+    expect(new Set(asked).size).toBe(rows);
+    expect(asked).toHaveLength(rows);
   });
 
   it('hides the lock from an Editor or a Viewer of a restricted collection', async () => {

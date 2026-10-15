@@ -105,6 +105,8 @@ const chatSyncReply = (): ChatSyncInfo => ({ ...chatSync, workspace_name: worksp
 
 /** The daemon's refusal, as the plugin hands it to the frontend: the message alone. */
 const refuse = (message: string) => Promise.reject(message);
+// A collection admin command refused for the caller's standing rejects as the plugin does: { message, marker }.
+const refuseStanding = (message: string) => Promise.reject({ message, marker: 'access_refused' });
 
 const viewerPerson = () => members.find((m) => m.status === 'active' && m.email === status.user_email)?.person_id ?? '';
 const collectionOf = (args: Args) => {
@@ -130,7 +132,7 @@ function collectionState(c: FakeCollection) {
     caller_is_backstop: backstop
   };
 }
-const NOT_AUTHORIZED = (id: string) => refuse(`not authorized to change members of collection ${id}`);
+const NOT_AUTHORIZED = (id: string) => refuseStanding(`not authorized to change members of collection ${id}`);
 /** The cloud's gate for set_member / remove_member: the admin of a restricted collection (or the backstop), a stakeholder on an open one. */
 function mayChangeMembers(c: FakeCollection) {
   const s = collectionState(c);
@@ -252,7 +254,7 @@ const handlers: Record<string, Handler> = {
     const c = collectionOf(args);
     if (!c) return refuse('no such collection');
     const s = collectionState(c);
-    if (!(s.is_restricted ? s.caller_is_admin || s.caller_is_backstop : s.caller_may_restrict)) return refuse(`not authorized to open collection ${c.id}`);
+    if (!(s.is_restricted ? s.caller_is_admin || s.caller_is_backstop : s.caller_may_restrict)) return refuseStanding(`not authorized to open collection ${c.id}`);
     if (c.isPrivate) return refuse(`collection ${c.id} is private to its owner and cannot be opened to everyone`);
     c.members = [];
   },

@@ -1229,6 +1229,8 @@ describe('collaboration: the lock, the roster and Open to everyone', () => {
     const s = await session(MEMBER, 'member');
     await visible(lockOf(s.page, 'c-plans'));
     expect(await locks(s.page).count()).toBe(1);
+    // The label names the collection, so the locks of different rows are told apart.
+    expect(await lockOf(s.page, 'c-plans').getAttribute('aria-label')).toBe('Who can use "Plans"');
     expect(await lockOf(s.page, 'c-notes').count()).toBe(0);
     expect(await lockOf(s.page, 'c-diary').count()).toBe(0);
     expect(await lockOf(s.page, 'c-open').count()).toBe(0);
@@ -1296,6 +1298,8 @@ describe('collaboration: the lock, the roster and Open to everyone', () => {
     await btn(s.page, 'Open to everyone').click();
     const confirm = s.page.getByTestId('open-confirm');
     await visible(confirm);
+    // The button that confirms is not labelled like the one that asked.
+    expect((await s.page.getByTestId('open-confirm-yes').innerText()).trim()).toBe('Yes, open to everyone');
     await text(s.page.getByTestId('open-confirm-text'), 'everyone in the workspace can see and edit "Plans"');
     await text(s.page.getByTestId('open-confirm-text'), 'Nothing in it is deleted');
     await text(s.page.getByTestId('open-confirm-text'), "can't be undone automatically");

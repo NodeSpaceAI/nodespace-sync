@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, mockTauriCore, render, screen, waitFor } from '@nodespace/extension-api/testing';
 import Dialog from './collection-roster-dialog.svelte';
-import type { CollectionAdminState, CollectionMember } from './collection-admin';
+import { OPEN_BUTTON_LABEL, OPEN_CONFIRM_BUTTON_LABEL, type CollectionAdminState, type CollectionMember } from './collection-admin';
 import { closeRoster, invalidateStates, openRoster, rosterTarget } from './collab-store';
 
 const mockInvoke = vi.fn();
@@ -19,7 +19,7 @@ const DIRECTORY = [
 ];
 const admin: CollectionAdminState = { caller_is_admin: true, has_active_admin: true, is_restricted: true, is_private: false, caller_may_restrict: true, caller_is_backstop: false };
 
-type World = { state: CollectionAdminState; members: CollectionMember[]; refuse: Record<string, string>; directoryFails?: boolean };
+type World = { state: CollectionAdminState; members: CollectionMember[]; refuse: Record<string, unknown>; directoryFails?: boolean };
 let world: World;
 
 function plugin(over: Partial<World> = {}) {
@@ -148,7 +148,7 @@ describe('the roster dialog', () => {
   });
 
   it('maps an access_refused refusal to a plain sentence and reads the state again', async () => {
-    plugin({ refuse: { set_member: 'not authorized to change members of collection c-1' } });
+    plugin({ refuse: { set_member: { marker: 'access_refused', message: 'not authorized to change members of collection c-1' } } });
     await open();
     const asked = calls('collection_admin_state').length;
     await fireEvent.change(levelSelect('bob@example.com'), { target: { value: 'readOnly' } });
@@ -156,8 +156,30 @@ describe('the roster dialog', () => {
     await waitFor(() => expect(calls('collection_admin_state').length).toBeGreaterThan(asked));
   });
 
+  it('tells a refusal by the access_refused marker the plugin sends, not by what the database wrote', async () => {
+    plugin({ refuse: { set_member: { marker: 'access_refused', message: 'wording that no phrase list knows' } } });
+    await open();
+    await fireEvent.change(levelSelect('bob@example.com'), { target: { value: 'readOnly' } });
+    expect((await screen.findByTestId('roster-error-message')).textContent).toBe("You don't have permission to change who can use this collection.");
+    expect(screen.getByTestId('roster-error-guidance').textContent).toContain('access may have changed');
+  });
+
+  it('shows a refusal without the marker as the database wrote it, even when it sounds like a permission refusal', async () => {
+    plugin({ refuse: { set_member: 'not authorized to change members of collection c-1' } });
+    await open();
+    await fireEvent.change(levelSelect('bob@example.com'), { target: { value: 'readOnly' } });
+    expect((await screen.findByTestId('roster-error-message')).textContent).toBe('not authorized to change members of collection c-1');
+  });
+
+  it('shows the plugin\'s { message } failure of a read as its message, not as an object', async () => {
+    plugin({ refuse: { list_members: { marker: 'access_refused', message: 'x' } } });
+    render(Dialog);
+    openRoster('c-1');
+    expect((await screen.findByTestId('roster-failed')).textContent).toBe("You don't have permission to change who can use this collection.");
+  });
+
   it('removes the controls when the refusal came because the caller lost the right meanwhile', async () => {
-    plugin({ refuse: { remove_member: 'not authorized to change members of collection c-1' } });
+    plugin({ refuse: { remove_member: { marker: 'access_refused', message: 'not authorized to change members of collection c-1' } } });
     await open();
     world.state = { ...world.state, caller_is_admin: false, caller_may_restrict: false };
     await fireEvent.click(screen.getByRole('button', { name: 'Remove bob@example.com from this collection' }));
@@ -245,6 +267,17 @@ describe('the roster dialog', () => {
       await fireEvent.click(screen.getByTestId('open-cancel'));
       await waitFor(() => expect(screen.queryByTestId('open-confirm-text')).toBeNull());
       expect(writes()).toEqual([]);
+    });
+
+    it('labels the confirming button differently from the button that opened the confirmation', async () => {
+      plugin();
+      await open();
+      const opener = screen.getByTestId('open-to-everyone');
+      expect(opener.textContent?.trim()).toBe(OPEN_BUTTON_LABEL);
+      await fireEvent.click(opener);
+      const confirm = await screen.findByTestId('open-confirm-yes');
+      expect(confirm.textContent?.trim()).toBe(OPEN_CONFIRM_BUTTON_LABEL);
+      expect(confirm.textContent?.trim()).not.toBe(opener.textContent?.trim());
     });
 
     it('puts the keyboard focus on Cancel, not on the destructive button', async () => {

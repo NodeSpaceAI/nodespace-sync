@@ -16,7 +16,9 @@
 //! `chat_sync.rs`) and `subscribe_conflicts` (forwards the daemon's conflict notifications as
 //! `sync:conflict` events) and `list_saved_copies` (the texts the local conflict journal holds; see
 //! `saved_copies.rs`) and the collection admin commands (`list_members`, `set_member`,
-//! `remove_member`, `open_collection_to_everyone`, `collection_admin_state`; see `collections.rs`).
+//! `remove_member`, `open_collection_to_everyone`, `collection_admin_state`; see `collections.rs`). A
+//! failed collection admin command rejects with `{ message, marker? }` (the other commands with a plain
+//! string); `marker` is `access_refused` for a refusal of the caller's standing.
 //!
 //! Wiring, from the app crate: [`init`] is the plugin; [`connect`] runs once the daemon-ready
 //! task fires and hands the plugin a source of the shared channel; [`channel_rebuilt`] runs

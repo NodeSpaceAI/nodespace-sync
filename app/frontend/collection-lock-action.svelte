@@ -10,7 +10,8 @@
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { controlsOf, LOCK_LABEL } from './collection-admin';
+  import { nodes } from '@nodespace/extension-api';
+  import { controlsOf, lockLabel } from './collection-admin';
   import { ensureState, entryOf, openRoster } from './collab-store';
 
   let { nodeId }: { nodeId: string; nodeType: string } = $props();
@@ -23,6 +24,8 @@
     const id = nodeId;
     if (entryOf(id) === undefined) untrack(() => ensureState(id));
   });
+  /** The collection's name from the host's node store, for the label (the host's node store is reactive per node, so the label follows the name when it loads or changes). */
+  const label = $derived(lockLabel(nodes.getNode(nodeId)?.content ?? null));
   const shown = $derived(entry?.phase === 'ready' && controlsOf(entry.state).lock);
 </script>
 
@@ -30,8 +33,8 @@
   <button
     type="button"
     class="text-muted-foreground hover:text-foreground focus-visible:ring-ring inline-flex h-6 w-6 items-center justify-center rounded focus-visible:ring-2 focus-visible:outline-none"
-    aria-label={LOCK_LABEL}
-    title={LOCK_LABEL}
+    aria-label={label}
+    title={label}
     data-testid="collection-lock"
     data-collection-id={nodeId}
     onclick={(event) => {

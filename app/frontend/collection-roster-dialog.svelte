@@ -29,6 +29,8 @@
     OPEN_CONFIRM_TITLE,
     OPEN_EXPLANATION,
     offeredLevels,
+    OPEN_BUTTON_LABEL,
+    OPEN_CONFIRM_BUTTON_LABEL,
     openConfirmLines,
     PEOPLE_ELSEWHERE,
     PRIVATE_NOTE,
@@ -98,7 +100,7 @@
       refreshState(id),
       listMembers(id).then(
         (value) => ({ ok: true as const, value }),
-        (error: unknown) => ({ ok: false as const, message: failureText(error) })
+        (error: unknown) => ({ ok: false as const, error })
       ),
       listTenantMembers().then(
         (value) => ({ ok: true as const, value }),
@@ -114,7 +116,7 @@
     }
     adminState = state;
     if (!members.ok || !Array.isArray(members.value?.members)) {
-      failure = members.ok ? 'Unexpected reply.' : explainRefusal(members.message).message;
+      failure = members.ok ? 'Unexpected reply.' : explainRefusal(members.error).message;
       phase = 'failed';
       return;
     }
@@ -162,7 +164,7 @@
       await call();
       notice = done;
     } catch (error) {
-      refusal = explainRefusal(failureText(error));
+      refusal = explainRefusal(error);
     } finally {
       if (target === id) busy = false;
     }
@@ -359,7 +361,7 @@
 
     {#if phase === 'ready' && controls.openToEveryone}
       <Dialog.Footer class="sm:justify-between">
-        <Button variant="outline" disabled={locked} onclick={() => (confirmingOpen = true)} data-testid="open-to-everyone">Open to everyone</Button>
+        <Button variant="outline" disabled={locked} onclick={() => (confirmingOpen = true)} data-testid="open-to-everyone">{OPEN_BUTTON_LABEL}</Button>
       </Dialog.Footer>
     {/if}
   </Dialog.Content>
@@ -378,7 +380,7 @@
     </ul>
     <Dialog.Footer>
       <Button variant="outline" onclick={() => (confirmingOpen = false)} data-testid="open-cancel">Cancel</Button>
-      <Button variant="destructive" onclick={openToEveryone} data-testid="open-confirm-yes">Open to everyone</Button>
+      <Button variant="destructive" onclick={openToEveryone} data-testid="open-confirm-yes">{OPEN_CONFIRM_BUTTON_LABEL}</Button>
     </Dialog.Footer>
   </Dialog.Content>
 </Dialog.Root>
