@@ -2189,8 +2189,8 @@ impl PushSweepContext {
         // A node this device synced before and that reads ahead of its mark again (a
         // restart, most often) has almost always not changed: ask the cloud before
         // writing. The insert below is a write attempt even when it fails, and for a
-        // root its "already there" answer is followed by a membership write that bumps
-        // the cloud row's sequence number for every peer. Only a row the cloud holds
+        // root its "already there" answer is followed by a membership request (create-only,
+        // so an edge the cloud holds is left alone) that is still a request per node. Only a row the cloud holds
         // with exactly this device's content is settled here; anything else, and any
         // probe that fails, goes through the insert-and-reconcile path unchanged. First
         // contact (no mark) is not probed ahead: a first sync into an empty workspace
@@ -5102,7 +5102,7 @@ mod tests {
                 && (p.contains("insert_node") || p == "/rest/v1/nodes")
                 && body.contains(&id)),
             "a synced row the cloud already holds is not even re-inserted (the failed insert is \
-             followed by a membership write that bumps the row for every peer): {requests:?}"
+             followed by a membership request per node): {requests:?}"
         );
         assert!(
             requests.iter().any(|(m, p, _)| m == "GET"

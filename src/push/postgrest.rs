@@ -1130,8 +1130,8 @@ impl PostgrestWriter {
     }
 
     /// Idempotently ensure a `member_of(collection → node)` edge exists. Uses a
-    /// deterministic edge id so a re-run collides on the PK (a benign 23505 the
-    /// edge classifier treats as success). Needed when a node already exists in
+    /// deterministic edge id, so a re-run lands on the same row and, being create-only,
+    /// leaves it alone (a stray 23505 is still success to the edge classifier). Needed when a node already exists in
     /// cloud without its membership edge — otherwise its children's has_child
     /// edges RLS-reject.
     ///
