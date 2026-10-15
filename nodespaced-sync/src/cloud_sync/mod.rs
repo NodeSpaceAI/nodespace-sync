@@ -1891,12 +1891,13 @@ mod tests {
         let db_file = db_dir.path().join("db.sqlite");
         std::fs::write(&db_file, b"the database").unwrap();
 
+        let membership = nodespace_sync::push::postgrest::member_of_edge_id("coll-a", "note-1");
         let state = load_sync_state_for_db(&state_root, "alice", "db-1", &db_file)
             .await
             .unwrap();
         {
             let mut st = state.lock().await;
-            st.record_edge_endpoints("edge-1", "coll-a", "note-1");
+            st.record_edge_endpoints(&membership, "coll-a", "note-1");
             st.save().unwrap();
         }
         drop(state);
@@ -1905,7 +1906,7 @@ mod tests {
         let state = load_sync_state_for_db(&state_root, "alice", "db-1", &db_file)
             .await
             .unwrap();
-        assert!(state.lock().await.edge_endpoints("edge-1").is_some());
+        assert!(state.lock().await.edge_endpoints(&membership).is_some());
         drop(state);
 
         // A restore: a different file at the same path.
@@ -1917,7 +1918,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            state.lock().await.edge_endpoints("edge-1").is_none(),
+            state.lock().await.edge_endpoints(&membership).is_none(),
             "the base of the old file must not be judged against the restored one"
         );
     }

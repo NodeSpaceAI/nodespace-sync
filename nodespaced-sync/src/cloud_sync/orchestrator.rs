@@ -175,10 +175,10 @@ pub fn spawn_orchestrator(
 /// changed file shows), and the state forgets what it recorded about the old one, so no
 /// membership the database lost reads as removed here and deletes the cloud's edge.
 ///
-/// The stamp is written to the database first and recorded in the state after, so a
-/// failure in between (or a database that cannot be written) leaves the old stamps in
-/// place: at worst the next session forgets history it could have kept, which only costs a
-/// fresh pull. Best-effort: a failure is logged and sync goes on.
+/// The new stamp is recorded in the state (saved) before it is written to the database,
+/// and committed after, so a crash in between leaves a database that carries either
+/// stamp recognised. A database that cannot be written leaves the old stamps in place.
+/// Best-effort: a failure is logged and sync goes on.
 async fn tie_state_to_database(
     node_service: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
@@ -191,20 +191,29 @@ async fn tie_state_to_database(
         }
     };
     let fresh = uuid::Uuid::new_v4().to_string();
+    {
+        let mut st = sync_state.lock().await;
+        if st.begin_db_stamp(in_database.as_deref(), &fresh) {
+            warn!(
+                "sync state: the database is not the one this state recorded (restored from a backup, \
+                 rebuilt or overwritten) — cursors, the membership base and the owed removals and deletes \
+                 forgotten, so the reconnect sweep re-pulls from the start and reads no lost membership \
+                 as a removal"
+            );
+        }
+        if let Err(e) = st.save() {
+            warn!(error = %e, "sync state: could not save the database stamp check — not renewed this session");
+            return;
+        }
+    }
     if let Err(e) = crate::sync_settings::set_db_stamp(node_service, &fresh).await {
-        warn!(error = %e, "sync state: could not write the database stamp — not checked this session");
+        warn!(error = %e, "sync state: could not write the database stamp — the old one stands");
         return;
     }
     let mut st = sync_state.lock().await;
-    if st.adopt_db_stamp(in_database.as_deref(), &fresh) {
-        warn!(
-            "sync state: the database is not the one this state recorded (restored from a backup, \
-             rebuilt or overwritten) — cursors and the membership base forgotten, so the reconnect \
-             sweep re-pulls from the start and reads no lost membership as a removal"
-        );
-    }
+    st.commit_db_stamp();
     if let Err(e) = st.save() {
-        warn!(error = %e, "sync state: could not save after the database stamp check");
+        warn!(error = %e, "sync state: could not save the renewed database stamp");
     }
 }
 
