@@ -249,7 +249,9 @@ const moveTo = async (d: Daemon, id: string, parent: string) =>
   d.client.call("node", "MoveNode", { nodeId: id, version: (await d.client.call("node", "GetNode", { nodeId: id })).nodeData.version, newParentId: parent });
 // One round of the reparent-vs-edit check, for one order of reconnecting: both devices at once, O (the mover) first, or M (the
 // editor) first. n1 is edited earlier than it is moved, n2 moved earlier than it is edited.
-async function reparentVsEdit(round: string, reconnect: "both" | "o first" | "m first", edits = 1) {
+async function reparentVsEdit(round: string, reconnect: "both" | "o first" | "m first", edits = 1, gap = 1500, swap = false, wait = 0) {
+  // swap: O edits and M moves (the roles of the stability pass); wait: ms between the first reconnect landing in the cloud and the second device coming back.
+  const [ed, mv, edName, mvName] = swap ? [dO, dM, "o", "m"] as const : [dM, dO, "m", "o"] as const;
   const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
   const A = `${round} parent A`, B = `${round} parent B`;
   const pA = await mk(A), pB = await mk(B);
@@ -262,10 +264,10 @@ async function reparentVsEdit(round: string, reconnect: "both" | "o first" | "m 
   const text1 = `${round} n1 edited by M (earlier)`, text2 = `${round} n2 edited by M (later)`;
   await partition("o", true); await partition("m", true); await sleep(1500);
   // The editor's text moves the cloud's row up by `edits` versions, past the single bump a move leaves on the mover's row.
-  const edit = async (id: string, text: string) => { for (let i = 1; i < edits; i++) { await dM.client.call("node", "UpdateNode", { nodeId: id, content: `${text} (draft ${i})` }); await sleep(400); } await dM.client.call("node", "UpdateNode", { nodeId: id, content: text }); };
-  await edit(n1, text1); await sleep(1500);
-  await moveTo(dO, n1, pB);                                         // n1: edit earlier, move later
-  await moveTo(dO, n2, pB); await sleep(1500);                      // n2: move earlier, edit later
+  const edit = async (id: string, text: string) => { for (let i = 1; i < edits; i++) { await ed.client.call("node", "UpdateNode", { nodeId: id, content: `${text} (draft ${i})` }); await sleep(400); } await ed.client.call("node", "UpdateNode", { nodeId: id, content: text }); };
+  await edit(n1, text1); await sleep(gap);
+  await moveTo(mv, n1, pB);                                         // n1: edit earlier, move later
+  await moveTo(mv, n2, pB); await sleep(1500);                      // n2: move earlier, edit later
   await edit(n2, text2);
   const back = async (d: "o" | "m") => {
     await partition(d, false); await sleep(1500);
@@ -273,13 +275,13 @@ async function reparentVsEdit(round: string, reconnect: "both" | "o first" | "m 
   };
   if (reconnect === "both") { await partition("o", false); await partition("m", false); await sleep(1500); for (const d of [dO, dM]) await d.client.call("node", "CreateNode", { nodeType: "text", content: `${round} kick ${d.name}` }); }
   else if (reconnect === "o first") {
-    await back("o");
-    await until("O's moves in the cloud", async () => (await cloudParent(n1)) === B && (await cloudParent(n2)) === B, 90000, 1000);
-    await back("m");
+    await back(mvName);
+    await until("the mover's moves in the cloud", async () => (await cloudParent(n1)) === B && (await cloudParent(n2)) === B, 90000, 1000);
+    await sleep(wait); await back(edName);
   } else {
-    await back("m");
-    await until("M's edits in the cloud", async () => (await cloudNode(n1))?.content === text1 && (await cloudNode(n2))?.content === text2, 90000, 1000);
-    await back("o");
+    await back(edName);
+    await until("the editor's edits in the cloud", async () => (await cloudNode(n1))?.content === text1 && (await cloudNode(n2))?.content === text2, 90000, 1000);
+    await sleep(wait); await back(mvName);
   }
   const want = [[n1, text1], [n2, text2]] as const;
   const state = async () => {
@@ -307,6 +309,15 @@ await step("10k", "a move made on one device while both are offline survives a t
   const out: string[] = [];
   for (const [round, reconnect, edits] of [["r1", "both", 1], ["r2", "o first", 1], ["r3", "m first", 1], ["r4", "both", 4], ["r5", "m first", 4]] as const) out.push(await reparentVsEdit(round, reconnect, edits));
   return out.join(" || ");
+});
+
+// #769: the mover (O) reconnects first, the edit was made 3 s before the move. The pull of the moved row used to replace M's edited
+// text with the synced one (the cloud row's time is the later), losing the edit in about half of the runs; looped to catch that.
+await step("10k2", "the edit is not lost to the move when the mover reconnects first and the edit was made 3 s before the move (looped E2E_LOOP_769 times, default 3): the edited text and the new parent survive on the cloud and on both devices, nothing is journaled", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const loops = Number(process.env.E2E_LOOP_769 ?? 3), out: string[] = [];
+  for (let i = 1; i <= loops; i++) out.push(await reparentVsEdit(`s${i}`, "o first", 1, 3000, i % 2 === 0, 25000));
+  return `${loops} rounds: ${out[out.length - 1]}`;
 });
 
 // Two moves of one note while both devices are cut off: M moves it to C (earlier), O to B (later). The edge a device pushes says

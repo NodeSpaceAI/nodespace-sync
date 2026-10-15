@@ -133,6 +133,21 @@ impl SyncedBase {
     }
 }
 
+impl SyncedBase {
+    /// Is the incoming cloud row still the content last synced (a move or a version
+    /// bump moved its version and time, not its text or properties) while the local
+    /// row carries an edit of the person's? Then the cloud row has no content to
+    /// give and applying it would only replace the edit with the old text: the
+    /// local row keeps its content, and the push sweep's three-way merge sends it.
+    fn local_edit_survives(
+        &self,
+        local: &nodespace_core::Node,
+        incoming: &nodespace_core::Node,
+    ) -> bool {
+        self.is_held_by(incoming) && !self.is_held_by(local)
+    }
+}
+
 fn synced_base_of_state(state: &SyncStateManager, id: &str) -> Option<SyncedBase> {
     let entry = state.get_node_state(id)?;
     Some(SyncedBase {
@@ -2324,7 +2339,12 @@ async fn apply_node_upsert_inner(
                 && existing.content == core.content
                 && local_row_unchanged_since_cloud(&existing);
             match gate {
-                UpsertGate::Apply => {}
+                UpsertGate::Apply => {
+                    if !force && base.is_some_and(|b| b.local_edit_survives(&existing, core)) {
+                        debug!(node_id = %id, local_v = existing.version, cloud_v = cloud_version, "apply: skip (the cloud row holds only the content last synced; the local row's edit stays and is pushed by the sweep)");
+                        return Ok(UpsertApplied::LocalRetained);
+                    }
+                }
                 UpsertGate::LocalRetained if lifecycle_only => {
                     debug!(node_id = %id, version = cloud_version, from = %existing.lifecycle_status, to = %core.lifecycle_status, "apply: the cloud changed only the lifecycle state at the same version — applying it");
                 }
@@ -2911,7 +2931,17 @@ pub async fn apply_node_upserts_batched(
                     )
                 };
                 match gate {
-                    UpsertGate::Apply => {}
+                    UpsertGate::Apply => {
+                        // The cloud row is only the synced content with a newer
+                        // version or time (a move): the edit made here stays.
+                        if bases
+                            .get(&id)
+                            .is_some_and(|b| b.local_edit_survives(ex, &core))
+                        {
+                            gate_declined.insert(id);
+                            continue;
+                        }
+                    }
                     // Our own echo — nothing to write, but the row still counts as
                     // caught-up (its seq is covered by page_max) AND genuinely holds
                     // this cloud version, so the caller may mark it synced.
@@ -4939,6 +4969,24 @@ mod tests {
         }
     }
 
+    /// [`upsert`] with the type-namespaced properties a stored text node carries, so
+    /// the row's fingerprint can equal the one recorded when it was last synced.
+    fn upsert_active(
+        id: &str,
+        version: i64,
+        content: &str,
+        modified_at: &str,
+        sync_seq: i64,
+    ) -> RemoteApply {
+        let RemoteApply::NodeUpsert { mut node } =
+            upsert(id, version, content, modified_at, sync_seq)
+        else {
+            unreachable!()
+        };
+        node.properties = serde_json::json!({ "text": {} });
+        RemoteApply::NodeUpsert { node }
+    }
+
     fn upsert_archived(
         id: &str,
         version: i64,
@@ -5276,6 +5324,140 @@ mod tests {
             ns.get_node(MOVED).await.unwrap().unwrap().content,
             "my edit"
         );
+    }
+
+    /// #769: the person edited the text here (offline), another device only moved the
+    /// note, so the cloud row still holds the synced text with a later time. The edit
+    /// must stay (and nothing is journaled): the cloud row has no content to give.
+    /// Covers the version tie (newer cloud time) and a cloud row a version ahead.
+    #[tokio::test]
+    async fn a_cloud_row_with_only_the_synced_text_does_not_replace_an_edit_made_here() {
+        for cloud_ahead in [0, 1] {
+            let (ns, dir) = test_ns().await;
+            let synced = moved_local_row(&ns, true).await;
+            let edited = ns.get_node(MOVED).await.unwrap().unwrap();
+            let journal = fresh_journal(&dir);
+            // The mover's row: the synced text, a later time.
+            let core = nodespace_core::Node {
+                content: "base text".into(),
+                version: edited.version + cloud_ahead,
+                modified_at: ts("2099-01-01T00:00:00Z"),
+                ..edited.clone()
+            };
+
+            let applied = with_task_journal(journal.clone(), async {
+                apply_node_upsert(&ns, MOVED, &core, core.version, Some(&base_of(&synced, 1)))
+                    .await
+                    .unwrap()
+            })
+            .await;
+
+            assert_eq!(applied, UpsertApplied::LocalRetained, "ahead {cloud_ahead}");
+            assert_eq!(
+                ns.get_node(MOVED).await.unwrap().unwrap().content,
+                "my edit",
+                "ahead {cloud_ahead}"
+            );
+            assert!(journal.read_all().is_empty(), "ahead {cloud_ahead}");
+        }
+    }
+
+    /// The same for the batched page apply: the edit stays and the row is reported as
+    /// declined, so the caller records no sync mark for it.
+    #[tokio::test]
+    async fn the_batched_apply_keeps_an_edit_over_a_cloud_row_with_only_the_synced_text() {
+        let (mut apply, dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let synced = moved_local_row(&apply.ns, true).await;
+        let edited = apply.ns.get_node(MOVED).await.unwrap().unwrap();
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MOVED, 1);
+            st.record_synced_content(MOVED, synced, 1);
+        }
+        let journal = fresh_journal(&dir);
+        let page = vec![upsert_active(
+            MOVED,
+            edited.version,
+            "base text",
+            "2099-01-01T00:00:00Z",
+            9,
+        )];
+        let pe = Arc::new(Mutex::new(Vec::new()));
+
+        let out = with_task_journal(journal.clone(), async {
+            apply_node_upserts_batched(&apply.ns, &pe, &apply.order_cache, &page).await
+        })
+        .await;
+
+        assert!(!out.halted);
+        assert!(out.gate_declined.contains(MOVED), "{:?}", out.gate_declined);
+        assert_eq!(
+            apply.ns.get_node(MOVED).await.unwrap().unwrap().content,
+            "my edit"
+        );
+        assert!(journal.read_all().is_empty());
+    }
+
+    /// The live per-row pull path reads the base from the sync state: the edit stays.
+    #[tokio::test]
+    async fn the_live_pull_keeps_an_edit_over_a_cloud_row_with_only_the_synced_text() {
+        let (mut apply, dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let synced = moved_local_row(&apply.ns, true).await;
+        let edited = apply.ns.get_node(MOVED).await.unwrap().unwrap();
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(MOVED, 1);
+            st.record_synced_content(MOVED, synced, 1);
+        }
+        let journal = fresh_journal(&dir);
+        let landed = with_task_journal(journal.clone(), async {
+            apply
+                .apply(upsert_active(
+                    MOVED,
+                    edited.version,
+                    "base text",
+                    "2099-01-01T00:00:00Z",
+                    9,
+                ))
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert_eq!(landed, None, "nothing was written");
+        assert_eq!(
+            apply.ns.get_node(MOVED).await.unwrap().unwrap().content,
+            "my edit"
+        );
+        assert!(journal.read_all().is_empty());
+    }
+
+    /// Both sides changed the text: the edit-vs-edit rule is untouched (the cloud's
+    /// newer text wins on the tie and the local text is journaled).
+    #[tokio::test]
+    async fn a_cloud_row_with_new_text_still_replaces_an_edit_and_journals_it() {
+        let (ns, dir) = test_ns().await;
+        let synced = moved_local_row(&ns, true).await;
+        let edited = ns.get_node(MOVED).await.unwrap().unwrap();
+        let journal = fresh_journal(&dir);
+        let core = nodespace_core::Node {
+            content: "cloud text".into(),
+            version: edited.version,
+            modified_at: ts("2099-01-01T00:00:00Z"),
+            ..edited.clone()
+        };
+
+        let applied = with_task_journal(journal.clone(), async {
+            apply_node_upsert(&ns, MOVED, &core, core.version, Some(&base_of(&synced, 1)))
+                .await
+                .unwrap()
+        })
+        .await;
+
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        assert_eq!(journal.read_all().len(), 1);
     }
 
     /// A re-delivery of a cloud row this device already holds (or an older one) is not
