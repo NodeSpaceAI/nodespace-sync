@@ -1083,7 +1083,8 @@ pub async fn load_sync_state_for_db(
         if st.reset_cursors_if_db_changed(&db_epoch) {
             warn!(
                 "sync state: local DB changed identity (reset without clearing state) — \
-                 cursors reset so the reconnect sweep re-pulls from the start"
+                 cursors and the membership base reset so the reconnect sweep re-pulls from \
+                 the start and reads no lost membership as a removal"
             );
         }
         st.save()
@@ -1877,6 +1878,48 @@ mod tests {
         assert!(
             !std::path::Path::new("/nonexistent-home-for-sync461-regression").exists(),
             "must never have attempted to create anything under the bogus $HOME"
+        );
+    }
+
+    /// A database restored from a backup (or rebuilt) as a new file under the same sync
+    /// state: the membership base the state kept is for the old one and must go.
+    #[tokio::test]
+    async fn a_database_file_replaced_under_the_same_state_loses_the_membership_base() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let state_root = root_dir.path().join("state-root");
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_file = db_dir.path().join("db.sqlite");
+        std::fs::write(&db_file, b"the database").unwrap();
+
+        let membership = nodespace_sync::push::postgrest::member_of_edge_id("coll-a", "note-1");
+        let state = load_sync_state_for_db(&state_root, "alice", "db-1", &db_file)
+            .await
+            .unwrap();
+        {
+            let mut st = state.lock().await;
+            st.record_edge_endpoints(&membership, "coll-a", "note-1");
+            st.save().unwrap();
+        }
+        drop(state);
+
+        // The same file again (a restart): the base is kept.
+        let state = load_sync_state_for_db(&state_root, "alice", "db-1", &db_file)
+            .await
+            .unwrap();
+        assert!(state.lock().await.edge_endpoints(&membership).is_some());
+        drop(state);
+
+        // A restore: a different file at the same path.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let restored = db_dir.path().join("db.sqlite.restored");
+        std::fs::write(&restored, b"the database, restored from a backup").unwrap();
+        std::fs::rename(&restored, &db_file).unwrap();
+        let state = load_sync_state_for_db(&state_root, "alice", "db-1", &db_file)
+            .await
+            .unwrap();
+        assert!(
+            state.lock().await.edge_endpoints(&membership).is_none(),
+            "the base of the old file must not be judged against the restored one"
         );
     }
 

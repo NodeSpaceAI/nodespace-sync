@@ -5,7 +5,7 @@
 import { Blocked, Daemon, asRole, env, pg, q, results, sleep, step, table, until } from "./lib.ts";
 import { $ } from "bun";
 import { createHmac } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 const E2E = process.env.E2E ?? "/private/tmp/e2e";
 
 const [syncRepo, bin] = [process.argv[2], process.argv[3]];
@@ -758,6 +758,43 @@ async function movesWhileEdgesRefused(label: string, restartM: boolean) {
 }
 await step("11g", "the cloud refuses M's relationship writes while M moves a synced note under another parent and another to the top level, then recovers: nothing else happens => both moves reach the cloud and the other device", "sync", () => movesWhileEdgesRefused("751", false));
 await step("11h", "the same, with M restarted while the cloud recovers: the owed moves survive the restart and are sent when M signs in again", "sync", () => movesWhileEdgesRefused("751 restart", true));
+
+// A database restored from a backup under the sync state that tracks it has lost memberships nobody removed. The state
+// recorded those memberships as synced, so without a tie to the database they read as removals made here and the daemon
+// deletes the cloud's edges. M's database file is overwritten IN PLACE (same inode and creation time, which a file check
+// cannot tell from the original) with a backup taken before the memberships existed.
+const restoredDatabase = async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const db = `${dM.home}/.nodespace/daemon-sync-db`, backup = `${env("E2E")}/m-backup.db`;
+  const comeBack = async () => { dM.markNow(); const b = await dM.signIn(M); if (b.final !== "callback" || b.status !== 200) throw new Error(`M's sign-in: ${page(b)}`); await dM.state("CONNECTED", "SYNCING"); };
+  await dM.stop();
+  await $`sqlite3 ${db} ${".backup '" + backup + "'"}`.quiet();
+  await dM.start(true); await comeBack();
+  const coll = (await dO.client.call("node", "CreateCollection", { name: "Coll restore" })).collectionId as string;
+  const notes: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const n = (await dO.client.call("node", "CreateNode", { nodeType: "text", content: `restore filed ${i}` })).nodeId as string;
+    notes.push(n);
+    await dO.client.call("node", "AddNodeToCollection", { nodeId: n, collectionId: coll });
+  }
+  const inColl = async () => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and relationship_type = 'member_of'`, [coll]))[0].n);
+  await until("the memberships in the cloud", async () => (await inColl()) === 5, 90000, 1000);
+  await until("M holds the memberships", async () => { for (const n of notes) if (!(await collectionsOf(dM, n).catch(() => [])).includes(coll)) return false; return true; }, 150000, 1000);
+  // A restart, so the memberships the base records are on disk, then the restore with M stopped.
+  await dM.stop(); await dM.start(true); await comeBack(); await sleep(6000);
+  await dM.stop();
+  for (const f of [`${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
+  writeFileSync(db, readFileSync(backup));
+  await dM.start(true); await comeBack();
+  for (let i = 0; i < 8; i++) { // the daemon has had time to judge the memberships the restored database lacks
+    await sleep(5000);
+    const left = await inColl();
+    if (left !== 5) throw new Error(`the cloud holds ${left} of the 5 memberships: the restored database's lost memberships were read as removals`);
+  }
+  await until("M holds the memberships again", async () => { for (const n of notes) if (!(await collectionsOf(dM, n).catch(() => [])).includes(coll)) return false; return true; }, 150000, 1000);
+  return "M's database overwritten in place with an older backup: all 5 cloud memberships stay, and M holds them again";
+};
+await step("11i", "a database restored in place from an older backup deletes no cloud membership: the state tracking it sees a database it did not write, forgets what it recorded and learns the memberships again", "sync", restoredDatabase);
 
 let mNote = "", cloudCountBeforeRemoval = 0, tombstonesBefore = 0;
 await step("13", "M edits, then O removes M (RemovePerson): cloud marks M removed, nothing deleted", "sync", async () => {

@@ -1372,8 +1372,15 @@ impl PostgrestWriter {
 
     /// Which of the given `(member, collection)` memberships the cloud still holds
     /// (RLS-gated, so an edge the person can no longer see reads as absent), read by
-    /// member in batches of 100. A failed read is an error, never an
-    /// empty answer: an empty answer would read as "every edge was removed".
+    /// member in batches of 50 and in pages inside a batch. A failed or cut-short read
+    /// is an error, never an empty answer: an empty answer would read as "every edge was
+    /// removed".
+    ///
+    /// The server clamps a response to its configured `max-rows`, whatever that is, so a
+    /// short page proves nothing. Every page asks for the exact total (`Prefer:
+    /// count=exact`, answered in `Content-Range`) and the read goes on until the rows
+    /// collected reach it; an answer with no total, or a page that returns nothing before
+    /// the total is reached, is refused.
     pub async fn member_of_edges_present(
         &self,
         jwt: &str,
@@ -1382,54 +1389,73 @@ impl PostgrestWriter {
         for (member, collection) in edges {
             self.permit_edge(member, collection).await?;
         }
-        // The cloud caps a response (1000 rows by default): a read at the cap may be cut
-        // short, and a cut-short answer would read as removals. Refuse it instead.
         const BATCH: usize = 50;
-        const RESPONSE_CAP: usize = 1000;
+        const PAGE: usize = 500;
         let wanted: std::collections::HashSet<&(String, String)> = edges.iter().collect();
         let mut members: Vec<String> = edges.iter().map(|(m, _)| m.clone()).collect();
         members.sort();
         members.dedup();
         let mut found = std::collections::HashSet::new();
         for chunk in members.chunks(BATCH) {
-            let resp = self
-                .auth(
-                    self.http
-                        .get(table_url(&self.config.base_url, "relationships")),
-                    jwt,
-                )
-                .query(&[
-                    (
-                        "out_node".to_string(),
-                        crate::postgrest_filter::in_filter(chunk),
-                    ),
-                    ("relationship_type".to_string(), "eq.member_of".to_string()),
-                    ("select".to_string(), "in_node,out_node".to_string()),
-                ])
-                .header("Accept-Profile", &self.config.schema)
-                .send()
-                .await
-                .context("member_of_edges_present request")?;
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            if !(200..300).contains(&status) {
-                bail!("PostgREST member_of_edges_present failed: HTTP {status}: {body}");
-            }
-            let rows: Vec<Value> =
-                serde_json::from_str(&body).context("decode member_of_edges_present response")?;
-            if rows.len() >= RESPONSE_CAP {
-                bail!("member_of_edges_present: {} rows is the response cap, the answer may be cut short", rows.len());
-            }
-            for row in &rows {
-                let (Some(collection), Some(member)) = (
-                    row.get("in_node").and_then(Value::as_str),
-                    row.get("out_node").and_then(Value::as_str),
-                ) else {
-                    continue;
+            let mut offset = 0usize;
+            loop {
+                let resp = self
+                    .auth(
+                        self.http
+                            .get(table_url(&self.config.base_url, "relationships")),
+                        jwt,
+                    )
+                    .query(&[
+                        (
+                            "out_node".to_string(),
+                            crate::postgrest_filter::in_filter(chunk),
+                        ),
+                        ("relationship_type".to_string(), "eq.member_of".to_string()),
+                        ("select".to_string(), "in_node,out_node".to_string()),
+                        // A stable order, or a page boundary could repeat or skip a row.
+                        ("order".to_string(), "out_node.asc,in_node.asc".to_string()),
+                        ("limit".to_string(), PAGE.to_string()),
+                        ("offset".to_string(), offset.to_string()),
+                    ])
+                    .header("Accept-Profile", &self.config.schema)
+                    .header("Prefer", "count=exact")
+                    .send()
+                    .await
+                    .context("member_of_edges_present request")?;
+                let status = resp.status().as_u16();
+                let total = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit_once('/'))
+                    .and_then(|(_, total)| total.trim().parse::<usize>().ok());
+                let body = resp.text().await.unwrap_or_default();
+                if !(200..300).contains(&status) {
+                    bail!("PostgREST member_of_edges_present failed: HTTP {status}: {body}");
+                }
+                let rows: Vec<Value> = serde_json::from_str(&body)
+                    .context("decode member_of_edges_present response")?;
+                for row in &rows {
+                    let (Some(collection), Some(member)) = (
+                        row.get("in_node").and_then(Value::as_str),
+                        row.get("out_node").and_then(Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    let pair = (member.to_string(), collection.to_string());
+                    if wanted.contains(&pair) {
+                        found.insert(pair);
+                    }
+                }
+                let Some(total) = total else {
+                    bail!("member_of_edges_present: the answer carries no total, so it cannot be told from a cut-short one");
                 };
-                let pair = (member.to_string(), collection.to_string());
-                if wanted.contains(&pair) {
-                    found.insert(pair);
+                offset += rows.len();
+                if offset >= total {
+                    break;
+                }
+                if rows.is_empty() {
+                    bail!("member_of_edges_present: a page came back empty at {offset} of {total} rows");
                 }
             }
         }
@@ -3539,57 +3565,131 @@ mod tests {
         }
     }
 
-    /// The presence read matches rows to the pairs asked about, ignores rows it did not
-    /// ask about, and refuses an answer that may have been cut off at the row cap or a
-    /// failed read: either would read as "every membership was removed".
-    #[tokio::test]
-    async fn member_of_edges_present_matches_pairs_and_refuses_a_cut_off_answer() {
-        use crate::push::test_server;
-        let pairs = vec![
+    fn presence_writer(base: String) -> PostgrestWriter {
+        PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        )
+    }
+
+    fn presence_pairs() -> Vec<(String, String)> {
+        vec![
             ("n1".to_string(), "ca".to_string()),
             ("n2".to_string(), "cb".to_string()),
-        ];
-        let script: Arc<test_server::Script> = Arc::new(|_, _| {
+        ]
+    }
+
+    /// The presence read matches rows to the pairs asked about, ignores rows it did not
+    /// ask about, and refuses a failed read: it would read as "every membership was
+    /// removed".
+    #[tokio::test]
+    async fn member_of_edges_present_matches_pairs_and_refuses_a_failed_read() {
+        use crate::push::test_server;
+        let pairs = presence_pairs();
+        let script: Arc<test_server::HeaderScript> = Arc::new(|_, _| {
             (
                 200,
+                vec![("Content-Range".to_string(), "0-1/2".to_string())],
                 r#"[{"in_node":"ca","out_node":"n1"},{"in_node":"other","out_node":"n2"}]"#
                     .to_string(),
             )
         });
-        let (base, _s, requests) = test_server::spawn_recording(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        let found = writer.member_of_edges_present("jwt", &pairs).await.unwrap();
+        let (base, _s, requests) = test_server::spawn_recording_with_headers(script).await;
+        let found = presence_writer(base)
+            .member_of_edges_present("jwt", &pairs)
+            .await
+            .unwrap();
         assert_eq!(found.len(), 1);
         assert!(found.contains(&("n1".to_string(), "ca".to_string())));
-        assert!(requests.lock().unwrap()[0]
-            .head
-            .contains("relationship_type=eq.member_of"));
-
-        let full: String = format!(
-            "[{}]",
-            (0..1000)
-                .map(|i| format!(r#"{{"in_node":"c","out_node":"m{i}"}}"#))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let script: Arc<test_server::Script> = Arc::new(move |_, _| (200, full.clone()));
-        let (base, _s, _r) = test_server::spawn_recording(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        assert!(writer.member_of_edges_present("jwt", &pairs).await.is_err());
+        {
+            let sent = requests.lock().unwrap();
+            assert!(sent[0].head.contains("relationship_type=eq.member_of"));
+            assert_eq!(sent[0].header("prefer"), Some("count=exact"));
+        }
 
         let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
         let (base, _s, _r) = test_server::spawn_recording(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        assert!(writer.member_of_edges_present("jwt", &pairs).await.is_err());
+        assert!(presence_writer(base)
+            .member_of_edges_present("jwt", &pairs)
+            .await
+            .is_err());
+    }
+
+    /// The server clamps a response to its own `max-rows`, however small: the read goes
+    /// on page by page until the rows collected reach the total the server reports, and a
+    /// membership on the last page is found.
+    #[tokio::test]
+    async fn member_of_edges_present_reads_every_page_whatever_the_server_cap() {
+        use crate::push::test_server;
+        let pairs = presence_pairs();
+        // Five rows in all, the server hands out two at a time.
+        let rows = [
+            ("ca", "n1"),
+            ("cx", "n1"),
+            ("cy", "n1"),
+            ("cz", "n2"),
+            ("cb", "n2"),
+        ];
+        let script: Arc<test_server::HeaderScript> = Arc::new(move |_, path| {
+            let offset: usize = path
+                .split(['?', '&'])
+                .find_map(|kv| kv.strip_prefix("offset="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let page: Vec<String> = rows
+                .iter()
+                .skip(offset)
+                .take(2)
+                .map(|(c, m)| format!(r#"{{"in_node":"{c}","out_node":"{m}"}}"#))
+                .collect();
+            (
+                206,
+                vec![(
+                    "Content-Range".to_string(),
+                    format!("{offset}-{}/5", offset + page.len().max(1) - 1),
+                )],
+                format!("[{}]", page.join(",")),
+            )
+        });
+        let (base, seen, _r) = test_server::spawn_recording_with_headers(script).await;
+        let found = presence_writer(base)
+            .member_of_edges_present("jwt", &pairs)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.contains(&("n2".to_string(), "cb".to_string())));
+        assert_eq!(seen.lock().unwrap().len(), 3, "three pages");
+    }
+
+    /// An answer that cannot be told from a cut-short one is refused: no total, or an
+    /// empty page before the total is reached.
+    #[tokio::test]
+    async fn member_of_edges_present_refuses_an_answer_it_cannot_prove_complete() {
+        use crate::push::test_server;
+        let pairs = presence_pairs();
+
+        let script: Arc<test_server::Script> =
+            Arc::new(|_, _| (200, r#"[{"in_node":"ca","out_node":"n1"}]"#.to_string()));
+        let (base, _s, _r) = test_server::spawn_recording(script).await;
+        let e = presence_writer(base)
+            .member_of_edges_present("jwt", &pairs)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("no total"), "{e:#}");
+
+        let script: Arc<test_server::HeaderScript> = Arc::new(|_, _| {
+            (
+                200,
+                vec![("Content-Range".to_string(), "*/7".to_string())],
+                "[]".to_string(),
+            )
+        });
+        let (base, _s, _r) = test_server::spawn_recording_with_headers(script).await;
+        let e = presence_writer(base)
+            .member_of_edges_present("jwt", &pairs)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("came back empty"), "{e:#}");
     }
 
     /// The id the push derives is the one the cloud function `member_of_edge_id` derives
