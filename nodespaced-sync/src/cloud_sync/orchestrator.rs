@@ -10105,6 +10105,88 @@ mod tests {
         }
     }
 
+    /// A contact (a person node nobody bound) is uploaded by the sweep as a plain
+    /// `POST nodes` row: not through the membership RPC (the cloud refuses every
+    /// person there), and with no `member_of` edge, so it is never a member of anything.
+    /// When the cloud refuses it, the node stays (never dropped, never poisoned) and the
+    /// refusal is reported once for the process.
+    #[tokio::test]
+    async fn push_sweep_uploads_a_contact_as_a_plain_row_and_reports_a_refusal_once() {
+        for refused in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+            let contact = ns
+                .create_node(nodespace_core::Node::new(
+                    "person".into(),
+                    String::new(),
+                    serde_json::json!({ "person": { "first_name": "Ada" } }),
+                ))
+                .await
+                .unwrap();
+            let script: Arc<CloudScript> = Arc::new(move |method, path| {
+                match method {
+                "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => (
+                    403,
+                    r#"{"code":"42501","message":"not authorized to insert a person node via insert_node_with_member_of","hint":"access_refused"}"#
+                        .to_string(),
+                ),
+                "POST" if refused && path == "/rest/v1/nodes" => (
+                    403,
+                    r#"{"code":"42501","message":"new row violates row-level security policy for table \"nodes\""}"#
+                        .to_string(),
+                ),
+                "POST" => (201, String::new()),
+                _ => (200, "[]".to_string()),
+            }
+            });
+            let (base, seen) = spawn_scripted_cloud(script).await;
+            let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+            for _ in 0..3 {
+                ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                    .await
+                    .unwrap();
+            }
+
+            let requests = seen.lock().unwrap().clone();
+            let contact_posts: Vec<_> = requests
+                .iter()
+                .filter(|(m, p, b)| m == "POST" && p == "/rest/v1/nodes" && b.contains(&contact))
+                .collect();
+            assert!(
+                !contact_posts.is_empty(),
+                "the contact goes out as a plain nodes row (refused: {refused}): {requests:?}"
+            );
+            for (_, path, body) in &requests {
+                assert!(
+                    !(path.contains("rpc/insert_node_with_member_of") && body.contains(&contact)),
+                    "no membership RPC for a contact: {path} {body}"
+                );
+                assert!(
+                    !(path.contains("relationships") && body.contains(&contact)),
+                    "no membership edge for a contact: {path} {body}"
+                );
+            }
+            assert!(ns.get_node(&contact).await.unwrap().is_some());
+            let v = ns.get_node(&contact).await.unwrap().unwrap().version.max(0) as u64;
+            let unsynced = state
+                .lock()
+                .await
+                .find_unsynced_nodes(&std::collections::HashMap::from([(contact.clone(), v)]));
+            assert_eq!(
+                unsynced.contains(&contact),
+                refused,
+                "synced exactly when the cloud took it"
+            );
+            if refused {
+                assert!(
+                    !nodespace_sync::migration::push::first_refusal_report(&contact),
+                    "the sweep already reported this refusal"
+                );
+            }
+        }
+    }
+
     /// A first-sync INSERT the database refuses (`42501`): the sweep drops the local
     /// node like a lost-access subtree and journals it with cause `rls` — unless the
     /// identity is no longer an active member, which short-circuits both.

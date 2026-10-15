@@ -82,6 +82,18 @@ pub enum NodePushOutcome {
     RlsRejected,
 }
 
+/// Ids whose refusal this process has already reported.
+static REPORTED_REFUSALS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// True the first time this process sees `id` refused, false afterwards.
+pub fn first_refusal_report(id: &str) -> bool {
+    let mut guard = REPORTED_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(Default::default)
+        .insert(id.to_string())
+}
+
 /// Push one node: a root via the atomic node+`member_of` insert into `collection`, a
 /// node under a parent as a plain row.
 ///
@@ -117,7 +129,13 @@ pub async fn push_node(
             Ok(NodePushOutcome::AlreadyPresent)
         }
         Ok(InsertNodeOutcome::RlsRejected) => {
-            warn!(node_id = %node.id, "migration: node insert RLS-rejected — NOT migrated");
+            // The sweep offers the node again every pass: say so once per process, with
+            // the id, and keep the repeats at debug level.
+            if first_refusal_report(&node.id) {
+                warn!(node_id = %node.id, node_type = %node.node_type, "the cloud refused this node — not uploaded; it is offered again on later sweeps without further reports until the daemon restarts");
+            } else {
+                debug!(node_id = %node.id, "migration: node insert RLS-rejected again — NOT migrated");
+            }
             Ok(NodePushOutcome::RlsRejected)
         }
         // Not a statement about access: surfaces as an error so the sweep retries.
@@ -712,6 +730,17 @@ mod tests {
         );
         // Derived-local fields must NOT be sent (PGRST204 on the unknown column).
         assert!(row.get("title").is_none());
+    }
+
+    /// A refused node is reported the first time this process sees it and never
+    /// again; another id is reported on its own.
+    #[test]
+    fn a_refusal_is_reported_once_per_process_and_id() {
+        let id = format!("refusal-test-{}", uuid::Uuid::new_v4());
+        assert!(first_refusal_report(&id));
+        assert!(!first_refusal_report(&id));
+        assert!(!first_refusal_report(&id));
+        assert!(first_refusal_report(&format!("{id}-other")));
     }
 
     #[test]

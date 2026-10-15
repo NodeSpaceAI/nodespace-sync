@@ -867,6 +867,23 @@ mod tests {
         assert!(ns.get_node(&root).await.unwrap().is_some());
     }
 
+    /// A contact (a person node nobody bound) uploads like any other node, so the
+    /// confirmed number includes it. This pins the count only; that the sweep really
+    /// sends the contact is `push_sweep_uploads_a_contact_as_a_plain_row_and_reports_a_refusal_once`.
+    #[tokio::test]
+    async fn a_contact_is_counted_because_it_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = test_ns(dir.path()).await;
+        let state = fresh_state(dir.path()).await;
+        let seed = first_local_person(&ns).await.unwrap().unwrap().id;
+        state.lock().await.set_bind_record("Acme", Some(&seed));
+        let before = count_nodes_to_share(&ns, &state).await.unwrap();
+        ns.create_node(Node::new("person".into(), String::new(), json!({})))
+            .await
+            .unwrap();
+        assert_eq!(count_nodes_to_share(&ns, &state).await.unwrap(), before + 1);
+    }
+
     #[tokio::test]
     async fn a_member_seeded_person_and_a_readmission_are_counted_on_top_of_the_exclusion() {
         let dir = tempfile::tempdir().unwrap();
