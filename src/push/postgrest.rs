@@ -383,6 +383,19 @@ pub struct CheckViolation {
     pub body: String,
 }
 
+/// The hint the cloud's membership trigger carries when it refuses a NEW `member_of`
+/// edge for a node that has a parent: only a root is filed into a collection
+/// (ADR-059 section 2). The refusal is the database's final answer.
+pub const ROOT_ONLY_MEMBERSHIP_HINT: &str = "root_only_membership";
+
+/// Did the cloud refuse a membership edge because its member is not a root
+/// (`23514`, hint `root_only_membership`)? Retrying cannot change that: callers settle
+/// the edge instead of offering it again on every sweep.
+pub fn is_root_only_membership_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<CheckViolation>()
+        .is_some_and(|c| c.body.contains(ROOT_ONLY_MEMBERSHIP_HINT))
+}
+
 /// The `relationships.in_node` foreign-key constraint name Postgres reports in a
 /// `23503` body — the edge's `in_node` (a `has_child` parent or a `member_of`
 /// collection endpoint). The FK-heal string-matches on it, so it lives as a
@@ -848,12 +861,24 @@ impl PostgrestWriter {
             // own `nodes` row is not yet in cloud, seed it and retry once — so the
             // 23505 re-push branch reaches the same steady state as the first-push
             // path instead of dropping the membership.
-            if private.is_some() {
+            let ensured = if private.is_some() {
                 // Never seed a placeholder for a private collection (see above).
-                self.ensure_member_of(jwt, id, collection_id, None).await?;
+                self.ensure_member_of(jwt, id, collection_id, None).await
             } else {
                 self.ensure_member_of_healing_collection(jwt, id, collection_id)
-                    .await?;
+                    .await
+            };
+            match ensured {
+                Ok(_) => {}
+                // The row is in the cloud under a parent by now: the database files only
+                // a root, and that answer is final. The row is present and unwritten.
+                Err(e) if is_root_only_membership_refusal(&e) => {
+                    debug!(
+                        node = id,
+                        "re-push: the node is nested in the cloud, so it takes no membership edge"
+                    );
+                }
+                Err(e) => return Err(e),
             }
             // No echo entry: the `nodes` row was NOT written, so there is no
             // Realtime round-trip of ours to suppress. Recording `version` here
@@ -1352,6 +1377,66 @@ impl PostgrestWriter {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         classify_mutation(status, &body, 0)
+    }
+
+    /// DELETE every `member_of` edge of a node, whichever collection it names: the node
+    /// was a root filed into a collection and now sits under a parent, where the cloud
+    /// holds no membership for it (ADR-059 section 2). `Applied` when a row was removed,
+    /// `NotApplied` when none was (nothing to remove, or the database refused it: final).
+    /// A chat keeps the private-collection edge its commit-time classification needs,
+    /// so it is left alone.
+    pub async fn delete_member_of_edges_of(
+        &self,
+        jwt: &str,
+        node_id: &str,
+    ) -> Result<WriteOutcome> {
+        if self.permit(Subject::Id(node_id), node_id).await? {
+            return Ok(WriteOutcome::NotApplied);
+        }
+        let resp = self
+            .auth(
+                self.http
+                    .delete(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("out_node", format!("eq.{node_id}")),
+                ("relationship_type", "eq.member_of".to_string()),
+            ])
+            .header("Content-Profile", &self.config.schema)
+            .header("Accept-Profile", &self.config.schema)
+            .header("Prefer", "return=representation")
+            .send()
+            .await
+            .context("DELETE member_of edges of a node")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if (400..500).contains(&status) && status != 401 && status != 408 && status != 429 {
+            tracing::warn!(
+                status,
+                node = node_id,
+                "member_of delete refused by the database: {body}"
+            );
+            return Ok(WriteOutcome::NotApplied);
+        }
+        classify_mutation(status, &body, 0)
+    }
+
+    /// File a node that became a root into the workspace's default collection (the
+    /// landing collection when it names none), healing a missing collection row. A
+    /// stored edge passes; the database only refuses a NEW edge for a node with a
+    /// parent, which a root is not.
+    pub async fn file_root_into_default_collection(
+        &self,
+        jwt: &str,
+        node_id: &str,
+    ) -> Result<WriteOutcome> {
+        // An admitted chat belongs in its private collection, never the default one.
+        if self.permit(Subject::Id(node_id), node_id).await? {
+            return Ok(WriteOutcome::NotApplied);
+        }
+        self.ensure_member_of_healing_collection(jwt, node_id, super::landing_collection(None))
+            .await
     }
 
     /// DELETE the `member_of(collection -> member)` edge: the node leaves that
@@ -3577,6 +3662,16 @@ mod tests {
             .unwrap_err();
         assert!(is_withheld(&e), "delete_member_of: {e:#}");
         let e = writer
+            .delete_member_of_edges_of("jwt", "chat-1")
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "delete_member_of_edges_of: {e:#}");
+        let e = writer
+            .file_root_into_default_collection("jwt", "chat-1")
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "file_root_into_default_collection: {e:#}");
+        let e = writer
             .member_of_edges_present("jwt", &[("chat-1".to_string(), "c-1".to_string())])
             .await
             .unwrap_err();
@@ -3587,6 +3682,123 @@ mod tests {
             "no request reached the cloud: {:?}",
             requests.lock().unwrap()
         );
+    }
+
+    /// A root that is nested now loses every `member_of` edge it was filed with: one
+    /// DELETE by the member alone (whichever collection the edge names), and a refusal
+    /// by the database is final (`NotApplied`, never an error to retry).
+    #[tokio::test]
+    async fn a_nested_nodes_membership_is_deleted_by_member_alone() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> =
+            Arc::new(|_, _| (200, r#"[{"id":"e1"},{"id":"e2"}]"#.to_string()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let out = writer
+            .delete_member_of_edges_of("jwt", "n-1")
+            .await
+            .unwrap();
+        assert!(matches!(out, WriteOutcome::Applied { .. }), "{out:?}");
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let head = requests[0]
+                .head
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            assert!(head.starts_with("DELETE "), "{head}");
+            assert!(head.contains("out_node=eq.n-1"), "{head}");
+            assert!(head.contains("relationship_type=eq.member_of"), "{head}");
+            assert!(!head.contains("in_node"), "any collection: {head}");
+        }
+
+        let refused: Arc<test_server::Script> =
+            Arc::new(|_, _| (403, r#"{"code":"42501","message":"no"}"#.to_string()));
+        let (base, _seen) = test_server::spawn(refused).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let out = writer
+            .delete_member_of_edges_of("jwt", "n-1")
+            .await
+            .unwrap();
+        assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
+    }
+
+    /// A node that became a root is filed into the default collection by a plain edge
+    /// insert (the stored-edge case passes the cloud's trigger).
+    #[tokio::test]
+    async fn a_new_root_is_filed_into_the_default_collection() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        writer
+            .file_root_into_default_collection("jwt", "n-1")
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].head.starts_with("POST /rest/v1/relationships"));
+        let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body["in_node"], crate::push::DEFAULT_COLLECTION_ID);
+        assert_eq!(body["out_node"], "n-1");
+        assert_eq!(body["relationship_type"], "member_of");
+    }
+
+    /// The cloud's refusal of a NEW membership edge for a node under a parent (`23514`,
+    /// hint `root_only_membership`) is recognised, and no other check violation is.
+    /// On the re-push of a row the cloud holds, it leaves the row present and unwritten
+    /// instead of failing the push.
+    #[tokio::test]
+    async fn the_root_only_membership_refusal_is_final() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+        const ROOT_ONLY: &str = r#"{"code":"23514","hint":"root_only_membership","message":"a node with a parent takes no membership edge"}"#;
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (
+                409,
+                r#"{"code":"23505","message":"duplicate key value violates unique constraint"}"#
+                    .to_string(),
+            ),
+            "/rest/v1/relationships" => (400, ROOT_ONLY.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+
+        let err = writer
+            .ensure_member_of("jwt", "n-1", "c-1", None)
+            .await
+            .unwrap_err();
+        assert!(is_root_only_membership_refusal(&err), "{err:#}");
+        let other = anyhow::Error::new(CheckViolation {
+            status: 400,
+            body: r#"{"code":"23514","message":"some other check"}"#.to_string(),
+        });
+        assert!(!is_root_only_membership_refusal(&other));
+        assert!(!is_root_only_membership_refusal(&anyhow::anyhow!(
+            "root_only_membership in a plain error"
+        )));
+
+        let node = json!({ "id": "n-1", "node_type": "text", "content": "x", "version": 1 });
+        let out = writer
+            .insert_new_node("jwt", &node, "c-1", 1, &LocalParent::Root)
+            .await
+            .unwrap();
+        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent), "{out:?}");
     }
 
     /// The heal asks the cloud, in batches of 100, which children already hold a

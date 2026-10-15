@@ -460,6 +460,26 @@ await step("10q", "a contact (a person node nobody bound) created on O reaches t
   return `contact ${c.slice(0, 8)} is a plain cloud row with no member_of edge (${edges.length} edges of any kind), not registered, not on the people list; ${seenOnM}`;
 });
 
+// Only a root is filed into a collection (ADR-059 section 2). A move between root and nested has to keep the cloud's membership in step: a root that is
+// nested loses its member_of edge, a nested note that becomes a root is filed into the default collection again (not left filed nowhere).
+await step("10p", "a note moved from the top level to under a parent loses its member_of edge in the cloud, and moved back to the top level it is filed into the default collection again", "sync", async () => {
+  const mk = async (content: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content, parentId })).nodeId as string;
+  const members = async (id: string) => (await q(`select in_node from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'member_of'`, [id])).map((r: any) => r.in_node as string);
+  const parentEdges = async (id: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'has_child'`, [id]))[0].n);
+  const move = async (id: string, parent?: string) => dO.client.call("node", "MoveNode", { nodeId: id, version: (await dO.client.call("node", "GetNode", { nodeId: id })).nodeData.version, ...(parent ? { newParentId: parent } : {}) });
+  const parent = await mk("move parent root"), note = await mk("note that moves between root and nested");
+  await until("both roots filed in the cloud", async () => (await members(parent)).length === 1 && (await members(note)).length === 1, 90000, 1000);
+  // Core refuses to nest a node that still holds a collection membership, so the person takes it out first (the default collection's removal stays local).
+  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: note, collectionId: DEFAULT_COLLECTION });
+  await move(note, parent);
+  await until("the nested note has its parent edge and no membership", async () => (await parentEdges(note)) === 1 && (await members(note)).length === 0, 90000, 1000);
+  await move(note);
+  await until("the promoted note has no parent edge and is filed again", async () => (await parentEdges(note)) === 0 && (await members(note)).length >= 1, 90000, 1000);
+  const filed = await members(note);
+  if (!filed.includes(DEFAULT_COLLECTION)) throw new Error(`the promoted note is filed in ${JSON.stringify(filed)}, not the default collection`);
+  return `note ${note.slice(0, 8)}: root (1 membership) -> nested (0 memberships, 1 parent edge) -> root (default collection, 0 parent edges)`;
+});
+
 
 
 // A bulk import is many nodes and as many parent links in one burst. Realtime delivers the two tables separately and can run late or drop rows
