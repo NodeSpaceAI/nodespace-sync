@@ -89,10 +89,26 @@ pub(crate) mod test_server {
         }
     }
 
+    /// [`Script`] that also picks response headers (`name`, `value`).
+    pub type HeaderScript =
+        dyn Fn(usize, &str) -> (u16, Vec<(String, String)>, String) + Send + Sync;
+
     /// [`spawn`], additionally returning every request's head and body in the
     /// order served, for tests that assert on what was sent.
     pub async fn spawn_recording(
         script: Arc<Script>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<Recorded>>>) {
+        spawn_recording_with_headers(Arc::new(move |nth, path| {
+            let (status, body) = script(nth, path);
+            (status, Vec::new(), body)
+        }))
+        .await
+    }
+
+    /// [`spawn_recording`] for a script that also sets response headers (a PostgREST
+    /// `Content-Range`, say).
+    pub async fn spawn_recording_with_headers(
+        script: Arc<HeaderScript>,
     ) -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<Recorded>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -154,9 +170,13 @@ pub(crate) mod test_server {
                         s.push(path.clone());
                         s.iter().filter(|p| p.as_str() == path).count()
                     };
-                    let (status, body) = script(nth, &path);
+                    let (status, headers, body) = script(nth, &path);
+                    let extra: String = headers
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {v}\r\n"))
+                        .collect();
                     let resp = format!(
-                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len(),
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;

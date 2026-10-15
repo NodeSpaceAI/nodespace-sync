@@ -101,6 +101,14 @@ pub struct SyncStateData {
     #[serde(default)]
     pub db_epoch: Option<String>,
 
+    /// The stamp this state last wrote into the database it tracks (a random token kept
+    /// on the database's settings node and renewed whenever a session starts). A database
+    /// restored from a backup, rebuilt, or overwritten in place carries another stamp
+    /// (or none), whatever its file looks like: that is how the state learns the
+    /// database is not the one it recorded. See [`SyncStateManager::adopt_db_stamp`].
+    #[serde(default)]
+    pub db_stamp: Option<String>,
+
     /// This device's bound PersonNode id. Recorded **locally** when the
     /// daemon binds the local PersonNode to its Supabase identity, so the actor
     /// is identifiable across restarts without writing the (private) `supabase_uid`
@@ -844,18 +852,62 @@ impl SyncStateManager {
 
     /// Clear both sync cursors when the underlying DB has changed identity (was
     /// reset or replaced), so a stale advanced cursor can't skip rows the fresh DB
-    /// never received. `db_epoch` is a stable per-DB stamp (the DB
-    /// file's creation time). Returns `true` only when it actually dropped advanced
-    /// cursors (worth logging); the first run (no prior epoch) records the epoch
-    /// without a meaningful reset. Caller persists via `save`.
+    /// never received, and drop the membership base with them (see
+    /// [`Self::forget_database_history`]). `db_epoch` is a stable per-DB stamp (the DB
+    /// file's creation time). Returns `true` only when it actually dropped something
+    /// worth logging; the first run (no prior epoch) records the epoch without a
+    /// meaningful reset. Caller persists via `save`.
     pub fn reset_cursors_if_db_changed(&mut self, db_epoch: &str) -> bool {
         if self.state.db_epoch.as_deref() == Some(db_epoch) {
             return false;
         }
-        let dropped = self.state.last_sync_cursor.is_some() || self.state.last_rel_cursor.is_some();
+        let dropped = self.forget_database_history();
+        self.state.db_epoch = Some(db_epoch.to_string());
+        dropped
+    }
+
+    /// Tie the state to the database it is used with, by the stamp on the database's
+    /// settings node: `in_database` is the stamp read there (`None` when the database
+    /// holds none) and `fresh` the new one the caller has just written there. When this
+    /// state recorded a stamp and the database holds another, or none, it is not the
+    /// database the state describes (restored from a backup, rebuilt, or overwritten in
+    /// place, which a changed file would not show): everything recorded about the old one
+    /// is dropped ([`Self::forget_database_history`]). A state with no recorded stamp
+    /// (the first session, or a state from before stamps) has nothing to disagree with.
+    ///
+    /// Returns `true` when it dropped something worth logging. Caller persists via `save`.
+    pub fn adopt_db_stamp(&mut self, in_database: Option<&str>, fresh: &str) -> bool {
+        let foreign = self
+            .state
+            .db_stamp
+            .as_deref()
+            .is_some_and(|recorded| Some(recorded) != in_database);
+        let dropped = foreign && self.forget_database_history();
+        self.state.db_stamp = Some(fresh.to_string());
+        dropped
+    }
+
+    /// Forget what this state recorded about the contents of the database it tracked: both
+    /// cursors, the cloud edges it holds, and the membership removals owed.
+    ///
+    /// The recorded cloud edges are the base the connect-time reconcile judges a REMOVAL
+    /// against ("recorded as synced, absent here, so removed here"), and the owed removals
+    /// are intentions of the old database. A restored or rebuilt database that kept them
+    /// would read every membership it lost as a removal and delete the cloud's edges. The
+    /// base is learned again from what the cloud and the database both hold. Returns
+    /// whether there was anything to drop.
+    fn forget_database_history(&mut self) -> bool {
+        let dropped = self.state.last_sync_cursor.is_some()
+            || self.state.last_rel_cursor.is_some()
+            || !self.edge_endpoints.is_empty()
+            || !self.state.pending_member_removals.is_empty();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
-        self.state.db_epoch = Some(db_epoch.to_string());
+        self.state.pending_member_removals.clear();
+        self.edges_removed
+            .extend(self.edge_endpoints.keys().cloned());
+        self.edge_endpoints.clear();
+        self.edges_dirty.clear();
         dropped
     }
 
@@ -2176,6 +2228,75 @@ mod tests {
         assert_eq!(mgr.last_rel_cursor(), None);
         // Idempotent under the new epoch.
         assert!(!mgr.reset_cursors_if_db_changed("epoch-B"));
+    }
+
+    /// A database that is not the one the state recorded (restored from a backup, rebuilt,
+    /// overwritten in place) must not be judged against the old membership base: every
+    /// membership it lost would read as removed here and the cloud edges be deleted.
+    #[test]
+    fn a_database_with_another_stamp_drops_the_history_the_state_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+
+        // The first session: nothing recorded, nothing to disagree with.
+        assert!(!mgr.adopt_db_stamp(None, "s1"));
+        mgr.record_edge_endpoints("edge-1", "coll-a", "note-1");
+        mgr.mark_pending_member_removal("coll-b", "note-2");
+        mgr.set_sync_cursor(42);
+        mgr.save().unwrap();
+
+        // The next session finds the stamp it wrote: the history stays, the stamp renews.
+        assert!(!mgr.adopt_db_stamp(Some("s1"), "s2"));
+        assert!(mgr.edge_endpoints("edge-1").is_some());
+        assert!(mgr.has_pending_member_removal("coll-b", "note-2"));
+        assert_eq!(mgr.last_sync_cursor(), Some(42));
+
+        // A database restored from a backup taken in the first session carries "s1".
+        assert!(mgr.adopt_db_stamp(Some("s1"), "s3"));
+        assert!(mgr.edge_endpoints("edge-1").is_none());
+        assert!(mgr.pending_member_removals().is_empty());
+        assert_eq!(mgr.last_sync_cursor(), None);
+        mgr.save().unwrap();
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert!(
+            reloaded.edge_endpoints("edge-1").is_none(),
+            "the dropped base stays dropped"
+        );
+        assert_eq!(reloaded.data().db_stamp.as_deref(), Some("s3"));
+    }
+
+    /// A database with no stamp at all (rebuilt, or from before stamps) is foreign to a
+    /// state that wrote one; a state that wrote none has nothing to compare.
+    #[test]
+    fn a_database_without_a_stamp_is_foreign_to_a_state_that_wrote_one() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert!(!mgr.adopt_db_stamp(None, "s1"));
+        mgr.record_edge_endpoints("edge-1", "coll-a", "note-1");
+
+        assert!(mgr.adopt_db_stamp(None, "s2"));
+        assert!(mgr.edge_endpoints("edge-1").is_none());
+
+        // A state wiped while the database kept its stamp: nothing recorded to drop.
+        let mut wiped = SyncStateManager::load(dir.path().join("other.json")).unwrap();
+        assert!(!wiped.adopt_db_stamp(Some("old"), "s3"));
+    }
+
+    /// The file identity guard drops the membership base along with the cursors.
+    #[test]
+    fn a_replaced_database_file_drops_the_membership_base() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert!(!mgr.reset_cursors_if_db_changed("epoch-A"));
+        mgr.record_edge_endpoints("edge-1", "coll-a", "note-1");
+        mgr.mark_pending_member_removal("coll-b", "note-2");
+
+        assert!(!mgr.reset_cursors_if_db_changed("epoch-A"));
+        assert!(mgr.edge_endpoints("edge-1").is_some());
+        assert!(mgr.reset_cursors_if_db_changed("epoch-B"));
+        assert!(mgr.edge_endpoints("edge-1").is_none());
+        assert!(mgr.pending_member_removals().is_empty());
     }
 
     #[test]

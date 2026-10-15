@@ -168,6 +168,46 @@ pub fn spawn_orchestrator(
     }));
 }
 
+/// Tie the sync state to the database it is used with, by a stamp kept on the database's
+/// settings node and renewed at every session start. A database that carries another
+/// stamp, or none, than the one the state wrote last is not the database the state
+/// describes (restored from a backup, rebuilt, overwritten in place: none of which a
+/// changed file shows), and the state forgets what it recorded about the old one, so no
+/// membership the database lost reads as removed here and deletes the cloud's edge.
+///
+/// The stamp is written to the database first and recorded in the state after, so a
+/// failure in between (or a database that cannot be written) leaves the old stamps in
+/// place: at worst the next session forgets history it could have kept, which only costs a
+/// fresh pull. Best-effort: a failure is logged and sync goes on.
+async fn tie_state_to_database(
+    node_service: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    let in_database = match crate::sync_settings::get_db_stamp(node_service).await {
+        Ok(stamp) => stamp,
+        Err(e) => {
+            warn!(error = %e, "sync state: could not read the database stamp — not checked this session");
+            return;
+        }
+    };
+    let fresh = uuid::Uuid::new_v4().to_string();
+    if let Err(e) = crate::sync_settings::set_db_stamp(node_service, &fresh).await {
+        warn!(error = %e, "sync state: could not write the database stamp — not checked this session");
+        return;
+    }
+    let mut st = sync_state.lock().await;
+    if st.adopt_db_stamp(in_database.as_deref(), &fresh) {
+        warn!(
+            "sync state: the database is not the one this state recorded (restored from a backup, \
+             rebuilt or overwritten) — cursors and the membership base forgotten, so the reconnect \
+             sweep re-pulls from the start and reads no lost membership as a removal"
+        );
+    }
+    if let Err(e) = st.save() {
+        warn!(error = %e, "sync state: could not save after the database stamp check");
+    }
+}
+
 struct OrchestratorContext {
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -211,6 +251,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             config: config.clone(),
         }),
     );
+
+    // Before anything reads the sync state's record of what the database holds: is this
+    // the database the state describes?
+    tie_state_to_database(&node_service, &handles.sync_state).await;
 
     // Sign-out signal (S6): the connected phase selects on this to tear the
     // live connection down when the user signs out.
@@ -3359,6 +3403,13 @@ impl PushSweepContext {
     }
 }
 
+/// Most memberships one reconcile deletes in the cloud on the strength of the recorded
+/// base alone (a membership recorded as synced, gone from this database, still in the
+/// cloud). A person removes a few notes from a collection at a time and the live push
+/// sends those as they happen; a larger batch is what a database restored from a backup
+/// or rebuilt looks like, and deleting it would take the cloud's edges away from everyone.
+const MAX_INFERRED_CLOUD_REMOVALS: usize = 20;
+
 /// What the removal reconcile did, for the log and the tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MemberOfReconcile {
@@ -3427,6 +3478,26 @@ impl PushSweepContext {
                         to: &collection,
                     })
                     .await;
+            // Filed in the collection again since (while the live push was not running to
+            // withdraw the debt): the removal no longer applies, and the cloud edge it
+            // would delete is the membership the person put back.
+            if sendable
+                && nodespace_core::services::CollectionService::new(
+                    self.node_service.store(),
+                    &self.node_service,
+                )
+                .get_node_collections(&member)
+                .await
+                .map_err(|e| anyhow!(e.to_string()))?
+                .contains(&collection)
+            {
+                self.sync_state
+                    .lock()
+                    .await
+                    .clear_pending_member_removal(&collection, &member);
+                settled = true;
+                continue;
+            }
             if sendable {
                 match self
                     .writer
@@ -3434,8 +3505,11 @@ impl PushSweepContext {
                     .await
                 {
                     Ok(WriteOutcome::Applied { .. }) => done.removed_in_cloud += 1,
-                    // Already gone, or refused by the database: nothing more to send.
-                    Ok(WriteOutcome::NotApplied) => {}
+                    // Already gone, or refused by the database: nothing more to send. A
+                    // refusal leaves the edge in the cloud, and the person is told.
+                    Ok(WriteOutcome::NotApplied) => {
+                        self.report_refused_removal(jwt, &member, &collection).await
+                    }
                     Err(e) => {
                         warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: owed delete errored — retried next connect");
                         still_owed.insert((collection, member));
@@ -3524,6 +3598,24 @@ impl PushSweepContext {
                 .map(|(m, c, _)| (m.clone(), c.clone()))
                 .collect();
             let in_cloud = self.writer.member_of_edges_present(jwt, &pairs).await?;
+            // The base says these were synced, the database no longer has them, the cloud
+            // does: "removed here". A database that lost them without anyone removing them
+            // (restored from a backup, rebuilt, damaged) looks exactly the same, and the
+            // identity guard on the sync state may not have seen it (a file overwritten in
+            // place). A removal made here is one note or a few; a batch past the limit is
+            // not sent, whatever it looks like, and stays in the base for the next connect.
+            let inferred = judged
+                .iter()
+                .filter(|(m, c, here)| !*here && in_cloud.contains(&(m.clone(), c.clone())))
+                .count();
+            let too_many = inferred > MAX_INFERRED_CLOUD_REMOVALS;
+            if too_many {
+                warn!(
+                    inferred,
+                    limit = MAX_INFERRED_CLOUD_REMOVALS,
+                    "membership removal reconcile: more memberships look removed here than one reconcile may delete in the cloud (a restored or rebuilt database looks like this) — none deleted"
+                );
+            }
             for (member, collection, here) in judged {
                 if cancel.is_cancelled() {
                     break;
@@ -3535,6 +3627,8 @@ impl PushSweepContext {
                         self.forget_member_of(&collection, &member).await;
                         forgotten = true;
                     }
+                    // Removed on this device, but not this many at once (see above).
+                    (false, true) if too_many => {}
                     // Removed on this device.
                     (false, true) => match self
                         .writer
@@ -3547,7 +3641,8 @@ impl PushSweepContext {
                             done.removed_in_cloud += 1;
                         }
                         Ok(WriteOutcome::NotApplied) => {
-                            warn!(member = %member, collection = %collection, "membership removal reconcile: the database refused the removal — kept in the cloud")
+                            warn!(member = %member, collection = %collection, "membership removal reconcile: the database refused the removal — kept in the cloud");
+                            self.report_refused_removal(jwt, &member, &collection).await;
                         }
                         Err(e) => {
                             warn!(member = %member, collection = %collection, error = %e, "membership removal reconcile: delete errored — retried next connect")
@@ -3595,6 +3690,27 @@ impl PushSweepContext {
             );
         }
         Ok(done)
+    }
+
+    /// A removal made here was refused by the database: tell the person (see
+    /// [`nodespace_sync::push::supabase::report_refused_removal`]).
+    async fn report_refused_removal(&self, jwt: &str, member: &str, collection: &str) {
+        let note_text = self
+            .node_service
+            .get_node(member)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.content);
+        nodespace_sync::push::supabase::report_refused_removal(
+            self.conflicts.as_ref(),
+            &self.writer,
+            jwt,
+            member,
+            collection,
+            note_text,
+        )
+        .await;
     }
 
     /// Record, for every membership of a content node that this device holds and the
@@ -4695,8 +4811,23 @@ mod tests {
                         .expect("seen lock")
                         .push((method.clone(), path.clone(), body));
                     let (status, body) = script(&method, &path);
+                    // A read that asks for the exact count gets it, as PostgREST answers:
+                    // the rows the script serves are the whole answer.
+                    let range = if head.to_ascii_lowercase().contains("prefer: count=exact") {
+                        let rows = serde_json::from_str::<Vec<serde_json::Value>>(&body)
+                            .map(|r| r.len())
+                            .unwrap_or(0);
+                        let span = if rows == 0 {
+                            "*".to_string()
+                        } else {
+                            format!("0-{}", rows - 1)
+                        };
+                        format!("Content-Range: {span}/{rows}\r\n")
+                    } else {
+                        String::new()
+                    };
                     let resp = format!(
-                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\n{range}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len(),
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -10640,6 +10771,227 @@ mod tests {
         let d = deletes(&seen.lock().unwrap());
         assert_eq!(d.len(), 1, "{d:?}");
         assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+    }
+
+    /// `n` notes filed in the collection, all recorded as synced cloud edges and then all
+    /// taken out of it locally (the state a restored database looks like to the base).
+    async fn many_filed_then_lost(
+        ns: &Arc<NodeService>,
+        sync_state: &Arc<Mutex<SyncStateManager>>,
+        n: usize,
+    ) -> Vec<String> {
+        use nodespace_core::Node;
+        ns.create_node(Node::new_with_id(
+            COLL.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let mut members = Vec::new();
+        for i in 0..n {
+            let id = format!("00000000-0000-4000-8000-0000000002{i:02}");
+            ns.create_node(Node::new_with_id(
+                id.clone(),
+                "text".into(),
+                format!("note {i}"),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+            ns.create_relationship(&id, "member_of", COLL, serde_json::json!({}))
+                .await
+                .unwrap();
+            ns.delete_relationship(&id, "member_of", COLL)
+                .await
+                .unwrap();
+            sync_state.lock().await.record_edge_endpoints(
+                &nodespace_sync::push::postgrest::member_of_edge_id(COLL, &id),
+                COLL,
+                &id,
+            );
+            members.push(id);
+        }
+        members
+    }
+
+    /// A cloud holding every membership in `members` for `COLL`.
+    fn cloud_holding(members: &[String]) -> Arc<CloudScript> {
+        let rows = format!(
+            "[{}]",
+            members
+                .iter()
+                .map(|m| format!(r#"{{"in_node":"{COLL}","out_node":"{m}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        Arc::new(
+            move |method, path| match (method, path.split('?').next().unwrap_or("")) {
+                ("DELETE", _) => (200, r#"[{"id":"e"}]"#.to_string()),
+                ("GET", "/rest/v1/relationships") => (200, rows.clone()),
+                _ => (200, "[]".to_string()),
+            },
+        )
+    }
+
+    /// A restored or rebuilt database that kept the old sync state has lost memberships
+    /// nobody removed. A few look like a person's removals and are sent; more than the
+    /// limit are what a restore looks like and none is deleted in the cloud, where they
+    /// would disappear for everyone. They stay in the base for the next connect.
+    #[tokio::test]
+    async fn reconcile_does_not_delete_a_batch_of_inferred_removals() {
+        for (n, deleted) in [
+            (MAX_INFERRED_CLOUD_REMOVALS, true),
+            (MAX_INFERRED_CLOUD_REMOVALS + 1, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+            let members: Vec<String> = (0..n)
+                .map(|i| format!("00000000-0000-4000-8000-0000000002{i:02}"))
+                .collect();
+            let (base, seen) = spawn_scripted_cloud(cloud_holding(&members)).await;
+            let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            many_filed_then_lost(&ns, &st, n).await;
+
+            let done = ctx
+                .reconcile_member_of_removals("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+
+            let sent = deletes(&seen.lock().unwrap()).len();
+            let kept = st.lock().await.edge_endpoints_snapshot().len();
+            if deleted {
+                assert_eq!(sent, n, "{n} removals are within the limit");
+                assert_eq!(done.removed_in_cloud, n);
+                assert_eq!(kept, 0, "the sent removals leave the base");
+            } else {
+                assert_eq!(sent, 0, "{n} removals are past the limit: none deleted");
+                assert_eq!(done, MemberOfReconcile::default());
+                assert_eq!(kept, n, "and they stay in the base for the next connect");
+            }
+        }
+    }
+
+    /// The database refusing a removal made here (a restricted collection) is reported:
+    /// a record with the note's text in the local journal, once, while the cloud edge and
+    /// the base stay.
+    #[tokio::test]
+    async fn reconcile_reports_a_removal_the_database_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, _seen) = spawn_scripted_cloud(membership_cloud(true, 2, "[]")).await;
+        let (mut ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (journal, _local) = sweep_with_conflicts(&mut ctx, dir.path());
+        filed_note(&ns, &st, true, false).await;
+
+        for _ in 0..2 {
+            ctx.reconcile_member_of_removals("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+        }
+
+        let records = journal.read_all();
+        assert_eq!(
+            records.len(),
+            1,
+            "told once, not on every connect: {records:?}"
+        );
+        assert_eq!(records[0].node_id, MEMBER);
+        assert_eq!(records[0].cause, ConflictCause::Rls);
+        assert_eq!(records[0].losing_content.as_deref(), Some("a note"));
+    }
+
+    /// An owed removal the database refuses when it is finally sent is reported too.
+    #[tokio::test]
+    async fn reconcile_reports_an_owed_removal_the_database_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, _seen) = spawn_scripted_cloud(membership_cloud(true, 2, "[]")).await;
+        let (mut ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let (journal, _local) = sweep_with_conflicts(&mut ctx, dir.path());
+        filed_note(&ns, &st, false, false).await;
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+        let records = journal.read_all();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].cause, ConflictCause::Rls);
+    }
+
+    /// A removal that was owed, then undone: the note was filed in the collection again
+    /// while the live push was not running to withdraw the debt. Connecting must not
+    /// delete the cloud edge the person put back.
+    #[tokio::test]
+    async fn reconcile_withdraws_an_owed_removal_the_note_was_filed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        // Filed and recorded as synced, and filed (still) here, with a removal owed.
+        filed_note(&ns, &st, true, true).await;
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(deletes(&seen.lock().unwrap()).is_empty(), "nothing deleted");
+        assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+        assert!(
+            st.lock().await.edge_endpoints(&edge).is_some(),
+            "the membership is still a synced edge"
+        );
+    }
+
+    /// A database restored from an older backup under the sync state that tracks it: the
+    /// stamp the backup carries is not the one the state wrote last, so the session
+    /// forgets the base before anything can read the memberships the backup lacks as
+    /// removals. The same database restarted keeps its base.
+    #[tokio::test]
+    async fn a_restored_database_is_not_judged_against_the_base_of_the_one_it_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let st = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
+
+        // The first session stamps both and learns a membership.
+        tie_state_to_database(&ns, &st).await;
+        st.lock().await.record_edge_endpoints(&edge, COLL, MEMBER);
+        let backup_stamp = crate::sync_settings::get_db_stamp(&ns)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The next session of the same database keeps the base and renews the stamp.
+        tie_state_to_database(&ns, &st).await;
+        assert!(st.lock().await.edge_endpoints(&edge).is_some());
+        let renewed = crate::sync_settings::get_db_stamp(&ns)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(renewed, backup_stamp, "renewed at every session start");
+
+        // A restore: the database goes back to what the backup held.
+        crate::sync_settings::set_db_stamp(&ns, &backup_stamp)
+            .await
+            .unwrap();
+        tie_state_to_database(&ns, &st).await;
+        assert!(
+            st.lock().await.edge_endpoints(&edge).is_none(),
+            "the base of the replaced database is forgotten"
+        );
     }
 
     /// An owed removal the cloud cannot take yet stays owed for the next connect.

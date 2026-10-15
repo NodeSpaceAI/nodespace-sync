@@ -433,6 +433,51 @@ async fn settle_member_removal(
     }
 }
 
+/// The database refused a removal from a collection (a restricted collection the person
+/// may not change): the cloud edge stands, and the next pull puts the membership back.
+/// Tell the person, as a refused edit is told: a notice, and a record in the local
+/// journal (the Saved copies list), whose text is the note.
+///
+/// A delete that removed nothing is also what an edge that is already gone looks like, so
+/// the cloud is asked whether the edge is still there; only a standing edge is a refusal.
+/// A failed read says nothing and tells nothing. `conflicts` is `None` for a session
+/// without a journal.
+pub async fn report_refused_removal(
+    conflicts: Option<&ConflictHandling>,
+    writer: &PostgrestWriter,
+    jwt: &str,
+    member: &str,
+    collection: &str,
+    note_text: Option<String>,
+) {
+    let Some(conflicts) = conflicts else {
+        return;
+    };
+    let pair = (member.to_string(), collection.to_string());
+    match writer
+        .member_of_edges_present(jwt, std::slice::from_ref(&pair))
+        .await
+    {
+        Ok(present) if present.contains(&pair) => {
+            warn!(
+                member,
+                collection,
+                "member_of removal refused by the database: the note stays in the collection"
+            );
+            let edit = SupersededEdit::new(member, ConflictCause::Rls).losing(
+                note_text,
+                Some(json!({ "removed_from_collection": collection })),
+                None,
+            );
+            let _ = conflicts.journal().record(&edit);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            debug!(member, collection, error = %e, "refused removal: could not read whether the edge stands, nothing reported")
+        }
+    }
+}
+
 /// The cloud holds the snapshot at `local_version` although the sweep mark is
 /// withheld on purpose (a parent-edge move did not finish): remember that, durably.
 async fn record_confirmed_only(
@@ -2594,7 +2639,7 @@ where
             );
             return Ok(());
         }
-        match (self.fetch)(member.to_string()).await? {
+        let note_text = match (self.fetch)(member.to_string()).await? {
             None => {
                 debug!(
                     member,
@@ -2609,7 +2654,29 @@ where
                 );
                 return Ok(());
             }
-            Some(_) => {}
+            Some(p) => p
+                .row
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
+        // An AI chat (or anything under one) stays on the device: nothing is sent for it
+        // and nothing may be owed. Judged here, before the debt is written, so no path
+        // into this handler can leave a removal owed that the writer then refuses to send.
+        if !self
+            .writer
+            .chat_gate()
+            .permits(Subject::Edge {
+                from: member,
+                to: collection,
+            })
+            .await
+        {
+            debug!(
+                member,
+                "supabase push: a removal from a collection of an AI chat stays on the device"
+            );
+            return Ok(());
         }
         // Owe the delete durably BEFORE sending it: if it cannot be sent (offline, a 5xx)
         // it is the only record of the removal, and while it is owed a pull of this edge
@@ -2629,11 +2696,20 @@ where
                     collection,
                     "supabase push: member_of delete removed nothing (already gone, or the database refused it)"
                 );
+                report_refused_removal(
+                    self.conflicts.as_ref(),
+                    &self.writer,
+                    &self.token(),
+                    member,
+                    collection,
+                    note_text,
+                )
+                .await;
             }
         }
         // Landed, already gone, or refused: nothing more is owed. A refused removal
         // leaves the edge in the cloud and the pull may bring the membership back, which
-        // is the database's decision standing.
+        // is the database's decision standing (the person has been told, above).
         settle_member_removal(&self.sync_state, collection, member).await;
         Ok(())
     }
@@ -3747,6 +3823,121 @@ mod tests {
             state.lock().await.edge_endpoints(&edge).is_none(),
             "the removed edge is no longer a synced base"
         );
+    }
+
+    /// A cloud that answers a member_of DELETE with `delete_status`/`delete_body` and the
+    /// presence read (a GET of the edge) with the edge standing or not.
+    fn removal_cloud(
+        delete: (u16, &'static str),
+        edge_stands: bool,
+    ) -> Arc<crate::push::test_server::HeaderScript> {
+        Arc::new(move |_, path| {
+            if path.starts_with("/rest/v1/relationships?") && path.contains("select=in_node") {
+                let rows = if edge_stands {
+                    r#"[{"in_node":"coll-a","out_node":"note-1"}]"#
+                } else {
+                    "[]"
+                };
+                let total = if edge_stands { 1 } else { 0 };
+                (
+                    200,
+                    vec![("Content-Range".to_string(), format!("0-0/{total}"))],
+                    rows.to_string(),
+                )
+            } else {
+                (delete.0, Vec::new(), delete.1.to_string())
+            }
+        })
+    }
+
+    /// The database refuses to take a note out of a restricted collection and the edge
+    /// stands: the person is told (a notice and a record in the local journal, with the
+    /// note's text), instead of the membership silently coming back on the next pull. A
+    /// delete that removed nothing because the edge is already gone tells nobody.
+    #[tokio::test]
+    async fn a_refused_removal_is_reported_and_an_already_gone_edge_is_not() {
+        use crate::push::test_server;
+        for (edge_stands, reported) in [(true, 1usize), (false, 0usize)] {
+            let (base, _seen, _requests) =
+                test_server::spawn_recording_with_headers(removal_cloud((200, "[]"), edge_stands))
+                    .await;
+            let (handling, _local, _dir) = handling(true);
+            let consumer =
+                test_consumer_full(&base, typed_fetch("text"), None, Some(handling.clone()));
+
+            consumer
+                .handle_rel_delete("node:note-1", "node:coll-a", "member_of", None)
+                .await
+                .unwrap();
+
+            let records = handling.journal().read_all();
+            assert_eq!(records.len(), reported, "edge stands: {edge_stands}");
+            if reported == 1 {
+                assert_eq!(records[0].node_id, "note-1");
+                assert_eq!(records[0].cause, ConflictCause::Rls);
+                assert_eq!(records[0].losing_content.as_deref(), Some("x"));
+            }
+        }
+    }
+
+    /// A 4xx from the database is its final answer too: the removal is refused, reported
+    /// once, and no longer owed.
+    #[tokio::test]
+    async fn a_removal_refused_with_a_client_error_is_reported_and_settled() {
+        use crate::push::test_server;
+        let (base, _seen, _requests) = test_server::spawn_recording_with_headers(removal_cloud(
+            (403, r#"{"code":"42501","message":"denied"}"#),
+            true,
+        ))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let (handling, _local, _jdir) = handling(true);
+        let consumer = test_consumer_full(
+            &base,
+            typed_fetch("text"),
+            Some(state.clone()),
+            Some(handling.clone()),
+        );
+
+        consumer
+            .handle_rel_delete("node:note-1", "node:coll-a", "member_of", None)
+            .await
+            .unwrap();
+
+        assert_eq!(handling.journal().read_all().len(), 1);
+        assert!(!state
+            .lock()
+            .await
+            .has_pending_member_removal("coll-a", "note-1"));
+    }
+
+    /// A removal from a collection of an AI chat stays on the device: nothing is sent and
+    /// nothing is owed (the debt would never be payable).
+    #[tokio::test]
+    async fn a_removal_of_a_chats_note_is_not_owed() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (200, "[]".to_string()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+        consumer.writer.chat_gate().note_chat("note-1");
+
+        consumer
+            .handle_member_of_delete("node:note-1", "node:coll-a")
+            .await
+            .unwrap();
+
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(!state
+            .lock()
+            .await
+            .has_pending_member_removal("coll-a", "note-1"));
     }
 
     /// Three removals never reach the cloud: out of the default collection (the note

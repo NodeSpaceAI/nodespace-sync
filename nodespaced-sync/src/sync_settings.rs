@@ -88,7 +88,7 @@ impl NodeBehavior for SyncDatabaseSettingsBehavior {
                 ));
             }
         }
-        for field in ["bound_tenant_schema", "bound_tenant_collection"] {
+        for field in ["bound_tenant_schema", "bound_tenant_collection", "db_stamp"] {
             if let Some(value) = bucket.get(field).filter(|v| !v.is_null()) {
                 if !value.is_string() {
                     return Err(NodeValidationError::InvalidProperties(format!(
@@ -324,6 +324,22 @@ pub async fn set_bound_tenant(
     .await
 }
 
+/// The stamp this database carries for the sync state that tracks it (see
+/// [`nodespace_sync::state::SyncStateData::db_stamp`]), or `None` when it holds none.
+/// The field is written with the other Sync fields on the settings node; the subtype's
+/// schema need not declare it (a database created before it existed takes it too).
+pub async fn get_db_stamp(ns: &NodeService) -> Result<Option<String>, NodeServiceError> {
+    Ok(read_field(ns, "db_stamp")
+        .await?
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|s| !s.is_empty()))
+}
+
+/// Write the stamp the sync state tracks this database by.
+pub async fn set_db_stamp(ns: &Arc<NodeService>, stamp: &str) -> Result<(), NodeServiceError> {
+    write_fields(ns, vec![("db_stamp", json!(stamp))]).await
+}
+
 /// The registry extension entries that mirror a binding, for
 /// `DatabaseManager::set_extensions`. `None` for both removes the mirror.
 pub fn registry_binding_entries(
@@ -416,6 +432,25 @@ mod tests {
                     .clone(),
             ),
         }
+    }
+
+    /// The stamp is written on the settings node, read back, and renewed; a database that
+    /// never held one reads as none. It does not disturb the other Sync fields.
+    #[tokio::test]
+    async fn the_database_stamp_round_trips_beside_the_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path().join("db.sqlite")).await;
+        assert_eq!(get_db_stamp(&ns).await.unwrap(), None);
+
+        set_sync_enabled(&ns, true).await.unwrap();
+        set_db_stamp(&ns, "stamp-1").await.unwrap();
+        assert_eq!(get_db_stamp(&ns).await.unwrap().as_deref(), Some("stamp-1"));
+        set_db_stamp(&ns, "stamp-2").await.unwrap();
+        assert_eq!(get_db_stamp(&ns).await.unwrap().as_deref(), Some("stamp-2"));
+        assert!(
+            get_sync_enabled(&ns).await.unwrap(),
+            "other fields are kept"
+        );
     }
 
     #[test]
