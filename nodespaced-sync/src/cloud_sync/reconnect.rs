@@ -123,9 +123,10 @@ pub struct ReconcileWitness {
 }
 
 use super::apply::{
-    apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched,
-    cold_rel_cursor_advance, is_node_delete, reconcile_mentions_sweep, ColdRelSweep, EdgeCache,
-    OrderCache, PageApplyOutcome,
+    apply_change, apply_cold_rel_sweep_batched, apply_node_upserts_batched, buffer_holds_any,
+    buffered_edge_endpoints, cold_rel_cursor_advance, is_node_delete, link_of,
+    reconcile_mentions_sweep, ColdRelSweep, EdgeCache, EdgeLink, LiveEdges, OrderCache,
+    PageApplyOutcome, UNRESOLVED_RETRY_AFTER,
 };
 use super::status::{check_workspace_status, WorkspaceStatus};
 use super::SyncConfig;
@@ -181,6 +182,7 @@ pub async fn run_catch_up_cycle(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     progress_tx: &watch::Sender<String>,
+    live: &LiveEdges,
 ) -> bool {
     // The workspace status comes first. A suspended or removed identity reads an EMPTY
     // `my_collection_ids()`, which taken literally is "access to every collection
@@ -205,7 +207,7 @@ pub async fn run_catch_up_cycle(
     // revocation). The shared CycleToken makes that ordering compile-time required
     // and runtime-checked, not an artifact of the call order here.
     let cycle = CycleToken::mint();
-    let pending = run_reconnect_replay(config, jwt, ns, sync_state, cycle, progress_tx).await;
+    let pending = run_reconnect_replay(config, jwt, ns, sync_state, cycle, progress_tx, live).await;
     // The workspace person is local now (it is the first row a member's replay
     // brings): fold the member's own seeded person into it, closing any collision
     // an earlier build left open.
@@ -367,6 +369,7 @@ pub async fn run_reconnect_replay(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     cycle: CycleToken,
     progress_tx: &watch::Sender<String>,
+    live: &LiveEdges,
 ) -> Option<PendingCursorAdvance> {
     let cursor = sync_state.lock().await.last_sync_cursor();
     // Bound the replay client with the same 30s timeout as the other startup-sweep
@@ -392,19 +395,14 @@ pub async fn run_reconnect_replay(
             // replayed again on the next reconnect, never silently skipped.
             let mut applied_up_to = cursor;
             let mut halted = false;
-            // Buffer has_child edges that race ahead of their nodes within this
-            // replay batch; each NodeUpsert drains the now-applicable ones so a
-            // freshly-started daemon's children aren't left orphaned (see
-            // apply_change / drain_pending_edges).
-            let pending_edges = Arc::new(Mutex::new(Vec::new()));
-            // Persistent, not a throwaway `EdgeCache::default()` — a has_child
-            // edge id learned by an earlier replay/session still resolves a
+            // The live path's buffer and sibling orders, not copies: an edge buffered
+            // here waits for a node the live stream may deliver later, and an edge the
+            // live stream buffered attaches when this replay lands its node (see
+            // apply_change / drain_pending_edges). The cache is persistent, so a
+            // has_child edge id learned by an earlier replay/session still resolves a
             // later `RelDeleteById`.
-            let order_cache: OrderCache = Arc::new(Mutex::new(
-                EdgeCache::persistent(sync_state)
-                    .await
-                    .with_chat_gate(chat_gate_for(ns, sync_state).await),
-            ));
+            let pending_edges = live.pending_edges.clone();
+            let order_cache = live.order_cache.clone();
             let n = applies.len();
             let mut applied_count = 0usize;
             // Apply in pages — one `bulk_create`/`bulk_update` transaction per page,
@@ -565,6 +563,10 @@ pub async fn run_reconnect_replay(
             // cursors live in the one state file and are wiped together). This
             // replaces the interim "sweep all edges from 0 every reconnect".
             let rel_cursor = sync_state.lock().await.last_rel_cursor();
+            // The sweep's batch max and the buffered links, when the only thing that held
+            // the cursor below it was edges waiting for their nodes (see below).
+            let mut held_by_buffered: Option<(u64, Vec<EdgeLink>)> = None;
+            live.note_pulled(applies.iter().filter_map(|c| c.sync_seq()).max(), None);
             match replay_relationships_since(
                 &http,
                 &config.base_url,
@@ -577,6 +579,7 @@ pub async fn run_reconnect_replay(
             {
                 Ok((rel_applies, rel_max)) => {
                     let rn = rel_applies.len();
+                    live.note_pulled(None, rel_max);
                     // Cold-sweep fast path: on a from-scratch sweep
                     // (`rel_cursor == None`) every parent is fresh, so the has_child
                     // bulk applies in ONE transaction instead of one create_parent_edge
@@ -620,6 +623,11 @@ pub async fn run_reconnect_replay(
                         // lost). A re-pull of an already-applied edge is idempotent.
                         let mut applied_through: Option<u64> = None;
                         let mut gap = false;
+                        // Links this sweep buffered, and whether any edge was held back
+                        // WITHOUT a buffer entry (failed, or a member_of edge): the buffer
+                        // cannot say when such an edge applies, so it keeps the cursor held.
+                        let mut deferred_links: Vec<EdgeLink> = Vec::new();
+                        let mut gap_unbuffered = false;
                         // Same render-coalescing for the edge sweep — one burst, not
                         // one re-render per edge.
                         let rel_batch = ns.begin_batch_emit();
@@ -632,6 +640,7 @@ pub async fn run_reconnect_replay(
                                     } if rel.sync_seq >= 0 => Some(rel.sync_seq as u64),
                                     _ => None,
                                 };
+                            let link = link_of(&change);
                             match apply_change(ns, &pending_edges, &order_cache, change)
                                 .await
                                 .map(|a| a.durable)
@@ -643,7 +652,19 @@ pub async fn run_reconnect_replay(
                                     }
                                 }
                                 Ok(true) => {} // applied, but after a gap — hold the cursor
-                                _ => gap = true, // buffered (Ok(false)) or failed (Err)
+                                Ok(false) => {
+                                    gap = true;
+                                    match link {
+                                        // buffered: its node has not landed
+                                        Some(link) => deferred_links.push(link),
+                                        // deferred without a buffer entry (a member_of edge)
+                                        None => gap_unbuffered = true,
+                                    }
+                                }
+                                Err(()) => {
+                                    gap = true;
+                                    gap_unbuffered = true;
+                                }
                             }
                             rel_count += 1;
                             if rel_count.is_multiple_of(PROGRESS_EMIT_EVERY) {
@@ -658,6 +679,9 @@ pub async fn run_reconnect_replay(
                                          // No gap → safe to jump to the batch max (covers no-op RelUpserts
                                          // that carry a seq but apply trivially); otherwise the low-water mark.
                         let advance = if gap { applied_through } else { rel_max };
+                        if let (true, Some(max)) = (gap && !gap_unbuffered, rel_max) {
+                            held_by_buffered = Some((max, deferred_links));
+                        }
                         if let Some(rc) = advance {
                             sync_state.lock().await.set_rel_cursor(rc);
                         }
@@ -673,6 +697,25 @@ pub async fn run_reconnect_replay(
                 }
                 Err(e) => {
                     warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
+                }
+            }
+            // Edges the sweep could not apply wait in the buffer for a node this device
+            // does not hold. The node replay above fetches by cursor and cannot reach a
+            // node that lies below it (Realtime dropped it or is late with it), and no
+            // later cycle may come, so fetch those nodes by id now.
+            // A halted replay (a failed row) still gets this: it only lands nodes the
+            // edges name, through the same gated path as any pulled row.
+            fetch_nodes_for_buffered_edges(&http, config, jwt, ns, sync_state, live).await;
+            // The gap that held the relationship cursor was those buffered edges: with
+            // them attached the cursor can pass the batch, or every cycle would pull and
+            // re-apply the whole batch again.
+            // (An edge dropped from a full buffer is no longer held either: that is the
+            // buffer's own oldest-first loss policy, warned about where it happens. And a
+            // concurrent live drain can hold a link between buffer and re-buffer for a
+            // moment; the window is tiny and the next cycle's sweep would re-pull it.)
+            if let Some((rel_max, links)) = held_by_buffered {
+                if !buffer_holds_any(&live.pending_edges, &links).await {
+                    sync_state.lock().await.set_rel_cursor(rel_max);
                 }
             }
             // Mentions reconciliation sweep. The node replay reconciles each node's
@@ -706,6 +749,117 @@ pub async fn run_reconnect_replay(
             None
         }
     }
+}
+
+/// The most nodes one cycle fetches for buffered edges. A buffer naming more is
+/// worked down over the following cycles: ids the cloud could not give are set aside
+/// (`LiveEdges::unresolved`) for a while, so they do not hold the rest back.
+const MAX_BUFFERED_EDGE_FETCH: usize = 2_000;
+
+/// How many unresolved ids are remembered; past it the map starts over.
+const MAX_UNRESOLVED_REMEMBERED: usize = 20_000;
+
+/// Fetch, by id, the nodes the buffered edges name and this device does not hold, and
+/// apply them (an applied node attaches the edges waiting for it). A node the cloud
+/// does not give this person (deleted, or outside what they may read) stays missing,
+/// is left alone for a while, and its edges stay buffered (held once, and
+/// capped like any other).
+async fn fetch_nodes_for_buffered_edges(
+    http: &reqwest::Client,
+    config: &SyncConfig,
+    jwt: &str,
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    live: &LiveEdges,
+) {
+    let named = buffered_edge_endpoints(&live.pending_edges).await;
+    if named.is_empty() {
+        return;
+    }
+    let present = match ns.store().get_nodes_by_ids(&named).await {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            warn!(error = %e, "reconnect replay: could not tell which nodes the buffered edges wait for");
+            return;
+        }
+    };
+    let mut missing: Vec<String> = {
+        let unresolved = live.unresolved.lock().await;
+        named
+            .into_iter()
+            .filter(|id| {
+                !present.contains_key(id)
+                    && unresolved
+                        .get(id)
+                        .is_none_or(|at| at.elapsed() >= UNRESOLVED_RETRY_AFTER)
+            })
+            .collect()
+    };
+    missing.truncate(MAX_BUFFERED_EDGE_FETCH);
+    if missing.is_empty() {
+        return;
+    }
+    let applies = match replay_nodes_by_ids(
+        http,
+        &config.base_url,
+        &config.anon_key,
+        &config.schema,
+        jwt,
+        &missing,
+    )
+    .await
+    {
+        Ok(applies) => applies,
+        Err(e) => {
+            warn!(error = %e, "reconnect replay: could not fetch the nodes the buffered edges wait for — they stay buffered");
+            return;
+        }
+    };
+    let mut landed = 0usize;
+    {
+        let _batch = ns.begin_batch_emit();
+        for change in &applies {
+            // Deletes belong to the cursor path, as in the gained-collection replay.
+            if is_node_delete(change) {
+                continue;
+            }
+            let apply_gate = sync_state.lock().await.apply_gate();
+            let _apply_step = apply_gate.lock().await;
+            if apply_gained_row(
+                ns,
+                sync_state,
+                &live.pending_edges,
+                &live.order_cache,
+                change,
+            )
+            .await
+            {
+                landed += 1;
+            }
+        }
+    }
+    // What did not land (not given, given as deleted, or failed to apply) is left alone
+    // for a while, then asked for again.
+    if let Ok(now) = ns.store().get_nodes_by_ids(&missing).await {
+        let mut unresolved = live.unresolved.lock().await;
+        unresolved.retain(|_, at| at.elapsed() < UNRESOLVED_RETRY_AFTER);
+        if unresolved.len() >= MAX_UNRESOLVED_REMEMBERED {
+            unresolved.clear();
+        }
+        let at = std::time::Instant::now();
+        unresolved.extend(
+            missing
+                .iter()
+                .filter(|id| !now.contains_key(*id))
+                .map(|id| (id.clone(), at)),
+        );
+    }
+    info!(
+        wanted = missing.len(),
+        fetched = applies.len(),
+        landed,
+        "reconnect replay: fetched the nodes buffered edges were waiting for"
+    );
 }
 
 /// Persist the reconnect replay's withheld cursor advance — the ONLY place the
@@ -2063,8 +2217,16 @@ mod tests {
         let (ns2, state2) = (ns.clone(), sync_state.clone());
         let replay = tokio::spawn(async move {
             let (tx, _rx) = watch::channel(String::new());
-            let _ =
-                run_reconnect_replay(&config, "jwt", &ns2, &state2, CycleToken::mint(), &tx).await;
+            let _ = run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns2,
+                &state2,
+                CycleToken::mint(),
+                &tx,
+                &LiveEdges::empty(),
+            )
+            .await;
         });
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(
@@ -2074,5 +2236,371 @@ mod tests {
         drop(held);
         replay.await.unwrap();
         assert!(ns.get_node(ID).await.unwrap().is_some(), "then it applies");
+    }
+
+    /// A cloud mock: the cursor node replay gets `since_rows`, a node fetch by id gets
+    /// `by_id_rows`, the edge replay gets `edge_rows`, everything else an empty list.
+    async fn spawn_replay_cloud(
+        since_rows: String,
+        by_id_rows: String,
+        edge_rows: String,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let by_id_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = by_id_requests.clone();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (since_rows, by_id_rows, edge_rows) =
+                    (since_rows.clone(), by_id_rows.clone(), edge_rows.clone());
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = head.lines().next().unwrap_or("").to_string();
+                    let body = if first.contains("/rest/v1/nodes") {
+                        if first.contains("id=in.") {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            by_id_rows
+                        } else {
+                            since_rows
+                        }
+                    } else if first.contains("/rest/v1/relationships") {
+                        edge_rows
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), by_id_requests)
+    }
+
+    const REPLAY_PARENT: &str = "00000000-0000-4000-8000-0000000000d1";
+    const REPLAY_SIBLING: &str = "00000000-0000-4000-8000-0000000000d2";
+    const REPLAY_CHILD: &str = "00000000-0000-4000-8000-0000000000d3";
+
+    /// A replay's database: the parent and one existing child of it, and the cloud
+    /// row of a second child that the live stream's edge arrived ahead of.
+    async fn replay_fixture(
+        since_rows: String,
+        by_id_rows: String,
+        edge_rows: String,
+    ) -> (
+        Arc<NodeService>,
+        Arc<Mutex<SyncStateManager>>,
+        SyncConfig,
+        tempfile::TempDir,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (cloud, by_id_requests) = spawn_replay_cloud(since_rows, by_id_rows, edge_rows).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(SqliteStore::new(dir.path().join("db")).await.unwrap());
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store).await.unwrap(),
+        ));
+        for (id, content) in [(REPLAY_PARENT, "parent"), (REPLAY_SIBLING, "sibling")] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                content.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_parent_edge(REPLAY_SIBLING, REPLAY_PARENT, InsertPosition::End)
+            .await
+            .unwrap();
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let config = crate::cloud_sync::subtree_gate::test_support::test_config(cloud);
+        (ns, sync_state, config, dir, by_id_requests)
+    }
+
+    fn child_row() -> String {
+        format!(
+            r#"[{{"id":"{REPLAY_CHILD}","node_type":"text","content":"late child","properties":{{}},"version":1,"modified_at":"2026-01-01T00:00:00Z","sync_seq":5,"is_deleted":false}}]"#
+        )
+    }
+
+    async fn children_of(ns: &Arc<NodeService>, parent: &str) -> Vec<String> {
+        ns.get_children(parent)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect()
+    }
+
+    /// The live stream delivers a parent link ahead of its note and buffers it; the
+    /// catch-up then brings the note. The catch-up must work on the live buffer, or
+    /// the link waits for a node that has already landed and the note stays
+    /// detached until the daemon restarts.
+    #[tokio::test]
+    async fn a_replay_attaches_the_edge_the_live_stream_buffered() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture(child_row(), "[]".into(), "[]".into()).await;
+        let live = LiveEdges::empty();
+        live.pending_edges
+            .lock()
+            .await
+            .push(super::super::apply::PendingEdge::HasChild {
+                child: REPLAY_CHILD.into(),
+                parent: REPLAY_PARENT.into(),
+                edge_at: None,
+            });
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+
+        assert!(ns.get_node(REPLAY_CHILD).await.unwrap().is_some());
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![REPLAY_SIBLING.to_string(), REPLAY_CHILD.to_string()],
+            "the buffered link attached the note that the replay landed"
+        );
+        assert!(live.pending_edges.lock().await.is_empty());
+    }
+
+    /// The buffered link carries the sender's sibling order, and the siblings' orders
+    /// are in the live cache: the replay places the note by them, not at the end.
+    #[tokio::test]
+    async fn a_replay_places_the_buffered_edge_by_the_live_sibling_orders() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture(child_row(), "[]".into(), "[]".into()).await;
+        let live = LiveEdges::empty();
+        super::super::apply::note_cloud_order(
+            &live.order_cache,
+            REPLAY_PARENT,
+            REPLAY_SIBLING,
+            2.0,
+        )
+        .await;
+        super::super::apply::note_cloud_order(&live.order_cache, REPLAY_PARENT, REPLAY_CHILD, 1.0)
+            .await;
+        live.pending_edges
+            .lock()
+            .await
+            .push(super::super::apply::PendingEdge::HasChild {
+                child: REPLAY_CHILD.into(),
+                parent: REPLAY_PARENT.into(),
+                edge_at: None,
+            });
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![REPLAY_CHILD.to_string(), REPLAY_SIBLING.to_string()],
+            "order 1.0 comes before the sibling at 2.0"
+        );
+    }
+
+    /// The edge reaches the device, its note does not: it lies below the node cursor
+    /// and Realtime never brought it. The edge sweep buffers the edge; the same cycle
+    /// fetches the note by id and attaches it, with no restart and no later cycle.
+    #[tokio::test]
+    async fn a_replay_fetches_the_node_a_buffered_edge_waits_for() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), child_row(), parent_edge_row()).await;
+        let live = LiveEdges::empty();
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![REPLAY_SIBLING.to_string(), REPLAY_CHILD.to_string()]
+        );
+        assert!(live.pending_edges.lock().await.is_empty());
+    }
+
+    fn parent_edge_row() -> String {
+        format!(
+            r#"[{{"id":"{}","in_node":"{REPLAY_PARENT}","out_node":"{REPLAY_CHILD}","relationship_type":"has_child","properties":{{"order":2.0}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::supabase::edge_id(REPLAY_PARENT, REPLAY_CHILD, "has_child")
+        )
+    }
+
+    /// A note the cloud does not give this person (deleted, or not theirs to read)
+    /// is asked for once: its edge stays buffered, and the next cycles do not repeat
+    /// the fetch for it.
+    #[tokio::test]
+    async fn a_replay_does_not_ask_again_for_a_node_the_cloud_did_not_give() {
+        let (ns, sync_state, config, _dir, requests) =
+            replay_fixture("[]".into(), "[]".into(), parent_edge_row()).await;
+        sync_state.lock().await.set_rel_cursor(1);
+        let live = LiveEdges::empty();
+        let (tx, _rx) = watch::channel(String::new());
+        for _ in 0..3 {
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &live,
+            )
+            .await;
+        }
+
+        assert!(ns.get_node(REPLAY_CHILD).await.unwrap().is_none());
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one fetch for the id, not one per cycle"
+        );
+        assert_eq!(
+            live.pending_edges.lock().await.len(),
+            1,
+            "the link is held once, however many cycles pulled it"
+        );
+        assert_eq!(
+            sync_state.lock().await.last_rel_cursor(),
+            Some(1),
+            "the edge is still waiting for its node: the cursor stays below it"
+        );
+    }
+
+    /// A sweep whose cursor a buffered edge held: once the fetch has attached that edge
+    /// the cursor passes the batch, so the next cycle does not pull it all again; and
+    /// the cycle reports that it found something, so another follows.
+    #[tokio::test]
+    async fn a_replay_releases_the_edge_cursor_once_the_buffered_edge_attached() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), child_row(), parent_edge_row()).await;
+        sync_state.lock().await.set_rel_cursor(1);
+        let live = LiveEdges::empty();
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+
+        assert_eq!(
+            children_of(&ns, REPLAY_PARENT).await,
+            vec![REPLAY_SIBLING.to_string(), REPLAY_CHILD.to_string()]
+        );
+        assert_eq!(sync_state.lock().await.last_rel_cursor(), Some(9));
+        assert!(live.take_pulled(), "edges past the highest seen: new");
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+        assert!(!live.take_pulled(), "the same edges again: nothing new");
+    }
+
+    /// A membership edge that cannot apply yet is deferred without a buffer entry, so
+    /// nothing could ever say it applied: the cursor stays held below it (a guard
+    /// against releasing it, not a test of the fetch).
+    #[tokio::test]
+    async fn a_deferred_membership_edge_keeps_the_edge_cursor_held() {
+        let edge = format!(
+            r#"[{{"id":"{}","in_node":"{REPLAY_PARENT}","out_node":"{REPLAY_CHILD}","relationship_type":"member_of","properties":{{}},"sync_seq":9,"created_at":"2026-01-01T00:00:00Z"}}]"#,
+            nodespace_sync::push::postgrest::member_of_edge_id(REPLAY_PARENT, REPLAY_CHILD)
+        );
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), edge).await;
+        sync_state.lock().await.set_rel_cursor(1);
+        let live = LiveEdges::empty();
+
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+
+        assert_eq!(
+            sync_state.lock().await.last_rel_cursor(),
+            Some(1),
+            "the member that has not landed holds the cursor"
+        );
+    }
+
+    /// Re-pulling rows an earlier cycle already saw is nothing new, so a held node
+    /// cursor does not chain follow-up cycles.
+    #[tokio::test]
+    async fn a_replay_of_rows_already_seen_finds_nothing_new() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture(child_row(), "[]".into(), "[]".into()).await;
+        let live = LiveEdges::empty();
+        let (tx, _rx) = watch::channel(String::new());
+        let cycle = || async {
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &live,
+            )
+            .await;
+        };
+        cycle().await;
+        assert!(live.take_pulled(), "the first sight of the row is new");
+        cycle().await;
+        assert!(!live.take_pulled(), "the same row again is not");
     }
 }

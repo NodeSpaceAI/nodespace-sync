@@ -46,9 +46,9 @@ use crate::pb::SyncStatusEvent;
 use super::apply::with_task_journal;
 use super::apply::{
     record_superseded_edit, set_process_journal, set_process_sync_state, superseded_local_edit,
-    DaemonApply, EdgeCache,
+    DaemonApply, EdgeCache, LiveEdges,
 };
-use super::bulk_catch_up::{BurstWatch, CountingApply, BURST_CHECK_EVERY};
+use super::bulk_catch_up::{BurstWatch, CountingApply, BURST_CHECK_EVERY, MAX_BULK_FOLLOW_UPS};
 use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
 use super::identity::jwt_email;
@@ -537,6 +537,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             order_cache,
             gap_catch_up: gap_catch_up.clone(),
         };
+        // What the catch-up cycles below share with that live path.
+        let live_edges = LiveEdges::new(apply.pending_edges.clone(), apply.order_cache.clone());
 
         // Consent gate for the LIVE push consumer. The sweep half of the push
         // path re-checks `get_sync_enabled` on every pass, but the live
@@ -817,6 +819,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let sweep_cancel = cancel.clone();
             let progress_tx = progress_tx.clone();
             let catch_up_lock = catch_up_lock.clone();
+            let live_edges = live_edges.clone();
             let rls_rejection = rls_rejection.clone();
             tokio::spawn(async move {
                 tokio::select! {
@@ -833,6 +836,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             &sync_service_local,
                             &sync_state,
                             &progress_tx,
+                            &live_edges,
                         )
                         .await;
                         // A cycle that found the workspace stopped (or failed) asks
@@ -871,6 +875,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let progress_tx = progress_tx.clone();
             let mut sweep_done_rx = sweep_done_rx.clone();
             let catch_up_lock = catch_up_lock.clone();
+            let live_edges = live_edges.clone();
             let rls_rejection = rls_rejection.clone();
             let push_recovered = push_recovered.clone();
             // The LIVE token bus, not the seed JWT: a gap caused by a token rotation
@@ -950,6 +955,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         &sync_service_local,
                         &sync_state,
                         &progress_tx,
+                        &live_edges,
                     )
                     .await;
                     drop(cycle);
@@ -1004,6 +1010,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let progress_tx = progress_tx.clone();
             let mut sweep_done_rx = sweep_done_rx.clone();
             let catch_up_lock = catch_up_lock.clone();
+            let live_edges = live_edges.clone();
             let task_token_rx = token_rx.clone();
             let rls_rejection = rls_rejection.clone();
             tokio::spawn(async move {
@@ -1022,6 +1029,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     }
                 }
                 let mut watch = BurstWatch::default();
+                let mut follow_ups = 0u32;
                 loop {
                     tokio::select! {
                         _ = task_cancel.cancelled() => return,
@@ -1043,6 +1051,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         &sync_service_local,
                         &sync_state,
                         &progress_tx,
+                        &live_edges,
                     )
                     .await;
                     drop(cycle);
@@ -1051,6 +1060,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         // reported the way the other catch-up tasks report it.
                         watch.retry();
                         rls_rejection.notify_one();
+                    } else if live_edges.take_pulled() && follow_ups < MAX_BULK_FOLLOW_UPS {
+                        // The import is still being written to the cloud (its parent links
+                        // are pushed after its notes, and Realtime may be late with them): a
+                        // cycle that found something new is followed by another, until one
+                        // finds nothing.
+                        follow_ups += 1;
+                        watch.retry();
+                    } else {
+                        follow_ups = 0;
                     }
                 }
             })

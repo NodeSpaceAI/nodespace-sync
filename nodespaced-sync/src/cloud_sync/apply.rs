@@ -250,15 +250,236 @@ pub enum PendingEdge {
 }
 
 impl PendingEdge {
-    /// Whether either endpoint of this edge is `node_id` — i.e. a just-landed node
-    /// makes the edge worth retrying.
-    fn references(&self, node_id: &str) -> bool {
+    /// Whether either endpoint of this edge is among `landed` — i.e. a just-landed
+    /// node makes the edge worth retrying.
+    fn references(&self, landed: &HashSet<String>) -> bool {
         match self {
-            PendingEdge::HasChild { child, parent, .. } => child == node_id || parent == node_id,
+            PendingEdge::HasChild { child, parent, .. } => {
+                landed.contains(child) || landed.contains(parent)
+            }
             PendingEdge::MemberOf { member, collection } => {
-                member == node_id || collection == node_id
+                landed.contains(member) || landed.contains(collection)
             }
         }
+    }
+
+    /// The link this edge is, whatever its sibling order or age: two entries with the
+    /// same key are the same link between the same two nodes.
+    fn link_key(&self) -> (bool, &str, &str) {
+        match self {
+            PendingEdge::HasChild { child, parent, .. } => (true, parent, child),
+            PendingEdge::MemberOf { member, collection } => (false, collection, member),
+        }
+    }
+}
+
+/// A buffered link: `(is has_child, parent or collection, child or member)`.
+pub(super) type EdgeLink = (bool, String, String);
+
+/// The link a pulled `has_child` edge row would be buffered as, matching
+/// [`PendingEdge::link_key`]. A per-row `member_of` edge that cannot apply is deferred
+/// without a buffer entry, so it has no link.
+pub(super) fn link_of(change: &RemoteApply) -> Option<EdgeLink> {
+    match change {
+        RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
+            Some((true, rel.in_node.clone(), rel.out_node.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the buffer still holds any of `links` (see [`link_of`]).
+pub(super) async fn buffer_holds_any(
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    links: &[EdgeLink],
+) -> bool {
+    let wanted: HashSet<(bool, &str, &str)> = links
+        .iter()
+        .map(|(k, a, b)| (*k, a.as_str(), b.as_str()))
+        .collect();
+    pending_edges
+        .lock()
+        .await
+        .iter()
+        .any(|e| wanted.contains(&e.link_key()))
+}
+
+/// Every node the buffered edges name, each once: the nodes a catch-up can fetch to
+/// let the edges apply.
+pub(super) async fn buffered_edge_endpoints(
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+) -> Vec<String> {
+    let buf = pending_edges.lock().await;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for edge in buf.iter() {
+        let (a, b) = match edge {
+            PendingEdge::HasChild { child, parent, .. } => (child, parent),
+            PendingEdge::MemberOf { member, collection } => (member, collection),
+        };
+        for id in [a, b] {
+            if seen.insert(id.clone()) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    ids
+}
+
+/// Put `edge` into the buffer. The same link is held once: a catch-up that pulls an
+/// edge again (its cursor is held while the edge cannot apply) replaces the entry
+/// instead of adding another, so repeated catch-ups never grow the buffer.
+fn buffer_edge(buf: &mut Vec<PendingEdge>, edge: PendingEdge) {
+    // One pass, no allocation: this runs once per buffered edge, under the buffer lock.
+    buf.retain(|held| held.link_key() != edge.link_key());
+    if buf.len() >= MAX_PENDING_EDGES {
+        buf.remove(0);
+        warn!(
+            cap = MAX_PENDING_EDGES,
+            "apply: pending-edge buffer full — dropped the oldest orphan"
+        );
+    }
+    buf.push(edge);
+}
+
+/// Put `edges` into the buffer in one pass over it. With `replace` an edge already
+/// held for the same link is replaced by the incoming one: it is what the cloud holds
+/// now, even where a live-buffered entry of the same link looks newer. Without it the
+/// held entry stays (a retry that failed again must not undo an edge buffered while
+/// it ran). With `replace` a re-pulled link moves to the back; at the cap the oldest
+/// entries go first, with a warning.
+fn buffer_edges(buf: &mut Vec<PendingEdge>, edges: Vec<PendingEdge>, replace: bool) {
+    if edges.is_empty() {
+        return;
+    }
+    // Which of the incoming edges to keep: the last of each link within the batch, and
+    // (when not replacing) none whose link is already held.
+    let keep: Vec<bool> = {
+        let mut last: HashMap<(bool, &str, &str), usize> = HashMap::new();
+        for (i, e) in edges.iter().enumerate() {
+            last.insert(e.link_key(), i);
+        }
+        let mut keep: Vec<bool> = edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| last[&e.link_key()] == i)
+            .collect();
+        if replace {
+            buf.retain(|h| !last.contains_key(&h.link_key()));
+        } else {
+            let held: HashSet<(bool, &str, &str)> = buf.iter().map(|h| h.link_key()).collect();
+            for (i, e) in edges.iter().enumerate() {
+                if held.contains(&e.link_key()) {
+                    keep[i] = false;
+                }
+            }
+        }
+        keep
+    };
+    let mut fresh: Vec<PendingEdge> = edges
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(e, k)| k.then_some(e))
+        .collect();
+    let excess = (buf.len() + fresh.len()).saturating_sub(MAX_PENDING_EDGES);
+    if excess > 0 {
+        // Drop the oldest rather than grow without bound — their nodes have
+        // almost certainly never coming (inaccessible/deleted).
+        let from_buf = excess.min(buf.len());
+        buf.drain(..from_buf);
+        fresh.drain(..(excess - from_buf));
+        warn!(
+            cap = MAX_PENDING_EDGES,
+            dropped = excess,
+            "apply: pending-edge buffer full — dropped the oldest orphans"
+        );
+    }
+    buf.extend(fresh);
+}
+
+/// The edge state a session's live apply path and its catch-up cycles share: the
+/// buffer of edges that arrived ahead of their nodes, and the cloud sibling orders
+/// those edges carry. Separate copies would leave an edge buffered by one path to
+/// nodes landed by the other (it would wait for good) and an edge placed among
+/// siblings whose orders only the other path knows (it would land at the end).
+#[derive(Clone)]
+pub struct LiveEdges {
+    pub pending_edges: Arc<Mutex<Vec<PendingEdge>>>,
+    pub order_cache: OrderCache,
+    /// Nodes a catch-up asked the cloud for by id (to let buffered edges apply) and
+    /// that did not land, with when: deleted, not readable by this person, or late.
+    /// They are asked for again only after [`UNRESOLVED_RETRY_AFTER`], so a buffer
+    /// full of edges to them costs no repeated fetch.
+    pub unresolved: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// What catch-up cycles found new since [`Self::take_pulled`] last looked: nodes
+    /// and edges past the highest sync_seq a cycle saw before. A
+    /// bulk change is still being written to the cloud while the first cycle runs, so
+    /// a cycle that found something is followed by another until one finds nothing.
+    /// Every catch-up task (startup, gap, bulk change) feeds it and the bulk-change
+    /// task reads it, so another task's cycle can start or end its chain: at most one
+    /// extra cheap cycle, and a session's first cycle always counts (nothing was seen
+    /// before it).
+    pulled: Arc<std::sync::atomic::AtomicU64>,
+    last_node_max: Arc<std::sync::atomic::AtomicU64>,
+    last_rel_max: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// How long a node the cloud did not give is left alone before it is asked for again.
+pub(super) const UNRESOLVED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Remember the cloud order of an edge, as the first (failed) attempt to apply it does.
+#[cfg(test)]
+pub(super) async fn note_cloud_order(cache: &OrderCache, parent: &str, child: &str, order: f64) {
+    cache
+        .lock()
+        .await
+        .order
+        .insert((parent.to_string(), child.to_string()), order);
+}
+
+impl LiveEdges {
+    /// The live path's state, shared with the catch-up cycles.
+    pub fn new(pending_edges: Arc<Mutex<Vec<PendingEdge>>>, order_cache: OrderCache) -> Self {
+        Self {
+            pending_edges,
+            order_cache,
+            unresolved: Arc::new(Mutex::new(HashMap::new())),
+            pulled: Arc::default(),
+            last_node_max: Arc::default(),
+            last_rel_max: Arc::default(),
+        }
+    }
+
+    /// A cycle saw node rows up to `node_max` and edges up to `rel_max`. A cycle that
+    /// only re-pulls what an earlier one saw (a held cursor) finds nothing new.
+    pub(super) fn note_pulled(&self, node_max: Option<u64>, rel_max: Option<u64>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut found = 0;
+        for (max, seen) in [
+            (node_max, &self.last_node_max),
+            (rel_max, &self.last_rel_max),
+        ] {
+            if let Some(max) = max {
+                if max > seen.fetch_max(max, Relaxed) {
+                    found += 1;
+                }
+            }
+        }
+        self.pulled.fetch_add(found, Relaxed);
+    }
+
+    /// Whether any cycle found something new since the last call.
+    pub(super) fn take_pulled(&self) -> bool {
+        self.pulled.swap(0, std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// An empty buffer and cache, for a caller with no live path to share with.
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(EdgeCache::default())),
+        )
     }
 }
 
@@ -1177,21 +1398,14 @@ pub async fn apply_change(
                 // lands (drain_pending_edges), instead of dropping it and leaving
                 // the child orphaned / invisible under its parent forever.
                 debug!(parent = %parent, child = %child, error = %e, "apply: create_parent_edge failed (node not landed yet) — buffering edge for retry");
-                let mut buf = pending_edges.lock().await;
-                if buf.len() >= MAX_PENDING_EDGES {
-                    // Drop the oldest rather than grow without bound — its node has
-                    // almost certainly never coming (inaccessible/deleted).
-                    buf.remove(0);
-                    warn!(
-                        cap = MAX_PENDING_EDGES,
-                        "apply: pending-edge buffer full — dropped oldest orphan"
-                    );
-                }
-                buf.push(PendingEdge::HasChild {
-                    child,
-                    parent,
-                    edge_at: rel.edge_time(),
-                });
+                buffer_edge(
+                    &mut *pending_edges.lock().await,
+                    PendingEdge::HasChild {
+                        child,
+                        parent,
+                        edge_at: rel.edge_time(),
+                    },
+                );
                 // deferred — buffered, not durably applied
                 return Ok(Applied::no_node(false));
             }
@@ -1630,18 +1844,12 @@ pub async fn apply_cold_rel_sweep_batched(
     // re-applies each when its missing node arrives — instead of forcing the whole
     // fast page down to per-row for one racing edge.
     if !member_of_deferred.is_empty() {
-        let mut buf = pending_edges.lock().await;
+        let mut deferred = Vec::with_capacity(member_of_deferred.len());
         for (member, collection) in member_of_deferred {
-            if buf.len() >= MAX_PENDING_EDGES {
-                buf.remove(0);
-                warn!(
-                    cap = MAX_PENDING_EDGES,
-                    "cold rel sweep: pending-edge buffer full — dropped oldest orphan"
-                );
-            }
             debug!(member = %member, collection = %collection, "cold rel sweep: member_of endpoint not landed yet — buffering edge for retry");
-            buf.push(PendingEdge::MemberOf { member, collection });
+            deferred.push(PendingEdge::MemberOf { member, collection });
         }
+        buffer_edges(&mut *pending_edges.lock().await, deferred, true);
     }
     // Apply any remainder per-row; a deferral (`Ok(false)`) or failure bails to the
     // full per-row fallback so nothing is silently dropped.
@@ -1998,15 +2206,32 @@ async fn drain_pending_edges(
     order_cache: &OrderCache,
     node_id: &str,
 ) {
+    drain_pending_edges_for(
+        ns,
+        pending_edges,
+        order_cache,
+        &HashSet::from([node_id.to_string()]),
+    )
+    .await;
+}
+
+/// [`drain_pending_edges`] for a whole set of nodes that just landed (a batched page):
+/// one pass over the buffer, however many nodes the page brought.
+async fn drain_pending_edges_for(
+    ns: &Arc<NodeService>,
+    pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
+    order_cache: &OrderCache,
+    landed: &HashSet<String>,
+) {
     let ready: Vec<PendingEdge> = {
         let mut buf = pending_edges.lock().await;
-        if buf.is_empty() {
+        if buf.is_empty() || landed.is_empty() {
             return;
         }
         let mut ready = Vec::new();
         let mut rest = Vec::new();
         for edge in buf.drain(..) {
-            if edge.references(node_id) {
+            if edge.references(landed) {
                 ready.push(edge);
             } else {
                 rest.push(edge);
@@ -2015,6 +2240,9 @@ async fn drain_pending_edges(
         *buf = rest;
         ready
     };
+    // Edges still not applicable go back together once the pass is done, keeping any
+    // entry for the same link that was buffered meanwhile (it is newer).
+    let mut failed: Vec<PendingEdge> = Vec::new();
     for edge in ready {
         match &edge {
             PendingEdge::HasChild {
@@ -2035,7 +2263,7 @@ async fn drain_pending_edges(
                 // was first attempted (before it buffered), so it keeps its slot.
                 if let Err(e) = apply_has_child(ns, order_cache, parent, child, None).await {
                     debug!(parent = %parent, child = %child, error = %e, "apply: buffered has_child edge still not applicable — re-buffering");
-                    pending_edges.lock().await.push(edge);
+                    failed.push(edge);
                 } else {
                     debug!(parent = %parent, child = %child, "apply: attached buffered has_child edge after node landed");
                     cache_edge_endpoint(
@@ -2092,12 +2320,13 @@ async fn drain_pending_edges(
                     }
                     Err(e) => {
                         debug!(member = %member, collection = %collection, error = %e, "apply: buffered member_of edge still not applicable — re-buffering");
-                        pending_edges.lock().await.push(edge);
+                        failed.push(edge);
                     }
                 }
             }
         }
     }
+    buffer_edges(&mut *pending_edges.lock().await, failed, false);
 }
 
 /// What the stale / echo / LWW gate decided about an incoming cloud upsert.
@@ -2778,9 +3007,9 @@ async fn apply_page_per_row(
 ///   for the WHOLE page. That path is idempotent (create→exists→update, stale-echo
 ///   skip), so re-applying rows a rolled-back/committed transaction already touched
 ///   is a no-op — no correctness is lost, only the fast path is skipped.
-/// - `pending_edges`/`order_cache` are threaded only for the fallback; the batched
-///   node path never buffers edges (the node replay runs before the edge sweep, so
-///   the buffer is empty and draining is a no-op).
+/// - `pending_edges`/`order_cache` serve the fallback and the drain: edges buffered
+///   ahead of the nodes this page lands (by the live stream, or by an earlier cycle)
+///   attach once the page has committed.
 pub async fn apply_node_upserts_batched(
     ns: &Arc<NodeService>,
     pending_edges: &Arc<Mutex<Vec<PendingEdge>>>,
@@ -3026,6 +3255,11 @@ pub async fn apply_node_upserts_batched(
 
     // 3) Execute the batched writes. On ANY error, discard the (unwritten) recovered
     //    snapshots and re-apply the whole page per-row (idempotent).
+    let landed: HashSet<String> = creates
+        .iter()
+        .map(|n| n.id.clone())
+        .chain(updates.iter().map(|(id, _)| id.clone()))
+        .collect();
     if let Err(e) = ns.bulk_create(creates).await {
         warn!(error = %e, "batched apply: bulk_create failed — falling back to per-row");
         return apply_page_per_row(ns, pending_edges, order_cache, page).await;
@@ -3043,6 +3277,10 @@ pub async fn apply_node_upserts_batched(
     for (id, content) in &mention_targets {
         reconcile_mentions(ns, id, content).await;
     }
+    // An edge that reached this device ahead of one of these nodes (the live stream
+    // delivers edges while the nodes come by the catch-up) waits in the buffer; the
+    // per-row path attaches it when the node lands, so the batched path must too.
+    drain_pending_edges_for(ns, pending_edges, order_cache, &landed).await;
     // Now that the writes have committed, flag any converged duplicates (ADR-065).
     // Strictly additive and confined to uniqueness-flagged rows: it never blocks or
     // reverses a committed write, so a benign duplicate landing on the reconnect
@@ -9502,5 +9740,123 @@ mod tests {
             "",
             &serde_json::json!({"task": {"status": "open"}})
         ));
+    }
+
+    /// An edge the live stream buffered ahead of its note attaches when a batched page
+    /// (the catch-up's path) lands that note: the per-row path drains on landing, and a
+    /// page that skipped the drain left the note detached for good.
+    #[tokio::test]
+    async fn a_batched_page_attaches_the_edge_buffered_ahead_of_its_node() {
+        let (apply, _dir) = apply_with_edge_cache_and_parents().await;
+        apply
+            .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(apply.pending_edges.lock().await.len(), 1);
+
+        let page = vec![upsert(
+            EDGE_CHILD,
+            1,
+            "child",
+            "2026-07-20T10:00:00+00:00",
+            11,
+        )];
+        let out =
+            apply_node_upserts_batched(&apply.ns, &apply.pending_edges, &apply.order_cache, &page)
+                .await;
+
+        assert!(!out.halted);
+        assert_eq!(
+            parent_of(&apply.ns, EDGE_CHILD).await.as_deref(),
+            Some(EDGE_A)
+        );
+        assert!(apply.pending_edges.lock().await.is_empty());
+    }
+
+    /// The same link pulled again (a held cursor re-pulls it every catch-up) is held
+    /// once, so repeated catch-ups cannot grow the buffer.
+    #[tokio::test]
+    async fn the_same_edge_buffered_twice_is_held_once() {
+        let (apply, _dir) = apply_with_edge_cache_and_parents().await;
+        for _ in 0..3 {
+            apply
+                .apply(parent_edge_at(EDGE_A, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+                .await
+                .unwrap();
+        }
+        apply
+            .apply(parent_edge_at(EDGE_B, EDGE_CHILD, "2020-01-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(
+            apply.pending_edges.lock().await.len(),
+            2,
+            "one entry per (parent, child) link"
+        );
+    }
+
+    fn has_child_edge(child: &str, parent: &str, edge_at: Option<&str>) -> PendingEdge {
+        PendingEdge::HasChild {
+            child: child.into(),
+            parent: parent.into(),
+            edge_at: edge_at.map(|t| t.parse().unwrap()),
+        }
+    }
+
+    /// A retry that failed again goes back without undoing a newer edge for the same
+    /// link that was buffered while it ran.
+    #[test]
+    fn a_failed_retry_does_not_replace_a_newer_buffered_edge() {
+        let mut buf = vec![has_child_edge(
+            EDGE_CHILD,
+            EDGE_A,
+            Some("2099-01-01T00:00:00Z"),
+        )];
+        buffer_edges(
+            &mut buf,
+            vec![
+                has_child_edge(EDGE_CHILD, EDGE_A, Some("2020-01-01T00:00:00Z")),
+                has_child_edge(EDGE_CHILD, EDGE_B, None),
+            ],
+            false,
+        );
+        assert_eq!(buf.len(), 2);
+        assert!(matches!(
+            &buf[0],
+            PendingEdge::HasChild { edge_at: Some(t), .. } if t.to_rfc3339().starts_with("2099")
+        ));
+    }
+
+    /// At the cap the oldest entries go, in one step, and the newest are kept.
+    #[test]
+    fn a_full_buffer_drops_the_oldest_entries() {
+        let mut buf: Vec<PendingEdge> = (0..MAX_PENDING_EDGES)
+            .map(|i| has_child_edge(&format!("child-{i}"), EDGE_A, None))
+            .collect();
+        buffer_edges(
+            &mut buf,
+            vec![
+                has_child_edge("new-1", EDGE_A, None),
+                has_child_edge("new-2", EDGE_A, None),
+            ],
+            true,
+        );
+        assert_eq!(buf.len(), MAX_PENDING_EDGES);
+        assert!(matches!(&buf[0], PendingEdge::HasChild { child, .. } if child == "child-2"));
+        assert!(
+            matches!(buf.last(), Some(PendingEdge::HasChild { child, .. }) if child == "new-2")
+        );
+    }
+
+    /// A batch larger than the cap keeps its newest entries and the buffer stays within it.
+    #[test]
+    fn a_batch_larger_than_the_cap_keeps_the_newest() {
+        let mut buf = vec![has_child_edge("old", EDGE_A, None)];
+        let edges: Vec<PendingEdge> = (0..MAX_PENDING_EDGES + 5)
+            .map(|i| has_child_edge(&format!("child-{i}"), EDGE_A, None))
+            .collect();
+        buffer_edges(&mut buf, edges, true);
+        assert_eq!(buf.len(), MAX_PENDING_EDGES);
+        assert!(matches!(&buf[0], PendingEdge::HasChild { child, .. } if child == "child-5"));
     }
 }

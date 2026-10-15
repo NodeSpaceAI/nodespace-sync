@@ -438,6 +438,35 @@ await step("10j", "a markdown document imported on O while connected arrives as 
   return `${onO.length} children on O, ${onM.length} on M under ${root.slice(0, 8)}; the cloud has the links and no imported note is parentless`;
 });
 
+// A bulk import whose notes Realtime never delivers to M while the parent links arrive live (#782): M's catch-up buffers the links (their notes are
+// missing), and the notes lie below M's live node cursor once a later live note has moved it, so the cursor replay cannot fetch them. The links must not
+// wait for a restart: the same catch-up fetches the notes they name and M ends with the children O has, in the order O has them.
+await step("10r", "a bulk import whose notes Realtime drops on M while the parent links arrive: M ends with the same children in the same order without a restart", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const LINES = 130;
+  const file = `${E2E}/import-782-${Date.now()}.md`;
+  await Bun.write(file, "# Dropped notes heading\n\n" + Array.from({ length: LINES }, (_, i) => `dropped note ${i + 1} of the 782 import`).join("\n\n") + "\n");
+  await post("rtdrop", { dev: "m", table: "nodes", on: true });
+  let root: string | undefined;
+  try {
+    const results = await dO.client.importMarkdown(file);
+    root = results[0]?.rootId as string | undefined;
+    if (!root || !results[0]?.success) throw new Error(`import result ${JSON.stringify(results)}`);
+    await until("every note and link of the import in the cloud", async () => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and relationship_type = 'has_child'`, [root]))[0].n) >= LINES, 90000, 500);
+  } finally { await post("rtdrop", { dev: "m", table: "nodes", on: false }); }
+  // One more note, delivered live: it moves M's node cursor past the notes Realtime dropped.
+  const later = (await dO.client.call("node", "CreateNode", { nodeType: "text", content: "782 live note after the drop" })).nodeId as string;
+  await until("M holds the later live note", async () => (await content(dM, later)) === "782 live note after the drop" ? true : null, 60000, 500);
+  const kids = async (d: Daemon) => ((await d.client.call("node", "GetChildren", { nodeId: root! }).catch(() => ({ nodes: [] }))).nodes ?? []).map((n: any) => n.id as string);
+  const onO = await kids(dO);
+  if (onO.length !== LINES) throw new Error(`O itself shows ${onO.length} of ${LINES} children`);
+  let onM: string[] = [];
+  try { await until("M shows the children of the import", async () => { onM = await kids(dM); return onM.length >= LINES ? true : null; }, 150000, 1000); }
+  catch { throw new Error(`M shows ${onM.length} of ${LINES} children after 150 s`); }
+  if (onM.join(",") !== onO.join(",")) throw new Error(`M shows all ${LINES} children but in another order than O`);
+  return `${LINES} children under ${root.slice(0, 8)}: M shows the same ${onM.length} in the same order`;
+});
+
 // Archived is a synced state, not a reason to keep a node home (cloud-sync.md: `lifecycle_status` crosses devices). A scan that left an archived
 // document root out used to push its children anyway, leaving parentless rows in the cloud and edge pushes the foreign key refused for ever.
 await step("10m", "an archived document root is pushed with its children: O creates a root already archived with three children, another root that is archived after its children reached the cloud, and imports a document from an archived/ folder; the cloud has all three roots (archived), every child, every has_child row and no parentless child, and M sees the children", "sync", async () => {
