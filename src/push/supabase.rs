@@ -4030,11 +4030,13 @@ mod tests {
         );
     }
 
-    /// A content membership has no tier: its push is unchanged — no `properties`
-    /// (the local `order` never leaves the device) and the idempotent
-    /// `merge-duplicates` upsert.
+    /// A content membership has no tier: its push carries no `properties` (the
+    /// local `order` never leaves the device) and is create-only, so a membership
+    /// the cloud already holds is not rewritten (a rewrite fires the cloud's
+    /// `touch_node_on_relationship_change` and moves the member node's
+    /// `modified_at` and `sync_seq`, #764).
     #[tokio::test]
-    async fn content_member_of_event_pushes_no_properties() {
+    async fn content_member_of_event_pushes_no_properties_create_only() {
         use crate::push::test_server;
 
         let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
@@ -4054,7 +4056,10 @@ mod tests {
         let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
         assert!(body.get("properties").is_none(), "no properties: {body}");
         let prefer = requests[0].header("Prefer").unwrap_or_default();
-        assert!(prefer.contains("resolution=merge-duplicates"), "{prefer}");
+        assert!(
+            prefer.contains("resolution=ignore-duplicates") && !prefer.contains("merge-duplicates"),
+            "a content membership is create-only, never an upsert: {prefer}"
+        );
     }
 
     /// When the FK-named endpoint can't be resolved locally (fetch → None), the
