@@ -87,8 +87,11 @@ let revalidating = false;
 export async function revalidateStale(now: number = Date.now()): Promise<void> {
   if (revalidating) return;
   revalidating = true;
+  const mine = epoch;
   try {
     for (const [id, entry] of [...entries.entries()]) {
+      // The answers were dropped meanwhile: what is left of this round belongs to the old session.
+      if (mine !== epoch) break;
       if (entry.phase === 'loading') continue;
       if (now - entry.at >= (entry.phase === 'ready' ? READY_TTL_MS : FAILED_TTL_MS)) await ask(id);
     }

@@ -164,7 +164,7 @@
     } catch (error) {
       refusal = explainRefusal(failureText(error));
     } finally {
-      busy = false;
+      if (target === id) busy = false;
     }
     // The dialog moved to another collection (or closed) meanwhile: the answer belongs to the old one.
     if (target !== id) return;
