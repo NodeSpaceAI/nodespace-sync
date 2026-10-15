@@ -4,7 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SyncStatus, Workspace } from './account';
-import type { CollectionAdminState, CollectionPermission, CollectionRoster } from './collection-admin';
+import { failureParts, type CollectionAdminState, type CollectionPermission, type CollectionRoster } from './collection-admin';
 import type { AddableRole, AddedPerson, Member, PersonEntry } from './people';
 import type { UninstallReport } from './uninstall';
 import type { ConflictEvent } from './workspace-state';
@@ -15,9 +15,9 @@ export const STATUS_EVENT = 'sync:status';
 /** The event the plugin's conflict subscription emits (`CONFLICT_EVENT` in the plugin). */
 export const CONFLICT_EVENT = 'sync:conflict';
 
-/** A failed plugin command arrives as a string; anything else is stringified. */
+/** A failed plugin command arrives as a string (the collection admin commands as `{ message, marker? }`); anything else is stringified. */
 export function failureText(error: unknown): string {
-  return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error);
+  return failureParts(error).text;
 }
 
 export const currentStatus = () => invoke<SyncStatus | null>(`${PLUGIN}|current_status`);
@@ -46,7 +46,8 @@ export const removePerson = (email: string) => invoke<{ outcome: string; email: 
 /** Owner only (the database is the gate). Keyed by the person node id from the roster. */
 export const setPersonRole = (personId: string, role: AddableRole) => invoke<void>(`${PLUGIN}|set_person_role`, { personId, role });
 // The collection admin commands (sync#535). The database decides who may do what; a refused call
-// rejects with its own text, and one the daemon does not know rejects with an "update" message.
+// rejects with `{ message, marker? }`: its own text, and `marker: 'access_refused'` for a refusal of the
+// caller's standing. One the daemon does not know rejects with an "update" message.
 /** A collection's members and their tiers, and whether the caller may add a first member or grant admin (`null` when unknown). */
 export const listMembers = (collectionId: string) => invoke<CollectionRoster>(`${PLUGIN}|list_members`, { collectionId });
 /** Gives a person a tier on a collection; on an open collection the first member restricts it. */

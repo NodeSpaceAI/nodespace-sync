@@ -4,7 +4,9 @@
 //! Like the People commands the plugin decides nothing: the daemon forwards the caller's own
 //! session to the tenant functions and the database refuses what the caller may not do. A
 //! refusal reaches the frontend as the database's own text (for example "You can't remove or
-//! demote the last admin" is the frontend's wording of the last-admin refusal, not ours).
+//! demote the last admin" is the frontend's wording of the last-admin refusal, not ours), as
+//! `{ message, marker }`: a refusal of the caller's standing carries `marker: "access_refused"`,
+//! which the frontend matches instead of the text.
 //!
 //! The one thing this module adds is the answer to a version mismatch. The app and the daemon
 //! ship together, so a daemon that does not know `OpenCollectionToEveryone` or
@@ -19,7 +21,7 @@ use crate::pb::{
     GetCollectionAdminStateRequest, ListMembersRequest, OpenCollectionToEveryoneRequest,
     RemoveMemberRequest, SetMemberRequest,
 };
-use crate::people::call;
+use crate::people::{call_checked, CallFailure};
 
 /// Shown when the daemon (or the workspace) does not offer a collection admin call.
 pub(crate) const NOT_SUPPORTED: &str =
@@ -34,6 +36,58 @@ fn versioned(status: tonic::Status) -> tonic::Status {
     } else {
         status
     }
+}
+
+/// The stable marker on a refusal of the caller's standing: the cloud's `access_refused` hint (the
+/// daemon answers every such refusal PERMISSION_DENIED). The frontend tells that refusal by the
+/// marker and not by the database's wording.
+pub const ACCESS_REFUSED: &str = "access_refused";
+
+/// A failed collection command as the frontend receives it: `{ "message": ..., "marker": ... }`.
+/// `message` is the daemon's text, unchanged; `marker` is present only for a refusal of the
+/// caller's standing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CollectionAdminError {
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker: Option<&'static str>,
+}
+
+impl CollectionAdminError {
+    pub(crate) fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            marker: None,
+        }
+    }
+    pub(crate) fn standing(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            marker: Some(ACCESS_REFUSED),
+        }
+    }
+}
+
+impl From<CallFailure> for CollectionAdminError {
+    fn from(failure: CallFailure) -> Self {
+        if failure.standing_refused {
+            Self::standing(failure.message)
+        } else {
+            Self::plain(failure.message)
+        }
+    }
+}
+
+/// One daemon call of this module: [`call_checked`] with its failure in the frontend's shape.
+async fn call<R, T, F, Fut>(app: &AppHandle<R>, what: &str, f: F) -> Result<T, CollectionAdminError>
+where
+    R: Runtime,
+    F: FnOnce(
+        crate::pb::cloud_sync_service_client::CloudSyncServiceClient<tonic::transport::Channel>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    call_checked(app, what, f).await.map_err(Into::into)
 }
 
 /// One member of a collection with the tier they hold.
@@ -70,7 +124,7 @@ pub struct CollectionAdminState {
 pub async fn list_members<R: Runtime>(
     app: AppHandle<R>,
     collection_id: String,
-) -> Result<Roster, String> {
+) -> Result<Roster, CollectionAdminError> {
     let response = call(&app, "ListMembers", |mut c| async move {
         c.list_members(ListMembersRequest { collection_id })
             .await
@@ -99,7 +153,7 @@ pub async fn set_member<R: Runtime>(
     collection_id: String,
     person_id: String,
     permission: String,
-) -> Result<(), String> {
+) -> Result<(), CollectionAdminError> {
     call(&app, "SetMember", |mut c| async move {
         c.set_member(SetMemberRequest {
             collection_id,
@@ -119,7 +173,7 @@ pub async fn remove_member<R: Runtime>(
     app: AppHandle<R>,
     collection_id: String,
     person_id: String,
-) -> Result<(), String> {
+) -> Result<(), CollectionAdminError> {
     call(&app, "RemoveMember", |mut c| async move {
         c.remove_member(RemoveMemberRequest {
             collection_id,
@@ -138,7 +192,7 @@ pub async fn remove_member<R: Runtime>(
 pub async fn open_collection_to_everyone<R: Runtime>(
     app: AppHandle<R>,
     collection_id: String,
-) -> Result<(), String> {
+) -> Result<(), CollectionAdminError> {
     call(&app, "OpenCollectionToEveryone", |mut c| async move {
         c.open_collection_to_everyone(OpenCollectionToEveryoneRequest { collection_id })
             .await
@@ -153,7 +207,7 @@ pub async fn open_collection_to_everyone<R: Runtime>(
 pub async fn collection_admin_state<R: Runtime>(
     app: AppHandle<R>,
     collection_id: String,
-) -> Result<CollectionAdminState, String> {
+) -> Result<CollectionAdminState, CollectionAdminError> {
     let s = call(&app, "GetCollectionAdminState", |mut c| async move {
         c.get_collection_admin_state(GetCollectionAdminStateRequest { collection_id })
             .await

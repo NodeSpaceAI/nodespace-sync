@@ -270,7 +270,7 @@ async fn a_refusal_comes_back_as_the_daemons_message_alone() {
     let err = collections::open_collection_to_everyone(app.clone(), "c-1".into())
         .await
         .unwrap_err();
-    assert_eq!(err, "not authorized to open collection c-1");
+    assert_eq!(err.message, "not authorized to open collection c-1");
 
     *fake.refuse.lock().unwrap() = Some(Status::failed_precondition(
         "cannot remove the last admin of collection c-1",
@@ -278,7 +278,82 @@ async fn a_refusal_comes_back_as_the_daemons_message_alone() {
     let err = collections::remove_member(app, "c-1".into(), "p-1".into())
         .await
         .unwrap_err();
-    assert_eq!(err, "cannot remove the last admin of collection c-1");
+    assert_eq!(
+        err.message,
+        "cannot remove the last admin of collection c-1"
+    );
+}
+
+/// A refusal of the caller's standing (the daemon answers it PERMISSION_DENIED, whichever
+/// SQLSTATE or `access_refused` hint the database sent) carries the stable marker, on every
+/// collection command, so the UI does not have to match the database's wording.
+#[tokio::test]
+async fn a_refusal_of_standing_carries_the_access_refused_marker_on_every_command() {
+    let (fake, app) = connected();
+    *fake.refuse.lock().unwrap() = Some(Status::permission_denied("wording that may change"));
+    let marked = |e: &collections::CollectionAdminError| {
+        assert_eq!(e.marker, Some("access_refused"));
+        assert_eq!(e.message, "wording that may change");
+    };
+    marked(
+        &collections::list_members(app.clone(), "c".into())
+            .await
+            .unwrap_err(),
+    );
+    marked(
+        &collections::set_member(app.clone(), "c".into(), "p".into(), "admin".into())
+            .await
+            .unwrap_err(),
+    );
+    marked(
+        &collections::remove_member(app.clone(), "c".into(), "p".into())
+            .await
+            .unwrap_err(),
+    );
+    marked(
+        &collections::open_collection_to_everyone(app.clone(), "c".into())
+            .await
+            .unwrap_err(),
+    );
+    marked(
+        &collections::collection_admin_state(app, "c".into())
+            .await
+            .unwrap_err(),
+    );
+}
+
+/// The other refusals (a trigger's last-admin refusal, bad input, a fault) are not refusals of
+/// standing and carry no marker.
+#[tokio::test]
+async fn other_refusals_carry_no_marker() {
+    let (fake, app) = connected();
+    for status in [
+        Status::failed_precondition("cannot remove the last admin of collection c-1"),
+        Status::invalid_argument("invalid permission: boss"),
+        Status::internal("boom"),
+        Status::unauthenticated("not signed in"),
+    ] {
+        *fake.refuse.lock().unwrap() = Some(status);
+        let err = collections::remove_member(app.clone(), "c".into(), "p".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.marker, None, "{}", err.message);
+    }
+}
+
+/// What the frontend receives: `{ message, marker }`, with no `marker` key when there is none.
+#[test]
+fn the_failure_serializes_as_message_and_marker() {
+    let marked = collections::CollectionAdminError::standing("no");
+    assert_eq!(
+        serde_json::to_value(&marked).unwrap(),
+        serde_json::json!({ "message": "no", "marker": "access_refused" })
+    );
+    let plain = collections::CollectionAdminError::plain("other");
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        serde_json::json!({ "message": "other" })
+    );
 }
 
 /// An app newer than its daemon calls an RPC the daemon does not have: the daemon answers
@@ -291,23 +366,23 @@ async fn a_daemon_that_lacks_the_call_is_reported_as_needing_an_update() {
     let err = collections::open_collection_to_everyone(app.clone(), "c-1".into())
         .await
         .unwrap_err();
-    assert_eq!(err, collections::NOT_SUPPORTED);
+    assert_eq!(err.message, collections::NOT_SUPPORTED);
     let err = collections::collection_admin_state(app.clone(), "c-1".into())
         .await
         .unwrap_err();
-    assert_eq!(err, collections::NOT_SUPPORTED);
+    assert_eq!(err.message, collections::NOT_SUPPORTED);
     let err = collections::list_members(app.clone(), "c-1".into())
         .await
         .unwrap_err();
-    assert_eq!(err, collections::NOT_SUPPORTED);
+    assert_eq!(err.message, collections::NOT_SUPPORTED);
     let err = collections::set_member(app.clone(), "c-1".into(), "p".into(), "admin".into())
         .await
         .unwrap_err();
-    assert_eq!(err, collections::NOT_SUPPORTED);
+    assert_eq!(err.message, collections::NOT_SUPPORTED);
     let err = collections::remove_member(app.clone(), "c-1".into(), "p".into())
         .await
         .unwrap_err();
-    assert_eq!(err, collections::NOT_SUPPORTED);
+    assert_eq!(err.message, collections::NOT_SUPPORTED);
     assert!(
         started.elapsed() < std::time::Duration::from_secs(5),
         "it must not hang"
@@ -320,14 +395,17 @@ async fn a_daemon_that_lacks_the_call_is_reported_as_needing_an_update() {
     let err = collections::collection_admin_state(app, "c-1".into())
         .await
         .unwrap_err();
-    assert_eq!(err, "this workspace does not support collection admin yet");
+    assert_eq!(
+        err.message,
+        "this workspace does not support collection admin yet"
+    );
 }
 
 #[tokio::test]
 async fn every_collection_command_fails_cleanly_before_the_daemon_is_connected() {
     let app = mock_app();
     let handle = app.handle().clone();
-    let none = "the Sync daemon is not connected yet".to_string();
+    let none = collections::CollectionAdminError::plain("the Sync daemon is not connected yet");
     assert_eq!(
         collections::list_members(handle.clone(), "c".into()).await,
         Err(none.clone())

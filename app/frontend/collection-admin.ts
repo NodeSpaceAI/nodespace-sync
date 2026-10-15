@@ -142,6 +142,11 @@ export function addablePeople(roster: CollectionRoster, directory: readonly Dire
 // ─── The words ───────────────────────────────────────────────────────────────────────────────────
 
 export const LOCK_LABEL = 'Who can use this collection';
+/** The lock's label on one row: with the collection's name, so the locks of different rows are told apart (the plain label while the name is not known). */
+export const lockLabel = (name: string | null): string => (name?.trim() ? `Who can use "${name.trim()}"` : LOCK_LABEL);
+/** The two buttons of the "Open to everyone" step carry different labels: the one that asks, and the one that confirms. */
+export const OPEN_BUTTON_LABEL = 'Open to everyone';
+export const OPEN_CONFIRM_BUTTON_LABEL = 'Yes, open to everyone';
 export const OPEN_EXPLANATION = 'This collection is open: everyone in the workspace can see and edit it. Adding a person limits it to the people on this list, and you become its admin.';
 export const RESTRICTED_EXPLANATION = 'Only the people on this list can use this collection. Their level decides what they can do. Admins decide who is on the list.';
 export const BACKSTOP_NOTE = 'This collection has no admin. You can manage it because you own the workspace: make someone an admin, or open it to everyone.';
@@ -171,18 +176,36 @@ export const openConfirmLines = (name: string | null): string[] => [
 
 export type Refusal = { message: string; guidance: string | null };
 
+/** The marker the plugin puts on a refusal of the caller's standing (the cloud's `access_refused` hint, whatever the SQLSTATE). */
+export const ACCESS_REFUSED = 'access_refused';
+
 /**
- * The words for a refused change. The plugin hands over the database's own text (the stable
- * `access_refused` marker arrives as a refusal with the database's message, the trigger errors as theirs),
- * so the known refusals are told by their text; any other text is shown as it is.
+ * What a failed plugin command carries: the text, and the stable marker when the plugin sent one. The collection admin
+ * commands reject with `{ message, marker? }` (an Error has a message too); every other failure is a string, or anything
+ * else, stringified.
  */
-export function explainRefusal(error: string): Refusal {
-  const text = error.trim();
+export function failureParts(error: unknown): { text: string; marker: string | null } {
+  if (typeof error === 'string') return { text: error, marker: null };
+  if (error && typeof error === 'object') {
+    const { message, marker } = error as { message?: unknown; marker?: unknown };
+    if (typeof message === 'string') return { text: message, marker: typeof marker === 'string' ? marker : null };
+  }
+  return { text: String(error), marker: null };
+}
+
+/**
+ * The words for a refused change. The plugin hands over the database's own text and, for a refusal of the caller's
+ * standing, the stable `access_refused` marker; that refusal is told by the marker alone (the database's wording can
+ * change). The trigger errors carry no marker and are told by their text; any other text is shown as it is.
+ */
+export function explainRefusal(error: unknown): Refusal {
+  const { text: raw, marker } = failureParts(error);
+  const text = raw.trim();
   if (/last admin/i.test(text)) return { message: LAST_ADMIN_MESSAGE, guidance: LAST_ADMIN_GUIDANCE };
   if (/last (registered )?member/i.test(text)) return { message: LAST_MEMBER_MESSAGE, guidance: LAST_MEMBER_GUIDANCE };
   if (/private to its owner/i.test(text)) return { message: 'This collection is private to its owner and cannot be opened to everyone.', guidance: null };
   if (/holds chat nodes/i.test(text)) return { message: 'This collection holds AI chats and cannot be opened to everyone.', guidance: null };
-  if (/not authorized|permission denied|access.refused|refused \(PermissionDenied\)/i.test(text)) {
+  if (marker === ACCESS_REFUSED) {
     return { message: "You don't have permission to change who can use this collection.", guidance: 'Its access may have changed since you opened this window.' };
   }
   return { message: text || 'The change was refused.', guidance: null };

@@ -4,7 +4,7 @@
 // `when()` that reads it re-runs when an answer arrives. Nothing here runs at import time.
 import { SvelteMap } from 'svelte/reactivity';
 import { controlsOf, type CollectionAdminState } from './collection-admin';
-import { collectionAdminState } from './sync-api';
+import { collectionAdminState, failureText } from './sync-api';
 
 /** `at` is when the database last answered (or failed to), for the revalidation below. */
 export type StateEntry =
@@ -51,10 +51,31 @@ async function ask(collectionId: string): Promise<CollectionAdminState | null> {
       // A refresh that fails keeps the last answer (a hiccup must not take the lock away); it is asked again later.
       entries.set(
         collectionId,
-        before?.phase === 'ready' ? { ...before, at: Date.now() } : { phase: 'failed', message: typeof error === 'string' ? error : String(error), at: Date.now() }
+        before?.phase === 'ready' ? { ...before, at: Date.now() } : { phase: 'failed', message: failureText(error), at: Date.now() }
       );
     }
     return null;
+  }
+}
+
+/**
+ * How many first questions are in flight at once. A tree that mounts with many collection rows would otherwise send one
+ * `collection_admin_state` call per row in the same moment; the rest wait their turn (a row shows no lock until its answer).
+ */
+export const MAX_PARALLEL_QUESTIONS = 4;
+const waiting: { id: string; epoch: number }[] = [];
+let running = 0;
+
+function pump(): void {
+  while (running < MAX_PARALLEL_QUESTIONS && waiting.length > 0) {
+    const next = waiting.shift()!;
+    // Dropped meanwhile (the session changed), or answered by a refresh that did not wait its turn.
+    if (next.epoch !== epoch || entries.get(next.id)?.phase !== 'loading') continue;
+    running++;
+    void ask(next.id).finally(() => {
+      running--;
+      pump();
+    });
   }
 }
 
@@ -62,7 +83,8 @@ async function ask(collectionId: string): Promise<CollectionAdminState | null> {
 export function ensureState(collectionId: string): void {
   if (entries.has(collectionId)) return;
   entries.set(collectionId, { phase: 'loading' });
-  void ask(collectionId);
+  waiting.push({ id: collectionId, epoch });
+  pump();
 }
 
 /** Asks again (the roster opening, or after a change); resolves to the answer, or `null` when it failed. */
