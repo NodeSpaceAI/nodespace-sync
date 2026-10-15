@@ -3207,6 +3207,7 @@ impl PushSweepContext {
             self.conflicts.as_ref(),
             &StructureInput {
                 id: &node.id,
+                node_type: &node.node_type,
                 content: Some(node.content.as_str()),
                 local_parent,
                 local_edge_modified_at,
@@ -3400,6 +3401,14 @@ impl PushSweepContext {
                     // RLS rejected (not a member/admin of a restricted collection).
                     // Leave unswept so a later pass retries if access is granted.
                     Ok(WriteOutcome::NotApplied) => rls_rejected += 1,
+                    // The database files only a root, and a node under a parent keeps no
+                    // membership: its answer is final, so the edge is settled, not retried.
+                    Err(e)
+                        if nodespace_sync::push::postgrest::is_root_only_membership_refusal(&e) =>
+                    {
+                        warn!(member = %member, collection = %collection, "unsynced membership sweep: the cloud takes no membership for a node under a parent — settled, not retried");
+                        newly_swept.push(membership_key(&collection, &member));
+                    }
                     Err(e) => {
                         retry = true;
                         warn!(member = %member, collection = %collection, error = %e, "unsynced membership sweep: push errored — retry next sweep")
@@ -8632,6 +8641,63 @@ mod tests {
         assert!(
             connected.load(Ordering::SeqCst),
             "once opted in, the membership sweep pushes the secondary membership"
+        );
+    }
+
+    /// The cloud refuses a membership edge for a node that has a parent (`23514`, hint
+    /// `root_only_membership`) and that answer is final: the sweep reports no retry and
+    /// does not offer the edge again on the next pass.
+    #[tokio::test]
+    async fn the_membership_sweep_settles_a_root_only_refusal_instead_of_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for name in ["A", "B", "doc"] {
+            ids.push(
+                ns.create_node(nodespace_core::Node::new(
+                    "text".into(),
+                    name.into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap(),
+            );
+        }
+        for coll in &ids[..2] {
+            ns.store()
+                .add_to_collection(&ids[2], coll, &serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (
+                400,
+                r#"{"code":"23514","hint":"root_only_membership","message":"no"}"#.to_string(),
+            ),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let cancel = CancellationToken::new();
+
+        let retry = ctx
+            .push_unsynced_memberships_once("jwt", &cancel)
+            .await
+            .unwrap();
+        let sent = seen.lock().unwrap().len();
+        assert!(sent > 0, "the edge was offered once");
+        assert!(!retry, "a final refusal asks for no retry");
+
+        ctx.push_unsynced_memberships_once("jwt", &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            sent,
+            "the settled edge is not offered again"
         );
     }
 
