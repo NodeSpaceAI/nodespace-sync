@@ -628,17 +628,24 @@ pub async fn forget_held_parent_edge(writer: &PostgrestWriter, parent: &str, chi
 }
 
 /// Is the local parent edge of `child` one that exists on this device only (a move made
-/// here)? An edge the cloud gave this device, or one of ours that came back, is in the
-/// durable edge table; such an edge is no move made here, whatever its local time says.
+/// here)? An edge the cloud gave this device is in the durable edge table; such an edge is
+/// no move made here, whatever its local time says. But the table also holds this device's
+/// own edge once the push of it comes back from the cloud, so an edge in the table is still
+/// a move made here when the live push recorded the move (see [`local_parent_edge_time`]):
+/// otherwise a move whose new edge came back before the old one was retired would read as
+/// "a peer moved it" and the old edge would stay in the cloud.
 pub fn local_parent_edge_is_local_only(
     state: &SyncStateManager,
     local_parent: &LocalParent,
     child: &str,
 ) -> bool {
     match local_parent {
-        LocalParent::Under(parent) => state
-            .edge_endpoints(&edge_id(parent, child, "has_child"))
-            .is_none(),
+        LocalParent::Under(parent) => {
+            state
+                .edge_endpoints(&edge_id(parent, child, "has_child"))
+                .is_none()
+                || state.reparented_at(child, parent).is_some()
+        }
         LocalParent::Root | LocalParent::Unknown => true,
     }
 }
@@ -4628,6 +4635,49 @@ mod tests {
             None,
             "taken out from under the parent"
         );
+    }
+
+    /// A parent edge is the cloud's own when it is in the durable edge table, unless the
+    /// live push recorded that this device put the note there: the table also holds this
+    /// device's own edges once they come back from the cloud.
+    #[test]
+    fn a_parent_edge_in_the_table_is_local_only_when_a_move_made_here_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        st.mark_synced("c", 1);
+        let under = |p: &str| LocalParent::Under(p.to_string());
+
+        assert!(
+            local_parent_edge_is_local_only(&st, &under("p"), "c"),
+            "not in the table"
+        );
+
+        st.record_edge_endpoints(&edge_id("p", "c", "has_child"), "p", "c");
+        assert!(
+            !local_parent_edge_is_local_only(&st, &under("p"), "c"),
+            "the cloud's own"
+        );
+
+        st.note_local_parent_edge("c", "p", false, Utc::now());
+        assert!(
+            local_parent_edge_is_local_only(&st, &under("p"), "c"),
+            "moved here, then came back"
+        );
+
+        // A move recorded under another parent says nothing about this edge.
+        st.note_local_parent_edge("c", "q", false, Utc::now());
+        assert!(!local_parent_edge_is_local_only(&st, &under("p"), "c"));
+
+        assert!(local_parent_edge_is_local_only(
+            &st,
+            &LocalParent::Root,
+            "c"
+        ));
+        assert!(local_parent_edge_is_local_only(
+            &st,
+            &LocalParent::Unknown,
+            "c"
+        ));
     }
 
     /// An echo of the cloud's own change (the pull applying it) is no move made here.
