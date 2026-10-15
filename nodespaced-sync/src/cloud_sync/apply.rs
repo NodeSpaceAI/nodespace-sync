@@ -1542,9 +1542,13 @@ pub async fn apply_cold_rel_sweep_batched(
     // before ever seeing another upsert for it. This is the reconnect/cold-sweep
     // counterpart of the live per-row RelUpsert path. (Only a from-scratch sweep runs
     // here, on a database with no parent edges of its own, so there is no move made
-    // here for these edges to be checked against.)
+    // here for these edges to be checked against; a stale record of one, as a
+    // restored database keeps, is forgotten below.)
     for (id, parent, child, _) in &has_child {
         cache_edge_endpoint(order_cache, id, parent, child).await;
+        // The cloud's parent is the note's place now: a record of a move made here
+        // (kept by a restored database) no longer describes it.
+        forget_local_move(order_cache, child).await;
     }
     // Pre-filter member_of by endpoint existence so one genuinely-early edge doesn't
     // FK-roll back the whole page's membership. One batched read of every endpoint id
@@ -5510,6 +5514,37 @@ mod tests {
                 .await
                 .reparented_at(EDGE_CHILD, EDGE_A),
             None
+        );
+    }
+
+    /// A restored database can still hold the record of a move made here. When the cold
+    /// sweep then takes the cloud's parent for the note, that record no longer says where
+    /// the note is, so it is forgotten like any other pulled parent.
+    #[tokio::test]
+    async fn a_cold_sweep_taking_the_cloud_parent_ends_the_record_of_a_local_move() {
+        let (apply, _dir) = apply_with_edge_cache().await;
+        {
+            let mut st = apply.sync_state.lock().await;
+            st.mark_synced(EDGE_CHILD, 1);
+            st.note_local_parent_edge(EDGE_CHILD, EDGE_B, false, Utc::now());
+        }
+        let applies = vec![has_child_upsert(EDGE_A, EDGE_CHILD, Some(1.0), 10)];
+        let outcome = apply_cold_rel_sweep_batched(
+            &apply.ns,
+            &apply.pending_edges,
+            &apply.order_cache,
+            &applies,
+        )
+        .await;
+        assert_eq!(outcome, ColdRelSweep::Applied);
+        assert_eq!(
+            apply
+                .sync_state
+                .lock()
+                .await
+                .reparented_at(EDGE_CHILD, EDGE_B),
+            None,
+            "the stale record of a move made here is forgotten"
         );
     }
 

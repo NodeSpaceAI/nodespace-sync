@@ -666,8 +666,10 @@ pub struct StructureInput<'a> {
     /// (see [`cloud_parent_edge_known`]): the evidence for a move to the root, which
     /// leaves no local edge to time.
     pub cloud_edge_known: bool,
-    /// Whether the local parent edge exists on this device only (see
-    /// [`local_parent_edge_is_local_only`]).
+    /// Whether the local parent edge is a move made here rather than one the cloud gave
+    /// this device (see [`local_parent_edge_is_local_only`]): it is not in the durable
+    /// edge table, or the live push recorded the move even though the edge has since come
+    /// back from the cloud.
     pub local_edge_local_only: bool,
     /// Whether this device moved the note since it last synced it (see
     /// [`crate::merge::moved_without_edit`]): only then does losing the place to a newer
