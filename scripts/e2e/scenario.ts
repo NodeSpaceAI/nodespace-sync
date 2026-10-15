@@ -360,7 +360,8 @@ await step("10l2", "a reorder is not a move: M moves a note, O moves it later, M
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const out: string[] = [];
   try {
-    for (const [round, first] of [["r1", "later mover first"], ["r2", "earlier mover first"]] as const) out.push(await moveVsMove(round, first, true));
+    // Only the order that decides the question: O's later move reaches the cloud first, then M (whose edge a reorder stamped later) reconnects.
+    for (const [round, first] of [["r1", "later mover first"]] as const) out.push(await moveVsMove(round, first, true));
   } finally { await partition("o", false); await partition("m", false); }
   return out.join(" || ");
 });

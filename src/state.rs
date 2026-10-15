@@ -1391,6 +1391,20 @@ impl SyncStateManager {
         }
     }
 
+    /// The cloud changed `child`'s parent here (a pulled move, or the removal of its parent
+    /// edge): the move recorded by [`Self::note_local_parent_edge`] no longer describes where
+    /// the note is, so it is forgotten. Left in place, a later move of the note back under
+    /// the recorded parent would read as a reorder and keep the old time.
+    pub fn forget_local_parent(&mut self, child: &str) {
+        if let Some(entry) = self.nodes.get_mut(child) {
+            if entry.local_parent.is_some() || entry.local_parent_since.is_some() {
+                entry.local_parent = None;
+                entry.local_parent_since = None;
+                self.mark_dirty(child);
+            }
+        }
+    }
+
     /// When the move that put `child` under `parent` was made, if this device saw it
     /// (see [`Self::note_local_parent_edge`]); `None` when `child` is under another
     /// parent as far as the record goes, or no move was seen.
@@ -2175,6 +2189,22 @@ mod tests {
         assert_eq!(mgr.reparented_at("x", "p2"), None);
         mgr.note_local_parent_edge("x", "p4", false, t50);
         assert_eq!(mgr.reparented_at("x", "p4"), Some(t50));
+    }
+
+    /// A parent the cloud gave the note here ends the record, so moving it back under the
+    /// parent it had been moved to is a move again.
+    #[test]
+    fn a_parent_given_by_the_cloud_ends_the_record_of_the_move() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        mgr.mark_synced("x", 1);
+        let t = Utc::now();
+        mgr.note_local_parent_edge("x", "p1", false, t);
+        mgr.forget_local_parent("x");
+        assert_eq!(mgr.reparented_at("x", "p1"), None);
+        let later = t + chrono::Duration::seconds(5);
+        mgr.note_local_parent_edge("x", "p1", false, later);
+        assert_eq!(mgr.reparented_at("x", "p1"), Some(later), "a fresh move");
     }
 
     /// A note without a state row (never synced) is not tracked.
