@@ -4311,8 +4311,8 @@ mod tests {
             assert_eq!(body["out_node"], "person-bob");
             assert_eq!(
                 body["properties"],
-                json!({ "permission": tier }),
-                "the tier is carried, and only the tier"
+                json!({ "permission": tier, "sync": { "permission": tier } }),
+                "the tier is carried at both paths, and only the tier"
             );
             let prefer = requests[0].header("Prefer").unwrap_or_default();
             assert!(
@@ -4320,6 +4320,34 @@ mod tests {
                 "a permission-bearing edge is create-only, never an overwrite: {prefer}"
             );
         }
+    }
+
+    /// A local edge that carries its tier at the Sync path only (the shape the local
+    /// rebuild will write) is pushed with the tier at BOTH paths, so a cloud that reads
+    /// either path, and an installed client that reads only the top-level key, agree.
+    #[tokio::test]
+    async fn person_member_of_event_with_a_sync_path_tier_is_pushed_at_both_paths() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/relationships" => (201, String::new()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let fetch = move |_id: String| -> GateFut { Box::pin(async move { Ok(None) }) };
+        let consumer = test_consumer(&base, fetch);
+
+        let mut ev = rel("m1", "node:person-bob", "node:coll-team", "member_of");
+        ev.properties = json!({ "sync": { "permission": "readOnly" }, "order": 1.5 });
+        consumer.handle_rel_upsert(ev, None).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "exactly one edge POST: {requests:?}");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
+        assert_eq!(
+            body["properties"],
+            json!({ "permission": "readOnly", "sync": { "permission": "readOnly" } })
+        );
     }
 
     /// A tier the cloud does not know must not be pushed at all: sent verbatim it
