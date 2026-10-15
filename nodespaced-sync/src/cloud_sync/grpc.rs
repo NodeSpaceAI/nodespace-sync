@@ -525,14 +525,8 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         &self,
         req: Request<ListSavedCopiesRequest>,
     ) -> Result<Response<ListSavedCopiesResponse>, Status> {
-        use nodespace_sync::conflict_journal::{
-            list_saved_copies, SAVED_COPIES_DEFAULT_LIMIT, SAVED_COPIES_MAX_LIMIT,
-        };
-        let limit = req.into_inner().limit as usize;
-        let want = match limit {
-            0 => SAVED_COPIES_DEFAULT_LIMIT,
-            n => n.min(SAVED_COPIES_MAX_LIMIT),
-        };
+        use nodespace_sync::conflict_journal::{read_all_saved_copies, window_saved_copies};
+        let want = req.into_inner().limit as usize;
         let state_root = self.state_root.clone();
         let user_id = self.config.user_id.clone();
         // The active database's notes, to leave out copies of text the note still has.
@@ -541,32 +535,27 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         let node_service = self.active_node_service_best_effort().await;
         // Records already on disk from before a copy of unchanged text stopped being
         // made are left out here, not deleted: they hold nothing the note lacks, and the
-        // journal itself stays append-only.
-        let fetch = if node_service.is_some() {
-            SAVED_COPIES_MAX_LIMIT
-        } else {
-            want
-        };
-        let list =
-            tokio::task::spawn_blocking(move || list_saved_copies(&state_root, &user_id, fetch))
-                .await
-                .map_err(|e| Status::internal(format!("could not read the saved copies: {e}")))?;
-        let mut copies = Vec::with_capacity(list.copies.len());
+        // journal itself stays append-only. The filter runs over the whole journal before
+        // the list caps, so hidden copies neither use up the window nor the byte budget,
+        // and the hidden count is exact.
+        let all = tokio::task::spawn_blocking(move || read_all_saved_copies(&state_root, &user_id))
+            .await
+            .map_err(|e| Status::internal(format!("could not read the saved copies: {e}")))?;
+        let mut shown = Vec::with_capacity(all.copies.len());
         let mut hidden = 0usize;
-        for copy in list.copies {
+        for copy in all.copies {
             if let Some(ns) = &node_service {
                 if copy_matches_current_note(ns, &copy).await {
                     hidden += 1;
                     continue;
                 }
             }
-            if copies.len() < want {
-                copies.push(copy);
-            }
+            shown.push(copy);
         }
+        let copies = window_saved_copies(shown, want);
         Ok(Response::new(ListSavedCopiesResponse {
             copies: copies.into_iter().map(saved_copy_to_pb).collect(),
-            total: u32::try_from(list.total.saturating_sub(hidden)).unwrap_or(u32::MAX),
+            total: u32::try_from(all.total.saturating_sub(hidden)).unwrap_or(u32::MAX),
         }))
     }
 
@@ -8306,6 +8295,56 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(one.copies.len(), 1);
+    }
+
+    /// #750: the hide filter runs before the list caps, so copies of text the note still
+    /// has cannot fill the window (the newest records here are more than the cap, all of
+    /// them hidden) and the total subtracts every hidden copy, not only those in the window.
+    #[tokio::test]
+    async fn list_saved_copies_hidden_copies_do_not_fill_the_window() {
+        use nodespace_sync::conflict_journal::{
+            notice_channel, ConflictCause, ConflictJournal, SupersededEdit, SAVED_COPIES_MAX_LIMIT,
+        };
+
+        let (svc, dir) = make_test_svc().await;
+        let ns = registry_ns(&svc, &svc.default_db_id).await;
+        let journal = ConflictJournal::for_user(dir.path(), "alice", notice_channel());
+        let record = |id: &str, text: &str, secs: i64| {
+            let mut e =
+                SupersededEdit::new(id, ConflictCause::Occ).losing(Some(text.into()), None, None);
+            e.detected_at = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+            journal.record(&e).unwrap();
+        };
+        // Two older copies worth showing, then more newer hidden ones than the cap.
+        record("gone-1", "kept one", 1);
+        record("gone-2", "kept two", 2);
+        let hidden = SAVED_COPIES_MAX_LIMIT + 10;
+        // Each hidden copy is of its own note (the journal skips exact repeats per note).
+        for i in 0..hidden {
+            let id = ns
+                .create_node(nodespace_core::Node::new(
+                    "text".into(),
+                    "same".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            record(&id, "same", 10 + i as i64);
+        }
+
+        for limit in [0u32, 1_000_000] {
+            let list = svc
+                .list_saved_copies(Request::new(ListSavedCopiesRequest { limit }))
+                .await
+                .unwrap()
+                .into_inner();
+            let texts: Vec<_> = list.copies.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(texts, vec!["kept two", "kept one"], "limit {limit}");
+            assert_eq!(
+                list.total, 2,
+                "limit {limit}: hidden copies are all counted"
+            );
+        }
     }
 
     /// Each cause maps to its own wire value.
