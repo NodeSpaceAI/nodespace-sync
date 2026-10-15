@@ -3126,9 +3126,8 @@ mod tests {
         );
     }
 
-    /// A removal owed to the cloud is the only record that a membership was taken away
-    /// here: idempotent, per pair, durable across a restart, and dropped with the
-    /// workspace data.
+    /// A parent-edge change owed to the cloud flags only a note the cloud holds, and the
+    /// flag survives a restart (a note that was never sent goes whole with its parent).
     #[test]
     fn an_owed_parent_edge_flags_only_a_synced_note_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -3155,6 +3154,9 @@ mod tests {
         assert!(reloaded.find_unsynced_nodes(&versions).is_empty());
     }
 
+    /// A removal owed to the cloud is the only record that a membership was taken away
+    /// here: idempotent, per pair, durable across a restart, and dropped with the
+    /// workspace data.
     #[test]
     fn pending_member_removals_are_deduped_cleared_persisted_and_reset() {
         let dir = tempfile::tempdir().unwrap();

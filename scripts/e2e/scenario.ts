@@ -727,7 +727,7 @@ await step("11f", "the database service behind the cloud is killed while M edits
     async () => { const p = Bun.spawn(["postgrest", conf], { stdout: Bun.file(`${env("E2E")}/log/postgrest-2.log`), stderr: Bun.file(`${env("E2E")}/log/postgrest-2.log`), stdin: "ignore" }); p.unref(); await Bun.write(`${env("E2E")}/pids/postgrest`, String(p.pid)); await until("PostgREST answers again", async () => (await fetch(`${env("SUPA_URL")}/rest/v1/`, { headers: { apikey: env("ANON_KEY"), authorization: `Bearer ${env("ANON_KEY")}` } })).ok, 60000, 500); });
 });
 
-// #751: a move changes only a relationship. The cloud refuses M's relationship writes (the note row is accepted, so the note
+// A move changes only a relationship. The cloud refuses M's relationship writes (the note row is accepted, so the note
 // reads as synced) while M moves a synced note under another parent and another note to the top level; after the cloud recovers
 // nothing else happens and the moves must still reach the cloud and the other device, also across a restart of M.
 const refuseEdges = (on: boolean) => post("failwrites", { dev: "m", table: "relationships", on });
@@ -756,8 +756,8 @@ async function movesWhileEdgesRefused(label: string, restartM: boolean) {
   if (Number(rows) !== 1) throw new Error(`${rows} parent edges in the cloud for the two notes, want exactly 1 (a stale edge was left)`);
   return `${restartM ? "across a restart of M: " : ""}the move under B and the move to the top level reached the cloud and O after the refusal ended`;
 }
-await step("11g", "the cloud refuses M's relationship writes while M moves a synced note under another parent and another to the top level, then recovers: nothing else happens => both moves reach the cloud and the other device (#751)", "sync", () => movesWhileEdgesRefused("751", false));
-await step("11h", "the same, with M restarted before the cloud recovers: the owed moves survive the restart and are sent when M signs in again (#751)", "sync", () => movesWhileEdgesRefused("751 restart", true));
+await step("11g", "the cloud refuses M's relationship writes while M moves a synced note under another parent and another to the top level, then recovers: nothing else happens => both moves reach the cloud and the other device", "sync", () => movesWhileEdgesRefused("751", false));
+await step("11h", "the same, with M restarted while the cloud recovers: the owed moves survive the restart and are sent when M signs in again", "sync", () => movesWhileEdgesRefused("751 restart", true));
 
 let mNote = "", cloudCountBeforeRemoval = 0, tombstonesBefore = 0;
 await step("13", "M edits, then O removes M (RemovePerson): cloud marks M removed, nothing deleted", "sync", async () => {
