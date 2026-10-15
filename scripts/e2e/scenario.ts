@@ -512,6 +512,35 @@ await step("10p", "a note moved from the top level to under a parent loses its m
 
 
 
+// Taking a note from nested to the top level is two cloud calls: delete the old parent edge, then file the note into the default collection. When the
+// second fails after the first landed, the cloud holds the note with no parent and no membership. The unfiled-root sweep files it again by itself.
+await step("10p2", "a nested note taken to the top level while the cloud refuses O's new relationship rows loses its parent edge but is not filed; once the refusal ends it is filed into the default collection with no further action, and a note taken out of the default collection on purpose is not filed again", "sync", async () => {
+  const mk = async (content: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content, parentId })).nodeId as string;
+  const members = async (id: string) => (await q(`select in_node from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'member_of'`, [id])).map((r: any) => r.in_node as string);
+  const parentEdges = async (id: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'has_child'`, [id]))[0].n);
+  const move = async (id: string, parent?: string) => dO.client.call("node", "MoveNode", { nodeId: id, version: (await dO.client.call("node", "GetNode", { nodeId: id })).nodeData.version, ...(parent ? { newParentId: parent } : {}) });
+  const parent = await mk("unfiled parent"), note = await mk("note whose filing is refused once"), kept = await mk("note taken out of the default collection on purpose");
+  await until("the three roots filed in the cloud", async () => (await members(parent)).length === 1 && (await members(note)).length === 1 && (await members(kept)).length === 1, 90000, 1000);
+  // The default collection's removal stays local: the cloud keeps the edge and the note must stay as it is.
+  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: kept, collectionId: DEFAULT_COLLECTION });
+  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: note, collectionId: DEFAULT_COLLECTION });
+  await move(note, parent);
+  await until("the nested note has its parent edge and no membership", async () => (await parentEdges(note)) === 1 && (await members(note)).length === 0, 90000, 1000);
+  await post("failwrites", { dev: "o", table: "relationships", on: true, methods: ["POST"] });
+  try {
+    await move(note);
+    await until("the old parent edge is gone", async () => (await parentEdges(note)) === 0, 90000, 1000);
+    await sleep(8000); // the filing has been tried and refused at least once
+    if ((await members(note)).length !== 0) throw new Error("the note was filed during the refusal: the fault was not applied");
+  } finally { await post("failwrites", { dev: "o", table: "relationships", on: false }); }
+  // No further user action: the sweep must find the unfiled note by itself.
+  await until("the unfiled note is filed", async () => (await members(note)).includes(DEFAULT_COLLECTION), 420000, 2000);
+  if ((await parentEdges(note)) !== 0) throw new Error("the filed note has a parent edge");
+  const keptIn = await members(kept);
+  if (keptIn.length !== 1 || keptIn[0] !== DEFAULT_COLLECTION) throw new Error(`the note taken out of the default collection on purpose is filed in ${JSON.stringify(keptIn)}, want its one cloud edge unchanged`);
+  return `note ${note.slice(0, 8)}: parent edge deleted, filing refused (0 memberships), then filed in the default collection by the sweep alone (0 parent edges); the note removed from the default collection on purpose kept its single cloud edge`;
+});
+
 // A bulk import is many nodes and as many parent links in one burst. Realtime delivers the two tables separately and can run late or drop rows
 // under that load (it checks row access for every row and every subscriber), so a device that stayed online would hold the document roots as
 // empty pages until its next reconnect. The daemon replays what the live stream did not deliver once a burst has happened.

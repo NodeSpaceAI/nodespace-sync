@@ -1786,6 +1786,73 @@ impl PostgrestWriter {
         Ok(found)
     }
 
+    /// Which of `ids` the cloud holds (live, not deleted) with NO `has_child` edge
+    /// pointing at them and NO `member_of` edge of any collection: a node that is
+    /// neither nested nor filed. One batched read per 100 ids, each node with its
+    /// edge rows embedded in the same answer, so the two facts are read at one instant.
+    /// A node the cloud does not return (absent, or hidden from this user) is not in the
+    /// answer: only a row that was seen with no edges counts. An edge this user cannot read
+    /// (row-level security) reads as no edge, so the caller must have other evidence that
+    /// the node is not filed.
+    pub async fn unfiled_roots(
+        &self,
+        jwt: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        // A list naming a chat (or anything the gate withholds) is refused whole.
+        for id in ids {
+            self.permit_id(id).await?;
+        }
+        const BATCH: usize = 100;
+        let mut found = std::collections::HashSet::new();
+        for chunk in ids.chunks(BATCH) {
+            let resp = self
+                .auth(
+                    self.http.get(table_url(&self.config.base_url, "nodes")),
+                    jwt,
+                )
+                .query(&[
+                    ("id".to_string(), crate::postgrest_filter::in_filter(chunk)),
+                    ("is_deleted".to_string(), "eq.false".to_string()),
+                    (
+                        "select".to_string(),
+                        "id,relationships!out_node(relationship_type)".to_string(),
+                    ),
+                    (
+                        "relationships.relationship_type".to_string(),
+                        "in.(has_child,member_of)".to_string(),
+                    ),
+                    ("relationships.limit".to_string(), "1".to_string()),
+                ])
+                .header("Accept-Profile", &self.config.schema)
+                .send()
+                .await
+                .context("unfiled_roots request")?;
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            if !(200..300).contains(&status) {
+                bail!("PostgREST unfiled_roots failed: HTTP {status}: {body}");
+            }
+            let rows: Vec<Value> =
+                serde_json::from_str(&body).context("decode unfiled_roots response")?;
+            for row in &rows {
+                let Some(id) = row.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                // Only an embed that came back as an empty list is "no edges": a missing
+                // or malformed one says nothing.
+                if row
+                    .get("relationships")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    found.insert(id.to_string());
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Count how many of `ids` exist in the cloud `nodes` table (RLS-gated). Used
     /// by the Core→Sync migration (T16) to verify the **migrated set** specifically
     /// landed — scoped to the pushed ids so unrelated pre-existing rows can't mask
@@ -3853,6 +3920,58 @@ mod tests {
         );
         assert!(writer
             .children_with_parent_edge("jwt", &["c-1".to_string()])
+            .await
+            .is_err());
+    }
+
+    /// A node is unfiled only when it came back with an empty edge list: one with an edge
+    /// row, one without the embed, and one not returned at all are not.
+    #[tokio::test]
+    async fn unfiled_roots_returns_only_nodes_read_with_no_edges() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| {
+            (
+                200,
+                r#"[{"id":"n-bare","relationships":[]},{"id":"n-filed","relationships":[{"relationship_type":"member_of"}]},{"id":"n-odd"}]"#
+                    .to_string(),
+            )
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let ids: Vec<String> = ["n-bare", "n-filed", "n-odd", "n-absent"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let found = writer.unfiled_roots("jwt", &ids).await.unwrap();
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["n-bare"]);
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].head.contains("is_deleted=eq.false"));
+        assert!(
+            reqs[0]
+                .head
+                .contains("relationships.relationship_type=in.%28has_child%2Cmember_of%29")
+                || reqs[0]
+                    .head
+                    .contains("relationships.relationship_type=in.(has_child,member_of)")
+        );
+    }
+
+    /// A failed read is an error, never an empty answer.
+    #[tokio::test]
+    async fn unfiled_roots_errors_on_a_failed_read() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        assert!(writer
+            .unfiled_roots("jwt", &["n-1".to_string()])
             .await
             .is_err());
     }

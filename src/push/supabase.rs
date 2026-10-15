@@ -935,7 +935,8 @@ pub async fn repush_parent_move(
     }
     // Membership follows the move (ADR-059 section 2): only a root is filed into a
     // collection. Best effort: the parent edge has settled the place, and a failure here
-    // is logged, not retried, because the next probe already sees the settled place.
+    // is logged, not retried here (the next probe already sees the settled place); the
+    // unfiled-root sweep files a node the cloud holds with no parent and no membership.
     if old.is_none() && new.is_some() && new_edge_landed {
         let _ = unfile_nested_node(writer, &token(), id, node_type).await;
     } else if old.is_some() && new.is_none() && old_edge_retired {
@@ -975,17 +976,28 @@ pub async fn unfile_nested_node(
 
 /// A nested node became a root: it is filed into the default collection, as a node
 /// created as a root is. A person is never filed (a contact belongs to no collection).
-pub async fn file_new_root(writer: &PostgrestWriter, token: &str, id: &str, node_type: &str) {
+/// `false` when the cloud did not take the filing: the node is then unfiled in the cloud
+/// until the unfiled-root sweep (the orchestrator's `file_unfiled_roots_once`) files it.
+pub async fn file_new_root(
+    writer: &PostgrestWriter,
+    token: &str,
+    id: &str,
+    node_type: &str,
+) -> bool {
     if node_type.is_empty() || node_type == "person" {
-        return;
+        return true;
     }
     match writer.file_root_into_default_collection(token, id).await {
-        Ok(_) => debug!(
-            node_id = id,
-            "supabase push: filed a node that is now a root into the default collection"
-        ),
+        Ok(_) => {
+            debug!(
+                node_id = id,
+                "supabase push: filed a node that is now a root into the default collection"
+            );
+            true
+        }
         Err(e) => {
-            warn!(error = %e, node_id = id, "supabase push: could not file a node that is now a root into the default collection")
+            warn!(error = %e, node_id = id, "supabase push: could not file a node that is now a root into the default collection (the unfiled-root sweep files it later)");
+            false
         }
     }
 }
@@ -2948,7 +2960,11 @@ where
                         .get("node_type")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    file_new_root(&self.writer, &self.token(), out_node, node_type).await;
+                    // A failed filing leaves the node unfiled in the cloud: ask the sweep
+                    // for a pass, which files it (the unfiled-root sweep).
+                    if !file_new_root(&self.writer, &self.token(), out_node, node_type).await {
+                        self.note_push_failed();
+                    }
                 }
             }
         }
