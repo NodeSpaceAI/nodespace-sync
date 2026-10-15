@@ -159,6 +159,52 @@ export const COMMANDS: Record<string, Command> = {
       return null;
     }
   },
+  // collections.rs: the collection admin commands; the same JSON shapes (snake_case) and the daemon's own refusal text.
+  list_members: {
+    args: { collectionId: 'string' },
+    run: async (ctx, a) => {
+      const r = await people<any>(ctx, 'ListMembers', { collectionId: a.collectionId });
+      return {
+        members: (r.members ?? []).map((m: any) => ({ person_id: m.personId, permission: m.permission })),
+        stakeholder_gate_allows_caller: typeof r.stakeholderGateAllowsCaller === 'boolean' ? r.stakeholderGateAllowsCaller : null
+      };
+    }
+  },
+  set_member: {
+    args: { collectionId: 'string', personId: 'string', permission: 'string' },
+    run: async (ctx, a) => {
+      await people(ctx, 'SetMember', { collectionId: a.collectionId, personId: a.personId, permission: a.permission });
+      return null;
+    }
+  },
+  remove_member: {
+    args: { collectionId: 'string', personId: 'string' },
+    run: async (ctx, a) => {
+      await people(ctx, 'RemoveMember', { collectionId: a.collectionId, personId: a.personId });
+      return null;
+    }
+  },
+  open_collection_to_everyone: {
+    args: { collectionId: 'string' },
+    run: async (ctx, a) => {
+      await people(ctx, 'OpenCollectionToEveryone', { collectionId: a.collectionId });
+      return null;
+    }
+  },
+  collection_admin_state: {
+    args: { collectionId: 'string' },
+    run: async (ctx, a) => {
+      const s = await people<any>(ctx, 'GetCollectionAdminState', { collectionId: a.collectionId });
+      return {
+        caller_is_admin: Boolean(s.callerIsAdmin),
+        has_active_admin: Boolean(s.hasActiveAdmin),
+        is_restricted: Boolean(s.isRestricted),
+        is_private: Boolean(s.isPrivate),
+        caller_may_restrict: Boolean(s.callerMayRestrict),
+        caller_is_backstop: Boolean(s.callerIsBackstop)
+      };
+    }
+  },
   list_workspaces: {
     args: {},
     run: async (ctx) => {

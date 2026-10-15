@@ -23,7 +23,12 @@ const ARG_KEYS: Record<string, string> = {
   remove_person: 'email',
   set_person_role: 'personId,role',
   set_chat_sync: 'confirmedUploadCount,enabled',
-  switch_workspace: 'databaseId'
+  switch_workspace: 'databaseId',
+  list_members: 'collectionId',
+  set_member: 'collectionId,permission,personId',
+  remove_member: 'collectionId,personId',
+  open_collection_to_everyone: 'collectionId',
+  collection_admin_state: 'collectionId'
 };
 
 const PREFIX = 'plugin:nodespace-sync|';
@@ -45,6 +50,15 @@ let beforeSignIn: SyncStatus | null = null;
 let workspaces: Workspace[] = structuredClone(listWorkspacesFixture) as Workspace[];
 let members: Member[] = [];
 let people: PersonEntry[] = [];
+/**
+ * The collections of the fake workspace and who holds which tier on them. A collection with
+ * members is restricted (there is no flag); `creator` is the person node that created it. The
+ * rules below are a small copy of what the cloud enforces (collection_admin_state, set_member,
+ * remove_member, open_collection_to_everyone and the last-admin / last-member triggers) so that
+ * a journey sees the refusals a person would; the real ones are the cloud's.
+ */
+export type FakeCollection = { id: string; creator: string; isPrivate?: boolean; members: { person_id: string; permission: string }[] };
+let collections: FakeCollection[] = [];
 let uninstallReport: UninstallReport = { outcome: 'removed', signed_out: true, sign_out_error: null, detail: '' };
 /** The "Sync AI chats" setting as the daemon holds it: off by default, with the chats on this device not yet in the workspace. */
 const CHAT_SYNC_DEFAULT: ChatSyncInfo = { value: 'off', upload_count: 3, private_collection_ready: true, workspace_name: '' };
@@ -91,6 +105,37 @@ const chatSyncReply = (): ChatSyncInfo => ({ ...chatSync, workspace_name: worksp
 
 /** The daemon's refusal, as the plugin hands it to the frontend: the message alone. */
 const refuse = (message: string) => Promise.reject(message);
+
+const viewerPerson = () => members.find((m) => m.status === 'active' && m.email === status.user_email)?.person_id ?? '';
+const collectionOf = (args: Args) => {
+  const found = collections.find((c) => c.id === String(args?.collectionId));
+  return found ?? null;
+};
+function collectionState(c: FakeCollection) {
+  const me = viewerPerson();
+  const role = viewerRole();
+  const restricted = c.members.length > 0;
+  const isAdmin = c.members.some((m) => m.person_id === me && m.permission === 'admin');
+  const hasAdmin = c.members.some((m) => m.permission === 'admin' && members.some((x) => x.person_id === m.person_id && x.status === 'active'));
+  const backstop = role === 'owner' && restricted && !hasAdmin && !c.isPrivate;
+  const sees = !restricted || c.members.some((m) => m.person_id === me) || backstop;
+  if (!sees) return { caller_is_admin: false, has_active_admin: false, is_restricted: false, is_private: false, caller_may_restrict: false, caller_is_backstop: false };
+  const stakeholder = role === 'owner' || role === 'tenant_admin' || c.creator === me;
+  return {
+    caller_is_admin: isAdmin,
+    has_active_admin: hasAdmin,
+    is_restricted: restricted,
+    is_private: Boolean(c.isPrivate),
+    caller_may_restrict: restricted ? isAdmin || backstop : stakeholder,
+    caller_is_backstop: backstop
+  };
+}
+const NOT_AUTHORIZED = (id: string) => refuse(`not authorized to change members of collection ${id}`);
+/** The cloud's gate for set_member / remove_member: the admin of a restricted collection (or the backstop), a stakeholder on an open one. */
+function mayChangeMembers(c: FakeCollection) {
+  const s = collectionState(c);
+  return s.is_restricted ? s.caller_is_admin || s.caller_is_backstop : s.caller_may_restrict;
+}
 
 const handlers: Record<string, Handler> = {
   current_status: () => status,
@@ -165,6 +210,51 @@ const handlers: Record<string, Handler> = {
     if (target.role === 'owner') return refuse('permission denied: the owner role cannot be changed here');
     members = members.map((m) => (m.person_id === id ? { ...m, role: next } : m));
     people = people.map((p) => (p.person_node_id === id ? { ...p, role: next } : p));
+  },
+  list_members: (args) => {
+    const c = collectionOf(args);
+    if (!c) return refuse('no such collection');
+    return { members: structuredClone(c.members), stakeholder_gate_allows_caller: collectionState(c).caller_may_restrict };
+  },
+  collection_admin_state: (args) => {
+    const c = collectionOf(args);
+    return c ? collectionState(c) : { caller_is_admin: false, has_active_admin: false, is_restricted: false, is_private: false, caller_may_restrict: false, caller_is_backstop: false };
+  },
+  set_member: (args) => {
+    const c = collectionOf(args);
+    if (!c) return refuse('no such collection');
+    if (!mayChangeMembers(c)) return NOT_AUTHORIZED(c.id);
+    const person = String(args?.personId);
+    const permission = String(args?.permission);
+    if (!['admin', 'modify', 'readOnly'].includes(permission)) return refuse(`invalid permission: ${permission}`);
+    const before = c.members.find((m) => m.person_id === person);
+    if (before?.permission === 'admin' && permission !== 'admin' && c.members.filter((m) => m.permission === 'admin').length === 1) {
+      return refuse(`cannot remove or demote the last admin of restricted collection ${c.id}`);
+    }
+    const opening = c.members.length === 0;
+    c.members = c.members.filter((m) => m.person_id !== person).concat({ person_id: person, permission });
+    // The first member restricts the collection and the actor becomes its admin, in the same step.
+    if (opening && person !== viewerPerson()) c.members.push({ person_id: viewerPerson(), permission: 'admin' });
+  },
+  remove_member: (args) => {
+    const c = collectionOf(args);
+    if (!c) return refuse('no such collection');
+    if (!mayChangeMembers(c)) return NOT_AUTHORIZED(c.id);
+    const person = String(args?.personId);
+    const held = c.members.find((m) => m.person_id === person);
+    if (held?.permission === 'admin' && c.members.filter((m) => m.permission === 'admin').length === 1) {
+      return refuse(`cannot remove or demote the last admin of restricted collection ${c.id}`);
+    }
+    if (c.members.length === 1 && held) return refuse(`cannot remove the last member of restricted collection ${c.id}: it would be open to everyone`);
+    c.members = c.members.filter((m) => m.person_id !== person);
+  },
+  open_collection_to_everyone: (args) => {
+    const c = collectionOf(args);
+    if (!c) return refuse('no such collection');
+    const s = collectionState(c);
+    if (!(s.is_restricted ? s.caller_is_admin || s.caller_is_backstop : s.caller_may_restrict)) return refuse(`not authorized to open collection ${c.id}`);
+    if (c.isPrivate) return refuse(`collection ${c.id} is private to its owner and cannot be opened to everyone`);
+    c.members = [];
   },
   get_chat_sync: () => (signedIn() ? chatSyncReply() : refuse(NOT_SIGNED_IN)),
   set_chat_sync: (args) => {
@@ -245,6 +335,8 @@ const control = {
   workspacesFixture: () => structuredClone(listWorkspacesFixture),
   /** A raw invoke from the page, for the drift checks; a failure comes back as its text. */
   invokeRaw: (command: string) => invoke(command).catch((e) => String(e)),
+  /** The fake collections as they are now (what the cloud would hold). */
+  collections: () => structuredClone(collections),
   registeredHandlers: () => Object.keys(handlers),
   reset() {
     listeners.forEach((set) => set.clear());
@@ -255,15 +347,17 @@ const control = {
     workspaces = structuredClone(listWorkspacesFixture) as Workspace[];
     members = [];
     people = [];
+    collections = [];
     uninstallReport = { outcome: 'removed', signed_out: true, sign_out_error: null, detail: '' };
     chatSync = { ...CHAT_SYNC_DEFAULT };
   },
   /** Merges onto the current status and emits it, as the plugin's forwarder does. */
   setStatus,
-  seed(data: { workspaces?: Workspace[]; members?: Member[]; people?: PersonEntry[]; uninstall?: UninstallReport; chatSync?: Partial<ChatSyncInfo> }) {
+  seed(data: { workspaces?: Workspace[]; members?: Member[]; people?: PersonEntry[]; collections?: FakeCollection[]; uninstall?: UninstallReport; chatSync?: Partial<ChatSyncInfo> }) {
     if (data.workspaces) workspaces = data.workspaces;
     if (data.members) members = data.members;
     if (data.people) people = data.people;
+    if (data.collections) collections = structuredClone(data.collections);
     if (data.uninstall) uninstallReport = data.uninstall;
     if (data.chatSync) chatSync = { ...chatSync, ...data.chatSync };
   },

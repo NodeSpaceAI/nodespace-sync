@@ -26,3 +26,162 @@ export type CollectionAdminState = {
   caller_may_restrict: boolean;
   caller_is_backstop: boolean;
 };
+
+// ─── The logic of the collaboration interface (sync#535), free of Svelte and Tauri ────────────────
+//
+// The database enforces every rule; this only hides the controls the caller may not use (from
+// `collection_admin_state`) and words the refusals that still arrive. There is no restriction
+// toggle: a collection is restricted by having members, and opened again by "Open to everyone".
+
+/** The node types the sidebar tree shows as collections: core's, and the Sync subtype once it exists. */
+export const COLLECTION_NODE_TYPES: readonly string[] = ['collection', 'sync-collection'];
+export const isCollectionNodeType = (nodeType: string) => COLLECTION_NODE_TYPES.includes(nodeType);
+
+/** The level names the person sees, on the permission each maps to (the order is the roster's). */
+export const LEVELS: readonly { permission: CollectionPermission; label: string; help: string }[] = [
+  { permission: 'admin', label: 'Admin', help: 'can change who has access.' },
+  { permission: 'modify', label: 'Editor', help: 'can read and edit.' },
+  { permission: 'readOnly', label: 'Viewer', help: 'can read only.' }
+];
+
+/** "Admin", "Editor" or "Viewer"; a tier this version does not know is shown as the database named it. */
+export function levelName(permission: string): string {
+  return LEVELS.find((l) => l.permission === permission)?.label ?? permission;
+}
+
+export const isKnownPermission = (permission: string): permission is CollectionPermission => LEVELS.some((l) => l.permission === permission);
+
+/** What the person is offered on one collection. Every field is false unless the database said yes. */
+export type Controls = {
+  /** The lock button on the tree row, and the roster behind it. */
+  lock: boolean;
+  /** Change a member's level and remove a member (a restricted collection only). */
+  manage: boolean;
+  /** Add a member: on an open collection this is the first member, which restricts it. */
+  addMember: boolean;
+  /** Offer the Admin level (the admin grant). */
+  grantAdmin: boolean;
+  /** "Open to everyone" (a restricted collection only). */
+  openToEveryone: boolean;
+  /** The caller acts as the workspace owner because the collection has no active admin. */
+  asBackstop: boolean;
+};
+
+const NONE: Controls = { lock: false, manage: false, addMember: false, grantAdmin: false, openToEveryone: false, asBackstop: false };
+
+/**
+ * The controls for a collection from the database's answer for the caller (`null` = unknown or failed:
+ * nothing is offered). A private collection offers nothing, to anyone. On a restricted collection the
+ * admin acts; the owner acts only as the backstop, that is when no admin is active. On an open
+ * collection only a caller the database lets restrict it (its creator, the owner, a tenant admin) is
+ * offered the first member, and the Admin level goes with the same answer.
+ */
+export function controlsOf(state: CollectionAdminState | null): Controls {
+  if (!state || state.is_private) return NONE;
+  if (state.is_restricted) {
+    const asBackstop = !state.caller_is_admin && state.caller_is_backstop && !state.has_active_admin;
+    const acts = state.caller_is_admin || asBackstop;
+    return acts
+      ? { lock: true, manage: true, addMember: state.caller_may_restrict, grantAdmin: state.caller_may_restrict, openToEveryone: true, asBackstop }
+      : NONE;
+  }
+  return state.caller_may_restrict
+    ? { lock: true, manage: false, addMember: true, grantAdmin: true, openToEveryone: false, asBackstop: false }
+    : NONE;
+}
+
+/** The levels a control may offer: Admin only where the database lets the caller grant it. */
+export const offeredLevels = (controls: Controls) => LEVELS.filter((l) => l.permission !== 'admin' || controls.grantAdmin);
+
+// ─── The roster ──────────────────────────────────────────────────────────────────────────────────
+
+/** A workspace member as the roster directory (`list_tenant_members`) knows them. */
+export type DirectoryEntry = { person_id: string; email: string; role?: string; status?: string };
+
+export type RosterRow = {
+  personId: string;
+  /** The address, or a placeholder when the directory does not know the person. */
+  name: string;
+  /** The tier as the database sent it. */
+  permission: string;
+  level: string;
+  /** The person was removed from the workspace but still holds the grant. */
+  removed: boolean;
+};
+
+const tierOrder = (permission: string) => {
+  const at = LEVELS.findIndex((l) => l.permission === permission);
+  return at === -1 ? LEVELS.length : at;
+};
+
+/** The rows, Admins first, then Editors and Viewers, each group by name. */
+export function rosterRows(roster: CollectionRoster, directory: readonly DirectoryEntry[]): RosterRow[] {
+  const byId = new Map(directory.map((d) => [d.person_id, d]));
+  return roster.members
+    .map((m) => {
+      const known = byId.get(m.person_id);
+      return {
+        personId: m.person_id,
+        name: known?.email || `Unknown person (${m.person_id.slice(0, 8)})`,
+        permission: m.permission,
+        level: levelName(m.permission),
+        removed: known?.status === 'removed'
+      };
+    })
+    .sort((a, b) => tierOrder(a.permission) - tierOrder(b.permission) || a.name.localeCompare(b.name));
+}
+
+/** The workspace members who could be added: active, and not on the roster already. */
+export function addablePeople(roster: CollectionRoster, directory: readonly DirectoryEntry[]): DirectoryEntry[] {
+  const held = new Set(roster.members.map((m) => m.person_id));
+  return directory
+    .filter((d) => d.email && d.status !== 'removed' && !held.has(d.person_id))
+    .sort((a, b) => a.email.localeCompare(b.email));
+}
+
+// ─── The words ───────────────────────────────────────────────────────────────────────────────────
+
+export const LOCK_LABEL = 'Who can use this collection';
+export const OPEN_EXPLANATION = 'This collection is open: everyone in the workspace can see and edit it. Adding a person limits it to the people on this list, and you become its admin.';
+export const RESTRICTED_EXPLANATION = 'Only the people on this list can see and edit this collection. Admins also decide who is on the list.';
+export const BACKSTOP_NOTE = 'This collection has no admin. You can manage it because you own the workspace: make someone an admin, or open it to everyone.';
+export const PRIVATE_NOTE = 'This collection is private to its owner. Nobody else can see it, and its access cannot be changed here.';
+export const NO_LONGER_ALLOWED = "You can't change who can use this collection. If this changed while the window was open, close it and open it again.";
+/** Shown once a change went through and left the caller with nothing more to do here (the collection has an admin now, or it is open). */
+export const DONE_HERE = 'You have nothing more to change here.';
+export const PEOPLE_ELSEWHERE = 'People are added to the workspace in Settings, under Sync, People.';
+
+/** The last-admin refusal and the way out of it (ADR-037 section 7). */
+export const LAST_ADMIN_MESSAGE = "You can't remove or demote the last admin of this collection.";
+export const LAST_ADMIN_GUIDANCE = 'Make someone else an admin first, then change this person.';
+/** The last member can't leave a restricted collection: it would silently open to everyone. */
+export const LAST_MEMBER_MESSAGE = "You can't remove the last person from this collection, because it would then be open to everyone.";
+export const LAST_MEMBER_GUIDANCE = 'To open it on purpose, use Open to everyone.';
+
+/** The confirmation before "Open to everyone" (proposed copy: the docs specify none). */
+export const OPEN_CONFIRM_TITLE = 'Open this collection to everyone?';
+export const openConfirmLines = (name: string): string[] => [
+  `After this, everyone in the workspace can see and edit "${name}".`,
+  'Nothing in it is deleted. Every note stays where it is.',
+  'The list of people is cleared, so the Admin, Editor and Viewer levels people hold now are lost.',
+  "This can't be undone automatically. To limit the collection again, you add people to it one by one."
+];
+
+export type Refusal = { message: string; guidance: string | null };
+
+/**
+ * The words for a refused change. The plugin hands over the database's own text (the stable
+ * `access_refused` marker arrives as a refusal with the database's message, the trigger errors as theirs),
+ * so the known refusals are told by their text; any other text is shown as it is.
+ */
+export function explainRefusal(error: string): Refusal {
+  const text = error.trim();
+  if (/last admin/i.test(text)) return { message: LAST_ADMIN_MESSAGE, guidance: LAST_ADMIN_GUIDANCE };
+  if (/last (registered )?member/i.test(text)) return { message: LAST_MEMBER_MESSAGE, guidance: LAST_MEMBER_GUIDANCE };
+  if (/private to its owner/i.test(text)) return { message: 'This collection is private to its owner and cannot be opened to everyone.', guidance: null };
+  if (/holds chat nodes/i.test(text)) return { message: 'This collection holds AI chats and cannot be opened to everyone.', guidance: null };
+  if (/not authorized|permission denied|access.refused|refused \(PermissionDenied\)/i.test(text)) {
+    return { message: "You don't have permission to change who can use this collection.", guidance: 'Its access may have changed since you opened this window.' };
+  }
+  return { message: text || 'The change was refused.', guidance: null };
+}

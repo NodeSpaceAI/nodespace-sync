@@ -21,7 +21,7 @@ describe('the web bridge and the plugin agree on the commands', () => {
   });
   test('the argument keys match the plugin command signatures (camelCase of the Rust parameters)', () => {
     const camel = (s: string) => s.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
-    const src = ['commands', 'people', 'workspaces', 'chat_sync', 'saved_copies', 'uninstall'].map((f) => readFileSync(join(ROOT, `app/plugin/src/${f}.rs`), 'utf8')).join('\n');
+    const src = ['commands', 'people', 'collections', 'workspaces', 'chat_sync', 'saved_copies', 'uninstall'].map((f) => readFileSync(join(ROOT, `app/plugin/src/${f}.rs`), 'utf8')).join('\n');
     let checked = 0;
     for (const name of registered) {
       const m = new RegExp(`pub async fn ${name}<R: Runtime>\\(([^)]*)\\)`).exec(src);
