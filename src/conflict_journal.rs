@@ -973,25 +973,45 @@ fn saved_copy(record: JournalRecord) -> SavedCopy {
 /// The files are read without the journal's write lock: a rotation landing between the two
 /// reads can hide one generation from this call, and the next read shows it again. Accepted.
 pub fn list_saved_copies(state_root: &Path, user_id: &str, limit: usize) -> SavedCopyList {
+    let all = read_all_saved_copies(state_root, user_id);
+    SavedCopyList {
+        total: all.total,
+        copies: window_saved_copies(all.copies, limit),
+    }
+}
+
+/// Every record (every kind) of `user_id`'s journal, newest first, with no limit and no
+/// byte budget: for a caller that filters the records itself before
+/// [`window_saved_copies`] applies the caps, so what it leaves out does not use up the
+/// window. [`SavedCopyList::total`] is the record count on disk.
+pub fn read_all_saved_copies(state_root: &Path, user_id: &str) -> SavedCopyList {
     let records = read_records_at(&ConflictJournal::path_for(state_root, user_id));
     let total = records.len();
+    // Reversed first so that records with the same time list the later-written one first.
+    let mut copies: Vec<SavedCopy> = records.into_iter().rev().map(saved_copy).collect();
+    copies.sort_by_key(|c| std::cmp::Reverse(c.when));
+    SavedCopyList { copies, total }
+}
+
+/// The first records of an already ordered `copies` that fit the list caps: `limit`
+/// (0 means [`SAVED_COPIES_DEFAULT_LIMIT`], capped at [`SAVED_COPIES_MAX_LIMIT`]) and
+/// [`SAVED_COPIES_MAX_TOTAL_TEXT_BYTES`] of text (at least one record is always returned
+/// when there is one).
+pub fn window_saved_copies(copies: Vec<SavedCopy>, limit: usize) -> Vec<SavedCopy> {
     let limit = match limit {
         0 => SAVED_COPIES_DEFAULT_LIMIT,
         n => n.min(SAVED_COPIES_MAX_LIMIT),
     };
-    // Reversed first so that records with the same time list the later-written one first.
-    let mut all: Vec<SavedCopy> = records.into_iter().rev().map(saved_copy).collect();
-    all.sort_by_key(|c| std::cmp::Reverse(c.when));
-    let mut copies = Vec::new();
+    let mut out = Vec::new();
     let mut bytes = 0usize;
-    for copy in all.into_iter().take(limit) {
-        if !copies.is_empty() && bytes + copy.text.len() > SAVED_COPIES_MAX_TOTAL_TEXT_BYTES {
+    for copy in copies.into_iter().take(limit) {
+        if !out.is_empty() && bytes + copy.text.len() > SAVED_COPIES_MAX_TOTAL_TEXT_BYTES {
             break;
         }
         bytes += copy.text.len();
-        copies.push(copy);
+        out.push(copy);
     }
-    SavedCopyList { copies, total }
+    out
 }
 
 #[cfg(test)]
@@ -1771,6 +1791,53 @@ mod tests {
         let bytes: usize = list.copies.iter().map(|c| c.text.len()).sum();
         assert!(bytes <= SAVED_COPIES_MAX_TOTAL_TEXT_BYTES);
         assert_eq!(list.copies[0].node_id, format!("n{}", n - 1));
+    }
+
+    /// #750: a caller that filters records itself reads them all (no limit, no byte
+    /// budget) and windows what is left, so what it dropped does not use up the caps.
+    #[test]
+    fn filtering_before_the_window_keeps_dropped_records_from_using_the_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = ConflictJournal::for_user(dir.path(), "u", notice_channel());
+        let big = "x".repeat(SAVED_COPY_MAX_TEXT_BYTES);
+        let n = SAVED_COPIES_MAX_TOTAL_TEXT_BYTES / SAVED_COPY_MAX_TEXT_BYTES + 3;
+        // Old small records, then newer big ones that alone fill the byte budget.
+        for i in 0..3 {
+            j.record(&at_time(
+                SupersededEdit::new(format!("small{i}"), ConflictCause::Occ).losing(
+                    Some("s".into()),
+                    None,
+                    None,
+                ),
+                i as i64,
+            ))
+            .unwrap();
+        }
+        for i in 0..n {
+            j.record(&at_time(
+                SupersededEdit::new(format!("big{i}"), ConflictCause::Occ).losing(
+                    Some(big.clone()),
+                    None,
+                    None,
+                ),
+                100 + i as i64,
+            ))
+            .unwrap();
+        }
+        let all = read_all_saved_copies(dir.path(), "u");
+        assert_eq!(all.total, n + 3);
+        assert_eq!(all.copies.len(), n + 3, "no cap on the read");
+        // Windowing the unfiltered list loses the small ones to the budget.
+        let unfiltered = window_saved_copies(all.copies.clone(), 0);
+        assert!(!unfiltered.iter().any(|c| c.node_id.starts_with("small")));
+        // Dropping the big ones first lets the small ones through.
+        let kept: Vec<_> = all
+            .copies
+            .into_iter()
+            .filter(|c| c.node_id.starts_with("small"))
+            .collect();
+        let shown = window_saved_copies(kept, 0);
+        assert_eq!(shown.len(), 3);
     }
 
     #[test]
