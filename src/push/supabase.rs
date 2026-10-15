@@ -1721,8 +1721,11 @@ where
                     InsertNodeOutcome::Inserted { cloud_version } => {
                         debug!(node_id, cloud_version, "supabase push: inserted");
                         self.mark_pushed(&node_id, cloud_version, &push).await;
-                        // A root went in with its membership (a child has none).
-                        if matches!(push.local_parent_id, LocalParent::Root) {
+                        // A root went in with its membership (a child has none, and
+                        // neither has a contact: a person goes in as a plain row).
+                        if matches!(push.local_parent_id, LocalParent::Root)
+                            && push.row.get("node_type").and_then(Value::as_str) != Some("person")
+                        {
                             record_member_of(
                                 &self.sync_state,
                                 crate::push::landing_collection(Some(collection)),
@@ -4279,6 +4282,43 @@ mod tests {
             state.lock().await.edge_endpoints(&edge),
             Some(("coll-a", "note-1"))
         );
+    }
+
+    /// A first-pushed root note is recorded as a member of its collection, a contact (a
+    /// person node) is not: it goes in as a plain row, with no membership at all.
+    #[tokio::test]
+    async fn a_pushed_contact_is_recorded_as_a_member_of_nothing() {
+        use crate::push::test_server;
+        for (node_type, recorded) in [("text", true), ("person", false)] {
+            let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+            let (base, seen) = test_server::spawn(script).await;
+            let dir = tempfile::tempdir().unwrap();
+            let state = Arc::new(Mutex::new(
+                SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+            ));
+            let consumer =
+                test_consumer_with_state(&base, typed_fetch(node_type), Some(state.clone()));
+
+            consumer.handle_event(env_upsert("n-1")).await.unwrap();
+
+            let edge = crate::push::postgrest::member_of_edge_id(
+                crate::push::DEFAULT_COLLECTION_ID,
+                "n-1",
+            );
+            assert_eq!(
+                state.lock().await.edge_endpoints(&edge).is_some(),
+                recorded,
+                "{node_type}"
+            );
+            let paths = seen.lock().unwrap().clone();
+            assert_eq!(
+                paths
+                    .iter()
+                    .any(|p| p.contains("rpc/insert_node_with_member_of")),
+                recorded,
+                "{node_type}: {paths:?}"
+            );
+        }
     }
 
     /// A person `member_of` edge carries its tier in `permission`. The push must

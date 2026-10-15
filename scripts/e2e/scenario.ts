@@ -441,6 +441,26 @@ await step("10m", "an archived document root is pushed with its children: O crea
   return `archived roots ${rootA.slice(0, 8)} (created archived), ${rootB.slice(0, 8)} (archived later) and ${rootC!.slice(0, 8)} (imported from archived/) and their ${nKids} lines are in the cloud as archived with ${nKids} has_child rows, no parentless child; M holds all three roots archived and sees ${onM.length} lines under the first`;
 });
 
+// A contact is a person node nobody bound (ADR-037): it syncs like other content, as a plain row with no membership edge, and it is never a member of
+// anything. Before the fix the cloud refused it through the membership RPC on every sweep and it never left the device.
+await step("10q", "a contact (a person node nobody bound) created on O reaches the cloud as a plain row, carries no member_of edge, is no registered person and is not on the people list; M's view of it is reported", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const last = `Contact${Date.now()}`;
+  const c = (await dO.client.call("node", "CreateNode", { nodeType: "person", content: "", properties: JSON.stringify({ person: { first_name: "Ada", last_name: last } }) })).nodeId as string;
+  if (!c) throw new Error("O could not create the contact");
+  await until("the contact row in the cloud", async () => !!(await cloudNode(c)), 90000, 1000);
+  const edges = await q(`select in_node, relationship_type from ${SCHEMA}.relationships where out_node = $1 or in_node = $1`, [c]);
+  const members = edges.filter((e: any) => e.relationship_type === "member_of");
+  if (members.length) throw new Error(`the contact is a member of ${JSON.stringify(members)}`);
+  const [reg] = await q(`select (select count(*)::int from ${SCHEMA}.auth_identities where person_node_id = $1) + (select count(*)::int from ${SCHEMA}.allowed_emails where person_node_id = $1) n`, [c]);
+  if (reg.n !== 0) throw new Error("the contact became a registered person");
+  const people = (await dO.client.call("sync", "ListPeople", {})).people ?? [];
+  if (people.some((x: any) => x.personNodeId === c)) throw new Error("the contact is on the people list");
+  const seenOnM = await until("M's view of the contact (informational)", async () => !!(await dM.client.call("node", "GetNode", { nodeId: c }).catch(() => null))?.nodeData, 20000, 1000).then(() => "M pulled it", () => "M does not see it");
+  return `contact ${c.slice(0, 8)} is a plain cloud row with no member_of edge (${edges.length} edges of any kind), not registered, not on the people list; ${seenOnM}`;
+});
+
+
 
 // A bulk import is many nodes and as many parent links in one burst. Realtime delivers the two tables separately and can run late or drop rows
 // under that load (it checks row access for every row and every subscriber), so a device that stayed online would hold the document roots as
