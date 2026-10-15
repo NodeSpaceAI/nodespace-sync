@@ -269,7 +269,8 @@ const MEMBER_OF_ID_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x6d65_6d62_6572_5f6f_665f_6e73_5f76_3501);
 
 /// A collection membership tier (ADR-037 §3), carried in a person `member_of`
-/// edge's `properties.permission`. Exactly the values the tenant schema accepts.
+/// edge's `properties.sync.permission` (and, during the compatibility window, also at
+/// the top-level `properties.permission`). Exactly the values the tenant schema accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberPermission {
     ReadOnly,
@@ -287,12 +288,19 @@ impl MemberPermission {
     }
 
     /// The tier a local `member_of` edge's properties carry: `None` when there is
-    /// no `permission` key (a content membership). Any other value — JSON `null`
-    /// included — is an error, not `None`: pushed without its tier the edge would
-    /// land at the cloud default `modify`, so an unreadable tier must stop the
-    /// push instead.
+    /// no `permission` key at either path (a content membership). The Sync path
+    /// (`properties.sync.permission`) is read first, then the top-level key, as the
+    /// cloud's `edge_permission` does; a `sync` entry that is not an object counts as
+    /// absent. A key that is present with any other value — JSON `null` included — is
+    /// an error, not `None`: pushed without its tier the edge would land at the cloud
+    /// default `modify`, so an unreadable tier must stop the push instead. An
+    /// unreadable Sync-path tier is not skipped for a readable top-level one.
     pub fn from_edge_properties(properties: &Value) -> Result<Option<Self>> {
-        let Some(raw) = properties.get("permission") else {
+        let Some(raw) = properties
+            .get("sync")
+            .and_then(|sync| sync.get("permission"))
+            .or_else(|| properties.get("permission"))
+        else {
             return Ok(None);
         };
         match raw.as_str() {
@@ -1141,7 +1149,8 @@ impl PostgrestWriter {
     /// (a new `modified_at` and `sync_seq` on the member node, an event to every peer).
     ///
     /// `permission` is the tier a PERSON membership carries (`None` for content).
-    /// It is sent as `properties.permission`, because a row without it reads as
+    /// It is sent at both `properties.sync.permission` and `properties.permission`
+    /// (the cloud reads the first and falls back to the second), because a row without it reads as
     /// the cloud default `modify` — a `readOnly` grant would otherwise land one
     /// tier too high. A permission-bearing edge is written create-only
     /// (`ignore-duplicates`): memberships are changed server-side through the
@@ -1183,7 +1192,13 @@ impl PostgrestWriter {
                 .post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
                 .await;
         };
-        edge["properties"] = serde_json::json!({ "permission": permission.as_str() });
+        // The tier at both paths, as the cloud's `edge_with_permission` writes it: the Sync
+        // path is what the cloud reads first, and the top-level key stays for a cloud (or
+        // an installed client) that reads only that one.
+        edge["properties"] = serde_json::json!({
+            "permission": permission.as_str(),
+            "sync": { "permission": permission.as_str() },
+        });
         self.post_relationship(jwt, &edge, "return=minimal, resolution=ignore-duplicates")
             .await
     }
@@ -2047,6 +2062,48 @@ mod tests {
             assert!(
                 MemberPermission::from_edge_properties(&json!({ "permission": bad })).is_err(),
                 "{bad} must be refused"
+            );
+        }
+    }
+
+    /// The tier is read at the Sync path (`properties.sync.permission`) first, then at the
+    /// top-level key, as the cloud's `edge_permission` does: the Sync path wins when both are
+    /// present and differ; a Sync path that is not an object reads as absent; a Sync-path tier
+    /// that is present but unreadable is refused even when the top-level key is fine.
+    #[test]
+    fn member_permission_reads_the_sync_path_first_then_the_top_level_key() {
+        let tier = |props: serde_json::Value| MemberPermission::from_edge_properties(&props);
+        assert_eq!(
+            tier(json!({ "sync": { "permission": "admin" } })).unwrap(),
+            Some(MemberPermission::Admin),
+            "the Sync path alone"
+        );
+        assert_eq!(
+            tier(json!({ "permission": "readOnly" })).unwrap(),
+            Some(MemberPermission::ReadOnly),
+            "the top-level key alone"
+        );
+        assert_eq!(
+            tier(json!({ "permission": "modify", "sync": { "permission": "readOnly" } })).unwrap(),
+            Some(MemberPermission::ReadOnly),
+            "the Sync path wins when the two differ"
+        );
+        for not_an_object in [json!("x"), json!(null), json!(3), json!([1])] {
+            assert_eq!(
+                tier(json!({ "permission": "admin", "sync": not_an_object })).unwrap(),
+                Some(MemberPermission::Admin),
+                "a Sync entry that is no object is absent"
+            );
+        }
+        assert_eq!(
+            tier(json!({ "sync": { "other": 1 }, "order": 1.0 })).unwrap(),
+            None,
+            "no tier at either path"
+        );
+        for bad in [json!(null), json!("Admin"), json!("owner"), json!(1)] {
+            assert!(
+                tier(json!({ "permission": "admin", "sync": { "permission": bad } })).is_err(),
+                "a Sync-path tier {bad} is refused, not skipped for the top-level key"
             );
         }
     }
