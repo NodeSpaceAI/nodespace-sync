@@ -93,6 +93,29 @@ const GAP_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(15 * 60);
 /// them. Short enough that a genuine resubscription is still replayed promptly.
 const GAP_CATCH_UP_MIN_SPACING: Duration = Duration::from_secs(5);
 
+/// Publish `event` as this session's status, unless the session was cancelled.
+///
+/// A status that a cancelled session writes late would overwrite the one that ended it:
+/// `SYNCING "catching up with cloud"` landing after a sign-out's `AUTH_REQUIRED` left a
+/// signed-out device showing a syncing workspace (#726), and the same late write after a
+/// database switch would clobber the new session's pill. The check runs under the watch
+/// channel's own lock, and whoever cancels a session sends its own final status after
+/// cancelling, so a late write either lands before that status (and is replaced) or sees the
+/// cancel and is dropped.
+pub(super) fn publish_session_status(
+    status_tx: &watch::Sender<SyncStatusEvent>,
+    cancel: &CancellationToken,
+    event: SyncStatusEvent,
+) {
+    status_tx.send_if_modified(|current| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        *current = event;
+        true
+    });
+}
+
 pub fn spawn_orchestrator(
     handles: OrchestratorHandles,
     node_service: Arc<NodeService>,
@@ -216,11 +239,15 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let _ = handles.auth_state_tx.send(AuthState::ReauthRequired {
                 reason: crate::auth::ReauthReason::NeverAuthenticated,
             });
-            let _ = status_tx.send(SyncStatusEvent {
-                state: PbState::AuthRequired as i32,
-                detail: "no token — awaiting sign-in".into(),
-                ..Default::default()
-            });
+            publish_session_status(
+                &status_tx,
+                &cancel,
+                SyncStatusEvent {
+                    state: PbState::AuthRequired as i32,
+                    detail: "no token — awaiting sign-in".into(),
+                    ..Default::default()
+                },
+            );
             tokio::select! {
                 _ = cancel.cancelled() => continue,
                 _ = tokio::time::sleep(backoff) => {},
@@ -247,7 +274,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     ) {
                         warn!(error = %e, tenant = %config.schema, "could not drop the dead persisted session");
                     }
-                    announce_session_expired(&handles.user_email_tx, &status_tx);
+                    announce_session_expired(&handles.user_email_tx, &status_tx, &cancel);
                     wait_or_cancel(&cancel, backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_CAP);
                     continue;
@@ -285,13 +312,17 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             let (state, detail, reason) = terminal_pill(terminal);
             let user_email = jwt_email(&token.access_token).unwrap_or_default();
             let _ = handles.user_email_tx.send(user_email.clone());
-            let _ = status_tx.send(SyncStatusEvent {
-                state: state as i32,
-                detail,
-                reason: reason as i32,
-                user_email,
-                ..Default::default()
-            });
+            publish_session_status(
+                &status_tx,
+                &cancel,
+                SyncStatusEvent {
+                    state: state as i32,
+                    detail,
+                    reason: reason as i32,
+                    user_email,
+                    ..Default::default()
+                },
+            );
             warn!(
                 ?terminal,
                 schema = %config.schema,
@@ -342,12 +373,16 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // Flip the pill to SYNCING immediately (carrying the identity) so it reads
         // "Syncing…" the moment we're authenticated, rather than sitting on a stale
         // "Connecting" for the whole background catch-up window.
-        let _ = status_tx.send(SyncStatusEvent {
-            state: PbState::Syncing as i32,
-            detail: "catching up with cloud".into(),
-            user_email: user_email.clone(),
-            ..Default::default()
-        });
+        publish_session_status(
+            &status_tx,
+            &cancel,
+            SyncStatusEvent {
+                state: PbState::Syncing as i32,
+                detail: "catching up with cloud".into(),
+                user_email: user_email.clone(),
+                ..Default::default()
+            },
+        );
         // Auto-admin bootstrap (ADR-037 §6) is handled server-side: the cloud
         // `auto_admin_on_restrict` trigger grants the actor admin atomically when a
         // collection flips restrictedToMembers→true. A client-side INSERT here would
@@ -621,7 +656,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 if ev.user_email.is_empty() {
                     ev.user_email = bridge_email.clone();
                 }
-                let _ = bridge_status_tx.send(ev);
+                publish_session_status(bridge_status_tx, &bridge_cancel, ev);
             };
             // The `startup_sweep` task solely owns the `sweep_done` sender and drops
             // it the instant the catch-up finishes (minutes into a session that can
@@ -1169,9 +1204,10 @@ fn session_expired_event() -> SyncStatusEvent {
 fn announce_session_expired(
     user_email_tx: &tokio::sync::watch::Sender<String>,
     status_tx: &tokio::sync::watch::Sender<SyncStatusEvent>,
+    cancel: &CancellationToken,
 ) {
     let _ = user_email_tx.send(String::new());
-    let _ = status_tx.send(session_expired_event());
+    publish_session_status(status_tx, cancel, session_expired_event());
 }
 
 /// The pill state and copy for a state that stops the session. The app pairs the
@@ -3935,7 +3971,7 @@ mod tests {
     fn an_expired_session_clears_the_email_the_stream_stamps() {
         let (email_tx, email_rx) = tokio::sync::watch::channel("me@example.com".to_string());
         let (status_tx, status_rx) = tokio::sync::watch::channel(SyncStatusEvent::default());
-        announce_session_expired(&email_tx, &status_tx);
+        announce_session_expired(&email_tx, &status_tx, &CancellationToken::new());
         assert!(email_rx.borrow().is_empty());
         assert_eq!(status_rx.borrow().reason, PbReason::SessionExpired as i32);
     }

@@ -2012,6 +2012,15 @@ impl CloudSyncSvc {
                 c.cancel();
             }
         }
+        // The status is sent again now that the session is cancelled (#726). A session
+        // still in its first catch-up can publish `SYNCING` between the send above and the
+        // cancel; its later writes are dropped (`publish_session_status`), so this one
+        // is the last word and a signed-out device always ends in AUTH_REQUIRED.
+        let _ = self.status_tx.send(SyncStatusEvent {
+            state: PbState::AuthRequired as i32,
+            detail: "signed out".into(),
+            ..Default::default()
+        });
         info!("SignOut: cleared in-memory + persisted session; awaiting re-sign-in");
     }
 
@@ -3895,6 +3904,77 @@ mod tests {
         assert_eq!(boot.detail, "");
         assert!(boot.user_email.is_empty());
         assert_eq!(boot.reason, PbReason::Unspecified as i32);
+    }
+
+    /// #726: a sign-out right after a database switch ends in AUTH_REQUIRED even while the
+    /// switched-to session is still in its first catch-up and keeps publishing `SYNCING`.
+    /// The session writes as fast as it can until it is cancelled, then once more (the
+    /// write that was already in flight when the cancel landed); the last status is still
+    /// the sign-out's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sign_out_during_a_first_catch_up_ends_in_auth_required() {
+        use crate::cloud_sync::orchestrator::publish_session_status;
+
+        let (svc, _dir) = make_test_svc().await;
+        let cancel = svc
+            .session_registrar()
+            .begin("db-switched".into(), "tenant_sw".into())
+            .await;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "jwt".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            })
+            .await;
+        let syncing = || SyncStatusEvent {
+            state: PbState::Syncing as i32,
+            detail: "catching up with cloud".into(),
+            ..Default::default()
+        };
+        let session = {
+            let (tx, cancel) = (svc.status_tx.clone(), cancel.clone());
+            tokio::spawn(async move {
+                loop {
+                    let done = cancel.is_cancelled();
+                    publish_session_status(&tx, &cancel, syncing());
+                    if done {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        // Let the session publish for a moment before the sign-out arrives.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(svc.status_rx.borrow().state, PbState::Syncing as i32);
+
+        svc.do_sign_out().await;
+        session.await.unwrap();
+
+        assert!(cancel.is_cancelled(), "the session was cancelled");
+        assert_eq!(svc.status_rx.borrow().state, PbState::AuthRequired as i32);
+        assert_eq!(svc.status_rx.borrow().detail, "signed out");
+    }
+
+    /// A cancelled session cannot publish a status: the write is dropped, the channel keeps
+    /// the status that ended the session.
+    #[tokio::test]
+    async fn a_cancelled_session_cannot_publish_a_status() {
+        use crate::cloud_sync::orchestrator::publish_session_status;
+
+        let (tx, rx) = tokio::sync::watch::channel(SyncStatusEvent::default());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ev = |state: PbState| SyncStatusEvent {
+            state: state as i32,
+            ..Default::default()
+        };
+        publish_session_status(&tx, &cancel, ev(PbState::Syncing));
+        assert_eq!(rx.borrow().state, PbState::Syncing as i32);
+        cancel.cancel();
+        tx.send(ev(PbState::AuthRequired)).unwrap();
+        publish_session_status(&tx, &cancel, ev(PbState::Syncing));
+        assert_eq!(rx.borrow().state, PbState::AuthRequired as i32);
     }
 
     /// S6: SignOut drops the in-memory token, wipes the persisted refresh
