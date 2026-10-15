@@ -465,7 +465,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         // buffer and evicts concurrent local writes. The excluded origin is
         // configured on this service in `spawn_orchestrator`.
         let domain_events = node_service.subscribe_to_events_excluding_origin();
-        let fetch = build_fetch(node_service.clone(), config.collection.clone());
+        let fetch = build_fetch(
+            node_service.clone(),
+            config.collection.clone(),
+            Some(handles.sync_state.clone()),
+        );
         // The AI-chat gate of this database (ADR-085): off until the person turns chat
         // sync on, and read from the Sync-owned state, never from core. Every request the
         // push paths send and every change the pull paths apply passes it.
@@ -3115,14 +3119,19 @@ impl PushSweepContext {
         )
     }
 
-    /// The local parent edge's own `modified_at`; `None` for a root or a failed read
-    /// ("no evidence", never a guess).
+    /// When this device moved the note under its local parent (the parent edge's own
+    /// `modified_at` when the move was not seen; a reorder does not count as a move, see
+    /// [`nodespace_sync::push::supabase::local_parent_edge_time`]); `None` for a root or a
+    /// failed read ("no evidence", never a guess).
     async fn local_parent_edge_modified_at(&self, id: &str) -> Option<DateTime<Utc>> {
-        self.node_service
-            .get_parent_edge_modified_at(id)
-            .await
-            .ok()
-            .flatten()
+        nodespace_sync::push::supabase::local_parent_edge_time(
+            &self.node_service,
+            Some(&*self.sync_state),
+            id,
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The content verdict for a node both sides took past the base, from the content
@@ -3953,6 +3962,7 @@ async fn run_in_session_token_refresh(
 fn build_fetch(
     node_service: Arc<NodeService>,
     collection: String,
+    sync_state: Option<Arc<Mutex<SyncStateManager>>>,
 ) -> impl Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<PushNode>>> + Send>>
        + Send
        + Sync
@@ -3960,6 +3970,7 @@ fn build_fetch(
     move |node_id: String| {
         let ns = node_service.clone();
         let collection = collection.clone();
+        let sync_state = sync_state.clone();
         Box::pin(async move {
             let Some(node) = ns
                 .get_node(&node_id)
@@ -4017,8 +4028,12 @@ fn build_fetch(
             // The parent edge's own time, the evidence of which side's move is newer
             // (the node's time also moves with every text edit). A failed read is
             // "no evidence", never a guess.
-            let local_parent_edge_modified_at = ns
-                .get_parent_edge_modified_at(&node_id)
+            let local_parent_edge_modified_at =
+                nodespace_sync::push::supabase::local_parent_edge_time(
+                    &ns,
+                    sync_state.as_deref(),
+                    &node_id,
+                )
                 .await
                 .ok()
                 .flatten();
@@ -5512,16 +5527,65 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
 
-        let fetch = build_fetch(ns.clone(), String::new());
+        let fetch = build_fetch(ns.clone(), String::new(), None);
         let push = fetch(id.clone()).await.unwrap().expect("node exists");
         assert_eq!(
             push.collection_id.as_deref(),
             Some(nodespace_sync::push::DEFAULT_COLLECTION_ID)
         );
 
-        let fetch = build_fetch(ns, "c-own".to_string());
+        let fetch = build_fetch(ns, "c-own".to_string(), None);
         let push = fetch(id).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id.as_deref(), Some("c-own"));
+    }
+
+    /// The live-push resolver reports when the note was MOVED under its parent, not the
+    /// time of a later reorder of the same edge, so the conflict check it feeds does not
+    /// take a reorder for a newer move.
+    #[tokio::test]
+    async fn the_push_resolver_reports_the_move_time_not_the_reorder_time() {
+        use nodespace_core::InsertPosition;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, ids, state_path) = merge_sweep_fixture(dir.path()).await;
+        let [_old_parent, new_parent, moved] = ids.clone();
+        let sync_state = Arc::new(Mutex::new(SyncStateManager::load(state_path).unwrap()));
+        sync_state.lock().await.mark_synced(&moved, 1);
+        let version = ns.get_node(&moved).await.unwrap().unwrap().version;
+        ns.move_node(&moved, version, Some(&new_parent), InsertPosition::End)
+            .await
+            .unwrap();
+        let moved_at = Utc::now();
+        sync_state
+            .lock()
+            .await
+            .note_local_parent_edge(&moved, &new_parent, false, moved_at);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let version = ns.get_node(&moved).await.unwrap().unwrap().version;
+        ns.move_node(&moved, version, Some(&new_parent), InsertPosition::End)
+            .await
+            .unwrap();
+        sync_state
+            .lock()
+            .await
+            .note_local_parent_edge(&moved, &new_parent, false, Utc::now());
+
+        let fetch = build_fetch(ns.clone(), String::new(), Some(sync_state));
+        let push = fetch(moved.clone()).await.unwrap().expect("node exists");
+        let reorder_stamp = ns
+            .get_parent_edge_modified_at(&moved)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reorder_stamp > moved_at,
+            "the reorder stamped the edge later"
+        );
+        assert_eq!(
+            push.local_parent_edge_modified_at,
+            Some(moved_at.min(reorder_stamp)),
+            "the move's own time"
+        );
     }
 
     /// A fresh install regenerates scaffolding — date pages, core-schema slugs —
@@ -7104,6 +7168,101 @@ mod tests {
         );
     }
 
+    /// The edge-delete backstop of `push_children_edges` (the migration and the connect
+    /// heal) compares this device's move with a peer's: X moved here under P2, a peer moved
+    /// it to P3 afterwards (the cloud's edge is newer than the move), then X was only
+    /// REORDERED among P2's children, which core stamps on the same edge. The reorder is
+    /// no new evidence: P3's edge is not retired and P2's is not written over it.
+    #[tokio::test]
+    async fn push_children_edges_backstop_ignores_a_reorder_made_after_a_peers_move() {
+        use nodespace_core::{InsertPosition, Node, SqliteStore};
+        use nodespace_sync::push::supabase::edge_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
+        let p1 = ns.create_node(text("P1")).await.unwrap();
+        let p2 = ns.create_node(text("P2")).await.unwrap();
+        let p3 = ns.create_node(text("P3 (peer's move)")).await.unwrap();
+        let x = ns.create_node(text("X")).await.unwrap();
+        ns.create_parent_edge(&x, &p1, InsertPosition::End)
+            .await
+            .unwrap();
+
+        // This device's move to P2, then the peer's move to P3 reaches the cloud, then
+        // this device reorders X among P2's children.
+        ns.move_node_unchecked(&x, Some(&p2), InsertPosition::End)
+            .await
+            .unwrap();
+        let moved_at = Utc::now();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let peer_move_at = Utc::now();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ns.move_node_unchecked(&x, Some(&p2), InsertPosition::End)
+            .await
+            .unwrap();
+
+        let cloud_p3 = p3.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "DELETE" if path.starts_with("/rest/v1/relationships") => {
+                (200, r#"[{"id":"deleted"}]"#.to_string())
+            }
+            "GET" if path.starts_with("/rest/v1/relationships") => (
+                200,
+                format!(
+                    r#"[{{"in_node":"{cloud_p3}","created_at":"{}","sync_seq":7}}]"#,
+                    peer_move_at.to_rfc3339()
+                ),
+            ),
+            _ => (500, format!("unexpected {method} {path}")),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            // The live push saw the move and the reorder.
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&x, 1);
+            st.note_local_parent_edge(&x, &p2, false, moved_at);
+            st.note_local_parent_edge(&x, &p2, false, Utc::now());
+        }
+
+        push_children_edges(&ns, &ctx.writer, "jwt", &p2, true)
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let p3_edge = edge_id(&p3, &x, "has_child");
+        assert!(
+            !requests
+                .iter()
+                .any(|(m, p, _)| m == "DELETE" && p.contains(&format!("id=eq.{p3_edge}"))),
+            "the peer's newer move is not retired by a reorder: {requests:?}"
+        );
+        let p2_edge = edge_id(&p2, &x, "has_child");
+        assert!(
+            !requests.iter().any(|(m, p, b)| m == "POST"
+                && p.starts_with("/rest/v1/relationships")
+                && b.contains(&p2_edge)),
+            "and this device's edge is not written over it: {requests:?}"
+        );
+    }
+
     /// TOCTOU guard: `plan_edge_write` decides to retire the stale P1 edge from a
     /// `parent_edges` snapshot, but between that read and the DELETE actually
     /// firing, something changes the row (a peer re-affirmed it with an
@@ -7645,6 +7804,96 @@ mod tests {
             "the device adopts the cloud's text"
         );
         assert!(journal.read_all().is_empty(), "nothing was lost");
+    }
+
+    /// Offline, this device moved the note, then a peer moved it elsewhere (the cloud's
+    /// edge is newer than this device's move), then this device only REORDERED the note
+    /// among its new siblings, which core stamps on the same edge. The reorder is no new
+    /// evidence about the place: the peer's move stands, nothing is written over it.
+    /// With `reorder` false the person did not reorder, the control that the move alone
+    /// is older than the peer's.
+    async fn sweep_after_move_peer_move_and_reorder(
+        reorder: bool,
+        saw_the_move: bool,
+    ) -> (Vec<SeenRequest>, [String; 3]) {
+        use nodespace_core::InsertPosition;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, ids, state_path) = merge_sweep_fixture(dir.path()).await;
+        let [_old_parent, new_parent, moved] = ids.clone();
+        // This device's move, then (a moment later) the peer's move reaches the cloud.
+        let version = ns.get_node(&moved).await.unwrap().unwrap().version;
+        ns.move_node(&moved, version, Some(&new_parent), InsertPosition::End)
+            .await
+            .unwrap();
+        let moved_at = Utc::now();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let peer_move_at = Utc::now();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (base, seen) = spawn_scripted_cloud(merge_sweep_cloud(
+            "cloud text",
+            "peer-parent",
+            &peer_move_at.to_rfc3339(),
+        ))
+        .await;
+        let (ctx, sync_state) = scripted_sweep_ctx(&base, ns.clone(), state_path);
+        mark_merge_base(&sync_state, &ns, &ids).await;
+        if saw_the_move {
+            let mut st = sync_state.lock().await;
+            st.note_local_parent_edge(&moved, &new_parent, false, moved_at);
+        }
+        if reorder {
+            // The reorder among the new parent's children (a write to the same edge).
+            let version = ns.get_node(&moved).await.unwrap().unwrap().version;
+            ns.move_node(&moved, version, Some(&new_parent), InsertPosition::End)
+                .await
+                .unwrap();
+            if saw_the_move {
+                let mut st = sync_state.lock().await;
+                st.note_local_parent_edge(&moved, &new_parent, false, Utc::now());
+            }
+        }
+
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        drop(dir);
+        (requests, ids)
+    }
+
+    fn rewrote_the_cloud_parent_edge(requests: &[SeenRequest]) -> bool {
+        requests.iter().any(|(m, p, _)| {
+            (m == "POST" || m == "DELETE") && p.starts_with("/rest/v1/relationships")
+        })
+    }
+
+    #[tokio::test]
+    async fn push_sweep_leaves_a_peers_newer_move_after_a_local_reorder() {
+        let (requests, _) = sweep_after_move_peer_move_and_reorder(true, true).await;
+        assert!(
+            !rewrote_the_cloud_parent_edge(&requests),
+            "the reorder is no move: the peer's edge stands: {requests:?}"
+        );
+    }
+
+    /// The control: without the reorder the peer's later move already wins, so the test
+    /// above fails because of the reorder alone.
+    #[tokio::test]
+    async fn push_sweep_leaves_a_peers_newer_move_without_a_reorder() {
+        let (requests, _) = sweep_after_move_peer_move_and_reorder(false, true).await;
+        assert!(!rewrote_the_cloud_parent_edge(&requests), "{requests:?}");
+    }
+
+    /// A move this device never saw recorded (made while the sync was not running) falls
+    /// back to the edge's own time, as before: a newer local edge write wins.
+    #[tokio::test]
+    async fn push_sweep_without_a_recorded_move_uses_the_edge_time() {
+        let (requests, _) = sweep_after_move_peer_move_and_reorder(true, false).await;
+        assert!(
+            rewrote_the_cloud_parent_edge(&requests),
+            "no record of the move: the edge's time decides: {requests:?}"
+        );
     }
 
     /// This device edited the text; another device only moved the note (the cloud

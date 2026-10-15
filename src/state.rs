@@ -509,8 +509,9 @@ impl SyncStateManager {
                         (node_id, last_synced_cloud_version, pending_confirmation, \
                          idempotency_key, last_error, confirmed_local_version, \
                          incoming_from_cloud, converged_local_version, \
-                         synced_content, synced_cloud_version, pending_move) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                         synced_content, synced_cloud_version, pending_move, \
+                         local_parent, local_parent_since) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
                      ON CONFLICT(node_id) DO UPDATE SET \
                         last_synced_cloud_version = excluded.last_synced_cloud_version, \
                         pending_confirmation      = excluded.pending_confirmation, \
@@ -521,7 +522,9 @@ impl SyncStateManager {
                         converged_local_version   = excluded.converged_local_version, \
                         synced_content            = excluded.synced_content, \
                         synced_cloud_version      = excluded.synced_cloud_version, \
-                        pending_move              = excluded.pending_move",
+                        pending_move              = excluded.pending_move, \
+                        local_parent              = excluded.local_parent, \
+                        local_parent_since        = excluded.local_parent_since",
                     params![
                         node.node_id,
                         node.last_synced_cloud_version as i64,
@@ -534,6 +537,8 @@ impl SyncStateManager {
                         node.synced_content,
                         node.synced_cloud_version as i64,
                         node.pending_move as i64,
+                        node.local_parent,
+                        node.local_parent_since.map(|at| at.to_rfc3339()),
                     ],
                 )
                 .context("failed to upsert node sync state row")?;
@@ -1358,6 +1363,62 @@ impl SyncStateManager {
         }
     }
 
+    /// A local write placed `child` under `parent` (`removed` false) or took it out from
+    /// under `parent` (`removed` true) at `at` (the time the live push saw the write, which
+    /// can be later than the write when the consumer lags). A write that leaves the note
+    /// under the parent already recorded is a reorder and changes nothing; with nothing
+    /// recorded yet the first write seen counts as the move. Only
+    /// a note with a state row is tracked (an unsynced one has no cloud edge to be
+    /// compared with). See [`NodeSyncState::local_parent`].
+    pub fn note_local_parent_edge(
+        &mut self,
+        child: &str,
+        parent: &str,
+        removed: bool,
+        at: DateTime<Utc>,
+    ) {
+        let Some(entry) = self.nodes.get_mut(child) else {
+            return;
+        };
+        if removed {
+            if entry.local_parent.as_deref() == Some(parent) {
+                entry.local_parent = None;
+                entry.local_parent_since = None;
+                self.mark_dirty(child);
+            }
+        } else if entry.local_parent.as_deref() != Some(parent) {
+            entry.local_parent = Some(parent.to_owned());
+            entry.local_parent_since = Some(at);
+            self.mark_dirty(child);
+        }
+    }
+
+    /// The cloud changed `child`'s parent here (a pulled move, or the removal of its parent
+    /// edge): the move recorded by [`Self::note_local_parent_edge`] no longer describes where
+    /// the note is, so it is forgotten. Left in place, a later move of the note back under
+    /// the recorded parent would read as a reorder and keep the old time.
+    pub fn forget_local_parent(&mut self, child: &str) {
+        if let Some(entry) = self.nodes.get_mut(child) {
+            if entry.local_parent.is_some() || entry.local_parent_since.is_some() {
+                entry.local_parent = None;
+                entry.local_parent_since = None;
+                self.mark_dirty(child);
+            }
+        }
+    }
+
+    /// When the move that put `child` under `parent` was made, if this device saw it
+    /// (see [`Self::note_local_parent_edge`]); `None` when `child` is under another
+    /// parent as far as the record goes, or no move was seen.
+    pub fn reparented_at(&self, child: &str, parent: &str) -> Option<DateTime<Utc>> {
+        let entry = self.nodes.get(child)?;
+        if entry.local_parent.as_deref() == Some(parent) {
+            entry.local_parent_since
+        } else {
+            None
+        }
+    }
+
     /// A pull landed the cloud's text at LOCAL version `landed_local_version`: the
     /// row now holds exactly the cloud's content there, whatever was confirmed before
     /// (a re-created row can land BELOW an old confirmed version), so it is SET, not
@@ -1818,7 +1879,9 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
             converged_local_version   INTEGER NOT NULL DEFAULT 0,
             synced_content            TEXT,
             synced_cloud_version      INTEGER NOT NULL DEFAULT 0,
-            pending_move              INTEGER NOT NULL DEFAULT 0
+            pending_move              INTEGER NOT NULL DEFAULT 0,
+            local_parent              TEXT,
+            local_parent_since        TEXT
         );
         CREATE TABLE IF NOT EXISTS has_child_edge_endpoints (
             edge_id   TEXT PRIMARY KEY,
@@ -1846,6 +1909,8 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         ("synced_content", "TEXT"),
         ("synced_cloud_version", "INTEGER NOT NULL DEFAULT 0"),
         ("pending_move", "INTEGER NOT NULL DEFAULT 0"),
+        ("local_parent", "TEXT"),
+        ("local_parent_since", "TEXT"),
     ] {
         if !have.iter().any(|c| c == col) {
             conn.execute(
@@ -1890,7 +1955,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             "SELECT node_id, last_synced_cloud_version, pending_confirmation, \
                     idempotency_key, last_error, confirmed_local_version, \
                     incoming_from_cloud, converged_local_version, \
-                    synced_content, synced_cloud_version, pending_move \
+                    synced_content, synced_cloud_version, pending_move, \
+                    local_parent, local_parent_since \
              FROM node_sync_state",
         )
         .context("failed to prepare node_sync_state read")?;
@@ -1908,6 +1974,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             let synced_content: Option<String> = row.get(8)?;
             let synced_cloud_version: i64 = row.get(9)?;
             let pending_move: i64 = row.get(10)?;
+            let local_parent: Option<String> = row.get(11)?;
+            let local_parent_since: Option<String> = row.get(12)?;
             Ok((
                 node_id,
                 last_synced_cloud_version,
@@ -1920,6 +1988,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 synced_content,
                 synced_cloud_version,
                 pending_move,
+                local_parent,
+                local_parent_since,
             ))
         })
         .context("failed to query node_sync_state")?;
@@ -1938,6 +2008,8 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
             synced_content,
             synced_cloud_version,
             pending_move,
+            local_parent,
+            local_parent_since,
         ) = row.context("failed to read node_sync_state row")?;
         let last_error = last_error_json
             .map(|json| serde_json::from_str::<SyncError>(&json))
@@ -1957,6 +2029,10 @@ fn read_node_table(conn: &Connection) -> Result<HashMap<String, NodeSyncState>, 
                 synced_content,
                 synced_cloud_version: synced_cloud_version.max(0) as u64,
                 pending_move: pending_move != 0,
+                local_parent,
+                local_parent_since: local_parent_since
+                    .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                    .map(|at| at.with_timezone(&Utc)),
             },
         );
     }
@@ -2073,6 +2149,74 @@ mod tests {
             None,
             "a row that predates the base has none"
         );
+    }
+
+    /// A same-parent reorder does not move the note: the time of the move that put it under
+    /// its parent stands, whatever later writes touch the same edge. A removal of the edge
+    /// and a move under another parent start the record over. Durable.
+    #[test]
+    fn a_reorder_keeps_the_time_of_the_move_and_a_new_parent_replaces_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("x", 1);
+        // The row exists on disk before the move is recorded, so the record is an update.
+        mgr.flush_owed_edge().unwrap();
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let (t10, t30, t40, t50) = (
+            at("2026-01-01T00:00:10Z"),
+            at("2026-01-01T00:00:30Z"),
+            at("2026-01-01T00:00:40Z"),
+            at("2026-01-01T00:00:50Z"),
+        );
+
+        mgr.note_local_parent_edge("x", "p2", false, t10);
+        assert_eq!(mgr.reparented_at("x", "p2"), Some(t10));
+        assert_eq!(mgr.reparented_at("x", "p1"), None, "another parent");
+
+        // The reorder among p2's children rewrites the edge, not the move.
+        mgr.note_local_parent_edge("x", "p2", false, t30);
+        assert_eq!(mgr.reparented_at("x", "p2"), Some(t10));
+
+        // The old parent's edge going away does not undo the new one.
+        mgr.note_local_parent_edge("x", "p1", true, t30);
+        assert_eq!(mgr.reparented_at("x", "p2"), Some(t10));
+
+        mgr.flush_owed_edge().unwrap();
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(reloaded.reparented_at("x", "p2"), Some(t10), "durable");
+
+        // Taken out from under p2 (to the top level), then put under p4.
+        mgr.note_local_parent_edge("x", "p2", true, t40);
+        assert_eq!(mgr.reparented_at("x", "p2"), None);
+        mgr.note_local_parent_edge("x", "p4", false, t50);
+        assert_eq!(mgr.reparented_at("x", "p4"), Some(t50));
+    }
+
+    /// A parent the cloud gave the note here ends the record, so moving it back under the
+    /// parent it had been moved to is a move again.
+    #[test]
+    fn a_parent_given_by_the_cloud_ends_the_record_of_the_move() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        mgr.mark_synced("x", 1);
+        let t = Utc::now();
+        mgr.note_local_parent_edge("x", "p1", false, t);
+        mgr.forget_local_parent("x");
+        assert_eq!(mgr.reparented_at("x", "p1"), None);
+        let later = t + chrono::Duration::seconds(5);
+        mgr.note_local_parent_edge("x", "p1", false, later);
+        assert_eq!(mgr.reparented_at("x", "p1"), Some(later), "a fresh move");
+    }
+
+    /// A note without a state row (never synced) is not tracked.
+    #[test]
+    fn a_note_without_a_state_row_has_no_move_time() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        mgr.note_local_parent_edge("never-synced", "p", false, Utc::now());
+        assert_eq!(mgr.reparented_at("never-synced", "p"), None);
+        assert!(mgr.get_node_state("never-synced").is_none());
     }
 
     /// An acknowledgement of an older cloud row, arriving late, never replaces the base

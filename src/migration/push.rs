@@ -417,11 +417,16 @@ async fn push_one_child_edge(
     // cloud's arrival time (long after the move for a device that was offline) is not
     // what another device's move is compared against.
     let moved_at = match &plan {
-        EdgeWritePlan::WriteAndRetire(_) | EdgeWritePlan::WriteNew => ns
-            .get_parent_edge_modified_at(child_id)
+        EdgeWritePlan::WriteAndRetire(_) | EdgeWritePlan::WriteNew => {
+            crate::push::supabase::local_parent_edge_time(
+                ns,
+                writer.known_edges().map(|state| &**state),
+                child_id,
+            )
             .await
             .ok()
-            .flatten(),
+            .flatten()
+        }
         // Writing the order again over an edge that is already this move: the edge keeps
         // the time its move was made, which the write would otherwise erase.
         EdgeWritePlan::Reorder(kept) => *kept,
@@ -631,7 +636,13 @@ async fn plan_edge_write(
         );
         return EdgeWritePlan::RetireOnly(Vec::new());
     }
-    let local_edge_modified_at = match ns.get_parent_edge_modified_at(child_id).await {
+    let local_edge_modified_at = match crate::push::supabase::local_parent_edge_time(
+        ns,
+        writer.known_edges().map(|state| &**state),
+        child_id,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(e) => {
             warn!(child = %child_id, error = %e, "push sweep: local parent-edge read failed — writing the edge without the stale-parent backstop this pass");
@@ -641,15 +652,13 @@ async fn plan_edge_write(
     let mut retire = Vec::with_capacity(stale.len());
     let mut undecidable = false;
     for edge in stale {
-        // Compares local `modified_at` (the LOCAL edge's last touch — reparent OR
-        // a same-parent reorder, see `NodeService::get_parent_edge_modified_at`'s
-        // doc comment) against cloud `created_at` (when this cloud row was last
-        // (re)created — immune to a cloud-side reorder, see
-        // `CloudNodeProbe::parent_edge_created_at`'s doc comment). The two axes
-        // aren't perfectly symmetric — a local reorder can inflate the local side
-        // without a real reparent — but this is the same bounded, already-accepted
-        // residual risk `local_parent_edge_wins` carries wherever it is used, not
-        // a new one this comparison introduces.
+        // Compares when this device MOVED the child under its parent (the live push
+        // records it; a same-parent reorder is not a move, see
+        // `local_parent_edge_time`) against cloud `created_at` (when this cloud row was
+        // last (re)created — immune to a cloud-side reorder, see
+        // `CloudNodeProbe::parent_edge_created_at`'s doc comment). A move this device
+        // never saw (made while the sync was not running) falls back to the local
+        // edge's own `modified_at`, which a reorder also stamps.
         //
         // Declines on a tie or missing evidence, same as the reconcile path — see
         // `local_parent_edge_wins`'s doc comment for why guessing local is the
