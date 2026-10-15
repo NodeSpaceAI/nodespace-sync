@@ -2128,8 +2128,15 @@ mod tests {
         two_known_collections(&db).await;
         let (progress_tx, _rx) = watch::channel(String::new());
 
-        let completed =
-            run_catch_up_cycle(&config(&base, A), "jwt", &db.ns, &db.state, &progress_tx).await;
+        let completed = run_catch_up_cycle(
+            &config(&base, A),
+            "jwt",
+            &db.ns,
+            &db.state,
+            &progress_tx,
+            &super::super::apply::LiveEdges::empty(),
+        )
+        .await;
 
         assert!(!completed);
         assert_eq!(

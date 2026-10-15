@@ -34,6 +34,11 @@ pub(super) const QUIET_CHANGES: u64 = 10;
 /// goes quiet).
 pub(super) const MAX_LOOKS_OWED: u32 = 4;
 
+/// Cycles in a row that are re-armed because the previous one found something new.
+/// With a look every [`BURST_CHECK_EVERY`] this bounds the time a very long import is
+/// followed; the cycles stop as soon as one finds nothing.
+pub(super) const MAX_BULK_FOLLOW_UPS: u32 = 40;
+
 /// An apply that counts the changes the live pull hands it, for [`take_burst`].
 pub(super) struct CountingApply<A> {
     inner: A,
