@@ -16,7 +16,7 @@ use nodespace_sync::chat_policy::{ChatGate, Subject};
 use nodespace_sync::conflict::{
     CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome,
 };
-use nodespace_sync::conflict_handling::{ConflictHandling, LocalAction};
+use nodespace_sync::conflict_handling::{ConflictHandling, LocalAction, Resolution};
 use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::echo::{cloud_version_for_echo, replicated_apply_service, EchoGuard};
 use nodespace_sync::merge::ContentMerge;
@@ -3085,8 +3085,9 @@ impl PushSweepContext {
                 }
             }
             Ok(WriteOutcome::NotApplied) => {
-                debug!(node = %id, "unsynced push sweep: reconcile update hit 0 rows (cloud moved / RLS) — retry next sweep");
-                ReconcileOutcome::Deferred
+                debug!(node = %id, "unsynced push sweep: reconcile update hit 0 rows (cloud moved / RLS)");
+                self.after_missed_reconcile_update(jwt, node, &cloud, base, cloud_modified_at)
+                    .await
             }
             // A class-23 CHECK the daemon can never satisfy fails identically on
             // every retry, so poison it exactly as the insert pass does — otherwise
@@ -3101,6 +3102,51 @@ impl PushSweepContext {
                 warn!(node = %id, error = %e, "unsynced push sweep: reconcile update errored — retry next sweep");
                 ReconcileOutcome::Failed
             }
+        }
+    }
+
+    /// The reconcile update matched no row: the cloud moved since the probe, or the
+    /// database refused the write (a member renaming a collection somebody else created).
+    /// Which one is told by a second look. A row still live at the version the write was
+    /// keyed on cannot have raced, so it is a refusal: the edit is journaled (`rls`) and
+    /// the cloud's version replaces the local one. Anything else is left for the next
+    /// sweep to decide, which the failed outcome schedules; a deferral would leave the
+    /// node unsynced with nothing to ever retry it.
+    async fn after_missed_reconcile_update(
+        &self,
+        jwt: &str,
+        node: &nodespace_core::Node,
+        cloud: &nodespace_sync::push::postgrest::CloudNodeProbe,
+        base: u64,
+        cloud_modified_at: DateTime<Utc>,
+    ) -> ReconcileOutcome {
+        let id = node.id.as_str();
+        match self.writer.probe_node(jwt, id).await {
+            Ok(Some(now)) if !now.is_deleted && now.version == cloud.version => {}
+            Ok(None) => return ReconcileOutcome::Deferred,
+            Ok(Some(_)) => {
+                debug!(node = %id, "unsynced push sweep: the cloud row moved during the update — deciding again on the next sweep");
+                return ReconcileOutcome::Failed;
+            }
+            Err(e) => {
+                warn!(node = %id, error = %e, "unsynced push sweep: cloud probe after a missed update failed — retrying");
+                return ReconcileOutcome::Failed;
+            }
+        }
+        let Some(conflicts) = &self.conflicts else {
+            return ReconcileOutcome::Deferred;
+        };
+        warn!(node = %id, cloud_version = cloud.version, "unsynced push sweep: update refused by the database (RLS) — the cloud version replaces the local node");
+        let edit =
+            superseded_local_edit(node, ConflictCause::Rls, cloud.version, cloud_modified_at)
+                .base(Some(base as i64));
+        match conflicts
+            .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(node.version))
+            .await
+        {
+            Resolution::Resolved => ReconcileOutcome::CloudWins,
+            Resolution::JournalFailed => ReconcileOutcome::Failed,
+            Resolution::SkippedInactiveIdentity => ReconcileOutcome::Deferred,
         }
     }
 
@@ -8208,6 +8254,108 @@ mod tests {
         );
         assert!(local.calls.lock().unwrap().is_empty());
         assert!(journal.read_all().is_empty());
+    }
+
+    /// A cloud holding `base text` at v5 whose PATCH of the node matches no row. With
+    /// `moves_on` the row is at v6 from the first PATCH on (a peer wrote in between);
+    /// otherwise it stays at v5 (the database refused the write).
+    fn cloud_that_matches_no_row_on_patch(moves_on: bool) -> Arc<CloudScript> {
+        let patched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = |version: u32| {
+            format!(
+                r#"[{{"content":"base text","properties":{{"text":{{}}}},"node_type":"text","lifecycle_status":"active","version":{version},"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}}]"#
+            )
+        };
+        Arc::new(move |method, path| match method {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "GET" if path.starts_with("/rest/v1/relationships") => (200, "[]".to_string()),
+            "GET" => {
+                let moved = moves_on && patched.load(std::sync::atomic::Ordering::SeqCst);
+                (200, probe(if moved { 6 } else { 5 }))
+            }
+            "PATCH" => {
+                patched.store(true, std::sync::atomic::Ordering::SeqCst);
+                (200, "[]".to_string())
+            }
+            _ => (500, format!("unexpected {method} {path}")),
+        })
+    }
+
+    async fn sweep_with_an_edit_the_cloud_matches_no_row_for(
+        moves_on: bool,
+    ) -> (
+        bool,
+        Vec<SeenRequest>,
+        Arc<ConflictJournal>,
+        Arc<RecordingLocal>,
+        tempfile::TempDir,
+    ) {
+        use nodespace_core::NodeUpdate;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, ids, state_path) = merge_sweep_fixture(dir.path()).await;
+        let moved = ids[2].clone();
+        let (base, seen) = spawn_scripted_cloud(cloud_that_matches_no_row_on_patch(moves_on)).await;
+        let (mut ctx, sync_state) = scripted_sweep_ctx(&base, ns.clone(), state_path);
+        mark_merge_base(&sync_state, &ns, &ids).await;
+        let (journal, local) = sweep_with_conflicts(&mut ctx, dir.path());
+        let version = ns.get_node(&moved).await.unwrap().unwrap().version;
+        ns.update_node(
+            &moved,
+            version,
+            NodeUpdate {
+                content: Some("my edit".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        (retry, requests, journal, local, dir)
+    }
+
+    /// The database refuses this device's write of a row that did not move (a member
+    /// renaming a collection another person created): the edit is journaled `rls`, the
+    /// cloud's version replaces the local one, and nothing is left to retry.
+    #[tokio::test]
+    async fn push_sweep_journals_and_replaces_an_edit_the_database_refused() {
+        let (retry, requests, journal, local, _dir) =
+            sweep_with_an_edit_the_cloud_matches_no_row_for(false).await;
+
+        assert_eq!(node_writes(&requests), 1, "{requests:?}");
+        let recorded = journal.read_all();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].cause, ConflictCause::Rls);
+        assert_eq!(recorded[0].losing_content.as_deref(), Some("my edit"));
+        assert_eq!(local.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            local.calls.lock().unwrap()[0].1,
+            LocalAction::ReplaceWithCloud
+        );
+        assert!(!retry, "the refusal is settled, not retried for ever");
+    }
+
+    /// A write that matched no row because a peer wrote in between is not a refusal:
+    /// nothing is journaled or replaced, and a new sweep is scheduled to decide again.
+    #[tokio::test]
+    async fn push_sweep_retries_an_edit_that_missed_because_the_cloud_moved() {
+        let (retry, _requests, journal, local, _dir) =
+            sweep_with_an_edit_the_cloud_matches_no_row_for(true).await;
+
+        assert!(journal.read_all().is_empty());
+        assert!(local.calls.lock().unwrap().is_empty());
+        assert!(retry, "the node stays owed and a retry is scheduled");
     }
 
     /// A cloud that serves `before` until a parent edge is deleted, `after` from then on:

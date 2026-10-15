@@ -1902,6 +1902,21 @@ where
     /// the next domain event or the reconciliation sweep (T10) picks it up rather
     /// than spinning here.
     async fn resolve_update_conflict(&self, id: &str, push: &PushNode, base: i64) {
+        self.resolve_update_conflict_once(id, push, base, true)
+            .await;
+    }
+
+    /// [`Self::resolve_update_conflict`]. When the row turns out to have moved while the
+    /// refusal check ran, `may_redecide` allows ONE more pass against the row as it now
+    /// is: the pull never replaces a local edit that wins on the clocks, so without it a
+    /// device whose write the database refused would keep its own text for good.
+    async fn resolve_update_conflict_once(
+        &self,
+        id: &str,
+        push: &PushNode,
+        base: i64,
+        may_redecide: bool,
+    ) {
         let cloud = match self.writer.probe_node(&self.token(), id).await {
             Ok(Some(p)) => p,
             Ok(None) => {
@@ -2127,26 +2142,19 @@ where
                         match self.writer.probe_node(&self.token(), id).await {
                             Ok(Some(p)) if p.version == cloud.version && !p.is_deleted => {}
                             other => {
-                                debug!(node_id = id, probe = ?other.as_ref().map(|o| o.as_ref().map(|p| p.version)), "supabase push: the cloud row moved during the retry — not a refusal; next event or sweep re-decides");
+                                debug!(node_id = id, probe = ?other.as_ref().map(|o| o.as_ref().map(|p| p.version)), "supabase push: the cloud row moved during the retry — not a refusal; deciding again against the row as it is now");
+                                if may_redecide {
+                                    Box::pin(
+                                        self.resolve_update_conflict_once(id, push, base, false),
+                                    )
+                                    .await;
+                                }
                                 return;
                             }
                         }
                     }
-                    warn!(
-                        node_id = id,
-                        base,
-                        cloud_version = cloud.version,
-                        "supabase push: update refused by the database (RLS) — the cloud version replaces the local node"
-                    );
-                    self.note_rls_rejection();
-                    self.lost_lww_debounce.note_loss(id).await;
-                    if let Some(conflicts) = &self.conflicts {
-                        let edit = losing_edit(id, ConflictCause::Rls, push, Some(base))
-                            .winning(Some(cloud.version), Some(cloud_modified_at));
-                        conflicts
-                            .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(push.version))
-                            .await;
-                    }
+                    self.replace_refused_update(id, push, base, cloud.version, cloud_modified_at)
+                        .await;
                 }
             }
             ResolutionOutcome::PushMerged { target_version } => {
@@ -2163,7 +2171,11 @@ where
                     .await
                 {
                     Ok(WriteOutcome::Applied { cloud_version }) => {
-                        debug!(node_id = id, cloud_version, "supabase push: conflict resolved (LWW rebase — local newer)");
+                        debug!(
+                            node_id = id,
+                            cloud_version,
+                            "supabase push: conflict resolved (LWW rebase — local newer)"
+                        );
                         // The content patch landed. The place is decided apart from the
                         // content, by the parent edges' own times (`settle_structure`):
                         // winning the text does not win a move the other side made
@@ -2189,10 +2201,28 @@ where
                             );
                         }
                     }
-                    Ok(WriteOutcome::NotApplied) => warn!(
-                        node_id = id,
-                        "supabase push: rebase re-push still 0 rows (cloud moved again) — deferring to next event / sweep"
-                    ),
+                    Ok(WriteOutcome::NotApplied) => {
+                        // Zero rows is a race (the cloud moved again) or a refusal by the
+                        // database. Only a row that is still live at the version the write
+                        // was keyed on is a refusal; a refused rebase otherwise leaves both
+                        // devices holding their own text for good.
+                        match self.writer.probe_node(&self.token(), id).await {
+                            Ok(Some(p)) if p.version == target && !p.is_deleted => {
+                                self.replace_refused_update(
+                                    id,
+                                    push,
+                                    base,
+                                    p.version,
+                                    authoritative_cloud_time(&self.cloud_time, id, p.modified_at),
+                                )
+                                .await;
+                            }
+                            _ => warn!(
+                                node_id = id,
+                                "supabase push: rebase re-push still 0 rows (cloud moved again) — deferring to next event / sweep"
+                            ),
+                        }
+                    }
                     Err(e) => {
                         self.note_push_failed();
                         error!(error = %e, node_id = id, "supabase push: rebase re-push errored")
@@ -2244,6 +2274,33 @@ where
                     }
                 }
             }
+        }
+    }
+
+    /// The database refused this device's update of a live row that did not move: the
+    /// cloud version replaces the local node and the edit is journaled `rls`.
+    async fn replace_refused_update(
+        &self,
+        id: &str,
+        push: &PushNode,
+        base: i64,
+        cloud_version: i64,
+        cloud_modified_at: DateTime<Utc>,
+    ) {
+        warn!(
+            node_id = id,
+            base,
+            cloud_version,
+            "supabase push: update refused by the database (RLS) — the cloud version replaces the local node"
+        );
+        self.note_rls_rejection();
+        self.lost_lww_debounce.note_loss(id).await;
+        if let Some(conflicts) = &self.conflicts {
+            let edit = losing_edit(id, ConflictCause::Rls, push, Some(base))
+                .winning(Some(cloud_version), Some(cloud_modified_at));
+            conflicts
+                .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(push.version))
+                .await;
         }
     }
 
@@ -6515,7 +6572,80 @@ mod tests {
     #[tokio::test]
     async fn occ_local_later_wins_and_journals_nothing() {
         let (base, _seen) =
-            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+            crate::push::test_server::spawn(scripted(r#"[{"version":6}]"#, PROBE_V5, (201, "")))
+                .await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T + 10),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// A PostgREST whose probe shows the row at version 5 until the second PATCH (the
+    /// first is the push's own OCC write, the second the rebase), at 6 from then on
+    /// when `moves_on`; every PATCH matches no row.
+    fn script_patch_matches_no_row(moves_on: bool) -> Arc<crate::push::test_server::Script> {
+        let patches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Arc::new(move |_nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                let moved = moves_on && patches.load(std::sync::atomic::Ordering::SeqCst) >= 2;
+                let version = if moved { 6 } else { 5 };
+                (
+                    200,
+                    format!(
+                        r#"[{{"version":{version},"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":false}}]"#
+                    ),
+                )
+            } else if path.starts_with("/rest/v1/nodes") {
+                patches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    /// The local edit is the later one and is rebased onto the cloud row, but the
+    /// database matches no row for it and the row has not moved: a refusal. The edit is
+    /// journaled `rls` and the cloud version replaces the local node, instead of both
+    /// devices keeping their own text for good.
+    #[tokio::test]
+    async fn a_refused_rebase_of_the_later_edit_is_journaled_and_replaced() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(script_patch_matches_no_row(false)).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 5, CLOUD_T + 10),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("local text"));
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+    }
+
+    /// The same zero-row result with the row at a newer version afterwards is a race,
+    /// not a refusal: nothing is journaled or replaced.
+    #[tokio::test]
+    async fn a_rebase_that_missed_because_the_cloud_moved_is_not_a_refusal() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(script_patch_matches_no_row(true)).await;
         let (h, local, _dir) = handling(true);
         let c = consumer_with(
             &base,
@@ -6535,7 +6665,8 @@ mod tests {
     #[tokio::test]
     async fn occ_exact_tie_keeps_the_local_edit() {
         let (base, _seen) =
-            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+            crate::push::test_server::spawn(scripted(r#"[{"version":6}]"#, PROBE_V5, (201, "")))
+                .await;
         let (h, local, _dir) = handling(true);
         let c = consumer_with(
             &base,
@@ -6556,7 +6687,8 @@ mod tests {
     #[tokio::test]
     async fn occ_commit_time_cache_hit_overrides_the_replicated_clock() {
         let (base, _seen) =
-            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+            crate::push::test_server::spawn(scripted(r#"[{"version":6}]"#, PROBE_V5, (201, "")))
+                .await;
         let (h, local, _dir) = handling(true);
         let c = consumer_with(
             &base,
@@ -7280,9 +7412,11 @@ mod tests {
     }
 
     /// Zero rows twice, but the row moved after the first probe (a foreign edit, or
-    /// our next in-flight PATCH): not a refusal, so nothing is journaled or replaced.
+    /// our next in-flight PATCH): not a refusal. It is decided again against the row as
+    /// it is now; here the cloud's write is the later one, so it is journaled `occ`
+    /// and replaces the local node.
     #[tokio::test]
-    async fn a_row_that_moved_during_the_retry_is_not_a_refusal() {
+    async fn a_row_that_moved_during_the_retry_is_decided_again_not_called_a_refusal() {
         let script: Arc<crate::push::test_server::Script> = Arc::new(|nth, path: &str| {
             if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
                 // 1st probe: at base; 2nd probe (after the retry): moved on.
@@ -7300,15 +7434,58 @@ mod tests {
         let (h, local, _dir) = handling(true);
         let c = consumer_with(
             &base,
-            pushnode("n1", Some(1), 2, CLOUD_T),
+            pushnode("n1", Some(1), 2, CLOUD_T - 10),
             Some(h.clone()),
             None,
         );
 
         c.handle_node_upsert("n1".into(), None).await.unwrap();
 
-        assert!(journaled(&h).is_empty());
-        assert!(local.calls().is_empty());
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Occ);
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+    }
+
+    /// The database refuses the write while a peer's write lands, so the first look
+    /// finds the row at the base and the next one past it. The row is decided again; this
+    /// device's edit is the later one, is refused again, and is journaled `rls` instead of
+    /// both devices keeping their own text.
+    #[tokio::test]
+    async fn a_refusal_that_a_peers_write_overlapped_is_decided_again() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|nth, path: &str| {
+            if path.starts_with("/rest/v1/nodes") && path.contains("select=") {
+                (
+                    200,
+                    if nth == 1 { PROBE_V5_AT_BASE } else { PROBE_V5 }.to_string(),
+                )
+            } else if path.starts_with("/rest/v1/nodes") {
+                (200, "[]".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = crate::push::test_server::spawn(script).await;
+        let (h, local, _dir) = handling(true);
+        let c = consumer_with(
+            &base,
+            pushnode("n1", Some(1), 2, CLOUD_T + 10),
+            Some(h.clone()),
+            None,
+        );
+
+        c.handle_node_upsert("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
     }
 
     /// A transport failure on the retry says nothing about RLS: nothing journaled,
