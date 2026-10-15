@@ -63,6 +63,16 @@ use super::{OrchestratorHandles, SyncConfig, SYNC_TABLES};
 /// gives a cancellation checkpoint between pages on a large sweep.
 const PUSH_PAGE_SIZE: usize = 500;
 
+/// Most top-level nodes one unfiled-root sweep pass takes from where the last one stopped
+/// (it also re-examines up to as many roots already seen unfiled).
+const UNFILED_ROOT_EXAMINED_PER_PASS: usize = 200;
+
+/// How long a root must stay unfiled in the cloud, across passes, before the sweep files
+/// it. A bulk import or a move made on another device sends the nodes before their parent
+/// edges, so for a while the cloud really holds children with no parent; filing them then
+/// would give nested nodes a membership.
+const UNFILED_ROOT_GRACE: Duration = Duration::from_secs(120);
+
 /// After the last local node-create event, wait this long with no further events
 /// before sweeping. A bulk import emits a burst of root NodeCreated events;
 /// debouncing coalesces them into a single sweep once the import settles, instead
@@ -1078,6 +1088,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 collection: config.collection.clone(),
                 poisoned: poisoned_pushes.clone(),
                 swept_memberships: Default::default(),
+                unfiled_cursor: Default::default(),
+                unfiled_seen: Default::default(),
                 settled_at_local_version: Default::default(),
                 conflicts: Some(conflicts.clone()),
                 chat_gate: chat_gate.clone(),
@@ -1376,6 +1388,16 @@ struct PushSweepContext {
     /// (bounded to multi-membership nodes, all idempotent), which is what makes a
     /// dropped edge eventually converge.
     swept_memberships: Arc<Mutex<HashSet<String>>>,
+    /// Where the unfiled-root sweep stopped: the last root id it examined (roots are
+    /// read in id order), so each pass looks at the next slice and a large database is
+    /// covered over several passes. Reset to the start once the end is reached.
+    unfiled_cursor: Arc<Mutex<Option<String>>>,
+    /// Roots the unfiled-root sweep has seen unfiled in the cloud, each with the first time
+    /// it saw it so. A node is filed only once it has stayed unfiled for
+    /// [`UNFILED_ROOT_GRACE`]: another device's bulk import or move may still be sending the
+    /// parent edge that this device does not hold yet. Also what a failed filing is retried
+    /// from. In memory only: after a restart the wait starts again.
+    unfiled_seen: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Node ids this connection has already settled, mapped to the LOCAL version
     /// they held at that decision — the reconcile either wrote them, yielded them
     /// to the cloud, or found nothing it could act on.
@@ -1605,6 +1627,15 @@ impl PushSweepContext {
                 Err(e) => {
                     retry = true;
                     warn!(error = %e, "unsynced membership sweep ({what}) errored — sync unaffected");
+                }
+            }
+            // A root the cloud holds neither nested nor filed: the gap a failed filing
+            // leaves when a node is taken to the top level.
+            match self.file_unfiled_roots_once(jwt, cancel).await {
+                Ok(r) => retry |= r,
+                Err(e) => {
+                    retry = true;
+                    warn!(error = %e, "unfiled root sweep ({what}) errored — sync unaffected");
                 }
             }
         }
@@ -3428,6 +3459,215 @@ impl PushSweepContext {
         );
         Ok(retry)
     }
+
+    /// One unfiled-root sweep pass: file into the default collection every top-level
+    /// node the cloud holds with no parent edge and no `member_of` edge.
+    ///
+    /// Taking a node from nested to the top level is two cloud calls (delete the old
+    /// parent edge, then file the node); if the second fails after the first landed, the
+    /// next probe already sees the settled place and nothing files the node again, so it
+    /// stays in no collection until it is edited. This pass closes that gap.
+    ///
+    /// What counts as unfiled is read from the cloud, one batched read per 100 nodes
+    /// ([`PostgrestWriter::unfiled_roots`]): a live row with neither edge. A person
+    /// taking a node out of the DEFAULT collection never produces that state, because
+    /// that removal stays local (`handle_member_of_delete`): the cloud keeps the edge.
+    /// A removal from any other collection does reach the cloud; a node that was filed
+    /// in that collection alone is then unfiled, and is filed into the default collection
+    /// like any other top-level node (the app puts no node in no collection).
+    ///
+    /// The candidates are limited to nodes that
+    /// - this database has synced (the cloud holds them) and that sit at the top level here,
+    /// - are not a person (a contact belongs to no collection), a collection, a built-in,
+    ///   the local seeded person, or an AI chat or anything of one (those are filed in
+    ///   their private collection, or stay on the device),
+    /// - have no move still owed to the cloud (the parent edge may be on its way), and
+    /// - hold no membership of any collection in the local store: the app files a root
+    ///   at once, so a node with no local membership is the one the failed filing left
+    ///   (a pulled membership is held here; one this user cannot read is not pulled, which
+    ///   `unfiled_roots` cannot tell from no membership).
+    ///
+    /// A node is filed only after it has stayed unfiled for [`UNFILED_ROOT_GRACE`] across
+    /// passes: another device's bulk import or move sends the nodes before their parent
+    /// edges, and this device may show such a child as a top-level node meanwhile.
+    ///
+    /// Create-only and idempotent: [`PostgrestWriter::file_root_into_default_collection`]
+    /// writes the deterministic edge with `ignore-duplicates`, and only a root takes a
+    /// new membership (the cloud's root-only trigger), which is what a candidate is. A
+    /// pass examines at most [`UNFILED_ROOT_EXAMINED_PER_PASS`] eligible roots from where the last
+    /// one stopped, plus (up to the same number) the roots already seen unfiled.
+    /// Best-effort: errors are logged and never stall sync.
+    async fn file_unfiled_roots_once(
+        &self,
+        jwt: &str,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<bool> {
+        use nodespace_sync::chat_policy::Judgement;
+        // Same consent gate as the other sweeps.
+        if !crate::sync_settings::get_sync_enabled(&self.node_service)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+        {
+            return Ok(false);
+        }
+        let roots = self
+            .node_service
+            .get_roots(None, None, true)
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?;
+        let default_collection = nodespace_sync::push::DEFAULT_COLLECTION_ID;
+        let synced = self.sync_state.lock().await.synced_node_ids();
+        let seed = self
+            .sync_state
+            .lock()
+            .await
+            .local_seed_person_id()
+            .map(str::to_string);
+        let built_in = super::bind::built_in_node_ids(&self.node_service, &roots).await?;
+        // Members of any collection, as the local store has them.
+        let filed_here: HashSet<String> = self
+            .node_service
+            .store()
+            .member_of_edges(1, &[])
+            .await
+            .map_err(|e| anyhow!(e.to_string()))?
+            .into_iter()
+            .map(|(member, _)| member)
+            .collect();
+
+        // The roots that can be candidates, by the checks the local store answers.
+        let mut eligible: Vec<&nodespace_core::Node> = Vec::new();
+        for node in &roots {
+            let skip = !synced.contains(&node.id)
+                || !super::bind::is_pushable(&node.id, seed.as_deref())
+                || built_in.contains(&node.id)
+                || matches!(node.node_type.as_str(), "person" | "collection")
+                || filed_here.contains(&node.id)
+                || self.sync_state.lock().await.has_pending_move(&node.id);
+            if !skip {
+                eligible.push(node);
+            }
+        }
+        eligible.sort_by(|a, b| a.id.cmp(&b.id));
+        // A node that is no longer eligible (nested, filed here, deleted, ...) is no longer watched.
+        {
+            let ids: HashSet<&str> = eligible.iter().map(|n| n.id.as_str()).collect();
+            self.unfiled_seen
+                .lock()
+                .await
+                .retain(|id, _| ids.contains(id.as_str()));
+        }
+
+        // The slice after the cursor, wrapping to the start once the end was reached, plus
+        // every root already seen unfiled (a filing that failed is retried from here).
+        let after = self.unfiled_cursor.lock().await.clone();
+        let mut slice: Vec<&nodespace_core::Node> = eligible
+            .iter()
+            .filter(|n| after.as_deref().is_none_or(|a| n.id.as_str() > a))
+            .copied()
+            .collect();
+        if slice.is_empty() {
+            slice = eligible.clone();
+        }
+        slice.truncate(UNFILED_ROOT_EXAMINED_PER_PASS);
+        // Taken up only once the cloud has been read, so a failed read is looked at again.
+        let next_cursor = if slice.len() < UNFILED_ROOT_EXAMINED_PER_PASS {
+            None
+        } else {
+            slice.last().map(|n| n.id.clone())
+        };
+        let mut pool = slice;
+        {
+            let seen = self.unfiled_seen.lock().await;
+            let in_slice: HashSet<&str> = pool.iter().map(|n| n.id.as_str()).collect();
+            let suspects: Vec<&nodespace_core::Node> = eligible
+                .iter()
+                .filter(|n| seen.contains_key(&n.id) && !in_slice.contains(n.id.as_str()))
+                .take(UNFILED_ROOT_EXAMINED_PER_PASS)
+                .copied()
+                .collect();
+            pool.extend(suspects);
+        }
+
+        let mut candidates: Vec<String> = Vec::new();
+        for node in pool {
+            // An admitted chat is filed in its private collection, never the default one.
+            let (judgement, admitted_chat) = self
+                .chat_gate
+                .judge_detail(Subject::Node {
+                    id: &node.id,
+                    node_type: Some(&node.node_type),
+                })
+                .await;
+            if judgement == Judgement::Permitted && !admitted_chat {
+                candidates.push(node.id.clone());
+            }
+        }
+        if candidates.is_empty() || cancel.is_cancelled() {
+            *self.unfiled_cursor.lock().await = next_cursor;
+            return Ok(false);
+        }
+        let unfiled = self.writer.unfiled_roots(jwt, &candidates).await?;
+        *self.unfiled_cursor.lock().await = next_cursor;
+        // Only a node that has stayed unfiled long enough is filed; the rest wait.
+        let now = std::time::Instant::now();
+        let mut due: Vec<String> = Vec::new();
+        let mut waiting = false;
+        {
+            let mut seen = self.unfiled_seen.lock().await;
+            for id in &candidates {
+                if !unfiled.contains(id) {
+                    seen.remove(id);
+                    continue;
+                }
+                let first = *seen.entry(id.clone()).or_insert(now);
+                if now.duration_since(first) >= UNFILED_ROOT_GRACE {
+                    due.push(id.clone());
+                } else {
+                    waiting = true;
+                }
+            }
+        }
+        if due.is_empty() {
+            // Asks for another pass so the wait ends by itself.
+            return Ok(waiting);
+        }
+        info!(
+            count = due.len(),
+            "unfiled root sweep: filing nodes the cloud holds neither nested nor filed"
+        );
+        let mut retry = waiting;
+        for id in &due {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            match self.writer.file_root_into_default_collection(jwt, id).await {
+                Ok(WriteOutcome::Applied { .. }) => {
+                    self.unfiled_seen.lock().await.remove(id);
+                    self.sync_state.lock().await.record_edge_endpoints(
+                        &nodespace_sync::push::postgrest::member_of_edge_id(default_collection, id),
+                        default_collection,
+                        id,
+                    );
+                }
+                // Row-level security refused the edge: it is not in the cloud, so it is not
+                // recorded and the node stays watched, but this is an answer, not a fault.
+                Ok(WriteOutcome::NotApplied) => {
+                    warn!(node_id = %id, "unfiled root sweep: the cloud refused the membership (row-level security) — left unfiled");
+                }
+                // The cloud holds a parent for it after all (a move landed since the read).
+                Err(e) if nodespace_sync::push::postgrest::is_root_only_membership_refusal(&e) => {
+                    self.unfiled_seen.lock().await.remove(id);
+                    debug!(node_id = %id, "unfiled root sweep: the cloud gives the node a parent now — nothing to file");
+                }
+                Err(e) => {
+                    retry = true;
+                    warn!(node_id = %id, error = %e, "unfiled root sweep: filing errored — retry next sweep");
+                }
+            }
+        }
+        Ok(retry)
+    }
 }
 
 /// Most memberships one reconcile deletes in the cloud on the strength of the recorded
@@ -4337,6 +4577,8 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
+            unfiled_cursor: Default::default(),
+            unfiled_seen: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -4896,6 +5138,8 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
+            unfiled_cursor: Default::default(),
+            unfiled_seen: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -5772,6 +6016,8 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
+            unfiled_cursor: Default::default(),
+            unfiled_seen: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -8610,6 +8856,8 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
+            unfiled_cursor: Default::default(),
+            unfiled_seen: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
@@ -8641,6 +8889,418 @@ mod tests {
         assert!(
             connected.load(Ordering::SeqCst),
             "once opted in, the membership sweep pushes the secondary membership"
+        );
+    }
+
+    /// The default collection's id as the cloud rows name it.
+    const DEFAULT_COLL: &str = nodespace_sync::push::DEFAULT_COLLECTION_ID;
+
+    /// A scripted cloud for the unfiled-root sweep: the nodes read answers with the
+    /// edge lists `edges_of` gives for each id asked about, and every filing POST answers
+    /// with `post_status`.
+    fn unfiled_cloud(
+        edges_of: impl Fn(&str) -> Option<&'static str> + Send + Sync + 'static,
+        post_status: impl Fn(usize) -> u16 + Send + Sync + 'static,
+    ) -> Arc<CloudScript> {
+        let posts = std::sync::atomic::AtomicUsize::new(0);
+        Arc::new(move |method, path| match method {
+            "GET" if path.starts_with("/rest/v1/nodes") => {
+                let rows: Vec<String> = path
+                    .split("id=in.")
+                    .nth(1)
+                    .unwrap_or_default()
+                    .split('&')
+                    .next()
+                    .unwrap_or_default()
+                    .split("%22")
+                    .filter(|part| part.len() == 36)
+                    .filter_map(|id| {
+                        edges_of(id).map(|e| format!(r#"{{"id":"{id}","relationships":{e}}}"#))
+                    })
+                    .collect();
+                (200, format!("[{}]", rows.join(",")))
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => {
+                let n = posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let status = post_status(n);
+                (
+                    status,
+                    match status {
+                        s if s < 300 => String::new(),
+                        403 => r#"{"code":"42501","message":"row-level security"}"#.to_string(),
+                        _ => "down".to_string(),
+                    },
+                )
+            }
+            _ => (200, "[]".to_string()),
+        })
+    }
+
+    async fn new_root(ns: &Arc<NodeService>, node_type: &str, name: &str) -> String {
+        ns.create_node(nodespace_core::Node::new(
+            node_type.into(),
+            name.into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap()
+    }
+
+    fn filing_posts(seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.starts_with("/rest/v1/relationships"))
+            .map(|(_, _, body)| body.clone())
+            .collect()
+    }
+
+    /// Make the sweep treat `ids` as having been seen unfiled for longer than the grace.
+    async fn seen_unfiled_long_ago(ctx: &PushSweepContext, ids: &[&String]) {
+        let long_ago = std::time::Instant::now()
+            .checked_sub(UNFILED_ROOT_GRACE + Duration::from_secs(1))
+            .expect("the monotonic clock has run for longer than the grace");
+        let mut seen = ctx.unfiled_seen.lock().await;
+        for id in ids {
+            seen.insert((*id).clone(), long_ago);
+        }
+    }
+
+    /// A root the cloud holds with no parent edge and no membership is filed into the
+    /// default collection, but only after it has stayed unfiled for the grace (another
+    /// device's import may still be sending its parent edge); a second pass finds it
+    /// filed and writes nothing more.
+    #[tokio::test]
+    async fn the_unfiled_root_sweep_files_a_root_the_cloud_holds_unfiled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let id = new_root(&ns, "text", "left unfiled").await;
+        let filed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let filed_seen = filed.clone();
+        let script = unfiled_cloud(
+            move |_| {
+                Some(if filed_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    r#"[{"relationship_type":"member_of"}]"#
+                } else {
+                    "[]"
+                })
+            },
+            {
+                let filed = filed.clone();
+                move |_| {
+                    filed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    201
+                }
+            },
+        );
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        state.lock().await.mark_synced(&id, 1);
+        let cancel = CancellationToken::new();
+
+        // First sight: noted, not filed; another pass is asked for so the wait ends.
+        assert!(
+            ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap(),
+            "a node waiting out the grace asks for another pass"
+        );
+        assert!(
+            filing_posts(&seen).iter().all(|b| !b.contains(&id)),
+            "nothing is filed on first sight"
+        );
+
+        seen_unfiled_long_ago(&ctx, &[&id]).await;
+        let retry = ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        assert!(!retry);
+        let posts = filing_posts(&seen);
+        let mine: Vec<_> = posts.iter().filter(|b| b.contains(&id)).collect();
+        assert_eq!(mine.len(), 1, "{posts:?}");
+        assert!(
+            mine[0].contains(&format!(r#""in_node":"{DEFAULT_COLL}""#)),
+            "{}",
+            mine[0]
+        );
+        assert!(mine[0].contains(r#""relationship_type":"member_of""#));
+
+        // Idempotent: the cloud holds the edge now, so another pass writes nothing.
+        *ctx.unfiled_cursor.lock().await = None;
+        ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        assert_eq!(filing_posts(&seen).len(), posts.len(), "no second filing");
+    }
+
+    /// A node the cloud shows unfiled once but filed (or nested) by the next look is
+    /// never filed: the grace is what keeps the sweep off another device's import.
+    #[tokio::test]
+    async fn the_unfiled_root_sweep_forgets_a_node_the_cloud_filed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let id = new_root(&ns, "text", "its parent edge was on the way").await;
+        let nested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nested_seen = nested.clone();
+        let script = unfiled_cloud(
+            move |_| {
+                Some(if nested_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    r#"[{"relationship_type":"has_child"}]"#
+                } else {
+                    "[]"
+                })
+            },
+            |_| 201,
+        );
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        state.lock().await.mark_synced(&id, 1);
+        let cancel = CancellationToken::new();
+
+        ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        assert!(ctx.unfiled_seen.lock().await.contains_key(&id));
+        nested.store(true, std::sync::atomic::Ordering::SeqCst);
+        ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        assert!(
+            !ctx.unfiled_seen.lock().await.contains_key(&id),
+            "no longer watched once the cloud shows its parent"
+        );
+        assert!(filing_posts(&seen).is_empty(), "nothing was filed");
+    }
+
+    /// Nothing is filed for a root the cloud shows with an edge, a person, a collection,
+    /// a node filed in a collection here, a node this database never synced, a node
+    /// with a move still owed to the cloud, or an AI chat; every one of them has been
+    /// seen unfiled long enough to be filed if it were a candidate.
+    #[tokio::test]
+    async fn the_unfiled_root_sweep_leaves_alone_what_it_must() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let in_cloud_filed = new_root(&ns, "text", "filed in the cloud").await;
+        let person = ns
+            .create_node(nodespace_core::Node::new(
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "person": { "first_name": "Ada", "last_name": "L" } }),
+            ))
+            .await
+            .unwrap();
+        let collection = new_root(&ns, "collection", "a collection").await;
+        let elsewhere = new_root(&ns, "text", "filed in another collection").await;
+        let other = new_root(&ns, "collection", "another collection").await;
+        ns.store()
+            .add_to_collection(&elsewhere, &other, &serde_json::json!({}))
+            .await
+            .unwrap();
+        let control = new_root(&ns, "text", "the one that is filed").await;
+        let never_synced = new_root(&ns, "text", "never synced").await;
+        let moving = new_root(&ns, "text", "a move is still owed").await;
+        let chat = ns
+            .create_node(nodespace_core::Node::new(
+                "ai-chat-native".into(),
+                "a chat".into(),
+                serde_json::json!({ "agent": "e2e" }),
+            ))
+            .await
+            .unwrap();
+        // The cloud shows every id as bare, except the one it holds an edge for.
+        let keep = in_cloud_filed.clone();
+        let script = unfiled_cloud(
+            move |id| {
+                Some(if id == keep {
+                    r#"[{"relationship_type":"has_child"}]"#
+                } else {
+                    "[]"
+                })
+            },
+            |_| 201,
+        );
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = state.lock().await;
+            for id in [
+                &in_cloud_filed,
+                &person,
+                &collection,
+                &elsewhere,
+                &other,
+                &moving,
+                &chat,
+                &control,
+            ] {
+                st.mark_synced(id, 1);
+            }
+            st.mark_pending_move(&moving);
+        }
+        let everyone = [
+            &in_cloud_filed,
+            &person,
+            &collection,
+            &elsewhere,
+            &other,
+            &never_synced,
+            &moving,
+            &chat,
+            &control,
+        ];
+        seen_unfiled_long_ago(&ctx, &everyone).await;
+        let cancel = CancellationToken::new();
+        ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        let posts = filing_posts(&seen);
+        assert!(
+            posts.iter().any(|b| b.contains(control.as_str())),
+            "the sweep ran and filed the one eligible root: {posts:?}"
+        );
+        for (id, why) in [
+            (&in_cloud_filed, "the cloud shows an edge"),
+            (&person, "a person"),
+            (&collection, "a collection"),
+            (&elsewhere, "filed in another collection here"),
+            (&never_synced, "never synced"),
+            (&moving, "a move is still owed to the cloud"),
+            (&chat, "an AI chat"),
+        ] {
+            assert!(
+                !posts.iter().any(|b| b.contains(id.as_str())),
+                "{why}: {posts:?}"
+            );
+        }
+    }
+
+    /// A filing the cloud refuses once is retried by the next pass (no new wait) and
+    /// lands then.
+    #[tokio::test]
+    async fn the_unfiled_root_sweep_retries_a_filing_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let id = new_root(&ns, "text", "left unfiled").await;
+        let script = unfiled_cloud(|_| Some("[]"), |n| if n == 0 { 503 } else { 201 });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        state.lock().await.mark_synced(&id, 1);
+        seen_unfiled_long_ago(&ctx, &[&id]).await;
+        let cancel = CancellationToken::new();
+
+        assert!(
+            ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap(),
+            "a failed filing asks for a retry"
+        );
+        let first = filing_posts(&seen)
+            .iter()
+            .filter(|b| b.contains(&id))
+            .count();
+        assert_eq!(first, 1);
+        let retry = ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        assert!(!retry);
+        let after = filing_posts(&seen)
+            .iter()
+            .filter(|b| b.contains(&id))
+            .count();
+        assert_eq!(after, 2, "the next pass files it again");
+    }
+
+    /// A filing the database refuses under row-level security is not in the cloud: the
+    /// edge is not recorded as held, the node stays watched, and no retry is asked for.
+    #[tokio::test]
+    async fn the_unfiled_root_sweep_does_not_count_a_refused_filing_as_filed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let id = new_root(&ns, "text", "left unfiled").await;
+        let script = unfiled_cloud(|_| Some("[]"), |_| 403);
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        state.lock().await.mark_synced(&id, 1);
+        seen_unfiled_long_ago(&ctx, &[&id]).await;
+
+        let retry = ctx
+            .file_unfiled_roots_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!retry, "a refusal is an answer, not a fault");
+        assert_eq!(
+            filing_posts(&seen)
+                .iter()
+                .filter(|b| b.contains(&id))
+                .count(),
+            1
+        );
+        let edge = nodespace_sync::push::postgrest::member_of_edge_id(DEFAULT_COLL, &id);
+        assert!(
+            state.lock().await.edge_endpoints(&edge).is_none(),
+            "the edge the cloud refused is not recorded as held"
+        );
+        assert!(
+            ctx.unfiled_seen.lock().await.contains_key(&id),
+            "the node stays watched"
+        );
+    }
+
+    /// One pass asks the cloud about at most UNFILED_ROOT_EXAMINED_PER_PASS new roots and
+    /// the next pass carries on after them, so every root is reached; filing waits for
+    /// the grace.
+    #[tokio::test]
+    async fn the_unfiled_root_sweep_covers_a_large_database_over_several_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let mut ids = Vec::new();
+        for i in 0..(UNFILED_ROOT_EXAMINED_PER_PASS + 5) {
+            ids.push(new_root(&ns, "text", &format!("root {i}")).await);
+        }
+        let script = unfiled_cloud(|_| Some("[]"), |_| 201);
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = state.lock().await;
+            for id in &ids {
+                st.mark_synced(id, 1);
+            }
+        }
+        let cancel = CancellationToken::new();
+        ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        let first = ctx.unfiled_seen.lock().await.len();
+        assert_eq!(
+            first, UNFILED_ROOT_EXAMINED_PER_PASS,
+            "one pass looks at a bounded slice, not every root"
+        );
+        ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        assert_eq!(
+            ctx.unfiled_seen.lock().await.len(),
+            ids.len(),
+            "two passes reach every root"
+        );
+        assert!(
+            filing_posts(&seen).is_empty(),
+            "nothing is filed during the grace"
+        );
+        let all: Vec<&String> = ids.iter().collect();
+        seen_unfiled_long_ago(&ctx, &all).await;
+        ctx.file_unfiled_roots_once("jwt", &cancel).await.unwrap();
+        let posts = filing_posts(&seen);
+        let filed = ids
+            .iter()
+            .filter(|id| posts.iter().any(|b| b.contains(id.as_str())))
+            .count();
+        assert_eq!(filed, ids.len(), "every root seen unfiled is filed");
+    }
+
+    /// The regular sweep pass includes the unfiled-root step, so the repair runs on every
+    /// trigger that already runs the other sweeps.
+    #[tokio::test]
+    async fn a_sweep_pass_files_an_unfiled_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        let id = new_root(&ns, "text", "left unfiled").await;
+        let script = unfiled_cloud(|_| Some("[]"), |_| 201);
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        state.lock().await.mark_synced(&id, 1);
+        seen_unfiled_long_ago(&ctx, &[&id]).await;
+        let mut reconcile_pending = false;
+        ctx.run_pass(
+            "jwt",
+            &CancellationToken::new(),
+            "test",
+            &mut reconcile_pending,
+        )
+        .await;
+        assert!(
+            filing_posts(&seen).iter().any(|b| b.contains(&id)),
+            "the pass filed the unfiled root"
         );
     }
 
@@ -9158,6 +9818,8 @@ mod tests {
             collection: "c0000000-0000-0000-0000-000000000001".to_string(),
             poisoned: Arc::new(Mutex::new(HashSet::new())),
             swept_memberships: Default::default(),
+            unfiled_cursor: Default::default(),
+            unfiled_seen: Default::default(),
             settled_at_local_version: Default::default(),
             conflicts: None,
             chat_gate: ChatGate::by_type_only(),
