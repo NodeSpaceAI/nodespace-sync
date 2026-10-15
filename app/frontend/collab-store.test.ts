@@ -120,6 +120,29 @@ describe('the answers per collection', () => {
       expect(calls().filter((c) => c[1].collectionId === last)).toHaveLength(2);
       mine[1].release();
       await settle();
+      expect(entryOf(last)?.phase).toBe('ready');
+    });
+
+    it('still asks a collection whose refresh was in flight when the answers were dropped', async () => {
+      const waiting = held();
+      const all = ids(MAX_PARALLEL_QUESTIONS + 1);
+      for (const id of all) ensureState(id);
+      await settle();
+      const last = all[all.length - 1];
+      void refreshState(last);
+      await settle();
+      invalidateStates();
+      ensureState(last); // the row that is still mounted asks again
+      // The old first questions free their places while the old refresh is still on its way.
+      for (let round = 0; round < 3; round++) {
+        for (const w of waiting.filter((w) => w.id !== last)) w.release();
+        await settle();
+      }
+      for (const w of waiting) w.release();
+      await settle();
+      for (const w of waiting) w.release();
+      await settle();
+      expect(entryOf(last)?.phase).toBe('ready');
     });
 
     it('drops the questions still waiting when the answers are dropped', async () => {
