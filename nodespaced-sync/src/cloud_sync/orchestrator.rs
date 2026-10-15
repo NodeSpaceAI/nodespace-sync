@@ -7564,6 +7564,128 @@ mod tests {
         );
     }
 
+    /// A parent with five children in the cloud under orders 1, 3, 4, 5, 6 (the second
+    /// child left for another parent). Returns the sweep's requests and the number of
+    /// edges written. `cloud_orders` is each local child's order in the cloud, in local
+    /// order; a `None` is a child the cloud does not hold under the parent.
+    async fn edge_pass_over_cloud_orders(
+        cloud_orders: [Option<f64>; 5],
+    ) -> (Vec<SeenRequest>, usize) {
+        use nodespace_core::{InsertPosition, Node, SqliteStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let text = |c: &str| Node::new("text".into(), c.into(), serde_json::json!({}));
+        let parent = ns.create_node(text("parent")).await.unwrap();
+        let mut children = Vec::new();
+        for i in 0..5 {
+            let child = ns.create_node(text(&format!("child {i}"))).await.unwrap();
+            ns.create_parent_edge(&child, &parent, InsertPosition::End)
+                .await
+                .unwrap();
+            children.push(child);
+        }
+
+        let held: Vec<(String, f64)> = children
+            .iter()
+            .zip(cloud_orders)
+            .filter_map(|(child, order)| order.map(|o| (child.clone(), o)))
+            .collect();
+        let script_parent = parent.clone();
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            match method {
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            // What the cloud holds under the parent, by order.
+            "GET" if path.contains(&format!("in_node=eq.{script_parent}")) => (
+                200,
+                serde_json::Value::Array(
+                    held.iter()
+                        .map(|(child, order)| {
+                            serde_json::json!({"out_node": child, "properties": {"order": order}})
+                        })
+                        .collect(),
+                )
+                .to_string(),
+            ),
+            // The child's own parent edges: only this parent, at the order it holds.
+            "GET" if path.starts_with("/rest/v1/relationships") => {
+                let Some((_, order)) = held.iter().find(|(child, _)| path.contains(child.as_str()))
+                else {
+                    return (200, "[]".to_string());
+                };
+                (
+                    200,
+                    serde_json::json!([{
+                        "in_node": script_parent,
+                        "created_at": "2020-01-01T00:00:00Z",
+                        "sync_seq": 4,
+                        "properties": {"order": order},
+                    }])
+                    .to_string(),
+                )
+            }
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        let written = push_children_edges(&ns, &ctx.writer, "jwt", &parent, true)
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        (requests, written)
+    }
+
+    /// After one child moved to another parent, the cloud's orders under the old parent
+    /// have a gap while this device counts positions. Same children in the same order:
+    /// nothing is written, so a restart after a move leaves the cloud's sequence numbers
+    /// alone.
+    #[tokio::test]
+    async fn edge_pass_writes_nothing_when_the_cloud_orders_only_have_a_gap() {
+        let (requests, written) =
+            edge_pass_over_cloud_orders([Some(1.0), Some(3.0), Some(4.0), Some(5.0), Some(6.0)])
+                .await;
+        assert_eq!(written, 0, "{requests:?}");
+        assert!(
+            !requests.iter().any(|(m, _, _)| m == "POST"),
+            "no edge is rewritten: {requests:?}"
+        );
+    }
+
+    /// A reorder made here (the cloud lists two children the other way round) is still
+    /// written: the children whose position the cloud does not already hold.
+    #[tokio::test]
+    async fn edge_pass_still_writes_a_real_reorder() {
+        let (requests, written) =
+            edge_pass_over_cloud_orders([Some(1.0), Some(4.0), Some(3.0), Some(5.0), Some(6.0)])
+                .await;
+        assert_eq!(written, 3, "{requests:?}");
+    }
+
+    /// A child the cloud does not hold under the parent is written, and so are the
+    /// siblings whose cloud order is not their position.
+    #[tokio::test]
+    async fn edge_pass_still_writes_a_child_the_cloud_lacks() {
+        let (requests, written) =
+            edge_pass_over_cloud_orders([Some(1.0), Some(3.0), None, Some(5.0), Some(6.0)]).await;
+        assert_eq!(written, 4, "{requests:?}");
+    }
+
     /// TOCTOU guard: `plan_edge_write` decides to retire the stale P1 edge from a
     /// `parent_edges` snapshot, but between that read and the DELETE actually
     /// firing, something changes the row (a peer re-affirmed it with an

@@ -1732,6 +1732,48 @@ impl PostgrestWriter {
         parse_parent_edges_response(&body)
     }
 
+    /// The sibling `order` each `has_child` edge under `parent_id` carries in the cloud,
+    /// by child id. An edge with no numeric order is left out. One read; a parent with
+    /// more children than the server returns in one answer comes back partial, and the
+    /// caller must treat a child it does not find as unknown.
+    pub async fn child_edge_orders(
+        &self,
+        jwt: &str,
+        parent_id: &str,
+    ) -> Result<std::collections::HashMap<String, f64>> {
+        self.permit_id(parent_id).await?;
+        let resp = self
+            .auth(
+                self.http
+                    .get(table_url(&self.config.base_url, "relationships")),
+                jwt,
+            )
+            .query(&[
+                ("in_node".to_string(), format!("eq.{parent_id}")),
+                ("relationship_type".to_string(), "eq.has_child".to_string()),
+                ("select".to_string(), "out_node,properties".to_string()),
+            ])
+            .header("Accept-Profile", &self.config.schema)
+            .send()
+            .await
+            .context("child edge orders request")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("PostgREST child edge orders failed: HTTP {status}: {body}");
+        }
+        let rows: Vec<Value> =
+            serde_json::from_str(&body).context("decode child edge orders response")?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let child = row.get("out_node")?.as_str()?;
+                let order = row.get("properties")?.get("order")?.as_f64()?;
+                Some((child.to_string(), order))
+            })
+            .collect())
+    }
+
     /// Which of `child_ids` already have a `has_child` edge pointing at them in the
     /// cloud, whoever the parent is. One batched read (`out_node=in.(...)`) per 100
     /// ids, so checking a whole workspace costs a handful of requests.
