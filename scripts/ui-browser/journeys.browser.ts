@@ -1369,8 +1369,8 @@ describe('collaboration: the lock, the roster and Open to everyone', () => {
     expect(await s.page.evaluate(() => document.activeElement?.getAttribute('data-testid'))).toBe('collection-lock');
     await s.page.keyboard.press('Enter');
     await visible(s.page.getByTestId('roster-dialog'));
-    // Focus is inside the dialog.
-    expect(await s.page.evaluate(() => !!document.activeElement?.closest('[data-testid=roster-dialog]'))).toBe(true);
+    // Focus settles a tick after the dialog opens: it ends up on the dialog itself, inside it.
+    await s.page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'roster-dialog', null, { timeout: T });
     await s.page.keyboard.press('Escape');
     await gone(s.page.getByTestId('roster-dialog'));
     // Closing gives the focus back to the lock the dialog was opened from.
