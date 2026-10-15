@@ -1364,8 +1364,10 @@ impl SyncStateManager {
     }
 
     /// A local write placed `child` under `parent` (`removed` false) or took it out from
-    /// under `parent` (`removed` true) at `at`. Records only a MOVE: a write that leaves
-    /// the note under the parent already recorded is a reorder and changes nothing. Only
+    /// under `parent` (`removed` true) at `at` (the time the live push saw the write, which
+    /// can be later than the write when the consumer lags). A write that leaves the note
+    /// under the parent already recorded is a reorder and changes nothing; with nothing
+    /// recorded yet the first write seen counts as the move. Only
     /// a note with a state row is tracked (an unsynced one has no cloud edge to be
     /// compared with). See [`NodeSyncState::local_parent`].
     pub fn note_local_parent_edge(

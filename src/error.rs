@@ -234,11 +234,15 @@ pub struct NodeSyncState {
     /// cloud shows the note under its local parent.
     #[serde(default)]
     pub pending_move: bool,
-    /// The parent a local write last placed the note under (a move; never a plain
-    /// reorder), and when that move was made. Core stamps the parent edge's `modified_at`
-    /// on a same-parent reorder just as on a move, so that time cannot say when the
-    /// note was last moved; this record can. `None` = no local move observed, and the
-    /// edge's own time is all there is. See [`crate::state::SyncStateManager::reparented_at`].
+    /// The parent a local write last placed the note under, and when the live push saw
+    /// that write. A later write under the same parent (a reorder) leaves it alone, so
+    /// it keeps the time the note arrived under the parent, which core's edge time
+    /// cannot say: core stamps the parent edge's `modified_at` on a same-parent reorder
+    /// just as on a move. The first write seen for a note counts as the move whichever
+    /// it was (the edge's own time is never later, so nothing is lost by that). `None` =
+    /// nothing observed, and the edge's own time is all there is. The record is not
+    /// updated while Sync is not running, so a move made then can leave an older record
+    /// standing. See [`crate::state::SyncStateManager::reparented_at`].
     #[serde(default)]
     pub local_parent: Option<String>,
     /// When the move recorded in [`Self::local_parent`] was made (this device's clock).

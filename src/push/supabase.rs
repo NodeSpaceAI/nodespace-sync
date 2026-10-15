@@ -2522,7 +2522,8 @@ where
         // L2 echo key for edges (no version column); the pull side re-applies via
         // a sync-tagged NodeService so the L1 origin gate breaks the loop.
         let child = strip_thing(&rel.to_id);
-        // A write under a new parent is a move; under the same parent, a reorder.
+        // A write under a new parent is a move; under the same parent, a reorder. Recorded
+        // before the send: the move was made here whether or not the cloud takes it.
         note_local_parent_edge(&self.sync_state, strip_thing(&rel.from_id), child, false).await;
         let sent = match self.writer.insert_relationship(&self.token(), &edge).await {
             Ok(WriteOutcome::Applied { .. }) => {
