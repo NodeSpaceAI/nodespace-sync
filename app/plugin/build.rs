@@ -22,6 +22,11 @@ const COMMANDS: &[&str] = &[
     "subscribe_conflicts",
     "uninstall_sync",
     "list_saved_copies",
+    "list_members",
+    "set_member",
+    "remove_member",
+    "open_collection_to_everyone",
+    "collection_admin_state",
 ];
 
 /// The daemon's gRPC surface; the plugin generates its client from the daemon's own proto file,
