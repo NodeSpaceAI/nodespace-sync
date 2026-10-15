@@ -400,6 +400,20 @@ async fn owe_member_removal(
     }
 }
 
+/// A change of `child`'s parent edge (a move, an un-nesting, a new child) could not be
+/// sent: owe it durably. The push sweep compares node versions, and the node row of a
+/// move may already be acknowledged, so without this record nothing would offer the note
+/// to the cloud again (see [`crate::error::NodeSyncState::pending_move`]).
+async fn owe_parent_edge(state: &Option<Arc<Mutex<SyncStateManager>>>, child: &str) {
+    if let Some(state) = state {
+        let mut st = state.lock().await;
+        st.mark_pending_move(child);
+        if let Err(e) = st.flush_owed_edge() {
+            tracing::warn!(child, error = %e, "push: could not persist the owed parent edge change");
+        }
+    }
+}
+
 /// The owed removal is settled (sent, already gone, or refused) or no longer true (the
 /// note went back into the collection): drop it and the edge's base entry.
 async fn settle_member_removal(
@@ -776,7 +790,9 @@ pub async fn repush_parent_move(
             }
             Err(e) => {
                 error!(error = %e, node_id = id, "supabase push: move-edge insert errored — leaving stale edge");
-                return ParentMoveOutcome::Converged; // don't delete the old edge if the new one didn't land
+                // Don't delete the old edge if the new one didn't land. The move is not
+                // sent, though, and a fault like this clears: it is still owed.
+                return ParentMoveOutcome::Failed;
             }
         }
     }
@@ -818,6 +834,8 @@ pub async fn repush_parent_move(
                         if new_edge_landed {
                             return ParentMoveOutcome::StaleEdgeMayRemain;
                         }
+                        // A move to the top level: the delete was the whole move.
+                        return ParentMoveOutcome::Failed;
                     }
                 }
             }
@@ -871,8 +889,8 @@ pub enum ParentMoveOutcome {
     /// No duplicate `has_child` edge is left behind: either no structural move
     /// was needed, the move fully landed (new edge inserted and the stale edge
     /// retired, or there was no stale edge to retire), or the new edge never
-    /// landed at all (RLS reject, OCC miss, or a transport error on the INSERT)
-    /// so the child still has exactly the one edge it always did. Safe for the
+    /// landed at all because the database refused it (RLS reject, OCC miss) so
+    /// the child still has exactly the one edge it always did. Safe for the
     /// caller to treat this pass as fully settled.
     Converged,
     /// The new-parent edge landed, but the stale old-parent edge's delete did
@@ -884,6 +902,11 @@ pub enum ParentMoveOutcome {
     /// function — see this type's own doc comment) to retire the duplicate on
     /// a later pass.
     StaleEdgeMayRemain,
+    /// The move did not reach the cloud because of a fault that may clear (a transport
+    /// error or a 5xx on the new parent edge's insert, or on the delete of a move to the
+    /// top level). Nothing is duplicated, but the move is still owed: the caller must
+    /// not treat the note as settled, and has to be offered it again.
+    Failed,
 }
 
 /// LWW on the structural axis: given a local `has_child` edge's own
@@ -2404,23 +2427,30 @@ where
         // No client `id`: the schema default `gen_random_uuid()` assigns it. No
         // L2 echo key for edges (no version column); the pull side re-applies via
         // a sync-tagged NodeService so the L1 origin gate breaks the loop.
-        match self.writer.insert_relationship(&self.token(), &edge).await {
+        let child = strip_thing(&rel.to_id);
+        let sent = match self.writer.insert_relationship(&self.token(), &edge).await {
             Ok(WriteOutcome::Applied { .. }) => {
-                debug!(rel_id = %rel.id, "supabase push: has_child edge applied")
+                debug!(rel_id = %rel.id, "supabase push: has_child edge applied");
+                Ok(())
             }
             Ok(WriteOutcome::NotApplied) => {
-                warn!(rel_id = %rel.id, "supabase push: has_child edge RLS-rejected")
+                warn!(rel_id = %rel.id, "supabase push: has_child edge RLS-rejected");
+                Ok(())
             }
             Err(e) => match e.downcast_ref::<FkViolation>() {
                 // The edge outran one of its endpoint `nodes` rows: heal inline.
                 Some(fk) => {
                     self.heal_edge_endpoint_and_retry(&rel, &edge, &fk.body)
-                        .await?
+                        .await
                 }
-                None => return Err(e),
+                None => Err(e),
             },
+        };
+        // Not sent (offline, a 5xx): owed to the cloud until the sweep has seen it land.
+        if sent.is_err() {
+            owe_parent_edge(&self.sync_state, child).await;
         }
-        Ok(())
+        sent
     }
 
     /// Heal a has_child edge whose INSERT hit a foreign-key violation (`23503`):
@@ -2524,6 +2554,7 @@ where
         // an unexpected third referent. Defer to the reconciliation sweep rather than
         // surface an error.
         warn!(rel_id = %rel.id, "supabase push: has_child edge still FK-failing after healing both endpoints — deferring to sweep");
+        owe_parent_edge(&self.sync_state, child).await;
         Ok(())
     }
 
@@ -2631,11 +2662,16 @@ where
         let in_node = strip_thing(from_id);
         let out_node = strip_thing(to_id);
         let id = edge_id(in_node, out_node, "has_child");
-        match self
+        let deleted = self
             .writer
             .delete_relationship(&self.token(), &id, in_node, out_node)
-            .await?
-        {
+            .await;
+        // Not sent (offline, a 5xx): the old parent edge stays in the cloud until the
+        // sweep retires it, so the child is owed.
+        if deleted.is_err() {
+            owe_parent_edge(&self.sync_state, out_node).await;
+        }
+        match deleted? {
             WriteOutcome::Applied { .. } => {
                 debug!(
                     parent = in_node,
@@ -3578,7 +3614,11 @@ mod tests {
                 }))
             })
         };
-        let consumer = test_consumer(&base, fetch);
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let consumer = test_consumer_with_state(&base, fetch, Some(state.clone()));
 
         consumer
             .handle_rel_upsert(
@@ -3599,6 +3639,9 @@ mod tests {
             ],
             "bounded to two heals: edge → heal → edge → heal → edge, then stop (no 3rd heal)"
         );
+        // The edge was never sent and no error was surfaced: the sweep is the backstop,
+        // and the child is owed to it (the heal recorded the child as synced).
+        assert!(state.lock().await.has_pending_move("child-1"));
     }
 
     /// A SECONDARY collection membership (a node already member_of Default that is
@@ -3801,6 +3844,98 @@ mod tests {
             .lock()
             .await
             .has_pending_member_removal("coll-a", "note-1"));
+    }
+
+    /// A synced child plus a state handle, for the parent-edge ledger tests.
+    async fn state_with_synced_child(path: std::path::PathBuf) -> Arc<Mutex<SyncStateManager>> {
+        let state = Arc::new(Mutex::new(SyncStateManager::load(path).unwrap()));
+        state.lock().await.mark_synced("child-1", 3);
+        state
+    }
+
+    /// A move whose new parent edge cannot be sent (the cloud is down) is owed, durably:
+    /// the node row of a move can be acknowledged on its own, so the sweep's version
+    /// comparison would never offer the note again.
+    #[tokio::test]
+    async fn a_parent_edge_that_cannot_be_sent_is_owed_durably() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let state = state_with_synced_child(path.clone()).await;
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        let r = consumer
+            .handle_rel_upsert(
+                rel("e1", "node:parent-b", "node:child-1", "has_child"),
+                None,
+            )
+            .await;
+        assert!(r.is_err(), "the failed send is reported");
+        assert!(state.lock().await.has_pending_move("child-1"));
+        // It survives a restart.
+        assert!(SyncStateManager::load(path)
+            .unwrap()
+            .has_pending_move("child-1"));
+    }
+
+    /// The old parent edge of a move that cannot be retired is owed too.
+    #[tokio::test]
+    async fn a_parent_edge_delete_that_cannot_be_sent_is_owed_durably() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
+        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let state = state_with_synced_child(path.clone()).await;
+        // The cloud edge this device holds, recorded in memory when it applied.
+        let held = edge_id("parent-a", "child-1", "has_child");
+        state
+            .lock()
+            .await
+            .record_edge_endpoints(&held, "parent-a", "child-1");
+        let consumer = test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+        let r = consumer
+            .handle_rel_delete("node:parent-a", "node:child-1", "has_child", None)
+            .await;
+        assert!(r.is_err(), "the failed send is reported");
+        assert!(state.lock().await.has_pending_move("child-1"));
+        let reloaded = SyncStateManager::load(path).unwrap();
+        assert!(reloaded.has_pending_move("child-1"));
+        // A move to the top level is judged after a restart by whether the device knew
+        // the cloud's edge; that record is written with the debt.
+        assert!(reloaded.edge_endpoints(&held).is_some());
+    }
+
+    /// An edge the cloud took, or answered with a refusal, is not owed: nothing a retry
+    /// could improve, and a note that merely gained a child must not turn up in every sweep.
+    #[tokio::test]
+    async fn a_parent_edge_the_cloud_answered_is_not_owed() {
+        use crate::push::test_server;
+        for (status, body) in [(201, ""), (403, r#"{"code":"42501","message":"denied"}"#)] {
+            let script: Arc<test_server::Script> = Arc::new(move |_, _| (status, body.to_string()));
+            let (base, _seen, _requests) = test_server::spawn_recording(script).await;
+            let dir = tempfile::tempdir().unwrap();
+            let state = state_with_synced_child(dir.path().join("state.json")).await;
+            let consumer =
+                test_consumer_with_state(&base, typed_fetch("text"), Some(state.clone()));
+
+            let _ = consumer
+                .handle_rel_upsert(
+                    rel("e1", "node:parent-b", "node:child-1", "has_child"),
+                    None,
+                )
+                .await;
+            let _ = consumer
+                .handle_rel_delete("node:parent-a", "node:child-1", "has_child", None)
+                .await;
+            assert!(
+                !state.lock().await.has_pending_move("child-1"),
+                "status {status}"
+            );
+        }
     }
 
     /// A membership the live push writes is recorded as a cloud edge, so a removal made
@@ -5157,6 +5292,67 @@ mod tests {
         )
         .await;
         assert_eq!(outcome, ParentMoveOutcome::StaleEdgeMayRemain);
+    }
+
+    /// A transport error or a 5xx on the new parent edge's insert is a fault that clears,
+    /// not an answer: the move is still owed, and the old edge is not touched.
+    #[tokio::test]
+    async fn repush_parent_move_fails_when_the_new_edge_insert_errors() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path == "/rest/v1/relationships" {
+                (503, "down".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = direct_writer(&base);
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            Some("new-parent"),
+            None,
+        )
+        .await;
+
+        assert_eq!(outcome, ParentMoveOutcome::Failed);
+        assert_eq!(*seen.lock().unwrap(), vec!["/rest/v1/relationships"]);
+    }
+
+    /// A move to the top level is only the delete of the old edge: when that errors the
+    /// move is owed.
+    #[tokio::test]
+    async fn repush_parent_move_to_the_top_level_fails_when_the_delete_errors() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(|_nth, path: &str| {
+            if path.starts_with("/rest/v1/relationships") {
+                (503, "down".to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let (base, _seen) = test_server::spawn(script).await;
+        let writer = direct_writer(&base);
+
+        let outcome = repush_parent_move(
+            &writer,
+            || "jwt".to_string(),
+            "moved",
+            Some("old-parent"),
+            Some(7),
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(outcome, ParentMoveOutcome::Failed);
     }
 
     /// The new-parent insert being RLS-rejected is a pre-existing, unrelated

@@ -225,6 +225,13 @@ pub struct NodeSyncState {
     /// ahead of the cloud's: this flag keeps the node in the push sweep, and keeps a
     /// replayed older cloud parent edge from moving it back, until the sweep has
     /// settled its parent edge.
+    ///
+    /// It is also the ledger of a parent-edge change owed to the cloud: when the live push
+    /// of a `has_child` create or delete fails (the cloud refused or was unreachable), the
+    /// child is flagged here. A move changes only a relationship and the node's version
+    /// can be acknowledged on its own, so the sweep's version comparison alone would never
+    /// offer the note again. Durable, so it survives a restart; cleared only once the
+    /// cloud shows the note under its local parent.
     #[serde(default)]
     pub pending_move: bool,
 }

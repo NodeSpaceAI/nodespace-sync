@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
 use nodespace_core::{Node, NodeService};
 use serde_json::{json, Value};
@@ -415,19 +416,21 @@ async fn push_one_child_edge(
     // A write over a stale parent edge is a move made on this device: say when, so the
     // cloud's arrival time (long after the move for a device that was offline) is not
     // what another device's move is compared against.
-    let moved_at = if matches!(
-        plan,
-        EdgeWritePlan::WriteAndRetire(_) | EdgeWritePlan::WriteNew
-    ) {
-        ns.get_parent_edge_modified_at(child_id)
+    let moved_at = match &plan {
+        EdgeWritePlan::WriteAndRetire(_) | EdgeWritePlan::WriteNew => ns
+            .get_parent_edge_modified_at(child_id)
             .await
             .ok()
-            .flatten()
-    } else {
-        None
+            .flatten(),
+        // Writing the order again over an edge that is already this move: the edge keeps
+        // the time its move was made, which the write would otherwise erase.
+        EdgeWritePlan::Reorder(kept) => *kept,
+        _ => None,
     };
     let (should_write, stale_edges) = match plan {
-        EdgeWritePlan::Write | EdgeWritePlan::WriteNew => (true, Vec::new()),
+        EdgeWritePlan::Write | EdgeWritePlan::WriteNew | EdgeWritePlan::Reorder(_) => {
+            (true, Vec::new())
+        }
         EdgeWritePlan::WriteAndRetire(stale) => (true, stale),
         EdgeWritePlan::RetireOnly(stale) => (false, stale),
         EdgeWritePlan::InPlace => (false, Vec::new()),
@@ -533,6 +536,10 @@ enum EdgeWritePlan {
     /// No divergence found (or the backstop is disabled) — write this device's
     /// own edge, nothing to retire.
     Write,
+    /// The cloud already holds this device's parent edge and only the sibling order
+    /// differs (a reorder, not a move). Carries the time the edge says its move was made,
+    /// so writing the new order does not drop it.
+    Reorder(Option<DateTime<Utc>>),
     /// The cloud holds no parent edge for the child at all: this device's is the first.
     /// Written like [`Self::Write`], and stamped with when it was made.
     WriteNew,
@@ -588,7 +595,7 @@ async fn plan_edge_write(
     let in_place = cloud_edges
         .iter()
         .any(|e| e.in_node == parent_id && e.order.is_some_and(|o| (o - order).abs() < 1e-9));
-    let has_same_parent_edge = cloud_edges.iter().any(|e| e.in_node == parent_id);
+    let same_parent_edge = cloud_edges.iter().find(|e| e.in_node == parent_id).cloned();
     let stale: Vec<_> = cloud_edges
         .into_iter()
         .filter(|e| e.in_node != parent_id)
@@ -596,10 +603,10 @@ async fn plan_edge_write(
     if stale.is_empty() {
         return if in_place {
             EdgeWritePlan::InPlace
-        } else if has_same_parent_edge {
+        } else if let Some(edge) = same_parent_edge {
             // The cloud's edge for this parent only differs in its order: a reorder, which
             // must not be stamped as a move.
-            EdgeWritePlan::Write
+            EdgeWritePlan::Reorder(edge.moved_at)
         } else {
             EdgeWritePlan::WriteNew
         };
@@ -1080,6 +1087,20 @@ mod tests {
         )
         .await;
         assert!(!reorder.contains("moved_at"), "{reorder}");
+
+        // An edge that already says when its move was made keeps that time through the
+        // reorder: writing the order again must not erase it, or another device's later
+        // move would be compared against the arrival time instead.
+        let kept = edge_written_against(
+            r#"[{"in_node":"PARENT","created_at":"2026-01-01T00:00:00Z","sync_seq":3,"properties":{"order":99,"moved_at":"2025-12-31T00:00:00+00:00"}}]"#
+                .to_string(),
+            true,
+        )
+        .await;
+        assert!(
+            kept.contains("\"moved_at\":\"2025-12-31T00:00:00+00:00\""),
+            "{kept}"
+        );
     }
 
     /// The edge pass retires a stale parent edge left by a move made here: the device

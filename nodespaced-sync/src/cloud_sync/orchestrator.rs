@@ -2126,11 +2126,22 @@ impl PushSweepContext {
         // rather than membership keeps a genuine NEW local edit sweeping: the sweep
         // is the only backstop for pushes the live event path drops.
         let settled: HashMap<String, u64> = self.settled_at_local_version.lock().await.clone();
+        // A note with a parent-edge change still owed to the cloud is offered again
+        // whatever its version did: the version says nothing about an edge.
+        let owed_edge: HashSet<String> = {
+            let st = self.sync_state.lock().await;
+            unsynced
+                .iter()
+                .filter(|id| st.has_pending_move(id))
+                .cloned()
+                .collect()
+        };
         let before_settled = unsynced.len();
         unsynced.retain(|id| {
-            settled
-                .get(id)
-                .is_none_or(|settled_at| local_versions.get(id).is_some_and(|v| v > settled_at))
+            owed_edge.contains(id)
+                || settled
+                    .get(id)
+                    .is_none_or(|settled_at| local_versions.get(id).is_some_and(|v| v > settled_at))
         });
         let skipped_settled = before_settled - unsynced.len();
         if unsynced.is_empty() {
@@ -2147,6 +2158,8 @@ impl PushSweepContext {
             count = unsynced.len(),
             skipped_poisoned, skipped_settled, "unsynced push sweep: pushing cloud-missing nodes"
         );
+        // Everything this pass takes up (a note may be flagged owed while it runs).
+        let offered: Vec<String> = unsynced.clone();
 
         // Push nodes first so the edges below find their endpoints present.
         //
@@ -2601,6 +2614,21 @@ impl PushSweepContext {
             let settled = self.cloud_parent_is(jwt, &pending_rootless, None).await;
             self.sync_state.lock().await.clear_pending_moves(&settled);
         }
+        // #668 (not done here): a note moved between the top level and a parent also
+        // changes its `member_of` edge in the cloud (nesting drops it, promoting files the
+        // note into its landing collection). That reconcile belongs at this point, for
+        // the notes in `owed_edge` whose parent edge has just been settled above.
+        //
+        // A parent-edge change the cloud does not show yet (a fault inside the move
+        // repair does not surface as an error of its own): try again on the retry
+        // timer. The timer is bounded, so an edge the cloud keeps refusing costs a
+        // limited number of attempts, not a loop.
+        {
+            let st = self.sync_state.lock().await;
+            if offered.iter().any(|id| st.has_pending_move(id)) {
+                retry = true;
+            }
+        }
 
         info!(
             pushed,
@@ -2712,7 +2740,10 @@ impl PushSweepContext {
             .await
             .get_node_state(&node.id)
             .map_or(0, |s| s.synced_cloud_version);
-        if synced == 0 || (cloud.version.max(0) as u64) <= synced {
+        // No evidence of another device's write, and no parent-edge change of our own
+        // left unsent: only the text was compared and it is equal.
+        let owed_edge = self.sync_state.lock().await.has_pending_move(&node.id);
+        if !owed_edge && (synced == 0 || (cloud.version.max(0) as u64) <= synced) {
             return true;
         }
         let local_parent = self.local_parent(&node.id).await;
@@ -3088,7 +3119,7 @@ impl PushSweepContext {
             });
             (moved, known, local_only)
         };
-        settle_structure(
+        let converged = settle_structure(
             &self.writer,
             || jwt.to_string(),
             self.conflicts.as_ref(),
@@ -3103,7 +3134,18 @@ impl PushSweepContext {
             },
             cloud,
         )
-        .await
+        .await;
+        if !converged {
+            // The move did not finish (a fault, or a stale edge may remain). The caller
+            // only learns "not done", so the note is owed: it stays in the sweep, and
+            // the retry timer runs until the cloud shows its parent.
+            let mut st = self.sync_state.lock().await;
+            st.mark_pending_move(&node.id);
+            if let Err(e) = st.flush_owed_edge() {
+                warn!(node = %node.id, error = %e, "unsynced push sweep: could not persist the owed parent edge change");
+            }
+        }
+        converged
     }
 
     /// This device edited no text since it last synced and the cloud holds newer text:
@@ -7529,7 +7571,27 @@ mod tests {
     /// flag is still set.
     async fn sweep_over_a_landed_move(
         cloud_follows: bool,
-    ) -> (Vec<SeenRequest>, bool, [String; 3], bool) {
+    ) -> (Vec<SeenRequest>, bool, [String; 3], bool, bool) {
+        sweep_over_an_owed_move(cloud_follows, OwedEdge::Landed, false).await
+    }
+
+    /// How the note came to be flagged `pending_move`.
+    #[derive(Clone, Copy)]
+    enum OwedEdge {
+        /// A pull landed the cloud's text over the unpushed move.
+        Landed,
+        /// The live push of the move's parent edge failed (the node row was acknowledged).
+        LivePushFailed,
+    }
+
+    /// [`sweep_over_a_landed_move`] for either way of being flagged. With `settled` the
+    /// note was already settled by an earlier sweep of this connection at its current
+    /// version (the state a first, failed attempt leaves).
+    async fn sweep_over_an_owed_move(
+        cloud_follows: bool,
+        how: OwedEdge,
+        settled: bool,
+    ) -> (Vec<SeenRequest>, bool, [String; 3], bool, bool) {
         use nodespace_core::InsertPosition;
 
         let dir = tempfile::tempdir().unwrap();
@@ -7565,12 +7627,22 @@ mod tests {
                 &old_parent,
                 &moved,
             );
-            st.mark_synced_landed(&moved, local_version, local_version + 2);
+            match how {
+                OwedEdge::Landed => st.mark_synced_landed(&moved, local_version, local_version + 2),
+                OwedEdge::LivePushFailed => st.mark_pending_move(&moved),
+            }
             assert!(st.has_pending_move(&moved));
             st.save().unwrap();
         }
+        if settled {
+            ctx.settled_at_local_version
+                .lock()
+                .await
+                .insert(moved.clone(), local_version);
+        }
 
-        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
             .await
             .unwrap();
 
@@ -7588,7 +7660,7 @@ mod tests {
             )
         };
         drop(dir);
-        (requests, flagged, ids, old_edge_held)
+        (requests, flagged, ids, old_edge_held, retry)
     }
 
     /// A pull landed the cloud's text over a note this device had moved (the cloud was
@@ -7600,7 +7672,7 @@ mod tests {
     async fn push_sweep_pushes_a_move_a_pull_landed_over() {
         use nodespace_sync::push::supabase::edge_id;
 
-        let (requests, flagged, [old_parent, new_parent, moved], old_edge_held) =
+        let (requests, flagged, [old_parent, new_parent, moved], old_edge_held, _) =
             sweep_over_a_landed_move(true).await;
 
         let new_edge = edge_id(&new_parent, &moved, "has_child");
@@ -7628,12 +7700,128 @@ mod tests {
         );
     }
 
+    /// The live push of a move's parent edge failed while the node row was acknowledged
+    /// (the cloud refuses only relationship writes): nothing about the note's version
+    /// says it is unsent. The owed-edge record makes the sweep visit it, send the new
+    /// parent edge and retire the old one, and the record goes once the cloud shows the
+    /// parent.
+    #[tokio::test]
+    async fn push_sweep_sends_a_move_whose_live_edge_push_failed() {
+        use nodespace_sync::push::supabase::edge_id;
+
+        let (requests, flagged, [old_parent, new_parent, moved], _held, _) =
+            sweep_over_an_owed_move(true, OwedEdge::LivePushFailed, false).await;
+
+        let new_edge = edge_id(&new_parent, &moved, "has_child");
+        assert!(
+            requests.iter().any(|(m, p, b)| m == "POST"
+                && p.starts_with("/rest/v1/relationships")
+                && b.contains(&new_edge)),
+            "the move is sent: {requests:?}"
+        );
+        let stale_edge = edge_id(&old_parent, &moved, "has_child");
+        assert!(
+            requests
+                .iter()
+                .any(|(m, p, _)| m == "DELETE" && p.contains(&format!("id=eq.{stale_edge}"))),
+            "the old parent edge is retired: {requests:?}"
+        );
+        assert!(!flagged, "the record goes once the cloud shows the parent");
+    }
+
+    /// A note taken out of its parent (made a root) whose live edge delete failed: no
+    /// parent is left to sweep the children of, so only the owed record makes the sweep
+    /// look at the note and retire the cloud's parent edge.
+    #[tokio::test]
+    async fn push_sweep_retires_the_cloud_parent_of_a_note_made_a_root_while_offline() {
+        use nodespace_core::InsertPosition;
+        use nodespace_sync::push::supabase::edge_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, ids, state_path) = merge_sweep_fixture(dir.path()).await;
+        let [old_parent, _new_parent, moved] = ids.clone();
+        let before = merge_sweep_cloud("base text", &old_parent, "2020-01-01T00:00:00Z");
+        let rootless = r#"[{"content":"base text","properties":{"text":{}},"node_type":"text","lifecycle_status":"active","version":5,"modified_at":"2026-12-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#;
+        let after: Arc<CloudScript> = Arc::new(move |method, path| match method {
+            "DELETE" => (200, r#"[{"id":"deleted"}]"#.to_string()),
+            "GET" if path.starts_with("/rest/v1/relationships") => (200, "[]".to_string()),
+            "GET" => (200, rootless.to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        });
+        let (base, seen) = spawn_scripted_cloud(cloud_that_follows_a_move(before, after)).await;
+        let (ctx, sync_state) = scripted_sweep_ctx(&base, ns.clone(), state_path);
+        let version = ns.get_node(&moved).await.unwrap().unwrap().version;
+        ns.move_node(&moved, version, None, InsertPosition::End)
+            .await
+            .unwrap();
+        let local_version = ns.get_node(&moved).await.unwrap().unwrap().version as u64;
+        {
+            let mut st = sync_state.lock().await;
+            for id in &ids {
+                st.mark_synced(id, local_version + 5);
+                st.confirm_local(id, local_version);
+            }
+            st.mark_converged(&moved, local_version);
+            st.record_edge_endpoints(
+                &edge_id(&old_parent, &moved, "has_child"),
+                &old_parent,
+                &moved,
+            );
+            st.mark_pending_move(&moved);
+            st.save().unwrap();
+        }
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let stale_edge = edge_id(&old_parent, &moved, "has_child");
+        assert!(
+            requests
+                .iter()
+                .any(|(m, p, _)| m == "DELETE" && p.contains(&format!("id=eq.{stale_edge}"))),
+            "the cloud's parent edge is retired: {requests:?}"
+        );
+        assert!(!sync_state.lock().await.has_pending_move(&moved));
+        assert!(!retry);
+    }
+
+    /// An earlier sweep of the same connection already settled the note at its current
+    /// version (its edge push failed again): the owed edge still brings it back.
+    #[tokio::test]
+    async fn push_sweep_offers_an_owed_edge_again_although_the_note_was_settled() {
+        let (requests, flagged, _ids, _held, _) =
+            sweep_over_an_owed_move(true, OwedEdge::LivePushFailed, true).await;
+
+        assert!(
+            requests
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p.starts_with("/rest/v1/relationships")),
+            "the edge is sent: {requests:?}"
+        );
+        assert!(!flagged);
+    }
+
+    /// While the cloud does not show the parent yet the record stays, and the sweep asks
+    /// for another attempt on the retry timer (a fault inside the move repair is not an
+    /// error of its own).
+    #[tokio::test]
+    async fn push_sweep_asks_for_another_attempt_while_an_edge_is_owed() {
+        let (_requests, flagged, _ids, _held, retry) =
+            sweep_over_an_owed_move(false, OwedEdge::LivePushFailed, false).await;
+
+        assert!(flagged);
+        assert!(retry, "the retry timer is asked for");
+    }
+
     /// The edge pass answers "done" for an edge it declined or could not finish too, so
     /// the flag is only cleared when the cloud itself shows the parent: here it still
     /// shows the old one.
     #[tokio::test]
     async fn push_sweep_keeps_the_pending_flag_until_the_cloud_shows_the_parent() {
-        let (_requests, flagged, _ids, _held) = sweep_over_a_landed_move(false).await;
+        let (_requests, flagged, _ids, _held, _) = sweep_over_a_landed_move(false).await;
 
         assert!(flagged);
     }
@@ -7719,7 +7907,8 @@ mod tests {
             .unwrap();
         let local_version = ns.get_node(&moved).await.unwrap().unwrap().version as u64;
 
-        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
             .await
             .unwrap();
 
@@ -7732,6 +7921,48 @@ mod tests {
         assert_eq!(
             st.find_unsynced_nodes(&HashMap::from([(moved.clone(), local_version)])),
             vec![moved.clone()]
+        );
+        assert!(st.has_pending_move(&moved), "the unfinished move is owed");
+        assert!(retry, "and the retry timer is asked for");
+    }
+
+    /// The cloud answers the move's new parent edge with a 5xx. The move repair reports
+    /// only "not done", which used to leave the note settled and the retry timer idle:
+    /// now the note is owed and another attempt is asked for, and the cloud's parent
+    /// edge was not touched.
+    #[tokio::test]
+    async fn push_sweep_owes_a_move_whose_repair_hit_a_fault() {
+        use nodespace_core::InsertPosition;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, ids, state_path) = merge_sweep_fixture(dir.path()).await;
+        let [old_parent, new_parent, moved] = ids.clone();
+        let probe = merge_sweep_cloud("base text", &old_parent, "2020-01-01T00:00:00Z");
+        let script: Arc<CloudScript> = Arc::new(move |method, path| {
+            if method == "POST" && path.starts_with("/rest/v1/relationships") {
+                (503, r#"{"message":"unavailable"}"#.to_string())
+            } else {
+                probe(method, path)
+            }
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) = scripted_sweep_ctx(&base, ns.clone(), state_path);
+        mark_merge_base(&sync_state, &ns, &ids).await;
+        let version = ns.get_node(&moved).await.unwrap().unwrap().version;
+        ns.move_node(&moved, version, Some(&new_parent), InsertPosition::End)
+            .await
+            .unwrap();
+
+        let retry = ctx
+            .push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(sync_state.lock().await.has_pending_move(&moved));
+        assert!(retry, "a retry is asked for");
+        assert!(
+            !seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"),
+            "the cloud's parent edge is left alone"
         );
     }
 
