@@ -319,7 +319,7 @@ fn markable_nodes(page: &[RemoteApply], outcome: &PageApplyOutcome) -> Vec<(Stri
 /// (it sits in the pending-delete outbox) and that is still gone locally? Applying the
 /// cloud's live copy would bring it back; the delete push wins instead. A note that
 /// exists locally again (re-created under the same id) is not skipped.
-async fn local_delete_owed(
+pub(super) async fn local_delete_owed(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
     change: &RemoteApply,

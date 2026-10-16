@@ -1008,6 +1008,16 @@ impl ApplySupabase for DaemonApply {
             // when this block ends, after the mark.
             let gate = sync_state.lock().await.apply_gate();
             let _apply_step = gate.lock().await;
+            // A note deleted here whose delete has not reached the cloud yet stays
+            // deleted: the delete push wins over the cloud's live copy. The row is
+            // settled without effect; the delete's own tombstone follows it.
+            if super::reconnect::local_delete_owed(&ns, &sync_state, &change).await {
+                debug!(id = %change.id(), "pull: row skipped, its delete is still owed to the cloud");
+                if let Some(s) = seq {
+                    sync_state.lock().await.advance_live_cursor(s);
+                }
+                return Ok(None);
+            }
             // Write-ahead: the row is about to come from the cloud. Durable BEFORE the
             // write, so a crash between the write and the sync mark below still leaves
             // evidence that the cloud holds this text (the removal journal reads it).
@@ -3454,6 +3464,48 @@ mod tests {
                 .unwrap(),
             ),
         }
+    }
+
+    /// A live upsert for a note deleted here whose delete is still owed to the cloud
+    /// does not recreate it; once the outbox no longer holds it (or the note exists
+    /// again) the same row applies.
+    #[tokio::test]
+    async fn a_live_upsert_does_not_recreate_a_note_whose_delete_is_still_owed() {
+        const ID: &str = "00000000-0000-4000-8000-000000b00091";
+        let (apply, _dir) = daemon_apply(0).await;
+        apply.sync_state.lock().await.mark_pending_delete(ID);
+        apply.apply(live_upsert(ID, 2, 10)).await.unwrap();
+        assert!(
+            apply.ns.get_node(ID).await.unwrap().is_none(),
+            "the owed delete wins"
+        );
+        apply.sync_state.lock().await.clear_pending_delete(ID);
+        apply.apply(live_upsert(ID, 2, 11)).await.unwrap();
+        assert!(
+            apply.ns.get_node(ID).await.unwrap().is_some(),
+            "nothing owed: the row applies"
+        );
+        // Re-created locally while a delete is still owed: the live row is not skipped.
+        const ID2: &str = "00000000-0000-4000-8000-000000b00092";
+        apply.sync_state.lock().await.mark_pending_delete(ID2);
+        apply
+            .ns
+            .create_node(Node::new_with_id(
+                ID2.into(),
+                "text".into(),
+                "again".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            !super::super::reconnect::local_delete_owed(
+                &apply.ns,
+                &apply.sync_state,
+                &live_upsert(ID2, 5, 12)
+            )
+            .await
+        );
     }
 
     /// REGRESSION: the exact data-loss path. The transport self-heals a drop /
