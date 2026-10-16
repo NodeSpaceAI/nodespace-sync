@@ -1019,7 +1019,7 @@ await step("11h", "the same, with M restarted while the cloud recovers: the owed
 // #791: M deletes a synced note while the cloud refuses M's node writes, so the delete is owed to the cloud. O then moves the
 // note under another parent: the link reaches M ahead of a note M no longer holds and is buffered. When M signs in again its
 // replay fetches the note by id; the cloud still holds it live, but M's delete wins, so the note stays deleted on M.
-const deleteOwedBeatsFetch = async () => {
+const deleteOwedBeatsFetch = async (live = false) => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const mk = async (c: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content: c, ...(parentId ? { parentId } : {}) })).nodeId as string;
   const pA = await mk("791 parent A"), pB = await mk("791 parent B");
@@ -1032,6 +1032,13 @@ const deleteOwedBeatsFetch = async () => {
     await dM.client.call("node", "DeleteNode", { nodeId: note });
     await sleep(6000);
     if ((await cloudNode(note))?.is_deleted) throw new Error("M's delete reached the cloud: the fault was not applied");
+    if (live) {
+      // M stays online: O's move reaches it over Realtime, which must not bring the note back either.
+      await moveTo(dO, note, pB);
+      await until("the move in the cloud", async () => (await cloudParent(note)) === "791 parent B", 60000, 500);
+      await sleep(8000);
+      if ((await content(dM, note)) !== undefined) throw new Error("the live update brought the note back on M although M's delete was still owed");
+    } else {
     // M is cut off while O moves the note, so the move reaches M only through the replay at its next sign-in.
     await partition("m", true); await sleep(1500);
     try {
@@ -1044,13 +1051,15 @@ const deleteOwedBeatsFetch = async () => {
     await dM.state("CONNECTED", "SYNCING");
     await sleep(20000); // the replay and its fetch by id have run
     if ((await content(dM, note)) !== undefined) throw new Error("the replay brought the note back on M although M's delete was still owed");
+    }
   } finally { await refuseNodes(false); }
   await until("M's delete in the cloud", async () => (await cloudNode(note))?.is_deleted === true, 240000, 1500);
   await sleep(5000);
   if ((await content(dM, note)) !== undefined) throw new Error("the note came back on M after its delete landed");
   return "the note M deleted while the cloud refused its writes stayed deleted on M through the replay's fetch by id, and the delete reached the cloud afterwards";
 };
-await step("11j", "M deletes a note while the cloud refuses M's node writes and O moves it (a link to it is buffered on M): the replay's fetch by id does not bring it back; the delete reaches the cloud afterwards (#791)", "sync", deleteOwedBeatsFetch);
+await step("11j", "M deletes a note while the cloud refuses M's node writes and O moves it (a link to it is buffered on M): the replay's fetch by id does not bring it back; the delete reaches the cloud afterwards (#791)", "sync", () => deleteOwedBeatsFetch());
+await step("11k", "the same with M online: O's move reaches M over Realtime while M's delete is still owed; the note stays deleted on M and the delete reaches the cloud afterwards (#791)", "sync", () => deleteOwedBeatsFetch(true));
 
 // A database restored from a backup under the sync state that tracks it has lost memberships nobody removed. The state
 // recorded those memberships as synced, so without a tie to the database they read as removals made here and the daemon
