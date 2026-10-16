@@ -19,6 +19,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use nodespace_sync::pull::supabase::{ApplySupabase, RemoteApply};
+use tokio::time::Instant;
+
+use super::catch_up_backoff::CatchUpBackoff;
 
 /// How often the number of live changes is looked at.
 pub(super) const BURST_CHECK_EVERY: Duration = Duration::from_secs(15);
@@ -109,6 +112,25 @@ impl BurstWatch {
         false
     }
 
+    /// A look as [`Self::look`], except that while a failed cycle's backoff is still
+    /// running the catch-up stays owed instead of running: it is due at the first look
+    /// after the wait.
+    pub(super) fn look_unless_backing_off(
+        &mut self,
+        applied: u64,
+        backoff: &CatchUpBackoff,
+        now: Instant,
+    ) -> bool {
+        if !self.look(applied) {
+            return false;
+        }
+        if backoff.holds(now) {
+            self.retry();
+            return false;
+        }
+        true
+    }
+
     /// The catch-up did not complete: it is owed again at the next look.
     pub(super) fn retry(&mut self) {
         self.owed = true;
@@ -179,5 +201,60 @@ mod tests {
         watch.retry();
         assert!(watch.look(0), "retried at the next look");
         assert!(!watch.look(0), "and only once");
+    }
+
+    fn backoff() -> CatchUpBackoff {
+        // The top of the jitter range: the waits are the ceilings 15 s, 30 s, 60 s...
+        CatchUpBackoff::new(
+            BURST_CHECK_EVERY,
+            Duration::from_secs(300),
+            Box::new(|| 1.0),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_catch_up_waits_out_its_backoff_and_is_then_run() {
+        let mut watch = BurstWatch::default();
+        let mut b = backoff();
+        let t0 = Instant::now();
+        assert!(!watch.look_unless_backing_off(150, &b, t0));
+        assert!(watch.look_unless_backing_off(0, &b, t0));
+        // It failed twice: the wait is now 30 s.
+        b.failed(t0, None);
+        let wait = b.failed(t0, None);
+        assert_eq!(wait, Duration::from_secs(30));
+        watch.retry();
+        let look = BURST_CHECK_EVERY;
+        assert!(!watch.look_unless_backing_off(0, &b, t0 + look), "15 s in");
+        assert!(
+            watch.look_unless_backing_off(0, &b, t0 + look * 2),
+            "30 s in"
+        );
+        assert!(!watch.look_unless_backing_off(0, &b, t0 + look * 3), "once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_is_followed_up_at_every_look_whatever_failed_before() {
+        // A completed cycle ends the backoff: the follow-up of a catch-up that found
+        // new rows runs at the very next look, as before the backoff existed.
+        let mut watch = BurstWatch::default();
+        let mut b = backoff();
+        let t0 = Instant::now();
+        b.failed(t0, None);
+        b.failed(t0, None);
+        assert!(b.succeeded());
+        watch.retry();
+        for n in 1..=5u32 {
+            let now = t0 + BURST_CHECK_EVERY * n;
+            assert!(watch.look_unless_backing_off(0, &b, now), "look {n}");
+            watch.retry(); // the cycle found something new
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_look_with_nothing_owed_never_runs_a_catch_up() {
+        let mut watch = BurstWatch::default();
+        let b = backoff();
+        assert!(!watch.look_unless_backing_off(3, &b, Instant::now()));
     }
 }

@@ -6,6 +6,7 @@
 //   /__e2e/delay     control: POST {dev,ms} holds that device's REST writes for ms (a stale push); ms=0 clears
 //   /__e2e/failrpc  control: POST {dev,name,on} makes REST calls of rpc/<name> from that device fail (503) while the rest of REST works
 //   /__e2e/failwrites control: POST {dev,table,on,methods?} makes writes (POST/PATCH/DELETE, or only the listed methods) to /rest/v1/<table> from that device fail (503) while reads and every other table work
+//   /__e2e/failreads control: POST {dev,table,on,status?,retryAfter?} makes GETs of /rest/v1/<table> from that device fail (503, or status) with a Retry-After of retryAfter seconds when given; GET /__e2e/readsrefused?dev=&table= returns the number refused so far
 //   /__e2e/ttl       control: POST {seconds} sets the lifetime of the access tokens issued from now on (default 3600)
 //   /__e2e/failrefresh control: POST {responses:[{status,retryAfter?}...]} makes the next refresh-token grants fail in that order (e.g. 503, 503, 429 with Retry-After), then refreshes work again; GET /__e2e/refreshes returns {ok, failed, pending}
 //   /__e2e/logouts  control: GET the query strings of the /auth/v1/logout calls so far (the daemon must send scope=local)
@@ -27,6 +28,8 @@ const partitioned = new Set<string>();
 const dropRt = new Set<string>(); // `${dev}:${table}`: realtime rows of that table are not delivered to that device
 const failedRpc = new Set<string>(); // `${dev}:${rpc name}`
 const failedWrites = new Map<string, Set<string> | null>(); // `${dev}:${table}` -> the methods refused (null: every write)
+const failedReads = new Map<string, { status: number; retryAfter?: number }>(); // `${dev}:${table}`
+const readsRefused = new Map<string, number>();
 const delays = new Map<string, number>(); // dev -> ms to hold REST writes (POST/PATCH/DELETE), to make a push arrive stale
 // A device is identified by the `dev` claim in the anon key it was started with (run per daemon by lib.ts), so two
 // devices of the SAME person can be cut off / delayed independently.
@@ -110,6 +113,11 @@ Bun.serve({
       const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? failedWrites.set(k, Array.isArray(b.methods) ? new Set(b.methods.map((m: string) => m.toUpperCase())) : null) : failedWrites.delete(k);
       log("failwrites", k, b.on, b.methods ?? "all writes"); return json({ ok: true });
     }
+    if (p === "/__e2e/failreads" && req.method === "POST") {
+      const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? failedReads.set(k, { status: b.status ?? 503, retryAfter: b.retryAfter }) : failedReads.delete(k);
+      log("failreads", k, b.on, b.status ?? 503, b.retryAfter ?? "no retry-after"); return json({ ok: true });
+    }
+    if (p === "/__e2e/readsrefused") return json({ count: readsRefused.get(`${url.searchParams.get("dev")}:${url.searchParams.get("table")}`) ?? 0 });
     if (p === "/__e2e/failrefresh" && req.method === "POST") {
       const b: any = await req.json(); refreshFailures.splice(0, refreshFailures.length, ...(b.responses ?? []));
       log("failrefresh", JSON.stringify(refreshFailures)); return json({ ok: true });
@@ -162,6 +170,13 @@ Bun.serve({
     if (p === "/auth/v1/logout") { logouts.push(url.search); return new Response(null, { status: 204 }); }
     if (p.startsWith("/rest/v1/") && partitioned.has(devOf(req))) return json({ message: "e2e partition" }, 503);
     if (p.startsWith("/rest/v1/rpc/") && failedRpc.has(`${devOf(req)}:${p.slice("/rest/v1/rpc/".length)}`)) return json({ message: "e2e rpc failure" }, 503);
+    if (req.method === "GET" && p.startsWith("/rest/v1/")) {
+      const k = `${devOf(req)}:${p.slice("/rest/v1/".length)}`, failing = failedReads.get(k);
+      if (failing) {
+        readsRefused.set(k, (readsRefused.get(k) ?? 0) + 1);
+        return new Response(JSON.stringify({ message: "e2e read failure" }), { status: failing.status, headers: { "content-type": "application/json", ...(failing.retryAfter ? { "retry-after": String(failing.retryAfter) } : {}) } });
+      }
+    }
     if (req.method !== "GET" && p.startsWith("/rest/v1/")) {
       const refused = failedWrites.get(`${devOf(req)}:${p.slice("/rest/v1/".length)}`);
       if (refused !== undefined && (refused === null || refused.has(req.method))) return json({ message: "e2e write failure" }, 503);

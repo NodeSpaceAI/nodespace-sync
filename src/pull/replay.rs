@@ -17,6 +17,61 @@ use anyhow::{bail, Context, Result};
 
 use crate::pull::supabase::{RemoteApply, SupabaseNode};
 
+/// A replay request the cloud answered with a non-success status. Displays exactly as
+/// the plain error did; carries the status and the `Retry-After` the cloud sent so a
+/// caller can wait as long as it asked (see [`cloud_retry_after`]).
+#[derive(Debug)]
+pub struct ReplayHttpError {
+    pub status: u16,
+    pub retry_after: Option<std::time::Duration>,
+    message: String,
+}
+
+impl std::fmt::Display for ReplayHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReplayHttpError {}
+
+/// Longest `Retry-After` taken seriously: a larger one is a misconfigured or hostile
+/// intermediary.
+const MAX_RETRY_AFTER_SECS: u64 = 300;
+
+/// A `Retry-After` header as a wait: delta-seconds only (what the cloud sends), clamped
+/// to `[1 s, 5 min]`; an HTTP-date or garbage is ignored.
+pub fn parse_retry_after(raw: &str) -> Option<std::time::Duration> {
+    let secs: u64 = raw.trim().parse().ok()?;
+    Some(std::time::Duration::from_secs(
+        secs.clamp(1, MAX_RETRY_AFTER_SECS),
+    ))
+}
+
+fn http_error(
+    what: &str,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> anyhow::Error {
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after);
+    anyhow::Error::new(ReplayHttpError {
+        status,
+        retry_after,
+        message: format!("{what}: HTTP {status}: {body}"),
+    })
+}
+
+/// The `Retry-After` a failed replay carries, if the cloud sent one.
+pub fn cloud_retry_after(err: &anyhow::Error) -> Option<std::time::Duration> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<ReplayHttpError>())
+        .and_then(|e| e.retry_after)
+}
+
 /// Explicit column projection for the node replay — only the columns
 /// [`SupabaseNode`] actually deserializes. Replaces a blanket `select=*`, which
 /// also streamed `deleted_at` (unused by the apply path) on every row of every
@@ -111,9 +166,15 @@ async fn max_visible_sync_seq(
         .await
         .context("replay probe max sync_seq")?;
     let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
     let body = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
-        bail!("PostgREST replay probe failed: HTTP {status}: {body}");
+        return Err(http_error(
+            "PostgREST replay probe failed",
+            status,
+            &headers,
+            &body,
+        ));
     }
     let rows: Vec<SeqRow> = serde_json::from_str(&body).context("decode replay probe")?;
     Ok(rows
@@ -186,9 +247,15 @@ pub async fn replay_nodes_since(
             .await
             .context("replay GET nodes")?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         let body = resp.text().await.unwrap_or_default();
         if !(200..300).contains(&status) {
-            bail!("PostgREST replay failed: HTTP {status}: {body}");
+            return Err(http_error(
+                "PostgREST replay failed",
+                status,
+                &headers,
+                &body,
+            ));
         }
         let nodes: Vec<SupabaseNode> =
             serde_json::from_str(&body).context("decode replay nodes batch")?;
@@ -254,9 +321,15 @@ pub async fn replay_nodes_by_ids(
             .await
             .context("replay GET nodes by id")?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         let body = resp.text().await.unwrap_or_default();
         if !(200..300).contains(&status) {
-            bail!("PostgREST scoped node replay failed: HTTP {status}: {body}");
+            return Err(http_error(
+                "PostgREST scoped node replay failed",
+                status,
+                &headers,
+                &body,
+            ));
         }
         let nodes: Vec<SupabaseNode> =
             serde_json::from_str(&body).context("decode scoped replay nodes batch")?;
@@ -324,9 +397,15 @@ pub async fn replay_relationships_since(
             .await
             .context("replay GET relationships")?;
         let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
         let body = resp.text().await.unwrap_or_default();
         if !(200..300).contains(&status) {
-            bail!("PostgREST relationship replay failed: HTTP {status}: {body}");
+            return Err(http_error(
+                "PostgREST relationship replay failed",
+                status,
+                &headers,
+                &body,
+            ));
         }
         let rels: Vec<crate::pull::supabase::SupabaseRelationship> =
             serde_json::from_str(&body).context("decode replay relationships batch")?;
@@ -496,6 +575,73 @@ mod tests {
         assert_eq!(rel.sync_seq, 368);
         assert_eq!(rel.in_node, "2026-06-08");
         assert_eq!(rel.out_node, "11d24570-747d-4585-8b5e-40b4e298b977");
+    }
+
+    #[test]
+    fn retry_after_is_delta_seconds_clamped() {
+        use std::time::Duration;
+        assert_eq!(parse_retry_after("30"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_retry_after(" 7 "), Some(Duration::from_secs(7)));
+        assert_eq!(parse_retry_after("0"), Some(Duration::from_secs(1)));
+        assert_eq!(parse_retry_after("999999"), Some(Duration::from_secs(300)));
+        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_retry_after("soon"), None);
+    }
+
+    /// A one-shot HTTP server answering every request with `response`.
+    async fn serve_always(response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_throttled_replay_carries_the_clouds_retry_after() {
+        let url = serve_always(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let err = replay_nodes_since(&http, &url, "anon", "tenant", "jwt", Some(0))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            cloud_retry_after(&err),
+            Some(std::time::Duration::from_secs(42))
+        );
+        assert!(
+            err.to_string()
+                .starts_with("PostgREST replay probe failed: HTTP 429: slow"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outage_without_retry_after_carries_none() {
+        let url = serve_always(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let err = replay_relationships_since(&http, &url, "anon", "tenant", "jwt", Some(0))
+            .await
+            .unwrap_err();
+        assert_eq!(cloud_retry_after(&err), None);
+        assert!(err.to_string().contains("HTTP 503"), "{err}");
     }
 
     /// Live replay against a seeded tenant. Insert a node, then replay from cursor

@@ -25,6 +25,7 @@
 mod apply;
 mod bind;
 mod bulk_catch_up;
+mod catch_up_backoff;
 mod chat_sync;
 mod conflicts;
 #[cfg(test)]

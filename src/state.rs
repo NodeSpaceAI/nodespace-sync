@@ -266,6 +266,13 @@ pub enum WorkspaceTerminal {
     Removed,
 }
 
+/// A catch-up request the cloud failed to answer (a throttle, an outage, a timeout, an unreadable answer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudRefusal {
+    /// The wait it asked for in a `Retry-After`.
+    pub retry_after: Option<std::time::Duration>,
+}
+
 /// Manages sync state persistence: cursor/epoch metadata to an atomic-write JSON
 /// file, and per-node sync state to an embedded SQLite table beside it.
 ///
@@ -336,6 +343,9 @@ pub struct SyncStateManager {
     /// same reason the gap freeze is: it exists to stop the *persisted* cursor from
     /// over-claiming, so a reload always resumes at or below the floor.
     failed_live_apply_floor: Option<u64>,
+    /// A catch-up request the cloud refused or that failed, and the wait it asked for
+    /// (`Retry-After`) if any, until a catch-up task reads it. In-memory only.
+    cloud_refusal: Option<CloudRefusal>,
     /// Generation of the failed-apply floor, bumped on EVERY recorded failure — not
     /// only one that lowers the floor. A catch-up that started before a failure was
     /// recorded may have taken its replay snapshot before that row was even
@@ -427,6 +437,7 @@ impl SyncStateManager {
             pull_gap_generation: 0,
             subscription_covering: false,
             failed_live_apply_floor: None,
+            cloud_refusal: None,
             failed_live_apply_generation: 0,
             chat_setting: {
                 // Unread until the cloud row is read (fail-closed): the cached value in
@@ -845,6 +856,25 @@ impl SyncStateManager {
         let before = self.state.last_sync_cursor;
         self.set_sync_cursor(capped);
         self.state.last_sync_cursor != before
+    }
+
+    /// Remember that a catch-up request failed, with the wait the cloud asked for if it
+    /// sent one (the longest if several arrive before it is read).
+    pub fn note_cloud_refusal(&mut self, retry_after: Option<std::time::Duration>) {
+        let longest = self
+            .cloud_refusal
+            .and_then(|r| r.retry_after)
+            .max(retry_after);
+        self.cloud_refusal = Some(CloudRefusal {
+            retry_after: longest,
+        });
+    }
+
+    /// The request failure noted since the last call, if any. A catch-up cycle clears it
+    /// when it starts and its task reads it, inside the cycle's lock, when it ends: one
+    /// cycle's failure is never attributed to another.
+    pub fn take_cloud_refusal(&mut self) -> Option<CloudRefusal> {
+        self.cloud_refusal.take()
     }
 
     /// Return the last recorded `relationships` sweep cursor, if any (T10).
@@ -2749,6 +2779,35 @@ mod tests {
         // The catch-up started after the second gap does release it.
         assert!(mgr.close_pull_gap(second));
         assert!(mgr.advance_live_cursor(500));
+    }
+
+    #[test]
+    fn a_refused_request_is_noted_with_the_longest_wait_and_read_once() {
+        use std::time::Duration;
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        assert_eq!(mgr.take_cloud_refusal(), None);
+        mgr.note_cloud_refusal(Some(Duration::from_secs(40)));
+        mgr.note_cloud_refusal(Some(Duration::from_secs(90)));
+        mgr.note_cloud_refusal(Some(Duration::from_secs(10)));
+        mgr.note_cloud_refusal(None);
+        assert_eq!(
+            mgr.take_cloud_refusal(),
+            Some(CloudRefusal {
+                retry_after: Some(Duration::from_secs(90))
+            })
+        );
+        assert_eq!(
+            mgr.take_cloud_refusal(),
+            None,
+            "one cycle's request does not outlive it"
+        );
+        mgr.note_cloud_refusal(None);
+        assert_eq!(
+            mgr.take_cloud_refusal(),
+            Some(CloudRefusal { retry_after: None }),
+            "a refusal without a Retry-After is still a refusal"
+        );
     }
 
     /// REGRESSION (failed live apply): a live apply that fails leaves the cursor

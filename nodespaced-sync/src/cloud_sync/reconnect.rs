@@ -156,6 +156,15 @@ async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: 
     }
 }
 
+/// Keep the wait a failed request's cloud asked for, for the task that decides when the
+/// next cycle runs (see `catch_up_backoff`).
+async fn note_cloud_refusal(sync_state: &Arc<Mutex<SyncStateManager>>, err: &anyhow::Error) {
+    sync_state
+        .lock()
+        .await
+        .note_cloud_refusal(nodespace_sync::pull::replay::cloud_retry_after(err));
+}
+
 /// One complete reconnect catch-up cycle: cursor replay → membership reconcile →
 /// the reconcile-gated cursor release → lifting the live-cursor freezes.
 ///
@@ -184,6 +193,9 @@ pub async fn run_catch_up_cycle(
     progress_tx: &watch::Sender<String>,
     live: &LiveEdges,
 ) -> bool {
+    // A refusal noted by an earlier cycle (one nobody read, such as the startup cycle's)
+    // is not this cycle's.
+    sync_state.lock().await.take_cloud_refusal();
     // The workspace status comes first. A suspended or removed identity reads an EMPTY
     // `my_collection_ids()`, which taken literally is "access to every collection
     // lost" and would drop each synced subtree; suspension deletes nothing. So a
@@ -743,6 +755,7 @@ pub async fn run_reconnect_replay(
                     }
                 }
                 Err(e) => {
+                    note_cloud_refusal(sync_state, &e).await;
                     warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
                 }
             }
@@ -792,6 +805,7 @@ pub async fn run_reconnect_replay(
             })
         }
         Err(e) => {
+            note_cloud_refusal(sync_state, &e).await;
             warn!(error = %e, "reconnect replay failed — continuing with live sync");
             None
         }
@@ -858,6 +872,7 @@ async fn fetch_nodes_for_buffered_edges(
     {
         Ok(applies) => applies,
         Err(e) => {
+            note_cloud_refusal(sync_state, &e).await;
             warn!(error = %e, "reconnect replay: could not fetch the nodes the buffered edges wait for — they stay buffered");
             return;
         }
