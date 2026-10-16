@@ -798,6 +798,29 @@ async function conflict(loser: Daemon, loserDev: string, winner: Daemon, how: "o
 await step("11a", "two people, offline: M edits while cut off, O edits meanwhile, M reconnects => newer edit wins, M's older edit journaled + notice", "sync", () => conflict(dM, "m", dO, "offline"));
 await step("11b", "two people, stale push: O's older write is held, M's newer edit lands first (version OCC) => M wins, O's older edit journaled + notice", "sync", () => conflict(dO, "o", dM, "held"));
 
+// #766: a note deleted on another device is a Saved copy only on the device that edited it since its last sync.
+const savedWith = async (d: Daemon, text: string) => (((await d.client.call("sync", "ListSavedCopies", { limit: 500 }))?.copies ?? []) as any[]).filter((c) => String(c.text ?? "").includes(text));
+await step("11a2", "a note deleted on the other device is dropped without a Saved copy when this device never edited it since the last sync, and kept as a delete_wins Saved copy when this device edited it offline (#766)", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const plain = await shared("plain delete 766");
+  await dO.client.call("node", "DeleteNode", { nodeId: plain });
+  await until("plain delete reaches M", async () => (await content(dM, plain)) === undefined, 120000, 1000);
+  await sleep(5000);
+  const stray = await savedWith(dM, "plain delete 766");
+  if (stray.length) throw new Error(`M never edited the note but its Saved copies list it: ${JSON.stringify(stray).slice(0, 400)}`);
+  const edited = await shared("edit vs delete 766");
+  await partition("m", true); await sleep(1500);
+  await dM.client.call("node", "UpdateNode", { nodeId: edited, content: "M edited offline 766" });
+  await dO.client.call("node", "DeleteNode", { nodeId: edited });
+  await until("delete in cloud", async () => (await cloudNode(edited))?.is_deleted === true, 25000);
+  await partition("m", false);
+  await until("M drops the deleted note", async () => (await content(dM, edited)) === undefined, 120000, 1000);
+  await sleep(3000);
+  const kept = await savedWith(dM, "M edited offline 766");
+  if (kept.length !== 1 || !String(kept[0].cause).toLowerCase().includes("delete")) throw new Error(`expected one delete_wins Saved copy of M's offline edit, got ${JSON.stringify(kept).slice(0, 400)}`);
+  return `the unedited deleted note left no Saved copy on M; M's offline edit of the other deleted note is its one delete_wins Saved copy`;
+});
+
 // Collection removals replicate (#737): a membership is a cloud edge with no tombstone, so the delete itself is the event.
 const memberRows = async (coll: string, note: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and out_node = $2 and relationship_type = 'member_of'`, [coll, note]))[0].n);
 const collectionsOf = async (d: Daemon, note: string) => ((await d.client.call("node", "GetNodeCollections", { nodeId: note })).collectionIds ?? []) as string[];

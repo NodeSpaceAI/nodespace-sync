@@ -717,8 +717,14 @@ tokio::task_local! {
 /// The journaled set (id -> version) on success, which the delete must then honour;
 /// `None` (keep the whole subtree) when a level cannot be read, an append fails, or
 /// the subtree is still changing after [`MAX_JOURNAL_PASSES`] passes.
+///
+/// A descendant the device holds exactly as last synced with the cloud (see
+/// [`unedited_since_sync`]) has no edit to lose: it is not recorded, only accounted for
+/// at its current version so the delete accepts it, and an edit landing on it before
+/// the delete changes the version and sends it round again.
 async fn journal_subtree_until_stable(
     ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
     root_id: &str,
     cause: ConflictCause,
 ) -> Option<Journaled> {
@@ -726,20 +732,37 @@ async fn journal_subtree_until_stable(
         root_id,
         cause,
         || collect_subtree(ns, root_id),
+        |nodes| {
+            let held: Vec<(String, String)> = nodes
+                .iter()
+                .map(|n| (n.id.clone(), nodespace_sync::merge::fingerprint_of_node(n)))
+                .collect();
+            async move {
+                let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+                let bases = synced_bases_of(order_cache, &ids).await;
+                held.into_iter()
+                    .filter(|(id, fp)| bases.get(id).is_some_and(|b| b.fingerprint == *fp))
+                    .map(|(id, _)| id)
+                    .collect()
+            }
+        },
         record_superseded_edit,
     )
     .await
 }
 
-async fn journal_subtree_until_stable_with<E, F>(
+async fn journal_subtree_until_stable_with<E, F, U, UF>(
     root_id: &str,
     cause: ConflictCause,
     mut enumerate: E,
+    mut unedited: U,
     mut record: impl FnMut(SupersededEdit) -> bool,
 ) -> Option<Journaled>
 where
     E: FnMut() -> F,
     F: Future<Output = Result<Vec<nodespace_core::Node>, NodeServiceError>>,
+    U: FnMut(&[nodespace_core::Node]) -> UF,
+    UF: Future<Output = HashSet<String>>,
 {
     let mut journaled = Journaled::new();
     for pass in 1..=MAX_JOURNAL_PASSES {
@@ -751,11 +774,18 @@ where
             }
         };
         let mut found_new = false;
+        let settled = unedited(&descendants).await;
         for d in descendants
             .iter()
             .filter(|d| has_user_data(&d.content, &d.properties))
         {
             if journaled.get(&d.id) == Some(&d.version) {
+                continue;
+            }
+            if settled.contains(&d.id) {
+                // Nothing of the person's to record; accounted for at this version.
+                journaled.insert(d.id.clone(), d.version);
+                found_new = true;
                 continue;
             }
             let edit = SupersededEdit::new(d.id.clone(), cause).losing(
@@ -824,12 +854,15 @@ pub(super) fn superseded_local_edit(
 }
 
 /// Remove the local node `existing` and its subtree because the cloud deleted it
-/// (a tombstone, or a hard `nodes` DELETE): the delete wins, but each node that carries
-/// data is journaled first so the text is recoverable. `winning_*` describe the cloud
+/// (a tombstone, or a hard `nodes` DELETE): the delete wins, but each node holding an
+/// edit the cloud has not seen (data that differs from what was last synced, or that
+/// was never synced) is journaled first so the text is recoverable. A node still held
+/// exactly as synced loses nothing and is dropped silently. `winning_*` describe the cloud
 /// row when there is one (a hard DELETE carries none). `what` names the change in the
 /// log lines. On `Err` nothing further is deleted and the next replay retries.
 async fn drop_local_subtree_journaled(
     ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
     existing: &nodespace_core::Node,
     winning_version: Option<i64>,
     winning_modified_at: Option<DateTime<Utc>>,
@@ -845,7 +878,11 @@ async fn drop_local_subtree_journaled(
     // The delete cascades over the local subtree, including children the cloud never
     // deleted: journal the node AND each descendant that carries data before anything
     // is deleted.
+    let root_base = synced_bases_of(order_cache, std::slice::from_ref(id))
+        .await
+        .remove(id);
     let root_unjournaled = has_user_data(&existing.content, &existing.properties)
+        && !root_base.as_ref().is_some_and(|b| b.is_held_by(existing))
         && !record_superseded_edit(
             SupersededEdit::new(id.clone(), ConflictCause::DeleteWins)
                 .losing(
@@ -858,7 +895,7 @@ async fn drop_local_subtree_journaled(
     let journaled = if root_unjournaled {
         None
     } else {
-        journal_subtree_until_stable(ns, id, ConflictCause::DeleteWins).await
+        journal_subtree_until_stable(ns, order_cache, id, ConflictCause::DeleteWins).await
     };
     let Some(journaled) = journaled else {
         // Not journaled: keep the node, retry on the next replay.
@@ -1323,6 +1360,7 @@ pub async fn apply_change(
                 if let Some(existing) = ns.get_node(&node.id).await.ok().flatten() {
                     drop_local_subtree_journaled(
                         ns,
+                        order_cache,
                         &existing,
                         Some(node.version),
                         Some(node.modified_at),
@@ -1367,7 +1405,8 @@ pub async fn apply_change(
             // A hard DELETE wins like a tombstone: same journaled cascade, so the
             // typed text under the node is recoverable.
             if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
-                drop_local_subtree_journaled(ns, &existing, None, None, "node delete").await?;
+                drop_local_subtree_journaled(ns, order_cache, &existing, None, None, "node delete")
+                    .await?;
             }
         }
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
@@ -3131,7 +3170,11 @@ pub async fn apply_node_upserts_batched(
             // Tombstone delete-wins: remove the local node if present (snapshot a
             // non-empty superseded edit first). Mirrors the per-row tombstone branch.
             if let Some(ex) = existing.get(&id) {
-                let snap = has_user_data(&ex.content, &ex.properties).then(|| {
+                // Only an edit the cloud has not seen is a loser: a row still held as
+                // last synced is dropped without a record.
+                let edited = has_user_data(&ex.content, &ex.properties)
+                    && !bases.get(&id).is_some_and(|b| b.is_held_by(ex));
+                let snap = edited.then(|| {
                     superseded_local_edit(
                         ex,
                         ConflictCause::DeleteWins,
@@ -3305,7 +3348,7 @@ pub async fn apply_node_upserts_batched(
         let journaled = if root_unjournaled {
             None
         } else {
-            journal_subtree_until_stable(ns, &id, ConflictCause::DeleteWins).await
+            journal_subtree_until_stable(ns, order_cache, &id, ConflictCause::DeleteWins).await
         };
         let Some(journaled) = journaled else {
             error!(node_id = %id, "batched apply: tombstone not applied — the superseded edit could not be journaled");
@@ -8052,7 +8095,9 @@ mod tests {
     }
 
     /// Delete wins (ADR-042): applying a tombstone over a node holding a local edit
-    /// removes the node and journals the edit with cause `delete_wins`.
+    /// (here a node created locally and never synced) removes the node and journals
+    /// the text with cause `delete_wins`. The synced-unedited and synced-then-edited
+    /// cases are covered by the `tombstone_over_a_synced_*` tests below.
     #[tokio::test]
     async fn tombstone_apply_journals_delete_wins() {
         let (ns, dir) = test_ns().await;
@@ -8080,6 +8125,169 @@ mod tests {
             "the properties as the local store holds them"
         );
         assert_eq!(rows[0].winning_version, Some(4));
+    }
+
+    /// A device with durable sync state, a synced root with a child and a grandchild
+    /// (each with text), and the sync base recorded for the ids in `synced` at the
+    /// text they hold now. Returns the apply, the three ids, and the journal.
+    async fn synced_tree(
+        synced: &[usize],
+    ) -> (
+        DaemonApply,
+        tempfile::TempDir,
+        [String; 3],
+        Arc<ConflictJournal>,
+    ) {
+        let (mut apply, dir) = daemon_apply(0).await;
+        apply.order_cache = Arc::new(Mutex::new(EdgeCache::persistent(&apply.sync_state).await));
+        let (root, child, grandchild) = tree(&apply.ns).await;
+        // The grandchild of `tree` carries properties only; give it text too.
+        let gc = apply.ns.get_node(&grandchild).await.unwrap().unwrap();
+        apply
+            .ns
+            .update_node(
+                &grandchild,
+                gc.version,
+                NodeUpdate {
+                    content: Some("grandchild text".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let ids = [root, child, grandchild];
+        let mut st = apply.sync_state.lock().await;
+        for &i in synced {
+            let n = apply.ns.get_node(&ids[i]).await.unwrap().unwrap();
+            st.record_synced_content(&ids[i], nodespace_sync::merge::fingerprint_of_node(&n), 1);
+        }
+        drop(st);
+        let journal = test_journal(dir.path());
+        (apply, dir, ids, journal)
+    }
+
+    async fn tombstone_both_ways(
+        apply: &DaemonApply,
+        journal: &Arc<ConflictJournal>,
+        root: &str,
+        batched: bool,
+    ) {
+        with_task_journal(journal.clone(), async {
+            if batched {
+                let out = apply_node_upserts_batched(
+                    &apply.ns,
+                    &apply.pending_edges,
+                    &apply.order_cache,
+                    &[tombstone(root, 4, 10)],
+                )
+                .await;
+                assert!(!out.halted);
+            } else {
+                apply_change(
+                    &apply.ns,
+                    &apply.pending_edges,
+                    &apply.order_cache,
+                    tombstone(root, 4, 10),
+                )
+                .await
+                .unwrap();
+            }
+        })
+        .await;
+    }
+
+    /// #766: another device deleting a note this device holds exactly as last synced
+    /// takes no edit of the person's away, so nothing is journaled (a tombstone over
+    /// the whole subtree, per-row and batched).
+    #[tokio::test]
+    async fn tombstone_over_a_synced_unedited_subtree_journals_nothing() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            for id in &ids {
+                assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
+            }
+            assert!(journal.read_all().is_empty(), "batched={batched}");
+        }
+    }
+
+    /// #766 / guide 3c: the person edited the note after its last sync (offline) and
+    /// the other device deleted it: the edit is the loser and is kept as a copy.
+    #[tokio::test]
+    async fn tombstone_over_a_synced_then_edited_node_journals_the_edit() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            let root = apply.ns.get_node(&ids[0]).await.unwrap().unwrap();
+            apply
+                .ns
+                .update_node(
+                    &ids[0],
+                    root.version,
+                    NodeUpdate {
+                        content: Some("typed offline".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            assert!(apply.ns.get_node(&ids[0]).await.unwrap().is_none());
+            let rows = journal.read_all();
+            assert_eq!(rows.len(), 1, "batched={batched}: {rows:?}");
+            assert_eq!(rows[0].node_id, ids[0]);
+            assert_eq!(rows[0].losing_content.as_deref(), Some("typed offline"));
+        }
+    }
+
+    /// #766: in a subtree only the descendant edited since its sync is journaled; a
+    /// never-synced descendant is too (nothing proves the cloud holds it).
+    #[tokio::test]
+    async fn tombstone_journals_only_the_descendants_edited_or_never_synced() {
+        for batched in [false, true] {
+            // root and grandchild synced and untouched; child synced, then edited.
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            let child = apply.ns.get_node(&ids[1]).await.unwrap().unwrap();
+            apply
+                .ns
+                .update_node(
+                    &ids[1],
+                    child.version,
+                    NodeUpdate {
+                        content: Some("child typed offline".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            let got: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+            assert_eq!(
+                got,
+                vec![ids[1].clone()],
+                "edited child only, batched={batched}"
+            );
+
+            // The grandchild never synced: it is journaled, the synced ones are not.
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1]).await;
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            let got: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+            assert_eq!(
+                got,
+                vec![ids[2].clone()],
+                "never-synced only, batched={batched}"
+            );
+        }
+    }
+
+    /// A node that was never synced (no recorded base) keeps its copy even with a
+    /// durable state in place.
+    #[tokio::test]
+    async fn tombstone_over_a_never_synced_node_still_journals_it() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[]).await;
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            assert_eq!(journal.read_all().len(), 3, "batched={batched}");
+        }
     }
 
     /// The batched cold-pull path journals a tombstone over a local edit the same
@@ -8761,6 +8969,7 @@ mod tests {
                     "level unreadable".to_string(),
                 ))
             },
+            |_| async { HashSet::new() },
             |_| {
                 recorded += 1;
                 true
@@ -8778,6 +8987,7 @@ mod tests {
             "root",
             ConflictCause::DeleteWins,
             || async { Ok(vec![data_node("a", 1)]) },
+            |_| async { HashSet::new() },
             |_| false,
         )
         .await;
@@ -8796,6 +9006,7 @@ mod tests {
                 passes += 1;
                 async { Ok(vec![data_node("a", 1), data_node("b", 3)]) }
             },
+            |_| async { HashSet::new() },
             |e| {
                 recorded.push(e.node_id);
                 true
@@ -8821,6 +9032,7 @@ mod tests {
                 let v = version;
                 async move { Ok(vec![data_node("a", v)]) }
             },
+            |_| async { HashSet::new() },
             |_| true,
         )
         .await;
