@@ -854,6 +854,30 @@ await step("11a2", "a note deleted on the other device is dropped without a Save
   return `the unedited deleted note left no Saved copy on M; M's offline edit of the other deleted note is its one delete_wins Saved copy`;
 });
 
+// A delete by a device that never saw this device's pushed edit (simulated in the cloud: the delete is the row update or removal the other device would have made). The tombstone keeps the pushed text in the cloud row and says nothing about what the deleter saw, so it leaves no Saved copy; a hard DELETE removes the cloud's only copy, so the pushed text is kept as a delete_wins Saved copy (#793).
+await step("11a3", "an edit this device pushed that the deleting device never saw: a tombstone drops the note with no Saved copy (the cloud row still holds the text); a hard DELETE keeps the pushed text as one delete_wins Saved copy (#793)", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const soft = await shared("soft delete 793");
+  await dO.client.call("node", "UpdateNode", { nodeId: soft, content: "O pushed edit soft 793" });
+  await until("O's edit in the cloud", async () => (await cloudNode(soft))?.content === "O pushed edit soft 793", 25000);
+  await sleep(3000);
+  await q(`update ${SCHEMA}.nodes set is_deleted = true, deleted_at = now() where id = $1`, [soft]);
+  await until("O drops the tombstoned note", async () => (await content(dO, soft)) === undefined, 120000, 1000);
+  await sleep(3000);
+  const strayed = await savedWith(dO, "O pushed edit soft 793");
+  if (strayed.length) throw new Error(`a tombstone over O's pushed, unedited note left Saved copies: ${JSON.stringify(strayed).slice(0, 400)}`);
+  const hard = await shared("hard delete 793");
+  await dO.client.call("node", "UpdateNode", { nodeId: hard, content: "O pushed edit hard 793" });
+  await until("O's edit in the cloud", async () => (await cloudNode(hard))?.content === "O pushed edit hard 793", 25000);
+  await sleep(3000);
+  await q(`delete from ${SCHEMA}.nodes where id = $1`, [hard]);
+  await until("O drops the deleted note", async () => (await content(dO, hard)) === undefined, 120000, 1000);
+  await sleep(3000);
+  const kept = await savedWith(dO, "O pushed edit hard 793");
+  if (kept.length !== 1 || !String(kept[0].cause).toLowerCase().includes("delete")) throw new Error(`expected one delete_wins Saved copy of O's pushed edit after a hard DELETE, got ${JSON.stringify(kept).slice(0, 400)}`);
+  return `tombstone over the pushed edit: no Saved copy; hard DELETE: the pushed text is O's one delete_wins Saved copy`;
+});
+
 // Collection removals replicate (#737): a membership is a cloud edge with no tombstone, so the delete itself is the event.
 const memberRows = async (coll: string, note: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where in_node = $1 and out_node = $2 and relationship_type = 'member_of'`, [coll, note]))[0].n);
 const collectionsOf = async (d: Daemon, note: string) => ((await d.client.call("node", "GetNodeCollections", { nodeId: note })).collectionIds ?? []) as string[];

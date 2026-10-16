@@ -220,6 +220,30 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
+    /// A note whose only change is a `localOnly` property counts as unedited: the
+    /// fingerprint is of the row as pushed, which never carries those properties.
+    #[test]
+    fn a_local_only_change_does_not_change_a_nodes_fingerprint() {
+        let node = |transcript: &str| {
+            nodespace_core::Node::new_with_id(
+                "pty".into(),
+                "ai-chat-pty".into(),
+                "chat".into(),
+                json!({"summary": "s", "transcript": transcript}),
+            )
+        };
+        assert_eq!(
+            fingerprint_of_node(&node("one")),
+            fingerprint_of_node(&node("two"))
+        );
+        let mut changed = node("one");
+        changed.properties = json!({"summary": "edited", "transcript": "one"});
+        assert_ne!(
+            fingerprint_of_node(&node("one")),
+            fingerprint_of_node(&changed)
+        );
+    }
+
     #[test]
     fn the_fingerprint_ignores_key_order_and_sees_every_content_column() {
         let a = content_fingerprint(
