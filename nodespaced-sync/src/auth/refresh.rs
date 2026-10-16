@@ -393,7 +393,9 @@ async fn superseded(tokens: &TokenStore, state_tx: &watch::Sender<AuthState>) ->
         let _ = state_tx.send(AuthState::ReauthRequired {
             reason: ReauthReason::NeverAuthenticated,
         });
-        RefreshOutcome::ReauthRequired
+        // Not a dead token: the person signed out, so callers must not announce an
+        // expired session or drop anything.
+        RefreshOutcome::Skipped
     }
 }
 
@@ -432,16 +434,25 @@ fn spawn_reconcile(config: &RefreshConfig, tokens: &TokenStore) {
 /// (which must leave nothing behind) or a fresh sign-in (whose own token must be
 /// the one stored). Runs detached so it never holds the refresh lock.
 async fn reconcile_persisted(config: &RefreshConfig, tokens: &TokenStore) {
-    match tokens.current().await.and_then(|e| e.refresh_token) {
-        Some(rt) => {
-            if let Some(persist) = config.persist.clone() {
-                let _ = tokio::task::spawn_blocking(move || persist(&rt)).await;
+    // Act on what the store holds, then look again: a sign-out, sign-in or
+    // rotation that landed during the (possibly slow) keychain call changes what
+    // the item should be, so repeat until the store is stable around the call.
+    for _ in 0..5 {
+        let want = tokens.current().await.and_then(|e| e.refresh_token);
+        match want.clone() {
+            Some(rt) => {
+                if let Some(persist) = config.persist.clone() {
+                    let _ = tokio::task::spawn_blocking(move || persist(&rt)).await;
+                }
+            }
+            None => {
+                if let Some(forget) = config.forget.clone() {
+                    let _ = tokio::task::spawn_blocking(move || forget()).await;
+                }
             }
         }
-        None => {
-            if let Some(forget) = config.forget.clone() {
-                let _ = tokio::task::spawn_blocking(move || forget()).await;
-            }
+        if tokens.current().await.and_then(|e| e.refresh_token) == want {
+            return;
         }
     }
 }
@@ -557,9 +568,10 @@ fn error_for_status(
         StatusVerdict::Reauth => RefreshError::Reauth(format!("{status}: {body}")),
         StatusVerdict::Misconfigured => RefreshError::Transient {
             error: anyhow!(
-                "token endpoint returned {status} without naming the refresh grant ({body}); \
+                "token endpoint returned {status} without naming the refresh grant ({}); \
                  the session is kept. Check the Supabase anon key and URL this daemon was \
-                 configured with"
+                 configured with",
+                body.chars().take(200).collect::<String>()
             ),
             category: SyncErrorCategory::Auth,
             retry_after: retry_after.and_then(parse_retry_after),
@@ -1987,10 +1999,7 @@ mod tests {
         tokens.clear().await; // sign-out
         release.notify_one();
 
-        assert_eq!(
-            refresh.await.unwrap().unwrap(),
-            RefreshOutcome::ReauthRequired
-        );
+        assert_eq!(refresh.await.unwrap().unwrap(), RefreshOutcome::Skipped);
         assert!(tokens.current().await.is_none(), "no resurrected session");
         assert!(saved.lock().unwrap().is_empty(), "keychain not rewritten");
         assert!(matches!(*rx.borrow(), AuthState::ReauthRequired { .. }));
@@ -2070,10 +2079,7 @@ mod tests {
         session::clear(&*keychain, "u1").unwrap();
         go_tx.send(()).unwrap(); // the rotated token lands in the keychain
 
-        assert_eq!(
-            refresh.await.unwrap().unwrap(),
-            RefreshOutcome::ReauthRequired
-        );
+        assert_eq!(refresh.await.unwrap().unwrap(), RefreshOutcome::Skipped);
         for _ in 0..200 {
             if session::load(&*keychain, "u1").is_none() {
                 break;
