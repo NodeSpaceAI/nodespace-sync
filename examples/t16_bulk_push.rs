@@ -8,7 +8,7 @@
 //!
 //! ```bash
 //! SUPABASE_URL=https://vorydxpabgkmikbhwdse.supabase.co SUPABASE_ANON_KEY=… \
-//! SUPABASE_SCHEMA=tenant_demo SUPABASE_COLLECTION=c0000000-0000-0000-0000-000000000001 \
+//! SUPABASE_SCHEMA=tenant_demo \
 //! SUPABASE_OWNER_JWT=… RUST_LOG=info cargo run -p nodespace-sync --example t16_bulk_push
 //! ```
 
@@ -41,7 +41,7 @@ async fn main() -> Result<()> {
     let base_url = env("SUPABASE_URL")?;
     let anon = env("SUPABASE_ANON_KEY")?;
     let schema = std::env::var("SUPABASE_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
-    let collection = env("SUPABASE_COLLECTION")?;
+    let collection = std::env::var("SUPABASE_COLLECTION").unwrap_or_default();
     let jwt = env("SUPABASE_OWNER_JWT")?;
 
     // A fresh local "community" store with some content to migrate: root → 2 kids.

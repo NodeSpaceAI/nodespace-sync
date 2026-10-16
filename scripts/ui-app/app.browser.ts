@@ -18,7 +18,7 @@ import { pathToFileURL } from 'url';
 import { coreApp } from '../ui-browser/harness';
 import { buildCoreApp, buildShim, serveSite } from './app';
 import type { CorePreset } from './core-commands';
-import { DEFAULT_COLLECTION_ID } from '../../app/frontend';
+import { LEGACY_DEFAULT_COLLECTION_ID } from '../../app/frontend';
 import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, SIGN_IN_NEEDS_SERVICE, SYNC_UNAVAILABLE_TEXT } from '../../app/frontend/account';
 import { CONFLICT_TEXT, FIRST_SYNC_TITLE, REMOVED_MESSAGE, SUSPENDED_MESSAGE } from '../../app/frontend/workspace-state';
 
@@ -390,12 +390,12 @@ describe('signed in, in the real shell', () => {
       core: {
         onboardingCompleted: true,
         collections: [
-          row(DEFAULT_COLLECTION_ID, 'Default Collection', 21),
-          row(DOCS, 'Docs Sync Smoke', 1, DEFAULT_COLLECTION_ID),
-          row('adr', 'ADR', 9, DOCS, DEFAULT_COLLECTION_ID),
-          row('architecture', 'Architecture', 3, DOCS, DEFAULT_COLLECTION_ID),
-          row('strategy', 'Strategy', 1, DOCS, DEFAULT_COLLECTION_ID),
-          row('alternatives', 'Alternatives', 2, 'strategy', DEFAULT_COLLECTION_ID)
+          row(LEGACY_DEFAULT_COLLECTION_ID, 'Default Collection', 21),
+          row(DOCS, 'Docs Sync Smoke', 1, LEGACY_DEFAULT_COLLECTION_ID),
+          row('adr', 'ADR', 9, DOCS, LEGACY_DEFAULT_COLLECTION_ID),
+          row('architecture', 'Architecture', 3, DOCS, LEGACY_DEFAULT_COLLECTION_ID),
+          row('strategy', 'Strategy', 1, DOCS, LEGACY_DEFAULT_COLLECTION_ID),
+          row('alternatives', 'Alternatives', 2, 'strategy', LEGACY_DEFAULT_COLLECTION_ID)
         ]
       },
       seen: true

@@ -34,8 +34,7 @@ command -v sqlite3 >/dev/null || { echo "✗ sqlite3 not found on PATH"; exit 1;
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 DB="$TMP/db"
-COLL="c0000000-0000-0000-0000-000000000001"
-
+COLL="c0000000-0000-0000-0000-000000000001"   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
 # Read a database-settings field from the daemon's local SQLite store.
 settings_field() { # $1 = field name
   sqlite3 "$DB" \

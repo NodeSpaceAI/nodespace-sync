@@ -14,7 +14,7 @@
 //!
 //! ```bash
 //! SUPABASE_URL=https://vorydxpabgkmikbhwdse.supabase.co SUPABASE_ANON_KEY=… \
-//! SUPABASE_SCHEMA=tenant_demo SUPABASE_COLLECTION=c0000000-0000-0000-0000-000000000001 \
+//! SUPABASE_SCHEMA=tenant_demo \
 //! SUPABASE_OWNER_EMAIL=t4-owner@example.com SUPABASE_OWNER_PASSWORD=… \
 //! RUST_LOG=info cargo run -p nodespace-sync --example t9_identity_reset
 //! ```
@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
     let base_url = env("SUPABASE_URL")?;
     let anon = env("SUPABASE_ANON_KEY")?;
     let schema = std::env::var("SUPABASE_SCHEMA").unwrap_or_else(|_| "tenant_demo".into());
-    let collection = env("SUPABASE_COLLECTION")?;
+    let collection = std::env::var("SUPABASE_COLLECTION").unwrap_or_default();
 
     // Two ways to obtain the owner session (both yield an access + refresh token):
     //   - SUPABASE_OWNER_JWT + SUPABASE_OWNER_REFRESH_TOKEN — a pre-minted session

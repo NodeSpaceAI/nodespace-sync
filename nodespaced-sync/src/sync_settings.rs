@@ -291,7 +291,7 @@ pub async fn set_auth_status(ns: &Arc<NodeService>, status: &str) -> Result<(), 
 }
 
 /// Read the cloud tenant this database is bound to: the workspace schema and the
-/// default collection. `Some` whenever a schema is bound; the collection is empty
+/// landing collection. `Some` whenever a schema is bound; the collection is empty
 /// for a workspace bound without a landing collection (the sign-in bind creates
 /// none). `None` for an unbound database.
 pub async fn get_bound_tenant(

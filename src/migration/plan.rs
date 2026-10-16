@@ -989,7 +989,11 @@ mod tests {
     async fn a_chat_is_left_out_of_the_migration_and_reported_as_kept() {
         use nodespace_core::{InsertPosition, Node};
 
-        let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
+        // The landing collection's row is in the workspace already: a missing collection row is
+        // never seeded with a placeholder.
+        let mut cloud = MockCloud::new(ChatRule::AlwaysRefuse);
+        cloud.landed.insert(LANDING.to_string());
+        let h = harness(cloud).await;
         let page =
             h.ns.create_node(Node::new(
                 "text".into(),
@@ -1113,7 +1117,11 @@ mod tests {
     /// thing that held it back.
     #[tokio::test]
     async fn with_chat_sync_on_the_chat_is_offered() {
-        let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
+        // The landing collection's row is in the workspace already: a missing collection row is
+        // never seeded with a placeholder.
+        let mut cloud = MockCloud::new(ChatRule::AlwaysRefuse);
+        cloud.landed.insert(LANDING.to_string());
+        let h = harness(cloud).await;
         let setting = crate::chat_policy::ChatSyncSetting::unknown();
         setting.set_read(Some(true));
         // Admission (ADR-085 §5): the chats were created here and the private collection

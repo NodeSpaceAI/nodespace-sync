@@ -13,7 +13,8 @@ if (!syncRepo || !bin) { console.error("usage: bun scenario.ts <sync-repo-dir> <
 const SCHEMA = process.env.E2E_TENANT ?? "tenant_wsa", WS_NAME = "E2E Workspace A"; // the full schema name, as /provision takes it
 const O = { id: "00000000-0000-4000-8000-0000000000a1", email: "o@example.test" };
 const M = { id: "00000000-0000-4000-8000-0000000000b1", email: "m@example.test" };
-const DEFAULT_COLLECTION = "c0000000-0000-0000-0000-000000000001";
+// The collection row older workspaces were seeded with. New workspaces have none (cloud migration 25); it appears here only to prove it is absent.
+const RETIRED_DEFAULT_COLLECTION = "c0000000-0000-0000-0000-000000000001";
 const cloudNode = async (id: string) => (await q(`select id, content, version, is_deleted from ${SCHEMA}.nodes where id = $1`, [id]))[0];
 const post = (path: string, body: object) => fetch(`${env("SUPA_URL")}/__e2e/${path}`, { method: "POST", body: JSON.stringify(body) });
 const ttl = (seconds: number) => post("ttl", { seconds }); // access-token lifetime for tokens issued from now on
@@ -48,9 +49,12 @@ await step("0", "rig is up (Postgres, PostgREST, fake Supabase, Worker)", "rig",
 await step("1", "operator provisions workspace A with owner O", "rig", async () => {
   await $`RESET=1 ${import.meta.dir}/provision.sh ${SCHEMA} ${O.id} ${WS_NAME}`.quiet();
   const [r] = await q(`select count(*)::int n from ${SCHEMA}.provisioning_owner where supabase_uid = $1`, [O.id]);
-  const [c] = await q(`select count(*)::int n from ${SCHEMA}.nodes where id = $1`, [DEFAULT_COLLECTION]);
+  const [c] = await q(`select count(*)::int n from ${SCHEMA}.nodes where id = $1`, [RETIRED_DEFAULT_COLLECTION]);
   if (r.n !== 1) throw new Error("provisioning_owner not seeded");
-  return `schema ${SCHEMA}, provisioning_owner seeded, default open collection present=${c.n === 1}`;
+  const [cols] = await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'collection'`);
+  // The sync half needs cloud migration 25: a fresh workspace holds no collection row at all.
+  if (c.n !== 0 || cols.n !== 0) throw new Error(`the cloud schema still seeds a collection (retired default present=${c.n === 1}, collection rows=${cols.n}): cloud migration 25 is not in this schema`);
+  return `schema ${SCHEMA}, provisioning_owner seeded, no collection row in the fresh workspace`;
 });
 
 await step("1b", "the cloud repo's operator tooling accepts the provisioned workspace: verify-tenant, apply-tenant-migrations --execute (idempotent), verify-tenant again", "cloud (operator scripts)", async () => {
@@ -230,7 +234,7 @@ await step("10a3", "cloud to device with the second daemon: a row written straig
   return `row ${id.slice(0, 8)} written and edited in the cloud arrived on both devices`;
 });
 
-await step("10b", "M edits O's node in the open default collection (a member editing content it did not create)", "cloud", async () => {
+await step("10b", "M edits O's node, an unfiled root open to every member (a member editing content it did not create)", "cloud", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
   await dM.client.call("node", "UpdateNode", { nodeId: oNode, content: "edit by M of O's open node" });
   await until("M's edit in the cloud", async () => (await cloudNode(oNode))?.content === "edit by M of O's open node", 25000);
@@ -563,55 +567,44 @@ await step("10q", "a contact (a person node nobody bound) created on O reaches t
   return `contact ${c.slice(0, 8)} is a plain cloud row with no member_of edge (${edges.length} edges of any kind), not registered, not on the people list; ${seenOnM}`;
 });
 
-// Only a root is filed into a collection (ADR-059 section 2). A move between root and nested has to keep the cloud's membership in step: a root that is
-// nested loses its member_of edge, a nested note that becomes a root is filed into the default collection again (not left filed nowhere).
-await step("10p", "a note moved from the top level to under a parent loses its member_of edge in the cloud, and moved back to the top level it is filed into the default collection again", "sync", async () => {
+// An unfiled root is the normal state: there is no default collection to file into. Moving a note under a parent and back to the top level keeps it a
+// plain row; the cloud never holds a member_of edge for it, and no collection row appears.
+await step("10p", "a note moved from the top level to under a parent and back to the top level stays unfiled: no member_of edge at any point, one parent edge while nested, none after, and no collection row appears in the cloud", "sync", async () => {
   const mk = async (content: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content, parentId })).nodeId as string;
   const members = async (id: string) => (await q(`select in_node from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'member_of'`, [id])).map((r: any) => r.in_node as string);
   const parentEdges = async (id: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'has_child'`, [id]))[0].n);
   const move = async (id: string, parent?: string) => dO.client.call("node", "MoveNode", { nodeId: id, version: (await dO.client.call("node", "GetNode", { nodeId: id })).nodeData.version, ...(parent ? { newParentId: parent } : {}) });
+  const collectionRows = async () => Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'collection'`))[0].n);
+  const colsBefore = await collectionRows();
   const parent = await mk("move parent root"), note = await mk("note that moves between root and nested");
-  await until("both roots filed in the cloud", async () => (await members(parent)).length === 1 && (await members(note)).length === 1, 90000, 1000);
-  // Core refuses to nest a node that still holds a collection membership, so the person takes it out first (the default collection's removal stays local).
-  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: note, collectionId: DEFAULT_COLLECTION });
+  await until("both roots in the cloud", async () => (await cloudNode(parent)) && (await cloudNode(note)), 90000, 1000);
+  if ((await members(parent)).length || (await members(note)).length) throw new Error("a root was filed in a collection");
   await move(note, parent);
-  await until("the nested note has its parent edge and no membership", async () => (await parentEdges(note)) === 1 && (await members(note)).length === 0, 90000, 1000);
+  await until("the nested note has its parent edge", async () => (await parentEdges(note)) === 1, 90000, 1000);
+  if ((await members(note)).length) throw new Error("the nested note has a membership");
   await move(note);
-  await until("the promoted note has no parent edge and is filed again", async () => (await parentEdges(note)) === 0 && (await members(note)).length >= 1, 90000, 1000);
+  await until("the promoted note has no parent edge", async () => (await parentEdges(note)) === 0, 90000, 1000);
+  await sleep(8000); // anything that would file it has had time to run
   const filed = await members(note);
-  if (!filed.includes(DEFAULT_COLLECTION)) throw new Error(`the promoted note is filed in ${JSON.stringify(filed)}, not the default collection`);
-  return `note ${note.slice(0, 8)}: root (1 membership) -> nested (0 memberships, 1 parent edge) -> root (default collection, 0 parent edges)`;
+  if (filed.length) throw new Error(`the promoted note is filed in ${JSON.stringify(filed)}; a root stays unfiled`);
+  if ((await collectionRows()) !== colsBefore) throw new Error("a collection row appeared in the cloud");
+  return `note ${note.slice(0, 8)}: root (0 memberships) -> nested (0 memberships, 1 parent edge) -> root (0 memberships, 0 parent edges); no collection row`;
 });
 
-
-
-// Taking a note from nested to the top level is two cloud calls: delete the old parent edge, then file the note into the default collection. When the
-// second fails after the first landed, the cloud holds the note with no parent and no membership. The unfiled-root sweep files it again by itself.
-await step("10p2", "a nested note taken to the top level while the cloud refuses O's new relationship rows loses its parent edge but is not filed; once the refusal ends it is filed into the default collection with no further action, and a note taken out of the default collection on purpose is not filed again", "sync", async () => {
-  const mk = async (content: string, parentId?: string) => (await dO.client.call("node", "CreateNode", { nodeType: "text", content, parentId })).nodeId as string;
-  const members = async (id: string) => (await q(`select in_node from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'member_of'`, [id])).map((r: any) => r.in_node as string);
-  const parentEdges = async (id: string) => Number((await q(`select count(*)::int n from ${SCHEMA}.relationships where out_node = $1 and relationship_type = 'has_child'`, [id]))[0].n);
-  const move = async (id: string, parent?: string) => dO.client.call("node", "MoveNode", { nodeId: id, version: (await dO.client.call("node", "GetNode", { nodeId: id })).nodeData.version, ...(parent ? { newParentId: parent } : {}) });
-  const parent = await mk("unfiled parent"), note = await mk("note whose filing is refused once"), kept = await mk("note taken out of the default collection on purpose");
-  await until("the three roots filed in the cloud", async () => (await members(parent)).length === 1 && (await members(note)).length === 1 && (await members(kept)).length === 1, 90000, 1000);
-  // The default collection's removal stays local: the cloud keeps the edge and the note must stay as it is.
-  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: kept, collectionId: DEFAULT_COLLECTION });
-  await dO.client.call("node", "RemoveNodeFromCollection", { nodeId: note, collectionId: DEFAULT_COLLECTION });
-  await move(note, parent);
-  await until("the nested note has its parent edge and no membership", async () => (await parentEdges(note)) === 1 && (await members(note)).length === 0, 90000, 1000);
-  await post("failwrites", { dev: "o", table: "relationships", on: true, methods: ["POST"] });
-  try {
-    await move(note);
-    await until("the old parent edge is gone", async () => (await parentEdges(note)) === 0, 90000, 1000);
-    await sleep(8000); // the filing has been tried and refused at least once
-    if ((await members(note)).length !== 0) throw new Error("the note was filed during the refusal: the fault was not applied");
-  } finally { await post("failwrites", { dev: "o", table: "relationships", on: false }); }
-  // No further user action: the sweep must find the unfiled note by itself.
-  await until("the unfiled note is filed", async () => (await members(note)).includes(DEFAULT_COLLECTION), 420000, 2000);
-  if ((await parentEdges(note)) !== 0) throw new Error("the filed note has a parent edge");
-  const keptIn = await members(kept);
-  if (keptIn.length !== 1 || keptIn[0] !== DEFAULT_COLLECTION) throw new Error(`the note taken out of the default collection on purpose is filed in ${JSON.stringify(keptIn)}, want its one cloud edge unchanged`);
-  return `note ${note.slice(0, 8)}: parent edge deleted, filing refused (0 memberships), then filed in the default collection by the sweep alone (0 parent edges); the note removed from the default collection on purpose kept its single cloud edge`;
+// A note made at the top level with no collection reaches the cloud as a plain row (no member_of edge, no collection) and shows up on the other device at the top level.
+await step("10p2", "an unfiled root made on O syncs as a plain node: no member_of edge and no collection in the cloud, and it appears on M at the top level (no parent edge, no collection on M)", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const collectionRows = async () => Number((await q(`select count(*)::int n from ${SCHEMA}.nodes where node_type = 'collection'`))[0].n);
+  const colsBefore = await collectionRows();
+  const id = (await dO.client.call("node", "CreateNode", { nodeType: "text", content: `unfiled root ${Date.now()}` })).nodeId as string;
+  await until("the root in the cloud", async () => !!(await cloudNode(id)), 90000, 1000);
+  const edges = await q(`select in_node, out_node, relationship_type from ${SCHEMA}.relationships where out_node = $1 or in_node = $1`, [id]);
+  if (edges.length) throw new Error(`the unfiled root has cloud edges: ${JSON.stringify(edges)}`);
+  if ((await collectionRows()) !== colsBefore) throw new Error("a collection row appeared in the cloud");
+  await until("M holds the unfiled root", async () => (await content(dM, id)) != null, 90000, 1000);
+  const onM = ((await dM.client.call("node", "GetNodeCollections", { nodeId: id })).collectionIds ?? []) as string[];
+  if (onM.length) throw new Error(`on M the root is in ${JSON.stringify(onM)}`);
+  return `root ${id.slice(0, 8)}: a plain cloud row with 0 edges, no collection row added; M has it with no collection and no parent`;
 });
 
 // A bulk import is many nodes and as many parent links in one burst. Realtime delivers the two tables separately and can run late or drop rows
@@ -1310,7 +1303,7 @@ await step("14i", "O signs out and signs in again with the same account: no firs
 const dbCanWrite = async () => (await pg.begin(async (tx) => {
   await tx`select set_config('request.jwt.claims', ${JSON.stringify({ sub: O.id, role: "authenticated" })}, true)`;
   await tx.unsafe("set local role authenticated");
-  return await tx.unsafe(`select ${SCHEMA}.user_can_write_node('${DEFAULT_COLLECTION}', '${O.id}'::uuid) as ok`);
+  return await tx.unsafe(`select ${SCHEMA}.user_can_write_node('e2e-probe-node-not-in-the-workspace', '${O.id}'::uuid) as ok`);
 }))[0].ok as boolean;
 let suspendedNode = "";
 const suspendedAt = Date.now(); dO.markNow(); // statuses from here on: the daemon may report the suspension as soon as its first write is refused
@@ -1434,7 +1427,6 @@ const makeSubject = async (uid: string, email: string, addedEmail: string, label
     const id = crypto.randomUUID(); authored.push(id);
     await pg.begin(async (tx: any) => {
       await tx.unsafe(`insert into ${SCHEMA}.nodes (id, node_type, content, properties, version, created_by) values ($1, 'text', $2, '{}'::jsonb, 1, $3::uuid)`, [id, text, uid]);
-      await tx.unsafe(`insert into ${SCHEMA}.relationships (id, in_node, out_node, relationship_type) values ($1::uuid, $2, $3, 'member_of')`, [crypto.randomUUID(), DEFAULT_COLLECTION, id]);
     });
   }
   const out = await asUser(uid, `select ${SCHEMA}.add_person('${addedEmail}', 'member') as r`);

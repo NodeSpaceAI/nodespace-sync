@@ -414,20 +414,6 @@ async fn owe_parent_edge(state: &Option<Arc<Mutex<SyncStateManager>>>, child: &s
     }
 }
 
-/// The default-collection membership of `member` is gone from the cloud: it is no longer a
-/// base to judge later removals against.
-async fn forget_default_membership(state: &Option<Arc<Mutex<SyncStateManager>>>, member: &str) {
-    if let Some(state) = state {
-        state
-            .lock()
-            .await
-            .forget_edge_endpoints(&crate::push::postgrest::member_of_edge_id(
-                crate::push::DEFAULT_COLLECTION_ID,
-                member,
-            ));
-    }
-}
-
 /// The owed removal is settled (sent, already gone, or refused) or no longer true (the
 /// note went back into the collection): drop it and the edge's base entry.
 async fn settle_member_removal(
@@ -832,7 +818,6 @@ pub async fn repush_parent_move(
     // duplicated" shape the RLS/OCC-decline case has always left the caller —
     // unchanged by this fix.
     let mut new_edge_landed = false;
-    let mut old_edge_retired = false;
     if let Some(parent) = new {
         let edge = json!({
             "id": edge_id(parent, id, "has_child"),
@@ -887,7 +872,6 @@ pub async fn repush_parent_move(
                             "supabase push: retired stale move-edge"
                         );
                         forget_held_parent_edge(writer, parent, id).await;
-                        old_edge_retired = true;
                     }
                     // The guard caught a race: something wrote this edge id
                     // (most likely a peer re-affirming it) between the probe
@@ -935,12 +919,10 @@ pub async fn repush_parent_move(
     }
     // Membership follows the move (ADR-059 section 2): only a root is filed into a
     // collection. Best effort: the parent edge has settled the place, and a failure here
-    // is logged, not retried here (the next probe already sees the settled place); the
-    // unfiled-root sweep files a node the cloud holds with no parent and no membership.
+    // is logged, not retried here (the next probe already sees the settled place). A node
+    // that becomes a root needs nothing: an unfiled root is the normal state.
     if old.is_none() && new.is_some() && new_edge_landed {
         let _ = unfile_nested_node(writer, &token(), id, node_type).await;
-    } else if old.is_some() && new.is_none() && old_edge_retired {
-        file_new_root(writer, &token(), id, node_type).await;
     }
     ParentMoveOutcome::Converged
 }
@@ -972,34 +954,6 @@ pub async fn unfile_nested_node(
         }
     }
     true
-}
-
-/// A nested node became a root: it is filed into the default collection, as a node
-/// created as a root is. A person is never filed (a contact belongs to no collection).
-/// `false` when the cloud did not take the filing: the node is then unfiled in the cloud
-/// until the unfiled-root sweep (the orchestrator's `file_unfiled_roots_once`) files it.
-pub async fn file_new_root(
-    writer: &PostgrestWriter,
-    token: &str,
-    id: &str,
-    node_type: &str,
-) -> bool {
-    if node_type.is_empty() || node_type == "person" {
-        return true;
-    }
-    match writer.file_root_into_default_collection(token, id).await {
-        Ok(_) => {
-            debug!(
-                node_id = id,
-                "supabase push: filed a node that is now a root into the default collection"
-            );
-            true
-        }
-        Err(e) => {
-            warn!(error = %e, node_id = id, "supabase push: could not file a node that is now a root into the default collection (the unfiled-root sweep files it later)");
-            false
-        }
-    }
 }
 
 /// What [`repush_parent_move`] actually left behind in the cloud.
@@ -1799,10 +1753,9 @@ where
 
         match push.expected_cloud_version {
             None => {
-                // First push: atomic node + member_of, into the node's collection or,
-                // when it names none, the workspace's default open collection (the
-                // writer substitutes it: a node never goes in without a collection,
-                // it would be an RLS-invisible orphan).
+                // First push: atomic node + member_of into the node's collection; a root
+                // that names none goes in unfiled (a plain row, no edge, open to every
+                // active member).
                 let collection = push.collection_id.as_deref().unwrap_or_default();
                 let outcome = self
                     .writer
@@ -1820,15 +1773,15 @@ where
                         self.mark_pushed(&node_id, cloud_version, &push).await;
                         // A root went in with its membership (a child has none, and
                         // neither has a contact: a person goes in as a plain row).
+                        // (An unfiled root went in with none: nothing to record.)
                         if matches!(push.local_parent_id, LocalParent::Root)
                             && push.row.get("node_type").and_then(Value::as_str) != Some("person")
                         {
-                            record_member_of(
-                                &self.sync_state,
-                                crate::push::landing_collection(Some(collection)),
-                                &node_id,
-                            )
-                            .await;
+                            if let Some(collection) =
+                                crate::push::named_collection(Some(collection))
+                            {
+                                record_member_of(&self.sync_state, collection, &node_id).await;
+                            }
                         }
                     }
                     // A row with this id was already in cloud, and this push wrote
@@ -2638,6 +2591,13 @@ where
         if rel.relationship_type == "member_of" {
             let member = strip_thing(&rel.from_id);
             let collection = strip_thing(&rel.to_id);
+            // The retired default collection exists only in a device's local copy: the
+            // cloud has no such row, and sending the edge would make the cloud-side
+            // healing re-create it. Never pushed.
+            if collection == crate::push::LEGACY_DEFAULT_COLLECTION_ID {
+                debug!(rel_id = %rel.id, "supabase push: member_of into the retired default collection stays local");
+                return Ok(());
+            }
             let permission = MemberPermission::from_edge_properties(&rel.properties)
                 .with_context(|| format!("member_of edge {} not pushed", rel.id))?;
             // Put back after a removal that was still owed: the cloud edge was never
@@ -2694,11 +2654,9 @@ where
         // A write under a new parent is a move; under the same parent, a reorder. Recorded
         // before the send: the move was made here whether or not the cloud takes it.
         note_local_parent_edge(&self.sync_state, strip_thing(&rel.from_id), child, false).await;
-        let mut applied = false;
         let sent = match self.writer.insert_relationship(&self.token(), &edge).await {
             Ok(WriteOutcome::Applied { .. }) => {
                 debug!(rel_id = %rel.id, "supabase push: has_child edge applied");
-                applied = true;
                 Ok(())
             }
             Ok(WriteOutcome::NotApplied) => {
@@ -2718,28 +2676,8 @@ where
         if sent.is_err() {
             owe_parent_edge(&self.sync_state, child).await;
         }
-        // The child sits under a parent now: a membership it was filed with as a root goes
-        // (ADR-059 section 2). Only a child this device knows the cloud holds a membership
-        // for is asked about: a node created nested was inserted without one, and a
-        // delete per new child would double the requests of a bulk create. A root is
-        // filed in the default collection by the sign-in bind; a secondary collection's
-        // membership is taken out by the member_of delete that nesting raises.
-        if applied && self.cloud_membership_recorded(child).await {
-            if let Ok(Some(p)) = (self.fetch)(child.to_string()).await {
-                if matches!(p.local_parent_id, LocalParent::Under(_)) {
-                    let node_type = p
-                        .row
-                        .get("node_type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    // Forgotten only once the cloud answered: a failed delete leaves the edge a base
-                    // the removal reconcile can still clean up.
-                    if unfile_nested_node(&self.writer, &self.token(), child, node_type).await {
-                        forget_default_membership(&self.sync_state, child).await;
-                    }
-                }
-            }
-        }
+        // The membership a root held is taken out by the member_of delete that nesting
+        // raises; an unfiled root holds none.
         sent
     }
 
@@ -2848,17 +2786,6 @@ where
         Ok(())
     }
 
-    /// Does this device know that the cloud holds the default-collection membership of
-    /// `node` (recorded when a root is pushed or pulled)?
-    async fn cloud_membership_recorded(&self, node: &str) -> bool {
-        let Some(state) = &self.sync_state else {
-            return false;
-        };
-        let edge =
-            crate::push::postgrest::member_of_edge_id(crate::push::DEFAULT_COLLECTION_ID, node);
-        state.lock().await.edge_endpoints(&edge).is_some()
-    }
-
     /// Delete a has_child edge in the cloud when a node is unparented to root or
     /// reparented (S4). The edge `id` is a deterministic UUIDv5 of its
     /// endpoints, so we can correlate it from the event's from_id/to_id without a
@@ -2872,9 +2799,8 @@ where
     /// Core emits `from_id` = member, `to_id` = collection. Three removals stay
     /// local on purpose:
     ///
-    /// - out of the workspace's default open collection: the cloud schema lets the
-    ///   edge be deleted, and a note with no collection is invisible to everyone
-    ///   else (a node never goes in without one, see `landing_collection`);
+    /// - out of the retired default collection a device may still hold locally: the
+    ///   cloud no longer has that row, so there is nothing to delete there;
     /// - a person (the roster): membership of a person is changed through the
     ///   add/remove-person flows, never by an edge delete;
     /// - a node that no longer exists locally: its node delete takes the edge with it.
@@ -2888,10 +2814,10 @@ where
     async fn handle_member_of_delete(&self, from_id: &str, to_id: &str) -> Result<()> {
         let member = strip_thing(from_id);
         let collection = strip_thing(to_id);
-        if collection == crate::push::DEFAULT_COLLECTION_ID {
+        if collection == crate::push::LEGACY_DEFAULT_COLLECTION_ID {
             debug!(
                 member,
-                "supabase push: removal from the default collection stays local"
+                "supabase push: removal from the retired default collection stays local"
             );
             return Ok(());
         }
@@ -3004,27 +2930,7 @@ where
         if deleted.is_err() {
             owe_parent_edge(&self.sync_state, out_node).await;
         }
-        let retired = matches!(deleted, Ok(WriteOutcome::Applied { .. }));
         let outcome = deleted?;
-        // A node that is a root now (and still exists) is filed into the default
-        // collection, as a node created as a root is (ADR-059 section 2). A move under a
-        // new parent leaves it nested, and a deleted node is gone.
-        if retired {
-            if let Ok(Some(p)) = (self.fetch)(out_node.to_string()).await {
-                if matches!(p.local_parent_id, LocalParent::Root) {
-                    let node_type = p
-                        .row
-                        .get("node_type")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    // A failed filing leaves the node unfiled in the cloud: ask the sweep
-                    // for a pass, which files it (the unfiled-root sweep).
-                    if !file_new_root(&self.writer, &self.token(), out_node, node_type).await {
-                        self.note_push_failed();
-                    }
-                }
-            }
-        }
         match outcome {
             WriteOutcome::Applied { .. } => {
                 debug!(
@@ -3660,8 +3566,6 @@ mod tests {
         );
     }
 
-    const DEFAULT_COLLECTION: &str = crate::push::DEFAULT_COLLECTION_ID;
-
     /// A resolver for one node with the given collection id and OCC base.
     fn landing_fetch(
         collection: Option<&'static str>,
@@ -3754,33 +3658,36 @@ mod tests {
         );
     }
 
-    /// The `p_collection_id` of every atomic node insert the server received.
-    fn inserted_collections(requests: &[crate::push::test_server::Recorded]) -> Vec<String> {
+    /// The `p_collection_id` of every atomic node insert the server received: `None` for
+    /// an explicit JSON null (an unfiled root). The key must be present in every call.
+    fn inserted_collections(
+        requests: &[crate::push::test_server::Recorded],
+    ) -> Vec<Option<String>> {
         requests
             .iter()
             .filter(|r| r.head.contains("/rest/v1/rpc/insert_node_with_member_of"))
             .map(|r| {
                 let body: Value = serde_json::from_str(&r.body).expect("JSON body");
-                body["p_collection_id"]
-                    .as_str()
-                    .expect("p_collection_id")
-                    .to_string()
+                let coll = body
+                    .get("p_collection_id")
+                    .expect("p_collection_id key present");
+                coll.as_str().map(str::to_string)
             })
             .collect()
     }
 
     /// The live push of a NEW node whose database binding stores no collection (the
-    /// sign-in bind stores none) files it into the workspace's default open
-    /// collection instead of skipping it. A database that still names a collection
-    /// of its own keeps it.
+    /// sign-in bind stores none) sends it unfiled (a null collection) instead of
+    /// skipping it. A database that still names a collection of its own keeps it.
     #[tokio::test]
-    async fn live_push_of_a_new_node_lands_in_the_default_collection() {
+    async fn live_push_of_a_new_node_without_a_collection_goes_in_unfiled() {
         use crate::push::test_server;
 
         for (given, expected) in [
-            (None, DEFAULT_COLLECTION),
-            (Some(""), DEFAULT_COLLECTION),
-            (Some("c-own"), "c-own"),
+            (None, None),
+            (Some(""), None),
+            (Some(crate::push::LEGACY_DEFAULT_COLLECTION_ID), None),
+            (Some("c-own"), Some("c-own".to_string())),
         ] {
             let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
                 "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
@@ -3796,7 +3703,7 @@ mod tests {
 
             assert_eq!(
                 inserted_collections(&requests.lock().unwrap()),
-                vec![expected.to_string()],
+                vec![expected],
                 "collection given as {given:?}"
             );
         }
@@ -3804,9 +3711,9 @@ mod tests {
 
     /// A node created and typed into before its create event was pushed takes the
     /// UPDATE path, finds no cloud row and is re-inserted: with no collection it goes
-    /// into the default open collection rather than being dropped.
+    /// in unfiled rather than being dropped.
     #[tokio::test]
-    async fn create_race_reinsert_lands_in_the_default_collection() {
+    async fn create_race_reinsert_goes_in_unfiled() {
         use crate::push::test_server;
 
         let script: Arc<test_server::Script> = Arc::new(|_, path| {
@@ -3826,16 +3733,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            inserted_collections(&requests.lock().unwrap()),
-            vec![DEFAULT_COLLECTION.to_string()]
-        );
+        assert_eq!(inserted_collections(&requests.lock().unwrap()), vec![None]);
     }
 
     /// The edge-before-node heal inserts the missing endpoint through the same atomic
-    /// insert: with no collection it lands in the default open collection.
+    /// insert: with no collection it goes in unfiled.
     #[tokio::test]
-    async fn edge_endpoint_heal_lands_in_the_default_collection() {
+    async fn edge_endpoint_heal_goes_in_unfiled() {
         use crate::push::test_server;
 
         let fk_body = r#"{"code":"23503","details":"Key (in_node)=(parent-1) is not present in table \"nodes\".","hint":null,"message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
@@ -3856,10 +3760,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            inserted_collections(&requests.lock().unwrap()),
-            vec![DEFAULT_COLLECTION.to_string()]
-        );
+        assert_eq!(inserted_collections(&requests.lock().unwrap()), vec![None]);
     }
 
     /// Bulk-flood edge-before-node where BOTH endpoint nodes were dropped: the
@@ -4042,12 +3943,20 @@ mod tests {
     // ── Collection removals (#737) ────────────────────────────────────────────────
 
     fn typed_fetch(node_type: &'static str) -> impl Fn(String) -> GateFut + Send + Sync + 'static {
+        typed_fetch_in(node_type, None)
+    }
+
+    /// Like [`typed_fetch`], for a node that names `collection`.
+    fn typed_fetch_in(
+        node_type: &'static str,
+        collection: Option<&'static str>,
+    ) -> impl Fn(String) -> GateFut + Send + Sync + 'static {
         move |id: String| -> GateFut {
             Box::pin(async move {
                 Ok(Some(PushNode {
                     row: json!({ "id": id, "node_type": node_type, "content": "x", "version": 1 }),
                     expected_cloud_version: None,
-                    collection_id: None,
+                    collection_id: collection.map(str::to_string),
                     version: 1,
                     local_modified_at: Utc::now(),
                     local_parent_id: LocalParent::Root,
@@ -4173,18 +4082,16 @@ mod tests {
         }
     }
 
-    /// Making a nested node a root files it into the default collection once the old
-    /// parent edge is gone (the cloud refuses a new membership while a parent edge
-    /// exists). Nothing is filed when the old edge stayed (the guard declined), and a
-    /// person is never filed.
+    /// Making a nested node a root needs no filing: an unfiled root is the normal state, so
+    /// once the old parent edge is gone nothing is posted (no member_of edge, no seed).
     #[tokio::test]
-    async fn promoting_a_nested_node_files_it_into_the_default_collection() {
+    async fn promoting_a_nested_node_to_a_root_files_it_nowhere() {
         use crate::push::test_server;
 
-        for (node_type, delete_rows, expect_post) in [
-            ("text", r#"[{"id":"e1"}]"#, true),
-            ("text", "[]", false),
-            ("person", r#"[{"id":"e1"}]"#, false),
+        for (node_type, delete_rows) in [
+            ("text", r#"[{"id":"e1"}]"#),
+            ("text", "[]"),
+            ("person", r#"[{"id":"e1"}]"#),
         ] {
             let script: Arc<test_server::Script> = Arc::new(move |_, path: &str| {
                 if path == "/rest/v1/relationships" {
@@ -4209,50 +4116,37 @@ mod tests {
             .await;
 
             let lines = request_lines(&requests.lock().unwrap());
-            let posts: Vec<_> = lines
-                .iter()
-                .filter(|(h, _)| h.starts_with("POST "))
-                .collect();
-            assert_eq!(
-                posts.len(),
-                usize::from(expect_post),
-                "{node_type} {delete_rows}: {lines:?}"
+            assert!(
+                lines.iter().all(|(h, _)| !h.starts_with("POST ")),
+                "{node_type} {delete_rows}: nothing is filed: {lines:?}"
             );
-            if expect_post {
-                assert!(
-                    lines[0].0.starts_with("DELETE "),
-                    "old edge goes first: {lines:?}"
-                );
-                let body: Value = serde_json::from_str(&posts[0].1).unwrap();
-                assert_eq!(body["in_node"], crate::push::DEFAULT_COLLECTION_ID);
-                assert_eq!(body["out_node"], "n-1");
-                assert_eq!(body["relationship_type"], "member_of");
-            }
         }
     }
 
-    /// The live push: a new parent edge for a child that sits under a parent drops its
-    /// cloud membership; a has_child delete for a child that is a root now files it.
-    /// A child that moved under another parent is not filed, and a child gone locally is
-    /// not touched.
+    /// The live push needs no membership bookkeeping for the retired default collection: a
+    /// new parent edge for a child sends the edge only (no membership delete, even when an
+    /// older state recorded the retired default membership), and a has_child delete for a
+    /// child that is a root now sends only the delete (an unfiled root is the normal state,
+    /// nothing is filed). Nothing is posted to the cloud for the retired collection.
     #[tokio::test]
-    async fn the_live_push_keeps_membership_in_step_with_a_move() {
+    async fn the_live_push_sends_only_the_edge_for_a_move() {
         use crate::push::test_server;
 
-        // Nested, and the cloud is known to hold the child's default membership: the
-        // has_child upsert is followed by the membership delete, and the base forgets it.
         let (base, _seen, requests) =
             test_server::spawn_recording(cloud_for_membership_moves()).await;
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(Mutex::new(
             SyncStateManager::load(dir.path().join("state.json")).unwrap(),
         ));
-        let held =
-            crate::push::postgrest::member_of_edge_id(crate::push::DEFAULT_COLLECTION_ID, "n-1");
-        state
-            .lock()
-            .await
-            .record_edge_endpoints(&held, crate::push::DEFAULT_COLLECTION_ID, "n-1");
+        let held = crate::push::postgrest::member_of_edge_id(
+            crate::push::LEGACY_DEFAULT_COLLECTION_ID,
+            "n-1",
+        );
+        state.lock().await.record_edge_endpoints(
+            &held,
+            crate::push::LEGACY_DEFAULT_COLLECTION_ID,
+            "n-1",
+        );
         let consumer = test_consumer_with_state(
             &base,
             placed_fetch("text", LocalParent::Under("p-1".into())),
@@ -4263,44 +4157,13 @@ mod tests {
             .await
             .unwrap();
         let lines = request_lines(&requests.lock().unwrap());
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 1, "only the edge goes out: {lines:?}");
         assert!(
             lines[0].0.starts_with("POST /rest/v1/relationships"),
             "{lines:?}"
         );
-        assert!(
-            lines[1].0.starts_with("DELETE ") && lines[1].0.contains("out_node=eq.n-1"),
-            "{lines:?}"
-        );
-        assert!(
-            state.lock().await.edge_endpoints(&held).is_none(),
-            "the dropped membership is no longer a base"
-        );
 
-        // A child nobody filed (created nested): only the edge goes out, no delete.
-        let (base, _seen, requests) =
-            test_server::spawn_recording(cloud_for_membership_moves()).await;
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(Mutex::new(
-            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
-        ));
-        let consumer = test_consumer_with_state(
-            &base,
-            placed_fetch("text", LocalParent::Under("p-1".into())),
-            Some(state),
-        );
-        consumer
-            .handle_rel_upsert(rel("r2", "node:p-1", "node:n-2", "has_child"), None)
-            .await
-            .unwrap();
-        let lines = request_lines(&requests.lock().unwrap());
-        assert_eq!(
-            lines.len(),
-            1,
-            "a new nested child costs no extra request: {lines:?}"
-        );
-
-        // Root after the delete: filed into the default collection.
+        // Root after the delete: only the delete, nothing filed.
         let (base, _seen, requests) =
             test_server::spawn_recording(cloud_for_membership_moves()).await;
         let consumer = test_consumer(&base, placed_fetch("text", LocalParent::Root));
@@ -4309,27 +4172,37 @@ mod tests {
             .await
             .unwrap();
         let lines = request_lines(&requests.lock().unwrap());
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].0.starts_with("DELETE "), "{lines:?}");
-        assert!(
-            lines[1].0.starts_with("POST /rest/v1/relationships"),
-            "{lines:?}"
-        );
-        assert!(lines[1].1.contains("member_of"), "{lines:?}");
+    }
 
-        // Moved under another parent: the delete is half of a move, nothing is filed.
-        let (base, _seen, requests) =
-            test_server::spawn_recording(cloud_for_membership_moves()).await;
-        let consumer = test_consumer(
-            &base,
-            placed_fetch("text", LocalParent::Under("p-2".into())),
-        );
+    /// A `member_of` edge into the retired default collection exists only in a device's local
+    /// copy: it is never pushed (the cloud has no such row, and the old heal would re-create it).
+    #[tokio::test]
+    async fn a_member_of_into_the_retired_default_collection_is_never_pushed() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = test_server::spawn(script).await;
+        let consumer = test_consumer(&base, typed_fetch("text"));
+
         consumer
-            .handle_rel_delete("node:p-1", "node:n-1", "has_child", None)
+            .handle_rel_upsert(
+                rel(
+                    "m1",
+                    "node:note-1",
+                    &format!("node:{}", crate::push::LEGACY_DEFAULT_COLLECTION_ID),
+                    "member_of",
+                ),
+                None,
+            )
             .await
             .unwrap();
-        let lines = request_lines(&requests.lock().unwrap());
-        assert_eq!(lines.len(), 1, "only the edge delete: {lines:?}");
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
     }
 
     /// The cloud's refusal of a membership edge for a node with a parent is final on the
@@ -4504,8 +4377,8 @@ mod tests {
             .has_pending_member_removal("coll-a", "note-1"));
     }
 
-    /// Three removals never reach the cloud: out of the default collection (the note
-    /// would become invisible to everyone else), a person's membership (the roster is
+    /// Three removals never reach the cloud: out of the retired default collection (the
+    /// cloud has no such row), a person's membership (the roster is
     /// changed through the people flows), and a node that is gone locally (its own
     /// delete carries the edge).
     #[tokio::test]
@@ -4518,13 +4391,16 @@ mod tests {
         consumer
             .handle_rel_delete(
                 "node:note-1",
-                &format!("node:{}", crate::push::DEFAULT_COLLECTION_ID),
+                &format!("node:{}", crate::push::LEGACY_DEFAULT_COLLECTION_ID),
                 "member_of",
                 None,
             )
             .await
             .unwrap();
-        assert!(requests.lock().unwrap().is_empty(), "default collection");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "retired default collection"
+        );
 
         let (base, _seen, requests) = test_server::spawn_recording(script.clone()).await;
         let consumer = test_consumer(&base, typed_fetch("person"));
@@ -4835,39 +4711,53 @@ mod tests {
         );
     }
 
-    /// A first-pushed root note is recorded as a member of its collection, a contact (a
-    /// person node) is not: it goes in as a plain row, with no membership at all.
+    /// A first-pushed root note filed into a named collection is recorded as a member of it;
+    /// an unfiled root (no collection) and a contact (a person node, a plain row) are
+    /// recorded as members of nothing, and nothing is recorded for the retired default id.
     #[tokio::test]
-    async fn a_pushed_contact_is_recorded_as_a_member_of_nothing() {
+    async fn only_a_root_filed_into_a_named_collection_is_recorded_as_a_member() {
         use crate::push::test_server;
-        for (node_type, recorded) in [("text", true), ("person", false)] {
+        for (case, recorded, rpc) in [
+            ("named", true, true),
+            ("unfiled", false, true),
+            ("retired", false, true),
+            ("person", false, false),
+        ] {
             let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
             let (base, seen) = test_server::spawn(script).await;
             let dir = tempfile::tempdir().unwrap();
             let state = Arc::new(Mutex::new(
                 SyncStateManager::load(dir.path().join("state.json")).unwrap(),
             ));
-            let consumer =
-                test_consumer_with_state(&base, typed_fetch(node_type), Some(state.clone()));
+            let collection = match case {
+                "named" => Some("c-own"),
+                "retired" => Some(crate::push::LEGACY_DEFAULT_COLLECTION_ID),
+                _ => None,
+            };
+            let node_type = if case == "person" { "person" } else { "text" };
+            let consumer = test_consumer_with_state(
+                &base,
+                typed_fetch_in(node_type, collection),
+                Some(state.clone()),
+            );
 
             consumer.handle_event(env_upsert("n-1")).await.unwrap();
 
-            let edge = crate::push::postgrest::member_of_edge_id(
-                crate::push::DEFAULT_COLLECTION_ID,
+            let st = state.lock().await;
+            let named = crate::push::postgrest::member_of_edge_id("c-own", "n-1");
+            let retired = crate::push::postgrest::member_of_edge_id(
+                crate::push::LEGACY_DEFAULT_COLLECTION_ID,
                 "n-1",
             );
-            assert_eq!(
-                state.lock().await.edge_endpoints(&edge).is_some(),
-                recorded,
-                "{node_type}"
-            );
+            assert_eq!(st.edge_endpoints(&named).is_some(), recorded, "{case}");
+            assert!(st.edge_endpoints(&retired).is_none(), "{case}");
             let paths = seen.lock().unwrap().clone();
             assert_eq!(
                 paths
                     .iter()
                     .any(|p| p.contains("rpc/insert_node_with_member_of")),
-                recorded,
-                "{node_type}: {paths:?}"
+                rpc,
+                "{case}: {paths:?}"
             );
         }
     }
@@ -5970,16 +5860,15 @@ mod tests {
              actually read: {:?}",
             seen.lock().unwrap()
         );
+        let seen_now = seen.lock().unwrap().clone();
         assert_eq!(
-            seen.lock()
-                .unwrap()
+            seen_now
                 .iter()
                 .filter(|p| *p == "/rest/v1/relationships")
                 .count(),
-            1,
-            "new_parent is None, so no has_child INSERT; the one bare POST to /rest/v1/relationships \
-             is the node's filing into the default collection now that it is a root: {:?}",
-            seen.lock().unwrap()
+            0,
+            "new_parent is None, so no has_child INSERT, and a node that is a root now is not \
+             filed anywhere (an unfiled root is normal): {seen_now:?}"
         );
     }
 

@@ -277,9 +277,8 @@ pub async fn ensure_private_collection(
 ) -> Result<String> {
     let row = private_collection_row(person_node_id, owner_name);
     let id = private_collection_id(person_node_id);
-    // A plain row insert, not the atomic insert-into-a-collection: that would file the
-    // collection into the workspace's open default collection and make its name and owner
-    // readable by every member. The cloud's own trigger makes the author its admin.
+    // A plain row insert, not the atomic insert-into-a-collection (which files a node into
+    // a collection): the cloud's own trigger makes the author the admin of this one.
     let existing = match writer.insert_node(jwt, &row, 1).await {
         Ok(WriteOutcome::Applied { .. }) => false,
         Ok(WriteOutcome::NotApplied) => {
@@ -818,8 +817,10 @@ mod tests {
         );
         let body: Value = serde_json::from_str(&seen[0].body).unwrap();
         assert!(
-            !seen[0].body.contains(crate::push::DEFAULT_COLLECTION_ID),
-            "the collection is not filed into the open default collection"
+            !seen[0]
+                .body
+                .contains(crate::push::LEGACY_DEFAULT_COLLECTION_ID),
+            "the collection is not filed into any other collection"
         );
         assert_eq!(body["id"], id);
         assert_eq!(body["node_type"], "collection");

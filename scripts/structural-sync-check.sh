@@ -13,8 +13,7 @@ set -uo pipefail
 
 SYNC=/Users/mayanktomar/nodespace/sync
 . "$(dirname "${BASH_SOURCE[0]}")/lib/dev-ref.sh"; ns_dev_ref || exit 1   # REF/URL from NS_SUPABASE_REF (non-production only)
-SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001
-BIN="$SYNC/target/debug/nodespaced"
+SCHEMA=tenant_demo; COLL=c0000000-0000-0000-0000-000000000001   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collectionBIN="$SYNC/target/debug/nodespaced"
 
 cd /Users/mayanktomar/nodespace; set -a; . ./.env; set +a
 

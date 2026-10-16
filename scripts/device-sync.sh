@@ -56,7 +56,7 @@ CORE="$ROOT/core"
 REF="vorydxpabgkmikbhwdse"
 SUPABASE_URL="https://$REF.supabase.co"
 SCHEMA="tenant_demo"
-COLLECTION="c0000000-0000-0000-0000-000000000001"   # shared collection both devices join
+COLLECTION="c0000000-0000-0000-0000-000000000001"   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
 
 DAEMON="$SYNC/target/debug/nodespaced"
 APP_BIN="$CORE/target/release/bundle/macos/NodeSpace.app/Contents/MacOS/nodespace-app"

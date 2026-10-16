@@ -7068,7 +7068,7 @@ mod tests {
     /// into the workspace's default open collection: the bind stores no landing
     /// collection, and every atomic insert names the default one.
     #[tokio::test]
-    async fn the_first_sweep_after_confirmation_files_nodes_into_the_default_collection() {
+    async fn the_first_sweep_after_confirmation_sends_nodes_unfiled() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
         let pg = postgrest_with(
             &[entry_row("tenant_acme", "Acme Inc", "person-ws-1")],
@@ -7106,9 +7106,12 @@ mod tests {
             pg.requests()
         );
         for call in &inserts {
-            assert_eq!(
-                call.json()["p_collection_id"],
-                nodespace_sync::push::DEFAULT_COLLECTION_ID
+            assert!(
+                call.json()
+                    .get("p_collection_id")
+                    .is_some_and(|c| c.is_null()),
+                "a note of a workspace bound without a collection goes in unfiled: {}",
+                call.json()
             );
         }
         svc.deactivate_locked().await;
