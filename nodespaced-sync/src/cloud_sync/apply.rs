@@ -724,7 +724,7 @@ tokio::task_local! {
 /// the subtree is still changing after [`MAX_JOURNAL_PASSES`] passes.
 ///
 /// With `skip_unedited`, a descendant the device holds exactly as last synced with the cloud (see
-/// [`unedited_since_sync`]) has no edit to lose: it is not recorded, only accounted for
+/// [`SyncedBase::is_held_by`]) has no edit to lose: it is not recorded, only accounted for
 /// at its current version so the delete accepts it, and an edit landing on it before
 /// the delete changes the version and sends it round again.
 async fn journal_subtree_until_stable(
@@ -8359,7 +8359,9 @@ mod tests {
         for id in &ids {
             assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
         }
-        let got: HashSet<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), ids.len(), "one record per node: {rows:?}");
+        let got: HashSet<_> = rows.into_iter().map(|e| e.node_id).collect();
         assert_eq!(got, ids.iter().cloned().collect::<HashSet<_>>());
     }
 
