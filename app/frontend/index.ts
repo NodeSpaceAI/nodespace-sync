@@ -12,12 +12,13 @@ import { invalidateStates, isolated, lockMayShow, revalidateStale } from './coll
 export const SYNC_EXTENSION_ID = 'nodespace-sync';
 
 /**
- * The workspace's default collection: the container every workspace holds from the start and that
- * sync files a note or collection in when it has no collection of its own (the cloud keeps rows
- * visible through a collection). It is a root of the sidebar tree, not something a person made, so
- * the tree does not show it: what was imported under it shows at the top level.
+ * The collection row older workspaces were seeded with ("Default Collection"). New workspaces have
+ * none: an unfiled root is a plain note with no collection. A device that synced before keeps its
+ * local copy of the row (and the notes filed under it), which is not something a person made, so
+ * the tree does not show it: what is under it shows at the top level. Inert where no such row
+ * exists.
  */
-export const DEFAULT_COLLECTION_ID = 'c0000000-0000-0000-0000-000000000001';
+export const LEGACY_DEFAULT_COLLECTION_ID = 'c0000000-0000-0000-0000-000000000001';
 
 let lastStatusKey: string | null = null;
 /** How often the answers are checked for age while the window is visible. */
@@ -43,10 +44,11 @@ const syncExtension: NodespaceExtension = {
       load: () => import('./account-card.svelte')
     }
   ],
-  // The sidebar tree does not show the workspace's default collection (ADR-082 section 3.3): a
+  // The sidebar tree does not show the retired default collection a device may still hold
+  // locally (ADR-082 section 3.3): a
   // collection whose only parent it is shows at the top level, instead of one level down behind a
   // row that holds everything.
-  collectionTreeRoots: () => [DEFAULT_COLLECTION_ID],
+  collectionTreeRoots: () => [LEGACY_DEFAULT_COLLECTION_ID],
   // The lock on a collection's row opens its roster (sync#535). Whether it shows is the database's
   // answer for that collection (collab-store.ts); a `when()` that throws hides the lock on that row.
   treeItemActions: [
@@ -55,7 +57,7 @@ const syncExtension: NodespaceExtension = {
       when: (item) =>
         isolated(
           `collection-lock when() for ${item?.nodeId}`,
-          () => isCollectionNodeType(item.nodeType) && item.nodeId !== DEFAULT_COLLECTION_ID && lockMayShow(item.nodeId),
+          () => isCollectionNodeType(item.nodeType) && item.nodeId !== LEGACY_DEFAULT_COLLECTION_ID && lockMayShow(item.nodeId),
           false
         ),
       load: () => import('./collection-lock-action.svelte')

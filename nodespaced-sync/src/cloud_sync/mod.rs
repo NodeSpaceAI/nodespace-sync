@@ -83,9 +83,10 @@ pub struct SyncConfig {
     pub schema: String,
     /// The collection the daemon's new nodes join (the atomic node+`member_of`
     /// target). Empty for a workspace bound by sign-in, which stores no collection:
-    /// new nodes then go into the workspace's default open collection
-    /// ([`nodespace_sync::push::DEFAULT_COLLECTION_ID`]); a database still bound to a
-    /// collection of its own keeps using it.
+    /// new root nodes then go in unfiled (no collection, no `member_of` edge, open
+    /// to every active member); a database still bound to a collection of its own keeps
+    /// using it. The retired default id ([`nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID`])
+    /// counts as none.
     pub collection: String,
     /// User identity tag (per-user paths and the keychain account).
     pub user_id: String,

@@ -28,8 +28,7 @@ export NODESPACE_HOME="$TMP/home/.nodespace"
 export NODESPACED_MODEL_PATH="$TMP/home/no-model.gguf"
 DB="$TMP/db"
 SOCK="$TMP/d.sock"
-COLL="c0000000-0000-0000-0000-000000000001"
-
+COLL="c0000000-0000-0000-0000-000000000001"   # the retired default id: no collection row exists any more; as a binding it means "unfiled", so new nodes are pushed with no collection
 # Boot the daemon, wait until it logs the resolved tenant, then stop it.
 #   $1 = schema to pass as --schema   $2 = log file
 boot() {

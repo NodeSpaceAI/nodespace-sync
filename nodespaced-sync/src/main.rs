@@ -368,7 +368,7 @@ fn effective_tenant(
 /// RESTRICTED collection instead — an explicitly-chosen non-legacy collection (a
 /// private tenant, or the intentional shared-*restricted* workspace of sync#303) is
 /// used verbatim.
-const LEGACY_SHARED_COLLECTION: &str = "c0000000-0000-0000-0000-000000000001";
+const LEGACY_SHARED_COLLECTION: &str = nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID;
 
 /// Whether `collection` is the retired shared-OPEN default ([`LEGACY_SHARED_COLLECTION`]).
 fn is_legacy_shared_collection(collection: &str) -> bool {

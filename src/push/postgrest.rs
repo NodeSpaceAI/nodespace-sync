@@ -81,13 +81,6 @@ pub enum InsertNodeOutcome {
     /// the local row against the cloud one (probe + LWW) rather than treat this as
     /// a push.
     ///
-    /// One exception, deliberate and narrow: a `collection` node also runs
-    /// [`PostgrestWriter::reconcile_placeholder_collection`], an OCC update that
-    /// replaces the placeholder title an FK-heal seeded. When it lands it *does*
-    /// bump the row's version and record its own echo entry, so a caller that
-    /// probes a collection right after this may see a version this call produced.
-    /// Harmless for reconciliation — the probe reads the live row either way — but
-    /// worth knowing before treating the outcome as "cloud untouched".
     AlreadyPresent,
     /// RLS rejected the INSERT (zero rows) — the node did not land.
     RlsRejected,
@@ -340,6 +333,44 @@ pub fn is_fk_violation(status: u16, body: &str) -> bool {
         .is_some_and(|c| c == SQLSTATE_FK_VIOLATION)
 }
 
+/// SQLSTATE PostgreSQL raises when a NOT NULL column gets a null.
+pub const SQLSTATE_NOT_NULL_VIOLATION: &str = "23502";
+
+/// Does the response indicate a NOT NULL violation (`23502`)? PostgREST answers 400.
+pub fn is_not_null_violation(status: u16, body: &str) -> bool {
+    if status != 400 && status != 409 {
+        return false;
+    }
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+        .is_some_and(|c| c == SQLSTATE_NOT_NULL_VIOLATION)
+}
+
+/// The cloud workspace refused a node filed in no collection (`23502`): it has not applied
+/// the migration that lets `insert_node_with_member_of` take a null collection. The
+/// node is not lost and not marked pushed; the push is offered again once the cloud is
+/// upgraded.
+#[derive(Debug)]
+pub struct CloudNeedsUnfiledInsert {
+    pub body: String,
+}
+
+impl std::fmt::Display for CloudNeedsUnfiledInsert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the cloud workspace is too old for this version of sync: it cannot take a note \
+             filed in no collection (cloud migration 25, 'no default collection', is not \
+             applied). Nothing was dropped; the note stays queued and is sent once the \
+             workspace is upgraded. Cloud said: {}",
+            self.body
+        )
+    }
+}
+
+impl std::error::Error for CloudNeedsUnfiledInsert {}
+
 /// A foreign-key violation (`23503`) on a cloud write, carried as a typed error
 /// so callers can recognize it (via `anyhow` downcast), materialize the missing
 /// referenced row, and retry — e.g. a relationship edge racing ahead of its
@@ -396,30 +427,14 @@ pub fn is_root_only_membership_refusal(err: &anyhow::Error) -> bool {
         .is_some_and(|c| c.body.contains(ROOT_ONLY_MEMBERSHIP_HINT))
 }
 
-/// The `relationships.in_node` foreign-key constraint name Postgres reports in a
-/// `23503` body — the edge's `in_node` (a `has_child` parent or a `member_of`
-/// collection endpoint). The FK-heal string-matches on it, so it lives as a
-/// named const (mirroring the `SQLSTATE_*` pattern): a schema rename then surfaces
-/// as a change here rather than silently disabling the heal.
-pub(crate) const RELATIONSHIPS_IN_NODE_FKEY: &str = "relationships_in_node_fkey";
-
 /// The relationship endpoint column names Postgres reports in a `23503` detail
 /// (`Key (in_node)=(…)` / `Key (out_node)=(…)`) — and, as substrings, inside the
 /// `relationships_{in,out}_node_fkey` constraint names too. The heal matches on
 /// these to decide which endpoint a FK body implicates, so they are single-sourced
 /// here rather than typed as literals at every match site (the endpoint detection
-/// in the edge-heal path and the collection gate above).
+/// in the edge-heal path).
 pub(crate) const COL_IN_NODE: &str = "in_node";
 pub(crate) const COL_OUT_NODE: &str = "out_node";
-
-/// Does a `23503` body implicate the atomic insert's collection endpoint —
-/// either by naming the collection id in the detail (`Key (in_node)=(<id>) is
-/// not present…`) or the [`RELATIONSHIPS_IN_NODE_FKEY`] constraint? Only then can
-/// seeding the collection's `nodes` row make a retry succeed; other FK failures
-/// stay faults.
-fn fk_violation_names_collection(body: &str, collection_id: &str) -> bool {
-    body.contains(collection_id) || body.contains(RELATIONSHIPS_IN_NODE_FKEY)
-}
 
 /// Classify a relationship-edge INSERT. Like [`classify_insert`], but a unique /
 /// PK violation (`23505`) is **idempotent success**: the edge has a deterministic
@@ -803,19 +818,20 @@ impl PostgrestWriter {
         Ok(outcome)
     }
 
-    /// Atomically INSERT a new node together with its `member_of` edge, via the
-    /// `insert_node_with_member_of` RPC (a single transaction — avoids the
+    /// Atomically INSERT a new node, with its `member_of` edge when it is filed into a
+    /// collection, via the `insert_node_with_member_of` RPC (a single transaction: no
     /// orphan window). The RPC lives in the tenant schema (T1).
     ///
-    /// Defense-in-depth for a fresh tenant: if the RPC FK-fails (`23503`)
-    /// because the collection's own `nodes` row does not exist yet (provisioning
-    /// owns that seed, but a not-yet-seeded tenant must not wedge every first
-    /// push), the collection row is materialized idempotently and the RPC is
-    /// retried exactly once.
+    /// An empty `collection_id` (or the retired [`super::LEGACY_DEFAULT_COLLECTION_ID`])
+    /// is an UNFILED root: the RPC is sent `p_collection_id: null` (the key must be
+    /// present) and inserts a plain `nodes` row with no edge, open to every active
+    /// member by the no-restricted-ancestor rule. A named collection is filed into as
+    /// before. A missing collection row is never seeded: a placeholder would be an open
+    /// collection the user never made.
     ///
-    /// An empty `collection_id` files the node into the workspace's default open
-    /// collection ([`super::DEFAULT_COLLECTION_ID`]): the sign-in bind stores no
-    /// landing collection, and no caller may send an empty one.
+    /// A cloud that has not applied the migration that accepts a null collection fails
+    /// the call with `23502`; that is returned as [`CloudNeedsUnfiledInsert`] and
+    /// nothing is dropped (the node stays unpushed and is offered again).
     ///
     /// A `23505` is **not** a write: see [`InsertNodeOutcome::AlreadyPresent`].
     pub async fn insert_node_with_member_of(
@@ -830,24 +846,19 @@ impl PostgrestWriter {
         // private collection whatever collection the caller named (ADR-085 §2): no other
         // collection may hold its first copy.
         let private = self.permit_node_row(node).await?;
-        let collection_id = match private.as_deref() {
-            Some(private) => private,
-            None => super::landing_collection(Some(collection_id)),
+        let collection: Option<&str> = match private.as_deref() {
+            Some(private) => Some(private),
+            None => super::named_collection(Some(collection_id)),
         };
-        let args = serde_json::json!({ "p_node": node, "p_collection_id": collection_id });
-        let (mut status, mut body) = self.call_insert_node_with_member_of(jwt, &args).await?;
-        // A missing default collection is seeded; a missing private collection is not (a
-        // placeholder would be an open collection holding a chat), the push fails instead.
-        if private.is_none()
-            && is_fk_violation(status, &body)
-            && fk_violation_names_collection(&body, collection_id)
+        let args = serde_json::json!({ "p_node": node, "p_collection_id": collection });
+        let (status, body) = self.call_insert_node_with_member_of(jwt, &args).await?;
+        // Only the edge column of the old RPC means "cloud too old"; a NOT NULL on a node column
+        // is a different fault and stays an ordinary error.
+        if collection.is_none()
+            && is_not_null_violation(status, &body)
+            && body.contains("relationships")
         {
-            warn!(
-                collection = collection_id,
-                "atomic node insert: collection row missing in cloud — seeding it and retrying once"
-            );
-            self.ensure_collection_node(jwt, collection_id).await?;
-            (status, body) = self.call_insert_node_with_member_of(jwt, &args).await?;
+            return Err(CloudNeedsUnfiledInsert { body: body.clone() }.into());
         }
         // The node already exists in cloud (a re-push, or a leftover row from an
         // earlier run — e.g. today's date page). The atomic RPC is all-or-nothing,
@@ -856,44 +867,28 @@ impl PostgrestWriter {
         // membership edge idempotently and report that the row is PRESENT but
         // UNWRITTEN — the caller reconciles the two sides.
         if is_unique_violation(status, &body) {
-            // Heal a missing collection the same way the first-push (FK-retry) path
-            // does: if the membership edge itself FK-fails because the collection's
-            // own `nodes` row is not yet in cloud, seed it and retry once — so the
-            // 23505 re-push branch reaches the same steady state as the first-push
-            // path instead of dropping the membership.
-            let ensured = if private.is_some() {
-                // Never seed a placeholder for a private collection (see above).
-                self.ensure_member_of(jwt, id, collection_id, None).await
-            } else {
-                self.ensure_member_of_healing_collection(jwt, id, collection_id)
-                    .await
-            };
-            match ensured {
-                Ok(_) => {}
-                // The row is in the cloud under a parent by now: the database files only
-                // a root, and that answer is final. The row is present and unwritten.
-                Err(e) if is_root_only_membership_refusal(&e) => {
-                    debug!(
-                        node = id,
-                        "re-push: the node is nested in the cloud, so it takes no membership edge"
-                    );
+            // An unfiled node has no edge to ensure. A node filed into a named
+            // collection gets its edge ensured; a missing collection row is never
+            // seeded (a placeholder would be a collection nobody made).
+            if let Some(collection) = collection {
+                match self.ensure_member_of(jwt, id, collection, None).await {
+                    Ok(_) => {}
+                    // The row is in the cloud under a parent by now: the database files only
+                    // a root, and that answer is final. The row is present and unwritten.
+                    Err(e) if is_root_only_membership_refusal(&e) => {
+                        debug!(
+                            node = id,
+                            "re-push: the node is nested in the cloud, so it takes no membership edge"
+                        );
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
             // No echo entry: the `nodes` row was NOT written, so there is no
             // Realtime round-trip of ours to suppress. Recording `version` here
             // would claim a cloud write that never happened, which both swallows a
             // genuine remote event at that version and makes the push conflict
             // path's `is_own_cloud_write` mistake a foreign edit for our own.
-            //
-            // A collection re-pushed onto a placeholder that a child's first push
-            // seeded still carries the placeholder title — reconcile the real local
-            // title over it. That OCC update records its own echo entry for the one
-            // write it actually performs.
-            if node.get("node_type").and_then(Value::as_str) == Some("collection") {
-                self.reconcile_placeholder_collection(jwt, id, node, version)
-                    .await;
-            }
             return Ok(InsertNodeOutcome::AlreadyPresent);
         }
         match classify_insert(status, &body, version)? {
@@ -1062,119 +1057,6 @@ impl PostgrestWriter {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         Ok((status, body))
-    }
-
-    /// Idempotently ensure a collection's `nodes` row exists — the FK target of
-    /// the atomic insert's `member_of` edge. A duplicate-key rejection (`23505`,
-    /// e.g. another device seeded it first) is success: the row being present is
-    /// the goal. Any other non-2xx is a fault for the caller's retry machinery.
-    async fn ensure_collection_node(&self, jwt: &str, collection_id: &str) -> Result<()> {
-        let row = serde_json::json!({
-            "id": collection_id,
-            "node_type": "collection",
-            "content": "Default Collection",
-            "properties": {},
-            "version": 1,
-        });
-        let resp = self
-            .auth(
-                self.http.post(table_url(&self.config.base_url, "nodes")),
-                jwt,
-            )
-            .header("Content-Profile", &self.config.schema)
-            .header("Prefer", "return=minimal")
-            .json(&row)
-            .send()
-            .await
-            .context("INSERT collection node request")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        if (200..300).contains(&status) {
-            // Our own write: record the echo entry so the pull stream doesn't
-            // re-apply it as a foreign change (same contract as `insert_node`).
-            self.echo
-                .record_cloud_write(collection_id, cloud_version_for_echo(1, collection_id));
-            return Ok(());
-        }
-        if is_unique_violation(status, &body) {
-            return Ok(());
-        }
-        bail!("collection node seed failed: HTTP {status}: {body}")
-    }
-
-    /// Ensure a `member_of(collection → node)` edge exists, healing a missing
-    /// collection the same way the first-push RPC path does. [`ensure_member_of`]
-    /// inserts the edge; if the collection's own `nodes` row is not yet in cloud
-    /// that insert FK-fails (`23503`). Seed the collection and retry the edge
-    /// exactly once — so the `23505` re-push branch of
-    /// [`insert_node_with_member_of`] reaches the same steady state as the
-    /// first-push path instead of dropping the membership behind an FK fault.
-    /// A FK that does NOT implicate the collection (`out_node` — the node itself,
-    /// which the `23505` guarantees is present) is not healable here and stays a
-    /// fault for the caller.
-    async fn ensure_member_of_healing_collection(
-        &self,
-        jwt: &str,
-        node_id: &str,
-        collection_id: &str,
-    ) -> Result<WriteOutcome> {
-        match self
-            .ensure_member_of(jwt, node_id, collection_id, None)
-            .await
-        {
-            Ok(outcome) => Ok(outcome),
-            Err(e) => match e.downcast_ref::<FkViolation>() {
-                Some(fk) if fk_violation_names_collection(&fk.body, collection_id) => {
-                    warn!(
-                        collection = collection_id,
-                        "membership edge FK-failed on a missing collection row — seeding it and retrying once"
-                    );
-                    self.ensure_collection_node(jwt, collection_id).await?;
-                    self.ensure_member_of(jwt, node_id, collection_id, None)
-                        .await
-                }
-                _ => Err(e),
-            },
-        }
-    }
-
-    /// Reconcile a collection's real title over the placeholder
-    /// [`ensure_collection_node`] seeds. That seed writes
-    /// `content: "Default Collection", version: 1` — the writer holds only the
-    /// collection id in the FK-heal path, never its real row. When the collection
-    /// is later pushed itself it finds its row already present (`23505`) and would
-    /// otherwise keep the placeholder title forever. Overwrite it with the local
-    /// row via a best-effort OCC update keyed on the local version: it lands when
-    /// cloud still holds the row at that version (the fresh-tenant case — a
-    /// placeholder at v1 and a freshly-created collection at v1) and propagates to
-    /// peers through the version bump. If cloud is not at the local version (a
-    /// newer foreign edit, or a collection edited before its first sync) or the row
-    /// is a tombstone, the OCC harmlessly misses and reconciliation defers to the
-    /// normal conflict / reconciliation path — never clobbering a newer edit or
-    /// resurrecting a delete. Best-effort: a transport error is logged, not
-    /// propagated (the node itself IS present, which is what the caller reports).
-    async fn reconcile_placeholder_collection(
-        &self,
-        jwt: &str,
-        id: &str,
-        node: &Value,
-        version: i64,
-    ) {
-        match self.update_node(jwt, id, node, version, version + 1).await {
-            Ok(WriteOutcome::Applied { cloud_version }) => debug!(
-                collection = id,
-                cloud_version, "reconciled collection title over the seeded placeholder"
-            ),
-            Ok(WriteOutcome::NotApplied) => debug!(
-                collection = id,
-                "collection title reconciliation OCC-missed (cloud ahead / edited pre-sync / tombstoned) — deferring to the conflict path"
-            ),
-            Err(e) => warn!(
-                collection = id,
-                error = %e,
-                "collection title reconciliation update errored — best-effort, deferring to the conflict path"
-            ),
-        }
     }
 
     /// Idempotently ensure a `member_of(collection → node)` edge exists. Uses a
@@ -1420,23 +1302,6 @@ impl PostgrestWriter {
             return Ok(WriteOutcome::NotApplied);
         }
         classify_mutation(status, &body, 0)
-    }
-
-    /// File a node that became a root into the workspace's default collection (the
-    /// landing collection when it names none), healing a missing collection row. A
-    /// stored edge passes; the database only refuses a NEW edge for a node with a
-    /// parent, which a root is not.
-    pub async fn file_root_into_default_collection(
-        &self,
-        jwt: &str,
-        node_id: &str,
-    ) -> Result<WriteOutcome> {
-        // An admitted chat belongs in its private collection, never the default one.
-        if self.permit(Subject::Id(node_id), node_id).await? {
-            return Ok(WriteOutcome::NotApplied);
-        }
-        self.ensure_member_of_healing_collection(jwt, node_id, super::landing_collection(None))
-            .await
     }
 
     /// DELETE the `member_of(collection -> member)` edge: the node leaves that
@@ -1824,73 +1689,6 @@ impl PostgrestWriter {
                     .filter_map(|r| r.get("out_node").and_then(Value::as_str))
                     .map(str::to_string),
             );
-        }
-        Ok(found)
-    }
-
-    /// Which of `ids` the cloud holds (live, not deleted) with NO `has_child` edge
-    /// pointing at them and NO `member_of` edge of any collection: a node that is
-    /// neither nested nor filed. One batched read per 100 ids, each node with its
-    /// edge rows embedded in the same answer, so the two facts are read at one instant.
-    /// A node the cloud does not return (absent, or hidden from this user) is not in the
-    /// answer: only a row that was seen with no edges counts. An edge this user cannot read
-    /// (row-level security) reads as no edge, so the caller must have other evidence that
-    /// the node is not filed.
-    pub async fn unfiled_roots(
-        &self,
-        jwt: &str,
-        ids: &[String],
-    ) -> Result<std::collections::HashSet<String>> {
-        // A list naming a chat (or anything the gate withholds) is refused whole.
-        for id in ids {
-            self.permit_id(id).await?;
-        }
-        const BATCH: usize = 100;
-        let mut found = std::collections::HashSet::new();
-        for chunk in ids.chunks(BATCH) {
-            let resp = self
-                .auth(
-                    self.http.get(table_url(&self.config.base_url, "nodes")),
-                    jwt,
-                )
-                .query(&[
-                    ("id".to_string(), crate::postgrest_filter::in_filter(chunk)),
-                    ("is_deleted".to_string(), "eq.false".to_string()),
-                    (
-                        "select".to_string(),
-                        "id,relationships!out_node(relationship_type)".to_string(),
-                    ),
-                    (
-                        "relationships.relationship_type".to_string(),
-                        "in.(has_child,member_of)".to_string(),
-                    ),
-                    ("relationships.limit".to_string(), "1".to_string()),
-                ])
-                .header("Accept-Profile", &self.config.schema)
-                .send()
-                .await
-                .context("unfiled_roots request")?;
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            if !(200..300).contains(&status) {
-                bail!("PostgREST unfiled_roots failed: HTTP {status}: {body}");
-            }
-            let rows: Vec<Value> =
-                serde_json::from_str(&body).context("decode unfiled_roots response")?;
-            for row in &rows {
-                let Some(id) = row.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                // Only an embed that came back as an empty list is "no edges": a missing
-                // or malformed one says nothing.
-                if row
-                    .get("relationships")
-                    .and_then(Value::as_array)
-                    .is_some_and(Vec::is_empty)
-                {
-                    found.insert(id.to_string());
-                }
-            }
         }
         Ok(found)
     }
@@ -2873,39 +2671,12 @@ mod tests {
         assert!(err.downcast_ref::<FkViolation>().is_none());
     }
 
-    /// The seed-and-retry gate: only an FK body implicating the collection
-    /// (its id in the detail, or the `in_node` constraint name) qualifies —
-    /// an unrelated FK must surface as a fault, not trigger a futile seed.
-    #[test]
-    fn fk_collection_gate_requires_collection_or_in_node_constraint() {
-        let collection = "c0000000-0000-0000-0000-000000000001";
-        assert!(fk_violation_names_collection(FK_BODY, collection));
-        // Constraint name alone qualifies even without the id in the detail.
-        assert!(fk_violation_names_collection(
-            r#"{"code":"23503","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#,
-            collection
-        ));
-        // A different row's FK (neither the collection id nor in_node): no retry.
-        assert!(!fk_violation_names_collection(
-            r#"{"code":"23503","details":"Key (out_node)=(abc) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_out_node_fkey\""}"#,
-            collection
-        ));
-    }
-
-    /// The FK-heal string-matchers are single-sourced consts (F4): a schema rename
-    /// changes them in one place instead of silently drifting from scattered
-    /// literals. Pin their values and confirm the collection gate is driven by the
-    /// const, so a typo can't quietly disable the heal while the other detection
-    /// tests still pass on their own literal bodies.
+    /// The FK-heal string-matchers are single-sourced consts: a schema rename
+    /// changes them in one place instead of silently drifting from scattered literals.
     #[test]
     fn fk_match_consts_track_the_schema_names() {
-        assert_eq!(RELATIONSHIPS_IN_NODE_FKEY, "relationships_in_node_fkey");
         assert_eq!(COL_IN_NODE, "in_node");
         assert_eq!(COL_OUT_NODE, "out_node");
-        // The collection gate qualifies FK_BODY purely on the in_node constraint
-        // const (its id argument here matches nothing in the body).
-        assert!(FK_BODY.contains(RELATIONSHIPS_IN_NODE_FKEY));
-        assert!(fk_violation_names_collection(FK_BODY, "no-such-id"));
     }
 
     /// A landed soft delete is stamped into the echo guard's DELETE namespace,
@@ -2978,17 +2749,15 @@ mod tests {
         assert!(!echo.is_cloud_delete_echo("n1"));
     }
 
-    /// Fresh-tenant defense-in-depth: when the atomic RPC FK-fails because the
-    /// default collection `nodes` row was never seeded, the writer seeds the
-    /// collection row (bare INSERT) and retries the RPC exactly once.
+    /// A named collection whose row is missing in the cloud is never seeded with a
+    /// placeholder: the call fails with the typed FK fault after exactly one RPC and
+    /// no `nodes` POST (a placeholder would be a collection nobody made).
     #[tokio::test]
-    async fn atomic_insert_seeds_missing_collection_and_retries_once() {
+    async fn atomic_insert_does_not_seed_a_missing_named_collection() {
         use crate::push::test_server;
 
-        let script: Arc<test_server::Script> = Arc::new(|nth, path| match (path, nth) {
-            ("/rest/v1/rpc/insert_node_with_member_of", 1) => (409, FK_BODY.to_string()),
-            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
-            ("/rest/v1/nodes", _) => (201, String::new()),
+        let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (409, FK_BODY.to_string()),
             _ => (500, format!("unexpected request: {path}")),
         });
         let (base, seen) = test_server::spawn(script).await;
@@ -2998,24 +2767,61 @@ mod tests {
         );
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
 
-        let out = writer
-            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+        let err = writer
+            .insert_node_with_member_of("jwt", &node, "c-own", 1)
             .await
-            .unwrap();
+            .unwrap_err();
 
-        assert!(matches!(
-            out,
-            InsertNodeOutcome::Inserted { cloud_version: 1 }
-        ));
+        assert!(err.downcast_ref::<FkViolation>().is_some(), "{err:#}");
         assert_eq!(
             *seen.lock().unwrap(),
-            vec![
-                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
-                "/rest/v1/nodes".to_string(),
-                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
-            ],
-            "RPC → seed collection → RPC retry, in order, exactly once each"
+            vec!["/rest/v1/rpc/insert_node_with_member_of".to_string()],
+            "one RPC, no seed, no retry"
         );
+    }
+
+    /// An unmigrated cloud refuses a null collection with 23502 (NOT NULL on the edge).
+    /// The writer surfaces a clear typed error, sends nothing else (no seed, no retry
+    /// into another collection) and the node is not reported inserted, so the caller keeps
+    /// it queued.
+    #[tokio::test]
+    async fn an_unmigrated_cloud_refusing_a_null_collection_is_a_clear_error() {
+        use crate::push::test_server;
+
+        let not_null = r#"{"code":"23502","details":"Failing row contains (...).","hint":null,"message":"null value in column \"in_node\" of relation \"relationships\" violates not-null constraint"}"#;
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (400, not_null.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let echo = Arc::new(EchoGuard::new());
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            echo.clone(),
+        );
+        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
+
+        let err = writer
+            .insert_node_with_member_of("jwt", &node, "", 1)
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.downcast_ref::<CloudNeedsUnfiledInsert>().is_some(),
+            "{err:#}"
+        );
+        assert!(
+            err.to_string().contains("migration 25") && err.to_string().contains("stays queued"),
+            "{err:#}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "nothing else is sent");
+        assert!(!echo.is_own_cloud_write("n1", 1));
+        // A named collection's 23502 is a different fault and stays opaque.
+        let err = writer
+            .insert_node_with_member_of("jwt", &node, "c-own", 1)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<CloudNeedsUnfiledInsert>().is_none());
     }
 
     /// The atomic insert RPC does not write `lifecycle_status`, so an archived root
@@ -3083,13 +2889,18 @@ mod tests {
             .is_err());
     }
 
-    /// An atomic node insert never sends an empty collection: the writer files the node
-    /// into the workspace's default open collection, and passes a named one through.
+    /// An atomic node insert never sends an empty string or the retired default id as a
+    /// collection: an unfiled root is sent as an explicit JSON null (the key present), and
+    /// a named collection is passed through.
     #[tokio::test]
-    async fn an_empty_collection_is_replaced_by_the_default_collection() {
+    async fn an_unfiled_root_is_sent_with_a_null_collection() {
         use crate::push::test_server;
 
-        for (given, expected) in [("", crate::push::DEFAULT_COLLECTION_ID), ("c-own", "c-own")] {
+        for (given, expected) in [
+            ("", Value::Null),
+            (crate::push::LEGACY_DEFAULT_COLLECTION_ID, Value::Null),
+            ("c-own", json!("c-own")),
+        ] {
             let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
                 "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
                 _ => (500, format!("unexpected request: {path}")),
@@ -3110,6 +2921,10 @@ mod tests {
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
             let body: Value = serde_json::from_str(&requests[0].body).expect("JSON body");
+            assert!(
+                body.as_object().unwrap().contains_key("p_collection_id"),
+                "the key must be present: {body}"
+            );
             assert_eq!(
                 body["p_collection_id"], expected,
                 "collection given: {given:?}"
@@ -3130,7 +2945,7 @@ mod tests {
             _ => (500, format!("unexpected request: {path}")),
         });
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
-        let collection = "c0000000-0000-0000-0000-000000000001";
+        let collection = "c-own";
 
         for (parent, expected_path) in [
             (LocalParent::Root, "/rest/v1/rpc/insert_node_with_member_of"),
@@ -3263,13 +3078,7 @@ mod tests {
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
 
         let out = writer
-            .insert_new_node(
-                "jwt",
-                &node,
-                "c0000000-0000-0000-0000-000000000001",
-                1,
-                &LocalParent::Under("p".into()),
-            )
+            .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Under("p".into()))
             .await
             .unwrap();
 
@@ -3277,48 +3086,14 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec!["/rest/v1/nodes".to_string()]);
     }
 
-    /// The landing collection is the one given when it names something, else the default.
+    /// A collection is named only when it is non-empty and not the retired default id.
     #[test]
-    fn landing_collection_prefers_a_named_collection() {
-        use crate::push::{landing_collection, DEFAULT_COLLECTION_ID};
-        assert_eq!(landing_collection(None), DEFAULT_COLLECTION_ID);
-        assert_eq!(landing_collection(Some("")), DEFAULT_COLLECTION_ID);
-        assert_eq!(landing_collection(Some("c-own")), "c-own");
-    }
-
-    /// The collection seed racing another device's seed (23505 duplicate) is
-    /// benign — the row exists, which is the goal — so the RPC retry proceeds.
-    #[tokio::test]
-    async fn collection_seed_duplicate_is_benign() {
-        use crate::push::test_server;
-
-        let script: Arc<test_server::Script> = Arc::new(|nth, path| match (path, nth) {
-            ("/rest/v1/rpc/insert_node_with_member_of", 1) => (409, FK_BODY.to_string()),
-            ("/rest/v1/rpc/insert_node_with_member_of", _) => (201, String::new()),
-            ("/rest/v1/nodes", _) => (409, r#"{"code":"23505","message":"dup key"}"#.to_string()),
-            _ => (500, format!("unexpected request: {path}")),
-        });
-        let (base, seen) = test_server::spawn(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
-
-        let out = writer
-            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            out,
-            InsertNodeOutcome::Inserted { cloud_version: 1 }
-        ));
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            3,
-            "seed 23505 still retries the RPC"
-        );
+    fn named_collection_ignores_empty_and_the_retired_default() {
+        use crate::push::{named_collection, LEGACY_DEFAULT_COLLECTION_ID};
+        assert_eq!(named_collection(None), None);
+        assert_eq!(named_collection(Some("")), None);
+        assert_eq!(named_collection(Some(LEGACY_DEFAULT_COLLECTION_ID)), None);
+        assert_eq!(named_collection(Some("c-own")), Some("c-own"));
     }
 
     /// An FK violation that does NOT implicate the collection is not retried —
@@ -3340,7 +3115,7 @@ mod tests {
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
 
         let err = writer
-            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .insert_node_with_member_of("jwt", &node, "c-own", 1)
             .await
             .unwrap_err();
 
@@ -3356,120 +3131,15 @@ mod tests {
     /// row already exists in cloud.
     const UNIQUE_BODY: &str = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
 
-    /// The `23505` re-push branch must seed a missing collection the SAME way the
-    /// first-push FK-retry path does. The node already exists (RPC → 23505), but
-    /// the membership edge FK-fails because the collection's own `nodes` row is not
-    /// in cloud yet. The writer seeds the collection and retries the edge once —
-    /// so the membership lands instead of being dropped behind an FK fault.
+    /// A plain node re-pushed onto an existing row (`23505`) ensures the membership of the
+    /// collection it was filed into and stops: no content update, no seed.
     #[tokio::test]
-    async fn existing_node_23505_heals_missing_collection_for_membership() {
-        use crate::push::test_server;
-
-        // member_of edge: in_node = collection (missing) → the FK names in_node.
-        let member_fk = r#"{"code":"23503","details":"Key (in_node)=(c0000000-0000-0000-0000-000000000001) is not present in table \"nodes\".","message":"insert or update on table \"relationships\" violates foreign key constraint \"relationships_in_node_fkey\""}"#;
-        let script: Arc<test_server::Script> = Arc::new(move |nth, path| match (path, nth) {
-            ("/rest/v1/rpc/insert_node_with_member_of", _) => (409, UNIQUE_BODY.to_string()),
-            // First membership-edge attempt FK-fails (collection absent); after the
-            // seed the retry lands.
-            ("/rest/v1/relationships", 1) => (409, member_fk.to_string()),
-            ("/rest/v1/relationships", _) => (201, String::new()),
-            ("/rest/v1/nodes", _) => (201, String::new()),
-            _ => (500, format!("unexpected request: {path}")),
-        });
-        let (base, seen) = test_server::spawn(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        // A plain (non-collection) node, so the title-reconciliation gate stays shut.
-        let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
-
-        let out = writer
-            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
-            .await
-            .unwrap();
-
-        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
-                "/rest/v1/relationships".to_string(),
-                "/rest/v1/nodes".to_string(),
-                "/rest/v1/relationships".to_string(),
-            ],
-            "RPC(23505) → member_of edge(23503) → seed collection → member_of retry"
-        );
-    }
-
-    /// A collection re-pushed onto a placeholder its child's first push seeded
-    /// (`23505`) must overwrite the placeholder title with the real local row. After
-    /// ensuring membership, the writer issues an OCC content update (PATCH /nodes)
-    /// carrying the collection's real content. Without this the custom name would
-    /// stay "Default Collection" in cloud forever.
-    #[tokio::test]
-    async fn collection_repush_reconciles_placeholder_title() {
-        use crate::push::test_server;
-
-        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
-            if path == "/rest/v1/rpc/insert_node_with_member_of" {
-                (409, UNIQUE_BODY.to_string())
-            } else if path == "/rest/v1/relationships" {
-                // Membership edge lands (collection parent present).
-                (201, String::new())
-            } else if path.starts_with("/rest/v1/nodes") {
-                // The reconciliation OCC PATCH (query string carries the OCC filter)
-                // returns the representation of the row it wrote — version 2 → Applied.
-                (200, r#"[{"id":"coll-1","version":2}]"#.to_string())
-            } else {
-                (500, format!("unexpected request: {path}"))
-            }
-        });
-        let (base, seen) = test_server::spawn(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        let node = json!({
-            "id": "coll-1",
-            "node_type": "collection",
-            "content": "My Topic",
-            "version": 1,
-        });
-
-        let out = writer
-            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
-            .await
-            .unwrap();
-
-        // The node IS present but this call wrote nothing to its row, so the outcome
-        // says exactly that — the title reconciliation below is a separate, OCC-gated
-        // write with its own version bump.
-        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![
-                "/rest/v1/rpc/insert_node_with_member_of".to_string(),
-                "/rest/v1/relationships".to_string(),
-                // The reconcile is an OCC PATCH keyed on the local version (v1) — a
-                // newer cloud row or a tombstone would harmlessly miss this filter.
-                "/rest/v1/nodes?id=eq.coll-1&version=eq.1&is_deleted=eq.false".to_string(),
-            ],
-            "RPC(23505) → ensure membership → reconcile title via OCC PATCH (expected v1)"
-        );
-    }
-
-    /// The reconciliation gate is scoped to collections: a plain node re-pushed onto
-    /// an existing row (`23505`) ensures membership and stops — it must NOT issue a
-    /// content update, so the common date-page / re-push path takes no extra write.
-    #[tokio::test]
-    async fn existing_text_node_23505_skips_title_reconciliation() {
+    async fn existing_node_23505_ensures_its_named_membership_and_writes_nothing_else() {
         use crate::push::test_server;
 
         let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
             "/rest/v1/rpc/insert_node_with_member_of" => (409, UNIQUE_BODY.to_string()),
             "/rest/v1/relationships" => (201, String::new()),
-            // Any PATCH /nodes here would be an unwanted reconciliation → 500 fails it.
             _ => (500, format!("unexpected request: {path}")),
         });
         let (base, seen) = test_server::spawn(script).await;
@@ -3480,7 +3150,7 @@ mod tests {
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
 
         let out = writer
-            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .insert_node_with_member_of("jwt", &node, "c-own", 1)
             .await
             .unwrap();
 
@@ -3491,7 +3161,36 @@ mod tests {
                 "/rest/v1/rpc/insert_node_with_member_of".to_string(),
                 "/rest/v1/relationships".to_string(),
             ],
-            "a non-collection node takes no title-reconciliation PATCH"
+        );
+    }
+
+    /// An unfiled node already in the cloud (`23505`) has no edge to ensure: the only
+    /// request is the RPC, nothing is seeded or filed, and the outcome is `AlreadyPresent`.
+    #[tokio::test]
+    async fn existing_unfiled_node_23505_sends_no_edge_and_seeds_nothing() {
+        use crate::push::test_server;
+
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| match path {
+            "/rest/v1/rpc/insert_node_with_member_of" => (409, UNIQUE_BODY.to_string()),
+            _ => (500, format!("unexpected request: {path}")),
+        });
+        let (base, seen) = test_server::spawn(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let node =
+            json!({ "id": "n1", "node_type": "collection", "content": "Mine", "version": 1 });
+
+        let out = writer
+            .insert_node_with_member_of("jwt", &node, "", 1)
+            .await
+            .unwrap();
+
+        assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["/rest/v1/rpc/insert_node_with_member_of".to_string()],
         );
     }
 
@@ -3517,7 +3216,7 @@ mod tests {
         let node = json!({ "id": "n1", "node_type": "text", "content": "x", "version": 1 });
 
         let out = writer
-            .insert_node_with_member_of("jwt", &node, "c0000000-0000-0000-0000-000000000001", 1)
+            .insert_node_with_member_of("jwt", &node, "c-own", 1)
             .await
             .unwrap();
         assert!(matches!(out, InsertNodeOutcome::AlreadyPresent));
@@ -3776,11 +3475,6 @@ mod tests {
             .unwrap_err();
         assert!(is_withheld(&e), "delete_member_of_edges_of: {e:#}");
         let e = writer
-            .file_root_into_default_collection("jwt", "chat-1")
-            .await
-            .unwrap_err();
-        assert!(is_withheld(&e), "file_root_into_default_collection: {e:#}");
-        let e = writer
             .member_of_edges_present("jwt", &[("chat-1".to_string(), "c-1".to_string())])
             .await
             .unwrap_err();
@@ -3838,30 +3532,6 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(out, WriteOutcome::NotApplied), "{out:?}");
-    }
-
-    /// A node that became a root is filed into the default collection by a plain edge
-    /// insert (the stored-edge case passes the cloud's trigger).
-    #[tokio::test]
-    async fn a_new_root_is_filed_into_the_default_collection() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        writer
-            .file_root_into_default_collection("jwt", "n-1")
-            .await
-            .unwrap();
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].head.starts_with("POST /rest/v1/relationships"));
-        let body: Value = serde_json::from_str(&requests[0].body).unwrap();
-        assert_eq!(body["in_node"], crate::push::DEFAULT_COLLECTION_ID);
-        assert_eq!(body["out_node"], "n-1");
-        assert_eq!(body["relationship_type"], "member_of");
     }
 
     /// The cloud's refusal of a NEW membership edge for a node under a parent (`23514`,
@@ -3962,58 +3632,6 @@ mod tests {
         );
         assert!(writer
             .children_with_parent_edge("jwt", &["c-1".to_string()])
-            .await
-            .is_err());
-    }
-
-    /// A node is unfiled only when it came back with an empty edge list: one with an edge
-    /// row, one without the embed, and one not returned at all are not.
-    #[tokio::test]
-    async fn unfiled_roots_returns_only_nodes_read_with_no_edges() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, _| {
-            (
-                200,
-                r#"[{"id":"n-bare","relationships":[]},{"id":"n-filed","relationships":[{"relationship_type":"member_of"}]},{"id":"n-odd"}]"#
-                    .to_string(),
-            )
-        });
-        let (base, _seen, requests) = test_server::spawn_recording(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        let ids: Vec<String> = ["n-bare", "n-filed", "n-odd", "n-absent"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let found = writer.unfiled_roots("jwt", &ids).await.unwrap();
-        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["n-bare"]);
-        let reqs = requests.lock().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert!(reqs[0].head.contains("is_deleted=eq.false"));
-        assert!(
-            reqs[0]
-                .head
-                .contains("relationships.relationship_type=in.%28has_child%2Cmember_of%29")
-                || reqs[0]
-                    .head
-                    .contains("relationships.relationship_type=in.(has_child,member_of)")
-        );
-    }
-
-    /// A failed read is an error, never an empty answer.
-    #[tokio::test]
-    async fn unfiled_roots_errors_on_a_failed_read() {
-        use crate::push::test_server;
-        let script: Arc<test_server::Script> = Arc::new(|_, _| (503, "down".to_string()));
-        let (base, _seen, _requests) = test_server::spawn_recording(script).await;
-        let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
-            Arc::new(EchoGuard::new()),
-        );
-        assert!(writer
-            .unfiled_roots("jwt", &["n-1".to_string()])
             .await
             .is_err());
     }
