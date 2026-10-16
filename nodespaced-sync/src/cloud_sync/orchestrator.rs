@@ -321,11 +321,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         }
 
         // --- Step 1.5 — proactive refresh BEFORE using the token (Worker path only) ---
-        if let Some(result) = handles.refresh_if_due().await {
+        if let Some(result) = handles.refresh_if_due(&config.user_id).await {
             match result {
-                // The refresh token rotates on success, so re-persist the latest.
-                Ok(RefreshOutcome::Refreshed) => handles.persist_session(&config.user_id).await,
-                Ok(RefreshOutcome::Skipped) => {}
+                // The rotated refresh token was saved by the refresh itself.
+                Ok(RefreshOutcome::Refreshed | RefreshOutcome::Skipped) => {}
                 Ok(RefreshOutcome::ReauthRequired) => {
                     // The saved refresh token is dead — drop it so we don't retry it
                     // every boot; fall back to a real sign-in. A failed delete only
@@ -4141,8 +4140,8 @@ fn membership_key(collection: &str, member: &str) -> String {
 /// The session therefore lasts **until logout** (or until the refresh token dies),
 /// never the access-token lifetime. Single auth owner: it refreshes through the
 /// same `token_store` + `refresh_lock` as the boundary refresh (Step 1.5) via
-/// `refresh_if_due`, which redeems the refresh grant at the Worker's `POST /token`
-/// (the only backend) — so the two never race the rotating refresh token and the
+/// `refresh_if_due`, which redeems the refresh grant directly at Supabase Auth
+/// (the only path) — so the two never race the rotating refresh token and the
 /// session survives past the access-token lifetime. Stops on cancel, a
 /// closed bus (sync service gone), a cleared store (logout), or a dead refresh
 /// token.
@@ -4208,21 +4207,19 @@ async fn run_in_session_token_refresh(
             _ = tokio::time::sleep(sleep_dur) => {}
         }
 
-        let Some(result) = handles.refresh_if_due().await else {
-            // No refresh backend configured at all (neither a Worker URL nor a
-            // Supabase project URL) — a real Sync config never hits this. Nothing to
-            // refresh against, so the access token will expire; log clearly rather
-            // than spin the outer loop on silent 401s.
+        let Some(result) = handles.refresh_if_due(&user_id).await else {
+            // No Supabase URL or anon key configured — a real Sync config never hits
+            // this. Nothing to refresh against, so the access token will expire; log
+            // clearly rather than spin the outer loop on silent 401s.
             warn!(
-                "in-session refresh: no refresh backend configured — session cannot be \
+                "in-session refresh: Supabase URL or anon key not configured — session cannot be \
                  refreshed; sync will stop when the access token expires. Restart to re-authenticate"
             );
             return;
         };
         match result {
             Ok(RefreshOutcome::Refreshed) => {
-                // Rotating refresh token changed — re-persist the latest.
-                handles.persist_session(&user_id).await;
+                // The rotated refresh token was saved by the refresh itself.
                 match handles.current_token().await {
                     Some(entry) => {
                         // Publishing drives the realtime leave+re-join and rotates the
@@ -10621,7 +10618,8 @@ mod tests {
             secrets: Arc::new(crate::auth::keychain::InMemoryStoreFactory::default()),
             token_store: TokenStore::new(),
             auth_state_tx,
-            worker_url: None,
+            supabase_url: String::new(),
+            anon_key: String::new(),
             refresh_lock: Arc::new(Mutex::new(RefreshGate::default())),
             sync_state: Arc::new(Mutex::new(sync_state)),
             schema: "tenant_test".to_string(),
@@ -10717,14 +10715,15 @@ mod tests {
         assert!(res.is_ok(), "should return promptly when logged out");
     }
 
-    /// The only refresh backend is the Worker at the configured host: a due
-    /// token is redeemed with the refresh grant at `POST {worker_url}/token`, and
-    /// the rotated refresh token lands in the store.
+    /// A due token is redeemed with the refresh grant directly at the configured
+    /// Supabase Auth URL, and the rotated refresh token lands in the store AND in
+    /// the workspace's keychain item.
     #[tokio::test]
-    async fn refresh_if_due_redeems_the_grant_at_the_configured_worker() {
-        let worker = crate::auth::fake_worker::FakeWorker::start().await;
+    async fn refresh_if_due_redeems_the_grant_at_supabase_auth_and_saves_the_rotation() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
         let (mut handles, _dir) = test_handles();
-        handles.worker_url = Some(worker.url.clone());
+        handles.supabase_url = auth.url.clone();
+        handles.anon_key = "anon".into();
         handles
             .token_store
             .set(TokenEntry {
@@ -10734,25 +10733,31 @@ mod tests {
             })
             .await;
 
-        let outcome = handles.refresh_if_due().await;
+        let outcome = handles.refresh_if_due("u1").await;
         assert!(
             matches!(outcome, Some(Ok(RefreshOutcome::Refreshed))),
             "got {outcome:?}"
         );
-        let reqs = worker.token_requests();
+        let reqs = auth.refresh_requests();
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0]["grant_type"], "refresh_token");
         assert_eq!(reqs[0]["refresh_token"], "rt");
+        assert!(
+            auth.token_requests().is_empty(),
+            "the Worker's /token is not on the refresh path"
+        );
         let cur = handles.token_store.current().await.unwrap();
         assert_eq!(cur.refresh_token.as_deref(), Some("refreshed-rt"));
+        let saved = crate::auth::session::load(&*handles.secrets.store_for("tenant_test"), "u1")
+            .expect("rotation saved to the keychain");
+        assert_eq!(saved.refresh_token, "refreshed-rt");
     }
 
-    /// With no Worker host configured there is genuinely
+    /// With no Supabase URL / anon key configured there is genuinely
     /// nothing to refresh against, so the handle returns `None` and the in-session
     /// loop logs + stops rather than spinning.
     #[tokio::test]
     async fn refresh_if_due_none_when_no_backend_configured() {
-        let (handles, _dir) = test_handles(); // no Worker host
+        let (handles, _dir) = test_handles(); // no Supabase URL
         handles
             .token_store
             .set(TokenEntry {
@@ -10762,8 +10767,8 @@ mod tests {
             })
             .await;
         assert!(
-            handles.refresh_if_due().await.is_none(),
-            "no Worker host ⇒ no refresh backend"
+            handles.refresh_if_due("u1").await.is_none(),
+            "no Supabase URL ⇒ nothing to refresh against"
         );
     }
 

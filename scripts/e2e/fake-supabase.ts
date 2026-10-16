@@ -7,6 +7,7 @@
 //   /__e2e/failrpc  control: POST {dev,name,on} makes REST calls of rpc/<name> from that device fail (503) while the rest of REST works
 //   /__e2e/failwrites control: POST {dev,table,on,methods?} makes writes (POST/PATCH/DELETE, or only the listed methods) to /rest/v1/<table> from that device fail (503) while reads and every other table work
 //   /__e2e/ttl       control: POST {seconds} sets the lifetime of the access tokens issued from now on (default 3600)
+//   /__e2e/failrefresh control: POST {responses:[{status,retryAfter?}...]} makes the next refresh-token grants fail in that order (e.g. 503, 503, 429 with Retry-After), then refreshes work again; GET /__e2e/refreshes returns {ok, failed, pending}
 //   /__e2e/logouts  control: GET the query strings of the /auth/v1/logout calls so far (the daemon must send scope=local)
 //   /__e2e/rtdrop    control: POST {dev,table,on} stops Realtime rows of that table reaching that device (the REST side is untouched)
 //   /__e2e/partition control: POST {dev,on} makes REST/realtime for that device (anon-key `dev` claim) fail (503), to simulate being offline
@@ -34,6 +35,8 @@ const devOf = (req: Request) => devFromKey(req.headers.get("apikey") ?? "");
 const codes = new Map<string, { user: User; challenge: string }>();
 const refresh = new Map<string, User>();
 
+const refreshFailures: { status: number; retryAfter?: number }[] = []; // consumed one per refresh_token grant
+const refreshStats = { ok: 0, failed: 0 };
 const logouts: string[] = []; // query strings of the logout calls
 let ttl = 3600; // access-token lifetime in seconds; /__e2e/ttl shortens it so the daemon's in-session refresh path runs often
 const s256 = (v: string) => createHash("sha256").update(v).digest("base64url");
@@ -107,6 +110,11 @@ Bun.serve({
       const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? failedWrites.set(k, Array.isArray(b.methods) ? new Set(b.methods.map((m: string) => m.toUpperCase())) : null) : failedWrites.delete(k);
       log("failwrites", k, b.on, b.methods ?? "all writes"); return json({ ok: true });
     }
+    if (p === "/__e2e/failrefresh" && req.method === "POST") {
+      const b: any = await req.json(); refreshFailures.splice(0, refreshFailures.length, ...(b.responses ?? []));
+      log("failrefresh", JSON.stringify(refreshFailures)); return json({ ok: true });
+    }
+    if (p === "/__e2e/refreshes") return json({ ...refreshStats, pending: refreshFailures.length });
     if (p === "/__e2e/ttl" && req.method === "POST") {
       const b: any = await req.json(); ttl = b.seconds > 0 ? b.seconds : 3600; log("ttl", ttl); return json({ ok: true });
     }
@@ -136,6 +144,14 @@ Bun.serve({
         return json(session(c.user));
       }
       if (gt === "refresh_token") {
+        if (!req.headers.get("apikey")) return json({ message: "No API key found in request" }, 401); // GoTrue behind the gateway requires it
+        const injected = refreshFailures.shift();
+        if (injected) {
+          refreshStats.failed++;
+          return new Response(JSON.stringify({ code: injected.status, error_code: "e2e_injected", msg: "e2e injected refresh failure" }),
+            { status: injected.status, headers: { "content-type": "application/json", ...(injected.retryAfter ? { "retry-after": String(injected.retryAfter) } : {}) } });
+        }
+        refreshStats.ok++;
         const u = refresh.get(body.refresh_token); if (!u) return json({ error: "invalid_grant", error_description: "Invalid Refresh Token" }, 400);
         refresh.delete(body.refresh_token); return json(session(u));
       }

@@ -1,5 +1,8 @@
 //! A fake Worker for tests: serves `POST /token` over loopback HTTP and records
 //! every request. No network beyond `127.0.0.1`, no real Worker, no Supabase.
+//! It also answers Supabase Auth's refresh grant (`POST /auth/v1/token`), so a
+//! test can point the daemon's Supabase URL at it; those requests are recorded
+//! apart from the Worker's (`refresh_requests`).
 //!
 //! It models the parts of the Worker the daemon depends on: a single-use code
 //! bound to `{challenge, workspace}`; `S256(verifier) == challenge` checked at
@@ -53,6 +56,8 @@ struct Inner {
     /// code -> (challenge, workspace)
     codes: HashMap<String, (String, String)>,
     requests: Vec<serde_json::Value>,
+    /// `POST /auth/v1/token?grant_type=refresh_token` bodies (Supabase Auth's route).
+    refresh_requests: Vec<serde_json::Value>,
     refresh_status: &'static str,
     refresh_body: String,
     next_code: u32,
@@ -78,6 +83,7 @@ impl FakeWorker {
             access_token: access_token(),
             codes: HashMap::new(),
             requests: Vec::new(),
+            refresh_requests: Vec::new(),
             refresh_status: "200 OK",
             refresh_body: r#"{"access_token":"refreshed-jwt","refresh_token":"refreshed-rt","expires_in":3600}"#
                 .to_string(),
@@ -113,6 +119,11 @@ impl FakeWorker {
         code
     }
 
+    /// Every refresh-grant body received at the Supabase Auth route, in order.
+    pub fn refresh_requests(&self) -> Vec<serde_json::Value> {
+        self.inner.lock().unwrap().refresh_requests.clone()
+    }
+
     /// Every `POST /token` body received so far, in order.
     pub fn token_requests(&self) -> Vec<serde_json::Value> {
         self.inner.lock().unwrap().requests.clone()
@@ -129,7 +140,7 @@ impl FakeWorker {
         self.inner.lock().unwrap().access_token = token.to_string();
     }
 
-    /// How the Worker answers the refresh grant from now on.
+    /// How the Supabase Auth refresh route answers from now on.
     pub fn set_refresh_response(&self, status_line: &'static str, body: &str) {
         let mut g = self.inner.lock().unwrap();
         g.refresh_status = status_line;
@@ -165,7 +176,13 @@ async fn serve(mut sock: tokio::net::TcpStream, shared: Arc<Mutex<Inner>>) {
         }
     }
     let first = head.lines().next().unwrap_or_default();
-    let (status, body) = if first.starts_with("POST /token ") {
+    let (status, body) = if first.starts_with("POST /auth/v1/token?grant_type=refresh_token ") {
+        let req: serde_json::Value =
+            serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
+        let mut g = shared.lock().unwrap();
+        g.refresh_requests.push(req);
+        (g.refresh_status, g.refresh_body.clone())
+    } else if first.starts_with("POST /token ") {
         let req: serde_json::Value =
             serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
         handle_token(&shared, req)
@@ -219,7 +236,6 @@ fn handle_token(shared: &Arc<Mutex<Inner>>, req: serde_json::Value) -> (&'static
             }
             ("200 OK", body.to_string())
         }
-        Some("refresh_token") => (g.refresh_status, g.refresh_body.clone()),
         _ => (
             "400 Bad Request",
             r#"{"error":"unsupported_grant_type"}"#.into(),

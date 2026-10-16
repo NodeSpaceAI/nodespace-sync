@@ -32,13 +32,9 @@
 //! - **Proactive scheduler task.** Done: the orchestrator's in-session
 //!   token refresh task wakes one minute inside the margin window
 //!   ([`refresh::REFRESH_MARGIN`], 3 minutes) and calls `refresh_if_due`.
-//! - **Worker-side refresh-token issuance.** The current Worker
-//!   `/token` happy-path doesn't return a `refresh_token` (verified
-//!   in `pkce::TokenResponse` — only `access_token` is decoded). The
-//!   refresh primitive POSTs `grant_type=refresh_token` regardless;
-//!   if the Worker rejects (404 / 400), we surface `ReauthRequired`
-//!   so the desktop prompts for re-login. Real refresh becomes
-//!   functional the moment the Worker grows the grant.
+//!
+//! The refresh grant goes directly to Supabase Auth; the Worker serves only the
+//! sign-in code exchange.
 
 #[cfg(test)]
 pub(crate) mod fake_worker;

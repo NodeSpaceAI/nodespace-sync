@@ -749,7 +749,8 @@ impl CloudSyncSvc {
             secrets: self.secrets.clone(),
             token_store: self.token_store.clone(),
             auth_state_tx: self.auth_state_tx.clone(),
-            worker_url: self.config.worker_url().ok(),
+            supabase_url: self.config.base_url.clone(),
+            anon_key: self.config.anon_key.clone(),
             refresh_lock: self.refresh_lock.clone(),
             sync_state,
             schema,
@@ -773,10 +774,11 @@ pub struct OrchestratorHandles {
     pub secrets: Arc<dyn SecretStoreFactory>,
     pub token_store: TokenStore,
     pub auth_state_tx: watch::Sender<AuthState>,
-    /// The Worker base URL the refresh grant is redeemed at, from
-    /// `NODESPACED_SYNC_HOST`. `None` when the host is missing or invalid (sync
-    /// unavailable): there is then nothing to refresh against.
-    pub worker_url: Option<String>,
+    /// The Supabase project URL and anon key the refresh grant is redeemed with
+    /// (`NODESPACED_SYNC_SUPABASE_URL`, `NODESPACED_SYNC_ANON_KEY`). Either empty
+    /// means sync is unavailable and there is nothing to refresh against.
+    pub supabase_url: String,
+    pub anon_key: String,
     pub refresh_lock: Arc<Mutex<RefreshGate>>,
     /// Per-user sync state — the `sync_seq` cursor the reconnect replay (T9/T10)
     /// reads and advances.
@@ -821,12 +823,32 @@ impl OrchestratorHandles {
 
     /// Proactive refresh through this handle's `token_store` + `refresh_lock` +
     /// `auth_state_tx` — the trio that always travels together at every refresh
-    /// call site (boundary refresh, in-session refresh). The grant is redeemed at
-    /// the Worker's `POST /token`; there is no other backend. Returns `None` only
-    /// when no Worker host is configured.
-    pub async fn refresh_if_due(&self) -> Option<Result<RefreshOutcome, anyhow::Error>> {
-        let worker_url = self.worker_url.clone()?;
-        let config = RefreshConfig::worker(worker_url);
+    /// call site (boundary refresh, in-session refresh, `TriggerSync`). The grant
+    /// is redeemed directly at Supabase Auth; the Worker is not involved. The
+    /// rotated refresh token is saved to the workspace's keychain item before the
+    /// in-memory store sees it. Returns `None` only when the Supabase URL or anon
+    /// key is not configured.
+    pub async fn refresh_if_due(
+        &self,
+        user_id: &str,
+    ) -> Option<Result<RefreshOutcome, anyhow::Error>> {
+        if self.supabase_url.is_empty() || self.anon_key.is_empty() {
+            return None;
+        }
+        let mut config = RefreshConfig::new(self.supabase_url.clone(), self.anon_key.clone());
+        if !self.schema.is_empty() {
+            let (secrets, schema, user_id) = (
+                self.secrets.clone(),
+                self.schema.clone(),
+                user_id.to_owned(),
+            );
+            config = config.with_persist(Arc::new(move |refresh_token: &str| {
+                let store = secrets.store_for(&schema);
+                if let Err(e) = crate::auth::session::save(&*store, &user_id, refresh_token) {
+                    report_session_save_failure(&SESSION_SAVE_WARNED, &e);
+                }
+            }));
+        }
         Some(
             refresh_if_due(
                 &self.token_store,
