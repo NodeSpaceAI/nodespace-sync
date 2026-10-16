@@ -108,6 +108,42 @@ impl TokenStore {
         cleared
     }
 
+    /// `true` when the store currently holds an entry whose refresh token is
+    /// `refresh_token`.
+    pub async fn holds_refresh_token(&self, refresh_token: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|e| e.refresh_token.as_deref() == Some(refresh_token))
+    }
+
+    /// Replace the entry **only if** the store still holds the one whose refresh
+    /// token is `redeemed` (compare-and-set). Returns `true` if it replaced.
+    ///
+    /// A refresh redeems a refresh token over HTTP without the store lock held. A
+    /// sign-out (store emptied) or a fresh sign-in (store holds another token) that
+    /// lands in that window must stand: a plain [`set`](Self::set) would resurrect
+    /// the signed-out session or overwrite the new one with the spent lineage.
+    pub async fn set_if_refresh_token(&self, redeemed: &str, entry: TokenEntry) -> bool {
+        let replaced = {
+            let mut guard = self.inner.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|e| e.refresh_token.as_deref() == Some(redeemed))
+            {
+                *guard = Some(entry);
+                true
+            } else {
+                false
+            }
+        };
+        if replaced {
+            self.notify.notify_waiters();
+        }
+        replaced
+    }
+
     /// Read a snapshot. Returns `None` if no sign-in has happened yet
     /// (initial daemon boot) or if `clear` was called after a failed
     /// refresh.
@@ -226,5 +262,34 @@ mod tests {
     async fn clear_if_unchanged_is_a_noop_on_empty_store() {
         let store = TokenStore::new();
         assert!(!store.clear_if_unchanged("anything").await);
+    }
+
+    #[tokio::test]
+    async fn set_if_refresh_token_replaces_only_the_redeemed_lineage() {
+        let now = Utc::now();
+        let store = TokenStore::new();
+        store.set(entry_with_token("old", now)).await;
+        let mut next = entry_with_token("next", now);
+        next.refresh_token = Some("rt2".into());
+        assert!(store.set_if_refresh_token("rt", next).await);
+        assert_eq!(store.current().await.unwrap().access_token, "next");
+
+        // The store moved on (fresh sign-in): a stale redeemed token does not win.
+        assert!(
+            !store
+                .set_if_refresh_token("rt", entry_with_token("stale", now))
+                .await
+        );
+        assert_eq!(store.current().await.unwrap().access_token, "next");
+
+        // Signed out: nothing is resurrected.
+        store.clear().await;
+        assert!(
+            !store
+                .set_if_refresh_token("rt2", entry_with_token("zombie", now))
+                .await
+        );
+        assert!(store.current().await.is_none());
+        assert!(!store.holds_refresh_token("rt2").await);
     }
 }

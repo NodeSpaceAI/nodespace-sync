@@ -842,12 +842,21 @@ impl OrchestratorHandles {
                 self.schema.clone(),
                 user_id.to_owned(),
             );
-            config = config.with_persist(Arc::new(move |refresh_token: &str| {
-                let store = secrets.store_for(&schema);
-                if let Err(e) = crate::auth::session::save(&*store, &user_id, refresh_token) {
-                    report_session_save_failure(&SESSION_SAVE_WARNED, &e);
-                }
-            }));
+            let (forget_secrets, forget_schema, forget_user) =
+                (secrets.clone(), schema.clone(), user_id.clone());
+            config = config
+                .with_persist(Arc::new(move |refresh_token: &str| {
+                    let store = secrets.store_for(&schema);
+                    if let Err(e) = crate::auth::session::save(&*store, &user_id, refresh_token) {
+                        report_session_save_failure(&SESSION_SAVE_WARNED, &e);
+                    }
+                }))
+                .with_forget(Arc::new(move || {
+                    let store = forget_secrets.store_for(&forget_schema);
+                    if let Err(e) = crate::auth::session::clear(&*store, &forget_user) {
+                        warn!(error = %e, "could not remove a refresh token saved after its session ended");
+                    }
+                }));
         }
         Some(
             refresh_if_due(
