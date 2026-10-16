@@ -266,6 +266,13 @@ pub enum WorkspaceTerminal {
     Removed,
 }
 
+/// A catch-up request the cloud failed to answer (a throttle, an outage, a timeout, an unreadable answer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudRefusal {
+    /// The wait it asked for in a `Retry-After`.
+    pub retry_after: Option<std::time::Duration>,
+}
+
 /// Manages sync state persistence: cursor/epoch metadata to an atomic-write JSON
 /// file, and per-node sync state to an embedded SQLite table beside it.
 ///
@@ -276,13 +283,6 @@ pub enum WorkspaceTerminal {
 ///
 /// **Not thread-safe.** Intended to be owned by a single Tokio task. If
 /// multi-task access is needed, wrap in a `Mutex<SyncStateManager>`.
-/// A catch-up request the cloud failed to answer (a throttle, an outage, a timeout).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CloudRefusal {
-    /// The wait it asked for in a `Retry-After`.
-    pub retry_after: Option<std::time::Duration>,
-}
-
 pub struct SyncStateManager {
     /// Path of the atomic-write JSON metadata file.
     file_path: PathBuf,

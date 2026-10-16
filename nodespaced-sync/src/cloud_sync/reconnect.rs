@@ -193,6 +193,9 @@ pub async fn run_catch_up_cycle(
     progress_tx: &watch::Sender<String>,
     live: &LiveEdges,
 ) -> bool {
+    // A refusal noted by an earlier cycle (one nobody read, such as the startup cycle's)
+    // is not this cycle's.
+    sync_state.lock().await.take_cloud_refusal();
     // The workspace status comes first. A suspended or removed identity reads an EMPTY
     // `my_collection_ids()`, which taken literally is "access to every collection
     // lost" and would drop each synced subtree; suspension deletes nothing. So a
@@ -208,13 +211,7 @@ pub async fn run_catch_up_cycle(
         );
         return false;
     }
-    // A refusal noted by an earlier cycle (one nobody read, such as the startup cycle's)
-    // is not this cycle's.
-    let freezes = {
-        let mut st = sync_state.lock().await;
-        st.take_cloud_refusal();
-        st.capture_freezes()
-    };
+    let freezes = sync_state.lock().await.capture_freezes();
     // The cursor advance the replay computes is WITHHELD (returned, not persisted)
     // and released by persist_reconnect_cursor only once the access-aware membership
     // reconcile has run in this SAME cycle — the reconcile is the only step that
