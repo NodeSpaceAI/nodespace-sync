@@ -852,7 +852,12 @@ impl PostgrestWriter {
         };
         let args = serde_json::json!({ "p_node": node, "p_collection_id": collection });
         let (status, body) = self.call_insert_node_with_member_of(jwt, &args).await?;
-        if collection.is_none() && is_not_null_violation(status, &body) {
+        // Only the edge column of the old RPC means "cloud too old"; a NOT NULL on a node column
+        // is a different fault and stays an ordinary error.
+        if collection.is_none()
+            && is_not_null_violation(status, &body)
+            && body.contains("relationships")
+        {
             return Err(CloudNeedsUnfiledInsert { body: body.clone() }.into());
         }
         // The node already exists in cloud (a re-push, or a leftover row from an

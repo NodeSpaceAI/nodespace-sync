@@ -209,7 +209,11 @@ pub(crate) async fn first_local_person(ns: &NodeService) -> anyhow::Result<Optio
 /// symbolic ids never leave the device; neither does the local seeded person a
 /// member never binds (`seed`).
 pub(crate) fn is_pushable(id: &str, seed: Option<&str>) -> bool {
-    is_migratable_id(id) && seed != Some(id)
+    // The retired default collection's local row is never pushed: the cloud no longer has it,
+    // and a push would show a "Default Collection" again.
+    is_migratable_id(id)
+        && seed != Some(id)
+        && id != nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID
 }
 
 pub(crate) use nodespace_sync::built_in_policy::is_built_in_root;
@@ -703,6 +707,10 @@ mod tests {
         assert!(is_pushable("n-1", Some("seed")));
         assert!(!is_pushable("seed", Some("seed")));
         assert!(!is_pushable("", None));
+        assert!(!is_pushable(
+            nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID,
+            None
+        ));
         assert!(!is_pushable(
             nodespace_sync::device_local::SETTINGS_NODE_ID,
             None

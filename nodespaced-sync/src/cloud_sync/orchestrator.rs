@@ -3409,20 +3409,17 @@ impl PushSweepContext {
         );
     }
 
-    /// One membership sweep pass: replicate every SECONDARY collection membership
-    /// the cloud might be missing. A node's FIRST membership rides its atomic node
-    /// insert (`insert_node_with_member_of`), but a node in more than one
-    /// collection (a doc `member_of` both the Default collection and a topic
-    /// collection) has extra memberships with no atomic carrier. The live event
-    /// path can drop those under a cold-pull broadcast flood, and the
-    /// reconciliation replay can time out on a large tenant — so without this sweep
-    /// the topic collection stays empty on every other device and on a first pull.
+    /// One membership sweep pass: replicate every collection membership the cloud
+    /// might be missing. A root filed into a NAMED collection rides its atomic node
+    /// insert; a root pushed unfiled (no collection bound) carries nothing, so a note
+    /// filed in one collection here has its edge only from the live event, which can
+    /// be dropped (offline, a cold-pull flood). The sweep therefore offers every
+    /// membership not yet recorded as synced, and the live event path and the atomic
+    /// insert record theirs, so steady-state passes send nothing.
     ///
     /// Idempotent: `ensure_member_of` uses the deterministic `member_of_edge_id`, so
-    /// re-pushing a membership already in cloud (or a multi-membership node's
-    /// atomic-covered primary edge) is a benign no-op. Bounded to multi-membership
-    /// nodes and skipped-once-swept, so steady-state passes are cheap. Best-effort:
-    /// errors are logged and never stall node/edge sync.
+    /// re-pushing a membership already in cloud is a benign no-op. Skipped-once-swept
+    /// this session. Best-effort: errors are logged and never stall node/edge sync.
     async fn push_unsynced_memberships_once(
         &self,
         jwt: &str,
@@ -3439,11 +3436,19 @@ impl PushSweepContext {
         let edges = self
             .node_service
             .store()
-            .member_of_edges(2, &["person"])
+            .member_of_edges(1, &["person"])
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
 
-        // Keep only edges not yet swept this session, with cloud-holdable endpoints.
+        // Keep only edges not yet swept this session, with cloud-holdable endpoints, that
+        // are not already recorded as synced.
+        let known: HashSet<String> = self
+            .sync_state
+            .lock()
+            .await
+            .edge_endpoints_snapshot()
+            .into_keys()
+            .collect();
         let candidates: Vec<(String, String)> = {
             let swept = self.swept_memberships.lock().await;
             edges
@@ -3455,6 +3460,9 @@ impl PushSweepContext {
                         // has no such row, so the edge is never offered.
                         && collection != nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID
                         && !swept.contains(&membership_key(collection, member))
+                        && !known.contains(&nodespace_sync::push::postgrest::member_of_edge_id(
+                            collection, member,
+                        ))
                 })
                 .collect()
         };
@@ -9120,6 +9128,64 @@ mod tests {
         assert_eq!(posts.len(), 1, "only the other membership: {posts:?}");
         assert!(posts[0].contains(&ids[0]), "{posts:?}");
         assert!(!posts[0].contains(legacy), "{posts:?}");
+    }
+
+    /// A root pushed unfiled whose only membership is a named collection has no edge
+    /// from the insert; if the live event was dropped, the sweep sends it, and does not
+    /// send it again once it is recorded as synced.
+    #[tokio::test]
+    async fn the_membership_sweep_sends_the_only_membership_of_an_unfiled_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, _own) = local_node_with_edits(dir.path(), &[]).await;
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for name in ["X", "doc"] {
+            ids.push(
+                ns.create_node(nodespace_core::Node::new(
+                    "text".into(),
+                    name.into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap(),
+            );
+        }
+        ns.store()
+            .add_to_collection(&ids[1], &ids[0], &serde_json::json!({}))
+            .await
+            .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let posts = |seen: &Arc<std::sync::Mutex<Vec<SeenRequest>>>| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, p, _)| m == "POST" && p.starts_with("/rest/v1/relationships"))
+                .count()
+        };
+
+        // Recorded as synced: nothing to send.
+        state.lock().await.record_edge_endpoints(
+            &nodespace_sync::push::postgrest::member_of_edge_id(&ids[0], &ids[1]),
+            &ids[0],
+            &ids[1],
+        );
+        ctx.push_unsynced_memberships_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(posts(&seen), 0);
+
+        // Not recorded (the live event was dropped): the sweep sends it.
+        state.lock().await.forget_edge_endpoints(
+            &nodespace_sync::push::postgrest::member_of_edge_id(&ids[0], &ids[1]),
+        );
+        ctx.push_unsynced_memberships_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(posts(&seen), 1);
     }
 
     // ── AI chats in the sweeps (ADR-085 §3) ───────────────────────────────────────

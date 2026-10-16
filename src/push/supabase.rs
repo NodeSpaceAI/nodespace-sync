@@ -1718,6 +1718,15 @@ where
             return Ok(());
         }
 
+        // The retired default collection's local row never goes to the cloud.
+        if node_id == crate::push::LEGACY_DEFAULT_COLLECTION_ID {
+            debug!(
+                node_id,
+                "supabase push skip: retired default collection stays local"
+            );
+            return Ok(());
+        }
+
         // Break the self-feeding conflict loop: a node whose push just lost LWW had
         // its local edit journaled and its local node replaced. Re-pushing it right
         // away would only re-conflict, a churn that amplifies off a re-pull storm.
@@ -4195,6 +4204,26 @@ mod tests {
                 ),
                 None,
             )
+            .await
+            .unwrap();
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// The retired default collection's local row is never pushed by the live path.
+    #[tokio::test]
+    async fn the_retired_default_collection_row_is_never_pushed() {
+        use crate::push::test_server;
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = test_server::spawn(script).await;
+        let consumer = test_consumer(&base, typed_fetch("collection"));
+
+        consumer
+            .handle_node_upsert(crate::push::LEGACY_DEFAULT_COLLECTION_ID.into(), None)
             .await
             .unwrap();
 
