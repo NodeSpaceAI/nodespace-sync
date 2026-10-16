@@ -476,7 +476,7 @@ await step("10s", "a cloud that refuses M's catch-up reads is not hammered: with
   await post("rtdrop", { dev: "m", table: "nodes", on: true });
   await post("failreads", { dev: "m", table: "nodes", on: true, status: 429, retryAfter: 60 });
   let root: string | undefined;
-  let first = 0, during = 0, early = 0;
+  let before = 0, during = 0, early = 0;
   try {
     const results = await dO.client.importMarkdown(file);
     root = results[0]?.rootId as string | undefined;
@@ -486,7 +486,7 @@ await step("10s", "a cloud that refuses M's catch-up reads is not hammered: with
     await Bun.sleep(55000);
     early = (await refused()) - c0;
     await Bun.sleep(Math.max(0, 120000 - (Date.now() - t0)));
-    first = c0; during = (await refused()) - c0;
+    before = c0; during = (await refused()) - c0;
   } finally { await post("failreads", { dev: "m", table: "nodes", on: false }); await post("rtdrop", { dev: "m", table: "nodes", on: false }); }
   if (early !== 0) throw new Error(`M asked again ${early} time(s) within 55 s of a 429 with Retry-After 60`);
   if (during > 2) throw new Error(`M's catch-up was refused ${during} more times in 120 s (backoff expected at most 2)`);
@@ -497,7 +497,7 @@ await step("10s", "a cloud that refuses M's catch-up reads is not hammered: with
   try { await until("M shows the children of the import", async () => { onM = await kids(dM); return onM.length >= LINES ? true : null; }, 180000, 1000); }
   catch { throw new Error(`M shows ${onM.length} of ${LINES} children 180 s after the cloud recovered`); }
   if (onM.join(",") !== onO.join(",")) throw new Error(`M shows all ${LINES} children but in another order than O`);
-  return `${first} refusal(s) before the window, ${during} in 120 s, none in the first 55 s; after the recovery M shows the same ${onM.length} children as O`;
+  return `${before} refusal(s) before the window, ${during} in 120 s, none in the first 55 s; after the recovery M shows the same ${onM.length} children as O`;
 });
 
 // Archived is a synced state, not a reason to keep a node home (cloud-sync.md: `lifecycle_status` crosses devices). A scan that left an archived

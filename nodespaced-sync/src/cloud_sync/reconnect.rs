@@ -158,10 +158,11 @@ async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: 
 
 /// Keep the wait a failed request's cloud asked for, for the task that decides when the
 /// next cycle runs (see `catch_up_backoff`).
-async fn note_cloud_retry_after(sync_state: &Arc<Mutex<SyncStateManager>>, err: &anyhow::Error) {
-    if let Some(wait) = nodespace_sync::pull::replay::cloud_retry_after(err) {
-        sync_state.lock().await.note_cloud_retry_after(wait);
-    }
+async fn note_cloud_refusal(sync_state: &Arc<Mutex<SyncStateManager>>, err: &anyhow::Error) {
+    sync_state
+        .lock()
+        .await
+        .note_cloud_refusal(nodespace_sync::pull::replay::cloud_retry_after(err));
 }
 
 /// One complete reconnect catch-up cycle: cursor replay → membership reconcile →
@@ -207,7 +208,13 @@ pub async fn run_catch_up_cycle(
         );
         return false;
     }
-    let freezes = sync_state.lock().await.capture_freezes();
+    // A refusal noted by an earlier cycle (one nobody read, such as the startup cycle's)
+    // is not this cycle's.
+    let freezes = {
+        let mut st = sync_state.lock().await;
+        st.take_cloud_refusal();
+        st.capture_freezes()
+    };
     // The cursor advance the replay computes is WITHHELD (returned, not persisted)
     // and released by persist_reconnect_cursor only once the access-aware membership
     // reconcile has run in this SAME cycle — the reconcile is the only step that
@@ -751,7 +758,7 @@ pub async fn run_reconnect_replay(
                     }
                 }
                 Err(e) => {
-                    note_cloud_retry_after(sync_state, &e).await;
+                    note_cloud_refusal(sync_state, &e).await;
                     warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
                 }
             }
@@ -801,7 +808,7 @@ pub async fn run_reconnect_replay(
             })
         }
         Err(e) => {
-            note_cloud_retry_after(sync_state, &e).await;
+            note_cloud_refusal(sync_state, &e).await;
             warn!(error = %e, "reconnect replay failed — continuing with live sync");
             None
         }
@@ -868,6 +875,7 @@ async fn fetch_nodes_for_buffered_edges(
     {
         Ok(applies) => applies,
         Err(e) => {
+            note_cloud_refusal(sync_state, &e).await;
             warn!(error = %e, "reconnect replay: could not fetch the nodes the buffered edges wait for — they stay buffered");
             return;
         }

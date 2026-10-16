@@ -102,12 +102,12 @@ const GAP_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(15 * 60);
 /// one. A steady trickle of failures would otherwise drive back-to-back cycles, each
 /// a replay plus a relationship sweep plus a membership RPC, with nothing between
 /// them. Short enough that a genuine resubscription is still replayed promptly.
+const GAP_CATCH_UP_MIN_SPACING: Duration = Duration::from_secs(5);
+
 /// Ceiling the bulk-change catch-up backoff grows to. The wait starts at one look
 /// ([`BURST_CHECK_EVERY`], as a failed cycle was always retried at the next look) and
 /// doubles per consecutive failure; a completed cycle puts it back.
 const BULK_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
-
-const GAP_CATCH_UP_MIN_SPACING: Duration = Duration::from_secs(5);
 
 /// Publish `event` as this session's status, unless the session was cancelled.
 ///
@@ -967,14 +967,17 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         &live_edges,
                     )
                     .await;
+                    // Read inside the cycle's lock, so it is this cycle's refusal.
+                    let cloud_asked = sync_state
+                        .lock()
+                        .await
+                        .take_cloud_refusal()
+                        .and_then(|r| r.retry_after);
                     drop(cycle);
                     last_cycle = Some(tokio::time::Instant::now());
                     if !completed {
                         rls_rejection.notify_one();
                     }
-                    // Read after every cycle, so a request the cloud made during one never
-                    // outlives it.
-                    let cloud_asked = sync_state.lock().await.take_cloud_retry_after();
                     if completed {
                         if backoff.succeeded() {
                             info!("realtime gap catch-up: completed, backoff reset");
@@ -1083,9 +1086,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         &live_edges,
                     )
                     .await;
+                    let refusal = sync_state.lock().await.take_cloud_refusal();
                     drop(cycle);
-                    let cloud_asked = sync_state.lock().await.take_cloud_retry_after();
-                    if !completed {
+                    let cloud_asked = refusal.and_then(|r| r.retry_after);
+                    // A cycle whose relationship sweep or node fetch was refused still
+                    // "completes" (the cursor is held and the live stream goes on), but it did
+                    // not get what it asked for: it backs off like a failed one.
+                    if !completed || refusal.is_some() {
                         // Owed again at the first look after the backoff; and the workspace
                         // being stopped is reported the way the other catch-up tasks report it.
                         let wait = backoff.failed(tokio::time::Instant::now(), cloud_asked);
@@ -1096,7 +1103,9 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                             "bulk change catch-up failed: backing off before the next attempt"
                         );
                         watch.retry();
-                        rls_rejection.notify_one();
+                        if !completed {
+                            rls_rejection.notify_one();
+                        }
                         continue;
                     }
                     if backoff.succeeded() {
