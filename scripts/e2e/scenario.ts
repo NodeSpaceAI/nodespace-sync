@@ -1094,6 +1094,23 @@ await step("14b", "M is re-added (AddPerson) and signs in again: readmitted, cle
 });
 
 
+await step("14b2", "a throttle or outage at Supabase Auth does not sign M out: the next refreshes answer 503, 503, then 429 with Retry-After; M stays signed in, retries and recovers (the refresh no longer goes through the Worker)", "sync", async () => {
+  if (!(await content(dM, oNode))) throw new Blocked("M did not catch up after readmission (step 14b)", "sync");
+  const stats = async () => (await (await fetch(`${env("SUPA_URL")}/__e2e/refreshes`)).json()) as { ok: number; failed: number; pending: number };
+  const before = await stats();
+  dM.markNow();
+  await post("failrefresh", { responses: [{ status: 503 }, { status: 503 }, { status: 429, retryAfter: 3 }] });
+  // M's 240 s access token is refreshed about every 2 minutes: wait for the three failures to be served and one refresh to succeed after them.
+  const after = await until("the injected refresh failures served, then a successful refresh", async () => {
+    const s = await stats(); return s.pending === 0 && s.failed - before.failed === 3 && s.ok > before.ok ? s : null;
+  }, 6 * 60000, 2000);
+  const signedOut = dM.statuses.slice(dM.mark).find((x) => x.state === "AUTH_REQUIRED");
+  if (signedOut) throw new Error(`M was signed out by a transient refresh failure (status "${signedOut.detail}")`);
+  await sleep(5000);
+  if (!(await content(dM, oNode))) throw new Error("M lost its workspace data across the refresh failures");
+  return `${after.failed - before.failed} injected failures (503, 503, 429 Retry-After 3) then ${after.ok - before.ok} successful refresh(es); M never left sync (no AUTH_REQUIRED)`;
+});
+
 await step("14c", "removal is also detected on the token-refresh path: with no write from M, a member removed while connected is wiped within about a refresh cycle (access tokens last 240 s here), long before the 5-minute reconcile", "sync", async () => {
   if (!(await content(dM, oNode))) throw new Blocked("M did not catch up after readmission (step 14b)", "sync");
   dM.markNow(); // only statuses after the removal count

@@ -32,7 +32,7 @@ use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
 
 use crate::auth::pkce::{RefusalReason, SigninRefused};
-use crate::auth::{refresh_if_due, Pkce, RefreshConfig, RefreshOutcome, TokenEntry};
+use crate::auth::{Pkce, RefreshOutcome, TokenEntry};
 use crate::pb::cloud_sync_service_server::CloudSyncService as CloudSyncServiceGrpc;
 use crate::pb::migration_progress_event::Phase as PbMigrationPhase;
 use crate::pb::sync_status_event::Reason as PbReason;
@@ -560,25 +560,20 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         }))
     }
 
-    /// Session-liveness check: refresh the token if due (Worker path), else a
+    /// Session-liveness check: refresh the token if due, else a
     /// no-op success. The reconciliation force-sync surface is T10.
     async fn trigger_sync(
         &self,
         _req: Request<TriggerSyncRequest>,
     ) -> Result<Response<TriggerSyncResponse>, Status> {
-        let Ok(worker_url) = self.config.worker_url() else {
-            // No Worker host configured (sync unavailable): nothing to refresh.
+        // The rotated token is saved under the ACTIVE workspace's keychain item,
+        // not the boot one: after a database switch they differ.
+        let handles = self.handles_for(self.sync_state.clone(), self.active_schema().await);
+        let Some(result) = handles.refresh_if_due(&self.config.user_id).await else {
+            // No Supabase URL or anon key configured (sync unavailable): nothing to refresh.
             return Ok(Response::new(TriggerSyncResponse {}));
         };
-        let config = RefreshConfig::worker(worker_url);
-        match refresh_if_due(
-            &self.token_store,
-            &self.refresh_lock,
-            &self.auth_state_tx,
-            &config,
-        )
-        .await
-        {
+        match result {
             Ok(RefreshOutcome::Refreshed) => {
                 info!("TriggerSync: refresh round-trip completed");
                 Ok(Response::new(TriggerSyncResponse {}))
@@ -5603,6 +5598,109 @@ mod tests {
         (svc, dir, pg)
     }
 
+    /// As [`svc_for_worker`], with the Supabase URL pointed at `auth` (the fake's
+    /// Supabase Auth refresh route) and the Worker host at `worker_host`.
+    async fn svc_for_auth_at(
+        auth: &crate::auth::fake_worker::FakeWorker,
+        worker_host: &str,
+        schema: &str,
+    ) -> (CloudSyncSvc, tempfile::TempDir) {
+        let mut config = make_test_config();
+        config.worker_host = worker_host.into();
+        config.base_url = auth.url.clone();
+        config.schema = schema.into();
+        let (svc, dir) = make_test_svc_with(config).await;
+        super::super::write_tenant_binding(
+            &svc.manager,
+            &svc.default_db_id,
+            schema,
+            "c-existing",
+            false,
+        )
+        .await
+        .unwrap();
+        (svc, dir)
+    }
+
+    /// The Worker being down does not touch the session: with the Worker host
+    /// refusing connections and Supabase Auth up, a due token is refreshed
+    /// (`TriggerSync`), the rotated token reaches the workspace's keychain item,
+    /// and no request goes to the Worker.
+    #[tokio::test]
+    async fn trigger_sync_refreshes_at_supabase_auth_while_the_worker_is_down() {
+        let auth = crate::auth::fake_worker::FakeWorker::start().await;
+        // Nothing listens on port 1: the Worker is unreachable.
+        let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+        svc.token_store
+            .set(TokenEntry {
+                access_token: "old".into(),
+                refresh_token: Some("rt-old".into()),
+                expires_at: Utc::now() + ChronoDuration::seconds(10),
+            })
+            .await;
+
+        svc.trigger_sync(Request::new(TriggerSyncRequest {}))
+            .await
+            .expect("refresh succeeds with the Worker down");
+
+        assert_eq!(auth.refresh_requests().len(), 1);
+        assert_eq!(
+            svc.token_store
+                .current()
+                .await
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("refreshed-rt")
+        );
+        let saved =
+            crate::auth::session::load(&*svc.secrets.store_for("tenant_demo"), &svc.config.user_id)
+                .expect("TriggerSync saves the rotated token");
+        assert_eq!(saved.refresh_token, "refreshed-rt");
+    }
+
+    /// A throttle or outage at Supabase Auth keeps the session: the call is
+    /// `unavailable` (not `unauthenticated`), the token and the keychain item
+    /// stay, and the state is never `ReauthRequired`.
+    #[tokio::test]
+    async fn trigger_sync_keeps_the_session_on_a_throttle_or_outage() {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let auth = crate::auth::fake_worker::FakeWorker::start().await;
+            auth.set_refresh_response(status, "{}");
+            let (svc, _dir) = svc_for_auth_at(&auth, "http://127.0.0.1:1", "tenant_demo").await;
+            crate::auth::session::save(
+                &*svc.secrets.store_for("tenant_demo"),
+                &svc.config.user_id,
+                "rt-old",
+            )
+            .unwrap();
+            svc.token_store
+                .set(TokenEntry {
+                    access_token: "old".into(),
+                    refresh_token: Some("rt-old".into()),
+                    expires_at: Utc::now() + ChronoDuration::seconds(10),
+                })
+                .await;
+
+            let err = svc
+                .trigger_sync(Request::new(TriggerSyncRequest {}))
+                .await
+                .expect_err("transient");
+            assert_eq!(err.code(), tonic::Code::Unavailable, "{status}");
+            assert!(svc.token_store.current().await.is_some(), "{status}");
+            assert!(
+                svc.refresh_lock.lock().await.retry_at().is_some(),
+                "{status}: the retry is scheduled, not abandoned"
+            );
+            let saved = crate::auth::session::load(
+                &*svc.secrets.store_for("tenant_demo"),
+                &svc.config.user_id,
+            )
+            .expect("keychain item kept");
+            assert_eq!(saved.refresh_token, "rt-old", "{status}");
+        }
+    }
+
     #[tokio::test]
     async fn sign_in_binds_the_named_workspace_and_keeps_one_keychain_item_for_it() {
         let worker = Arc::new(crate::auth::fake_worker::FakeWorker::start().await);
@@ -7758,7 +7856,7 @@ mod tests {
     #[tokio::test]
     async fn a_rejected_refresh_asks_to_sign_in_again_and_the_database_stays_usable() {
         let worker = crate::auth::fake_worker::FakeWorker::start().await;
-        let (svc, _dir, _pg) = svc_for_worker(&worker, "tenant_demo").await;
+        let (svc, _dir) = svc_for_auth_at(&worker, "sync.test.invalid", "tenant_demo").await;
         let before = write_local_note(&svc.node_service, "written while signed in").await;
         assert_eq!(before, "written while signed in");
 
@@ -7778,7 +7876,10 @@ mod tests {
                     expires_at: Utc::now() + ChronoDuration::seconds(10),
                 })
                 .await;
-            let outcome = handles.refresh_if_due().await.expect("worker configured");
+            let outcome = handles
+                .refresh_if_due(&svc.config.user_id)
+                .await
+                .expect("Supabase configured");
             assert!(
                 matches!(outcome, Ok(RefreshOutcome::ReauthRequired)),
                 "{status}: {outcome:?}"

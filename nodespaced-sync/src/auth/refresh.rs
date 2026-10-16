@@ -37,35 +37,55 @@ use crate::auth::token::{TokenEntry, TokenStore};
 use nodespace_sync::auth::refresh::REFRESH_MARGIN;
 use nodespace_sync::error::SyncErrorCategory;
 
-/// Where a refresh grant is redeemed. The daemon has one auth path: the grant is
-/// redeemed at the Worker's `POST /token` on the host from `NODESPACED_SYNC_HOST`.
-/// (There is no direct-to-Supabase leg: the Worker relays Supabase's own session.)
-#[derive(Debug, Clone)]
-pub enum RefreshBackend {
-    /// Worker-brokered: `POST {worker_url}/token` with `grant_type=refresh_token`.
-    Worker { worker_url: String },
-}
+/// Called with the rotated refresh token BEFORE it is published to the in-memory
+/// store, so a daemon that dies between the two resumes from the new token (the
+/// old one is spent). It reports its own failure: a keychain that cannot be
+/// written (a daemon without the login keychain) must not stop the session.
+pub type PersistRefreshToken = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// How a refresh grant is redeemed: directly at Supabase Auth
+/// (`POST {supabase_url}/auth/v1/token?grant_type=refresh_token`, `apikey` = the
+/// anon key the daemon already holds). The refresh leg has no Worker-only logic,
+/// so the Worker is not on this path and an outage there cannot end a session.
+///
 /// Defaults: proactive threshold at [`REFRESH_MARGIN`] (3 minutes) before
-/// expiry, request timeout 15s (same as the initial `/token`
-/// exchange in `pkce.rs`).
-#[derive(Debug, Clone)]
+/// expiry, request timeout 15s.
+#[derive(Clone)]
 pub struct RefreshConfig {
-    pub backend: RefreshBackend,
+    pub supabase_url: String,
+    pub anon_key: String,
     pub proactive_threshold: Duration,
     pub request_timeout: std::time::Duration,
+    /// Saves the rotated refresh token ahead of the in-memory store, when set.
+    pub persist: Option<PersistRefreshToken>,
+}
+
+// Hand-written so the anon key and the persist closure never reach a log line.
+impl std::fmt::Debug for RefreshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshConfig")
+            .field("supabase_url", &self.supabase_url)
+            .field("proactive_threshold", &self.proactive_threshold)
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RefreshConfig {
-    /// Worker-brokered refresh (production OAuth path).
-    pub fn worker(worker_url: impl Into<String>) -> Self {
+    pub fn new(supabase_url: impl Into<String>, anon_key: impl Into<String>) -> Self {
         Self {
-            backend: RefreshBackend::Worker {
-                worker_url: worker_url.into(),
-            },
+            supabase_url: supabase_url.into(),
+            anon_key: anon_key.into(),
             proactive_threshold: proactive_threshold(),
             request_timeout: std::time::Duration::from_secs(15),
+            persist: None,
         }
+    }
+
+    /// Persist each rotated refresh token through `persist` before publishing it.
+    pub fn with_persist(mut self, persist: PersistRefreshToken) -> Self {
+        self.persist = Some(persist);
+        self
     }
 }
 
@@ -87,7 +107,7 @@ pub enum RefreshOutcome {
     /// safely continue using the existing token.
     Skipped,
     /// Refresh attempt failed in a way that requires the user to
-    /// re-auth (refresh token missing, Worker returned 401/400, etc.).
+    /// re-auth (refresh token missing, Supabase Auth rejected the grant, etc.).
     /// `TokenStore` has been cleared; `AuthState` is now
     /// `ReauthRequired`.
     ReauthRequired,
@@ -104,6 +124,9 @@ pub enum RefreshOutcome {
 #[derive(Debug, Default)]
 pub struct RefreshGate {
     next_retry_at: Option<chrono::DateTime<Utc>>,
+    /// Transient failures in a row since the last success or rejection; picks
+    /// the step of the backoff ladder ([`transient_backoff`]).
+    consecutive_failures: u32,
 }
 
 impl RefreshGate {
@@ -115,8 +138,18 @@ impl RefreshGate {
     }
 }
 
-/// Fallback wait after a transient refresh failure that names no delay.
-const DEFAULT_TRANSIENT_BACKOFF: Duration = Duration::seconds(30);
+/// First wait after a transient refresh failure that names no delay; doubles
+/// per consecutive failure up to [`MAX_TRANSIENT_BACKOFF`].
+const MIN_TRANSIENT_BACKOFF: Duration = Duration::seconds(2);
+/// Longest unprompted wait between refresh attempts.
+const MAX_TRANSIENT_BACKOFF: Duration = Duration::seconds(60);
+
+/// The wait after the `failures`-th consecutive transient failure (1-based):
+/// 2s, 4s, 8s, 16s, 32s, then 60s.
+fn transient_backoff(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    (MIN_TRANSIENT_BACKOFF * 2_i32.pow(doublings)).min(MAX_TRANSIENT_BACKOFF)
+}
 /// Smallest wait honoured from a `Retry-After` (a `0` must not become a spin).
 const MIN_RETRY_AFTER: Duration = Duration::seconds(1);
 /// Largest wait honoured from a `Retry-After`. The Worker's window is 60s; a
@@ -173,7 +206,7 @@ async fn do_refresh(
 
     // Debounce: if a previous attempt hit a transient failure and we
     // haven't reached its retry-at yet, short-circuit. Otherwise a
-    // flapping Worker burns one round-trip per `TriggerSync` (subject
+    // flapping endpoint burns one round-trip per `TriggerSync` (subject
     // only to the 15s request timeout) since callers don't have their
     // own backoff.
     let now = Utc::now();
@@ -227,28 +260,35 @@ async fn do_refresh(
 
     let _ = state_tx.send(AuthState::Refreshing);
 
-    let outcome = exchange_refresh_token(
-        &config.backend,
-        refresh_token,
-        config.request_timeout,
-        config.proactive_threshold,
-    )
-    .await;
+    let outcome = exchange_refresh_token(config, refresh_token).await;
 
     match outcome {
-        Ok(new_entry) => {
+        Ok(mut new_entry) => {
+            // A 200 that omits the refresh token must not strand the session on
+            // the next refresh: keep the one just redeemed.
+            if new_entry.refresh_token.is_none() {
+                new_entry.refresh_token = Some(refresh_token.clone());
+            }
             info!(
                 expires_at = %new_entry.expires_at,
                 "refresh: succeeded"
             );
+            // The old refresh token is spent the moment Supabase rotated it, so
+            // the new one reaches durable storage before anything else can hold
+            // it: a daemon that dies after this line resumes from the new token.
+            if let (Some(persist), Some(rt)) = (&config.persist, new_entry.refresh_token.as_deref())
+            {
+                persist(rt);
+            }
             tokens.set(new_entry).await;
             let _ = state_tx.send(AuthState::Authenticated);
             // Successful round-trip — clear any prior transient gate.
             guard.next_retry_at = None;
+            guard.consecutive_failures = 0;
             Ok(RefreshOutcome::Refreshed)
         }
         Err(RefreshError::Reauth(reason)) => {
-            warn!(reason = %reason, "refresh: Worker rejected — ReauthRequired");
+            warn!(reason = %reason, "refresh: Supabase Auth rejected the grant — ReauthRequired");
             // The round-trip above ran without the token lock held, so an
             // interactive OAuth sign-in may have `set` a fresh token in the
             // meantime. Clear only the dead token we were refreshing — never a
@@ -263,6 +303,7 @@ async fn do_refresh(
                 debug!("refresh: a newer token was set during the round-trip — keeping it");
             }
             guard.next_retry_at = None;
+            guard.consecutive_failures = 0;
             Ok(RefreshOutcome::ReauthRequired)
         }
         Err(RefreshError::Transient {
@@ -279,12 +320,15 @@ async fn do_refresh(
             // Don't clear the store on a transient error (a throttle or an
             // outage says nothing about the token) — caller can decide to
             // retry. Signal Unavailable, never ReauthRequired; debounce future
-            // attempts via the gate so a flapping or throttling Worker doesn't
-            // get a round-trip per call. A `Retry-After` sets the wait.
-            let retry_at = Utc::now() + retry_after.unwrap_or(DEFAULT_TRANSIENT_BACKOFF);
+            // attempts via the gate so a flapping or throttling endpoint doesn't
+            // get a round-trip per call. A `Retry-After` sets the wait; otherwise
+            // the 2s..60s ladder applies.
+            guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+            let retry_at = Utc::now()
+                + retry_after.unwrap_or_else(|| transient_backoff(guard.consecutive_failures));
             guard.next_retry_at = Some(retry_at);
             let _ = state_tx.send(AuthState::AuthUnavailable {
-                reason: format!("Worker /token transient failure ({category:?}): {error}"),
+                reason: format!("token refresh transient failure ({category:?}): {error}"),
                 retry_at,
             });
             Err(anyhow!("refresh transient failure: {error}"))
@@ -334,12 +378,11 @@ enum StatusVerdict {
 /// it.
 ///
 /// - `400`, `401`: invalid or revoked grant (GoTrue answers `400
-///   invalid_grant`, the Worker `401`). Reauth.
+///   invalid_grant`). Reauth.
 /// - `403`: the account is refused (banned or removed). Reauth.
 /// - `422`: GoTrue's "this request cannot be processed" for a bad token. Reauth.
-/// - `429`: throttled; the Worker shares one per-address limit between code
-///   exchange and refresh, so people behind one address hit it with a valid
-///   token. Transient (`RateLimit`).
+/// - `429`: throttled (Supabase Auth limits refreshes per address, so people
+///   behind one address hit it with a valid token). Transient (`RateLimit`).
 /// - `408`: request timeout. Transient (`Timeout`).
 /// - `5xx`: outage. Transient (`CloudOutage`).
 /// - every other status (404/405 from a mis-pointed URL, 3xx, 413, ...): says
@@ -385,48 +428,35 @@ struct RefreshResponse {
     expires_in: Option<i64>,
 }
 
-/// Redeem the rotating refresh token for a fresh [`TokenEntry`], routing the HTTP
-/// leg by backend. Everything around it — threshold, serialization, escalation,
-/// rotation, persistence — is shared in [`do_refresh`], so both auth modes get the
-/// same correctness guarantees; only the endpoint differs.
+/// Redeem the rotating refresh token at Supabase Auth for a fresh [`TokenEntry`].
+/// Everything around it — threshold, serialization, escalation, rotation,
+/// persistence — is in [`do_refresh`].
 async fn exchange_refresh_token(
-    backend: &RefreshBackend,
+    config: &RefreshConfig,
     refresh_token: &str,
-    timeout: std::time::Duration,
-    proactive_threshold: Duration,
 ) -> std::result::Result<TokenEntry, RefreshError> {
-    match backend {
-        RefreshBackend::Worker { worker_url } => {
-            exchange_via_worker(worker_url, refresh_token, timeout, proactive_threshold).await
-        }
-    }
-}
-
-async fn exchange_via_worker(
-    worker_url: &str,
-    refresh_token: &str,
-    timeout: std::time::Duration,
-    proactive_threshold: Duration,
-) -> std::result::Result<TokenEntry, RefreshError> {
-    let url = format!("{}/token", worker_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/auth/v1/token?grant_type=refresh_token",
+        config.supabase_url.trim_end_matches('/')
+    );
     let client = reqwest::Client::builder()
-        .timeout(timeout)
+        .timeout(config.request_timeout)
         .build()
         .map_err(|e| RefreshError::transport(anyhow!(e)))?;
     let resp = client
         .post(&url)
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        }))
+        .header("apikey", &config.anon_key)
+        .json(&serde_json::json!({ "refresh_token": refresh_token }))
         .send()
         .await
-        .map_err(|e| RefreshError::transport(anyhow!(e).context("POST /token (refresh)")))?;
+        .map_err(|e| {
+            RefreshError::transport(anyhow!(e).context("POST /auth/v1/token (refresh)"))
+        })?;
 
     let status = resp.status();
     if !status.is_success() {
-        // Not every 4xx means "the token is dead": 429 is the Worker's
-        // per-address throttle. See `classify_status`.
+        // Only a status that names the credential ends the session; a throttle
+        // or an outage does not. See `classify_status`.
         let retry_after = resp
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -436,19 +466,18 @@ async fn exchange_via_worker(
         return Err(error_for_status(status, retry_after.as_deref(), &body));
     }
 
-    let parsed: RefreshResponse = resp
-        .json()
-        .await
-        .map_err(|e| RefreshError::transport(anyhow!(e).context("decode /token response")))?;
+    let parsed: RefreshResponse = resp.json().await.map_err(|e| {
+        RefreshError::transport(anyhow!(e).context("decode /auth/v1/token response"))
+    })?;
 
     // Reject expires_in shorter than the proactive threshold. With
     // a tiny lifetime (say 30s) and a 180s threshold, every
     // subsequent `refresh_if_due` would see the new token already
     // "due" and trigger another round-trip → refresh storm. Surface
     // this as a Reauth so the user signs in fresh; the upstream
-    // misconfiguration (IdP returning sub-threshold lifetimes) gets
-    // visible in logs rather than burning Worker QPS.
-    token_entry_from_response(parsed, proactive_threshold)
+    // misconfiguration (a project returning sub-threshold lifetimes) gets
+    // visible in logs rather than burning auth requests.
+    token_entry_from_response(parsed, config.proactive_threshold)
 }
 
 fn token_entry_from_response(
@@ -456,7 +485,7 @@ fn token_entry_from_response(
     proactive_threshold: Duration,
 ) -> std::result::Result<TokenEntry, RefreshError> {
     let threshold_secs = proactive_threshold.num_seconds().max(0);
-    // Conservative default if Worker omits expires_in entirely —
+    // Conservative default if the response omits expires_in entirely —
     // assume 1 hour. The threshold check below catches the
     // misconfigured-IdP case where this default itself is too short.
     let raw_expires_in = parsed.expires_in.unwrap_or(3600);
@@ -502,7 +531,7 @@ mod tests {
             })
             .await;
 
-        let config = RefreshConfig::worker("http://example.invalid");
+        let config = RefreshConfig::new("http://example.invalid", "anon-key");
         let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
             .await
             .expect("skip path is infallible");
@@ -515,7 +544,7 @@ mod tests {
     async fn refresh_if_due_with_no_token_signals_never_authenticated() {
         let tokens = TokenStore::new();
         let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::worker("http://example.invalid");
+        let config = RefreshConfig::new("http://example.invalid", "anon-key");
 
         let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
             .await
@@ -545,7 +574,7 @@ mod tests {
             })
             .await;
 
-        let config = RefreshConfig::worker("http://example.invalid");
+        let config = RefreshConfig::new("http://example.invalid", "anon-key");
         let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
             .await
             .expect("missing-refresh-token is graceful");
@@ -563,7 +592,7 @@ mod tests {
     async fn config_defaults_match_spec() {
         // Spec: T-3min proactive threshold; 15s request timeout
         // (matching the initial /token exchange).
-        let config = RefreshConfig::worker("http://example.invalid");
+        let config = RefreshConfig::new("http://example.invalid", "anon-key");
         assert_eq!(config.proactive_threshold, Duration::minutes(3));
         assert_eq!(config.proactive_threshold, proactive_threshold());
         assert_eq!(config.request_timeout, std::time::Duration::from_secs(15));
@@ -576,6 +605,7 @@ mod tests {
         // out without touching the network.
         let lock = Arc::new(Mutex::new(RefreshGate {
             next_retry_at: Some(Utc::now() + Duration::seconds(30)),
+            consecutive_failures: 1,
         }));
         let (tx, _rx) = watch::channel(AuthState::Authenticated);
         let tokens = TokenStore::new();
@@ -586,7 +616,7 @@ mod tests {
                 expires_at: Utc::now() + Duration::seconds(60),
             })
             .await;
-        let config = RefreshConfig::worker("http://example.invalid");
+        let config = RefreshConfig::new("http://example.invalid", "anon-key");
 
         let err = refresh_if_due(&tokens, &lock, &tx, &config)
             .await
@@ -685,6 +715,24 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_capturing_server(status_line, extra_headers, body, None).await
+    }
+
+    /// The raw text (request head and body) of every request a capturing server saw.
+    type Captured = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// As [`spawn_token_server_with_headers`], also recording each request's raw
+    /// text into `captured` when given.
+    async fn spawn_capturing_server(
+        status_line: &'static str,
+        extra_headers: &'static str,
+        body: &'static [u8],
+        captured: Option<Captured>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -701,6 +749,7 @@ mod tests {
                     Err(_) => return,
                 };
                 let counter = counter_for_handler.clone();
+                let captured = captured.clone();
                 tokio::spawn(async move {
                     // Drain the HTTP request: read headers until
                     // `\r\n\r\n`, parse Content-Length, then read that
@@ -741,6 +790,12 @@ mod tests {
                             Ok(n) => buf.extend_from_slice(&chunk[..n]),
                             Err(_) => break,
                         }
+                    }
+
+                    if let Some(c) = &captured {
+                        c.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf).into_owned());
                     }
 
                     // Bump the counter only after a fully-drained
@@ -806,7 +861,7 @@ mod tests {
     ///    refreshed pair (`refreshed-jwt` / `refreshed-rt`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_refresh_n10_collapses_to_one_round_trip() {
-        let (worker_url, counter, server_handle) = spawn_fake_token_server().await;
+        let (base_url, counter, server_handle) = spawn_fake_token_server().await;
 
         let tokens = TokenStore::new();
         tokens
@@ -821,7 +876,7 @@ mod tests {
 
         let lock = Arc::new(Mutex::new(RefreshGate::default()));
         let (tx, _rx) = watch::channel(AuthState::Authenticated);
-        let config = RefreshConfig::worker(worker_url);
+        let config = RefreshConfig::new(base_url, "anon-key");
 
         const N: usize = 10;
         // Barrier releases all 10 tasks at the same scheduler tick, so the
@@ -917,7 +972,7 @@ mod tests {
     /// needs a test that cannot miss it.
     #[tokio::test]
     async fn refresh_recheck_reports_refreshed_when_the_store_was_swapped() {
-        let (worker_url, counter, server_handle) = spawn_fake_token_server().await;
+        let (base_url, counter, server_handle) = spawn_fake_token_server().await;
 
         // The snapshot this caller took before it queued on the gate: due for
         // refresh, so it committed to `do_refresh` rather than skipping.
@@ -939,7 +994,7 @@ mod tests {
 
         let lock = Arc::new(Mutex::new(RefreshGate::default()));
         let (tx, _rx) = watch::channel(AuthState::Authenticated);
-        let config = RefreshConfig::worker(worker_url);
+        let config = RefreshConfig::new(base_url, "anon-key");
 
         let outcome = do_refresh(&tokens, &lock, &tx, &config, initial)
             .await
@@ -973,7 +1028,7 @@ mod tests {
     /// test in the suite while silently skipping a refresh that was due.
     #[tokio::test]
     async fn refresh_recheck_still_refreshes_when_the_swapped_token_is_also_due() {
-        let (worker_url, counter, server_handle) = spawn_fake_token_server().await;
+        let (base_url, counter, server_handle) = spawn_fake_token_server().await;
 
         let initial = TokenEntry {
             access_token: "jwt".into(),
@@ -993,7 +1048,7 @@ mod tests {
 
         let lock = Arc::new(Mutex::new(RefreshGate::default()));
         let (tx, _rx) = watch::channel(AuthState::Authenticated);
-        let config = RefreshConfig::worker(worker_url);
+        let config = RefreshConfig::new(base_url, "anon-key");
 
         let outcome = do_refresh(&tokens, &lock, &tx, &config, initial)
             .await
@@ -1022,7 +1077,7 @@ mod tests {
     /// token re-save would resurrect a dead credential on the next boot).
     #[tokio::test]
     async fn rotation_persists_newest_refresh_token_never_the_old_one() {
-        let (worker_url, _counter, server_handle) = spawn_fake_token_server().await;
+        let (base_url, _counter, server_handle) = spawn_fake_token_server().await;
 
         // A prior boot persisted `rt-old`; the live store carries it too,
         // inside the proactive window so the refresh round-trip fires.
@@ -1038,7 +1093,7 @@ mod tests {
             })
             .await;
         let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::worker(worker_url.clone());
+        let config = RefreshConfig::new(base_url.clone(), "anon-key");
 
         let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
             .await
@@ -1076,7 +1131,7 @@ mod tests {
     /// injected in-memory keychain.
     #[tokio::test]
     async fn server_revoke_forces_reauth_then_wipes_persisted_token() {
-        let (worker_url, _counter, server_handle) = spawn_revoking_token_server().await;
+        let (base_url, _counter, server_handle) = spawn_revoking_token_server().await;
 
         // A resumed session: a persisted (now-dead) token + the live store
         // seeded from it, due for refresh.
@@ -1096,7 +1151,7 @@ mod tests {
             })
             .await;
         let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::worker(worker_url);
+        let config = RefreshConfig::new(base_url, "anon-key");
 
         let outcome = refresh_if_due(&tokens, &lock, &tx, &config)
             .await
@@ -1127,7 +1182,7 @@ mod tests {
     async fn dead_refresh_token_forces_reauth_and_is_never_silently_retried() {
         use std::sync::atomic::Ordering;
 
-        let (worker_url, counter, server_handle) = spawn_revoking_token_server().await;
+        let (base_url, counter, server_handle) = spawn_revoking_token_server().await;
 
         let tokens = TokenStore::new();
         tokens
@@ -1138,7 +1193,7 @@ mod tests {
             })
             .await;
         let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::worker(worker_url);
+        let config = RefreshConfig::new(base_url, "anon-key");
 
         // First tick: the dead token is sent once and rejected.
         let first = refresh_if_due(&tokens, &lock, &tx, &config)
@@ -1203,7 +1258,7 @@ mod tests {
         String,
         tokio::task::JoinHandle<()>,
     ) {
-        let (worker_url, counter, server_handle) =
+        let (base_url, counter, server_handle) =
             spawn_token_server_with_headers(status_line, headers, body).await;
         let tokens = TokenStore::new();
         tokens.set(due_token()).await;
@@ -1216,7 +1271,7 @@ mod tests {
                 seen_w.lock().unwrap().push(rx.borrow().clone());
             }
         });
-        let config = RefreshConfig::worker(worker_url.clone());
+        let config = RefreshConfig::new(base_url.clone(), "anon-key");
         let result = refresh_if_due(&tokens, &lock, &tx, &config).await;
         drop(tx);
         let _ = watcher.await;
@@ -1227,7 +1282,7 @@ mod tests {
             states,
             lock,
             counter,
-            worker_url,
+            base_url,
             server_handle,
         )
     }
@@ -1248,7 +1303,7 @@ mod tests {
     #[tokio::test]
     async fn throttled_429_with_retry_after_keeps_session_and_retries_after_delay() {
         use std::sync::atomic::Ordering;
-        let (result, tokens, states, lock, counter, worker_url, server_handle) = refresh_against(
+        let (result, tokens, states, lock, counter, base_url, server_handle) = refresh_against(
             "429 Too Many Requests",
             "Retry-After: 60\r\n",
             b"{\"error\":\"rate_limited\"}",
@@ -1275,7 +1330,7 @@ mod tests {
 
         // Within the window: debounced, no second request.
         let (tx2, _rx2) = watch::channel(AuthState::Authenticated);
-        let config = RefreshConfig::worker(worker_url);
+        let config = RefreshConfig::new(base_url, "anon-key");
         let err = refresh_if_due(&tokens, &lock, &tx2, &config)
             .await
             .expect_err("debounced inside the Retry-After window");
@@ -1296,7 +1351,7 @@ mod tests {
     }
 
     /// 429 without `Retry-After` (or with an unusable one): keep the session and
-    /// fall back to the default 30s backoff.
+    /// fall back to the first step of the 2s backoff ladder.
     #[tokio::test]
     async fn throttled_429_without_retry_after_falls_back_to_default_backoff() {
         for headers in [
@@ -1313,9 +1368,53 @@ mod tests {
                 panic!("expected AuthUnavailable, got {states:?}");
             };
             let wait = (retry_at - Utc::now()).num_seconds();
-            assert!((25..=30).contains(&wait), "default backoff, got {wait}s");
+            assert!(
+                (0..=2).contains(&wait),
+                "first backoff step is 2s, got {wait}s"
+            );
             server_handle.abort();
         }
+    }
+
+    #[test]
+    fn backoff_ladder_is_two_seconds_doubling_to_sixty() {
+        let secs: Vec<i64> = (1..=8)
+            .map(|n| transient_backoff(n).num_seconds())
+            .collect();
+        assert_eq!(secs, [2, 4, 8, 16, 32, 60, 60, 60]);
+        // Never overflows however long the outage lasts.
+        assert_eq!(transient_backoff(u32::MAX), Duration::seconds(60));
+    }
+
+    /// Consecutive transient failures walk the ladder (2s, 4s, 8s) and one success
+    /// resets it to the start.
+    #[tokio::test]
+    async fn consecutive_failures_back_off_and_a_success_resets_the_ladder() {
+        let (url, _counter, server) = spawn_token_server("503 Service Unavailable", b"{}").await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let config = RefreshConfig::new(url, "anon-key");
+
+        for expected in [2i64, 4, 8] {
+            lock.lock().await.next_retry_at = None; // the wait was served
+            refresh_if_due(&tokens, &lock, &tx, &config)
+                .await
+                .expect_err("transient");
+            let wait = (lock.lock().await.retry_at().unwrap() - Utc::now()).num_seconds();
+            assert!(
+                (expected - 1..=expected).contains(&wait),
+                "expected ~{expected}s, got {wait}s"
+            );
+        }
+        server.abort();
+
+        let (ok_url, _c, ok_server) = spawn_fake_token_server().await;
+        let config = RefreshConfig::new(ok_url, "anon-key");
+        lock.lock().await.next_retry_at = None;
+        refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
+        assert_eq!(lock.lock().await.consecutive_failures, 0);
+        ok_server.abort();
     }
 
     /// A hostile or misconfigured `Retry-After` is capped (and 0 is floored).
@@ -1338,7 +1437,7 @@ mod tests {
 
     /// 5xx and 408 are transient too: token kept, no re-auth state.
     #[tokio::test]
-    async fn worker_5xx_and_408_keep_the_session() {
+    async fn supabase_5xx_and_408_keep_the_session() {
         for status_line in [
             "500 Internal Server Error",
             "502 Bad Gateway",
@@ -1368,7 +1467,7 @@ mod tests {
 
     /// A transport failure (nothing listening) is transient: token kept.
     #[tokio::test]
-    async fn worker_network_failure_keeps_the_session() {
+    async fn supabase_network_failure_keeps_the_session() {
         // Bind then drop to get a port nothing listens on.
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1377,7 +1476,7 @@ mod tests {
         let tokens = TokenStore::new();
         tokens.set(due_token()).await;
         let (lock, tx, _rx) = channels();
-        let config = RefreshConfig::worker(format!("http://127.0.0.1:{port}"));
+        let config = RefreshConfig::new(format!("http://127.0.0.1:{port}"), "anon-key");
         let err = refresh_if_due(&tokens, &lock, &tx, &config)
             .await
             .expect_err("connection refused is a transient Err");
@@ -1389,7 +1488,7 @@ mod tests {
     /// A genuinely dead token (400 / 401 / 403 / 422) still clears the token and
     /// requires sign-in.
     #[tokio::test]
-    async fn worker_dead_token_statuses_clear_and_require_sign_in() {
+    async fn supabase_dead_token_statuses_clear_and_require_sign_in() {
         for status_line in [
             "401 Unauthorized",
             "400 Bad Request",
@@ -1417,7 +1516,7 @@ mod tests {
     /// Statuses that say nothing about the credential (misrouted URL, proxy
     /// refusals) keep the session.
     #[tokio::test]
-    async fn worker_non_credential_4xx_keep_the_session() {
+    async fn supabase_non_credential_4xx_keep_the_session() {
         for status_line in [
             "404 Not Found",
             "405 Method Not Allowed",
@@ -1460,5 +1559,137 @@ mod tests {
             classify_status(S::NOT_FOUND),
             StatusVerdict::Transient(SyncErrorCategory::Network)
         );
+    }
+
+    /// The request is Supabase Auth's refresh grant: the `/auth/v1/token` path with
+    /// `grant_type=refresh_token` in the query, the anon key as `apikey`, and the
+    /// refresh token as the JSON body. Nothing is sent to a Worker route.
+    #[tokio::test]
+    async fn refresh_request_is_the_supabase_auth_grant() {
+        let captured: Captured = Default::default();
+        let (url, _counter, server) = spawn_capturing_server(
+            "200 OK",
+            "",
+            b"{\"access_token\":\"a\",\"refresh_token\":\"b\",\"expires_in\":3600}",
+            Some(captured.clone()),
+        )
+        .await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        // A trailing slash on the configured URL must not double up.
+        let config = RefreshConfig::new(format!("{url}/"), "the-anon-key");
+        refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        let req = &reqs[0];
+        assert!(
+            req.starts_with("POST /auth/v1/token?grant_type=refresh_token HTTP/1.1"),
+            "request line: {req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("\r\napikey: the-anon-key\r\n"),
+            "apikey header: {req}"
+        );
+        assert!(req.ends_with(r#"{"refresh_token":"rt"}"#), "body: {req}");
+        server.abort();
+    }
+
+    fn recording_persist() -> (PersistRefreshToken, Arc<std::sync::Mutex<Vec<String>>>) {
+        let saved: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let sink = saved.clone();
+        (
+            Arc::new(move |rt: &str| sink.lock().unwrap().push(rt.to_string())),
+            saved,
+        )
+    }
+
+    /// The rotated refresh token is handed to durable storage while the in-memory
+    /// store still holds the old entry: storage first, then the store.
+    #[tokio::test]
+    async fn rotated_token_is_persisted_before_the_store_is_updated() {
+        let (url, _counter, server) = spawn_fake_token_server().await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+
+        let seen_in_store: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let (probe_tokens, probe_seen) = (tokens.clone(), seen_in_store.clone());
+        let persist: PersistRefreshToken = Arc::new(move |rt: &str| {
+            let now = futures::executor::block_on(probe_tokens.current())
+                .map(|e| e.access_token)
+                .unwrap_or_default();
+            probe_seen.lock().unwrap().push(format!("{rt}|store={now}"));
+        });
+        let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+
+        refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
+
+        assert_eq!(
+            seen_in_store.lock().unwrap().as_slice(),
+            ["refreshed-rt|store=jwt"],
+            "persist must run while the store still holds the pre-refresh token"
+        );
+        assert_eq!(
+            tokens.current().await.unwrap().access_token,
+            "refreshed-jwt"
+        );
+        server.abort();
+    }
+
+    /// Nothing is written to storage unless a refresh actually succeeded: a
+    /// throttle, an outage or a rejection leaves the stored token as it was.
+    #[tokio::test]
+    async fn failed_refreshes_never_touch_the_persisted_token() {
+        for status_line in [
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+            "401 Unauthorized",
+        ] {
+            let (url, _counter, server) = spawn_token_server(status_line, b"{}").await;
+            let tokens = TokenStore::new();
+            tokens.set(due_token()).await;
+            let (lock, tx, _rx) = channels();
+            let (persist, saved) = recording_persist();
+            let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+            let _ = refresh_if_due(&tokens, &lock, &tx, &config).await;
+            assert!(saved.lock().unwrap().is_empty(), "{status_line}: no write");
+            server.abort();
+        }
+    }
+
+    /// Success persists exactly the new token once.
+    #[tokio::test]
+    async fn a_successful_refresh_persists_the_new_token_once() {
+        let (url, _counter, server) = spawn_fake_token_server().await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let (persist, saved) = recording_persist();
+        let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+        refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
+        assert_eq!(saved.lock().unwrap().as_slice(), ["refreshed-rt"]);
+        server.abort();
+    }
+
+    /// A success reply without a refresh token keeps the redeemed one, so the
+    /// next refresh does not find none and end the session.
+    #[tokio::test]
+    async fn a_reply_without_a_refresh_token_keeps_the_old_one() {
+        let (url, _c, server) =
+            spawn_token_server("200 OK", b"{\"access_token\":\"a2\",\"expires_in\":3600}").await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let (persist, saved) = recording_persist();
+        let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+        refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
+        let cur = tokens.current().await.unwrap();
+        assert_eq!(cur.access_token, "a2");
+        assert_eq!(cur.refresh_token.as_deref(), Some("rt"));
+        assert_eq!(saved.lock().unwrap().as_slice(), ["rt"]);
+        server.abort();
     }
 }
