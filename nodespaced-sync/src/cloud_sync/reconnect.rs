@@ -303,6 +303,45 @@ fn markable_nodes(page: &[RemoteApply], outcome: &PageApplyOutcome) -> Vec<(Stri
         .collect()
 }
 
+/// Is this row for a note deleted on this device whose cloud delete has not landed yet
+/// (it sits in the pending-delete outbox) and that is still gone locally? Applying the
+/// cloud's live copy would bring it back; the delete push wins instead. A note that
+/// exists locally again (re-created under the same id) is not skipped.
+async fn local_delete_owed(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    change: &RemoteApply,
+) -> bool {
+    let Some((id, _)) = change.synced_node() else {
+        return false;
+    };
+    if !sync_state.lock().await.pending_deletes().contains(&id) {
+        return false;
+    }
+    matches!(ns.get_node(&id).await, Ok(None))
+}
+
+/// The rows of a cursor-replay page minus those [`local_delete_owed`] skips; `None`
+/// when nothing is skipped (the common case costs one lookup of the outbox).
+async fn without_owed_deletes(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    page: &[RemoteApply],
+) -> Option<Vec<RemoteApply>> {
+    if sync_state.lock().await.pending_deletes().is_empty() {
+        return None;
+    }
+    let mut kept = Vec::with_capacity(page.len());
+    for change in page {
+        if local_delete_owed(ns, sync_state, change).await {
+            debug!("reconnect replay: row skipped, its delete is still owed to the cloud");
+        } else {
+            kept.push(change.clone());
+        }
+    }
+    (kept.len() != page.len()).then_some(kept)
+}
+
 /// Apply one row of the gained-collection replay. The caller holds the apply gate.
 /// Returns `false` when the row failed to apply.
 ///
@@ -316,6 +355,10 @@ pub(super) async fn apply_gained_row(
     order_cache: &OrderCache,
     change: &RemoteApply,
 ) -> bool {
+    if local_delete_owed(ns, sync_state, change).await {
+        debug!("membership reconcile: row skipped, its delete is still owed to the cloud");
+        return true;
+    }
     let (incoming_id, cloud_v) = match change.synced_node() {
         Some((id, v)) => (Some(id), Some(v)),
         None => (None, None),
@@ -430,6 +473,10 @@ pub async fn run_reconnect_replay(
                 // marks below are recorded.
                 let apply_gate = sync_state.lock().await.apply_gate();
                 let apply_step = apply_gate.lock().await;
+                // A note deleted here whose delete has not reached the cloud yet stays
+                // deleted: the delete push wins over the cloud's live copy.
+                let kept = without_owed_deletes(ns, sync_state, page).await;
+                let page: &[RemoteApply] = kept.as_deref().unwrap_or(page);
                 // Write-ahead, durable before the page is written: these rows are
                 // about to come from the cloud (see `note_incoming`).
                 let page_ids: Vec<String> = page
@@ -2454,6 +2501,104 @@ mod tests {
             vec![REPLAY_SIBLING.to_string(), REPLAY_CHILD.to_string()]
         );
         assert!(live.pending_edges.lock().await.is_empty());
+    }
+
+    fn child_upsert() -> RemoteApply {
+        let nodes: Vec<nodespace_sync::pull::supabase::SupabaseNode> =
+            serde_json::from_str(&child_row()).unwrap();
+        RemoteApply::NodeUpsert {
+            node: Box::new(nodes.into_iter().next().unwrap()),
+        }
+    }
+
+    /// A note deleted here whose delete has not reached the cloud yet, then named by a
+    /// buffered link: the by-id fetch must not bring the cloud's live copy back.
+    #[tokio::test]
+    async fn a_replay_does_not_refetch_a_note_deleted_here_but_not_yet_pushed() {
+        let (ns, sync_state, config, _dir, _requests) =
+            replay_fixture("[]".into(), child_row(), parent_edge_row()).await;
+        sync_state.lock().await.mark_pending_delete(REPLAY_CHILD);
+        let live = LiveEdges::empty();
+        let (tx, _rx) = watch::channel(String::new());
+        run_reconnect_replay(
+            &config,
+            "jwt",
+            &ns,
+            &sync_state,
+            CycleToken::mint(),
+            &tx,
+            &live,
+        )
+        .await;
+        assert!(
+            ns.get_node(REPLAY_CHILD).await.unwrap().is_none(),
+            "the note stays deleted"
+        );
+    }
+
+    /// The cursor replay itself: a page row for a note with an owed delete is not
+    /// written, and the same row is written once nothing is owed.
+    #[tokio::test]
+    async fn the_cursor_replay_does_not_write_a_note_whose_delete_is_still_owed() {
+        for owed in [true, false] {
+            let (ns, sync_state, config, _dir, _requests) =
+                replay_fixture(child_row(), "[]".into(), "[]".into()).await;
+            if owed {
+                sync_state.lock().await.mark_pending_delete(REPLAY_CHILD);
+            }
+            let (tx, _rx) = watch::channel(String::new());
+            run_reconnect_replay(
+                &config,
+                "jwt",
+                &ns,
+                &sync_state,
+                CycleToken::mint(),
+                &tx,
+                &LiveEdges::empty(),
+            )
+            .await;
+            assert_eq!(
+                ns.get_node(REPLAY_CHILD).await.unwrap().is_some(),
+                !owed,
+                "owed delete: {owed}"
+            );
+        }
+    }
+
+    /// The gained-collection replay applies rows through `apply_gained_row`: a note
+    /// with an owed delete is skipped there too, and a note re-created locally under
+    /// the same id is not.
+    #[tokio::test]
+    async fn a_gained_row_for_a_note_with_an_owed_delete_is_skipped_unless_it_exists_again() {
+        let (ns, sync_state, _config, _dir, _requests) =
+            replay_fixture("[]".into(), "[]".into(), "[]".into()).await;
+        sync_state.lock().await.mark_pending_delete(REPLAY_CHILD);
+        let live = LiveEdges::empty();
+        let change = child_upsert();
+        assert!(
+            apply_gained_row(
+                &ns,
+                &sync_state,
+                &live.pending_edges,
+                &live.order_cache,
+                &change
+            )
+            .await
+        );
+        assert!(ns.get_node(REPLAY_CHILD).await.unwrap().is_none());
+
+        ns.create_node(Node::new_with_id(
+            REPLAY_CHILD.into(),
+            "text".into(),
+            "re-created".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            !local_delete_owed(&ns, &sync_state, &change).await,
+            "a note that exists again is not skipped"
+        );
     }
 
     fn parent_edge_row() -> String {
