@@ -49,6 +49,7 @@ use super::apply::{
     DaemonApply, EdgeCache, LiveEdges,
 };
 use super::bulk_catch_up::{BurstWatch, CountingApply, BURST_CHECK_EVERY, MAX_BULK_FOLLOW_UPS};
+use super::catch_up_backoff::{random_jitter, CatchUpBackoff};
 use super::conflicts::DaemonLocalResolver;
 use super::grpc::sync_status_to_pb;
 use super::identity::jwt_email;
@@ -101,6 +102,11 @@ const GAP_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(15 * 60);
 /// one. A steady trickle of failures would otherwise drive back-to-back cycles, each
 /// a replay plus a relationship sweep plus a membership RPC, with nothing between
 /// them. Short enough that a genuine resubscription is still replayed promptly.
+/// Ceiling the bulk-change catch-up backoff grows to. The wait starts at one look
+/// ([`BURST_CHECK_EVERY`], as a failed cycle was always retried at the next look) and
+/// doubles per consecutive failure; a completed cycle puts it back.
+const BULK_CATCH_UP_RETRY_CAP: Duration = Duration::from_secs(5 * 60);
+
 const GAP_CATCH_UP_MIN_SPACING: Duration = Duration::from_secs(5);
 
 /// Publish `event` as this session's status, unless the session was cancelled.
@@ -900,7 +906,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         }
                     }
                 }
-                let mut retry = GAP_CATCH_UP_RETRY;
+                let mut backoff = CatchUpBackoff::new(
+                    GAP_CATCH_UP_RETRY,
+                    GAP_CATCH_UP_RETRY_CAP,
+                    random_jitter(),
+                );
                 let mut last_cycle: Option<tokio::time::Instant> = None;
                 loop {
                     tokio::select! {
@@ -922,7 +932,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                         // Nothing is held, so whatever an earlier run of failures
                         // escalated the backoff to no longer describes anything. A
                         // later gap deserves its first retry promptly.
-                        retry = GAP_CATCH_UP_RETRY;
+                        backoff.succeeded();
                         // The channels were (re-)joined with nothing to replay, so the
                         // cloud is reachable and the pull side is level: whatever the
                         // push side owes is offered again now (an outage that only
@@ -962,8 +972,13 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     if !completed {
                         rls_rejection.notify_one();
                     }
+                    // Read after every cycle, so a request the cloud made during one never
+                    // outlives it.
+                    let cloud_asked = sync_state.lock().await.take_cloud_retry_after();
                     if completed {
-                        retry = GAP_CATCH_UP_RETRY;
+                        if backoff.succeeded() {
+                            info!("realtime gap catch-up: completed, backoff reset");
+                        }
                         // Only now: a push pass that ran before the replay would
                         // reconcile this device's stale edits against cloud rows whose
                         // newer content it has not pulled yet, and win the comparison
@@ -985,11 +1000,17 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     // the cap keeps a transient failure converging in seconds while a
                     // permanent one settles into a cheap heartbeat. Reset on the first
                     // cycle that completes.
+                    let wait = backoff.failed(tokio::time::Instant::now(), cloud_asked);
+                    warn!(
+                        consecutive_failures = backoff.failures(),
+                        next_attempt_in_secs = wait.as_secs(),
+                        cloud_retry_after_secs = cloud_asked.map(|d| d.as_secs()),
+                        "realtime gap catch-up failed: backing off before the next attempt"
+                    );
                     tokio::select! {
                         _ = task_cancel.cancelled() => return,
-                        _ = tokio::time::sleep(retry) => {}
+                        _ = tokio::time::sleep(wait) => {}
                     }
-                    retry = (retry * 2).min(GAP_CATCH_UP_RETRY_CAP);
                     notify.notify_one();
                 }
             })
@@ -1029,12 +1050,21 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 }
                 let mut watch = BurstWatch::default();
                 let mut follow_ups = 0u32;
+                let mut backoff = CatchUpBackoff::new(
+                    BURST_CHECK_EVERY,
+                    BULK_CATCH_UP_RETRY_CAP,
+                    random_jitter(),
+                );
                 loop {
                     tokio::select! {
                         _ = task_cancel.cancelled() => return,
                         _ = tokio::time::sleep(BURST_CHECK_EVERY) => {}
                     }
-                    if !watch.look(live_applied.swap(0, std::sync::atomic::Ordering::Relaxed)) {
+                    if !watch.look_unless_backing_off(
+                        live_applied.swap(0, std::sync::atomic::Ordering::Relaxed),
+                        &backoff,
+                        tokio::time::Instant::now(),
+                    ) {
                         continue;
                     }
                     info!(
@@ -1054,12 +1084,25 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     )
                     .await;
                     drop(cycle);
+                    let cloud_asked = sync_state.lock().await.take_cloud_retry_after();
                     if !completed {
-                        // Owed again at the next look; and the workspace being stopped is
-                        // reported the way the other catch-up tasks report it.
+                        // Owed again at the first look after the backoff; and the workspace
+                        // being stopped is reported the way the other catch-up tasks report it.
+                        let wait = backoff.failed(tokio::time::Instant::now(), cloud_asked);
+                        warn!(
+                            consecutive_failures = backoff.failures(),
+                            next_attempt_in_secs = wait.as_secs(),
+                            cloud_retry_after_secs = cloud_asked.map(|d| d.as_secs()),
+                            "bulk change catch-up failed: backing off before the next attempt"
+                        );
                         watch.retry();
                         rls_rejection.notify_one();
-                    } else if live_edges.take_pulled() && follow_ups < MAX_BULK_FOLLOW_UPS {
+                        continue;
+                    }
+                    if backoff.succeeded() {
+                        info!("bulk change catch-up: completed, backoff reset");
+                    }
+                    if live_edges.take_pulled() && follow_ups < MAX_BULK_FOLLOW_UPS {
                         // The import is still being written to the cloud (its parent links
                         // are pushed after its notes, and Realtime may be late with them): a
                         // cycle that found something new is followed by another, until one

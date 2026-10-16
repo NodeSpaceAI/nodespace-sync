@@ -336,6 +336,9 @@ pub struct SyncStateManager {
     /// same reason the gap freeze is: it exists to stop the *persisted* cursor from
     /// over-claiming, so a reload always resumes at or below the floor.
     failed_live_apply_floor: Option<u64>,
+    /// The wait the cloud last asked for (`Retry-After`) when a catch-up request
+    /// failed, until a catch-up task reads it. In-memory only.
+    cloud_retry_after: Option<std::time::Duration>,
     /// Generation of the failed-apply floor, bumped on EVERY recorded failure — not
     /// only one that lowers the floor. A catch-up that started before a failure was
     /// recorded may have taken its replay snapshot before that row was even
@@ -427,6 +430,7 @@ impl SyncStateManager {
             pull_gap_generation: 0,
             subscription_covering: false,
             failed_live_apply_floor: None,
+            cloud_retry_after: None,
             failed_live_apply_generation: 0,
             chat_setting: {
                 // Unread until the cloud row is read (fail-closed): the cached value in
@@ -845,6 +849,18 @@ impl SyncStateManager {
         let before = self.state.last_sync_cursor;
         self.set_sync_cursor(capped);
         self.state.last_sync_cursor != before
+    }
+
+    /// Remember the wait the cloud asked for on a failed catch-up request (the longest
+    /// one if several arrive before it is read).
+    pub fn note_cloud_retry_after(&mut self, wait: std::time::Duration) {
+        self.cloud_retry_after = Some(self.cloud_retry_after.map_or(wait, |w| w.max(wait)));
+    }
+
+    /// The wait the cloud asked for since the last call, if any. A catch-up task reads
+    /// it after every cycle, so one cycle's request never outlives it.
+    pub fn take_cloud_retry_after(&mut self) -> Option<std::time::Duration> {
+        self.cloud_retry_after.take()
     }
 
     /// Return the last recorded `relationships` sweep cursor, if any (T10).
@@ -2749,6 +2765,23 @@ mod tests {
         // The catch-up started after the second gap does release it.
         assert!(mgr.close_pull_gap(second));
         assert!(mgr.advance_live_cursor(500));
+    }
+
+    #[test]
+    fn the_wait_a_cloud_asked_for_is_the_longest_and_is_read_once() {
+        use std::time::Duration;
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        assert_eq!(mgr.take_cloud_retry_after(), None);
+        mgr.note_cloud_retry_after(Duration::from_secs(40));
+        mgr.note_cloud_retry_after(Duration::from_secs(90));
+        mgr.note_cloud_retry_after(Duration::from_secs(10));
+        assert_eq!(mgr.take_cloud_retry_after(), Some(Duration::from_secs(90)));
+        assert_eq!(
+            mgr.take_cloud_retry_after(),
+            None,
+            "one cycle's request does not outlive it"
+        );
     }
 
     /// REGRESSION (failed live apply): a live apply that fails leaves the cursor

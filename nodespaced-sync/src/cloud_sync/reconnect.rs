@@ -156,6 +156,14 @@ async fn checkpoint_node_cursor(sync_state: &Arc<Mutex<SyncStateManager>>, seq: 
     }
 }
 
+/// Keep the wait a failed request's cloud asked for, for the task that decides when the
+/// next cycle runs (see `catch_up_backoff`).
+async fn note_cloud_retry_after(sync_state: &Arc<Mutex<SyncStateManager>>, err: &anyhow::Error) {
+    if let Some(wait) = nodespace_sync::pull::replay::cloud_retry_after(err) {
+        sync_state.lock().await.note_cloud_retry_after(wait);
+    }
+}
+
 /// One complete reconnect catch-up cycle: cursor replay → membership reconcile →
 /// the reconcile-gated cursor release → lifting the live-cursor freezes.
 ///
@@ -743,6 +751,7 @@ pub async fn run_reconnect_replay(
                     }
                 }
                 Err(e) => {
+                    note_cloud_retry_after(sync_state, &e).await;
                     warn!(error = %e, "reconnect relationship sweep failed — continuing with live sync")
                 }
             }
@@ -792,6 +801,7 @@ pub async fn run_reconnect_replay(
             })
         }
         Err(e) => {
+            note_cloud_retry_after(sync_state, &e).await;
             warn!(error = %e, "reconnect replay failed — continuing with live sync");
             None
         }

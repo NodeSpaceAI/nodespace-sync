@@ -467,6 +467,39 @@ await step("10r", "a bulk import whose notes Realtime drops on M while the paren
   return `${LINES} children under ${root.slice(0, 8)}: M shows the same ${onM.length} in the same order`;
 });
 
+await step("10s", "a cloud that refuses M's catch-up reads is not hammered: with the nodes reads of M answering 429 with Retry-After 60 and Realtime dropping the notes of a bulk import, M's catch-up waits out the Retry-After (no attempt in the first 55 s after the first refusal), makes at most 2 more attempts in the next 120 s (every 15 s would be 8), and once the reads answer again M shows every child of the import in O's order without a restart", "sync", async () => {
+  if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  const LINES = 130;
+  const file = `${E2E}/import-796-${Date.now()}.md`;
+  await Bun.write(file, "# Backoff heading\n\n" + Array.from({ length: LINES }, (_, i) => `backoff note ${i + 1} of the 796 import`).join("\n\n") + "\n");
+  const refused = async () => Number((await (await fetch(`${env("SUPA_URL")}/__e2e/readsrefused?dev=m&table=nodes`)).json()).count);
+  await post("rtdrop", { dev: "m", table: "nodes", on: true });
+  await post("failreads", { dev: "m", table: "nodes", on: true, status: 429, retryAfter: 60 });
+  let root: string | undefined;
+  let first = 0, during = 0, early = 0;
+  try {
+    const results = await dO.client.importMarkdown(file);
+    root = results[0]?.rootId as string | undefined;
+    if (!root || !results[0]?.success) throw new Error(`import result ${JSON.stringify(results)}`);
+    await until("M's catch-up asked for the nodes and was refused", async () => (await refused()) >= 1 ? true : null, 120000, 500);
+    const t0 = Date.now(), c0 = await refused();
+    await Bun.sleep(55000);
+    early = (await refused()) - c0;
+    await Bun.sleep(Math.max(0, 120000 - (Date.now() - t0)));
+    first = c0; during = (await refused()) - c0;
+  } finally { await post("failreads", { dev: "m", table: "nodes", on: false }); await post("rtdrop", { dev: "m", table: "nodes", on: false }); }
+  if (early !== 0) throw new Error(`M asked again ${early} time(s) within 55 s of a 429 with Retry-After 60`);
+  if (during > 2) throw new Error(`M's catch-up was refused ${during} more times in 120 s (backoff expected at most 2)`);
+  const kids = async (d: Daemon) => ((await d.client.call("node", "GetChildren", { nodeId: root! }).catch(() => ({ nodes: [] }))).nodes ?? []).map((n: any) => n.id as string);
+  const onO = await kids(dO);
+  if (onO.length !== LINES) throw new Error(`O itself shows ${onO.length} of ${LINES} children`);
+  let onM: string[] = [];
+  try { await until("M shows the children of the import", async () => { onM = await kids(dM); return onM.length >= LINES ? true : null; }, 180000, 1000); }
+  catch { throw new Error(`M shows ${onM.length} of ${LINES} children 180 s after the cloud recovered`); }
+  if (onM.join(",") !== onO.join(",")) throw new Error(`M shows all ${LINES} children but in another order than O`);
+  return `${first} refusal(s) before the window, ${during} in 120 s, none in the first 55 s; after the recovery M shows the same ${onM.length} children as O`;
+});
+
 // Archived is a synced state, not a reason to keep a node home (cloud-sync.md: `lifecycle_status` crosses devices). A scan that left an archived
 // document root out used to push its children anyway, leaving parentless rows in the cloud and edge pushes the foreign key refused for ever.
 await step("10m", "an archived document root is pushed with its children: O creates a root already archived with three children, another root that is archived after its children reached the cloud, and imports a document from an archived/ folder; the cloud has all three roots (archived), every child, every has_child row and no parentless child, and M sees the children", "sync", async () => {
