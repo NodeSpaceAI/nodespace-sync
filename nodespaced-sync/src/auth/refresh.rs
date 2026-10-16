@@ -263,7 +263,12 @@ async fn do_refresh(
     let outcome = exchange_refresh_token(config, refresh_token).await;
 
     match outcome {
-        Ok(new_entry) => {
+        Ok(mut new_entry) => {
+            // A 200 that omits the refresh token must not strand the session on
+            // the next refresh: keep the one just redeemed.
+            if new_entry.refresh_token.is_none() {
+                new_entry.refresh_token = Some(refresh_token.clone());
+            }
             info!(
                 expires_at = %new_entry.expires_at,
                 "refresh: succeeded"
@@ -1666,6 +1671,25 @@ mod tests {
         let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
         refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
         assert_eq!(saved.lock().unwrap().as_slice(), ["refreshed-rt"]);
+        server.abort();
+    }
+
+    /// A success reply without a refresh token keeps the redeemed one, so the
+    /// next refresh does not find none and end the session.
+    #[tokio::test]
+    async fn a_reply_without_a_refresh_token_keeps_the_old_one() {
+        let (url, _c, server) =
+            spawn_token_server("200 OK", b"{\"access_token\":\"a2\",\"expires_in\":3600}").await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let (persist, saved) = recording_persist();
+        let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+        refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
+        let cur = tokens.current().await.unwrap();
+        assert_eq!(cur.access_token, "a2");
+        assert_eq!(cur.refresh_token.as_deref(), Some("rt"));
+        assert_eq!(saved.lock().unwrap().as_slice(), ["rt"]);
         server.abort();
     }
 }
