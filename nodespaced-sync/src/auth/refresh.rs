@@ -43,6 +43,13 @@ use nodespace_sync::error::SyncErrorCategory;
 /// written (a daemon without the login keychain) must not stop the session.
 pub type PersistRefreshToken = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Removes the persisted refresh token. Used only to undo a write that landed
+/// after the session it belonged to was ended (see [`reconcile_persisted`]).
+pub type ForgetRefreshToken = Arc<dyn Fn() + Send + Sync>;
+
+/// Longest a refresh waits for the keychain write before publishing anyway.
+const PERSIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How a refresh grant is redeemed: directly at Supabase Auth
 /// (`POST {supabase_url}/auth/v1/token?grant_type=refresh_token`, `apikey` = the
 /// anon key the daemon already holds). The refresh leg has no Worker-only logic,
@@ -58,6 +65,13 @@ pub struct RefreshConfig {
     pub request_timeout: std::time::Duration,
     /// Saves the rotated refresh token ahead of the in-memory store, when set.
     pub persist: Option<PersistRefreshToken>,
+    /// Deletes the persisted token when a write turned out to belong to an ended
+    /// session; see [`reconcile_persisted`].
+    pub forget: Option<ForgetRefreshToken>,
+    /// How long the refresh waits for `persist` (which runs on a blocking thread)
+    /// before it publishes the new token regardless. A keychain that hangs then
+    /// delays refreshers by this much instead of stalling them for good.
+    pub persist_timeout: std::time::Duration,
 }
 
 // Hand-written so the anon key and the persist closure never reach a log line.
@@ -79,7 +93,16 @@ impl RefreshConfig {
             proactive_threshold: proactive_threshold(),
             request_timeout: std::time::Duration::from_secs(15),
             persist: None,
+            forget: None,
+            persist_timeout: PERSIST_TIMEOUT,
         }
+    }
+
+    /// Delete the persisted token through `forget` when a write is found to
+    /// belong to a session that has since ended.
+    pub fn with_forget(mut self, forget: ForgetRefreshToken) -> Self {
+        self.forget = Some(forget);
+        self
     }
 
     /// Persist each rotated refresh token through `persist` before publishing it.
@@ -232,7 +255,12 @@ async fn do_refresh(
     //   - None: another caller hit ReauthRequired and cleared the
     //     store. Honor that decision; don't quietly repopulate.
     //   - Anything else: proceed with `initial` as planned.
-    match tokens.current().await {
+    //
+    // Whatever survives the check, the grant redeemed below is the STORE's own
+    // refresh token, never the stale snapshot this caller started with: a token
+    // another caller already rotated is spent, and the compare-and-set that
+    // publishes the result keys on the token that was redeemed.
+    let initial = match tokens.current().await {
         Some(current)
             if current.access_token != initial.access_token
                 && !current.is_due_for_refresh(config.proactive_threshold, Utc::now()) =>
@@ -245,8 +273,8 @@ async fn do_refresh(
             // Don't re-emit state; the caller that cleared already did.
             return Ok(RefreshOutcome::ReauthRequired);
         }
-        _ => {}
-    }
+        Some(current) => current,
+    };
 
     let Some(refresh_token) = initial.refresh_token.as_ref() else {
         warn!("refresh: no refresh_token available — escalating to ReauthRequired");
@@ -273,14 +301,29 @@ async fn do_refresh(
                 expires_at = %new_entry.expires_at,
                 "refresh: succeeded"
             );
+            // The round-trip above ran without the token lock held. A sign-out
+            // (store emptied) or a fresh sign-in (another refresh token) may have
+            // landed meanwhile; either must stand, so the redeemed token must still
+            // be the one in the store before anything is written or published.
+            if !tokens.holds_refresh_token(refresh_token).await {
+                return Ok(superseded(tokens, state_tx).await);
+            }
             // The old refresh token is spent the moment Supabase rotated it, so
             // the new one reaches durable storage before anything else can hold
             // it: a daemon that dies after this line resumes from the new token.
-            if let (Some(persist), Some(rt)) = (&config.persist, new_entry.refresh_token.as_deref())
-            {
-                persist(rt);
+            // The write runs on a blocking thread and is waited for only up to
+            // `persist_timeout`, so a hung keychain cannot stall every refresher
+            // behind this lock. It stays under the lock on purpose: releasing
+            // first would let the next refresher redeem the spent token.
+            if let Some(rt) = new_entry.refresh_token.as_deref() {
+                persist_bounded(config, tokens, rt).await;
             }
-            tokens.set(new_entry).await;
+            // Publish only if the redeemed token is still current (atomically): a
+            // sign-out or sign-in during the write wins, and the write is undone.
+            if !tokens.set_if_refresh_token(refresh_token, new_entry).await {
+                spawn_reconcile(config, tokens);
+                return Ok(superseded(tokens, state_tx).await);
+            }
             let _ = state_tx.send(AuthState::Authenticated);
             // Successful round-trip — clear any prior transient gate.
             guard.next_retry_at = None;
@@ -336,6 +379,84 @@ async fn do_refresh(
     }
 }
 
+/// The refresh redeemed a token that is no longer the store's: a sign-out or a
+/// fresh sign-in ended or replaced that session while the grant was in flight.
+/// The rotated token is dropped (it belongs to a session the person left), the
+/// store is left as found, and the state reflects what is there now.
+async fn superseded(tokens: &TokenStore, state_tx: &watch::Sender<AuthState>) -> RefreshOutcome {
+    if tokens.current().await.is_some() {
+        warn!("refresh: a newer sign-in replaced this session during the round-trip — dropping the rotated token");
+        let _ = state_tx.send(AuthState::Authenticated);
+        RefreshOutcome::Refreshed
+    } else {
+        warn!("refresh: the session was signed out during the round-trip — dropping the rotated token");
+        let _ = state_tx.send(AuthState::ReauthRequired {
+            reason: ReauthReason::NeverAuthenticated,
+        });
+        // Not a dead token: the person signed out, so callers must not announce an
+        // expired session or drop anything.
+        RefreshOutcome::Skipped
+    }
+}
+
+/// Run `config.persist` for `refresh_token` on a blocking thread and wait for it
+/// at most `config.persist_timeout`. On timeout the write is left running and a
+/// detached task reconciles the keychain with the store once it finishes.
+async fn persist_bounded(config: &RefreshConfig, tokens: &TokenStore, refresh_token: &str) {
+    let Some(persist) = config.persist.clone() else {
+        return;
+    };
+    let owned = refresh_token.to_owned();
+    let mut write = tokio::task::spawn_blocking(move || persist(&owned));
+    if tokio::time::timeout(config.persist_timeout, &mut write)
+        .await
+        .is_err()
+    {
+        warn!(
+            timeout_secs = config.persist_timeout.as_secs_f32(),
+            "refresh: the keychain write did not finish in time — publishing the new token anyway"
+        );
+        let (config, tokens) = (config.clone(), tokens.clone());
+        tokio::spawn(async move {
+            let _ = write.await;
+            reconcile_persisted(&config, &tokens).await;
+        });
+    }
+}
+
+fn spawn_reconcile(config: &RefreshConfig, tokens: &TokenStore) {
+    let (config, tokens) = (config.clone(), tokens.clone());
+    tokio::spawn(async move { reconcile_persisted(&config, &tokens).await });
+}
+
+/// Make the persisted token match the store: the store's refresh token if it has
+/// one, no item if it is empty. Undoes a keychain write that raced a sign-out
+/// (which must leave nothing behind) or a fresh sign-in (whose own token must be
+/// the one stored). Runs detached so it never holds the refresh lock.
+async fn reconcile_persisted(config: &RefreshConfig, tokens: &TokenStore) {
+    // Act on what the store holds, then look again: a sign-out, sign-in or
+    // rotation that landed during the (possibly slow) keychain call changes what
+    // the item should be, so repeat until the store is stable around the call.
+    for _ in 0..5 {
+        let want = tokens.current().await.and_then(|e| e.refresh_token);
+        match want.clone() {
+            Some(rt) => {
+                if let Some(persist) = config.persist.clone() {
+                    let _ = tokio::task::spawn_blocking(move || persist(&rt)).await;
+                }
+            }
+            None => {
+                if let Some(forget) = config.forget.clone() {
+                    let _ = tokio::task::spawn_blocking(move || forget()).await;
+                }
+            }
+        }
+        if tokens.current().await.and_then(|e| e.refresh_token) == want {
+            return;
+        }
+    }
+}
+
 #[derive(Debug)]
 enum RefreshError {
     /// The server says this credential is bad (see [`classify_status`]) —
@@ -370,6 +491,11 @@ enum StatusVerdict {
     Reauth,
     /// Keep the session and retry later, classified for logging.
     Transient(SyncErrorCategory),
+    /// A `401` that does not name the grant: the request itself was refused (a
+    /// wrong or rotated anon key, a mis-pointed gateway). The session and its
+    /// keychain item are kept; the failure is reported as a misconfiguration and
+    /// retried with backoff.
+    Misconfigured,
 }
 
 /// The refresh-error taxonomy for a non-success status. Only statuses that
@@ -377,8 +503,11 @@ enum StatusVerdict {
 /// down" or "try later", and anything that is not about the credential, keeps
 /// it.
 ///
-/// - `400`, `401`: invalid or revoked grant (GoTrue answers `400
-///   invalid_grant`). Reauth.
+/// - `400`: invalid or revoked grant (GoTrue answers `400 invalid_grant`). Reauth.
+/// - `401`: ambiguous. GoTrue answers it for a dead grant, but the API gateway in
+///   front of it answers `401` for a wrong or rotated anon key, which says nothing
+///   about the person's session. Reauth only when the body names the grant
+///   ([`body_names_dead_grant`]); otherwise [`StatusVerdict::Misconfigured`].
 /// - `403`: the account is refused (banned or removed). Reauth.
 /// - `422`: GoTrue's "this request cannot be processed" for a bad token. Reauth.
 /// - `429`: throttled (Supabase Auth limits refreshes per address, so people
@@ -389,14 +518,43 @@ enum StatusVerdict {
 ///   nothing about the token, so keeping the session and retrying with backoff
 ///   is the safe side; signing someone out over a deployment or proxy fault is
 ///   not recoverable by them. Transient (`Network`).
-fn classify_status(status: reqwest::StatusCode) -> StatusVerdict {
+fn classify_status(status: reqwest::StatusCode, body: &str) -> StatusVerdict {
     match status.as_u16() {
-        400 | 401 | 403 | 422 => StatusVerdict::Reauth,
+        401 if body_names_dead_grant(body) => StatusVerdict::Reauth,
+        401 => StatusVerdict::Misconfigured,
+        400 | 403 | 422 => StatusVerdict::Reauth,
         429 => StatusVerdict::Transient(SyncErrorCategory::RateLimit),
         408 => StatusVerdict::Transient(SyncErrorCategory::Timeout),
         500..=599 => StatusVerdict::Transient(SyncErrorCategory::CloudOutage),
         _ => StatusVerdict::Transient(SyncErrorCategory::Network),
     }
+}
+
+/// `true` when a Supabase Auth error body says the refresh grant (or the session
+/// behind it) is dead: `invalid_grant`, `refresh_token_not_found`,
+/// `refresh_token_already_used`, `session_not_found`, `session_expired`, or
+/// GoTrue's "Invalid Refresh Token: ..." message. Read from the JSON error
+/// fields only (`error`, `error_code`, `code`, `error_description`, `msg`,
+/// `message`); the gateway's "Invalid API key" and a non-JSON body never match.
+fn body_names_dead_grant(body: &str) -> bool {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str::<serde_json::Value>(body)
+    else {
+        return false;
+    };
+    ["error", "error_code", "code"]
+        .iter()
+        .filter_map(|k| fields.get(*k)?.as_str())
+        .any(|code| {
+            let code = code.to_ascii_lowercase();
+            code == "invalid_grant"
+                || code.starts_with("refresh_token_")
+                || code == "session_not_found"
+                || code == "session_expired"
+        })
+        || ["error_description", "msg", "message"]
+            .iter()
+            .filter_map(|k| fields.get(*k)?.as_str())
+            .any(|text| text.to_ascii_lowercase().contains("invalid refresh token"))
 }
 
 /// Turn a non-success status (plus optional raw `Retry-After` and body) into a
@@ -406,8 +564,18 @@ fn error_for_status(
     retry_after: Option<&str>,
     body: &str,
 ) -> RefreshError {
-    match classify_status(status) {
+    match classify_status(status, body) {
         StatusVerdict::Reauth => RefreshError::Reauth(format!("{status}: {body}")),
+        StatusVerdict::Misconfigured => RefreshError::Transient {
+            error: anyhow!(
+                "token endpoint returned {status} without naming the refresh grant ({}); \
+                 the session is kept. Check the Supabase anon key and URL this daemon was \
+                 configured with",
+                body.chars().take(200).collect::<String>()
+            ),
+            category: SyncErrorCategory::Auth,
+            retry_after: retry_after.and_then(parse_retry_after),
+        },
         StatusVerdict::Transient(category) => RefreshError::Transient {
             error: anyhow!("token endpoint returned {status}: {body}"),
             category,
@@ -1534,29 +1702,101 @@ mod tests {
         }
     }
 
+    /// A 401 is the API gateway's answer to a wrong or rotated anon key as well
+    /// as GoTrue's answer to a dead grant. Only a body that names the grant ends
+    /// the session; every other 401 is a misconfiguration: the token and the
+    /// session stay, the state is AuthUnavailable with a message that says what
+    /// to check, and the next attempt is backed off.
+    #[tokio::test]
+    async fn a_401_that_does_not_name_the_grant_keeps_the_session() {
+        for body in [
+            &br#"{"message":"Invalid API key","hint":"Double check your Supabase `anon` or `service_role` API key."}"#[..],
+            br#"{"message":"No API key found in request"}"#,
+            br#"{"code":401,"error_code":"bad_jwt","msg":"invalid JWT"}"#,
+            b"{}",
+            b"",
+            b"<html>Unauthorized</html>",
+        ] {
+            let body: &'static [u8] = Box::leak(body.to_vec().into_boxed_slice());
+            let (result, tokens, states, lock, counter, _u, h) =
+                refresh_against("401 Unauthorized", "", body).await;
+            let err = result.expect_err("a misconfigured 401 is not a re-auth");
+            assert!(
+                format!("{err}").contains("anon key"),
+                "the error must say what to check: {err}"
+            );
+            assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(tokens.current().await.is_some(), "token kept");
+            never_reauth(&states);
+            assert!(
+                matches!(states.last(), Some(AuthState::AuthUnavailable { reason, .. })
+                    if reason.contains("anon key")),
+                "{states:?}"
+            );
+            assert!(lock.lock().await.retry_at().is_some(), "backed off");
+            h.abort();
+        }
+    }
+
+    /// The bodies Supabase Auth uses for a dead grant, on a 401, still end the
+    /// session.
+    #[tokio::test]
+    async fn a_401_naming_the_grant_requires_sign_in() {
+        for body in [
+            &br#"{"error":"invalid_grant","error_description":"Invalid Refresh Token: Already Used"}"#[..],
+            br#"{"code":400,"error_code":"refresh_token_not_found","msg":"Invalid Refresh Token: Refresh Token Not Found"}"#,
+            br#"{"error_code":"refresh_token_already_used","msg":"Invalid Refresh Token: Already Used"}"#,
+            br#"{"error_code":"session_not_found","msg":"Session from session_id claim in JWT does not exist"}"#,
+            br#"{"error_code":"session_expired","msg":"Session expired"}"#,
+        ] {
+            let body: &'static [u8] = Box::leak(body.to_vec().into_boxed_slice());
+            let (result, tokens, states, _l, _c, _u, h) =
+                refresh_against("401 Unauthorized", "", body).await;
+            assert_eq!(
+                result.expect("graceful"),
+                RefreshOutcome::ReauthRequired,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            assert!(tokens.current().await.is_none(), "cleared");
+            assert!(states
+                .iter()
+                .any(|s| matches!(s, AuthState::ReauthRequired { .. })));
+            h.abort();
+        }
+    }
+
     #[test]
     fn status_table_and_categories() {
         use reqwest::StatusCode as S;
-        for s in [400u16, 401, 403, 422] {
+        for s in [400u16, 403, 422] {
             assert_eq!(
-                classify_status(S::from_u16(s).unwrap()),
+                classify_status(S::from_u16(s).unwrap(), "{}"),
                 StatusVerdict::Reauth
             );
         }
         assert_eq!(
-            classify_status(S::TOO_MANY_REQUESTS),
+            classify_status(S::UNAUTHORIZED, r#"{"error":"invalid_grant"}"#),
+            StatusVerdict::Reauth
+        );
+        assert_eq!(
+            classify_status(S::UNAUTHORIZED, r#"{"message":"Invalid API key"}"#),
+            StatusVerdict::Misconfigured
+        );
+        assert_eq!(
+            classify_status(S::TOO_MANY_REQUESTS, ""),
             StatusVerdict::Transient(SyncErrorCategory::RateLimit)
         );
         assert_eq!(
-            classify_status(S::REQUEST_TIMEOUT),
+            classify_status(S::REQUEST_TIMEOUT, ""),
             StatusVerdict::Transient(SyncErrorCategory::Timeout)
         );
         assert_eq!(
-            classify_status(S::BAD_GATEWAY),
+            classify_status(S::BAD_GATEWAY, ""),
             StatusVerdict::Transient(SyncErrorCategory::CloudOutage)
         );
         assert_eq!(
-            classify_status(S::NOT_FOUND),
+            classify_status(S::NOT_FOUND, ""),
             StatusVerdict::Transient(SyncErrorCategory::Network)
         );
     }
@@ -1690,6 +1930,244 @@ mod tests {
         assert_eq!(cur.access_token, "a2");
         assert_eq!(cur.refresh_token.as_deref(), Some("rt"));
         assert_eq!(saved.lock().unwrap().as_slice(), ["rt"]);
+        server.abort();
+    }
+
+    // ---- the unlocked window: sign-out / sign-in during the round-trip, and a
+    // ---- hung keychain write ----
+
+    /// A token server that holds each request until released: `arrived` is
+    /// notified once a request has been fully read, and the reply (a 200 with
+    /// `refreshed-jwt` / `refreshed-rt`) is sent after `release` is notified.
+    async fn spawn_gated_token_server() -> (
+        String,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (arrived, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let (a, r) = (arrived.clone(), release.clone());
+        let handle = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            // The request is a header block plus a short JSON body; read until the
+            // body's closing brace has arrived.
+            while !buf.ends_with(b"}") {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            a.notify_one();
+            r.notified().await;
+            let body = b"{\"access_token\":\"refreshed-jwt\",\"refresh_token\":\"refreshed-rt\",\"expires_in\":3600}";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+            let _ = sock.shutdown().await;
+        });
+        (url, arrived, release, handle)
+    }
+
+    /// A sign-out that lands while the grant is in flight stands: the rotated
+    /// token is neither published (no resurrected session) nor written to the
+    /// keychain (nothing behind after logout).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sign_out_during_the_round_trip_is_not_overwritten_or_persisted() {
+        let (url, arrived, release, server) = spawn_gated_token_server().await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, rx) = channels();
+        let (persist, saved) = recording_persist();
+        let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+
+        let t = tokens.clone();
+        let refresh = tokio::spawn(async move { refresh_if_due(&t, &lock, &tx, &config).await });
+        arrived.notified().await;
+        tokens.clear().await; // sign-out
+        release.notify_one();
+
+        assert_eq!(refresh.await.unwrap().unwrap(), RefreshOutcome::Skipped);
+        assert!(tokens.current().await.is_none(), "no resurrected session");
+        assert!(saved.lock().unwrap().is_empty(), "keychain not rewritten");
+        assert!(matches!(*rx.borrow(), AuthState::ReauthRequired { .. }));
+        server.abort();
+    }
+
+    /// A fresh sign-in that lands while the grant is in flight stands: the old
+    /// lineage's rotated token neither replaces it nor reaches the keychain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sign_in_during_the_round_trip_is_not_overwritten_or_persisted() {
+        let (url, arrived, release, server) = spawn_gated_token_server().await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, rx) = channels();
+        let (persist, saved) = recording_persist();
+        let config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+
+        let t = tokens.clone();
+        let refresh = tokio::spawn(async move { refresh_if_due(&t, &lock, &tx, &config).await });
+        arrived.notified().await;
+        tokens
+            .set(TokenEntry {
+                access_token: "new-jwt".into(),
+                refresh_token: Some("new-rt".into()),
+                expires_at: Utc::now() + Duration::minutes(30),
+            })
+            .await;
+        release.notify_one();
+
+        refresh.await.unwrap().unwrap();
+        let cur = tokens.current().await.unwrap();
+        assert_eq!(cur.access_token, "new-jwt");
+        assert_eq!(cur.refresh_token.as_deref(), Some("new-rt"));
+        assert!(
+            saved.lock().unwrap().is_empty(),
+            "old lineage not persisted"
+        );
+        assert_eq!(*rx.borrow(), AuthState::Authenticated);
+        server.abort();
+    }
+
+    /// A sign-out that lands DURING the keychain write (after the pre-check, before
+    /// the publish) must still leave no item: the write is undone once it lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sign_out_during_the_keychain_write_leaves_no_item() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (url, arrived, release, server) = spawn_gated_token_server().await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+
+        let keychain = Arc::new(InMemoryStore::default());
+        let started = Arc::new(AtomicBool::new(false));
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let (kc, st) = (keychain.clone(), started.clone());
+        let persist: PersistRefreshToken = Arc::new(move |rt: &str| {
+            st.store(true, Ordering::SeqCst);
+            let _ = go_rx.lock().unwrap().recv(); // the keychain call, in flight
+            session::save(&*kc, "u1", rt).unwrap();
+        });
+        let kc = keychain.clone();
+        let forget: ForgetRefreshToken = Arc::new(move || session::clear(&*kc, "u1").unwrap());
+        let config = RefreshConfig::new(url, "anon-key")
+            .with_persist(persist)
+            .with_forget(forget);
+
+        let t = tokens.clone();
+        let refresh = tokio::spawn(async move { refresh_if_due(&t, &lock, &tx, &config).await });
+        arrived.notified().await;
+        release.notify_one();
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Sign-out now: store emptied, keychain wiped (nothing there yet).
+        tokens.clear().await;
+        session::clear(&*keychain, "u1").unwrap();
+        go_tx.send(()).unwrap(); // the rotated token lands in the keychain
+
+        assert_eq!(refresh.await.unwrap().unwrap(), RefreshOutcome::Skipped);
+        for _ in 0..200 {
+            if session::load(&*keychain, "u1").is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            session::load(&*keychain, "u1").is_none(),
+            "the late write must be undone"
+        );
+        assert!(tokens.current().await.is_none());
+        server.abort();
+    }
+
+    /// A keychain write that never returns delays the refresh by at most the
+    /// timeout: the new token is published, and the refresh lock is free for the
+    /// next refresher.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_keychain_write_does_not_stall_the_refresh_lock() {
+        let (url, _counter, server) = spawn_fake_token_server().await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let persist: PersistRefreshToken = Arc::new(move |_rt: &str| {
+            let _ = go_rx.lock().unwrap().recv(); // hangs until released
+        });
+        let mut config = RefreshConfig::new(url, "anon-key").with_persist(persist);
+        config.persist_timeout = std::time::Duration::from_millis(100);
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            refresh_if_due(&tokens, &lock, &tx, &config),
+        )
+        .await
+        .expect("a hung keychain must not hang the refresh")
+        .unwrap();
+        assert_eq!(outcome, RefreshOutcome::Refreshed);
+        assert_eq!(
+            tokens.current().await.unwrap().refresh_token.as_deref(),
+            Some("refreshed-rt")
+        );
+        assert!(
+            lock.try_lock().is_ok(),
+            "the refresh lock is released while the write is still hung"
+        );
+        let _ = go_tx.send(());
+        server.abort();
+    }
+
+    /// The abandoned (timed-out) keychain write may land after the person has
+    /// signed out; once it lands it is undone, so logout never leaves a token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_keychain_write_landing_after_sign_out_is_undone() {
+        let (url, _counter, server) = spawn_fake_token_server().await;
+        let tokens = TokenStore::new();
+        tokens.set(due_token()).await;
+        let (lock, tx, _rx) = channels();
+        let keychain = Arc::new(InMemoryStore::default());
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let kc = keychain.clone();
+        let persist: PersistRefreshToken = Arc::new(move |rt: &str| {
+            let _ = go_rx.lock().unwrap().recv();
+            session::save(&*kc, "u1", rt).unwrap();
+        });
+        let kc = keychain.clone();
+        let forget: ForgetRefreshToken = Arc::new(move || session::clear(&*kc, "u1").unwrap());
+        let mut config = RefreshConfig::new(url, "anon-key")
+            .with_persist(persist)
+            .with_forget(forget);
+        config.persist_timeout = std::time::Duration::from_millis(100);
+
+        refresh_if_due(&tokens, &lock, &tx, &config).await.unwrap();
+        // Sign-out while the write is still hung, then the write lands.
+        tokens.clear().await;
+        session::clear(&*keychain, "u1").unwrap();
+        go_tx.send(()).unwrap();
+        for _ in 0..200 {
+            if session::load(&*keychain, "u1").is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Give a (wrongly) missing undo time to show itself.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(session::load(&*keychain, "u1").is_none());
         server.abort();
     }
 }
