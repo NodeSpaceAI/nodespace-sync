@@ -3188,7 +3188,8 @@ impl PushSweepContext {
             .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(node.version))
             .await
         {
-            Resolution::Resolved => ReconcileOutcome::CloudWins,
+            // A failed local action was already logged and left to the next sweep.
+            Resolution::Resolved | Resolution::LocalFailed => ReconcileOutcome::CloudWins,
             Resolution::JournalFailed => ReconcileOutcome::Failed,
             Resolution::SkippedInactiveIdentity => ReconcileOutcome::Deferred,
         }

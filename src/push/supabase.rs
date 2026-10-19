@@ -45,7 +45,7 @@ use tracing::{debug, error, info, warn};
 use crate::built_in_policy::{BuiltInGate, Verdict as BuiltInVerdict};
 use crate::chat_policy::Subject;
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
-use crate::conflict_handling::{ConflictHandling, LocalAction, Resolution};
+use crate::conflict_handling::{ConflictHandling, LocalAction};
 use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::merge::{ContentMerge, StructuralVerdict};
@@ -666,7 +666,7 @@ async fn restore_after_refused_delete(
             conflicts
                 .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(0))
                 .await
-                != Resolution::JournalFailed
+                .is_settled()
         }
         Ok(_) => true,
         Err(e) => {
@@ -7756,6 +7756,31 @@ mod tests {
         );
         assert!(journaled(&h).is_empty());
         assert!(local.calls().is_empty());
+    }
+
+    /// The local restore fails after the record was journaled (the cloud row could not be
+    /// fetched): the delete goes back in the outbox too.
+    #[tokio::test]
+    async fn drained_delete_whose_local_restore_fails_stays_owed() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        local
+            .replace_errors
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.mark_pending_delete("n1");
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+
+        c.drain_pending_deletes().await;
+
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["n1".to_string()]
+        );
     }
 
     /// A drained delete whose cloud row is already gone or tombstoned has nothing to

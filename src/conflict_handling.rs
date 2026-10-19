@@ -133,6 +133,18 @@ pub enum Resolution {
     /// untouched (never destroy an edit that is not on disk). A later event or sweep
     /// retries.
     JournalFailed,
+    /// Journaled, but the local action returned an error (for instance the cloud row
+    /// could not be fetched): the local node was left as it was and the caller should
+    /// try again.
+    LocalFailed,
+}
+
+impl Resolution {
+    /// Nothing more is owed by a caller that wants the action to happen: false when
+    /// the journal or the local action failed and asking again can still succeed.
+    pub fn is_settled(self) -> bool {
+        !matches!(self, Resolution::JournalFailed | Resolution::LocalFailed)
+    }
 }
 
 /// Journal + local resolver, shared by the live push consumer and the sweep.
@@ -360,7 +372,8 @@ impl ConflictHandling {
                 )
             }
             Err(e) => {
-                warn!(node_id, ?action, error = %e, "conflict handling: local action failed — the next event or sweep retries")
+                warn!(node_id, ?action, error = %e, "conflict handling: local action failed — the next event or sweep retries");
+                return Resolution::LocalFailed;
             }
         }
         Resolution::Resolved
@@ -396,6 +409,8 @@ pub(crate) mod test_support {
         pub rotate_during_drop: Mutex<Option<Arc<ConflictJournal>>>,
         /// The journaled set each `drop_local` was handed.
         pub dropped_with: Mutex<Vec<Journaled>>,
+        /// Make `replace_with_cloud` fail (the cloud row could not be fetched).
+        pub replace_errors: AtomicBool,
     }
 
     impl FakeLocal {
@@ -412,6 +427,7 @@ pub(crate) mod test_support {
                 drop_completes: AtomicBool::new(true),
                 rotate_during_drop: Mutex::new(None),
                 dropped_with: Mutex::new(Vec::new()),
+                replace_errors: AtomicBool::new(false),
             })
         }
         pub fn calls(&self) -> Vec<(String, LocalAction)> {
@@ -434,6 +450,9 @@ pub(crate) mod test_support {
                     .lock()
                     .unwrap()
                     .push((node_id.to_string(), LocalAction::ReplaceWithCloud));
+                if self.replace_errors.load(Ordering::SeqCst) {
+                    anyhow::bail!("cannot fetch the cloud row");
+                }
                 Ok(true)
             })
         }
