@@ -151,11 +151,13 @@ impl LocalResolver for DaemonLocalResolver {
                 .await
                 .get_node_state(node_id)
                 .map_or(0, |s| s.last_synced_cloud_version);
-            // A note this device no longer holds has nothing to regress: the recorded
-            // point is the one it had before the delete (a delete the database refused
-            // leaves the sync mark at the cloud version), and refusing the restore on it
-            // would leave the cloud's live row missing here.
-            let absent = matches!(self.ns.get_node(node_id).await, Ok(None));
+            // A note this device no longer holds (snapshot 0: it was absent when the
+            // conflict was decided) has nothing to regress: the recorded point is the
+            // one it had before the delete (a delete the database refused leaves the
+            // sync mark at the cloud version), and refusing the restore on it would
+            // leave the cloud's live row missing here.
+            let absent =
+                at_version == Some(0) && matches!(self.ns.get_node(node_id).await, Ok(None));
             if !absent && recorded >= core.version.max(0) as u64 {
                 debug!(
                     node_id,

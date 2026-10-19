@@ -45,7 +45,7 @@ use tracing::{debug, error, info, warn};
 use crate::built_in_policy::{BuiltInGate, Verdict as BuiltInVerdict};
 use crate::chat_policy::Subject;
 use crate::conflict::{CloudTimeCache, ConflictResolver, NodeVersionInfo, ResolutionOutcome};
-use crate::conflict_handling::{ConflictHandling, LocalAction};
+use crate::conflict_handling::{ConflictHandling, LocalAction, Resolution};
 use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::merge::{ContentMerge, StructuralVerdict};
@@ -536,7 +536,17 @@ pub async fn retry_pending_deletes_restoring(
 ) -> usize {
     let (cleared, not_applied) = drain_pending_deletes_collecting(writer, jwt, state).await;
     for id in &not_applied {
-        restore_after_refused_delete(writer, jwt, conflicts, cloud_time, id).await;
+        // A restore that could not be decided (the cloud row could not be read, the
+        // journal could not be written) is not final: the delete goes back in the
+        // outbox so the next drain asks again. Nothing else would, since pulls of the
+        // row were skipped while the delete was owed.
+        if !restore_after_refused_delete(writer, jwt, conflicts, cloud_time, id).await {
+            let mut st = state.lock().await;
+            st.mark_pending_delete(id);
+            if let Err(e) = st.save() {
+                warn!(node_id = %id, error = %e, "pending delete retry: could not persist the delete kept for another restore attempt");
+            }
+        }
     }
     cleared
 }
@@ -627,15 +637,18 @@ async fn drain_pending_deletes_collecting(
 /// cloud row is still live and readable, so the cloud version replaces the local
 /// node (the deleted node comes back) and a `SupersededEdit` with cause `rls` is
 /// journaled. The node is already gone locally, so the record has no content.
+///
+/// `false` when the outcome could not be decided and should be asked again (the probe
+/// failed, or the record could not be journaled); `true` when it is settled.
 async fn restore_after_refused_delete(
     writer: &PostgrestWriter,
     jwt: &str,
     conflicts: Option<&ConflictHandling>,
     cloud_time: &CloudTimeCache,
     id: &str,
-) {
+) -> bool {
     let Some(conflicts) = conflicts else {
-        return;
+        return true;
     };
     match writer.probe_node(jwt, id).await {
         Ok(Some(cloud)) if !cloud.is_deleted => {
@@ -652,11 +665,13 @@ async fn restore_after_refused_delete(
             // the meantime) holds text this record does not, and is left alone.
             conflicts
                 .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(0))
-                .await;
+                .await
+                != Resolution::JournalFailed
         }
-        Ok(_) => {}
+        Ok(_) => true,
         Err(e) => {
-            debug!(node_id = id, error = %e, "supabase push delete: probe after a no-op delete failed")
+            debug!(node_id = id, error = %e, "supabase push delete: probe after a no-op delete failed");
+            false
         }
     }
 }
@@ -2487,7 +2502,7 @@ where
 
     /// A node DELETE that matched no row: see [`restore_after_refused_delete`].
     async fn handle_delete_not_applied(&self, id: &str) {
-        restore_after_refused_delete(
+        let settled = restore_after_refused_delete(
             &self.writer,
             &self.token(),
             self.conflicts.as_ref(),
@@ -2495,6 +2510,9 @@ where
             id,
         )
         .await;
+        if !settled {
+            self.queue_delete_retry(id).await;
+        }
     }
 
     async fn handle_node_delete(&self, node_id: String, source: Option<String>) -> Result<()> {
@@ -7706,6 +7724,38 @@ mod tests {
             vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
         );
         assert_eq!(local.versions.lock().unwrap().clone(), vec![Some(0)]);
+    }
+
+    /// The restore cannot be decided (the cloud row cannot be read): the delete goes
+    /// back in the outbox so the next drain asks again, instead of the note staying
+    /// missing with nothing left to fetch it.
+    #[tokio::test]
+    async fn drained_delete_whose_restore_cannot_be_decided_stays_owed() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path| {
+            if path.contains("select=") {
+                (503, "still down".to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen) = crate::push::test_server::spawn(script).await;
+        let (h, local, _dir) = handling(true);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.mark_pending_delete("n1");
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+
+        c.drain_pending_deletes().await;
+
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["n1".to_string()],
+            "the undecided restore keeps the delete owed"
+        );
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
     }
 
     /// A drained delete whose cloud row is already gone or tombstoned has nothing to
