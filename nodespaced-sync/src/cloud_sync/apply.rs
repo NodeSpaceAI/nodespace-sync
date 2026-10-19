@@ -26,6 +26,55 @@ use tracing::{debug, error, warn};
 /// dropped with a warning rather than growing without limit.
 const MAX_PENDING_EDGES: usize = 50_000;
 
+/// Most cloud sibling orders one generation of [`OrderMap`] holds. The map keeps at
+/// most two generations, so at most twice this many entries (about 150 B each, so
+/// roughly 15 MB) for the whole session, however many edges catch-up sweeps see.
+const ORDER_GENERATION_CAP: usize = 50_000;
+
+/// The cloud order of each `(parent, child)` edge seen this session, bounded: two
+/// generations, the recent one and the one before. A lookup that hits the older
+/// generation moves the entry to the recent one, so what is still being read or
+/// written stays; when the recent generation is full the older one is dropped.
+///
+/// Losing an entry is safe, never wrong: the order is only a hint for placing an edge
+/// among its siblings. Without it an arriving edge is placed as `Uncertain` (appended
+/// after the last sibling) and an edge already in place is left where it is, and the
+/// next upsert of the edge brings the order back.
+#[derive(Default)]
+struct OrderMap {
+    recent: HashMap<(String, String), f64>,
+    older: HashMap<(String, String), f64>,
+    cap: Option<usize>,
+}
+
+impl OrderMap {
+    fn cap(&self) -> usize {
+        self.cap.unwrap_or(ORDER_GENERATION_CAP)
+    }
+
+    fn insert(&mut self, key: (String, String), order: f64) {
+        if !self.recent.contains_key(&key) && self.recent.len() >= self.cap() {
+            self.older = std::mem::take(&mut self.recent);
+        }
+        self.older.remove(&key);
+        self.recent.insert(key, order);
+    }
+
+    fn get(&mut self, key: &(String, String)) -> Option<f64> {
+        if let Some(o) = self.recent.get(key) {
+            return Some(*o);
+        }
+        let o = self.older.remove(key)?;
+        self.insert(key.clone(), o);
+        Some(o)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.recent.len() + self.older.len()
+    }
+}
+
 /// Apply-side cache for has_child edges seen on pull.
 #[derive(Default)]
 pub struct EdgeCache {
@@ -35,7 +84,7 @@ pub struct EdgeCache {
     /// authoritative cloud order so an arriving edge is placed *after* the local
     /// sibling whose cloud order is the greatest one below it, reproducing the
     /// sender's sibling order.
-    order: HashMap<(String, String), f64>,
+    order: OrderMap,
     /// Deterministic cloud edge `id` → `(parent, child)` (S4). Supabase
     /// Realtime delivers only the PK on DELETE (REPLICA IDENTITY FULL is not
     /// reflected in its payload), so a relationship DELETE can't carry endpoints —
@@ -77,7 +126,7 @@ impl EdgeCache {
     pub async fn persistent(sync_state: &Arc<Mutex<SyncStateManager>>) -> Self {
         let endpoints = sync_state.lock().await.edge_endpoints_snapshot();
         Self {
-            order: HashMap::new(),
+            order: OrderMap::default(),
             endpoints,
             durable: Some(sync_state.clone()),
             chat_gate: ChatGate::by_type_only(),
@@ -2192,7 +2241,7 @@ async fn apply_has_child(
         if let Some(o) = order {
             cache.order.insert(key.clone(), o);
         }
-        cache.order.get(&key).copied()
+        cache.order.get(&key)
     };
 
     let children = ns.get_children(parent).await.unwrap_or_default();
@@ -2202,7 +2251,7 @@ async fn apply_has_child(
     // for the *other* local children.
     let placement = match effective_order {
         Some(o) => {
-            let cache = order_cache.lock().await;
+            let mut cache = order_cache.lock().await;
             let siblings: Vec<_> = children.iter().filter(|c| c.id != child).collect();
             let cached: Vec<(String, f64)> = siblings
                 .iter()
@@ -2210,7 +2259,7 @@ async fn apply_has_child(
                     cache
                         .order
                         .get(&(parent.to_string(), c.id.clone()))
-                        .map(|co| (c.id.clone(), *co))
+                        .map(|co| (c.id.clone(), co))
                 })
                 .collect();
             match cached
@@ -3414,6 +3463,111 @@ pub async fn apply_node_upserts_batched(
 
 #[cfg(test)]
 mod tests {
+
+    fn ok(p: &str, c: &str) -> (String, String) {
+        (p.to_string(), c.to_string())
+    }
+
+    /// The session cache of sibling orders stays bounded however many edges pass
+    /// through it: at most two generations are held.
+    #[test]
+    fn the_sibling_order_cache_stays_within_its_bound() {
+        let mut m = OrderMap {
+            cap: Some(10),
+            ..Default::default()
+        };
+        for i in 0..1_000 {
+            m.insert(ok("p", &format!("c{i}")), i as f64);
+            assert!(m.len() <= 20, "grew to {} entries", m.len());
+        }
+        // The newest entries survive, the oldest are gone.
+        assert_eq!(m.get(&ok("p", "c999")), Some(999.0));
+        assert_eq!(m.get(&ok("p", "c0")), None);
+    }
+
+    /// An entry that is still read survives rotations that drop idle ones, and an
+    /// overwritten entry never exists twice.
+    #[test]
+    fn a_sibling_order_that_is_read_stays_cached() {
+        let mut m = OrderMap {
+            cap: Some(4),
+            ..Default::default()
+        };
+        m.insert(ok("p", "hot"), 1.0);
+        m.insert(ok("p", "idle"), 2.0);
+        for i in 0..40 {
+            m.insert(ok("p", &format!("c{i}")), 10.0 + i as f64);
+            assert_eq!(m.get(&ok("p", "hot")), Some(1.0), "hot lost after {i}");
+        }
+        assert_eq!(m.get(&ok("p", "idle")), None);
+        // Overwriting an entry that sits in the older generation moves it, never
+        // leaving a second copy behind.
+        let key = m.older.keys().next().cloned().expect("older is not empty");
+        let before = m.len();
+        m.insert(key.clone(), 7.0);
+        assert_eq!(m.len(), before);
+        assert_eq!(m.get(&key), Some(7.0));
+    }
+
+    /// Parent `P` holds `[a, b]` here while the cloud orders `b` before `a`. Returns
+    /// the local child order after the cloud edges arrive, `a` last, with `cap` as the
+    /// size of one generation of the order cache.
+    async fn children_after_reorder(cap: usize, evict_b_first: bool) -> Vec<String> {
+        let (ns, _dir) = test_ns().await;
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        oc.lock().await.order.cap = Some(cap);
+        let (p, a, b) = (
+            "00000000-0000-4000-8000-0000000a0001",
+            "00000000-0000-4000-8000-0000000a0002",
+            "00000000-0000-4000-8000-0000000a0003",
+        );
+        for id in [p, a, b] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                id.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_parent_edge(a, p, InsertPosition::End)
+            .await
+            .unwrap();
+        ns.create_parent_edge(b, p, InsertPosition::End)
+            .await
+            .unwrap();
+        apply_has_child(&ns, &oc, p, b, Some(1.0)).await.unwrap();
+        if evict_b_first {
+            // Two more orders push b's out of both generations.
+            note_cloud_order(&oc, "x", "1", 1.0).await;
+            note_cloud_order(&oc, "x", "2", 1.0).await;
+            note_cloud_order(&oc, "x", "3", 1.0).await;
+            assert_eq!(oc.lock().await.order.get(&ok(p, b)), None);
+        }
+        apply_has_child(&ns, &oc, p, a, Some(2.0)).await.unwrap();
+        ns.get_children(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// An order the cache no longer holds only costs a placement hint: the edge is
+    /// left where it is, nothing errors or is lost, while a held order places it.
+    #[tokio::test]
+    async fn an_evicted_sibling_order_falls_back_to_leaving_the_edge_in_place() {
+        let (a, b) = (
+            "00000000-0000-4000-8000-0000000a0002".to_string(),
+            "00000000-0000-4000-8000-0000000a0003".to_string(),
+        );
+        assert_eq!(
+            children_after_reorder(100, false).await,
+            vec![b.clone(), a.clone()]
+        );
+        assert_eq!(children_after_reorder(1, true).await, vec![a, b]);
+    }
     use super::*;
     use chrono::DateTime;
     use nodespace_core::{Node, SqliteStore};
