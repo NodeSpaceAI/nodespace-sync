@@ -5,6 +5,7 @@
 //! resume real-time) — everything the orchestrator runs in the background
 //! right after a connection is (re-)established.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -264,7 +265,84 @@ pub async fn run_catch_up_cycle(
         floor_cleared = released.floor_cleared,
         "reconnect catch-up: live-cursor freezes"
     );
-    true
+    // Hard deletes the live path held back: nothing in the replay above can carry them.
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    retry_held_hard_deletes(ns, sync_state, live, |ids| {
+        let http = http.clone();
+        async move {
+            let rows = replay_nodes_by_ids(
+                &http,
+                &config.base_url,
+                &config.anon_key,
+                &config.schema,
+                jwt,
+                &ids,
+            )
+            .await?;
+            Ok(rows.iter().map(|r| r.id().to_string()).collect())
+        }
+    })
+    .await
+}
+
+/// Apply again the cloud hard deletes whose removal was held back, now that a catch-up
+/// runs. `cloud_holds` answers which of the given ids the cloud still has a row for
+/// (live or tombstone). A row that is back means the delete no longer stands (the node
+/// was re-created, or pushed from here) and the normal replay owns it; one still gone
+/// is deleted exactly as the live path would. A lookup that fails leaves everything
+/// held. Returns `true` when nothing is left held, so a cycle with a delete still
+/// held asks to be retried.
+pub(super) async fn retry_held_hard_deletes<F, Fut>(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    live: &LiveEdges,
+    cloud_holds: F,
+) -> bool
+where
+    F: FnOnce(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<HashSet<String>>>,
+{
+    let held: Vec<String> = sync_state.lock().await.held_hard_deletes().to_vec();
+    if held.is_empty() {
+        return true;
+    }
+    let present = match cloud_holds(held.clone()).await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(error = %e, held = held.len(), "reconnect catch-up: cannot ask the cloud about held hard deletes — kept for the next cycle");
+            return false;
+        }
+    };
+    let mut all_done = true;
+    for id in held {
+        let settled = if present.contains(&id) {
+            true
+        } else {
+            let gate = sync_state.lock().await.apply_gate();
+            let _step = gate.lock().await;
+            apply_change(
+                ns,
+                &live.pending_edges,
+                &live.order_cache,
+                RemoteApply::NodeDelete { id: id.clone() },
+            )
+            .await
+            .is_ok()
+        };
+        if settled {
+            let mut st = sync_state.lock().await;
+            st.release_hard_delete(&id);
+            if let Err(e) = st.save() {
+                warn!(node_id = %id, error = %e, "reconnect catch-up: could not persist the released hard delete");
+            }
+        } else {
+            all_done = false;
+        }
+    }
+    all_done
 }
 
 /// Reconnect replay (T9, uses T10's primitive): pull every `nodes` row with
