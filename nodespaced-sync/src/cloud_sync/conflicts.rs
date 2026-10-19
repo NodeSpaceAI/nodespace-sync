@@ -151,7 +151,12 @@ impl LocalResolver for DaemonLocalResolver {
                 .await
                 .get_node_state(node_id)
                 .map_or(0, |s| s.last_synced_cloud_version);
-            if recorded >= core.version.max(0) as u64 {
+            // A note this device no longer holds has nothing to regress: the recorded
+            // point is the one it had before the delete (a delete the database refused
+            // leaves the sync mark at the cloud version), and refusing the restore on it
+            // would leave the cloud's live row missing here.
+            let absent = matches!(self.ns.get_node(node_id).await, Ok(None));
+            if !absent && recorded >= core.version.max(0) as u64 {
                 debug!(
                     node_id,
                     "conflict replace: the pull already applied this cloud version"
@@ -420,6 +425,24 @@ mod tests {
         assert!(ns.get_node(ID).await.unwrap().is_none());
 
         assert!(r.replace_with_cloud(ID, None).await.unwrap());
+
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "cloud text"
+        );
+    }
+
+    /// The sync mark still stands at the cloud's version (the note was synced, then
+    /// deleted here and the delete refused): a note that is gone has nothing to regress,
+    /// so the restore goes ahead.
+    #[tokio::test]
+    async fn replace_restores_a_deleted_node_although_its_sync_mark_is_current() {
+        let body = r#"[{"id":"00000000-0000-4000-8000-0000000000a1","node_type":"text","content":"cloud text","properties":{},"version":2,"modified_at":"2099-01-01T00:00:00Z","sync_seq":9,"is_deleted":false}]"#;
+        let (r, ns, _dir) = resolver(serve_always(200, body).await, true).await;
+        r.sync_state.lock().await.mark_synced(ID, 2);
+        assert!(ns.get_node(ID).await.unwrap().is_none());
+
+        assert!(r.replace_with_cloud(ID, Some(0)).await.unwrap());
 
         assert_eq!(
             ns.get_node(ID).await.unwrap().unwrap().content,

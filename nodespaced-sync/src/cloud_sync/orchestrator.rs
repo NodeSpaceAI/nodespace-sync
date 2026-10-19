@@ -2163,8 +2163,14 @@ impl PushSweepContext {
         // run BEFORE the unsynced-node scan and outside its early return: a deleted
         // node is gone from the local snapshot, so `find_unsynced_nodes` can never
         // surface it and an empty unsynced set says nothing about outstanding deletes.
-        nodespace_sync::push::supabase::retry_pending_deletes(&self.writer, jwt, &self.sync_state)
-            .await;
+        nodespace_sync::push::supabase::retry_pending_deletes_restoring(
+            &self.writer,
+            jwt,
+            &self.sync_state,
+            self.conflicts.as_ref(),
+            &self.cloud_time,
+        )
+        .await;
         // A delete the cloud still has not taken stays in the outbox; nothing else would
         // ask again, so the retry schedule has to. Refused and withheld deletes leave the
         // outbox, so this cannot loop on them.

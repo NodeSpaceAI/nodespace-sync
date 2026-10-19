@@ -6,6 +6,7 @@
 //   /__e2e/delay     control: POST {dev,ms} holds that device's REST writes for ms (a stale push); ms=0 clears
 //   /__e2e/failrpc  control: POST {dev,name,on} makes REST calls of rpc/<name> from that device fail (503) while the rest of REST works
 //   /__e2e/failwrites control: POST {dev,table,on,methods?} makes writes (POST/PATCH/DELETE, or only the listed methods) to /rest/v1/<table> from that device fail (503) while reads and every other table work
+//   /__e2e/swallowwrites control: POST {dev,table,on,methods?} makes writes to /rest/v1/<table> from that device answer 200 with an empty body array without reaching the database (what a row-level-security refusal looks like to a PATCH/DELETE: zero rows affected)
 //   /__e2e/failreads control: POST {dev,table,on,status?,retryAfter?} makes GETs of /rest/v1/<table> from that device fail (503, or status) with a Retry-After of retryAfter seconds when given; GET /__e2e/readsrefused?dev=&table= returns the number refused so far
 //   /__e2e/ttl       control: POST {seconds} sets the lifetime of the access tokens issued from now on (default 3600)
 //   /__e2e/failrefresh control: POST {responses:[{status,retryAfter?}...]} makes the next refresh-token grants fail in that order (e.g. 503, 503, 429 with Retry-After), then refreshes work again; GET /__e2e/refreshes returns {ok, failed, pending}
@@ -28,6 +29,7 @@ const partitioned = new Set<string>();
 const dropRt = new Set<string>(); // `${dev}:${table}`: realtime rows of that table are not delivered to that device
 const failedRpc = new Set<string>(); // `${dev}:${rpc name}`
 const failedWrites = new Map<string, Set<string> | null>(); // `${dev}:${table}` -> the methods refused (null: every write)
+const swallowedWrites = new Map<string, Set<string> | null>(); // same shape as failedWrites: answered `[]` (zero rows), never forwarded
 const failedReads = new Map<string, { status: number; retryAfter?: number }>(); // `${dev}:${table}`
 const readsRefused = new Map<string, number>();
 const delays = new Map<string, number>(); // dev -> ms to hold REST writes (POST/PATCH/DELETE), to make a push arrive stale
@@ -113,6 +115,10 @@ Bun.serve({
       const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? failedWrites.set(k, Array.isArray(b.methods) ? new Set(b.methods.map((m: string) => m.toUpperCase())) : null) : failedWrites.delete(k);
       log("failwrites", k, b.on, b.methods ?? "all writes"); return json({ ok: true });
     }
+    if (p === "/__e2e/swallowwrites" && req.method === "POST") {
+      const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? swallowedWrites.set(k, Array.isArray(b.methods) ? new Set(b.methods.map((m: string) => m.toUpperCase())) : null) : swallowedWrites.delete(k);
+      log("swallowwrites", k, b.on, b.methods ?? "all writes"); return json({ ok: true });
+    }
     if (p === "/__e2e/failreads" && req.method === "POST") {
       const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? failedReads.set(k, { status: b.status ?? 503, retryAfter: b.retryAfter }) : failedReads.delete(k);
       log("failreads", k, b.on, b.status ?? 503, b.retryAfter ?? "no retry-after"); return json({ ok: true });
@@ -180,6 +186,8 @@ Bun.serve({
     if (req.method !== "GET" && p.startsWith("/rest/v1/")) {
       const refused = failedWrites.get(`${devOf(req)}:${p.slice("/rest/v1/".length)}`);
       if (refused !== undefined && (refused === null || refused.has(req.method))) return json({ message: "e2e write failure" }, 503);
+      const swallowed = swallowedWrites.get(`${devOf(req)}:${p.slice("/rest/v1/".length)}`);
+      if (swallowed !== undefined && (swallowed === null || swallowed.has(req.method))) return json([], 200);
     }
     if (p.startsWith("/rest/v1/")) {
       if (req.method !== "GET" && delays.has(devOf(req))) await new Promise((r) => setTimeout(r, delays.get(devOf(req))));
