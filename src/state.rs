@@ -148,6 +148,15 @@ pub struct SyncStateData {
     #[serde(default)]
     pub pending_member_removals: Vec<(String, String)>,
 
+    /// Node ids the cloud hard-deleted whose local removal was held back (the
+    /// subtree could not be journaled, or changed meanwhile) and must be tried again.
+    ///
+    /// A hard DELETE carries no `sync_seq`, so no cursor replay ever brings it back and
+    /// the cloud row is gone, so nothing else tells this device the node should go.
+    /// This is the only record of it. Durable, so the retry survives a restart.
+    #[serde(default)]
+    pub held_hard_deletes: Vec<String>,
+
     /// Ids seen to be an AI chat or something under one (ADR-085 §3), kept so a chat
     /// deleted locally, or an edge or descendant of one, is still recognised after a
     /// restart: the node can no longer be looked up, and its deletes must not be sent
@@ -964,10 +973,14 @@ impl SyncStateManager {
             || self.state.last_rel_cursor.is_some()
             || !membership.is_empty()
             || !self.state.pending_member_removals.is_empty()
+            || !self.state.held_hard_deletes.is_empty()
             || !self.state.pending_deletes.is_empty();
         self.state.last_sync_cursor = None;
         self.state.last_rel_cursor = None;
         self.state.pending_member_removals.clear();
+        // A removal held for the old database would delete a note the restored one
+        // holds again.
+        self.state.held_hard_deletes.clear();
         // A delete queued for the old database would tombstone, for everyone, a note the
         // restored database holds again.
         self.state.pending_deletes.clear();
@@ -1176,6 +1189,7 @@ impl SyncStateManager {
         self.state.known_collections.clear();
         self.state.pending_deletes.clear();
         self.state.pending_member_removals.clear();
+        self.state.held_hard_deletes.clear();
         self.pull_gap_open = false;
         self.subscription_covering = false;
         self.failed_live_apply_floor = None;
@@ -1255,6 +1269,25 @@ impl SyncStateManager {
     /// Node ids still owed a cloud delete, oldest first.
     pub fn pending_deletes(&self) -> &[String] {
         &self.state.pending_deletes
+    }
+
+    /// Park a cloud hard delete of `node_id` whose local removal was held back, for a
+    /// retry. Idempotent. Caller persists via `save`.
+    pub fn hold_hard_delete(&mut self, node_id: &str) {
+        if !self.state.held_hard_deletes.iter().any(|id| id == node_id) {
+            self.state.held_hard_deletes.push(node_id.to_owned());
+        }
+    }
+
+    /// The held hard delete was applied, or no longer applies (the node is gone, or the
+    /// cloud holds the row again).
+    pub fn release_hard_delete(&mut self, node_id: &str) {
+        self.state.held_hard_deletes.retain(|id| id != node_id);
+    }
+
+    /// Node ids whose cloud hard delete is still to be applied here, oldest first.
+    pub fn held_hard_deletes(&self) -> &[String] {
+        &self.state.held_hard_deletes
     }
 
     /// Park a collection removal made here: `member` left `collection`, and the cloud
@@ -3554,6 +3587,31 @@ mod tests {
         assert_eq!(reloaded.find_unsynced_nodes(&versions), vec!["synced"]);
         reloaded.clear_pending_moves(["synced".to_string()].iter());
         assert!(reloaded.find_unsynced_nodes(&versions).is_empty());
+    }
+
+    /// A held cloud hard delete is the only record that the node must still go:
+    /// idempotent, durable across a restart, and dropped with the workspace data.
+    #[test]
+    fn held_hard_deletes_are_deduped_released_persisted_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        assert!(mgr.held_hard_deletes().is_empty());
+
+        mgr.hold_hard_delete("a");
+        mgr.hold_hard_delete("b");
+        mgr.hold_hard_delete("a");
+        assert_eq!(mgr.held_hard_deletes(), ["a", "b"]);
+        mgr.release_hard_delete("a");
+        mgr.release_hard_delete("zzz");
+        assert_eq!(mgr.held_hard_deletes(), ["b"]);
+
+        mgr.save().unwrap();
+        let mut reloaded = SyncStateManager::load(path).unwrap();
+        assert_eq!(reloaded.held_hard_deletes(), ["b"], "survives a restart");
+
+        reloaded.reset_workspace_data();
+        assert!(reloaded.held_hard_deletes().is_empty());
     }
 
     /// A removal owed to the cloud is the only record that a membership was taken away

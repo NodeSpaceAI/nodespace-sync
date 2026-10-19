@@ -1048,6 +1048,12 @@ impl ApplySupabase for DaemonApply {
             // The content the cloud's row holds, kept as the base of the field-wise
             // merge once the row has landed (or was recognised as our own echo).
             let synced_content = change.synced_content();
+            // A hard DELETE the apply holds back is remembered by id, since nothing
+            // else will bring it back (see `SyncStateManager::hold_hard_delete`).
+            let hard_delete_id = match &change {
+                RemoteApply::NodeDelete { id } => Some(id.clone()),
+                _ => None,
+            };
             // Advance the cursor only on a SUCCESSFUL apply. In-memory only
             // (monotonic); persisting per change would thrash the state file under
             // bursts — the reconnect path flushes it. `advance_live_cursor` (not
@@ -1089,6 +1095,19 @@ impl ApplySupabase for DaemonApply {
                     let mut st = sync_state.lock().await;
                     st.settle_incoming(std::slice::from_ref(id));
                     let _ = st.flush_node_marks();
+                }
+                if let Some(id) = &hard_delete_id {
+                    // A hard DELETE has no `sync_seq`, so no cursor hold can bring it
+                    // back and the cloud row is gone: park it for the catch-up, which
+                    // applies it once the subtree can be journaled.
+                    let mut st = sync_state.lock().await;
+                    st.hold_hard_delete(id);
+                    if let Err(e) = st.save() {
+                        warn!(node_id = %id, error = %e, "pull: could not persist the held hard delete");
+                    }
+                    drop(st);
+                    warn!(node_id = %id, "pull: hard delete held back — retried by the next catch-up");
+                    gap_catch_up.notify_one();
                 }
                 // Skipping the advance is NOT enough on its own: the next live change
                 // applies fine and carries a higher `sync_seq`, and ITS advance jumps
@@ -1490,7 +1509,8 @@ pub async fn apply_change(
         RemoteApply::NodeDelete { id } => {
             // A hard DELETE wins like a tombstone: same journaled cascade, so the
             // typed text under the node is recoverable.
-            if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
+            // A read error is not "absent": the delete is reported failed so it is held.
+            if let Some(existing) = ns.get_node(&id).await.map_err(|_| ())? {
                 drop_local_subtree_journaled(ns, order_cache, &existing, None, None, "node delete")
                     .await?;
             }
@@ -8995,6 +9015,155 @@ mod tests {
             ns.get_node(JID).await.unwrap().unwrap().content,
             "my unsent edit"
         );
+    }
+
+    fn blocked_journal(dir: &std::path::Path) -> Arc<ConflictJournal> {
+        let blocked = dir.join("blocked.jsonl");
+        std::fs::create_dir_all(&blocked).unwrap();
+        Arc::new(ConflictJournal::at(
+            blocked,
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            nodespace_sync::conflict_journal::notice_channel(),
+        ))
+    }
+
+    fn live_edges_of(apply: &DaemonApply) -> super::LiveEdges {
+        super::LiveEdges::new(apply.pending_edges.clone(), apply.order_cache.clone())
+    }
+
+    /// A hard DELETE that is held back (here: its text cannot be journaled) has no
+    /// `sync_seq` and no catch-up row, so the live path parks it by id, durably, and
+    /// asks for a catch-up.
+    #[tokio::test]
+    async fn a_held_hard_delete_is_parked_for_the_catch_up() {
+        let (apply, dir) = daemon_apply(0).await;
+        local_text(&apply.ns, JID, "my unsent edit").await;
+        let journal = blocked_journal(dir.path());
+
+        with_task_journal(journal, async {
+            apply
+                .apply(RemoteApply::NodeDelete { id: JID.into() })
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert!(apply.ns.get_node(JID).await.unwrap().is_some(), "kept");
+        assert_eq!(apply.sync_state.lock().await.held_hard_deletes(), [JID]);
+        // Durable: a fresh load of the state file still holds it.
+        let reloaded = SyncStateManager::load(dir.path().join("sync_state.json")).unwrap();
+        assert_eq!(reloaded.held_hard_deletes(), [JID]);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            apply.gap_catch_up.notified(),
+        )
+        .await
+        .expect("a catch-up was requested");
+    }
+
+    /// A tombstone row is not a live one: a held delete whose cloud row is only a
+    /// tombstone still applies.
+    #[test]
+    fn a_tombstone_is_not_a_live_cloud_row() {
+        let row = |id: &str, deleted: bool| -> RemoteApply {
+            RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "node_type": "text", "content": "c", "properties": {},
+                        "version": 1, "sync_seq": 1,
+                        "is_deleted": deleted,
+                    }))
+                    .unwrap(),
+                ),
+            }
+        };
+        let held =
+            super::super::reconnect::ids_with_a_live_row(&[row("live", false), row("gone", true)]);
+        assert_eq!(held, HashSet::from(["live".to_string()]));
+    }
+
+    /// A hard DELETE that applies is not parked.
+    #[tokio::test]
+    async fn an_applied_hard_delete_is_not_parked() {
+        let (apply, dir) = daemon_apply(0).await;
+        local_text(&apply.ns, JID, "x").await;
+        let journal = test_journal(dir.path());
+        with_task_journal(journal, async {
+            apply
+                .apply(RemoteApply::NodeDelete { id: JID.into() })
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(apply.ns.get_node(JID).await.unwrap().is_none());
+        assert!(apply.sync_state.lock().await.held_hard_deletes().is_empty());
+    }
+
+    /// The catch-up applies a held hard delete once the cloud still has no row for the
+    /// node, and releases it.
+    #[tokio::test]
+    async fn the_catch_up_applies_a_held_hard_delete() {
+        let (apply, dir) = daemon_apply(0).await;
+        local_text(&apply.ns, JID, "my unsent edit").await;
+        apply.sync_state.lock().await.hold_hard_delete(JID);
+        let journal = test_journal(dir.path());
+        let live = live_edges_of(&apply);
+
+        let done = with_task_journal(journal.clone(), async {
+            super::super::reconnect::retry_held_hard_deletes(
+                &apply.ns,
+                &apply.sync_state,
+                &live,
+                |ids| async move {
+                    assert_eq!(ids, [JID]);
+                    Ok(HashSet::new())
+                },
+            )
+            .await
+        })
+        .await;
+
+        assert!(done);
+        assert!(apply.ns.get_node(JID).await.unwrap().is_none(), "deleted");
+        assert!(apply.sync_state.lock().await.held_hard_deletes().is_empty());
+        assert_eq!(journal.read_all().len(), 1, "the text was journaled first");
+    }
+
+    /// While the delete still cannot be applied it stays held (and reports not done); a failed cloud lookup leaves it held too; a row that is back in the
+    /// cloud settles it without deleting anything.
+    #[tokio::test]
+    async fn a_held_hard_delete_stays_held_until_it_can_be_settled() {
+        let (apply, dir) = daemon_apply(0).await;
+        local_text(&apply.ns, JID, "my unsent edit").await;
+        apply.sync_state.lock().await.hold_hard_delete(JID);
+        let live = live_edges_of(&apply);
+        let retry = |holds: anyhow::Result<HashSet<String>>| {
+            let (ns, st, live) = (apply.ns.clone(), apply.sync_state.clone(), live.clone());
+            async move {
+                super::super::reconnect::retry_held_hard_deletes(&ns, &st, &live, |_| async {
+                    holds
+                })
+                .await
+            }
+        };
+
+        // Still unjournalable: nothing is deleted, still held, retry asked for.
+        let blocked = blocked_journal(dir.path());
+        assert!(!with_task_journal(blocked, retry(Ok(HashSet::new()))).await);
+        assert!(apply.ns.get_node(JID).await.unwrap().is_some());
+        assert_eq!(apply.sync_state.lock().await.held_hard_deletes(), [JID]);
+
+        // The cloud cannot be asked: held, node kept.
+        let journal = test_journal(dir.path());
+        assert!(!with_task_journal(journal.clone(), retry(Err(anyhow::anyhow!("offline")))).await);
+        assert!(apply.ns.get_node(JID).await.unwrap().is_some());
+        assert_eq!(apply.sync_state.lock().await.held_hard_deletes(), [JID]);
+
+        // The cloud holds the row again: the delete no longer stands.
+        let back = HashSet::from([JID.to_string()]);
+        assert!(with_task_journal(journal, retry(Ok(back))).await);
+        assert!(apply.ns.get_node(JID).await.unwrap().is_some(), "kept");
+        assert!(apply.sync_state.lock().await.held_hard_deletes().is_empty());
     }
 
     /// A failure while journaling a DESCENDANT holds the whole cascade back.
