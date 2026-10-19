@@ -36,10 +36,11 @@ const ORDER_GENERATION_CAP: usize = 50_000;
 /// generation moves the entry to the recent one, so what is still being read or
 /// written stays; when the recent generation is full the older one is dropped.
 ///
-/// Losing an entry is safe, never wrong: the order is only a hint for placing an edge
-/// among its siblings. Without it an arriving edge is placed as `Uncertain` (appended
-/// after the last sibling) and an edge already in place is left where it is, and the
-/// next upsert of the edge brings the order back.
+/// Losing an entry costs placement, never an edge: the order is only a hint for placing
+/// an edge among its siblings. Without it an arriving edge is placed as `Uncertain`
+/// (appended after the last sibling) and an edge already in place is left where it is;
+/// the next upsert of the edge brings the order back. An edge waiting for its node
+/// carries its own order (see `PendingEdge`), so eviction cannot misplace it.
 #[derive(Default)]
 struct OrderMap {
     recent: HashMap<(String, String), f64>,
@@ -289,8 +290,10 @@ async fn forget_edge_endpoint(order_cache: &OrderCache, id: &str) {
 /// again.
 #[derive(Clone)]
 pub enum PendingEdge {
-    /// `child` attaches under `parent`. The sibling `order` is recovered from the
-    /// order cache on retry (the edge cached it on its first, failed attempt).
+    /// `child` attaches under `parent`, placed by the cloud sibling `order` the edge
+    /// carried (`None` for a legacy edge without one). Kept here, not only in the order
+    /// cache, which is bounded: an entry evicted while the edge waits would otherwise
+    /// append it after its siblings.
     ///
     /// `edge_at` is how old the cloud's edge is (see `SupabaseRelationship::edge_time`),
     /// kept for the check against a move made here once the edge applies.
@@ -298,6 +301,7 @@ pub enum PendingEdge {
         child: String,
         parent: String,
         edge_at: Option<DateTime<Utc>>,
+        order: Option<f64>,
     },
     /// `member` joins `collection` (collection membership).
     MemberOf { member: String, collection: String },
@@ -1525,6 +1529,7 @@ pub async fn apply_change(
                         child,
                         parent,
                         edge_at: rel.edge_time(),
+                        order,
                     },
                 );
                 // deferred — buffered, not durably applied
@@ -2370,6 +2375,7 @@ async fn drain_pending_edges_for(
                 child,
                 parent,
                 edge_at,
+                order,
             } => {
                 // The same check as for a live edge: an older cloud edge that waited for
                 // its node must not move the note back over a move made here meanwhile.
@@ -2380,9 +2386,9 @@ async fn drain_pending_edges_for(
                     debug!(parent = %parent, child = %child, "apply: a buffered cloud parent edge older than this device's own move of the note — keeping the move for the sweep to push");
                     continue;
                 }
-                // order=None → apply_has_child reuses the order it cached when the edge
-                // was first attempted (before it buffered), so it keeps its slot.
-                if let Err(e) = apply_has_child(ns, order_cache, parent, child, None).await {
+                // The order the edge carried goes back into the cache (it may have been
+                // evicted meanwhile), so the edge keeps its slot.
+                if let Err(e) = apply_has_child(ns, order_cache, parent, child, *order).await {
                     debug!(parent = %parent, child = %child, error = %e, "apply: buffered has_child edge still not applicable — re-buffering");
                     failed.push(edge);
                 } else {
@@ -3507,6 +3513,52 @@ mod tests {
         m.insert(key.clone(), 7.0);
         assert_eq!(m.len(), before);
         assert_eq!(m.get(&key), Some(7.0));
+    }
+
+    /// A buffered edge keeps the order it carried, so an eviction from the bounded cache
+    /// while it waits for its node does not append it after its siblings.
+    #[tokio::test]
+    async fn a_buffered_edge_keeps_its_order_when_the_cache_forgot_it() {
+        let (ns, _dir) = test_ns().await;
+        let pe = Arc::new(Mutex::new(Vec::new()));
+        let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+        let (p, a, b) = (
+            "00000000-0000-4000-8000-0000000a0011",
+            "00000000-0000-4000-8000-0000000a0012",
+            "00000000-0000-4000-8000-0000000a0013",
+        );
+        for id in [p, a, b] {
+            ns.create_node(Node::new_with_id(
+                id.into(),
+                "text".into(),
+                id.into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        }
+        ns.create_parent_edge(a, p, InsertPosition::End)
+            .await
+            .unwrap();
+        // Only a's order is cached; b's was evicted while its edge was buffered.
+        note_cloud_order(&oc, p, a, 2.0).await;
+        pe.lock().await.push(PendingEdge::HasChild {
+            child: b.into(),
+            parent: p.into(),
+            edge_at: None,
+            order: Some(1.0),
+        });
+
+        drain_pending_edges(&ns, &pe, &oc, b).await;
+
+        let kids: Vec<String> = ns
+            .get_children(p)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(kids, vec![b.to_string(), a.to_string()]);
     }
 
     /// Parent `P` holds `[a, b]` here while the cloud orders `b` before `a`. Returns
@@ -10304,6 +10356,7 @@ mod tests {
             child: child.into(),
             parent: parent.into(),
             edge_at: edge_at.map(|t| t.parse().unwrap()),
+            order: None,
         }
     }
 
