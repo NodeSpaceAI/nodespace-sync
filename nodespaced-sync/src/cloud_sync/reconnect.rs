@@ -1500,6 +1500,28 @@ tokio::task_local! {
     >;
 }
 
+/// Is `id` still under `root_id`? Walks the parent chain, at most `limit` steps (a
+/// subtree is never deeper than its node count, so a longer walk is a cycle and counts as
+/// outside).
+async fn still_under(
+    ns: &Arc<NodeService>,
+    id: &str,
+    root_id: &str,
+    limit: usize,
+) -> Result<bool, nodespace_core::NodeServiceError> {
+    let mut current = id.to_string();
+    for _ in 0..=limit {
+        if current == root_id {
+            return Ok(true);
+        }
+        match ns.get_parent(&current).await? {
+            Some(parent) => current = parent.id,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
 /// What [`drop_journaled_subtree`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JournaledDrop {
@@ -1524,20 +1546,25 @@ pub(super) enum JournaledDrop {
 /// leaf first, a node with a child left under it (one created after the gather)
 /// is also held rather than cascaded away. `root_id` itself is guarded by the
 /// caller's snapshot version, not by `journaled`.
+///
+/// A node moved out of the subtree since the gather is kept (with everything under it),
+/// and, when `created` is given (node id -> creation time at journaling), so is a node
+/// that carries the journaled id and version but was created again since.
 pub(super) async fn drop_journaled_subtree(
     ns: &Arc<NodeService>,
     root_id: &str,
     journaled: &nodespace_sync::conflict_handling::Journaled,
+    created: Option<&super::apply::Created>,
     root_at: Option<i64>,
     bypass_gate: bool,
 ) -> JournaledDrop {
     if bypass_gate {
-        return drop_journaled_subtree_inner(ns, root_id, journaled, root_at, true).await;
+        return drop_journaled_subtree_inner(ns, root_id, journaled, created, root_at, true).await;
     }
     // Each node's own gate check is a tenant round trip: a stalled tenant must cost one
     // timeout for the whole cascade, not one per node.
     SyncSubtreeAccessGate::bounded_cascade(|| {
-        drop_journaled_subtree_inner(ns, root_id, journaled, root_at, false)
+        drop_journaled_subtree_inner(ns, root_id, journaled, created, root_at, false)
     })
     .await
 }
@@ -1546,6 +1573,7 @@ async fn drop_journaled_subtree_inner(
     ns: &Arc<NodeService>,
     root_id: &str,
     journaled: &nodespace_sync::conflict_handling::Journaled,
+    created: Option<&super::apply::Created>,
     root_at: Option<i64>,
     bypass_gate: bool,
 ) -> JournaledDrop {
@@ -1591,13 +1619,33 @@ async fn drop_journaled_subtree_inner(
                 return JournaledDrop::Failed;
             }
         };
+        // A node moved out of the subtree since the gather is no longer the cloud's
+        // delete to take: it stays where it was moved to, and so does everything
+        // under it (reached through its own parents).
+        if id != root_id {
+            match still_under(ns, id, root_id, order.len()).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!(node_id = %id, "conflict drop: the node was moved out of the subtree — keeping it");
+                    continue;
+                }
+                Err(e) => {
+                    warn!(node_id = %id, error = %e, "conflict drop: cannot read a node's parent before deleting it — keeping the rest");
+                    return JournaledDrop::Failed;
+                }
+            }
+        }
         if id == root_id && root_baseline.is_some_and(|at| existing.version > at) {
             warn!(node_id = %id, "conflict drop: the root changed after it was journaled — keeping it");
             return JournaledDrop::Held;
         }
         if id != root_id
             && super::apply::has_user_data(&existing.content, &existing.properties)
-            && journaled.get(id) != Some(&existing.version)
+            && (journaled.get(id) != Some(&existing.version)
+                // Same id and version, another node: created again since it was recorded.
+                || created
+                    .and_then(|c| c.get(id))
+                    .is_some_and(|at| *at != existing.created_at))
         {
             warn!(node_id = %id, "conflict drop: a node changed after it was journaled — keeping it and the rest of the subtree");
             return JournaledDrop::Held;
@@ -1807,7 +1855,7 @@ mod tests {
             [(note.to_string(), 1), (root.to_string(), 1)]
                 .into_iter()
                 .collect();
-        let _ = drop_journaled_subtree(&ns, root, &journaled, None, true).await;
+        let _ = drop_journaled_subtree(&ns, root, &journaled, None, None, true).await;
         assert!(ns.get_node(chat).await.unwrap().is_some(), "the chat stays");
         assert!(
             ns.get_node(msg).await.unwrap().is_some(),

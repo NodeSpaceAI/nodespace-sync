@@ -248,7 +248,11 @@ impl LocalResolver for DaemonLocalResolver {
             // The same subtree drop a lost-access collection gets, bypassing the
             // access gate that would (correctly) refuse a peer's delete, but with the
             // journal re-checked against each node right before it goes.
-            match drop_journaled_subtree(&self.ns, node_id, journaled, at_version, true).await {
+            // No creation stamps: the journaled set comes from the shared crate's
+            // `Journaled`, which records versions only, so a node deleted and created
+            // again under the same id and version in the window is not told apart here.
+            match drop_journaled_subtree(&self.ns, node_id, journaled, None, at_version, true).await
+            {
                 JournaledDrop::Dropped => {
                     info!(node_id, "conflict resolved: the local node was dropped");
                     Ok(true)
@@ -783,6 +787,57 @@ mod tests {
         assert!(
             ns.get_node(CHILD).await.unwrap().is_none(),
             "the journaled leaf was already dropped"
+        );
+    }
+
+    const OUTSIDE: &str = "00000000-0000-4000-8000-0000000000a4";
+    const GRAND: &str = "00000000-0000-4000-8000-0000000000a5";
+
+    /// A node moved out of the subtree between the gather and its own delete stays
+    /// where it was moved to, along with everything under it; the rest of the
+    /// subtree is dropped.
+    #[tokio::test]
+    async fn a_node_moved_out_of_the_subtree_in_the_window_is_kept_with_its_children() {
+        let (r, ns, _dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        local(&ns, OUTSIDE, "somewhere else").await;
+        child_of(&ns, CHILD, ID, "moves out").await;
+        child_of(&ns, GRAND, CHILD, "under the mover").await;
+        child_of(&ns, LATE, ID, "stays").await;
+        let journaled = journaled_now(&ns, &[CHILD, GRAND, LATE]).await;
+        let ns2 = ns.clone();
+        let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Fires before the first node is checked, which is under the mover.
+        let dropped = drop_with_injection(&r, &journaled, move |_| {
+            let (ns, moved) = (ns2.clone(), moved.clone());
+            Box::pin(async move {
+                if !moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    ns.create_parent_edge(CHILD, OUTSIDE, InsertPosition::End)
+                        .await
+                        .unwrap();
+                }
+            })
+        })
+        .await;
+
+        assert!(dropped, "everything that was still inside went");
+        assert!(ns.get_node(ID).await.unwrap().is_none(), "root dropped");
+        assert!(
+            ns.get_node(LATE).await.unwrap().is_none(),
+            "sibling dropped"
+        );
+        assert!(ns.get_node(CHILD).await.unwrap().is_some(), "mover kept");
+        assert!(
+            ns.get_node(GRAND).await.unwrap().is_some(),
+            "its child kept"
+        );
+        assert_eq!(
+            ns.get_parent(CHILD).await.unwrap().map(|p| p.id).as_deref(),
+            Some(OUTSIDE)
+        );
+        assert_eq!(
+            ns.get_parent(GRAND).await.unwrap().map(|p| p.id).as_deref(),
+            Some(CHILD)
         );
     }
 

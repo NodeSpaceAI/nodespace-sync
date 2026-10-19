@@ -751,6 +751,11 @@ pub(super) async fn move_chats_to_root(ns: &Arc<NodeService>, root_id: &str) -> 
 
 use nodespace_sync::conflict_handling::{Journaled, MAX_JOURNAL_PASSES};
 
+/// When each journaled node was created (node id -> `created_at`), taken with the
+/// [`Journaled`] versions: a node deleted and created again under the same id restarts
+/// at the same version, and only its creation time says it is not the one recorded.
+pub(super) type Created = HashMap<String, DateTime<Utc>>;
+
 #[cfg(test)]
 type PassHook = Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
@@ -786,7 +791,7 @@ async fn journal_subtree_until_stable(
     root_id: &str,
     cause: ConflictCause,
     skip_unedited: bool,
-) -> Option<Journaled> {
+) -> Option<(Journaled, Created)> {
     journal_subtree_until_stable_with(
         root_id,
         cause,
@@ -819,7 +824,7 @@ async fn journal_subtree_until_stable_with<E, F, U, UF>(
     mut enumerate: E,
     mut unedited: U,
     mut record: impl FnMut(SupersededEdit) -> bool,
-) -> Option<Journaled>
+) -> Option<(Journaled, Created)>
 where
     E: FnMut() -> F,
     F: Future<Output = Result<Vec<nodespace_core::Node>, NodeServiceError>>,
@@ -827,6 +832,7 @@ where
     UF: Future<Output = HashSet<String>>,
 {
     let mut journaled = Journaled::new();
+    let mut created = Created::new();
     for pass in 1..=MAX_JOURNAL_PASSES {
         let descendants = match enumerate().await {
             Ok(d) => d,
@@ -841,12 +847,16 @@ where
             .iter()
             .filter(|d| has_user_data(&d.content, &d.properties))
         {
-            if journaled.get(&d.id) == Some(&d.version) {
+            // A node deleted and created again under the same id and version is another
+            // node: its creation time tells it apart from the one recorded.
+            if journaled.get(&d.id) == Some(&d.version) && created.get(&d.id) == Some(&d.created_at)
+            {
                 continue;
             }
             if settled.contains(&d.id) {
                 // Nothing of the person's to record; accounted for at this version.
                 journaled.insert(d.id.clone(), d.version);
+                created.insert(d.id.clone(), d.created_at);
                 found_new = true;
                 continue;
             }
@@ -859,10 +869,11 @@ where
                 return None;
             }
             journaled.insert(d.id.clone(), d.version);
+            created.insert(d.id.clone(), d.created_at);
             found_new = true;
         }
         if !found_new {
-            return Some(journaled);
+            return Some((journaled, created));
         }
         #[cfg(test)]
         if let Ok(hook) = AFTER_JOURNAL_PASS.try_with(Arc::clone) {
@@ -973,7 +984,7 @@ async fn drop_local_subtree_journaled(
         )
         .await
     };
-    let Some(journaled) = journaled else {
+    let Some((journaled, created)) = journaled else {
         // Not journaled: keep the node, retry on the next replay.
         error!(node_id = %id, "apply: {what} not applied — the superseded edit could not be journaled");
         return Err(());
@@ -985,8 +996,15 @@ async fn drop_local_subtree_journaled(
     // Delete node by node, re-checking each against the journal right before it goes: a
     // cascade would also remove a descendant edited after the last verification (the
     // access-gate round trip alone can take seconds).
-    if super::reconnect::drop_journaled_subtree(ns, id, &journaled, Some(existing.version), false)
-        .await
+    if super::reconnect::drop_journaled_subtree(
+        ns,
+        id,
+        &journaled,
+        Some(&created),
+        Some(existing.version),
+        false,
+    )
+    .await
         != super::reconnect::JournaledDrop::Dropped
     {
         error!(node_id = %id, "apply: {what} not applied — the subtree changed or a delete failed; retried on the next replay");
@@ -3459,7 +3477,7 @@ pub async fn apply_node_upserts_batched(
             journal_subtree_until_stable(ns, order_cache, &id, ConflictCause::DeleteWins, true)
                 .await
         };
-        let Some(journaled) = journaled else {
+        let Some((journaled, created)) = journaled else {
             error!(node_id = %id, "batched apply: tombstone not applied — the superseded edit could not be journaled");
             halted = true;
             break;
@@ -3469,7 +3487,15 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         }
-        if super::reconnect::drop_journaled_subtree(ns, &id, &journaled, Some(version), false).await
+        if super::reconnect::drop_journaled_subtree(
+            ns,
+            &id,
+            &journaled,
+            Some(&created),
+            Some(version),
+            false,
+        )
+        .await
             != super::reconnect::JournaledDrop::Dropped
         {
             error!(node_id = %id, "batched apply: tombstone not applied — the subtree changed or a delete failed");
@@ -9338,6 +9364,79 @@ mod tests {
         }
     }
 
+    /// A descendant deleted and created again under the same id in the instant before
+    /// its own delete restarts at the same version (1), so only its creation time says it
+    /// is not the node that was journaled: it is kept, and the cloud's delete is held.
+    #[tokio::test]
+    async fn a_descendant_created_again_with_the_same_id_and_version_is_not_deleted() {
+        for mode in ["row", "hard", "batched"] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, child, _g) = tree(&ns).await;
+            let original = ns.get_node(&child).await.unwrap().unwrap();
+            let (ns2, child2, root2) = (ns.clone(), child.clone(), root.clone());
+            type NodeHook =
+                Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+            let hook: NodeHook = Arc::new(move |id| {
+                let (ns, child, root) = (ns2.clone(), child2.clone(), root2.clone());
+                let version = original.version;
+                Box::pin(async move {
+                    if id == child {
+                        ns.delete_node(&child, version).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        ns.create_node(Node::new_with_id(
+                            child.clone(),
+                            "text".into(),
+                            "typed again".into(),
+                            serde_json::json!({}),
+                        ))
+                        .await
+                        .unwrap();
+                        ns.create_parent_edge(&child, &root, InsertPosition::End)
+                            .await
+                            .unwrap();
+                    }
+                })
+            });
+            let held = super::super::reconnect::BEFORE_NODE_DELETE
+                .scope(hook, async {
+                    with_task_journal(journal.clone(), async {
+                        match mode {
+                            "hard" => apply_change(
+                                &ns,
+                                &pe,
+                                &oc,
+                                RemoteApply::NodeDelete { id: root.clone() },
+                            )
+                            .await
+                            .is_err(),
+                            "row" => apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                                .await
+                                .is_err(),
+                            _ => {
+                                apply_node_upserts_batched(
+                                    &ns,
+                                    &pe,
+                                    &oc,
+                                    &[tombstone(&root, 4, 10)],
+                                )
+                                .await
+                                .halted
+                            }
+                        }
+                    })
+                    .await
+                })
+                .await;
+            assert!(held, "held ({mode})");
+            let kept = ns.get_node(&child).await.unwrap().expect("kept");
+            assert_eq!(kept.content, "typed again", "{mode}");
+            assert!(ns.get_node(&root).await.unwrap().is_some(), "{mode}");
+        }
+    }
+
     /// A descendant EDITED after the final journaling pass and before its own delete
     /// (the access-gate round trip of a cascade, say) is kept: the tombstone is not
     /// applied (the cursor holds) and the new text survives. Per-row and batched.
@@ -9512,12 +9611,14 @@ mod tests {
     async fn a_settled_subtree_is_journaled_exactly_once() {
         let mut recorded = Vec::new();
         let mut passes = 0;
+        let nodes = vec![data_node("a", 1), data_node("b", 3)];
         let ok = journal_subtree_until_stable_with(
             "root",
             ConflictCause::DeleteWins,
             || {
                 passes += 1;
-                async { Ok(vec![data_node("a", 1), data_node("b", 3)]) }
+                let nodes = nodes.clone();
+                async move { Ok(nodes) }
             },
             |_| async { HashSet::new() },
             |e| {
@@ -9529,6 +9630,38 @@ mod tests {
         assert!(ok.is_some());
         assert_eq!(recorded, vec!["a", "b"]);
         assert_eq!(passes, 2, "one journaling pass, one verifying pass");
+    }
+
+    /// A node deleted and created again between two passes, with the same id and
+    /// version, is another node: it is journaled again.
+    #[tokio::test]
+    async fn a_node_created_again_between_passes_is_journaled_again() {
+        let first = data_node("a", 1);
+        let mut second = data_node("a", 1);
+        second.created_at = first.created_at + chrono::Duration::seconds(1);
+        let mut recorded = 0;
+        let mut pass = 0;
+        let ok = journal_subtree_until_stable_with(
+            "root",
+            ConflictCause::DeleteWins,
+            || {
+                pass += 1;
+                let n = if pass == 1 {
+                    first.clone()
+                } else {
+                    second.clone()
+                };
+                async move { Ok(vec![n]) }
+            },
+            |_| async { HashSet::new() },
+            |_| {
+                recorded += 1;
+                true
+            },
+        )
+        .await;
+        assert!(ok.is_some());
+        assert_eq!(recorded, 2);
     }
 
     /// A subtree that changes on every pass is given up on after the cap.
