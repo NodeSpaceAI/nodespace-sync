@@ -1061,6 +1061,31 @@ const deleteOwedBeatsFetch = async (live = false) => {
 await step("11j", "M deletes a note while the cloud refuses M's node writes and O moves it (a link to it is buffered on M): the replay's fetch by id does not bring it back; the delete reaches the cloud afterwards (#791)", "sync", () => deleteOwedBeatsFetch());
 await step("11k", "the same with M online: O's move reaches M over Realtime while M's delete is still owed; the note stays deleted on M and the delete reaches the cloud afterwards (#791)", "sync", () => deleteOwedBeatsFetch(true));
 
+// #803: M deletes a synced note while the cloud is unreachable for M's node writes, so the delete is owed. While it is owed every
+// pull of that row is skipped. When the cloud then answers the delete with zero rows (the database refused it) the delete leaves
+// the outbox for good, and the cloud's live row must come back on M: nothing else would fetch it until a peer edited it.
+await step("11l", "M's owed delete is later refused by the database (zero rows, the cloud row stays live): the note comes back on M by itself (#803)", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const note = (await dO.client.call("node", "CreateNode", { nodeType: "text", content: "803 note refused delete" })).nodeId as string;
+  await until("node on M", async () => (await content(dM, note)) !== undefined, 120000, 1000);
+  await sleep(3000);
+  const refuseNodes = (on: boolean) => post("failwrites", { dev: "m", table: "nodes", on });
+  const swallowNodes = (on: boolean) => post("swallowwrites", { dev: "m", table: "nodes", on });
+  await refuseNodes(true); await sleep(1500);
+  try {
+    await dM.client.call("node", "DeleteNode", { nodeId: note });
+    await sleep(6000);
+    if ((await content(dM, note)) !== undefined) throw new Error("the note is still on M after its delete");
+    // The cloud now answers M's node writes with zero rows, as row-level security does for a refused delete.
+    await swallowNodes(true); await refuseNodes(false);
+    await until("the refused delete brings the note back on M", async () => (await content(dM, note)) !== undefined, 240000, 1500);
+  } finally { await refuseNodes(false); await swallowNodes(false); }
+  await sleep(5000);
+  if ((await cloudNode(note))?.is_deleted) throw new Error("the cloud row was tombstoned: the refusal was not applied");
+  if ((await content(dM, note)) !== "803 note refused delete") throw new Error("M holds the wrong text for the restored note");
+  return "the delete the database refused left the cloud row live and the note came back on M without any edit by a peer";
+});
+
 // A database restored from a backup under the sync state that tracks it has lost memberships nobody removed. The state
 // recorded those memberships as synced, so without a tie to the database they read as removals made here and the daemon
 // deletes the cloud's edges. M's database file is overwritten IN PLACE (same inode and creation time, which a file check

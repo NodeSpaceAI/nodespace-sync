@@ -118,6 +118,7 @@ export const results: Result[] = [];
 let stopped = false; // E2E_STOP_AFTER=<step id>: run the scenario only up to and including that step
 export async function step(id: string, title: string, owner: string, fn: () => Promise<string | void>) {
   if (stopped) return;
+  if (process.env.E2E_ONLY && !process.env.E2E_ONLY.split(",").includes(id)) return; // E2E_ONLY=0,1,2,10,11l: run only the listed steps (the setup ones are yours to list)
   if (process.env.E2E_STOP_AFTER === id) stopped = true;
   const t0 = Date.now(); process.stdout.write(`[${id}] ${title} ... `);
   try { const d = (await fn()) ?? ""; results.push({ id, step: title, status: "PASS", detail: String(d), owner: "" }); console.log(`PASS ${d ? "(" + d + ")" : ""} ${Date.now() - t0}ms`); }

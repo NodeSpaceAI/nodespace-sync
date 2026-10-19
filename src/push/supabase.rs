@@ -514,15 +514,63 @@ pub async fn retry_pending_deletes(
     jwt: &str,
     state: &Arc<Mutex<SyncStateManager>>,
 ) -> usize {
+    drain_pending_deletes_collecting(writer, jwt, state).await.0
+}
+
+/// [`retry_pending_deletes`] for a caller that can bring a refused delete's note back.
+///
+/// A delete the database answers with zero rows may be a refusal (RLS): the cloud row
+/// stays live while this device no longer holds the note. While the delete was owed,
+/// every pull of that row was skipped (it would have undone the delete), so nothing
+/// would ever fetch it again until a peer edited it. Once the entry leaves the outbox,
+/// each such id gets the same restore the live delete push gives a refusal: the cloud
+/// row is read and, when it is live, replaces the (absent) local note, with a journal
+/// record of cause `rls`. A row the cloud no longer has, or has tombstoned, restores
+/// nothing.
+pub async fn retry_pending_deletes_restoring(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Arc<Mutex<SyncStateManager>>,
+    conflicts: Option<&ConflictHandling>,
+    cloud_time: &CloudTimeCache,
+) -> usize {
+    let (cleared, not_applied) = drain_pending_deletes_collecting(writer, jwt, state).await;
+    for id in &not_applied {
+        // A restore that could not be decided (the cloud row could not be read, the
+        // journal could not be written) is not final: the delete goes back in the
+        // outbox so the next drain asks again. Nothing else would, since pulls of the
+        // row were skipped while the delete was owed.
+        if !restore_after_refused_delete(writer, jwt, conflicts, cloud_time, id).await {
+            let mut st = state.lock().await;
+            st.mark_pending_delete(id);
+            if let Err(e) = st.save() {
+                warn!(node_id = %id, error = %e, "pending delete retry: could not persist the delete kept for another restore attempt");
+            }
+        }
+    }
+    cleared
+}
+
+/// The drain itself: `(entries shed, ids whose delete matched no row)`. The latter are
+/// already out of the outbox when this returns.
+async fn drain_pending_deletes_collecting(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    state: &Arc<Mutex<SyncStateManager>>,
+) -> (usize, Vec<String>) {
     let pending: Vec<String> = state.lock().await.pending_deletes().to_vec();
     if pending.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let mut cleared: Vec<String> = Vec::new();
+    let mut not_applied: Vec<String> = Vec::new();
     for node_id in &pending {
         match writer.delete_node(jwt, node_id).await {
             Ok(outcome) => {
                 debug!(node_id, ?outcome, "pending delete retry: cloud row settled");
+                if matches!(outcome, WriteOutcome::NotApplied) {
+                    not_applied.push(node_id.clone());
+                }
                 cleared.push(node_id.clone());
             }
             // A delete queued for a chat (an outbox from before chat sync was held
@@ -567,7 +615,7 @@ pub async fn retry_pending_deletes(
         }
     }
     if cleared.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let mut st = state.lock().await;
     for node_id in &cleared {
@@ -581,7 +629,51 @@ pub async fn retry_pending_deletes(
         remaining = pending.len() - cleared.len(),
         "pending delete retry: replicated deletes the live push could not send"
     );
-    cleared.len()
+    (cleared.len(), not_applied)
+}
+
+/// A node DELETE that matched no row. Either the cloud row is already gone or
+/// tombstoned (nothing is owed), or the database refused the delete (RLS): the
+/// cloud row is still live and readable, so the cloud version replaces the local
+/// node (the deleted node comes back) and a `SupersededEdit` with cause `rls` is
+/// journaled. The node is already gone locally, so the record has no content.
+///
+/// `false` when the outcome could not be decided and should be asked again (the probe
+/// failed, or the record could not be journaled); `true` when it is settled.
+async fn restore_after_refused_delete(
+    writer: &PostgrestWriter,
+    jwt: &str,
+    conflicts: Option<&ConflictHandling>,
+    cloud_time: &CloudTimeCache,
+    id: &str,
+) -> bool {
+    let Some(conflicts) = conflicts else {
+        return true;
+    };
+    match writer.probe_node(jwt, id).await {
+        Ok(Some(cloud)) if !cloud.is_deleted => {
+            warn!(
+                node_id = id,
+                "supabase push: delete refused by the database (RLS) — the cloud version replaces the local node"
+            );
+            let edit = SupersededEdit::new(id, ConflictCause::Rls).winning(
+                Some(cloud.version),
+                Some(authoritative_cloud_time(cloud_time, id, cloud.modified_at)),
+            );
+            // `Some(0)`: the node was ABSENT locally when the delete was pushed, so
+            // a row that exists now (the person re-created or restored the id in
+            // the meantime) holds text this record does not, and is left alone.
+            conflicts
+                .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(0))
+                .await
+                .is_settled()
+        }
+        Ok(_) => true,
+        Err(e) => {
+            debug!(node_id = id, error = %e, "supabase push delete: probe after a no-op delete failed");
+            false
+        }
+    }
 }
 
 /// Did this device already know the cloud's current parent edge of `child`? Every cloud
@@ -2408,40 +2500,18 @@ where
         }
     }
 
-    /// A node DELETE that matched no row. Either the cloud row is already gone or
-    /// tombstoned (nothing is owed), or the database refused the delete (RLS): the
-    /// cloud row is still live and readable, so the cloud version replaces the local
-    /// node (the deleted node comes back) and a `SupersededEdit` with cause `rls` is
-    /// journaled. The node is already gone locally, so the record has no content.
+    /// A node DELETE that matched no row: see [`restore_after_refused_delete`].
     async fn handle_delete_not_applied(&self, id: &str) {
-        let Some(conflicts) = &self.conflicts else {
-            return;
-        };
-        match self.writer.probe_node(&self.token(), id).await {
-            Ok(Some(cloud)) if !cloud.is_deleted => {
-                warn!(
-                    node_id = id,
-                    "supabase push: delete refused by the database (RLS) — the cloud version replaces the local node"
-                );
-                let edit = SupersededEdit::new(id, ConflictCause::Rls).winning(
-                    Some(cloud.version),
-                    Some(authoritative_cloud_time(
-                        &self.cloud_time,
-                        id,
-                        cloud.modified_at,
-                    )),
-                );
-                // `Some(0)`: the node was ABSENT locally when the delete was pushed, so
-                // a row that exists now (the person re-created or restored the id in
-                // the meantime) holds text this record does not, and is left alone.
-                conflicts
-                    .resolve_at(edit, LocalAction::ReplaceWithCloud, Some(0))
-                    .await;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                debug!(node_id = id, error = %e, "supabase push delete: probe after a no-op delete failed")
-            }
+        let settled = restore_after_refused_delete(
+            &self.writer,
+            &self.token(),
+            self.conflicts.as_ref(),
+            &self.cloud_time,
+            id,
+        )
+        .await;
+        if !settled {
+            self.queue_delete_retry(id).await;
         }
     }
 
@@ -2536,7 +2606,14 @@ where
                 _ => *last = Some(Instant::now()),
             }
         }
-        retry_pending_deletes(&self.writer, &self.token(), state).await;
+        retry_pending_deletes_restoring(
+            &self.writer,
+            &self.token(),
+            state,
+            self.conflicts.as_ref(),
+            &self.cloud_time,
+        )
+        .await;
     }
 
     /// Park `node_id`'s failed cloud delete durably so a later drain re-issues it.
@@ -7613,6 +7690,118 @@ mod tests {
             let (h, local, _dir) = handling(true);
             let c = consumer_with(&base, None, Some(h.clone()), None);
             c.handle_node_delete("n1".into(), None).await.unwrap();
+            assert!(journaled(&h).is_empty(), "probe {probe}");
+            assert!(local.calls().is_empty(), "probe {probe}");
+        }
+    }
+
+    /// A delete parked in the outbox is later refused by the database (zero rows, the
+    /// cloud row live): while it was owed every pull of that row was skipped, so the
+    /// drain brings the note back like the live delete push does, journaled `rls`.
+    #[tokio::test]
+    async fn drained_delete_the_database_refuses_restores_the_cloud_version() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.mark_pending_delete("n1");
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+
+        c.drain_pending_deletes().await;
+
+        assert!(
+            state.lock().await.pending_deletes().is_empty(),
+            "the refusal is final: the entry leaves the outbox"
+        );
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::Rls);
+        assert_eq!(
+            local.calls(),
+            vec![("n1".to_string(), LocalAction::ReplaceWithCloud)]
+        );
+        assert_eq!(local.versions.lock().unwrap().clone(), vec![Some(0)]);
+    }
+
+    /// The restore cannot be decided (the cloud row cannot be read): the delete goes
+    /// back in the outbox so the next drain asks again, instead of the note staying
+    /// missing with nothing left to fetch it.
+    #[tokio::test]
+    async fn drained_delete_whose_restore_cannot_be_decided_stays_owed() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_nth, path| {
+            if path.contains("select=") {
+                (503, "still down".to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen) = crate::push::test_server::spawn(script).await;
+        let (h, local, _dir) = handling(true);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.mark_pending_delete("n1");
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+
+        c.drain_pending_deletes().await;
+
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["n1".to_string()],
+            "the undecided restore keeps the delete owed"
+        );
+        assert!(journaled(&h).is_empty());
+        assert!(local.calls().is_empty());
+    }
+
+    /// The local restore fails after the record was journaled (the cloud row could not be
+    /// fetched): the delete goes back in the outbox too.
+    #[tokio::test]
+    async fn drained_delete_whose_local_restore_fails_stays_owed() {
+        let (base, _seen) =
+            crate::push::test_server::spawn(scripted("[]", PROBE_V5, (201, ""))).await;
+        let (h, local, _dir) = handling(true);
+        local
+            .replace_errors
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.mark_pending_delete("n1");
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+
+        c.drain_pending_deletes().await;
+
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["n1".to_string()]
+        );
+    }
+
+    /// A drained delete whose cloud row is already gone or tombstoned has nothing to
+    /// bring back.
+    #[tokio::test]
+    async fn drained_delete_of_an_absent_or_tombstoned_row_restores_nothing() {
+        for probe in ["[]", PROBE_TOMBSTONE] {
+            let (base, _seen) =
+                crate::push::test_server::spawn(scripted("[]", probe, (201, ""))).await;
+            let (h, local, _dir) = handling(true);
+            let sdir = tempfile::tempdir().unwrap();
+            let state = Arc::new(Mutex::new(
+                SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+            ));
+            state.lock().await.mark_pending_delete("n1");
+            let c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+            c.drain_pending_deletes().await;
+            assert!(
+                state.lock().await.pending_deletes().is_empty(),
+                "probe {probe}"
+            );
             assert!(journaled(&h).is_empty(), "probe {probe}");
             assert!(local.calls().is_empty(), "probe {probe}");
         }
