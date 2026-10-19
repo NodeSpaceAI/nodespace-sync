@@ -534,7 +534,11 @@ pub async fn retry_pending_deletes_restoring(
     conflicts: Option<&ConflictHandling>,
     cloud_time: &CloudTimeCache,
 ) -> usize {
-    let (cleared, not_applied) = drain_pending_deletes_collecting(writer, jwt, state).await;
+    let (cleared, not_applied, tombstoned) =
+        drain_pending_deletes_collecting(writer, jwt, state).await;
+    for (id, row) in &tombstoned {
+        journal_unseen_cloud_text(conflicts, state, id, row).await;
+    }
     for id in &not_applied {
         // A restore that could not be decided (the cloud row could not be read, the
         // journal could not be written) is not final: the delete goes back in the
@@ -551,25 +555,30 @@ pub async fn retry_pending_deletes_restoring(
     cleared
 }
 
-/// The drain itself: `(entries shed, ids whose delete matched no row)`. The latter are
-/// already out of the outbox when this returns.
+/// The drain itself: `(entries shed, ids whose delete matched no row, the tombstoned
+/// rows the deletes returned)`. The refused ids are already out of the outbox when this
+/// returns.
 async fn drain_pending_deletes_collecting(
     writer: &PostgrestWriter,
     jwt: &str,
     state: &Arc<Mutex<SyncStateManager>>,
-) -> (usize, Vec<String>) {
+) -> (usize, Vec<String>, Vec<(String, Value)>) {
     let pending: Vec<String> = state.lock().await.pending_deletes().to_vec();
     if pending.is_empty() {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
     let mut cleared: Vec<String> = Vec::new();
     let mut not_applied: Vec<String> = Vec::new();
+    let mut tombstoned: Vec<(String, Value)> = Vec::new();
     for node_id in &pending {
-        match writer.delete_node(jwt, node_id).await {
-            Ok(outcome) => {
+        match writer.delete_node_returning(jwt, node_id).await {
+            Ok((outcome, row)) => {
                 debug!(node_id, ?outcome, "pending delete retry: cloud row settled");
                 if matches!(outcome, WriteOutcome::NotApplied) {
                     not_applied.push(node_id.clone());
+                }
+                if let Some(row) = row {
+                    tombstoned.push((node_id.clone(), row));
                 }
                 cleared.push(node_id.clone());
             }
@@ -615,7 +624,7 @@ async fn drain_pending_deletes_collecting(
         }
     }
     if cleared.is_empty() {
-        return (0, Vec::new());
+        return (0, Vec::new(), tombstoned);
     }
     let mut st = state.lock().await;
     for node_id in &cleared {
@@ -629,7 +638,7 @@ async fn drain_pending_deletes_collecting(
         remaining = pending.len() - cleared.len(),
         "pending delete retry: replicated deletes the live push could not send"
     );
-    (cleared.len(), not_applied)
+    (cleared.len(), not_applied, tombstoned)
 }
 
 /// A node DELETE that matched no row. Either the cloud row is already gone or
@@ -672,6 +681,71 @@ async fn restore_after_refused_delete(
         Err(e) => {
             debug!(node_id = id, error = %e, "supabase push delete: probe after a no-op delete failed");
             false
+        }
+    }
+}
+
+/// A delete this device pushed has just tombstoned the cloud row `row`. A tombstone keeps
+/// the row's text and never bumps its version, so when the row's version is past the
+/// one this device last synced AND its text differs from what was synced, another
+/// device pushed an edit that this device never saw: the delete wins, but that text
+/// would stay reachable only inside the tombstoned cloud row. It is saved to the
+/// conflict journal (cause `delete_wins`) so the person can recover it.
+///
+/// Nothing is saved for a note this device never synced, for a row held exactly as
+/// synced (a plain delete, or a delete after seeing the edit), or when the version
+/// moved without the text changing (a peer's move). Journal failures are logged and
+/// never fail the push: the delete has already landed.
+async fn journal_unseen_cloud_text(
+    conflicts: Option<&ConflictHandling>,
+    state: &Arc<Mutex<SyncStateManager>>,
+    id: &str,
+    row: &Value,
+) {
+    let Some(conflicts) = conflicts else {
+        return;
+    };
+    let (base_fingerprint, base_version) = {
+        let st = state.lock().await;
+        match st.get_node_state(id) {
+            Some(n) => match &n.synced_content {
+                Some(f) => (f.clone(), n.synced_cloud_version),
+                None => return,
+            },
+            None => return,
+        }
+    };
+    let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+    if version.max(0) as u64 <= base_version
+        || crate::merge::fingerprint_of_row(row).is_none_or(|f| f == base_fingerprint)
+    {
+        return;
+    }
+    let content = row.get("content").and_then(Value::as_str).unwrap_or("");
+    let properties = row.get("properties").cloned();
+    let has_properties = properties
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|o| !o.is_empty());
+    if content.trim().is_empty() && !has_properties {
+        return;
+    }
+    let modified_at = row
+        .get("modified_at")
+        .and_then(Value::as_str)
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc));
+    let edit = SupersededEdit::new(id, ConflictCause::DeleteWins)
+        .losing(Some(content.to_owned()), properties, modified_at)
+        .winning(Some(version), None)
+        .base(Some(base_version as i64));
+    match conflicts.journal().record(&edit) {
+        Ok(()) => warn!(
+            node_id = id,
+            "supabase push delete: the cloud row held an edit this device never saw — saved a copy"
+        ),
+        Err(e) => {
+            warn!(node_id = id, error = %e, "supabase push delete: could not save the unseen edit's text")
         }
     }
 }
@@ -2525,14 +2599,21 @@ where
         }
         // Delete-wins (ADR-026) — no OCC guard. Re-deleting an absent row is a
         // benign NotApplied.
-        match self.writer.delete_node(&self.token(), &node_id).await {
+        match self
+            .writer
+            .delete_node_returning(&self.token(), &node_id)
+            .await
+        {
             // Applied (tombstoned) and NotApplied (already absent, or RLS-rejected —
             // not ours to remove) are both terminal: nothing is owed to the cloud.
-            Ok(WriteOutcome::Applied { .. }) => {
+            Ok((WriteOutcome::Applied { .. }, row)) => {
                 debug!(node_id, "supabase push: deleted");
+                if let (Some(row), Some(state)) = (&row, &self.sync_state) {
+                    journal_unseen_cloud_text(self.conflicts.as_ref(), state, &node_id, row).await;
+                }
                 self.clear_delete_retry(&node_id).await;
             }
-            Ok(WriteOutcome::NotApplied) => {
+            Ok((WriteOutcome::NotApplied, _)) => {
                 debug!(node_id, "supabase push delete: absent / RLS-rejected");
                 self.clear_delete_retry(&node_id).await;
                 self.handle_delete_not_applied(&node_id).await;
@@ -7804,6 +7885,126 @@ mod tests {
             );
             assert!(journaled(&h).is_empty(), "probe {probe}");
             assert!(local.calls().is_empty(), "probe {probe}");
+        }
+    }
+
+    // ── A delete over an edit this device never saw (#793) ────────────────────
+
+    /// What the tombstone PATCH returns: the cloud row after the soft delete.
+    fn tombstoned_row(version: i64, content: &str) -> &'static str {
+        Box::leak(
+            format!(
+                r#"[{{"id":"n1","node_type":"text","content":"{content}","properties":{{}},"lifecycle_status":"active","version":{version},"modified_at":"2027-01-15T08:00:10+00:00","is_deleted":true}}]"#
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    /// A sync state whose base for `n1` is "synced" text at cloud version 3 (`None`:
+    /// no base at all).
+    async fn state_with_base(
+        dir: &std::path::Path,
+        base: Option<&str>,
+    ) -> Arc<Mutex<SyncStateManager>> {
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("s.json")).unwrap(),
+        ));
+        if let Some(text) = base {
+            state.lock().await.record_synced_content(
+                "n1",
+                crate::merge::content_fingerprint("text", text, &json!({}), "active"),
+                3,
+            );
+        }
+        state
+    }
+
+    /// Another device pushed an edit (cloud version 4) that this device never saw, and
+    /// this device deletes the note: the tombstone keeps the edit's text only inside
+    /// the cloud row, so a copy of it is saved here (cause `delete_wins`).
+    #[tokio::test]
+    async fn delete_over_an_unseen_edit_saves_its_text() {
+        let (base, _seen) = crate::push::test_server::spawn(scripted(
+            tombstoned_row(4, "edited elsewhere"),
+            "[]",
+            (201, ""),
+        ))
+        .await;
+        let (h, _local, _dir) = handling(true);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = state_with_base(sdir.path(), Some("as synced")).await;
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state));
+
+        c.handle_node_delete("n1".into(), None).await.unwrap();
+
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
+        assert_eq!(rows[0].losing_content.as_deref(), Some("edited elsewhere"));
+        assert_eq!(rows[0].winning_version, Some(4));
+        assert_eq!(rows[0].local_base_version, Some(3));
+    }
+
+    /// The same, through the outbox drain (a delete made offline, sent later).
+    #[tokio::test]
+    async fn drained_delete_over_an_unseen_edit_saves_its_text() {
+        let (base, _seen) = crate::push::test_server::spawn(scripted(
+            tombstoned_row(4, "edited elsewhere"),
+            "[]",
+            (201, ""),
+        ))
+        .await;
+        let (h, _local, _dir) = handling(true);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = state_with_base(sdir.path(), Some("as synced")).await;
+        state.lock().await.mark_pending_delete("n1");
+        let c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+
+        c.drain_pending_deletes().await;
+
+        assert!(state.lock().await.pending_deletes().is_empty());
+        let rows = journaled(&h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].losing_content.as_deref(), Some("edited elsewhere"));
+    }
+
+    /// Nothing is saved when the delete removed nothing this device lacked: the row is
+    /// held as synced at the synced version (a plain delete, or a delete after seeing
+    /// the edit), the version moved without the text changing (a peer's move), or there
+    /// is no base to compare with.
+    #[tokio::test]
+    async fn delete_of_a_row_held_as_synced_saves_nothing() {
+        for (label, patch, base_text) in [
+            (
+                "plain delete",
+                tombstoned_row(3, "as synced"),
+                Some("as synced"),
+            ),
+            (
+                "seen edit",
+                tombstoned_row(3, "edited elsewhere"),
+                Some("edited elsewhere"),
+            ),
+            (
+                "not past the synced version",
+                tombstoned_row(3, "other text"),
+                Some("as synced"),
+            ),
+            (
+                "peer move",
+                tombstoned_row(4, "as synced"),
+                Some("as synced"),
+            ),
+            ("never synced", tombstoned_row(4, "edited elsewhere"), None),
+        ] {
+            let (base, _seen) =
+                crate::push::test_server::spawn(scripted(patch, "[]", (201, ""))).await;
+            let (h, _local, _dir) = handling(true);
+            let sdir = tempfile::tempdir().unwrap();
+            let state = state_with_base(sdir.path(), base_text).await;
+            let c = consumer_with(&base, None, Some(h.clone()), Some(state));
+            c.handle_node_delete("n1".into(), None).await.unwrap();
+            assert!(journaled(&h).is_empty(), "{label}: {:?}", journaled(&h));
         }
     }
 

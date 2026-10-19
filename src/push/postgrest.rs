@@ -789,6 +789,25 @@ impl PostgrestWriter {
     /// recorded at that version (see `EchoGuard::record_cloud_delete`).
     pub async fn delete_node(&self, jwt: &str, id: &str) -> Result<WriteOutcome> {
         self.permit_id(id).await?;
+        Ok(self.soft_delete_node(jwt, id).await?.0)
+    }
+
+    /// [`Self::delete_node`] that also hands back the tombstoned row as the database
+    /// returned it (`None` when nothing matched). The row is the cloud's text at the
+    /// moment of the delete, which the caller can compare with what this device last
+    /// synced: a delete does not bump the row's version, so the row still holds an edit
+    /// another device pushed that this device never saw.
+    pub async fn delete_node_returning(
+        &self,
+        jwt: &str,
+        id: &str,
+    ) -> Result<(WriteOutcome, Option<Value>)> {
+        self.permit_id(id).await?;
+        self.soft_delete_node(jwt, id).await
+    }
+
+    /// The tombstone PATCH itself; the callers have already consulted the gates.
+    async fn soft_delete_node(&self, jwt: &str, id: &str) -> Result<(WriteOutcome, Option<Value>)> {
         // Delete-wins via SOFT delete (ADR-042): set the tombstone instead
         // of removing the row, so the delete replicates through Realtime AND the
         // upsert-only reconnect catch-up (a hard DELETE is invisible to a
@@ -812,10 +831,14 @@ impl PostgrestWriter {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         let outcome = classify_mutation(status, &body, 0)?;
+        let mut row = None;
         if matches!(outcome, WriteOutcome::Applied { .. }) {
             self.echo.record_cloud_delete(id);
+            row = serde_json::from_str::<Vec<Value>>(&body)
+                .ok()
+                .and_then(|rows| rows.into_iter().next());
         }
-        Ok(outcome)
+        Ok((outcome, row))
     }
 
     /// Atomically INSERT a new node, with its `member_of` edge when it is filed into a
