@@ -2423,6 +2423,7 @@ mod tests {
                 child: REPLAY_CHILD.into(),
                 parent: REPLAY_PARENT.into(),
                 edge_at: None,
+                order: None,
             });
 
         let (tx, _rx) = watch::channel(String::new());
@@ -2469,6 +2470,7 @@ mod tests {
                 child: REPLAY_CHILD.into(),
                 parent: REPLAY_PARENT.into(),
                 edge_at: None,
+                order: None,
             });
 
         let (tx, _rx) = watch::channel(String::new());
