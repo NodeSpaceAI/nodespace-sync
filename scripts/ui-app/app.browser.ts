@@ -18,7 +18,7 @@ import { pathToFileURL } from 'url';
 import { coreApp } from '../ui-browser/harness';
 import { buildCoreApp, buildShim, serveSite } from './app';
 import type { CorePreset } from './core-commands';
-import { LEGACY_DEFAULT_COLLECTION_ID } from '../../app/frontend';
+import { LEGACY_DEFAULT_COLLECTION_ID } from '../../app/frontend/legacy-default-collection';
 import { FIRST_LAUNCH_SEEN_KEY, SIGN_IN_EXPLANATION, SIGN_IN_NEEDS_SERVICE, SYNC_UNAVAILABLE_TEXT } from '../../app/frontend/account';
 import { CONFLICT_TEXT, FIRST_SYNC_TITLE, REMOVED_MESSAGE, SUSPENDED_MESSAGE } from '../../app/frontend/workspace-state';
 

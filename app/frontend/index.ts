@@ -5,20 +5,14 @@
 // no Tauri call, listener or timer (that work belongs in `lifecycle.start`).
 import type { NodespaceExtension } from '@nodespace/extension-api';
 import { isCollectionNodeType } from './collection-admin';
+import { LEGACY_DEFAULT_COLLECTION_ID } from './legacy-default-collection';
 import { onStatus } from './sync-api';
 import { invalidateStates, isolated, lockMayShow, revalidateStale } from './collab-store';
 
 /** The extension id, also the prefix of its contribution keys in core's registry. */
 export const SYNC_EXTENSION_ID = 'nodespace-sync';
 
-/**
- * The collection row older workspaces were seeded with ("Default Collection"). New workspaces have
- * none: an unfiled root is a plain note with no collection. A device that synced before keeps its
- * local copy of the row (and the notes filed under it), which is not something a person made, so
- * the tree does not show it: what is under it shows at the top level. Inert where no such row
- * exists.
- */
-export const LEGACY_DEFAULT_COLLECTION_ID = 'c0000000-0000-0000-0000-000000000001';
+export { LEGACY_DEFAULT_COLLECTION_ID };
 
 let lastStatusKey: string | null = null;
 /** How often the answers are checked for age while the window is visible. */
