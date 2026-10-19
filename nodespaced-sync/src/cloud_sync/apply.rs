@@ -8994,7 +8994,7 @@ mod tests {
     /// is not the node that was journaled: it is kept, and the cloud's delete is held.
     #[tokio::test]
     async fn a_descendant_created_again_with_the_same_id_and_version_is_not_deleted() {
-        for hard in [false, true] {
+        for mode in ["row", "hard", "batched"] {
             let (ns, dir) = test_ns().await;
             let journal = test_journal(dir.path());
             let pe = Arc::new(Mutex::new(Vec::new()));
@@ -9025,23 +9025,40 @@ mod tests {
                     }
                 })
             });
-            let change = if hard {
-                RemoteApply::NodeDelete { id: root.clone() }
-            } else {
-                tombstone(&root, 4, 10)
-            };
-            let r = super::super::reconnect::BEFORE_NODE_DELETE
+            let held = super::super::reconnect::BEFORE_NODE_DELETE
                 .scope(hook, async {
                     with_task_journal(journal.clone(), async {
-                        apply_change(&ns, &pe, &oc, change).await
+                        match mode {
+                            "hard" => apply_change(
+                                &ns,
+                                &pe,
+                                &oc,
+                                RemoteApply::NodeDelete { id: root.clone() },
+                            )
+                            .await
+                            .is_err(),
+                            "row" => apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                                .await
+                                .is_err(),
+                            _ => {
+                                apply_node_upserts_batched(
+                                    &ns,
+                                    &pe,
+                                    &oc,
+                                    &[tombstone(&root, 4, 10)],
+                                )
+                                .await
+                                .halted
+                            }
+                        }
                     })
                     .await
                 })
                 .await;
-            assert!(r.is_err(), "held (hard={hard})");
+            assert!(held, "held ({mode})");
             let kept = ns.get_node(&child).await.unwrap().expect("kept");
-            assert_eq!(kept.content, "typed again", "hard={hard}");
-            assert!(ns.get_node(&root).await.unwrap().is_some(), "hard={hard}");
+            assert_eq!(kept.content, "typed again", "{mode}");
+            assert!(ns.get_node(&root).await.unwrap().is_some(), "{mode}");
         }
     }
 
@@ -9219,12 +9236,14 @@ mod tests {
     async fn a_settled_subtree_is_journaled_exactly_once() {
         let mut recorded = Vec::new();
         let mut passes = 0;
+        let nodes = vec![data_node("a", 1), data_node("b", 3)];
         let ok = journal_subtree_until_stable_with(
             "root",
             ConflictCause::DeleteWins,
             || {
                 passes += 1;
-                async { Ok(vec![data_node("a", 1), data_node("b", 3)]) }
+                let nodes = nodes.clone();
+                async move { Ok(nodes) }
             },
             |_| async { HashSet::new() },
             |e| {

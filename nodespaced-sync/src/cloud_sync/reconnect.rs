@@ -1457,6 +1457,10 @@ pub(super) enum JournaledDrop {
 /// leaf first, a node with a child left under it (one created after the gather)
 /// is also held rather than cascaded away. `root_id` itself is guarded by the
 /// caller's snapshot version, not by `journaled`.
+///
+/// A node moved out of the subtree since the gather is kept (with everything under it),
+/// and, when `created` is given (node id -> creation time at journaling), so is a node
+/// that carries the journaled id and version but was created again since.
 pub(super) async fn drop_journaled_subtree(
     ns: &Arc<NodeService>,
     root_id: &str,

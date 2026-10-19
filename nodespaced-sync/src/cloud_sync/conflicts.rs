@@ -248,7 +248,10 @@ impl LocalResolver for DaemonLocalResolver {
             // The same subtree drop a lost-access collection gets, bypassing the
             // access gate that would (correctly) refuse a peer's delete, but with the
             // journal re-checked against each node right before it goes.
-            match drop_journaled_subtree(&self.ns, node_id, journaled, None, at_version, true).await
+            match // No creation stamps: the journaled set comes from the shared crate's `Journaled`,
+            // which records versions only, so a node deleted and created again under the
+            // same id and version in the window is not told apart on this path.
+            drop_journaled_subtree(&self.ns, node_id, journaled, None, at_version, true).await
             {
                 JournaledDrop::Dropped => {
                     info!(node_id, "conflict resolved: the local node was dropped");
