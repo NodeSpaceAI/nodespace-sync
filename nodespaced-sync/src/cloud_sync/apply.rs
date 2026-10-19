@@ -1456,7 +1456,8 @@ pub async fn apply_change(
         RemoteApply::NodeDelete { id } => {
             // A hard DELETE wins like a tombstone: same journaled cascade, so the
             // typed text under the node is recoverable.
-            if let Some(existing) = ns.get_node(&id).await.ok().flatten() {
+            // A read error is not "absent": the delete is reported failed so it is held.
+            if let Some(existing) = ns.get_node(&id).await.map_err(|_| ())? {
                 drop_local_subtree_journaled(ns, order_cache, &existing, None, None, "node delete")
                     .await?;
             }
@@ -8854,6 +8855,27 @@ mod tests {
         .expect("a catch-up was requested");
     }
 
+    /// A tombstone row is not a live one: a held delete whose cloud row is only a
+    /// tombstone still applies.
+    #[test]
+    fn a_tombstone_is_not_a_live_cloud_row() {
+        let row = |id: &str, deleted: bool| -> RemoteApply {
+            RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "node_type": "text", "content": "c", "properties": {},
+                        "version": 1, "sync_seq": 1,
+                        "is_deleted": deleted,
+                    }))
+                    .unwrap(),
+                ),
+            }
+        };
+        let held =
+            super::super::reconnect::ids_with_a_live_row(&[row("live", false), row("gone", true)]);
+        assert_eq!(held, HashSet::from(["live".to_string()]));
+    }
+
     /// A hard DELETE that applies is not parked.
     #[tokio::test]
     async fn an_applied_hard_delete_is_not_parked() {
@@ -8901,8 +8923,7 @@ mod tests {
         assert_eq!(journal.read_all().len(), 1, "the text was journaled first");
     }
 
-    /// While the delete still cannot be applied it stays held (and the cycle asks to be
-    /// retried); a failed cloud lookup leaves it held too; a row that is back in the
+    /// While the delete still cannot be applied it stays held (and reports not done); a failed cloud lookup leaves it held too; a row that is back in the
     /// cloud settles it without deleting anything.
     #[tokio::test]
     async fn a_held_hard_delete_stays_held_until_it_can_be_settled() {

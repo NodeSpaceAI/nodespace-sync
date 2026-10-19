@@ -3589,9 +3589,8 @@ mod tests {
         assert!(reloaded.find_unsynced_nodes(&versions).is_empty());
     }
 
-    /// A removal owed to the cloud is the only record that a membership was taken away
-    /// here: idempotent, per pair, durable across a restart, and dropped with the
-    /// workspace data.
+    /// A held cloud hard delete is the only record that the node must still go:
+    /// idempotent, durable across a restart, and dropped with the workspace data.
     #[test]
     fn held_hard_deletes_are_deduped_released_persisted_and_reset() {
         let dir = tempfile::tempdir().unwrap();
@@ -3615,6 +3614,9 @@ mod tests {
         assert!(reloaded.held_hard_deletes().is_empty());
     }
 
+    /// A removal owed to the cloud is the only record that a membership was taken away
+    /// here: idempotent, per pair, durable across a restart, and dropped with the
+    /// workspace data.
     #[test]
     fn pending_member_removals_are_deduped_cleared_persisted_and_reset() {
         let dir = tempfile::tempdir().unwrap();

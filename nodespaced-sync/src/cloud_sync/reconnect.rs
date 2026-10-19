@@ -266,13 +266,15 @@ pub async fn run_catch_up_cycle(
         "reconnect catch-up: live-cursor freezes"
     );
     // Hard deletes the live path held back: nothing in the replay above can carry them.
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-    retry_held_hard_deletes(ns, sync_state, live, |ids| {
-        let http = http.clone();
-        async move {
+    // A delete still held afterwards does not fail the cycle (its push sweep and the
+    // other tasks waiting on a completed cycle must not stall behind it): it is tried
+    // again by the next cycle.
+    if !sync_state.lock().await.held_hard_deletes().is_empty() {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        retry_held_hard_deletes(ns, sync_state, live, |ids| async move {
             let rows = replay_nodes_by_ids(
                 &http,
                 &config.base_url,
@@ -282,10 +284,20 @@ pub async fn run_catch_up_cycle(
                 &ids,
             )
             .await?;
-            Ok(rows.iter().map(|r| r.id().to_string()).collect())
-        }
-    })
-    .await
+            Ok(ids_with_a_live_row(&rows))
+        })
+        .await;
+    }
+    true
+}
+
+/// The ids among `rows` the cloud still holds as a live row. A tombstone is not one: the
+/// row is deleted, and the cursor replay may already be past it.
+pub(super) fn ids_with_a_live_row(rows: &[RemoteApply]) -> HashSet<String> {
+    rows.iter()
+        .filter(|r| !r.is_node_tombstone())
+        .map(|r| r.id().to_string())
+        .collect()
 }
 
 /// Apply again the cloud hard deletes whose removal was held back, now that a catch-up
@@ -293,8 +305,7 @@ pub async fn run_catch_up_cycle(
 /// (live or tombstone). A row that is back means the delete no longer stands (the node
 /// was re-created, or pushed from here) and the normal replay owns it; one still gone
 /// is deleted exactly as the live path would. A lookup that fails leaves everything
-/// held. Returns `true` when nothing is left held, so a cycle with a delete still
-/// held asks to be retried.
+/// held. Returns `true` when nothing is left held.
 pub(super) async fn retry_held_hard_deletes<F, Fut>(
     ns: &Arc<NodeService>,
     sync_state: &Arc<Mutex<SyncStateManager>>,
