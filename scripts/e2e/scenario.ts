@@ -1016,6 +1016,30 @@ async function movesWhileEdgesRefused(label: string, restartM: boolean) {
 await step("11g", "the cloud refuses M's relationship writes while M moves a synced note under another parent and another to the top level, then recovers: nothing else happens => both moves reach the cloud and the other device", "sync", () => movesWhileEdgesRefused("751", false));
 await step("11h", "the same, with M restarted while the cloud recovers: the owed moves survive the restart and are sent when M signs in again", "sync", () => movesWhileEdgesRefused("751 restart", true));
 
+// #793, soft tombstone: M is cut off while O edits a shared note and the edit reaches the cloud, so M never sees it. M deletes the
+// note meanwhile. A tombstone keeps O's text only inside the cloud row, so the device that makes the delete (M) learns from the row
+// the delete returns that it removed text it never held, and saves it as a delete_wins Saved copy. O, which holds the note as synced,
+// drops it without one (11a3).
+await step("11a4", "M deletes a note whose cloud copy holds an edit O pushed and M never saw: M keeps that text as its one delete_wins Saved copy (#793)", "sync", async () => {
+  if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
+  const note = await shared("unseen edit 793");
+  await sleep(3000);
+  await partition("m", true); await sleep(1500);
+  try {
+    await dO.client.call("node", "UpdateNode", { nodeId: note, content: "O edit M never saw 793" });
+    await until("O's edit in the cloud", async () => (await cloudNode(note))?.content === "O edit M never saw 793", 25000);
+    await dM.client.call("node", "DeleteNode", { nodeId: note });
+  } finally { await partition("m", false); }
+  await until("M's delete in the cloud", async () => (await cloudNode(note))?.is_deleted === true, 240000, 1500);
+  await until("O drops the deleted note", async () => (await content(dO, note)) === undefined, 120000, 1000);
+  await sleep(3000);
+  const kept = await savedWith(dM, "O edit M never saw 793");
+  if (kept.length !== 1 || !String(kept[0].cause).toLowerCase().includes("delete")) throw new Error(`expected one delete_wins Saved copy of O's unseen edit on M, got ${JSON.stringify(kept).slice(0, 400)}`);
+  const onO = await savedWith(dO, "O edit M never saw 793");
+  if (onO.length) throw new Error(`O holds the note as synced but its Saved copies list it: ${JSON.stringify(onO).slice(0, 400)}`);
+  return "M's delete saved O's unseen edit as M's one delete_wins Saved copy; O dropped the note without one";
+});
+
 // #791: M deletes a synced note while the cloud refuses M's node writes, so the delete is owed to the cloud. O then moves the
 // note under another parent: the link reaches M ahead of a note M no longer holds and is buffered. When M signs in again its
 // replay fetches the note by id; the cloud still holds it live, but M's delete wins, so the note stays deleted on M.
