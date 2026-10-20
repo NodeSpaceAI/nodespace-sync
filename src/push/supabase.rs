@@ -544,7 +544,10 @@ pub async fn retry_pending_deletes_restoring(
         // journal could not be written) is not final: the delete goes back in the
         // outbox so the next drain asks again. Nothing else would, since pulls of the
         // row were skipped while the delete was owed.
-        if !restore_after_refused_delete(writer, jwt, conflicts, cloud_time, id).await {
+        // A note that exists again under the id is not missing, so nothing is owed for it.
+        if !restore_after_refused_delete(writer, jwt, conflicts, cloud_time, id).await
+            && writer.exists_locally(id).await != Some(true)
+        {
             let mut st = state.lock().await;
             st.mark_pending_delete(id);
             if let Err(e) = st.save() {
@@ -568,9 +571,25 @@ async fn drain_pending_deletes_collecting(
         return (0, Vec::new(), Vec::new());
     }
     let mut cleared: Vec<String> = Vec::new();
+    // Entries skipped because the note exists locally again; settled again at the clear.
+    let mut skipped_present: Vec<String> = Vec::new();
     let mut not_applied: Vec<String> = Vec::new();
     let mut tombstoned: Vec<(String, Value)> = Vec::new();
     for node_id in &pending {
+        // A note that exists again under this id (re-created or restored since the delete
+        // was parked) is not the note the delete was for: sending it would remove the new
+        // note from the cloud. The entry leaves the outbox unsent.
+        // This assumes every pull path consults the outbox (`local_delete_owed`) before it
+        // creates a note: a pull that created the note regardless would be mistaken for a
+        // re-creation here and its owed delete dropped.
+        if writer.exists_locally(node_id).await == Some(true) {
+            debug!(
+                node_id,
+                "pending delete retry: the note exists again locally — the owed delete is dropped unsent"
+            );
+            skipped_present.push(node_id.clone());
+            continue;
+        }
         match writer.delete_node_returning(jwt, node_id).await {
             Ok((outcome, row)) => {
                 debug!(node_id, ?outcome, "pending delete retry: cloud row settled");
@@ -623,10 +642,27 @@ async fn drain_pending_deletes_collecting(
             }
         }
     }
-    if cleared.is_empty() {
+    if cleared.is_empty() && skipped_present.is_empty() {
         return (0, Vec::new(), tombstoned);
     }
     let mut st = state.lock().await;
+    // The skip decision is old by now (it preceded the network calls above). Decided again
+    // under the lock that a new park takes: if the person deleted the re-created note in
+    // the meantime and that delete failed, its park was a no-op against this very entry,
+    // so the entry is the only record of that owed delete and stays.
+    for node_id in skipped_present {
+        if writer.exists_locally(&node_id).await == Some(true) {
+            cleared.push(node_id);
+        } else {
+            debug!(
+                node_id,
+                "pending delete retry: the note is gone again — the owed delete is kept"
+            );
+        }
+    }
+    if cleared.is_empty() {
+        return (0, Vec::new(), tombstoned);
+    }
     for node_id in &cleared {
         st.clear_pending_delete(node_id);
     }
@@ -1688,6 +1724,12 @@ where
                 continue;
             }
 
+            // A note created again under the id of a delete still owed is a new note: the
+            // owed delete must not reach it. Cleared before the drain below can send it.
+            for env in &batch {
+                self.forget_owed_delete_of_created(env).await;
+            }
+
             // Drain any delete the cloud never received before pushing this burst.
             // The connect-heal sweep drains it too, but only fires on connect / a
             // local node-create / an opt-in — so on a session that stays connected
@@ -1738,6 +1780,8 @@ where
                 return Ok(());
             }
         }
+        // A delete queued earlier in this same burst is cleared by a later create of the id.
+        self.forget_owed_delete_of_created(&envelope).await;
         // An AI chat, anything under one, and any edge touching one stays on the
         // device unless the person switched chat sync on (ADR-085 §3). This is the
         // live path's candidate filter; the writer holds the same line again.
@@ -2722,6 +2766,20 @@ where
         if let Err(e) = st.save() {
             warn!(node_id, error = %e, "supabase push delete: could not persist the pending-delete outbox");
         }
+    }
+
+    /// A note created on this device under the id of a delete still owed to the cloud is a
+    /// new note, so the owed delete is dropped before anything can send it. Only the
+    /// person's own create counts: the pull applying a cloud row carries the sync service's
+    /// origin tag, and the pull skips a row whose delete is owed.
+    async fn forget_owed_delete_of_created(&self, envelope: &EventEnvelope) {
+        let DomainEvent::NodeCreated { node_id, .. } = &envelope.event else {
+            return;
+        };
+        if EchoGuard::is_own_event(envelope.metadata.source_client_id.as_deref()) {
+            return;
+        }
+        self.clear_delete_retry(strip_thing(node_id)).await;
     }
 
     /// Drop `node_id` from the pending-delete outbox now that its cloud row is gone.
@@ -8687,6 +8745,9 @@ mod tests {
         use crate::chat_policy::test_support::local_store;
         let (_ldir, ns) = local_store().await;
         let own = put(&ns, "text", "mine", None, json!({})).await;
+        // The person deleted it: the delete event is what the consumer sees next.
+        let version = ns.get_node(&own).await.unwrap().unwrap().version;
+        ns.delete_node(&own, version).await.unwrap();
         let (gate, readable) = BuiltInGate::with_switchable_store(ns);
         let dir = tempfile::tempdir().unwrap();
         let (base, seen, state, _path) = delete_harness(tombstone_script(&own), dir.path()).await;
@@ -8767,5 +8828,332 @@ mod tests {
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 0);
         cancel.cancel();
         let _ = handle.await;
+    }
+
+    // ── A note re-created under the id of an owed delete ─────────────────────────
+
+    /// A cloud that answers every node delete with a tombstone, and records the requests.
+    fn any_delete_script() -> Arc<crate::push::test_server::Script> {
+        Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.") {
+                (200, r#"[{"id":"x","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        })
+    }
+
+    /// The drain leaves an owed delete unsent for a note that exists locally again, and
+    /// still sends the one for a note that is gone.
+    #[tokio::test]
+    async fn the_drain_drops_an_owed_delete_for_a_note_that_exists_again() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let back = put(&ns, "text", "new note", None, json!({})).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(any_delete_script(), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer = consumer
+            .writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::new(ns));
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_delete(&back);
+            st.mark_pending_delete("gone-1");
+        }
+
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            2
+        );
+
+        assert!(state.lock().await.pending_deletes().is_empty());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            1,
+            "only the gone note's delete is sent: {seen:?}"
+        );
+        assert!(seen[0].contains("gone-1"), "{seen:?}");
+    }
+
+    /// An owed delete whose store cannot answer is neither dropped nor sent blind.
+    #[tokio::test]
+    async fn the_drain_keeps_an_owed_delete_when_the_store_cannot_say_if_the_note_exists() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let back = put(&ns, "text", "new note", None, json!({})).await;
+        let (gate, readable) = BuiltInGate::with_switchable_store(ns);
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(any_delete_script(), dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer = consumer.writer.clone().with_built_in_gate(gate);
+        state.lock().await.mark_pending_delete(&back);
+
+        readable.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            0
+        );
+        assert_eq!(state.lock().await.pending_deletes().len(), 1);
+        assert!(seen.lock().unwrap().is_empty(), "nothing is sent blind");
+
+        readable.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the note exists again: the delete is never sent"
+        );
+    }
+
+    /// A create of the id by the person clears the owed delete; the same create applied
+    /// by the pull (the sync service's origin tag) does not.
+    #[tokio::test]
+    async fn a_local_create_of_the_id_clears_the_owed_delete() {
+        use nodespace_core::EventMetadata;
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, state_path) = delete_harness(any_delete_script(), dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        state.lock().await.mark_pending_delete("re-1");
+
+        let from_pull = EventEnvelope {
+            event: DomainEvent::NodeCreated {
+                node_id: "re-1".into(),
+                node_type: "text".into(),
+            },
+            metadata: EventMetadata {
+                source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                playbook_context: None,
+            },
+        };
+        consumer.handle_event(from_pull).await.unwrap();
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["re-1".to_string()],
+            "only the person's own create clears the entry"
+        );
+
+        // The thing form of the id names the same note.
+        consumer
+            .handle_event(env_upsert("node:re-1"))
+            .await
+            .unwrap();
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(
+            SyncStateManager::load(state_path)
+                .unwrap()
+                .pending_deletes()
+                .is_empty(),
+            "the cleared outbox is persisted"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "no delete was sent");
+    }
+
+    /// A delete and the create that follows it in one burst: the delete that failed is
+    /// parked by the burst itself and the create after it clears it again.
+    #[tokio::test]
+    async fn a_create_after_a_failed_delete_in_one_burst_clears_the_parked_delete() {
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, path| (503, format!("down: {path}")));
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.handle_event(env_delete("re-2")).await.unwrap();
+        assert_eq!(state.lock().await.pending_deletes().len(), 1);
+
+        consumer.handle_event(env_upsert("re-2")).await.unwrap();
+
+        assert!(state.lock().await.pending_deletes().is_empty());
+    }
+
+    /// Through the running consumer: the create sits in the same burst the drain runs
+    /// before, so the owed delete has to be cleared ahead of that drain. The writer has
+    /// no store here, so only the create can tell the drain not to send it.
+    #[tokio::test]
+    async fn the_running_consumer_clears_the_owed_delete_before_it_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(any_delete_script(), dir.path()).await;
+        state.lock().await.mark_pending_delete("re-3");
+        let (event_tx, event_rx) = broadcast::channel::<EventEnvelope>(32);
+        let (_token_tx, token_rx) = watch::channel("jwt".to_string());
+        let (_gate_tx, gate_rx) = watch::channel(true);
+        let cancel = CancellationToken::new();
+        let writer = PostgrestWriter::new(
+            crate::push::postgrest::PostgrestConfig::new(&base, "anon", "tenant_test"),
+            Arc::new(EchoGuard::new()),
+        );
+        let consumer = SupabasePushConsumer::new(SupabasePushConsumerParams {
+            rx: event_rx,
+            echo: Arc::new(EchoGuard::new()),
+            cloud_time: Arc::new(CloudTimeCache::new()),
+            writer,
+            token_rx,
+            sync_enabled_rx: gate_rx,
+            fetch: no_fetch as fn(String) -> GateFut,
+            cancel: cancel.clone(),
+            sync_state: Some(state.clone()),
+            conflicts: None,
+            rls_rejection: None,
+            push_failed: None,
+            built_in_gate: BuiltInGate::default(),
+        });
+        let handle = tokio::spawn(consumer.run());
+
+        event_tx.send(env_upsert("re-3")).unwrap();
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if state.lock().await.pending_deletes().is_empty() {
+                break;
+            }
+        }
+        // Give a (wrongly) sent delete time to arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the owed delete never reached the cloud: {:?}",
+            seen.lock().unwrap()
+        );
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    /// A refused delete whose restore cannot be decided is parked again, unless the note
+    /// exists locally by then: there is nothing missing to restore. The note is gone when
+    /// the delete is sent and re-created while the restore's probe is still waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undecided_restore_does_not_park_a_delete_for_a_note_that_exists() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        use nodespace_core::{CreateNodeParams, InsertPositionOwned};
+        let (_ldir, ns) = local_store().await;
+        let n1 = put(&ns, "text", "the first note", None, json!({})).await;
+        let version = ns.get_node(&n1).await.unwrap().unwrap().version;
+        ns.delete_node(&n1, version).await.unwrap();
+        assert!(ns.get_node(&n1).await.unwrap().is_none());
+        // The delete reaching the cloud is the cue for the person to create the id again.
+        let (sent_tx, mut sent_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ns2, id2) = (ns.clone(), n1.clone());
+        tokio::spawn(async move {
+            sent_rx.recv().await;
+            ns2.create_node_with_parent(CreateNodeParams {
+                id: Some(id2),
+                node_type: "text".to_string(),
+                content: "re-created while the delete was in flight".to_string(),
+                parent_id: None,
+                position: InsertPositionOwned::End,
+                properties: json!({}),
+                lifecycle_status: None,
+            })
+            .await
+            .expect("re-create the note");
+        });
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path| {
+            if path.contains("select=") {
+                // The probe answers late, after the note has been created again.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                (503, "still down".to_string())
+            } else {
+                let _ = sent_tx.send(());
+                (200, "[]".to_string())
+            }
+        });
+        let (base, _seen) = crate::push::test_server::spawn(script).await;
+        let (h, local, _dir) = handling(true);
+        let sdir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(sdir.path().join("s.json")).unwrap(),
+        ));
+        state.lock().await.mark_pending_delete(&n1);
+        let mut c = consumer_with(&base, None, Some(h.clone()), Some(state.clone()));
+        c.writer = c.writer.clone().with_built_in_gate(BuiltInGate::new(ns));
+
+        c.drain_pending_deletes().await;
+
+        assert!(
+            state.lock().await.pending_deletes().is_empty(),
+            "the note exists: nothing is owed"
+        );
+        assert!(local.calls().is_empty());
+    }
+
+    /// The drain skips an entry because the note exists, then the person deletes the note
+    /// again while the drain is busy with another entry's request, and that delete fails
+    /// (its park is a no-op against the entry that is still there). The clear must not drop
+    /// the entry: it is now the only record of that owed delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_parked_while_the_drain_runs_is_not_cleared_by_its_earlier_skip() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let back = put(&ns, "text", "re-created note", None, json!({})).await;
+        let (go_tx, mut go_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ns2, id2) = (ns.clone(), back.clone());
+        tokio::spawn(async move {
+            go_rx.recv().await;
+            let version = ns2.get_node(&id2).await.unwrap().unwrap().version;
+            ns2.delete_node(&id2, version).await.unwrap();
+        });
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.gone-1") {
+                // The person deletes the note again during this request.
+                let _ = go_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                (200, r#"[{"id":"gone-1","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer = consumer
+            .writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::new(ns));
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_delete(&back);
+            st.mark_pending_delete("gone-1");
+        }
+
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1,
+            "only the delete that was sent leaves the outbox"
+        );
+
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec![back],
+            "the delete owed for the note deleted again survives"
+        );
     }
 }

@@ -682,6 +682,13 @@ impl PostgrestWriter {
         Ok(None)
     }
 
+    /// Is the note `id` in the local store? `None` when the writer has no store to ask or
+    /// the store could not answer. The pending-delete drain uses it to leave an owed
+    /// delete unsent for a note that exists again under the same id.
+    pub(crate) async fn exists_locally(&self, id: &str) -> Option<bool> {
+        self.built_in_gate.exists_locally(id).await
+    }
+
     /// Gate for a request that names one id.
     async fn permit_id(&self, id: &str) -> Result<()> {
         self.permit(Subject::Id(id), id).await.map(|_| ())
