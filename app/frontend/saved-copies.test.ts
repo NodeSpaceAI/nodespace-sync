@@ -63,7 +63,7 @@ describe('what each record says happened', () => {
   });
 
   it('describes an edit another device deleted unseen', () => {
-    expect(kindLabel(copy({ cause: 'pushed_edit_lost' }))).toBe('Your edit was kept after another device deleted this note.');
+    expect(kindLabel(copy({ cause: 'pushed_edit_lost' }))).toBe('Your edit was kept after another device deleted this note');
   });
 
   it('can name an entry to the daemon only when the reply carried an id', () => {

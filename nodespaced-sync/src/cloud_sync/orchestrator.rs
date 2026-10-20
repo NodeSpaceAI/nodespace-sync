@@ -3294,7 +3294,7 @@ impl PushSweepContext {
             &body.lifecycle_status,
         );
         let local_fp = nodespace_sync::merge::fingerprint_of_node(node);
-        if cloud_fp == local_fp {
+        if nodespace_sync::merge::same_content(&cloud_fp, &local_fp) {
             return None;
         }
         Some(nodespace_sync::merge::merge_content(

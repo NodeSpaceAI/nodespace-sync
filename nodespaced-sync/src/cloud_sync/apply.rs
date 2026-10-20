@@ -170,7 +170,10 @@ impl SyncedBase {
     /// properties (they never replicate), so changing one does not make the note differ
     /// from its base.
     fn is_held_by(&self, local: &nodespace_core::Node) -> bool {
-        nodespace_sync::merge::fingerprint_of_node(local) == self.fingerprint
+        nodespace_sync::merge::same_content(
+            &nodespace_sync::merge::fingerprint_of_node(local),
+            &self.fingerprint,
+        )
     }
 
     /// Should the local row yield to this incoming cloud row although the version /
@@ -976,7 +979,11 @@ async fn journal_subtree_until_stable(
                 let bases = synced_bases_of(order_cache, &ids).await;
                 let mut settled: HashSet<String> = held
                     .into_iter()
-                    .filter(|(id, fp)| bases.get(id).is_some_and(|b| b.fingerprint == *fp))
+                    .filter(|(id, fp)| {
+                        bases.get(id).is_some_and(|b| {
+                            nodespace_sync::merge::same_content(&b.fingerprint, fp)
+                        })
+                    })
                     .map(|(id, _)| id)
                     .collect();
                 let held_ids: Vec<String> = settled.iter().cloned().collect();
@@ -8976,6 +8983,52 @@ mod tests {
             .into_iter()
             .filter(|e| e.node_id == id)
             .collect()
+    }
+
+    /// A base stored by the previous build (the hash alone) still reads as "held exactly as
+    /// synced" for an untouched note, so nothing is journaled; an edited note still is.
+    #[tokio::test]
+    async fn tombstone_over_old_format_bases_judges_by_the_content() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            {
+                let mut st = apply.sync_state.lock().await;
+                for id in &ids {
+                    let n = apply.ns.get_node(id).await.unwrap().unwrap();
+                    let new = nodespace_sync::merge::fingerprint_of_node(&n);
+                    st.record_synced_content(id, new.split_once('.').unwrap().0.to_string(), 1);
+                }
+            }
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            assert!(journal.read_all().is_empty(), "batched={batched}");
+
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            {
+                let mut st = apply.sync_state.lock().await;
+                for id in &ids {
+                    let n = apply.ns.get_node(id).await.unwrap().unwrap();
+                    let new = nodespace_sync::merge::fingerprint_of_node(&n);
+                    st.record_synced_content(id, new.split_once('.').unwrap().0.to_string(), 1);
+                }
+            }
+            let root = apply.ns.get_node(&ids[0]).await.unwrap().unwrap();
+            apply
+                .ns
+                .update_node(
+                    &ids[0],
+                    root.version,
+                    NodeUpdate {
+                        content: Some("typed offline".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            let rows = journal.read_all();
+            assert_eq!(rows.len(), 1, "batched={batched}: {rows:?}");
+            assert_eq!(rows[0].losing_content.as_deref(), Some("typed offline"));
+        }
     }
 
     /// A tombstone over notes this device holds as synced, after this device pushed an

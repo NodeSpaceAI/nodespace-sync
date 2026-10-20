@@ -980,10 +980,15 @@ pub const SAVED_COPIES_MAX_LIMIT: usize = 500;
 /// Most bytes of one record's text a list carries; a longer text is cut at a character
 /// boundary and flagged (the file still holds all of it).
 pub const SAVED_COPY_MAX_TEXT_BYTES: usize = 64 * 1024;
-/// What a pushed text longer than [`SAVED_COPY_MAX_TEXT_BYTES`] is cut to, with this
-/// marker at its end, when it is kept for a possible Saved copy.
+/// Most bytes of a pushed text kept for a possible Saved copy (1 MiB: far above an
+/// ordinary note, still bounded, as the text is stored a second time on this device).
+/// A longer text is cut at a character boundary and ends with [`PUSHED_TEXT_CUT_MARKER`].
+/// The list still shows the first [`SAVED_COPY_MAX_TEXT_BYTES`] of a long copy and says
+/// the whole of it is in the journal file.
+pub const PUSHED_TEXT_MAX_BYTES: usize = 1024 * 1024;
+/// The end of a pushed text that was cut at [`PUSHED_TEXT_MAX_BYTES`].
 pub const PUSHED_TEXT_CUT_MARKER: &str =
-    "\n\n[This text was cut: it was longer than a saved copy keeps.]";
+    "\n\n[This text was cut: it was longer than Sync keeps of a pushed edit (1 MiB).]";
 /// Most bytes of text a whole list carries, so one reply stays below a gRPC message limit.
 /// Records past it are left out of the list (`total` still counts them).
 pub const SAVED_COPIES_MAX_TOTAL_TEXT_BYTES: usize = 2 * 1024 * 1024;

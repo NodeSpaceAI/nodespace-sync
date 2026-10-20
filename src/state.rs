@@ -1653,8 +1653,7 @@ impl SyncStateManager {
                 return;
             }
         }
-        // A text longer than a Saved copy keeps (the journal's own limit) is cut, with a
-        // marker, so one big note is not stored a second time on every push.
+        // A text longer than the limit (1 MiB) is cut, with a marker, so one big note is not stored a second time on every push.
         let kept = cap_pushed_text(content);
         let written = self.conn.execute(
             "INSERT INTO pushed_edits \
@@ -1685,7 +1684,8 @@ impl SyncStateManager {
     }
 
     /// Would a row with `fingerprint` carry a text edit over what this device last
-    /// synced of `node_id`? `true` when the synced text is unknown. A push that only
+    /// synced of `node_id`? `true` when the synced text is unknown (a base in the old
+    /// format counts as unknown unless the row is that very content). A push that only
     /// changed properties or lifecycle (a checkbox, an archive) says `false`.
     pub fn text_differs_from_synced(&self, node_id: &str, fingerprint: &str) -> bool {
         match self
@@ -1693,7 +1693,12 @@ impl SyncStateManager {
             .get(node_id)
             .and_then(|n| n.synced_content.as_deref())
         {
-            Some(synced) => !crate::merge::same_text(synced, fingerprint),
+            Some(synced) if crate::merge::has_text_part(synced) => {
+                !crate::merge::same_text(synced, fingerprint)
+            }
+            // Stored by a build before the text digest: its text cannot be told. A row of
+            // exactly that content changed nothing; any other counts as a possible edit.
+            Some(synced) => !crate::merge::same_content(synced, fingerprint),
             None => true,
         }
     }
@@ -2268,14 +2273,14 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
     Ok(conn)
 }
 
-/// `content`, or its first part with the cut marker when it is longer than a Saved copy
-/// keeps (see [`crate::conflict_journal::SAVED_COPY_MAX_TEXT_BYTES`]).
+/// `content`, or its first part with the cut marker when it is longer than
+/// [`crate::conflict_journal::PUSHED_TEXT_MAX_BYTES`].
 fn cap_pushed_text(content: &str) -> std::borrow::Cow<'_, str> {
-    use crate::conflict_journal::{PUSHED_TEXT_CUT_MARKER, SAVED_COPY_MAX_TEXT_BYTES};
-    if content.len() <= SAVED_COPY_MAX_TEXT_BYTES {
+    use crate::conflict_journal::{PUSHED_TEXT_CUT_MARKER, PUSHED_TEXT_MAX_BYTES};
+    if content.len() <= PUSHED_TEXT_MAX_BYTES {
         return std::borrow::Cow::Borrowed(content);
     }
-    let mut end = SAVED_COPY_MAX_TEXT_BYTES - PUSHED_TEXT_CUT_MARKER.len();
+    let mut end = PUSHED_TEXT_MAX_BYTES - PUSHED_TEXT_CUT_MARKER.len();
     while !content.is_char_boundary(end) {
         end -= 1;
     }
@@ -4423,16 +4428,20 @@ mod tests {
     /// A text longer than a Saved copy keeps is stored cut, with the marker, within the
     /// same limit; a shorter one is stored whole.
     #[test]
-    fn a_long_pushed_text_is_stored_cut_within_the_saved_copy_limit() {
-        use crate::conflict_journal::{PUSHED_TEXT_CUT_MARKER, SAVED_COPY_MAX_TEXT_BYTES};
+    fn a_long_pushed_text_is_stored_cut_within_the_limit() {
+        use crate::conflict_journal::{PUSHED_TEXT_CUT_MARKER, PUSHED_TEXT_MAX_BYTES};
         let dir = tempdir().unwrap();
         let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
         // Multi-byte characters: the cut must land on a character boundary.
-        let long = "é".repeat(SAVED_COPY_MAX_TEXT_BYTES);
+        let long = "é".repeat(PUSHED_TEXT_MAX_BYTES);
         mgr.record_pushed_edit("big", &long, "f", 2);
         mgr.record_pushed_edit("small", "short", "f", 2);
         let got = mgr.pushed_edits_of(&ids(&["big", "small"]));
-        assert!(got["big"].content.len() <= SAVED_COPY_MAX_TEXT_BYTES);
+        assert!(got["big"].content.len() <= PUSHED_TEXT_MAX_BYTES);
+        // A 100 KiB note (past the old 64 KiB cap) is kept whole.
+        let mid = "x".repeat(100 * 1024);
+        mgr.record_pushed_edit("mid", &mid, "f", 2);
+        assert_eq!(mgr.pushed_edits_of(&ids(&["mid"]))["mid"].content, mid);
         assert!(got["big"].content.ends_with(PUSHED_TEXT_CUT_MARKER));
         assert!(got["big"].content.starts_with("ééé"));
         assert_eq!(got["small"].content, "short");
@@ -4483,5 +4492,43 @@ mod tests {
         mgr.record_pushed_edit("b", "y", "f", 1);
         mgr.mark_pushed_edits_saved(&ids(&["b"]));
         assert_eq!(mgr.saved_pushed_edit_ids(), vec!["b".to_string()]);
+    }
+
+    /// A base stored by the previous build (the hash alone) after an upgrade: it is kept as
+    /// it is, the sweep does not see the note as changed, and the text-only rule says
+    /// "changed" only for content that differs from it.
+    #[test]
+    fn an_old_format_base_is_not_a_change_and_does_not_make_noise() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let fp = |text: &str, props: serde_json::Value| {
+            crate::merge::content_fingerprint("text", text, &props, "active")
+        };
+        let old_of = |f: String| f.split_once('.').unwrap().0.to_string();
+        let mut mgr = SyncStateManager::load(path.clone()).unwrap();
+        mgr.mark_synced("n1", 3);
+        mgr.confirm_local("n1", 3);
+        mgr.record_synced_content("n1", old_of(fp("same", serde_json::json!({}))), 3);
+        mgr.save().unwrap();
+        drop(mgr);
+
+        let mgr = SyncStateManager::load(path).unwrap();
+        let stored = mgr
+            .get_node_state("n1")
+            .unwrap()
+            .synced_content
+            .clone()
+            .unwrap();
+        assert!(
+            !crate::merge::has_text_part(&stored),
+            "kept as stored, not rewritten"
+        );
+        // Nothing is dirty: the local version equals the confirmed one.
+        let local = HashMap::from([("n1".to_string(), 3u64)]);
+        assert!(mgr.find_unsynced_nodes(&local).is_empty());
+        // The very same content: not an edit, no record.
+        assert!(!mgr.text_differs_from_synced("n1", &fp("same", serde_json::json!({}))));
+        // Another text: an edit, recorded.
+        assert!(mgr.text_differs_from_synced("n1", &fp("edited", serde_json::json!({}))));
     }
 }

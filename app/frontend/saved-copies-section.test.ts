@@ -149,7 +149,7 @@ describe('the Saved copies section', () => {
   it('says what happened to an edit another device deleted unseen', async () => {
     mockInvoke.mockResolvedValue(reply([record({ cause: 'pushed_edit_lost', title: 'my edit', text: 'my edit' })]));
     render(SavedCopiesSection);
-    expect((await screen.findByTestId('saved-copy-kind')).textContent).toBe('Your edit was kept after another device deleted this note.');
+    expect((await screen.findByTestId('saved-copy-kind')).textContent).toBe('Your edit was kept after another device deleted this note');
   });
 
   it('Delete asks first, then removes that entry only and reads the list again', async () => {
@@ -166,7 +166,7 @@ describe('the Saved copies section', () => {
     await fireEvent.click(buttons[1]);
     // Nothing is deleted by the first press.
     expect(mockInvoke.mock.calls.some((c) => c[0] === DELETE)).toBe(false);
-    expect(screen.getByText('Delete this saved copy and the text it holds? This cannot be undone.')).toBeTruthy();
+    expect(screen.getByText('Delete this saved copy and its text? This cannot be undone.')).toBeTruthy();
     await fireEvent.click(screen.getByTestId('saved-copy-delete-yes'));
     await waitFor(() => expect(screen.getAllByTestId('saved-copy')).toHaveLength(1));
     expect(mockInvoke).toHaveBeenCalledWith(DELETE, { entryId: 'e2' });
@@ -194,7 +194,7 @@ describe('the Saved copies section', () => {
     render(SavedCopiesSection);
     await fireEvent.click(await screen.findByTestId('saved-copies-clear'));
     expect(mockInvoke.mock.calls.some((c) => c[0] === CLEAR)).toBe(false);
-    expect(screen.getByText('Delete all 2 saved copies and the text they hold? This cannot be undone.')).toBeTruthy();
+    expect(screen.getByText('Delete all 2 saved copies and their text? This cannot be undone.')).toBeTruthy();
     await fireEvent.click(screen.getByTestId('saved-copies-clear-yes'));
     await waitFor(() => expect(screen.queryByTestId('saved-copies')).toBeNull());
     expect(mockInvoke).toHaveBeenCalledWith(CLEAR);

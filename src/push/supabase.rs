@@ -769,7 +769,8 @@ async fn journal_unseen_cloud_text(
     };
     let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
     if version.max(0) as u64 <= base_version
-        || crate::merge::fingerprint_of_row(row).is_none_or(|f| f == base_fingerprint)
+        || crate::merge::fingerprint_of_row(row)
+            .is_none_or(|f| crate::merge::same_content(&f, &base_fingerprint))
     {
         return;
     }
@@ -9318,5 +9319,61 @@ mod tests {
             vec![back],
             "the delete owed for the note deleted again survives"
         );
+    }
+
+    /// A base stored by the previous build (the hash alone): a push of a note that did
+    /// not change records nothing, a push of an edit records its text.
+    #[tokio::test]
+    async fn record_pushed_over_an_old_format_base() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let row = |text: &str| {
+            json!({ "id": "n1", "node_type": "text", "content": text,
+                    "properties": {}, "lifecycle_status": "active" })
+        };
+        {
+            let mut st = state.lock().await;
+            st.mark_synced("n1", 1);
+            let new = crate::merge::fingerprint_of_row(&row("same")).unwrap();
+            st.record_synced_content("n1", new.split_once('.').unwrap().0.to_string(), 1);
+        }
+        let opt = Some(state.clone());
+        record_pushed(&opt, "n1", 2, 2, &row("same")).await;
+        assert!(
+            !state.lock().await.has_pushed_edit("n1"),
+            "unchanged content"
+        );
+        record_pushed(&opt, "n1", 3, 3, &row("edited")).await;
+        assert!(state.lock().await.has_pushed_edit("n1"), "a real edit");
+    }
+
+    /// The delete's unseen-edit check over an old-format base: a plain delete saves
+    /// nothing (the content is the base's), an edit elsewhere is still saved.
+    #[tokio::test]
+    async fn delete_over_an_old_format_base_judges_by_the_content() {
+        for (patch, saved) in [
+            (tombstoned_row(4, "as synced"), false),
+            (tombstoned_row(4, "edited elsewhere"), true),
+        ] {
+            let (base, _seen) =
+                crate::push::test_server::spawn(scripted(patch, "[]", (201, ""))).await;
+            let (h, _local, _dir) = handling(true);
+            let sdir = tempfile::tempdir().unwrap();
+            let state = state_with_base(sdir.path(), Some("as synced")).await;
+            {
+                // Rewrite the base the way the previous build stored it.
+                let mut st = state.lock().await;
+                let new =
+                    crate::merge::content_fingerprint("text", "as synced", &json!({}), "active");
+                st.record_synced_content("n1", new.split_once('.').unwrap().0.to_string(), 3);
+            }
+            let c = consumer_with(&base, None, Some(h.clone()), Some(state));
+            c.handle_node_delete("n1".into(), None).await.unwrap();
+            assert_eq!(!journaled(&h).is_empty(), saved, "{:?}", journaled(&h));
+        }
     }
 }
