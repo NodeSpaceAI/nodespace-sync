@@ -7,17 +7,27 @@
   restored into the database from here: the person copies the text out.
 -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { Button, Card, CardContent, CardHeader } from '@nodespace/extension-api/ui';
   import {
     SAVED_COPIES_COPIED,
     SAVED_COPIES_COPY,
+    SAVED_COPIES_CLEAR_ALL,
+    SAVED_COPIES_CLEAR_CONFIRM,
+    SAVED_COPIES_CONFIRM_NO,
+    SAVED_COPIES_CONFIRM_YES,
     SAVED_COPIES_COPY_FAILED,
     SAVED_COPIES_CUT_NOTE,
+    SAVED_COPIES_DELETE,
+    SAVED_COPIES_DELETE_CONFIRM,
     SAVED_COPIES_INTRO,
+    SAVED_COPIES_KEPT_NOTE,
     SAVED_COPIES_NO_TEXT,
     SAVED_COPIES_TITLE,
     canCopy,
+    canDelete,
+    deleteFailureMessage,
+    deleteLabel,
     copyText,
     entryKey,
     entryTitle,
@@ -31,11 +41,20 @@
     type SavedCopy,
     type SavedCopiesState
   } from './saved-copies';
-  import { listSavedCopies, onConflict, onStatus } from './sync-api';
+  import { clearSavedCopies, deleteSavedCopy, listSavedCopies, onConflict, onStatus } from './sync-api';
 
   let view = $state<SavedCopiesState>(initialSavedCopiesState);
   // The entry whose copy button was last pressed, and how it went.
   let copied = $state<{ key: string; ok: boolean } | null>(null);
+
+  // What the person is being asked to confirm: one entry's key, `'all'`, or nothing. Deleting
+  // is final (the journal holds the only copy of the text), so it takes a second press.
+  let confirming = $state<string | null>(null);
+  // A delete is in flight: the question's buttons are off until it answers.
+  let busy = $state(false);
+  // A refused delete, said next to the control that asked (an entry's key, or `'all'`).
+  let failure = $state<{ key: string; message: string } | null>(null);
+  let heading = $state<HTMLElement | null>(null);
 
   // A read replaced by a newer one is dropped, so a slow answer never overwrites a fresh one.
   let generation = 0;
@@ -89,17 +108,52 @@
     copied = { key, ok };
   }
 
+  async function remove(key: string, run: () => Promise<unknown>) {
+    if (busy) return;
+    busy = true;
+    failure = null;
+    try {
+      await run();
+    } catch (e) {
+      failure = { key, message: deleteFailureMessage(e) };
+    }
+    busy = false;
+    confirming = null;
+    await read();
+    // The question is gone and so may be the row: focus goes to the section heading, not the page.
+    await tick();
+    heading?.focus();
+  }
+
+  // Cancelling the question puts focus back on the control that opened it.
+  async function cancel(opener: string) {
+    if (busy) return;
+    confirming = null;
+    await tick();
+    document.getElementById(opener)?.focus();
+  }
+
+  // Escape answers the open question "keep", from wherever focus is.
+  function onKey(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || confirming === null) return;
+    const index = copies.findIndex((c, i) => entryKey(c, i) === confirming);
+    event.stopPropagation();
+    void cancel(confirming === 'all' ? 'saved-copies-clear' : `saved-copy-delete-${index}`);
+  }
+
   const copies = $derived(view.kind === 'ready' ? view.copies : []);
   const more = $derived(view.kind === 'ready' ? moreNote(view.copies.length, view.total) : '');
 </script>
 
+<svelte:window onkeydown={onKey} />
+
 {#if view.kind === 'ready'}
   <Card class="mb-4 gap-0 rounded-lg py-0" data-testid="saved-copies">
     <CardHeader class="p-5 pb-2">
-      <h3 class="text-foreground m-0 text-[0.9375rem] font-semibold">{SAVED_COPIES_TITLE}</h3>
+      <h3 class="text-foreground m-0 text-[0.9375rem] font-semibold" tabindex="-1" bind:this={heading}>{SAVED_COPIES_TITLE}</h3>
     </CardHeader>
     <CardContent class="p-5 pt-0">
-      <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed">{SAVED_COPIES_INTRO}</p>
+      <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed">{SAVED_COPIES_INTRO} {SAVED_COPIES_KEPT_NOTE}</p>
       <ul class="m-0 flex list-none flex-col gap-3 p-0">
         {#each copies as entry, index (entryKey(entry, index))}
           {@const key = entryKey(entry, index)}
@@ -129,12 +183,38 @@
             {:else}
               <p class="text-muted-foreground m-0 text-xs">{SAVED_COPIES_NO_TEXT}</p>
             {/if}
+            {#if canDelete(entry)}
+              <div class="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label="Delete">
+                {#if confirming === key}
+                  <span class="text-foreground text-xs" role="alert">{SAVED_COPIES_DELETE_CONFIRM}</span>
+                  <Button variant="destructive" size="sm" data-testid="saved-copy-delete-yes" disabled={busy} onclick={() => remove(key, () => deleteSavedCopy(entry.entry_id))}>{SAVED_COPIES_CONFIRM_YES}</Button>
+                  <Button variant="outline" size="sm" disabled={busy} onclick={() => cancel(`saved-copy-delete-${index}`)}>{SAVED_COPIES_CONFIRM_NO}</Button>
+                {:else}
+                  <Button id={`saved-copy-delete-${index}`} variant="outline" size="sm" data-testid="saved-copy-delete" aria-label={deleteLabel(entry)} onclick={() => (confirming = key)}>{SAVED_COPIES_DELETE}</Button>
+                {/if}
+                {#if failure && failure.key === key}
+                  <span class="text-destructive text-xs" role="alert" data-testid="saved-copy-delete-failed">{failure.message}</span>
+                {/if}
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>
       {#if more}
         <p class="text-muted-foreground m-0 mt-3 text-xs" data-testid="saved-copies-more">{more}</p>
       {/if}
+      <div class="mt-3 flex flex-wrap items-center gap-2" role="group" aria-label="Delete all">
+        {#if confirming === 'all'}
+          <span class="text-foreground text-xs" role="alert">{SAVED_COPIES_CLEAR_CONFIRM(view.total)}</span>
+          <Button variant="destructive" size="sm" data-testid="saved-copies-clear-yes" disabled={busy} onclick={() => remove('all', () => clearSavedCopies())}>{SAVED_COPIES_CONFIRM_YES}</Button>
+          <Button variant="outline" size="sm" disabled={busy} onclick={() => cancel('saved-copies-clear')}>{SAVED_COPIES_CONFIRM_NO}</Button>
+        {:else}
+          <Button id="saved-copies-clear" variant="outline" size="sm" data-testid="saved-copies-clear" onclick={() => (confirming = 'all')}>{SAVED_COPIES_CLEAR_ALL}</Button>
+        {/if}
+        {#if failure && failure.key === 'all'}
+          <span class="text-destructive text-xs" role="alert" data-testid="saved-copies-clear-failed">{failure.message}</span>
+        {/if}
+      </div>
     </CardContent>
   </Card>
 {/if}

@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   canCopy,
+  canDelete,
   copyText,
   entryKey,
   entryTitle,
@@ -17,6 +18,7 @@ import {
 } from './saved-copies';
 
 const copy = (over: Partial<SavedCopy> = {}): SavedCopy => ({
+  entry_id: 'e1',
   kind: 'superseded_edit',
   when: '2026-10-12T10:00:00+00:00',
   node_id: 'n1',
@@ -49,7 +51,7 @@ describe('reading the plugin reply', () => {
   it('never reports a total below what it holds, and defaults missing fields', () => {
     const got = parseSavedCopies({ copies: [{ kind: 'superseded_edit', when: '2026-01-01T00:00:00Z' }], total: 0 });
     expect(got?.total).toBe(1);
-    expect(got?.copies[0]).toEqual({ kind: 'superseded_edit', when: '2026-01-01T00:00:00Z', node_id: '', title: '', text: '', text_truncated: false, cause: '', reason: '', workspace: '' });
+    expect(got?.copies[0]).toEqual({ entry_id: '', kind: 'superseded_edit', when: '2026-01-01T00:00:00Z', node_id: '', title: '', text: '', text_truncated: false, cause: '', reason: '', workspace: '' });
   });
 });
 
@@ -58,6 +60,16 @@ describe('what each record says happened', () => {
     expect(kindLabel(copy({ cause: 'occ' }))).toBe('Your edit was replaced by a later one');
     expect(kindLabel(copy({ cause: 'delete_wins' }))).toBe('Your edit was dropped because the note was deleted');
     expect(kindLabel(copy({ cause: 'rls' }))).toBe('Your edit was not accepted by the workspace');
+  });
+
+  it('describes an edit another device deleted unseen', () => {
+    expect(kindLabel(copy({ cause: 'pushed_edit_lost' }))).toBe('Your edit was kept after another device deleted this note');
+  });
+
+  it('can name an entry to the daemon only when the reply carried an id', () => {
+    expect(canDelete(copy())).toBe(true);
+    expect(canDelete(copy({ entry_id: '' }))).toBe(false);
+    expect(parseSavedCopies({ copies: [{ kind: 'superseded_edit', when: '2026-10-12T10:00:00+00:00' }], total: 1 })?.copies[0].entry_id).toBe('');
   });
 
   it('describes a note that was not synced before the removal', () => {

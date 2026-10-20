@@ -74,7 +74,7 @@ export function disconnectedStatus(surface: Surface, detail: string) {
 }
 
 export function toConflict(n: any) {
-  const cause = n.cause === 'OCC' || n.cause === 'DELETE_WINS' || n.cause === 'RLS' || n.cause === 'UNSYNCED_AT_REMOVAL' ? n.cause : 'UNSPECIFIED';
+  const cause = n.cause === 'OCC' || n.cause === 'DELETE_WINS' || n.cause === 'RLS' || n.cause === 'UNSYNCED_AT_REMOVAL' || n.cause === 'PUSHED_EDIT_LOST' ? n.cause : 'UNSPECIFIED';
   return { node_id: n.nodeId ?? '', cause, detected_at: n.detectedAt ?? '' };
 }
 
@@ -236,6 +236,7 @@ export const COMMANDS: Record<string, Command> = {
       const r = await people<any>(ctx, 'ListSavedCopies', { limit: 100 });
       return {
         copies: (r.copies ?? []).map((c: any) => ({
+          entry_id: c.entryId ?? '',
           kind: c.kind,
           when: c.when,
           node_id: c.nodeId,
@@ -249,6 +250,14 @@ export const COMMANDS: Record<string, Command> = {
         total: Number(r.total ?? 0)
       };
     }
+  },
+  delete_saved_copy: {
+    args: { entryId: 'string' },
+    run: async (ctx, a) => Number((await people<any>(ctx, 'DeleteSavedCopy', { entryId: a.entryId })).removed ?? 0)
+  },
+  clear_saved_copies: {
+    args: {},
+    run: async (ctx) => Number((await people<any>(ctx, 'ClearSavedCopies', {})).removed ?? 0)
   },
   switch_workspace: {
     args: { databaseId: 'string' },

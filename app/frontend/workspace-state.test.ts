@@ -6,6 +6,8 @@ import {
   CONFLICT_TEXT,
   CONFLICT_TEXT_MANY,
   DELETED_TEXT,
+  PUSHED_LOST_TEXT,
+  PUSHED_LOST_TEXT_MANY,
   REFUSED_TEXT,
   UNSYNCED_TEXT,
   UNSYNCED_TEXT_MANY,
@@ -221,6 +223,17 @@ describe('the conflict toast', () => {
 
   it('a delete that won says so', () => {
     expect(toastLines(onConflictEvent(initialToaster, event('n1', 'DELETE_WINS'), 1000))).toEqual([DELETED_TEXT]);
+  });
+
+  it('an edit another device deleted unseen has its own line, says where the edit is, and counts notes', () => {
+    const one = onConflictEvent(initialToaster, event('n1', 'PUSHED_EDIT_LOST'), 1000);
+    expect(toastLines(one)).toEqual([PUSHED_LOST_TEXT]);
+    expect(PUSHED_LOST_TEXT).toBe('A note you edited was deleted on another device. Your edit is kept in Saved copies (Settings, Sync).');
+    const two = onConflictEvent(one, event('n2', 'PUSHED_EDIT_LOST'), 1100);
+    expect(toastLines(two)).toEqual([PUSHED_LOST_TEXT_MANY(2)]);
+    expect(PUSHED_LOST_TEXT_MANY(2)).toBe('2 notes you edited were deleted on another device. Your edits are kept in Saved copies (Settings, Sync).');
+    // Apart from a delete that won over a concurrent edit.
+    expect(toastLines(onConflictEvent(one, event('n3', 'DELETE_WINS'), 1200))).toEqual([DELETED_TEXT, PUSHED_LOST_TEXT]);
   });
 
   it('notes saved at removal say how many and where they are, apart from every other conflict', () => {

@@ -73,6 +73,8 @@ export const subscribeConflicts = () => invoke<void>(`${PLUGIN}|subscribe_confli
 
 /** The copies the local conflict journal holds, newest first (works signed out). */
 export const listSavedCopies = () => invoke<unknown>(`${PLUGIN}|list_saved_copies`);
+export const deleteSavedCopy = (entryId: string) => invoke<number>(`${PLUGIN}|delete_saved_copy`, { entryId });
+export const clearSavedCopies = () => invoke<number>(`${PLUGIN}|clear_saved_copies`);
 
 /** Calls `handler` with every conflict notification the daemon reports; resolves to the unsubscribe function. */
 export function onConflict(handler: (conflict: ConflictEvent) => void): Promise<UnlistenFn> {

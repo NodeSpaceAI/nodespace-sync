@@ -81,7 +81,49 @@ pub fn content_fingerprint(
     }
     canonical.push(']');
     let digest = Sha256::digest(canonical.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    let whole: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    // The digest of the text alone rides after a dot, so "did the TEXT change" can be
+    // told from "did anything change" (a checkbox, an archive) with no second store.
+    format!("{whole}.{}", text_digest(content))
+}
+
+/// A digest of a note's text alone.
+fn text_digest(content: &str) -> String {
+    Sha256::digest(content.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The part of a fingerprint that identifies the whole content: everything before the dot.
+/// A fingerprint stored by a build before the text digest existed is only this part (64
+/// hex characters, made the same way), so it compares equal to a new one of the same
+/// content.
+fn hash_part(fingerprint: &str) -> &str {
+    fingerprint
+        .split_once('.')
+        .map_or(fingerprint, |(whole, _)| whole)
+}
+
+/// Do two fingerprints stand for the same content (type, text, properties, lifecycle)?
+/// Compare fingerprints with this, never with `==`: a stored one may be in the old
+/// format, and it must not read as a change of a note nobody touched.
+pub fn same_content(a: &str, b: &str) -> bool {
+    hash_part(a) == hash_part(b)
+}
+
+/// Does the fingerprint carry a digest of the text alone (the current format)?
+pub fn has_text_part(fingerprint: &str) -> bool {
+    fingerprint.contains('.')
+}
+
+/// Do two fingerprints carry the same text (whatever else differs)? Fingerprints
+/// without a text part (not produced by [`content_fingerprint`]) are compared whole.
+pub fn same_text(a: &str, b: &str) -> bool {
+    match (a.split_once('.'), b.split_once('.')) {
+        (Some((_, x)), Some((_, y))) => x == y,
+        _ => a == b,
+    }
 }
 
 /// The fingerprint of a cloud-shaped node row (what `node_row` builds, or what a
@@ -127,12 +169,16 @@ pub enum ContentMerge {
 /// Three-way merge of content fingerprints. `base` is the fingerprint this device
 /// last synced; `local` and `cloud` are the current sides.
 pub fn merge_content(base: Option<&str>, local: &str, cloud: &str) -> ContentMerge {
-    if local == cloud {
+    if same_content(local, cloud) {
         return ContentMerge::Same;
     }
     match base {
-        Some(base) if local == base && cloud != base => ContentMerge::TakeCloud,
-        Some(base) if cloud == base && local != base => ContentMerge::PushLocal,
+        Some(base) if same_content(local, base) && !same_content(cloud, base) => {
+            ContentMerge::TakeCloud
+        }
+        Some(base) if same_content(cloud, base) && !same_content(local, base) => {
+            ContentMerge::PushLocal
+        }
         _ => ContentMerge::Conflict,
     }
 }
@@ -149,7 +195,8 @@ pub fn moved_without_edit(
     local_version: u64,
     confirmed_local_version: u64,
 ) -> bool {
-    synced_content == Some(local_content) && local_version > confirmed_local_version
+    synced_content.is_some_and(|synced| same_content(synced, local_content))
+        && local_version > confirmed_local_version
 }
 
 /// How the place of a note that sits under different parents locally and in the cloud
@@ -400,5 +447,51 @@ mod tests {
             structural_verdict(&LocalParent::Root, Some("a"), None, None, false, true),
             StructuralVerdict::CloudWins
         );
+    }
+
+    #[test]
+    fn the_text_part_tells_a_text_edit_from_any_other_change() {
+        let base = content_fingerprint("text", "hi", &json!({}), "active");
+        let prop = content_fingerprint("text", "hi", &json!({"done": true}), "active");
+        let archived = content_fingerprint("text", "hi", &json!({}), "archived");
+        let edited = content_fingerprint("text", "hello", &json!({}), "active");
+        assert_ne!(base, prop);
+        assert!(same_text(&base, &prop));
+        assert!(same_text(&base, &archived));
+        assert!(!same_text(&base, &edited));
+        // A fingerprint without a text part is compared whole.
+        assert!(same_text("x", "x") && !same_text("x", "y"));
+    }
+
+    /// A fingerprint stored before the text digest existed is the hash part alone; it
+    /// stands for the same content as the new one and is never read as a change.
+    #[test]
+    fn an_old_format_fingerprint_equals_the_new_one_of_the_same_content() {
+        let new = content_fingerprint("text", "hi", &json!({}), "active");
+        let old = new.split_once('.').unwrap().0.to_string();
+        assert_eq!(old.len(), 64);
+        assert!(same_content(&old, &new) && same_content(&new, &old));
+        assert!(!has_text_part(&old) && has_text_part(&new));
+        let other = content_fingerprint("text", "hello", &json!({}), "active");
+        assert!(!same_content(&old, &other));
+
+        // The three-way merge with an old base: untouched here / elsewhere, as before.
+        assert_eq!(merge_content(Some(&old), &new, &new), ContentMerge::Same);
+        assert_eq!(
+            merge_content(Some(&old), &new, &other),
+            ContentMerge::TakeCloud
+        );
+        assert_eq!(
+            merge_content(Some(&old), &other, &new),
+            ContentMerge::PushLocal
+        );
+        let third = content_fingerprint("text", "third", &json!({}), "active");
+        assert_eq!(
+            merge_content(Some(&old), &other, &third),
+            ContentMerge::Conflict
+        );
+        // A move of an untouched note.
+        assert!(moved_without_edit(Some(&old), &new, 5, 3));
+        assert!(!moved_without_edit(Some(&old), &other, 5, 3));
     }
 }

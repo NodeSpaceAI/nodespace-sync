@@ -2561,6 +2561,17 @@ impl PushSweepContext {
                         // The mark is the cloud's counter; the confirmed version is the
                         // LOCAL snapshot that was pushed (the two are independent).
                         let local_v = local_versions.get(&id).copied().unwrap_or(0);
+                        // The cloud held this note and now holds this device's text: an
+                        // edit pushed here, kept on this device (#793).
+                        if let Some(node) = by_id.get(&id) {
+                            let fingerprint = nodespace_sync::merge::fingerprint_of_node(node);
+                            let mut st = self.sync_state.lock().await;
+                            // Only a text edit; the synced base is read before this sweep
+                            // records the push as the new one.
+                            if st.text_differs_from_synced(&id, &fingerprint) {
+                                st.record_pushed_edit(&id, &node.content, &fingerprint, v);
+                            }
+                        }
                         synced.push((id, v, local_v, v));
                     }
                     // The cloud row stands. Record the local version it was yielded
@@ -3283,7 +3294,7 @@ impl PushSweepContext {
             &body.lifecycle_status,
         );
         let local_fp = nodespace_sync::merge::fingerprint_of_node(node);
-        if cloud_fp == local_fp {
+        if nodespace_sync::merge::same_content(&cloud_fp, &local_fp) {
             return None;
         }
         Some(nodespace_sync::merge::merge_content(
@@ -5270,6 +5281,54 @@ mod tests {
         assert!(
             saved.is_empty(),
             "the text the cloud holds was journaled: {saved:?}"
+        );
+    }
+
+    /// An offline edit the sweep pushes to a note the cloud already held is kept on this
+    /// device as the latest pushed text (#793), so a delete by a device that never saw it
+    /// cannot take it silently.
+    #[tokio::test]
+    async fn the_sweep_keeps_the_text_of_an_edit_it_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, id) = local_node_with_edits(
+            dir.path(),
+            &["e1", "e2", "e3", "e4", "offline text the cloud now holds"],
+        )
+        .await;
+        let script: Arc<CloudScript> = Arc::new(|method, path| {
+            match method {
+            "POST"
+                if path.starts_with("/rest/v1/rpc/insert_node_with_member_of")
+                    || path == "/rest/v1/nodes" =>
+            {
+                (409, DUPLICATE_PK.to_string())
+            }
+            "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+            "GET" => (
+                200,
+                r#"[{"version":1,"modified_at":"2020-01-01T00:00:00Z","is_deleted":false,"relationships":[]}]"#
+                    .to_string(),
+            ),
+            "PATCH" => (200, r#"[{"version":2}]"#.to_string()),
+            _ => (500, format!("unexpected {method} {path}")),
+        }
+        });
+        let (base, _seen) = spawn_scripted_cloud(script).await;
+        let (ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        {
+            let mut st = sync_state.lock().await;
+            st.mark_synced(&id, 1);
+            st.save().unwrap();
+        }
+        ctx.push_unsynced_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+        let st = sync_state.lock().await;
+        let kept = st.pushed_edits_of(std::slice::from_ref(&id));
+        assert_eq!(
+            kept.get(&id).map(|e| (e.content.as_str(), e.cloud_version)),
+            Some(("offline text the cloud now holds", 2))
         );
     }
 

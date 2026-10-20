@@ -19,6 +19,8 @@ export const CONFLICT_TEXT = 'A conflict was detected. The later edit of this no
 export const CONFLICT_TEXT_MANY = (count: number) => `${count} conflicts were detected. The later edit of each node was kept and the other was replaced.`;
 export const DELETED_TEXT = 'A node you edited was deleted by someone else. The deletion was kept.';
 export const DELETED_TEXT_MANY = (count: number) => `${count} nodes you edited were deleted by someone else. The deletions were kept.`;
+export const PUSHED_LOST_TEXT = 'A note you edited was deleted on another device. Your edit is kept in Saved copies (Settings, Sync).';
+export const PUSHED_LOST_TEXT_MANY = (count: number) => `${count} notes you edited were deleted on another device. Your edits are kept in Saved copies (Settings, Sync).`;
 export const REFUSED_TEXT = "You don't have permission to edit this node. The workspace's version replaced it.";
 export const UNSYNCED_TEXT = 'A note you wrote was not yet synced when you were removed from the workspace. It is saved on this device.';
 export const UNSYNCED_TEXT_MANY = (count: number) => `${count} notes you wrote were not yet synced when you were removed from the workspace. They are saved on this device.`;
@@ -126,7 +128,7 @@ export function noticeOf(status: SyncStatus | null): Notice | null {
 /** What the plugin's `sync:conflict` event carries (app/plugin commands.rs `Conflict`). */
 export type ConflictEvent = {
   node_id: string;
-  /** `OCC`, `DELETE_WINS`, `RLS`, `UNSYNCED_AT_REMOVAL`, or `UNSPECIFIED`. */
+  /** `OCC`, `DELETE_WINS`, `RLS`, `UNSYNCED_AT_REMOVAL`, `PUSHED_EDIT_LOST`, or `UNSPECIFIED`. */
   cause: string;
   detected_at: string;
 };
@@ -148,12 +150,14 @@ export type ConflictToaster = {
   /** Distinct nodes per kind of conflict. */
   superseded: string[];
   deleted: string[];
+  /** Notes another device deleted after this device pushed an edit; the edit is kept in Saved copies. */
+  pushedLost: string[];
   refused: string[];
   /** Notes the person wrote that were not yet synced when they were removed; saved in the local journal. */
   unsynced: string[];
 };
 
-export const initialToaster: ConflictToaster = { lastAt: null, visible: false, dismissed: false, keys: [], superseded: [], deleted: [], refused: [], unsynced: [] };
+export const initialToaster: ConflictToaster = { lastAt: null, visible: false, dismissed: false, keys: [], superseded: [], deleted: [], pushedLost: [], refused: [], unsynced: [] };
 
 const addUnique = (list: string[], value: string) => (list.includes(value) ? list : [...list, value]);
 
@@ -166,6 +170,8 @@ export function onConflictEvent(state: ConflictToaster, event: ConflictEvent, no
   // A toast that expired inside its burst comes back with the next event; a dismissed one does not.
   const next = { ...base, visible: !base.dismissed, lastAt: now, keys: [...base.keys, key] };
   switch (event.cause) {
+    case 'PUSHED_EDIT_LOST':
+      return { ...next, pushedLost: addUnique(next.pushedLost, event.node_id) };
     case 'DELETE_WINS':
       return { ...next, deleted: addUnique(next.deleted, event.node_id) };
     case 'RLS':
@@ -192,6 +198,7 @@ export function toastLines(state: ConflictToaster): string[] {
   const lines: string[] = [];
   if (state.superseded.length) lines.push(state.superseded.length === 1 ? CONFLICT_TEXT : CONFLICT_TEXT_MANY(state.superseded.length));
   if (state.deleted.length) lines.push(state.deleted.length === 1 ? DELETED_TEXT : DELETED_TEXT_MANY(state.deleted.length));
+  if (state.pushedLost.length) lines.push(state.pushedLost.length === 1 ? PUSHED_LOST_TEXT : PUSHED_LOST_TEXT_MANY(state.pushedLost.length));
   if (state.refused.length) lines.push(state.refused.length === 1 ? REFUSED_TEXT : REFUSED_TEXT_MANY(state.refused.length));
   if (state.unsynced.length) lines.push(state.unsynced.length === 1 ? UNSYNCED_TEXT : UNSYNCED_TEXT_MANY(state.unsynced.length));
   return lines;

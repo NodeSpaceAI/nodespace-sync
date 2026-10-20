@@ -53,6 +53,9 @@ service CloudSyncService {
   // no workspace bound: that is when a person needs it. A missing journal is an
   // empty list. Thin: the version bookkeeping of a record is not part of it.
   rpc ListSavedCopies (ListSavedCopiesRequest) returns (ListSavedCopiesResponse);
+  // Remove one Saved copy, or all of them, from the local journal. Works signed out.
+  rpc DeleteSavedCopy (DeleteSavedCopyRequest) returns (DeleteSavedCopyResponse);
+  rpc ClearSavedCopies (ClearSavedCopiesRequest) returns (ClearSavedCopiesResponse);
 
   // Force an immediate reconcile cycle (push pending + pull recent).
   // No-op if the orchestrator is already in SYNCING.
@@ -296,6 +299,9 @@ message ConflictNotification {
     // journal when they were removed from the workspace, just before its data was
     // wiped from this device. One notification per saved note.
     UNSYNCED_AT_REMOVAL = 4;
+    // This device pushed an edit to a note and another device's delete removed the note
+    // without having seen it. The pushed text is saved in the local journal.
+    PUSHED_EDIT_LOST = 5;
   }
   string node_id = 1;
   Cause cause = 2;
@@ -322,12 +328,31 @@ message SavedCopy {
   string text = 5;
   // The text was cut for this reply (a very long note); the journal file holds all of it.
   bool text_truncated = 6;
-  // "occ", "delete_wins", "rls" or "unsynced_at_removal".
+  // "occ", "delete_wins", "rls", "unsynced_at_removal" or "pushed_edit_lost".
   string cause = 7;
   // For an unsynced note: "never_synced" or "edited_since_last_sync"; otherwise empty.
   string reason = 8;
   // The workspace the person was removed from; empty when not recorded.
   string workspace = 9;
+  // Names this copy for DeleteSavedCopy.
+  string entry_id = 10;
+}
+
+message DeleteSavedCopyRequest {
+  // The entry_id of a SavedCopy from ListSavedCopies.
+  string entry_id = 1;
+}
+
+message DeleteSavedCopyResponse {
+  // Records removed; 0 when it was already gone.
+  uint32 removed = 1;
+}
+
+message ClearSavedCopiesRequest {}
+
+message ClearSavedCopiesResponse {
+  // Records removed.
+  uint32 removed = 1;
 }
 
 message ListSavedCopiesResponse {

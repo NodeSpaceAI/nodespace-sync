@@ -15,7 +15,7 @@ use nodespace_core::{InsertPosition, NodeService, NodeServiceError, NodeUpdate};
 use nodespace_sync::chat_policy::{is_chat_family_type, ChatGate, Subject};
 use nodespace_sync::conflict_journal::{ConflictCause, ConflictJournal, SupersededEdit};
 use nodespace_sync::pull::supabase::{synced_mark_version, ApplySupabase, RemoteApply};
-use nodespace_sync::state::SyncStateManager;
+use nodespace_sync::state::{PushedEdit, SyncStateManager};
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, error, warn};
 
@@ -170,7 +170,10 @@ impl SyncedBase {
     /// properties (they never replicate), so changing one does not make the note differ
     /// from its base.
     fn is_held_by(&self, local: &nodespace_core::Node) -> bool {
-        nodespace_sync::merge::fingerprint_of_node(local) == self.fingerprint
+        nodespace_sync::merge::same_content(
+            &nodespace_sync::merge::fingerprint_of_node(local),
+            &self.fingerprint,
+        )
     }
 
     /// Should the local row yield to this incoming cloud row although the version /
@@ -224,6 +227,165 @@ async fn synced_bases_of(order_cache: &OrderCache, ids: &[String]) -> HashMap<St
     ids.iter()
         .filter_map(|id| synced_base_of_state(&state, id).map(|b| (id.clone(), b)))
         .collect()
+}
+
+/// What a soft delete (tombstone) says about the cloud row it deleted: the row's version
+/// and the fingerprint of its text. The delete itself never bumps the version.
+#[derive(Debug, Clone)]
+pub(super) struct Tombstone {
+    pub version: i64,
+    pub fingerprint: String,
+}
+
+impl Tombstone {
+    pub(super) fn of(node: &nodespace_sync::pull::supabase::SupabaseNode) -> Self {
+        Self {
+            version: node.version,
+            fingerprint: nodespace_sync::merge::content_fingerprint(
+                &node.node_type,
+                &node.content,
+                &node.properties,
+                &node.lifecycle_status,
+            ),
+        }
+    }
+}
+
+/// Is this device's pushed edit (see [`PushedEdit`]) to be saved as a copy because a
+/// remote delete is about to take its note away?
+///
+/// THE RULE (#793). The device that pushed an edit cannot see whether the device that
+/// deleted the note had received it: a tombstone is written without bumping the row's
+/// version and carries nothing of what the deleter had seen, so no comparison of
+/// versions can prove an edit unseen (the deleting device itself can, from the row its
+/// delete returns: #811). What this device can say is that the delete removed exactly
+/// the text it pushed, and that nothing newer reached it:
+///
+/// * the record exists (this device pushed an edit to a note it had synced, and no
+///   later landing of other text or a local delete of the note dropped it: see
+///   `SyncStateManager::record_pushed_edit`);
+/// * it was not already saved by an earlier attempt of this same delete;
+/// * a tombstone row that carries a LATER version with DIFFERENT text (the text alone:
+///   a property or lifecycle change does not count) means another
+///   device edited after this one pushed, so the text this device pushed was
+///   superseded by an edit that was made knowing it; that is not saved. A later
+///   version with the same text is a peer's move and does not count.
+///
+/// Limit: when the deleting device had in fact received the edit and deleted the note on
+/// purpose, the copy is still made (the cloud cannot tell yet). A delete this device
+/// performed never reaches this rule (its record is dropped when the note is deleted
+/// here, and its echo finds no local note), and a note this device only synced, never
+/// edited and pushed, has no record. The copy is made only for a note this device holds
+/// exactly as synced: a note it has edited since gets the ordinary `delete_wins` copy of
+/// its newer text.
+pub(super) fn pushed_edit_to_save(edit: &PushedEdit, tombstone: Option<&Tombstone>) -> bool {
+    if edit.saved {
+        return false;
+    }
+    match tombstone {
+        Some(t) => {
+            t.version <= edit.cloud_version as i64
+                || nodespace_sync::merge::same_text(&t.fingerprint, &edit.fingerprint)
+        }
+        None => true,
+    }
+}
+
+/// The journal record that saves this device's pushed text of a note a remote delete is
+/// about to remove.
+fn pushed_edit_copy(
+    edit: &PushedEdit,
+    winning_version: Option<i64>,
+    winning_modified_at: Option<DateTime<Utc>>,
+) -> SupersededEdit {
+    SupersededEdit::new(edit.node_id.clone(), ConflictCause::PushedEditLost)
+        .losing(Some(edit.content.clone()), None, Some(edit.pushed_at))
+        .winning(winning_version, winning_modified_at)
+        .base(Some(edit.cloud_version as i64))
+}
+
+/// The pushed-edit records of `ids`, read from the durable sync state behind
+/// `order_cache` (none for a cache without one).
+async fn pushed_edits_of(order_cache: &OrderCache, ids: &[String]) -> HashMap<String, PushedEdit> {
+    let durable = order_cache.lock().await.durable_handle();
+    let Some(state) = durable else {
+        return HashMap::new();
+    };
+    let state = state.lock().await;
+    state.pushed_edits_of(ids)
+}
+
+async fn mark_pushed_edits_saved(order_cache: &OrderCache, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let durable = order_cache.lock().await.durable_handle();
+    if let Some(state) = durable {
+        state.lock().await.mark_pushed_edits_saved(ids);
+    }
+}
+
+/// A delete took these notes: their pushed-edit records are done with (saved, or not
+/// to be saved). Only a note that is really gone locally loses its record: a note kept
+/// by a held cascade, or moved out of the subtree, may still be deleted later.
+async fn forget_pushed_edits_of_dropped(
+    ns: &Arc<NodeService>,
+    order_cache: &OrderCache,
+    ids: impl IntoIterator<Item = String>,
+) {
+    let durable = order_cache.lock().await.durable_handle();
+    let Some(state) = durable else {
+        return;
+    };
+    // The notes of this delete, and every note whose copy an earlier attempt of a held
+    // delete already wrote (`saved`): on the retry those were deleted by the first
+    // attempt and are no longer in the subtree, but their records are done with.
+    let mut candidates: Vec<String> = ids.into_iter().collect();
+    {
+        let st = state.lock().await;
+        candidates.extend(st.saved_pushed_edit_ids());
+        candidates.retain(|id| st.has_pushed_edit(id));
+    }
+    candidates.sort();
+    candidates.dedup();
+    let mut gone = Vec::new();
+    for id in candidates {
+        if matches!(ns.get_node(&id).await, Ok(None)) {
+            gone.push(id);
+        }
+    }
+    if !gone.is_empty() {
+        state.lock().await.forget_pushed_edits(&gone);
+    }
+}
+
+/// Save this device's pushed text of `existing`, a root a tombstone is about to delete
+/// that this device holds exactly as synced (nothing of it would otherwise be recorded),
+/// when [`pushed_edit_to_save`] says so. `false` only when a copy was due and could not
+/// be written: the delete must not go ahead then.
+async fn save_pushed_edit_of_root(
+    order_cache: &OrderCache,
+    existing: &nodespace_core::Node,
+    tombstone: Option<&Tombstone>,
+    winning_modified_at: Option<DateTime<Utc>>,
+) -> bool {
+    let id = existing.id.clone();
+    let edits = pushed_edits_of(order_cache, std::slice::from_ref(&id)).await;
+    let Some(edit) = edits.get(&id) else {
+        return true;
+    };
+    if !pushed_edit_to_save(edit, tombstone) {
+        return true;
+    }
+    let saved = record_superseded_edit(pushed_edit_copy(
+        edit,
+        tombstone.map(|t| t.version),
+        winning_modified_at,
+    ));
+    if saved {
+        mark_pushed_edits_saved(order_cache, std::slice::from_ref(&id)).await;
+    }
+    saved
 }
 
 /// Record a has_child edge's cloud id → `(parent, child)` endpoints in
@@ -792,7 +954,14 @@ async fn journal_subtree_until_stable(
     cause: ConflictCause,
     skip_unedited: bool,
 ) -> Option<(Journaled, Created)> {
-    journal_subtree_until_stable_with(
+    // A descendant held exactly as synced is not journaled when a tombstone deletes it,
+    // unless this device pushed an edit to it that the delete may have taken unseen
+    // (#793, see `pushed_edit_to_save`): such a node is not "settled", and the record
+    // closure below swaps the copy of its local text for the copy of the pushed text
+    // (they are the same text for a node held as synced).
+    let pushed_copies: Arc<std::sync::Mutex<HashMap<String, SupersededEdit>>> = Arc::default();
+    let saved: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let result = journal_subtree_until_stable_with(
         root_id,
         cause,
         || collect_subtree(ns, root_id),
@@ -801,21 +970,57 @@ async fn journal_subtree_until_stable(
                 .iter()
                 .map(|n| (n.id.clone(), nodespace_sync::merge::fingerprint_of_node(n)))
                 .collect();
+            let pushed_copies = pushed_copies.clone();
             async move {
                 if !skip_unedited {
                     return HashSet::new();
                 }
                 let ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
                 let bases = synced_bases_of(order_cache, &ids).await;
-                held.into_iter()
-                    .filter(|(id, fp)| bases.get(id).is_some_and(|b| b.fingerprint == *fp))
+                let mut settled: HashSet<String> = held
+                    .into_iter()
+                    .filter(|(id, fp)| {
+                        bases.get(id).is_some_and(|b| {
+                            nodespace_sync::merge::same_content(&b.fingerprint, fp)
+                        })
+                    })
                     .map(|(id, _)| id)
-                    .collect()
+                    .collect();
+                let held_ids: Vec<String> = settled.iter().cloned().collect();
+                for (id, edit) in pushed_edits_of(order_cache, &held_ids).await {
+                    if pushed_edit_to_save(&edit, None) {
+                        settled.remove(&id);
+                        pushed_copies
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(id, pushed_edit_copy(&edit, None, None));
+                    }
+                }
+                settled
             }
         },
-        record_superseded_edit,
+        |edit| {
+            let swapped = pushed_copies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&edit.node_id);
+            match swapped {
+                Some(copy) => {
+                    let id = copy.node_id.clone();
+                    let ok = record_superseded_edit(copy);
+                    if ok {
+                        saved.lock().unwrap_or_else(|p| p.into_inner()).push(id);
+                    }
+                    ok
+                }
+                None => record_superseded_edit(edit),
+            }
+        },
     )
-    .await
+    .await;
+    let saved = std::mem::take(&mut *saved.lock().unwrap_or_else(|p| p.into_inner()));
+    mark_pushed_edits_saved(order_cache, &saved).await;
+    result
 }
 
 async fn journal_subtree_until_stable_with<E, F, U, UF>(
@@ -940,6 +1145,7 @@ async fn drop_local_subtree_journaled(
     existing: &nodespace_core::Node,
     winning_version: Option<i64>,
     winning_modified_at: Option<DateTime<Utc>>,
+    tombstone: Option<&Tombstone>,
     what: &str,
 ) -> Result<(), ()> {
     let id = &existing.id;
@@ -961,17 +1167,25 @@ async fn drop_local_subtree_journaled(
     // is `None`) removes the cloud's only copy, so a note held as synced is journaled too:
     // an edit this device pushed may have been deleted by a device that never saw it.
     let skip_unedited = winning_version.is_some();
-    let root_unjournaled = has_user_data(&existing.content, &existing.properties)
-        && !(skip_unedited && root_base.as_ref().is_some_and(|b| b.is_held_by(existing)))
-        && !record_superseded_edit(
-            SupersededEdit::new(id.clone(), ConflictCause::DeleteWins)
-                .losing(
-                    Some(existing.content.clone()),
-                    Some(existing.properties.clone()),
-                    Some(existing.modified_at),
-                )
-                .winning(winning_version, winning_modified_at),
-        );
+    let root_held_as_synced = root_base.as_ref().is_some_and(|b| b.is_held_by(existing));
+    // A tombstone over a note this device holds exactly as synced saves nothing of the
+    // note's own text, but this device may have pushed that text as an edit the deleter
+    // never saw (#793): save the pushed text then.
+    let root_pushed_unsaved = skip_unedited
+        && root_held_as_synced
+        && !save_pushed_edit_of_root(order_cache, existing, tombstone, winning_modified_at).await;
+    let root_unjournaled = root_pushed_unsaved
+        || (has_user_data(&existing.content, &existing.properties)
+            && !(skip_unedited && root_held_as_synced)
+            && !record_superseded_edit(
+                SupersededEdit::new(id.clone(), ConflictCause::DeleteWins)
+                    .losing(
+                        Some(existing.content.clone()),
+                        Some(existing.properties.clone()),
+                        Some(existing.modified_at),
+                    )
+                    .winning(winning_version, winning_modified_at),
+            ));
     let journaled = if root_unjournaled {
         None
     } else {
@@ -1011,6 +1225,12 @@ async fn drop_local_subtree_journaled(
         return Err(());
     }
     release_tombstone(id);
+    forget_pushed_edits_of_dropped(
+        ns,
+        order_cache,
+        journaled.keys().cloned().chain([id.clone()]),
+    )
+    .await;
     Ok(())
 }
 
@@ -1487,6 +1707,7 @@ pub async fn apply_change(
                         &existing,
                         Some(node.version),
                         Some(node.modified_at),
+                        Some(&Tombstone::of(&node)),
                         "tombstone",
                     )
                     .await?;
@@ -1529,8 +1750,16 @@ pub async fn apply_change(
             // typed text under the node is recoverable.
             // A read error is not "absent": the delete is reported failed so it is held.
             if let Some(existing) = ns.get_node(&id).await.map_err(|_| ())? {
-                drop_local_subtree_journaled(ns, order_cache, &existing, None, None, "node delete")
-                    .await?;
+                drop_local_subtree_journaled(
+                    ns,
+                    order_cache,
+                    &existing,
+                    None,
+                    None,
+                    None,
+                    "node delete",
+                )
+                .await?;
             }
         }
         RemoteApply::RelUpsert { rel } if rel.relationship_type == "has_child" => {
@@ -3289,6 +3518,22 @@ pub async fn apply_node_upserts_batched(
     // (see `PageApplyOutcome::gate_declined`).
     let mut gate_declined: HashSet<String> = HashSet::new();
 
+    // This device's pushed edits to the notes the page's tombstones delete (#793): a note
+    // held exactly as synced has no edit of the person's to record, but the delete may
+    // be taking text this device pushed.
+    let tombstoned: Vec<String> = page
+        .iter()
+        .filter_map(|c| match c {
+            RemoteApply::NodeUpsert { node }
+                if node.is_deleted && existing.contains_key(&node.id) =>
+            {
+                Some(node.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let pushed = pushed_edits_of(order_cache, &tombstoned).await;
+
     for change in page {
         let RemoteApply::NodeUpsert { node } = change else {
             unreachable!("non-NodeUpsert filtered above");
@@ -3300,16 +3545,27 @@ pub async fn apply_node_upserts_batched(
             if let Some(ex) = existing.get(&id) {
                 // Only an edit the cloud has not seen is a loser: a row still held as
                 // last synced is dropped without a record.
-                let edited = has_user_data(&ex.content, &ex.properties)
-                    && !bases.get(&id).is_some_and(|b| b.is_held_by(ex));
-                let snap = edited.then(|| {
-                    superseded_local_edit(
+                let held_as_synced = bases.get(&id).is_some_and(|b| b.is_held_by(ex));
+                let edited = has_user_data(&ex.content, &ex.properties) && !held_as_synced;
+                let snap = if edited {
+                    Some(superseded_local_edit(
                         ex,
                         ConflictCause::DeleteWins,
                         node.version,
                         node.modified_at,
-                    )
-                });
+                    ))
+                } else {
+                    // Held as synced: nothing of the person's own, unless this device
+                    // pushed that text as an edit the deleter may not have seen.
+                    pushed
+                        .get(&id)
+                        .filter(|edit| {
+                            held_as_synced && pushed_edit_to_save(edit, Some(&Tombstone::of(node)))
+                        })
+                        .map(|edit| {
+                            pushed_edit_copy(edit, Some(node.version), Some(node.modified_at))
+                        })
+                };
                 deletes.push((id, ex.version, snap));
             }
             continue;
@@ -3472,7 +3728,13 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         }
+        let pushed_copy = snap
+            .as_ref()
+            .is_some_and(|edit| edit.cause == ConflictCause::PushedEditLost);
         let root_unjournaled = snap.is_some_and(|edit| !record_superseded_edit(edit));
+        if pushed_copy && !root_unjournaled {
+            mark_pushed_edits_saved(order_cache, std::slice::from_ref(&id)).await;
+        }
         let journaled = if root_unjournaled {
             None
         } else {
@@ -3505,6 +3767,12 @@ pub async fn apply_node_upserts_batched(
             break;
         }
         release_tombstone(&id);
+        forget_pushed_edits_of_dropped(
+            ns,
+            order_cache,
+            journaled.keys().cloned().chain([id.clone()]),
+        )
+        .await;
     }
 
     PageApplyOutcome {
@@ -8502,13 +8770,24 @@ mod tests {
         root: &str,
         batched: bool,
     ) {
+        tombstone_both_ways_at(apply, journal, root, 4, batched).await;
+    }
+
+    /// [`tombstone_both_ways`] with the tombstone row at `version`.
+    async fn tombstone_both_ways_at(
+        apply: &DaemonApply,
+        journal: &Arc<ConflictJournal>,
+        root: &str,
+        version: i64,
+        batched: bool,
+    ) {
         with_task_journal(journal.clone(), async {
             if batched {
                 let out = apply_node_upserts_batched(
                     &apply.ns,
                     &apply.pending_edges,
                     &apply.order_cache,
-                    &[tombstone(root, 4, 10)],
+                    &[tombstone(root, version, 10)],
                 )
                 .await;
                 assert!(!out.halted);
@@ -8517,7 +8796,7 @@ mod tests {
                     &apply.ns,
                     &apply.pending_edges,
                     &apply.order_cache,
-                    tombstone(root, 4, 10),
+                    tombstone(root, version, 10),
                 )
                 .await
                 .unwrap();
@@ -8680,6 +8959,361 @@ mod tests {
             tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
             assert_eq!(journal.read_all().len(), 3, "batched={batched}");
         }
+    }
+
+    // ---- the pushing device's copy of an edit a remote delete takes (#793) ----
+
+    /// Record, for each of `ids`, that this device pushed the text it holds now as an
+    /// edit at cloud version `version`.
+    async fn pushed(apply: &DaemonApply, ids: &[&String], version: u64) {
+        for id in ids {
+            let n = apply.ns.get_node(id).await.unwrap().unwrap();
+            apply.sync_state.lock().await.record_pushed_edit(
+                id,
+                &n.content,
+                &nodespace_sync::merge::fingerprint_of_node(&n),
+                version,
+            );
+        }
+    }
+
+    fn rows_of(journal: &ConflictJournal, id: &str) -> Vec<SupersededEdit> {
+        journal
+            .read_all()
+            .into_iter()
+            .filter(|e| e.node_id == id)
+            .collect()
+    }
+
+    /// A base stored by the previous build (the hash alone) still reads as "held exactly as
+    /// synced" for an untouched note, so nothing is journaled; an edited note still is.
+    #[tokio::test]
+    async fn tombstone_over_old_format_bases_judges_by_the_content() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            {
+                let mut st = apply.sync_state.lock().await;
+                for id in &ids {
+                    let n = apply.ns.get_node(id).await.unwrap().unwrap();
+                    let new = nodespace_sync::merge::fingerprint_of_node(&n);
+                    st.record_synced_content(id, new.split_once('.').unwrap().0.to_string(), 1);
+                }
+            }
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            assert!(journal.read_all().is_empty(), "batched={batched}");
+
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            {
+                let mut st = apply.sync_state.lock().await;
+                for id in &ids {
+                    let n = apply.ns.get_node(id).await.unwrap().unwrap();
+                    let new = nodespace_sync::merge::fingerprint_of_node(&n);
+                    st.record_synced_content(id, new.split_once('.').unwrap().0.to_string(), 1);
+                }
+            }
+            let root = apply.ns.get_node(&ids[0]).await.unwrap().unwrap();
+            apply
+                .ns
+                .update_node(
+                    &ids[0],
+                    root.version,
+                    NodeUpdate {
+                        content: Some("typed offline".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            let rows = journal.read_all();
+            assert_eq!(rows.len(), 1, "batched={batched}: {rows:?}");
+            assert_eq!(rows[0].losing_content.as_deref(), Some("typed offline"));
+        }
+    }
+
+    /// A tombstone over notes this device holds as synced, after this device pushed an
+    /// edit to each, saves the pushed text of every one (the root and its descendants)
+    /// as a `pushed_edit_lost` copy, and the records are done with once the notes are
+    /// gone. Per-row and batched.
+    #[tokio::test]
+    async fn tombstone_over_pushed_edits_saves_the_pushed_text() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[0], &ids[1], &ids[2]], 1).await;
+            tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched).await;
+            for id in &ids {
+                assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
+            }
+            let rows = journal.read_all();
+            assert_eq!(rows.len(), 3, "batched={batched}: {rows:?}");
+            assert!(rows
+                .iter()
+                .all(|e| e.cause == ConflictCause::PushedEditLost));
+            let texts: HashMap<_, _> = rows
+                .iter()
+                .map(|e| (e.node_id.clone(), e.losing_content.clone().unwrap()))
+                .collect();
+            assert_eq!(texts[&ids[0]], "root text");
+            assert_eq!(texts[&ids[1]], "child text");
+            assert_eq!(texts[&ids[2]], "grandchild text");
+            let st = apply.sync_state.lock().await;
+            assert!(
+                ids.iter().all(|id| !st.has_pushed_edit(id)),
+                "the records go with the notes, batched={batched}"
+            );
+        }
+    }
+
+    /// The same tombstone without a pushed edit (a note this device only synced) saves
+    /// nothing: the #766 quiet stays.
+    #[tokio::test]
+    async fn tombstone_over_notes_this_device_never_pushed_an_edit_to_saves_nothing() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            assert!(journal.read_all().is_empty(), "batched={batched}");
+        }
+    }
+
+    /// A tombstone row at a later version with other text means someone edited after
+    /// this device pushed: that edit was made knowing the pushed text, so it is not
+    /// saved; the record is done with. A later version with the SAME text (a peer's
+    /// move) leaves the copy due.
+    #[tokio::test]
+    async fn tombstone_row_past_the_pushed_version_saves_only_for_the_same_text() {
+        for batched in [false, true] {
+            // Later version, other text (the helper's row has no text).
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[0]], 1).await;
+            with_task_journal(journal.clone(), async {
+                if batched {
+                    apply_node_upserts_batched(
+                        &apply.ns,
+                        &apply.pending_edges,
+                        &apply.order_cache,
+                        &[tombstone(&ids[0], 2, 10)],
+                    )
+                    .await;
+                } else {
+                    apply_change(
+                        &apply.ns,
+                        &apply.pending_edges,
+                        &apply.order_cache,
+                        tombstone(&ids[0], 2, 10),
+                    )
+                    .await
+                    .unwrap();
+                }
+            })
+            .await;
+            assert!(rows_of(&journal, &ids[0]).is_empty(), "batched={batched}");
+            assert!(!apply.sync_state.lock().await.has_pushed_edit(&ids[0]));
+
+            // Later version, the pushed text: the row's fingerprint is the record's.
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            let row = tombstone(&ids[0], 2, 10);
+            let RemoteApply::NodeUpsert { node } = &row else {
+                unreachable!()
+            };
+            apply.sync_state.lock().await.record_pushed_edit(
+                &ids[0],
+                "root text",
+                &Tombstone::of(node).fingerprint,
+                1,
+            );
+            with_task_journal(journal.clone(), async {
+                if batched {
+                    apply_node_upserts_batched(
+                        &apply.ns,
+                        &apply.pending_edges,
+                        &apply.order_cache,
+                        std::slice::from_ref(&row),
+                    )
+                    .await;
+                } else {
+                    apply_change(&apply.ns, &apply.pending_edges, &apply.order_cache, row)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+            let rows = rows_of(&journal, &ids[0]);
+            assert_eq!(rows.len(), 1, "batched={batched}: {rows:?}");
+            assert_eq!(rows[0].cause, ConflictCause::PushedEditLost);
+        }
+    }
+
+    /// A later version that changed only properties or lifecycle (a checkbox, an
+    /// archive) is not "other text": the copy is still due.
+    #[tokio::test]
+    async fn tombstone_row_past_the_pushed_version_with_the_same_text_saves() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            let pushed_fp = nodespace_sync::merge::content_fingerprint(
+                "text",
+                "root text",
+                &serde_json::json!({}),
+                "active",
+            );
+            apply
+                .sync_state
+                .lock()
+                .await
+                .record_pushed_edit(&ids[0], "root text", &pushed_fp, 1);
+            let row = RemoteApply::NodeUpsert {
+                node: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": ids[0], "node_type": "text", "content": "root text",
+                        "properties": {"done": true}, "lifecycle_status": "active",
+                        "version": 3, "sync_seq": 10, "is_deleted": true,
+                    }))
+                    .unwrap(),
+                ),
+            };
+            with_task_journal(journal.clone(), async {
+                if batched {
+                    apply_node_upserts_batched(
+                        &apply.ns,
+                        &apply.pending_edges,
+                        &apply.order_cache,
+                        std::slice::from_ref(&row),
+                    )
+                    .await;
+                } else {
+                    apply_change(&apply.ns, &apply.pending_edges, &apply.order_cache, row)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+            let rows = rows_of(&journal, &ids[0]);
+            assert_eq!(rows.len(), 1, "batched={batched}: {rows:?}");
+            assert_eq!(rows[0].cause, ConflictCause::PushedEditLost);
+        }
+    }
+
+    /// A note edited again here after the push gets the ordinary copy of its newer text
+    /// only: no second copy of the older pushed text.
+    #[tokio::test]
+    async fn tombstone_over_a_note_edited_since_the_push_saves_only_the_newer_text() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[0]], 1).await;
+            let root = apply.ns.get_node(&ids[0]).await.unwrap().unwrap();
+            apply
+                .ns
+                .update_node(
+                    &ids[0],
+                    root.version,
+                    NodeUpdate {
+                        content: Some("typed after the push".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            let rows = rows_of(&journal, &ids[0]);
+            assert_eq!(rows.len(), 1, "batched={batched}: {rows:?}");
+            assert_eq!(rows[0].cause, ConflictCause::DeleteWins);
+            assert_eq!(
+                rows[0].losing_content.as_deref(),
+                Some("typed after the push")
+            );
+            assert!(!apply.sync_state.lock().await.has_pushed_edit(&ids[0]));
+        }
+    }
+
+    /// A copy already saved by an earlier attempt of the same delete is not saved
+    /// again, and its record is still done with once the notes are gone.
+    #[tokio::test]
+    async fn a_pushed_edit_already_saved_is_not_saved_again() {
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[0], &ids[1]], 1).await;
+            apply
+                .sync_state
+                .lock()
+                .await
+                .mark_pushed_edits_saved(&[ids[0].clone(), ids[1].clone()]);
+            tombstone_both_ways(&apply, &journal, &ids[0], batched).await;
+            assert!(journal.read_all().is_empty(), "batched={batched}");
+            assert!(!apply.sync_state.lock().await.has_pushed_edit(&ids[0]));
+            assert!(!apply.sync_state.lock().await.has_pushed_edit(&ids[1]));
+        }
+    }
+
+    /// When the copy cannot be written the delete is held back: the notes and their
+    /// records survive for the retry, and the retry then saves them.
+    #[tokio::test]
+    async fn tombstone_is_held_back_when_a_pushed_copy_cannot_be_written() {
+        for batched in [false, true] {
+            let (apply, dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[0]], 1).await;
+            let blocked = dir.path().join("blocked.jsonl");
+            std::fs::create_dir(&blocked).unwrap();
+            let broken = Arc::new(ConflictJournal::at(
+                blocked,
+                ConflictJournal::DEFAULT_MAX_BYTES,
+                nodespace_sync::conflict_journal::notice_channel(),
+            ));
+            let applied = with_task_journal(broken, async {
+                if batched {
+                    !apply_node_upserts_batched(
+                        &apply.ns,
+                        &apply.pending_edges,
+                        &apply.order_cache,
+                        &[tombstone(&ids[0], 1, 10)],
+                    )
+                    .await
+                    .halted
+                } else {
+                    apply_change(
+                        &apply.ns,
+                        &apply.pending_edges,
+                        &apply.order_cache,
+                        tombstone(&ids[0], 1, 10),
+                    )
+                    .await
+                    .is_ok()
+                }
+            })
+            .await;
+            assert!(!applied, "reported as failed so the replay retries");
+            assert!(apply.ns.get_node(&ids[0]).await.unwrap().is_some());
+            {
+                let st = apply.sync_state.lock().await;
+                let edits = st.pushed_edits_of(&[ids[0].clone()]);
+                assert!(!edits[&ids[0]].saved, "nothing was saved yet");
+            }
+            tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched).await;
+            assert!(apply.ns.get_node(&ids[0]).await.unwrap().is_none());
+            assert_eq!(rows_of(&journal, &ids[0]).len(), 1, "batched={batched}");
+        }
+    }
+
+    /// A hard DELETE keeps its ordinary copies (it carries no row to judge by); the
+    /// pushed-edit records of the notes it removed are done with.
+    #[tokio::test]
+    async fn hard_delete_drops_the_pushed_edit_records_and_adds_no_second_copy() {
+        let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+        pushed(&apply, &[&ids[0], &ids[1], &ids[2]], 1).await;
+        with_task_journal(journal.clone(), async {
+            apply_change(
+                &apply.ns,
+                &apply.pending_edges,
+                &apply.order_cache,
+                RemoteApply::NodeDelete { id: ids[0].clone() },
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        let rows = journal.read_all();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().all(|e| e.cause == ConflictCause::DeleteWins));
+        let st = apply.sync_state.lock().await;
+        assert!(ids.iter().all(|id| !st.has_pushed_edit(id)));
     }
 
     /// The batched cold-pull path journals a tombstone over a local edit the same
@@ -9494,6 +10128,114 @@ mod tests {
                 "batched={batched}"
             );
             assert!(ns.get_node(&root).await.unwrap().is_some());
+        }
+    }
+
+    /// A tombstone held back after the pushed copies were written (a descendant is
+    /// edited after the last journaling pass) is retried without writing them again, and
+    /// the edited descendant gets the ordinary copy of its newer text.
+    #[tokio::test]
+    async fn a_held_tombstone_does_not_save_the_pushed_copies_again_on_retry() {
+        type NodeHook =
+            Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+        for batched in [false, true] {
+            let (apply, _dir, ids, journal) = synced_tree(&[0, 1, 2]).await;
+            pushed(&apply, &[&ids[0], &ids[1], &ids[2]], 1).await;
+            let child = apply.ns.get_node(&ids[1]).await.unwrap().unwrap();
+            let (ns2, child_id) = (apply.ns.clone(), ids[1].clone());
+            let hook: NodeHook = Arc::new(move |id| {
+                let (ns, child_id) = (ns2.clone(), child_id.clone());
+                let v = child.version;
+                Box::pin(async move {
+                    if id == child_id {
+                        ns.update_node(
+                            &child_id,
+                            v,
+                            NodeUpdate {
+                                content: Some("typed after the final pass".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                })
+            });
+            let held = with_task_journal(journal.clone(), async {
+                super::super::reconnect::BEFORE_NODE_DELETE
+                    .scope(hook, async {
+                        if batched {
+                            apply_node_upserts_batched(
+                                &apply.ns,
+                                &apply.pending_edges,
+                                &apply.order_cache,
+                                &[tombstone(&ids[0], 1, 10)],
+                            )
+                            .await
+                            .halted
+                        } else {
+                            apply_change(
+                                &apply.ns,
+                                &apply.pending_edges,
+                                &apply.order_cache,
+                                tombstone(&ids[0], 1, 10),
+                            )
+                            .await
+                            .is_err()
+                        }
+                    })
+                    .await
+            })
+            .await;
+            assert!(held, "batched={batched}: held back");
+            assert_eq!(journal.read_all().len(), 3, "one pushed copy per note");
+            {
+                let st = apply.sync_state.lock().await;
+                let kept = st.pushed_edits_of(&ids);
+                assert_eq!(
+                    kept.len(),
+                    3,
+                    "the notes are still there, so are their records"
+                );
+                assert!(
+                    kept.values().all(|e| e.saved),
+                    "batched={batched}: each record knows its copy is written"
+                );
+            }
+
+            tombstone_both_ways_at(&apply, &journal, &ids[0], 1, batched).await;
+            for id in &ids {
+                assert!(apply.ns.get_node(id).await.unwrap().is_none(), "{id}");
+            }
+            {
+                let st = apply.sync_state.lock().await;
+                assert!(
+                    ids.iter().all(|id| !st.has_pushed_edit(id)),
+                    "batched={batched}: the notes the first attempt deleted lose their records too"
+                );
+            }
+            let rows = journal.read_all();
+            let count = |id: &str, cause: ConflictCause| {
+                rows.iter()
+                    .filter(|e| e.node_id == id && e.cause == cause)
+                    .count()
+            };
+            for id in &ids {
+                assert_eq!(
+                    count(id, ConflictCause::PushedEditLost),
+                    1,
+                    "batched={batched}: {id} saved once: {rows:?}"
+                );
+            }
+            let newer: Vec<_> = rows
+                .iter()
+                .filter(|e| e.cause == ConflictCause::DeleteWins)
+                .collect();
+            assert_eq!(newer.len(), 1, "{rows:?}");
+            assert_eq!(
+                newer[0].losing_content.as_deref(),
+                Some("typed after the final pass")
+            );
         }
     }
 

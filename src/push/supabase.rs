@@ -350,11 +350,27 @@ async fn record_pushed(
     }
     if let Some(state) = state {
         let mut st = state.lock().await;
+        // A push of a note the cloud already held is an EDIT; the first push of a note
+        // created here is not (see `SyncStateManager::record_pushed_edit`).
+        let was_synced = st
+            .get_node_state(node_id)
+            .is_some_and(|n| n.last_synced_cloud_version > 0);
+        // ... and only when the TEXT changed: a push of a checkbox or an archive leaves
+        // nothing a delete elsewhere could take that the cloud did not already hold.
+        let text_changed = crate::merge::fingerprint_of_row(row)
+            .is_none_or(|fp| st.text_differs_from_synced(node_id, &fp));
         st.mark_synced(node_id, cloud_version as u64);
         // The cloud now holds this row's content: the base the field-wise merge
         // compares both sides against from here on.
         if let Some(fingerprint) = crate::merge::fingerprint_of_row(row) {
-            st.record_synced_content(node_id, fingerprint, cloud_version as u64);
+            st.record_synced_content(node_id, fingerprint.clone(), cloud_version as u64);
+            // Keep the pushed text on this device (#793): a delete by a device that never
+            // saw it must not take it silently.
+            if was_synced && text_changed {
+                if let Some(content) = row.get("content").and_then(Value::as_str) {
+                    st.record_pushed_edit(node_id, content, &fingerprint, cloud_version as u64);
+                }
+            }
         }
         // The local snapshot that was pushed, in local version space (the cloud
         // number above runs on its own counter).
@@ -753,7 +769,8 @@ async fn journal_unseen_cloud_text(
     };
     let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
     if version.max(0) as u64 <= base_version
-        || crate::merge::fingerprint_of_row(row).is_none_or(|f| f == base_fingerprint)
+        || crate::merge::fingerprint_of_row(row)
+            .is_none_or(|f| crate::merge::same_content(&f, &base_fingerprint))
     {
         return;
     }
@@ -2649,6 +2666,14 @@ where
                 "supabase push skip delete: L1 origin tag = sync-service"
             );
             return Ok(());
+        }
+        // The person deleted this note here: the text this device pushed for it is
+        // theirs to have deleted, and no Saved copy is made for a delete they made.
+        if let Some(state) = &self.sync_state {
+            state
+                .lock()
+                .await
+                .forget_pushed_edits(std::slice::from_ref(&node_id));
         }
         // Delete-wins (ADR-026) — no OCC guard. Re-deleting an absent row is a
         // benign NotApplied.
@@ -7495,6 +7520,145 @@ mod tests {
         assert_eq!(n.synced_cloud_version, 8);
     }
 
+    /// The text of an EDIT pushed to a note the cloud already held is kept on this
+    /// device (the latest per note); the first push of a note and a push that left the
+    /// note empty keep nothing (#793).
+    #[tokio::test]
+    async fn record_pushed_keeps_the_text_of_an_edit_not_of_a_creation() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let row = |text: &str| {
+            json!({ "id": "n1", "node_type": "text", "content": text,
+                    "properties": {}, "lifecycle_status": "active" })
+        };
+        let opt = Some(state.clone());
+
+        // Creation: the cloud did not hold the note before.
+        record_pushed(&opt, "n1", 1, 1, &row("created")).await;
+        assert!(!state.lock().await.has_pushed_edit("n1"));
+
+        // Edit: kept, with the cloud version and the fingerprint of the pushed row.
+        record_pushed(&opt, "n1", 2, 2, &row("edit one")).await;
+        let got = state.lock().await.pushed_edits_of(&["n1".to_string()]);
+        assert_eq!(got["n1"].content, "edit one");
+        assert_eq!(got["n1"].cloud_version, 2);
+        assert_eq!(
+            got["n1"].fingerprint,
+            crate::merge::fingerprint_of_row(&row("edit one")).unwrap()
+        );
+
+        // A later edit replaces it: one record per note.
+        record_pushed(&opt, "n1", 3, 3, &row("edit two")).await;
+        let got = state.lock().await.pushed_edits_of(&["n1".to_string()]);
+        assert_eq!(got["n1"].content, "edit two");
+        assert_eq!(got["n1"].cloud_version, 3);
+
+        // Emptied and pushed: nothing is left to lose.
+        record_pushed(&opt, "n1", 4, 4, &row("")).await;
+        assert!(!state.lock().await.has_pushed_edit("n1"));
+    }
+
+    /// A push that changed only properties or lifecycle (a checkbox, an archive) records
+    /// nothing, and leaves an earlier record of the text standing at the new version.
+    #[tokio::test]
+    async fn a_push_that_did_not_change_the_text_keeps_nothing() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let row = |text: &str, props: Value, life: &str| {
+            json!({ "id": "n1", "node_type": "text", "content": text,
+                    "properties": props, "lifecycle_status": life })
+        };
+        let opt = Some(state.clone());
+        record_pushed(&opt, "n1", 1, 1, &row("same", json!({}), "active")).await;
+        // Checkbox toggle and archive, text untouched.
+        record_pushed(
+            &opt,
+            "n1",
+            2,
+            2,
+            &row("same", json!({"done": true}), "active"),
+        )
+        .await;
+        record_pushed(
+            &opt,
+            "n1",
+            3,
+            3,
+            &row("same", json!({"done": true}), "archived"),
+        )
+        .await;
+        assert!(!state.lock().await.has_pushed_edit("n1"));
+
+        // A text edit records; a later property-only push leaves it, version advanced.
+        record_pushed(
+            &opt,
+            "n1",
+            4,
+            4,
+            &row("edited", json!({"done": true}), "archived"),
+        )
+        .await;
+        record_pushed(&opt, "n1", 5, 5, &row("edited", json!({}), "archived")).await;
+        let got = state.lock().await.pushed_edits_of(&["n1".to_string()]);
+        assert_eq!(got["n1"].content, "edited");
+        assert_eq!(got["n1"].cloud_version, 5);
+    }
+
+    /// The person deleting a note here drops the text this device pushed for it; the
+    /// delete the sync service itself applies from the cloud (its own origin tag) does
+    /// not, because the apply path still has to decide whether to save it.
+    #[tokio::test]
+    async fn a_local_delete_drops_the_pushed_text_a_pulled_one_does_not() {
+        let script: Arc<crate::push::test_server::Script> = Arc::new(|_, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.n-del") {
+                (200, r#"[{"id":"n-del","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        state
+            .lock()
+            .await
+            .record_pushed_edit("n-del", "pushed", "fp", 4);
+
+        let pulled = EventEnvelope {
+            event: DomainEvent::NodeDeleted {
+                id: "n-del".to_string(),
+                node_type: "text".to_string(),
+            },
+            metadata: nodespace_core::EventMetadata {
+                source_client_id: Some(crate::echo::SYNC_SERVICE_CLIENT_ID.to_string()),
+                playbook_context: None,
+            },
+        };
+        consumer.handle_event(pulled).await.unwrap();
+        assert!(
+            state.lock().await.has_pushed_edit("n-del"),
+            "a delete applied from the cloud is not the person's"
+        );
+
+        consumer
+            .handle_node_delete("n-del".to_string(), None)
+            .await
+            .unwrap();
+        assert!(!state.lock().await.has_pushed_edit("n-del"));
+    }
+
     /// A PostgREST whose probe shows the row at our OCC base and whose PATCH
     /// answers `first` the first time and `then` after that.
     fn patch_script(
@@ -9155,5 +9319,61 @@ mod tests {
             vec![back],
             "the delete owed for the note deleted again survives"
         );
+    }
+
+    /// A base stored by the previous build (the hash alone): a push of a note that did
+    /// not change records nothing, a push of an edit records its text.
+    #[tokio::test]
+    async fn record_pushed_over_an_old_format_base() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let row = |text: &str| {
+            json!({ "id": "n1", "node_type": "text", "content": text,
+                    "properties": {}, "lifecycle_status": "active" })
+        };
+        {
+            let mut st = state.lock().await;
+            st.mark_synced("n1", 1);
+            let new = crate::merge::fingerprint_of_row(&row("same")).unwrap();
+            st.record_synced_content("n1", new.split_once('.').unwrap().0.to_string(), 1);
+        }
+        let opt = Some(state.clone());
+        record_pushed(&opt, "n1", 2, 2, &row("same")).await;
+        assert!(
+            !state.lock().await.has_pushed_edit("n1"),
+            "unchanged content"
+        );
+        record_pushed(&opt, "n1", 3, 3, &row("edited")).await;
+        assert!(state.lock().await.has_pushed_edit("n1"), "a real edit");
+    }
+
+    /// The delete's unseen-edit check over an old-format base: a plain delete saves
+    /// nothing (the content is the base's), an edit elsewhere is still saved.
+    #[tokio::test]
+    async fn delete_over_an_old_format_base_judges_by_the_content() {
+        for (patch, saved) in [
+            (tombstoned_row(4, "as synced"), false),
+            (tombstoned_row(4, "edited elsewhere"), true),
+        ] {
+            let (base, _seen) =
+                crate::push::test_server::spawn(scripted(patch, "[]", (201, ""))).await;
+            let (h, _local, _dir) = handling(true);
+            let sdir = tempfile::tempdir().unwrap();
+            let state = state_with_base(sdir.path(), Some("as synced")).await;
+            {
+                // Rewrite the base the way the previous build stored it.
+                let mut st = state.lock().await;
+                let new =
+                    crate::merge::content_fingerprint("text", "as synced", &json!({}), "active");
+                st.record_synced_content("n1", new.split_once('.').unwrap().0.to_string(), 3);
+            }
+            let c = consumer_with(&base, None, Some(h.clone()), Some(state));
+            c.handle_node_delete("n1".into(), None).await.unwrap();
+            assert_eq!(!journaled(&h).is_empty(), saved, "{:?}", journaled(&h));
+        }
     }
 }

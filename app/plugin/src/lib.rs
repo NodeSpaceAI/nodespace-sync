@@ -74,6 +74,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::subscribe_conflicts,
             uninstall::uninstall_sync,
             saved_copies::list_saved_copies,
+            saved_copies::delete_saved_copy,
+            saved_copies::clear_saved_copies,
             collections::list_members,
             collections::set_member,
             collections::remove_member,

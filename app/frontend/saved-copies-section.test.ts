@@ -19,7 +19,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 const LIST = 'plugin:nodespace-sync|list_saved_copies';
+const DELETE = 'plugin:nodespace-sync|delete_saved_copy';
+const CLEAR = 'plugin:nodespace-sync|clear_saved_copies';
 const record = (over: Partial<SavedCopy> = {}): SavedCopy => ({
+  entry_id: 'e1',
   kind: 'superseded_edit',
   when: new Date(2026, 9, 12, 14, 5).toISOString(),
   node_id: 'n1',
@@ -141,5 +144,161 @@ describe('the Saved copies section', () => {
     handlers.get('sync:conflict')?.({ payload: {} });
     await waitFor(() => expect(lists().length).toBe(before + 1));
     expect(screen.getAllByTestId('saved-copy')).toHaveLength(1);
+  });
+
+  it('says what happened to an edit another device deleted unseen', async () => {
+    mockInvoke.mockResolvedValue(reply([record({ cause: 'pushed_edit_lost', title: 'my edit', text: 'my edit' })]));
+    render(SavedCopiesSection);
+    expect((await screen.findByTestId('saved-copy-kind')).textContent).toBe('Your edit was kept after another device deleted this note');
+  });
+
+  it('Delete asks first, then removes that entry only and reads the list again', async () => {
+    let held = [record({ entry_id: 'e1', text: 'one', title: 'one' }), record({ entry_id: 'e2', node_id: 'n2', text: 'two', title: 'two' })];
+    mockInvoke.mockImplementation(async (cmd: string, args?: { entryId?: string }) => {
+      if (cmd === DELETE) {
+        held = held.filter((c) => c.entry_id !== args?.entryId);
+        return 1;
+      }
+      return reply(held);
+    });
+    render(SavedCopiesSection);
+    const buttons = await screen.findAllByTestId('saved-copy-delete');
+    await fireEvent.click(buttons[1]);
+    // Nothing is deleted by the first press.
+    expect(mockInvoke.mock.calls.some((c) => c[0] === DELETE)).toBe(false);
+    expect(screen.getByText('Delete this saved copy and its text? This cannot be undone.')).toBeTruthy();
+    await fireEvent.click(screen.getByTestId('saved-copy-delete-yes'));
+    await waitFor(() => expect(screen.getAllByTestId('saved-copy')).toHaveLength(1));
+    expect(mockInvoke).toHaveBeenCalledWith(DELETE, { entryId: 'e2' });
+    expect(screen.getByTestId('saved-copy-text').textContent).toBe('one');
+  });
+
+  it('keeping at the question deletes nothing', async () => {
+    mockInvoke.mockResolvedValue(reply([record()]));
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copy-delete'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+    expect(mockInvoke.mock.calls.some((c) => c[0] === DELETE)).toBe(false);
+    expect(screen.getByTestId('saved-copy-delete')).toBeTruthy();
+  });
+
+  it('Delete all asks first with the count, then clears and hides the section', async () => {
+    let held = [record({ entry_id: 'e1' }), record({ entry_id: 'e2', node_id: 'n2' })];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === CLEAR) {
+        held = [];
+        return 2;
+      }
+      return reply(held);
+    });
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copies-clear'));
+    expect(mockInvoke.mock.calls.some((c) => c[0] === CLEAR)).toBe(false);
+    expect(screen.getByText('Delete all 2 saved copies and their text? This cannot be undone.')).toBeTruthy();
+    await fireEvent.click(screen.getByTestId('saved-copies-clear-yes'));
+    await waitFor(() => expect(screen.queryByTestId('saved-copies')).toBeNull());
+    expect(mockInvoke).toHaveBeenCalledWith(CLEAR);
+  });
+
+  it('says so and keeps the entry when the daemon refuses the delete', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === DELETE) throw 'could not delete the saved copy: x';
+      return reply([record()]);
+    });
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copy-delete'));
+    await fireEvent.click(screen.getByTestId('saved-copy-delete-yes'));
+    expect((await screen.findByTestId('saved-copy-delete-failed')).textContent).toContain('Could not delete');
+    expect(screen.getAllByTestId('saved-copy')).toHaveLength(1);
+  });
+
+  it('offers no Delete for an entry the daemon sent without an id', async () => {
+    mockInvoke.mockResolvedValue(reply([record({ entry_id: '' })]));
+    render(SavedCopiesSection);
+    await screen.findByTestId('saved-copy');
+    expect(screen.queryByTestId('saved-copy-delete')).toBeNull();
+  });
+
+  it('the list says copies stay until deleted', async () => {
+    mockInvoke.mockResolvedValue(reply([record()]));
+    render(SavedCopiesSection);
+    expect((await screen.findByTestId('saved-copies')).textContent).toContain('Saved copies stay here until you delete them.');
+  });
+
+  it('puts the refusal next to the row that asked, in the words for an unfinished delete', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === DELETE) throw 'This copy is still needed for an unfinished delete; try again later.';
+      return reply([record({ entry_id: 'e1' }), record({ entry_id: 'e2', node_id: 'n2' })]);
+    });
+    render(SavedCopiesSection);
+    const buttons = await screen.findAllByTestId('saved-copy-delete');
+    await fireEvent.click(buttons[1]);
+    await fireEvent.click(screen.getByTestId('saved-copy-delete-yes'));
+    const failed = await screen.findByTestId('saved-copy-delete-failed');
+    expect(failed.textContent).toBe('This copy is still needed for an unfinished delete; try again later.');
+    const rows = screen.getAllByTestId('saved-copy');
+    expect(rows[1].contains(failed)).toBe(true);
+    expect(rows[0].contains(failed)).toBe(false);
+  });
+
+  it('puts a refused Delete all next to Delete all', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === CLEAR) throw 'boom';
+      return reply([record()]);
+    });
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copies-clear'));
+    await fireEvent.click(screen.getByTestId('saved-copies-clear-yes'));
+    expect((await screen.findByTestId('saved-copies-clear-failed')).textContent).toBe('Could not delete. Try again.');
+  });
+
+  it('turns the buttons off while the delete runs, so it cannot be sent twice', async () => {
+    let finish: (v: number) => void = () => {};
+    mockInvoke.mockImplementation((cmd: string) => (cmd === DELETE ? new Promise((r) => (finish = r)) : Promise.resolve(reply([record()]))));
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copy-delete'));
+    const yes = screen.getByTestId('saved-copy-delete-yes') as HTMLButtonElement;
+    await fireEvent.click(yes);
+    await waitFor(() => expect(yes.disabled).toBe(true));
+    await fireEvent.click(yes);
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === DELETE)).toHaveLength(1);
+    finish(1);
+    await waitFor(() => expect(mockInvoke.mock.calls.filter((c) => c[0] === DELETE)).toHaveLength(1));
+  });
+
+  it('Escape cancels the question and puts focus back on the Delete button', async () => {
+    mockInvoke.mockResolvedValue(reply([record()]));
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copy-delete'));
+    await fireEvent.keyDown(screen.getByTestId('saved-copy-delete-yes'), { key: 'Escape' });
+    const again = await screen.findByTestId('saved-copy-delete');
+    await waitFor(() => expect(document.activeElement).toBe(again));
+    expect(mockInvoke.mock.calls.some((c) => c[0] === DELETE)).toBe(false);
+  });
+
+  it('Keep puts focus back on the Delete button; a finished delete puts it on the heading', async () => {
+    let held = [record()];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === DELETE) {
+        held = [record({ entry_id: 'e2', node_id: 'n2' })];
+        return 1;
+      }
+      return reply(held);
+    });
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copy-delete'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('saved-copy-delete')));
+    await fireEvent.click(screen.getByTestId('saved-copy-delete'));
+    await fireEvent.click(screen.getByTestId('saved-copy-delete-yes'));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Saved copies' })));
+  });
+
+  it('names the entry in every Delete button', async () => {
+    mockInvoke.mockResolvedValue(reply([record({ title: 'Plan for Monday' }), record({ entry_id: 'e2', node_id: 'n2', title: 'Shopping' })]));
+    render(SavedCopiesSection);
+    await screen.findAllByTestId('saved-copy-delete');
+    expect(screen.getByRole('button', { name: 'Delete saved copy: Plan for Monday' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete saved copy: Shopping' })).toBeTruthy();
   });
 });
