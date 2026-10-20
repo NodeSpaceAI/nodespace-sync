@@ -111,7 +111,9 @@ pub async fn push_node(
     // one of them there (people arrive only through the sign-in bind and add_person).
     // When the cloud already holds this id (the bind created the owner's person with
     // the local id), it is present and the caller reconciles it, silently.
-    if node.node_type == "person" && matches!(writer.probe_node(jwt, &node.id).await, Ok(Some(_))) {
+    if crate::node_kinds::is_person(&node.node_type)
+        && matches!(writer.probe_node(jwt, &node.id).await, Ok(Some(_)))
+    {
         debug!(node_id = %node.id, "migration: person already present in the workspace — cloud row untouched");
         return Ok(NodePushOutcome::AlreadyPresent);
     }

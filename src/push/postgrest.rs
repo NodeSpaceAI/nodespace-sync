@@ -998,7 +998,10 @@ impl PostgrestWriter {
         // stamps the creator and protects the row; the sign-in bind and add_person are
         // the only ways to a registered person. An unreadable parent is still an error,
         // so the caller retries rather than sending a half-known node.
-        let is_person = node.get("node_type").and_then(Value::as_str) == Some("person");
+        let is_person = node
+            .get("node_type")
+            .and_then(Value::as_str)
+            .is_some_and(crate::node_kinds::is_person);
         match parent {
             LocalParent::Unknown => anyhow::bail!(
                 "cannot tell whether node {id} is a root (local parent lookup failed); not guessing"
