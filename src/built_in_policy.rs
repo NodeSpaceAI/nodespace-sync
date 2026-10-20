@@ -204,6 +204,14 @@ impl BuiltInGate {
         self.known.lock().map(|k| k.contains(id)).unwrap_or(true)
     }
 
+    /// Does node `id` exist in the local store right now? `None` when this gate has no
+    /// store to ask or the store could not answer. A caller that acts on `Some(true)`
+    /// or `Some(false)` therefore never acts on a guess.
+    pub async fn exists_locally(&self, id: &str) -> Option<bool> {
+        let local = self.local.as_ref()?;
+        local.node(bare(id)).await.ok().map(|n| n.is_some())
+    }
+
     /// Must the live push keep node `id` off the wire? True for a built-in root, for
     /// anything filed beneath one, and for anything the local store cannot classify.
     pub async fn withholds_node(&self, id: &str) -> bool {
