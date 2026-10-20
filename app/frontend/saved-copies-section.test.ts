@@ -19,7 +19,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 }));
 
 const LIST = 'plugin:nodespace-sync|list_saved_copies';
+const DELETE = 'plugin:nodespace-sync|delete_saved_copy';
+const CLEAR = 'plugin:nodespace-sync|clear_saved_copies';
 const record = (over: Partial<SavedCopy> = {}): SavedCopy => ({
+  entry_id: 'e1',
   kind: 'superseded_edit',
   when: new Date(2026, 9, 12, 14, 5).toISOString(),
   node_id: 'n1',
@@ -141,5 +144,84 @@ describe('the Saved copies section', () => {
     handlers.get('sync:conflict')?.({ payload: {} });
     await waitFor(() => expect(lists().length).toBe(before + 1));
     expect(screen.getAllByTestId('saved-copy')).toHaveLength(1);
+  });
+
+  it('says what happened to an edit another device deleted unseen', async () => {
+    mockInvoke.mockResolvedValue(reply([record({ cause: 'pushed_edit_lost', title: 'my edit', text: 'my edit' })]));
+    render(SavedCopiesSection);
+    expect((await screen.findByTestId('saved-copy-kind')).textContent).toBe('Another device deleted this note after you edited it');
+  });
+
+  it('Delete asks first, then removes that entry only and reads the list again', async () => {
+    let held = [record({ entry_id: 'e1', text: 'one', title: 'one' }), record({ entry_id: 'e2', node_id: 'n2', text: 'two', title: 'two' })];
+    mockInvoke.mockImplementation(async (cmd: string, args?: { entryId?: string }) => {
+      if (cmd === DELETE) {
+        held = held.filter((c) => c.entry_id !== args?.entryId);
+        return 1;
+      }
+      return reply(held);
+    });
+    render(SavedCopiesSection);
+    const buttons = await screen.findAllByTestId('saved-copy-delete');
+    await fireEvent.click(buttons[1]);
+    // Nothing is deleted by the first press.
+    expect(mockInvoke.mock.calls.some((c) => c[0] === DELETE)).toBe(false);
+    expect(screen.getByText('Delete this saved copy? It cannot be brought back.')).toBeTruthy();
+    await fireEvent.click(screen.getByTestId('saved-copy-delete-yes'));
+    await waitFor(() => expect(screen.getAllByTestId('saved-copy')).toHaveLength(1));
+    expect(mockInvoke).toHaveBeenCalledWith(DELETE, { entryId: 'e2' });
+    expect(screen.getByTestId('saved-copy-text').textContent).toBe('one');
+  });
+
+  it('keeping at the question deletes nothing', async () => {
+    mockInvoke.mockResolvedValue(reply([record()]));
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copy-delete'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Keep' }));
+    expect(mockInvoke.mock.calls.some((c) => c[0] === DELETE)).toBe(false);
+    expect(screen.getByTestId('saved-copy-delete')).toBeTruthy();
+  });
+
+  it('Delete all asks first with the count, then clears and hides the section', async () => {
+    let held = [record({ entry_id: 'e1' }), record({ entry_id: 'e2', node_id: 'n2' })];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === CLEAR) {
+        held = [];
+        return 2;
+      }
+      return reply(held);
+    });
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copies-clear'));
+    expect(mockInvoke.mock.calls.some((c) => c[0] === CLEAR)).toBe(false);
+    expect(screen.getByText('Delete all 2 saved copies? They cannot be brought back.')).toBeTruthy();
+    await fireEvent.click(screen.getByTestId('saved-copies-clear-yes'));
+    await waitFor(() => expect(screen.queryByTestId('saved-copies')).toBeNull());
+    expect(mockInvoke).toHaveBeenCalledWith(CLEAR);
+  });
+
+  it('says so and keeps the entry when the daemon refuses the delete', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === DELETE) throw 'could not delete the saved copy: x';
+      return reply([record()]);
+    });
+    render(SavedCopiesSection);
+    await fireEvent.click(await screen.findByTestId('saved-copy-delete'));
+    await fireEvent.click(screen.getByTestId('saved-copy-delete-yes'));
+    expect((await screen.findByTestId('saved-copies-delete-failed')).textContent).toContain('Could not delete');
+    expect(screen.getAllByTestId('saved-copy')).toHaveLength(1);
+  });
+
+  it('offers no Delete for an entry the daemon sent without an id', async () => {
+    mockInvoke.mockResolvedValue(reply([record({ entry_id: '' })]));
+    render(SavedCopiesSection);
+    await screen.findByTestId('saved-copy');
+    expect(screen.queryByTestId('saved-copy-delete')).toBeNull();
+  });
+
+  it('the list says copies stay until deleted', async () => {
+    mockInvoke.mockResolvedValue(reply([record()]));
+    render(SavedCopiesSection);
+    expect((await screen.findByTestId('saved-copies')).textContent).toContain('Saved copies stay here until you delete them.');
   });
 });

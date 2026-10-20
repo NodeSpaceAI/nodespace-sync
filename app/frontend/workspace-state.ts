@@ -126,7 +126,7 @@ export function noticeOf(status: SyncStatus | null): Notice | null {
 /** What the plugin's `sync:conflict` event carries (app/plugin commands.rs `Conflict`). */
 export type ConflictEvent = {
   node_id: string;
-  /** `OCC`, `DELETE_WINS`, `RLS`, `UNSYNCED_AT_REMOVAL`, or `UNSPECIFIED`. */
+  /** `OCC`, `DELETE_WINS`, `RLS`, `UNSYNCED_AT_REMOVAL`, `PUSHED_EDIT_LOST`, or `UNSPECIFIED`. */
   cause: string;
   detected_at: string;
 };
@@ -167,6 +167,8 @@ export function onConflictEvent(state: ConflictToaster, event: ConflictEvent, no
   const next = { ...base, visible: !base.dismissed, lastAt: now, keys: [...base.keys, key] };
   switch (event.cause) {
     case 'DELETE_WINS':
+    // Another device's delete took a note this device had edited: the same line.
+    case 'PUSHED_EDIT_LOST':
       return { ...next, deleted: addUnique(next.deleted, event.node_id) };
     case 'RLS':
       return { ...next, refused: addUnique(next.refused, event.node_id) };

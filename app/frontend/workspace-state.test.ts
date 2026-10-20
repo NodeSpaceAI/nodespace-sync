@@ -223,6 +223,10 @@ describe('the conflict toast', () => {
     expect(toastLines(onConflictEvent(initialToaster, event('n1', 'DELETE_WINS'), 1000))).toEqual([DELETED_TEXT]);
   });
 
+  it('an edit another device deleted unseen is announced like a delete that won', () => {
+    expect(toastLines(onConflictEvent(initialToaster, event('n1', 'PUSHED_EDIT_LOST'), 1000))).toEqual([DELETED_TEXT]);
+  });
+
   it('notes saved at removal say how many and where they are, apart from every other conflict', () => {
     const one = onConflictEvent(initialToaster, event('n1', 'UNSYNCED_AT_REMOVAL'), 1000);
     expect(toastLines(one)).toEqual([UNSYNCED_TEXT]);

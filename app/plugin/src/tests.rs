@@ -985,6 +985,10 @@ fn a_conflict_carries_the_node_the_cause_name_and_the_time() {
         crate::Conflict::from(conflict("n", Cause::UnsyncedAtRemoval)).cause,
         "UNSYNCED_AT_REMOVAL"
     );
+    assert_eq!(
+        crate::Conflict::from(conflict("n", Cause::PushedEditLost)).cause,
+        "PUSHED_EDIT_LOST"
+    );
     let unknown = ConflictNotification {
         cause: 99,
         ..Default::default()

@@ -64,7 +64,8 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
-/// Why an edit lost (ADR-068 §6). Serialised as `occ`, `delete_wins`, `rls`, `unsynced_at_removal`.
+/// Why an edit lost (ADR-068 §6). Serialised as `occ`, `delete_wins`, `rls`,
+/// `unsynced_at_removal`, `pushed_edit_lost`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictCause {
@@ -80,6 +81,11 @@ pub enum ConflictCause {
     /// when they were removed from the workspace (ADR-096 §7). Only ever the cause of a
     /// notice; the record itself is an [`UnsyncedNoteAtRemoval`].
     UnsyncedAtRemoval,
+    /// This device pushed an edit to a note, and another device's delete removed the
+    /// note without having seen it (#793). The record holds the text this device
+    /// pushed. Unlike [`ConflictCause::DeleteWins`], nothing was lost from the local
+    /// row (it was held exactly as synced): the cloud is where the edit went missing.
+    PushedEditLost,
 }
 
 impl ConflictCause {
@@ -90,6 +96,7 @@ impl ConflictCause {
             ConflictCause::DeleteWins => "delete_wins",
             ConflictCause::Rls => "rls",
             ConflictCause::UnsyncedAtRemoval => "unsynced_at_removal",
+            ConflictCause::PushedEditLost => "pushed_edit_lost",
         }
     }
 }
@@ -803,6 +810,75 @@ impl ConflictJournal {
             .collect()
     }
 
+    /// Remove the record(s) whose [`SavedCopy::entry_id`] is `entry_id` from both
+    /// generations; returns how many were removed. The person's own deletion of a Saved
+    /// copy: the only way, besides rotation, a record leaves the journal. Lines that do
+    /// not parse (a torn tail, a kind this build does not know) are kept.
+    ///
+    /// Each file is rewritten whole (flushed, then renamed over the old one), so a crash
+    /// leaves either the old file or the new. Holds the journal's write lock, so an append
+    /// cannot land in the middle of the rewrite.
+    pub fn delete_entry(&self, entry_id: &str) -> std::io::Result<usize> {
+        let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
+        let mut removed = 0;
+        for file in [self.rotated_path(), self.path.clone()] {
+            let text = match std::fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let mut kept = String::with_capacity(text.len());
+            let mut here = 0;
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let matches = serde_json::from_str::<JournalLine>(line)
+                    .is_ok_and(|r| entry_id_of(&r) == entry_id);
+                if matches {
+                    here += 1;
+                } else {
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
+            }
+            if here == 0 {
+                continue;
+            }
+            let tmp = file.with_extension("rewrite.tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(kept.as_bytes())?;
+            flush_to_disk(&f)?;
+            std::fs::rename(&tmp, &file)?;
+            sync_dir(file.parent())?;
+            removed += here;
+        }
+        self.forget_remembered_locked();
+        Ok(removed)
+    }
+
+    /// Remove every record, both generations; returns how many lines were removed.
+    pub fn clear_all(&self) -> std::io::Result<usize> {
+        let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
+        let mut removed = 0;
+        for file in [self.rotated_path(), self.path.clone()] {
+            match std::fs::read_to_string(&file) {
+                Ok(t) => removed += t.lines().filter(|l| !l.trim().is_empty()).count(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+            std::fs::remove_file(&file)?;
+        }
+        sync_dir(self.path.parent())?;
+        self.forget_remembered_locked();
+        Ok(removed)
+    }
+
+    /// What the duplicate suppression and the unsynced-note book remember describes
+    /// records that may be gone: a record deleted by the person can be written again.
+    fn forget_remembered_locked(&self) {
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        b.last.clear();
+        b.unsynced_seen = None;
+    }
+
     /// The path of the current generation.
     pub fn path(&self) -> &Path {
         &self.path
@@ -872,6 +948,9 @@ pub const KIND_UNSYNCED_NOTE_AT_REMOVAL: &str = "unsynced_note_at_removal";
 /// take it back, none of the version bookkeeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedCopy {
+    /// Names this record for [`ConflictJournal::delete_entry`]: a digest of the record as
+    /// stored, so it is the same on every read until the record is removed.
+    pub entry_id: String,
     /// [`KIND_SUPERSEDED_EDIT`] or [`KIND_UNSYNCED_NOTE_AT_REMOVAL`].
     pub kind: &'static str,
     /// When the copy was saved (the detection time of a superseded edit).
@@ -883,7 +962,7 @@ pub struct SavedCopy {
     pub text: String,
     /// The text was cut at [`SAVED_COPY_MAX_TEXT_BYTES`].
     pub text_truncated: bool,
-    /// `occ`, `delete_wins`, `rls` or `unsynced_at_removal`.
+    /// `occ`, `delete_wins`, `rls`, `unsynced_at_removal` or `pushed_edit_lost`.
     pub cause: &'static str,
     /// `never_synced` or `edited_since_last_sync` for an unsynced note; empty otherwise.
     pub reason: &'static str,
@@ -925,11 +1004,24 @@ fn cut_text(text: &str) -> (String, bool) {
     (text[..end].to_string(), true)
 }
 
+/// The id of `record` in a saved-copies list (see [`SavedCopy::entry_id`]).
+fn entry_id_of(record: &JournalRecord) -> String {
+    use sha2::{Digest, Sha256};
+    let line = serde_json::to_string(record).unwrap_or_default();
+    Sha256::digest(line.as_bytes())
+        .iter()
+        .take(12)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn saved_copy(record: JournalRecord) -> SavedCopy {
+    let entry_id = entry_id_of(&record);
     match record {
         JournalRecord::SupersededEdit(e) => {
             let (text, text_truncated) = cut_text(e.losing_content.as_deref().unwrap_or(""));
             SavedCopy {
+                entry_id,
                 kind: KIND_SUPERSEDED_EDIT,
                 when: e.detected_at,
                 node_id: e.node_id,
@@ -944,6 +1036,7 @@ fn saved_copy(record: JournalRecord) -> SavedCopy {
         JournalRecord::UnsyncedNoteAtRemoval(n) => {
             let (text, text_truncated) = cut_text(&n.content);
             SavedCopy {
+                entry_id,
                 kind: KIND_UNSYNCED_NOTE_AT_REMOVAL,
                 when: n.saved_at,
                 node_id: n.node_id,
@@ -1858,5 +1951,113 @@ mod tests {
         j.record(&edit("a", ConflictCause::Occ)).unwrap();
         assert!(list_saved_copies(dir.path(), "bob", 0).copies.is_empty());
         assert_eq!(list_saved_copies(dir.path(), "alice", 0).copies.len(), 1);
+    }
+
+    // ── the person deleting Saved copies (#793) ──────────────────────────────
+
+    /// A copy of a pushed edit lists with its own cause and a stable id.
+    #[test]
+    fn a_pushed_edit_copy_lists_with_its_cause_and_a_stable_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let j = ConflictJournal::for_user(root, "alice", notice_channel());
+        j.record(&edit("n1", ConflictCause::PushedEditLost))
+            .unwrap();
+        j.record(&edit("n2", ConflictCause::PushedEditLost))
+            .unwrap();
+        let first = list_saved_copies(root, "alice", 0);
+        let again = list_saved_copies(root, "alice", 0);
+        assert_eq!(first.copies[0].cause, "pushed_edit_lost");
+        assert!(first.copies.iter().all(|c| !c.entry_id.is_empty()));
+        assert_ne!(first.copies[0].entry_id, first.copies[1].entry_id);
+        assert_eq!(
+            first.copies.iter().map(|c| &c.entry_id).collect::<Vec<_>>(),
+            again.copies.iter().map(|c| &c.entry_id).collect::<Vec<_>>()
+        );
+    }
+
+    /// Deleting one copy removes that record from either generation and leaves every
+    /// other record, in order; deleting it again removes nothing; the same loss can be
+    /// recorded again afterwards (the duplicate book forgot it).
+    #[test]
+    fn delete_entry_removes_only_that_record_from_both_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A cap of 1 byte rotates on every append: a is in `.1`, b and c in the current file.
+        let j = ConflictJournal::at(
+            ConflictJournal::path_for(root, "alice"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        );
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        std::fs::rename(j.path(), j.rotated_path()).unwrap();
+        j.record(&edit("b", ConflictCause::DeleteWins)).unwrap();
+        j.record(&edit("c", ConflictCause::PushedEditLost)).unwrap();
+
+        let listed = list_saved_copies(root, "alice", 0).copies;
+        let id_of = |node: &str| {
+            listed
+                .iter()
+                .find(|c| c.node_id == node)
+                .unwrap()
+                .entry_id
+                .clone()
+        };
+        assert_eq!(
+            j.delete_entry(&id_of("a")).unwrap(),
+            1,
+            "from the older generation"
+        );
+        assert_eq!(
+            j.delete_entry(&id_of("c")).unwrap(),
+            1,
+            "from the current one"
+        );
+        assert_eq!(j.delete_entry(&id_of("c")).unwrap(), 0, "already gone");
+        assert_eq!(j.delete_entry("no-such-entry").unwrap(), 0);
+        let left: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
+        assert_eq!(left, vec!["b"]);
+
+        // The same record can be written again after the person deleted it.
+        j.record(&edit("c", ConflictCause::PushedEditLost)).unwrap();
+        let left: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
+        assert_eq!(left, vec!["b", "c"]);
+    }
+
+    /// Clearing removes every record of both generations, the unsynced notes too.
+    #[test]
+    fn clear_all_removes_every_record_in_both_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let j = ConflictJournal::for_user(root, "alice", notice_channel());
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        std::fs::rename(j.path(), j.rotated_path()).unwrap();
+        j.record(&edit("b", ConflictCause::PushedEditLost)).unwrap();
+        j.record_unsynced_note(&UnsyncedNoteAtRemoval {
+            node_id: "u".into(),
+            node_type: "text".into(),
+            content: "kept".into(),
+            properties: Value::Null,
+            parent_id: None,
+            mentions: vec![],
+            created_at: Utc::now(),
+            modified_at: Utc::now(),
+            local_version: 1,
+            last_synced_version: None,
+            reason: UnsyncedReason::NeverSynced,
+            removed_at: Utc::now(),
+            workspace: None,
+            saved_at: Utc::now(),
+        })
+        .unwrap();
+        assert_eq!(list_saved_copies(root, "alice", 0).total, 3);
+        assert_eq!(j.clear_all().unwrap(), 3);
+        assert_eq!(list_saved_copies(root, "alice", 0).total, 0);
+        assert!(j.read_records().is_empty());
+        // Clearing an empty journal is not an error.
+        assert_eq!(j.clear_all().unwrap(), 0);
+        // And the journal still works afterwards, the same unsynced note included.
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        assert_eq!(j.read_all().len(), 1);
     }
 }

@@ -40,17 +40,19 @@ use crate::pb::sync_status_event::State as PbState;
 use crate::pb::{
     ActivateDatabaseRequest, ActivateDatabaseResponse, AddPersonRequest, AddPersonResponse,
     BindTenantRequest, BindTenantResponse, CancelSignInRequest, CancelSignInResponse, ChatSyncInfo,
-    CollectionAdminState, ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification,
-    GetChatSyncRequest, GetCollectionAdminStateRequest, GetIdentityRequest, GetIdentityResponse,
-    InitiateOAuthRequest, InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest,
-    ListMembersRequest, ListMembersResponse, ListPeopleRequest, ListPeopleResponse,
-    ListSavedCopiesRequest, ListSavedCopiesResponse, ListTenantMembersRequest,
-    ListTenantMembersResponse, ListWorkspacesRequest, ListWorkspacesResponse, Member,
-    MembershipAck, MigrationProgressEvent, MigrationRequest, OpenCollectionToEveryoneRequest,
-    PersonEntry, RemoveFromWorkspaceRequest, RemoveMemberRequest, RemovePersonRequest,
-    RemovePersonResponse, SavedCopy, SetChatSyncRequest, SetMemberRequest, SetPersonRoleRequest,
-    SignOutRequest, SignOutResponse, SyncStatusEvent, TenantMember, TriggerSyncRequest,
-    TriggerSyncResponse, WatchConflictsRequest, WatchSyncStatusRequest, WorkspaceInfo,
+    ClearSavedCopiesRequest, ClearSavedCopiesResponse, CollectionAdminState,
+    ConfirmFirstSyncRequest, ConfirmFirstSyncResponse, ConflictNotification,
+    DeleteSavedCopyRequest, DeleteSavedCopyResponse, GetChatSyncRequest,
+    GetCollectionAdminStateRequest, GetIdentityRequest, GetIdentityResponse, InitiateOAuthRequest,
+    InitiateOAuthResponse, LeaveCollectionRequest, LeaveWorkspaceRequest, ListMembersRequest,
+    ListMembersResponse, ListPeopleRequest, ListPeopleResponse, ListSavedCopiesRequest,
+    ListSavedCopiesResponse, ListTenantMembersRequest, ListTenantMembersResponse,
+    ListWorkspacesRequest, ListWorkspacesResponse, Member, MembershipAck, MigrationProgressEvent,
+    MigrationRequest, OpenCollectionToEveryoneRequest, PersonEntry, RemoveFromWorkspaceRequest,
+    RemoveMemberRequest, RemovePersonRequest, RemovePersonResponse, SavedCopy, SetChatSyncRequest,
+    SetMemberRequest, SetPersonRoleRequest, SignOutRequest, SignOutResponse, SyncStatusEvent,
+    TenantMember, TriggerSyncRequest, TriggerSyncResponse, WatchConflictsRequest,
+    WatchSyncStatusRequest, WorkspaceInfo,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use nodespace_sync::pull::membership::{
@@ -124,6 +126,7 @@ pub fn conflict_notice_to_pb(
         ConflictCause::DeleteWins => PbCause::DeleteWins,
         ConflictCause::Rls => PbCause::Rls,
         ConflictCause::UnsyncedAtRemoval => PbCause::UnsyncedAtRemoval,
+        ConflictCause::PushedEditLost => PbCause::PushedEditLost,
     };
     ConflictNotification {
         node_id: n.node_id.clone(),
@@ -162,6 +165,7 @@ fn saved_copy_to_pb(c: nodespace_sync::conflict_journal::SavedCopy) -> SavedCopy
         cause: c.cause.to_string(),
         reason: c.reason.to_string(),
         workspace: c.workspace,
+        entry_id: c.entry_id,
     }
 }
 
@@ -557,6 +561,49 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
         Ok(Response::new(ListSavedCopiesResponse {
             copies: copies.into_iter().map(saved_copy_to_pb).collect(),
             total: u32::try_from(all.total.saturating_sub(hidden)).unwrap_or(u32::MAX),
+        }))
+    }
+
+    /// Remove one Saved copy from the local journal. Works signed out, like the list. The
+    /// person's own deletion: the daemon never removes a copy by itself.
+    async fn delete_saved_copy(
+        &self,
+        req: Request<DeleteSavedCopyRequest>,
+    ) -> Result<Response<DeleteSavedCopyResponse>, Status> {
+        let entry_id = req.into_inner().entry_id;
+        if entry_id.is_empty() {
+            return Err(Status::invalid_argument("entry_id is required"));
+        }
+        let journal = super::apply::journal_for_user(
+            &self.state_root,
+            &self.config.user_id,
+            &self.conflict_tx,
+        );
+        let removed = tokio::task::spawn_blocking(move || journal.delete_entry(&entry_id))
+            .await
+            .map_err(|e| Status::internal(format!("could not delete the saved copy: {e}")))?
+            .map_err(|e| Status::internal(format!("could not delete the saved copy: {e}")))?;
+        Ok(Response::new(DeleteSavedCopyResponse {
+            removed: u32::try_from(removed).unwrap_or(u32::MAX),
+        }))
+    }
+
+    /// Remove every Saved copy from the local journal. Works signed out.
+    async fn clear_saved_copies(
+        &self,
+        _req: Request<ClearSavedCopiesRequest>,
+    ) -> Result<Response<ClearSavedCopiesResponse>, Status> {
+        let journal = super::apply::journal_for_user(
+            &self.state_root,
+            &self.config.user_id,
+            &self.conflict_tx,
+        );
+        let removed = tokio::task::spawn_blocking(move || journal.clear_all())
+            .await
+            .map_err(|e| Status::internal(format!("could not clear the saved copies: {e}")))?
+            .map_err(|e| Status::internal(format!("could not clear the saved copies: {e}")))?;
+        Ok(Response::new(ClearSavedCopiesResponse {
+            removed: u32::try_from(removed).unwrap_or(u32::MAX),
         }))
     }
 
@@ -2385,6 +2432,8 @@ mod tests {
             "GetChatSync",
             "SetChatSync",
             "ListSavedCopies",
+            "DeleteSavedCopy",
+            "ClearSavedCopies",
         ];
         expected.sort();
         assert_eq!(rpcs, expected, "daemon RPC surface changed");
@@ -8932,5 +8981,87 @@ mod tests {
             wire(ConflictCause::UnsyncedAtRemoval),
             Cause::UnsyncedAtRemoval as i32
         );
+        assert_eq!(
+            wire(ConflictCause::PushedEditLost),
+            Cause::PushedEditLost as i32
+        );
+    }
+
+    /// The person deletes one Saved copy and then clears the rest: signed out, through the
+    /// same RPCs the app calls. Only the named entry goes first; another user's journal in
+    /// the same root is untouched; a missing entry is not an error.
+    #[tokio::test]
+    async fn saved_copies_can_be_deleted_one_by_one_and_cleared_with_no_session() {
+        use nodespace_sync::conflict_journal::{
+            notice_channel, ConflictCause, ConflictJournal, SupersededEdit,
+        };
+
+        let (svc, dir) = make_test_svc().await;
+        let journal = ConflictJournal::for_user(dir.path(), "alice", notice_channel());
+        for (id, secs) in [("n1", 100), ("n2", 200), ("n3", 300)] {
+            let mut e = SupersededEdit::new(id, ConflictCause::PushedEditLost).losing(
+                Some(format!("text of {id}")),
+                None,
+                None,
+            );
+            e.detected_at = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+            journal.record(&e).unwrap();
+        }
+        let bob = ConflictJournal::for_user(dir.path(), "bob", notice_channel());
+        bob.record(&SupersededEdit::new("other", ConflictCause::Rls))
+            .unwrap();
+
+        let listed = svc
+            .list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.copies.len(), 3);
+        assert_eq!(listed.copies[0].cause, "pushed_edit_lost");
+        let middle = listed.copies[1].clone();
+        assert_eq!(middle.node_id, "n2");
+        assert!(!middle.entry_id.is_empty());
+
+        let deleted = svc
+            .delete_saved_copy(Request::new(DeleteSavedCopyRequest {
+                entry_id: middle.entry_id.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(deleted.removed, 1);
+        let again = svc
+            .delete_saved_copy(Request::new(DeleteSavedCopyRequest {
+                entry_id: middle.entry_id,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.removed, 0);
+        let nodes: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
+        assert_eq!(nodes, vec!["n1", "n3"]);
+
+        let refused = svc
+            .delete_saved_copy(Request::new(DeleteSavedCopyRequest {
+                entry_id: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+
+        let cleared = svc
+            .clear_saved_copies(Request::new(ClearSavedCopiesRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(cleared.removed, 2);
+        assert!(journal.read_all().is_empty());
+        assert_eq!(bob.read_all().len(), 1, "another user's copies stay");
+        let empty = svc
+            .list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 0 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(empty.copies.is_empty());
     }
 }

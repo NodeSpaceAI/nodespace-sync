@@ -9,7 +9,10 @@
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 
-use crate::pb::{ListSavedCopiesRequest, SavedCopy as PbSavedCopy};
+use crate::pb::{
+    ClearSavedCopiesRequest, DeleteSavedCopyRequest, ListSavedCopiesRequest,
+    SavedCopy as PbSavedCopy,
+};
 use crate::people::call;
 
 /// The most records the Settings list asks for.
@@ -18,6 +21,8 @@ const LIMIT: u32 = 100;
 /// One saved copy as the Settings section shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SavedCopy {
+    /// Names the copy for `delete_saved_copy`.
+    pub entry_id: String,
     /// `superseded_edit` or `unsynced_note_at_removal`.
     pub kind: String,
     /// RFC 3339 time the copy was saved.
@@ -28,7 +33,7 @@ pub struct SavedCopy {
     pub text: String,
     /// The text was cut for this reply; the journal file holds all of it.
     pub text_truncated: bool,
-    /// `occ`, `delete_wins`, `rls` or `unsynced_at_removal`.
+    /// `occ`, `delete_wins`, `rls`, `unsynced_at_removal` or `pushed_edit_lost`.
     pub cause: String,
     /// `never_synced` or `edited_since_last_sync` for an unsynced note; otherwise empty.
     pub reason: String,
@@ -44,6 +49,7 @@ pub struct SavedCopies {
 
 fn of(c: PbSavedCopy) -> SavedCopy {
     SavedCopy {
+        entry_id: c.entry_id,
         kind: c.kind,
         when: c.when,
         node_id: c.node_id,
@@ -69,4 +75,32 @@ pub async fn list_saved_copies<R: Runtime>(app: AppHandle<R>) -> Result<SavedCop
         copies: response.copies.into_iter().map(of).collect(),
         total: response.total,
     })
+}
+
+/// Remove one saved copy from the local conflict journal. Works signed out. Returns how
+/// many records the daemon removed (0: it was already gone).
+#[tauri::command]
+pub async fn delete_saved_copy<R: Runtime>(
+    app: AppHandle<R>,
+    entry_id: String,
+) -> Result<u32, String> {
+    let response = call(&app, "DeleteSavedCopy", |mut c| async move {
+        c.delete_saved_copy(DeleteSavedCopyRequest { entry_id })
+            .await
+    })
+    .await?
+    .into_inner();
+    Ok(response.removed)
+}
+
+/// Remove every saved copy from the local conflict journal. Works signed out. Returns how
+/// many records the daemon removed.
+#[tauri::command]
+pub async fn clear_saved_copies<R: Runtime>(app: AppHandle<R>) -> Result<u32, String> {
+    let response = call(&app, "ClearSavedCopies", |mut c| async move {
+        c.clear_saved_copies(ClearSavedCopiesRequest {}).await
+    })
+    .await?
+    .into_inner();
+    Ok(response.removed)
 }

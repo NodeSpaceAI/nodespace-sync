@@ -12,12 +12,21 @@
   import {
     SAVED_COPIES_COPIED,
     SAVED_COPIES_COPY,
+    SAVED_COPIES_CLEAR_ALL,
+    SAVED_COPIES_CLEAR_CONFIRM,
+    SAVED_COPIES_CONFIRM_NO,
+    SAVED_COPIES_CONFIRM_YES,
     SAVED_COPIES_COPY_FAILED,
     SAVED_COPIES_CUT_NOTE,
+    SAVED_COPIES_DELETE,
+    SAVED_COPIES_DELETE_CONFIRM,
+    SAVED_COPIES_DELETE_FAILED,
     SAVED_COPIES_INTRO,
+    SAVED_COPIES_KEPT_NOTE,
     SAVED_COPIES_NO_TEXT,
     SAVED_COPIES_TITLE,
     canCopy,
+    canDelete,
     copyText,
     entryKey,
     entryTitle,
@@ -31,11 +40,16 @@
     type SavedCopy,
     type SavedCopiesState
   } from './saved-copies';
-  import { listSavedCopies, onConflict, onStatus } from './sync-api';
+  import { clearSavedCopies, deleteSavedCopy, listSavedCopies, onConflict, onStatus } from './sync-api';
 
   let view = $state<SavedCopiesState>(initialSavedCopiesState);
   // The entry whose copy button was last pressed, and how it went.
   let copied = $state<{ key: string; ok: boolean } | null>(null);
+
+  // What the person is being asked to confirm: one entry's key, `'all'`, or nothing. Deleting
+  // is final (the journal holds the only copy of the text), so it takes a second press.
+  let confirming = $state<string | null>(null);
+  let deleteFailed = $state(false);
 
   // A read replaced by a newer one is dropped, so a slow answer never overwrites a fresh one.
   let generation = 0;
@@ -89,6 +103,17 @@
     copied = { key, ok };
   }
 
+  async function remove(run: () => Promise<unknown>) {
+    deleteFailed = false;
+    try {
+      await run();
+    } catch {
+      deleteFailed = true;
+    }
+    confirming = null;
+    await read();
+  }
+
   const copies = $derived(view.kind === 'ready' ? view.copies : []);
   const more = $derived(view.kind === 'ready' ? moreNote(view.copies.length, view.total) : '');
 </script>
@@ -99,7 +124,7 @@
       <h3 class="text-foreground m-0 text-[0.9375rem] font-semibold">{SAVED_COPIES_TITLE}</h3>
     </CardHeader>
     <CardContent class="p-5 pt-0">
-      <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed">{SAVED_COPIES_INTRO}</p>
+      <p class="text-muted-foreground m-0 mb-3 text-sm leading-relaxed">{SAVED_COPIES_INTRO} {SAVED_COPIES_KEPT_NOTE}</p>
       <ul class="m-0 flex list-none flex-col gap-3 p-0">
         {#each copies as entry, index (entryKey(entry, index))}
           {@const key = entryKey(entry, index)}
@@ -129,12 +154,35 @@
             {:else}
               <p class="text-muted-foreground m-0 text-xs">{SAVED_COPIES_NO_TEXT}</p>
             {/if}
+            {#if canDelete(entry)}
+              <div class="mt-2 flex items-center gap-2">
+                {#if confirming === key}
+                  <span class="text-foreground text-xs" role="alert">{SAVED_COPIES_DELETE_CONFIRM}</span>
+                  <Button variant="destructive" size="sm" data-testid="saved-copy-delete-yes" onclick={() => remove(() => deleteSavedCopy(entry.entry_id))}>{SAVED_COPIES_CONFIRM_YES}</Button>
+                  <Button variant="outline" size="sm" onclick={() => (confirming = null)}>{SAVED_COPIES_CONFIRM_NO}</Button>
+                {:else}
+                  <Button variant="outline" size="sm" data-testid="saved-copy-delete" onclick={() => (confirming = key)}>{SAVED_COPIES_DELETE}</Button>
+                {/if}
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>
       {#if more}
         <p class="text-muted-foreground m-0 mt-3 text-xs" data-testid="saved-copies-more">{more}</p>
       {/if}
+      <div class="mt-3 flex items-center gap-2">
+        {#if confirming === 'all'}
+          <span class="text-foreground text-xs" role="alert">{SAVED_COPIES_CLEAR_CONFIRM(view.total)}</span>
+          <Button variant="destructive" size="sm" data-testid="saved-copies-clear-yes" onclick={() => remove(() => clearSavedCopies())}>{SAVED_COPIES_CONFIRM_YES}</Button>
+          <Button variant="outline" size="sm" onclick={() => (confirming = null)}>{SAVED_COPIES_CONFIRM_NO}</Button>
+        {:else}
+          <Button variant="outline" size="sm" data-testid="saved-copies-clear" onclick={() => (confirming = 'all')}>{SAVED_COPIES_CLEAR_ALL}</Button>
+        {/if}
+        {#if deleteFailed}
+          <span class="text-destructive text-xs" role="alert" data-testid="saved-copies-delete-failed">{SAVED_COPIES_DELETE_FAILED}</span>
+        {/if}
+      </div>
     </CardContent>
   </Card>
 {/if}

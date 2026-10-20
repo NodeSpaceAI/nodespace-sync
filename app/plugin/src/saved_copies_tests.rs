@@ -18,7 +18,10 @@ use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status};
 use tower::service_fn;
 
-use crate::pb::{ListSavedCopiesRequest, ListSavedCopiesResponse, SavedCopy};
+use crate::pb::{
+    ClearSavedCopiesRequest, ClearSavedCopiesResponse, DeleteSavedCopyRequest,
+    DeleteSavedCopyResponse, ListSavedCopiesRequest, ListSavedCopiesResponse, SavedCopy,
+};
 use crate::saved_copies;
 
 /// The limits the fake received, in order; what it answers with; the refusal it answers
@@ -28,6 +31,9 @@ struct Fake {
     limits: Mutex<Vec<u32>>,
     answer: Mutex<ListSavedCopiesResponse>,
     refuse: Mutex<Option<Status>>,
+    /// The entry ids the fake was asked to delete, and how many times it was asked to clear.
+    deleted: Mutex<Vec<String>>,
+    cleared: Mutex<u32>,
 }
 
 #[derive(Clone)]
@@ -54,6 +60,43 @@ impl tonic::server::UnaryService<ListSavedCopiesRequest> for Svc {
     }
 }
 
+struct DeleteSvc(Arc<Fake>);
+
+impl tonic::server::UnaryService<DeleteSavedCopyRequest> for DeleteSvc {
+    type Response = DeleteSavedCopyResponse;
+    type Future = BoxFuture<Response<DeleteSavedCopyResponse>, Status>;
+    fn call(&mut self, request: Request<DeleteSavedCopyRequest>) -> Self::Future {
+        let fake = self.0.clone();
+        Box::pin(async move {
+            if let Some(status) = fake.refuse.lock().unwrap().clone() {
+                return Err(status);
+            }
+            fake.deleted
+                .lock()
+                .unwrap()
+                .push(request.into_inner().entry_id);
+            Ok(Response::new(DeleteSavedCopyResponse { removed: 1 }))
+        })
+    }
+}
+
+struct ClearSvc(Arc<Fake>);
+
+impl tonic::server::UnaryService<ClearSavedCopiesRequest> for ClearSvc {
+    type Response = ClearSavedCopiesResponse;
+    type Future = BoxFuture<Response<ClearSavedCopiesResponse>, Status>;
+    fn call(&mut self, _request: Request<ClearSavedCopiesRequest>) -> Self::Future {
+        let fake = self.0.clone();
+        Box::pin(async move {
+            if let Some(status) = fake.refuse.lock().unwrap().clone() {
+                return Err(status);
+            }
+            *fake.cleared.lock().unwrap() += 1;
+            Ok(Response::new(ClearSavedCopiesResponse { removed: 7 }))
+        })
+    }
+}
+
 impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
     type Response = http::Response<tonic::body::BoxBody>;
     type Error = Infallible;
@@ -70,6 +113,20 @@ impl tower::Service<http::Request<tonic::body::BoxBody>> for FakeService {
                 Ok(
                     tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
                         .unary(Svc(fake), request)
+                        .await,
+                )
+            }),
+            "/nodespace.sync.v1.CloudSyncService/DeleteSavedCopy" => Box::pin(async move {
+                Ok(
+                    tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                        .unary(DeleteSvc(fake), request)
+                        .await,
+                )
+            }),
+            "/nodespace.sync.v1.CloudSyncService/ClearSavedCopies" => Box::pin(async move {
+                Ok(
+                    tonic::server::Grpc::new(tonic::codec::ProstCodec::default())
+                        .unary(ClearSvc(fake), request)
                         .await,
                 )
             }),
@@ -109,6 +166,7 @@ fn connected() -> (Arc<Fake>, tauri::AppHandle<MockRuntime>) {
 
 fn copy(kind: &str, node: &str) -> SavedCopy {
     SavedCopy {
+        entry_id: format!("entry-{node}"),
         kind: kind.into(),
         when: "2026-10-12T10:00:00+00:00".into(),
         node_id: node.into(),
@@ -149,6 +207,7 @@ async fn the_copies_come_back_in_the_daemons_order_with_every_field_and_the_tota
     assert_eq!(
         got.copies[0],
         saved_copies::SavedCopy {
+            entry_id: "entry-cut".into(),
             kind: "unsynced_note_at_removal".into(),
             when: "2026-10-12T10:00:00+00:00".into(),
             node_id: "cut".into(),
@@ -195,4 +254,38 @@ async fn it_fails_cleanly_before_the_daemon_is_connected() {
     assert!(saved_copies::list_saved_copies(app.handle().clone())
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn deleting_a_copy_names_its_entry_and_reports_how_many_went() {
+    let (fake, app) = connected();
+    let removed = saved_copies::delete_saved_copy(app, "entry-b".into())
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(fake.deleted.lock().unwrap().clone(), vec!["entry-b"]);
+}
+
+#[tokio::test]
+async fn clearing_asks_the_daemon_once_and_reports_how_many_went() {
+    let (fake, app) = connected();
+    assert_eq!(saved_copies::clear_saved_copies(app).await.unwrap(), 7);
+    assert_eq!(*fake.cleared.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_delete_or_clear_reaches_the_frontend_as_the_daemons_message() {
+    let (fake, app) = connected();
+    *fake.refuse.lock().unwrap() = Some(Status::internal("could not delete the saved copy: x"));
+    assert_eq!(
+        saved_copies::delete_saved_copy(app.clone(), "e".into())
+            .await
+            .unwrap_err(),
+        "could not delete the saved copy: x"
+    );
+    assert_eq!(
+        saved_copies::clear_saved_copies(app).await.unwrap_err(),
+        "could not delete the saved copy: x"
+    );
+    assert!(fake.deleted.lock().unwrap().is_empty());
 }

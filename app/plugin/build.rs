@@ -22,6 +22,8 @@ const COMMANDS: &[&str] = &[
     "subscribe_conflicts",
     "uninstall_sync",
     "list_saved_copies",
+    "delete_saved_copy",
+    "clear_saved_copies",
     "list_members",
     "set_member",
     "remove_member",
