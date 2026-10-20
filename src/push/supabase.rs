@@ -571,18 +571,23 @@ async fn drain_pending_deletes_collecting(
         return (0, Vec::new(), Vec::new());
     }
     let mut cleared: Vec<String> = Vec::new();
+    // Entries skipped because the note exists locally again; settled again at the clear.
+    let mut skipped_present: Vec<String> = Vec::new();
     let mut not_applied: Vec<String> = Vec::new();
     let mut tombstoned: Vec<(String, Value)> = Vec::new();
     for node_id in &pending {
         // A note that exists again under this id (re-created or restored since the delete
         // was parked) is not the note the delete was for: sending it would remove the new
         // note from the cloud. The entry leaves the outbox unsent.
+        // This assumes every pull path consults the outbox (`local_delete_owed`) before it
+        // creates a note: a pull that created the note regardless would be mistaken for a
+        // re-creation here and its owed delete dropped.
         if writer.exists_locally(node_id).await == Some(true) {
             debug!(
                 node_id,
                 "pending delete retry: the note exists again locally — the owed delete is dropped unsent"
             );
-            cleared.push(node_id.clone());
+            skipped_present.push(node_id.clone());
             continue;
         }
         match writer.delete_node_returning(jwt, node_id).await {
@@ -637,10 +642,27 @@ async fn drain_pending_deletes_collecting(
             }
         }
     }
-    if cleared.is_empty() {
+    if cleared.is_empty() && skipped_present.is_empty() {
         return (0, Vec::new(), tombstoned);
     }
     let mut st = state.lock().await;
+    // The skip decision is old by now (it preceded the network calls above). Decided again
+    // under the lock that a new park takes: if the person deleted the re-created note in
+    // the meantime and that delete failed, its park was a no-op against this very entry,
+    // so the entry is the only record of that owed delete and stays.
+    for node_id in skipped_present {
+        if writer.exists_locally(&node_id).await == Some(true) {
+            cleared.push(node_id);
+        } else {
+            debug!(
+                node_id,
+                "pending delete retry: the note is gone again — the owed delete is kept"
+            );
+        }
+    }
+    if cleared.is_empty() {
+        return (0, Vec::new(), tombstoned);
+    }
     for node_id in &cleared {
         st.clear_pending_delete(node_id);
     }
@@ -9062,5 +9084,62 @@ mod tests {
             "the note exists: nothing is owed"
         );
         assert!(local.calls().is_empty());
+    }
+
+    /// The drain skips an entry because the note exists, then the person deletes the note
+    /// again while the drain is busy with another entry's request, and that delete fails
+    /// (its park is a no-op against the entry that is still there). The clear must not drop
+    /// the entry: it is now the only record of that owed delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_parked_while_the_drain_runs_is_not_cleared_by_its_earlier_skip() {
+        use crate::built_in_policy::test_support::put;
+        use crate::chat_policy::test_support::local_store;
+        let (_ldir, ns) = local_store().await;
+        let back = put(&ns, "text", "re-created note", None, json!({})).await;
+        let (go_tx, mut go_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ns2, id2) = (ns.clone(), back.clone());
+        tokio::spawn(async move {
+            go_rx.recv().await;
+            let version = ns2.get_node(&id2).await.unwrap().unwrap().version;
+            ns2.delete_node(&id2, version).await.unwrap();
+        });
+        let script: Arc<crate::push::test_server::Script> = Arc::new(move |_nth, path| {
+            if path.starts_with("/rest/v1/nodes?id=eq.gone-1") {
+                // The person deletes the note again during this request.
+                let _ = go_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                (200, r#"[{"id":"gone-1","version":4}]"#.to_string())
+            } else {
+                (500, format!("unexpected request: {path}"))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (base, _seen, state, _path) = delete_harness(script, dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        consumer.writer = consumer
+            .writer
+            .clone()
+            .with_built_in_gate(BuiltInGate::new(ns));
+        {
+            let mut st = state.lock().await;
+            st.mark_pending_delete(&back);
+            st.mark_pending_delete("gone-1");
+        }
+
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1,
+            "only the delete that was sent leaves the outbox"
+        );
+
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec![back],
+            "the delete owed for the note deleted again survives"
+        );
     }
 }
