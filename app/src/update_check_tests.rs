@@ -200,10 +200,8 @@ async fn a_newer_version_is_an_update_that_links_to_the_download_page() {
     let status = check(&endpoint).await;
     assert!(status.update_available);
     assert_eq!(status.latest.as_deref(), Some("99.0.0"));
-    assert_eq!(
-        status.download_url.as_deref(),
-        Some("https://sync.nodespace.ai/")
-    );
+    assert_eq!(status.download_url.as_deref(), update_source().download_url);
+    assert!(status.download_url.as_deref().unwrap().starts_with("http"));
 }
 
 #[tokio::test]
@@ -337,19 +335,99 @@ async fn building_the_app_makes_no_request_and_one_check_makes_exactly_one() {
     );
 }
 
+// ---- the re-check loop ----------------------------------------------------------------------
+
+use crate::update_feed::{poll, BASE_INTERVAL};
+use std::sync::Mutex;
+
+/// Runs the loop for `rounds` rounds against `endpoint` with no real waiting, returning what it
+/// emitted and the waits it asked for.
+async fn poll_rounds(endpoint: &Endpoint, rounds: usize) -> (Vec<UpdateStatus>, Vec<Duration>) {
+    let app = app_with(source_at(endpoint.url));
+    let handle = app.handle().clone();
+    let emitted = Mutex::new(Vec::new());
+    let waits = Mutex::new(Vec::new());
+    poll(
+        || check_for_update_for_app(&handle),
+        |status| emitted.lock().unwrap().push(status.clone()),
+        |delay| {
+            let mut waits = waits.lock().unwrap();
+            waits.push(delay);
+            let go = waits.len() <= rounds;
+            async move { go }
+        },
+        || 0.5,
+    )
+    .await;
+    (emitted.into_inner().unwrap(), waits.into_inner().unwrap())
+}
+
+#[tokio::test]
+async fn the_loop_emits_each_round_that_finds_a_newer_version() {
+    let endpoint = serve("200 OK", r#"{"version":"99.0.0"}"#);
+    let (emitted, waits) = poll_rounds(&endpoint, 2).await;
+    assert_eq!(emitted.len(), 2);
+    assert!(emitted
+        .iter()
+        .all(|s| s.latest.as_deref() == Some("99.0.0")));
+    assert_eq!(
+        endpoint.requests.load(Ordering::SeqCst),
+        2,
+        "one request per round"
+    );
+    // It waits before the first check (core's startup check is the first), and for hours.
+    assert_eq!(waits, vec![BASE_INTERVAL; 3]);
+}
+
+#[tokio::test]
+async fn the_loop_emits_nothing_for_a_failure_an_equal_or_an_older_version() {
+    for (status, body) in [
+        ("500 Internal Server Error", r#"{"version":"99.0.0"}"#),
+        (
+            "503 Service Unavailable",
+            r#"{"error":"sync_version_unconfigured"}"#,
+        ),
+        ("200 OK", "not json"),
+        ("200 OK", r#"{"version":"latest"}"#),
+        ("200 OK", r#"{"version":"0.0.1"}"#),
+    ] {
+        let endpoint = serve(status, body);
+        let (emitted, _) = poll_rounds(&endpoint, 2).await;
+        assert!(emitted.is_empty(), "{status} {body} emitted");
+        assert_eq!(
+            endpoint.requests.load(Ordering::SeqCst),
+            2,
+            "it retries after {status}"
+        );
+    }
+    let same: &'static str =
+        Box::leak(format!(r#"{{"version":"{SYNC_VERSION}"}}"#).into_boxed_str());
+    let (emitted, _) = poll_rounds(&serve("200 OK", same), 1).await;
+    assert!(emitted.is_empty(), "the running version is not an update");
+}
+
+#[tokio::test]
+async fn the_loop_makes_no_request_when_told_to_stop_at_once() {
+    let endpoint = serve("200 OK", r#"{"version":"99.0.0"}"#);
+    let (emitted, waits) = poll_rounds(&endpoint, 0).await;
+    assert!(emitted.is_empty());
+    assert_eq!(waits.len(), 1);
+    assert_eq!(endpoint.requests.load(Ordering::SeqCst), 0);
+}
+
 // ---- the source Sync ships ------------------------------------------------------------------
 
 #[test]
-fn the_shipped_source_is_the_sync_host_endpoint_and_the_download_page_with_no_other() {
+fn the_shipped_source_is_the_build_host_endpoint_and_the_download_page_with_no_other() {
     let source = update_source();
-    assert_eq!(
-        source.latest,
-        LatestVersionSource::VersionEndpoint {
-            url: "https://sync.nodespace.ai/sync/latest-version"
-        }
-    );
+    let LatestVersionSource::VersionEndpoint { url } = source.latest else {
+        panic!("the Sync source is a version endpoint");
+    };
+    let origin = url
+        .strip_suffix("/sync/latest-version")
+        .expect("the endpoint is the Worker's /sync/latest-version");
     // The download page, not the .pkg: nothing is downloaded or installed by the app.
-    assert_eq!(source.download_url, Some("https://sync.nodespace.ai/"));
+    assert_eq!(source.download_url, Some(format!("{origin}/").as_str()));
     assert_ne!(
         source,
         UpdateSource::community(),

@@ -4,8 +4,11 @@
 #[cfg(target_os = "macos")]
 mod daemon_copies;
 mod service_config;
+mod update_feed;
 
-use nodespace_app_lib::{AppExtensions, DaemonProfile, LatestVersionSource, UpdateSource};
+#[cfg(test)]
+use nodespace_app_lib::LatestVersionSource;
+use nodespace_app_lib::{AppExtensions, DaemonProfile, UpdateSource};
 
 /// The Sync daemon's binary name: the ONE daemon name, the same as core's, so the Sync daemon
 /// is installed over core's in place (ADR-084 section 4). It must equal the `[[bin]]` name of
@@ -38,15 +41,11 @@ fn daemon_profile() -> DaemonProfile {
     }
 }
 
-/// Where the update check looks and what the banner's Download button opens: the one Sync
-/// host (ADR-096). There is no auto-update; the banner links to the download page.
+/// Where the update check looks and what the banner's Download button opens: the Sync host this
+/// build signs in against (ADR-096), so a dev-host build asks the dev Worker. There is no
+/// auto-update; the banner links to the download page.
 fn update_source() -> UpdateSource {
-    UpdateSource {
-        latest: LatestVersionSource::VersionEndpoint {
-            url: "https://sync.nodespace.ai/sync/latest-version",
-        },
-        download_url: Some("https://sync.nodespace.ai/"),
-    }
+    update_feed::source_for_host(option_env!("NODESPACED_SYNC_HOST"))
 }
 
 /// What the Sync app adds to core's app (ADR-082 section 4.2).
@@ -54,6 +53,7 @@ fn extensions() -> AppExtensions {
     AppExtensions::none()
         .daemon_profile(daemon_profile())
         .update_source(update_source())
+        .plugin(update_feed::poller_plugin())
         .plugin(tauri_plugin_nodespace_sync::init())
         // The plugin's commands talk to the daemon on core's shared channel, which only
         // exists once core has tried to start the daemon, and must follow a channel rebuild.
@@ -133,14 +133,13 @@ mod profile_tests {
     }
 
     #[test]
-    fn the_update_source_is_the_one_sync_host() {
+    fn the_update_source_is_the_host_the_build_signs_in_against() {
+        let (latest, download) = update_feed::urls_for_host(option_env!("NODESPACED_SYNC_HOST"));
         let source = update_source();
         match source.latest {
-            LatestVersionSource::VersionEndpoint { url } => {
-                assert_eq!(url, "https://sync.nodespace.ai/sync/latest-version")
-            }
+            LatestVersionSource::VersionEndpoint { url } => assert_eq!(url, latest),
             _ => panic!("the Sync app reads its latest version from the Sync host"),
         }
-        assert_eq!(source.download_url, Some("https://sync.nodespace.ai/"));
+        assert_eq!(source.download_url, Some(download.as_str()));
     }
 }
