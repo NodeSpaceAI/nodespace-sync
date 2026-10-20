@@ -925,30 +925,6 @@ fn report_session_save_failure(
     }
 }
 
-/// Mint a fresh per-install **RESTRICTED** landing collection and return its id. The
-/// `collection` node carries `restrictedToMembers: true`; once it syncs, the cloud
-/// `auto_admin_on_restrict` trigger makes the signed-in user its sole admin
-/// (ADR-037), so every node pushed `member_of` it is private to that owner. Created
-/// locally first so the push sweep replicates the collection row itself.
-pub(crate) async fn mint_restricted_landing_collection(
-    node_service: &Arc<NodeService>,
-) -> anyhow::Result<String> {
-    let id = uuid::Uuid::new_v4().to_string();
-    node_service
-        .create_node_with_parent(nodespace_core::services::CreateNodeParams {
-            id: Some(id.clone()),
-            node_type: "collection".to_string(),
-            content: "My Workspace".to_string(),
-            parent_id: None,
-            position: nodespace_core::services::InsertPositionOwned::End,
-            properties: serde_json::json!({ "collection": { "restrictedToMembers": true } }),
-            lifecycle_status: None,
-        })
-        .await
-        .context("mint restricted landing collection")?;
-    Ok(id)
-}
-
 /// Refuse `schema` when it is already bound to a registered database other than
 /// `id` (ADR-053 §4, see [`write_tenant_binding`]).
 pub(crate) async fn ensure_schema_free(

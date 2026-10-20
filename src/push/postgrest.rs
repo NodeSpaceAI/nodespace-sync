@@ -105,6 +105,9 @@ pub struct PostgrestConfig {
     pub anon_key: String,
     /// Tenant schema, e.g. `tenant_demo`.
     pub schema: String,
+    /// What the workspace accepts on the wire Shared by every writer of
+    /// a session; closed (the pre-subtype names only) until a probe opens it.
+    pub typed_wire: crate::typed_wire::TypedWire,
 }
 
 // Manual Debug: never print key material, so the pattern isn't copied onto
@@ -115,6 +118,7 @@ impl std::fmt::Debug for PostgrestConfig {
             .field("base_url", &self.base_url)
             .field("anon_key", &"<redacted>")
             .field("schema", &self.schema)
+            .field("typed_wire_level", &self.typed_wire.level())
             .finish()
     }
 }
@@ -129,7 +133,14 @@ impl PostgrestConfig {
             base_url: base_url.into(),
             anon_key: anon_key.into(),
             schema: schema.into(),
+            typed_wire: Default::default(),
         }
+    }
+
+    /// Use `typed_wire` as this config's capability handle.
+    pub fn with_typed_wire(mut self, typed_wire: crate::typed_wire::TypedWire) -> Self {
+        self.typed_wire = typed_wire;
+        self
     }
 }
 
@@ -614,6 +625,11 @@ impl PostgrestWriter {
         self.known_edges.as_ref()
     }
 
+    /// What the workspace this writer talks to accepts on the wire.
+    pub fn typed_wire(&self) -> &crate::typed_wire::TypedWire {
+        &self.config.typed_wire
+    }
+
     /// Attach the database's chat gate (its setting and local store). Every
     /// production writer is built with one.
     pub fn with_chat_gate(mut self, gate: ChatGate) -> Self {
@@ -714,6 +730,7 @@ impl PostgrestWriter {
     /// write whose own change can't be echo-filtered would loop back through the
     /// pull stream as a foreign change, so we refuse it rather than risk that.
     pub async fn insert_node(&self, jwt: &str, node: &Value, version: i64) -> Result<WriteOutcome> {
+        let node = &*self.config.typed_wire.conform_row(node);
         let id = require_id(node)?;
         self.permit_node_row(node).await?;
         let resp = self
@@ -751,6 +768,7 @@ impl PostgrestWriter {
         expected_version: i64,
         new_version: i64,
     ) -> Result<WriteOutcome> {
+        let patch = &*self.config.typed_wire.conform_row(patch);
         self.permit(
             Subject::Node {
                 id,
@@ -871,6 +889,7 @@ impl PostgrestWriter {
         collection_id: &str,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
+        let node = &*self.config.typed_wire.conform_row(node);
         let id = require_id(node)?;
         // An admitted AI chat (or something under one) is filed into its creator's
         // private collection whatever collection the caller named (ADR-085 §2): no other
@@ -1037,6 +1056,7 @@ impl PostgrestWriter {
         node: &Value,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
+        let node = &*self.config.typed_wire.conform_row(node);
         let id = require_id(node)?;
         let resp = self
             .auth(
@@ -2855,6 +2875,106 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<CloudNeedsUnfiledInsert>().is_none());
+    }
+
+    fn writer_with_level(base: String, level: i64) -> PostgrestWriter {
+        PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(level)),
+            Arc::new(EchoGuard::new()),
+        )
+    }
+
+    /// A bound person typed `sync-person` here is a plain row of type `person` on the
+    /// wire, never sent through the collection RPC (the cloud refuses every person
+    /// there), whatever the workspace reports.
+    #[tokio::test]
+    async fn sync_person_goes_through_plain_insert_as_person_not_rpc() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+
+        for level in [0, 1] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/nodes" => (201, String::new()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, level);
+            let node =
+                json!({ "id": "p1", "node_type": "sync-person", "content": "", "version": 1 });
+            let out = writer
+                .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+                .await
+                .unwrap();
+            assert!(matches!(out, InsertNodeOutcome::Inserted { .. }), "{out:?}");
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(
+                seen[0].head.starts_with("POST /rest/v1/nodes"),
+                "{}",
+                seen[0].head
+            );
+            let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+            assert_eq!(body["node_type"], "person", "level {level}");
+        }
+    }
+
+    /// A `sync-collection` is sent under its own name only to a workspace that
+    /// reports the type family; to any other it is sent as `collection`, on every
+    /// write path of the writer. A plain `collection` is never renamed.
+    #[tokio::test]
+    async fn a_sync_collection_is_never_sent_to_a_workspace_below_level_one() {
+        use crate::push::test_server;
+
+        for (level, expect) in [(0, "collection"), (1, "sync-collection")] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+                "/rest/v1/nodes" => (201, String::new()),
+                p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, level);
+            let row =
+                json!({ "id": "c1", "node_type": "sync-collection", "content": "T", "version": 1 });
+            writer
+                .insert_node_with_member_of("jwt", &row, "", 1)
+                .await
+                .unwrap();
+            writer.insert_node("jwt", &row, 1).await.unwrap();
+            writer
+                .update_node(
+                    "jwt",
+                    "c1",
+                    &json!({ "node_type": "sync-collection", "content": "T2" }),
+                    1,
+                    2,
+                )
+                .await
+                .unwrap();
+            let plain =
+                json!({ "id": "c2", "node_type": "collection", "content": "P", "version": 1 });
+            writer.insert_node("jwt", &plain, 1).await.unwrap();
+
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 4, "{seen:?}");
+            let types: Vec<String> = seen
+                .iter()
+                .map(|r| {
+                    let b: Value = serde_json::from_str(&r.body).unwrap();
+                    b.pointer("/p_node/node_type")
+                        .or_else(|| b.get("node_type"))
+                        .and_then(Value::as_str)
+                        .unwrap()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                types,
+                vec![expect, expect, expect, "collection"],
+                "level {level}"
+            );
+        }
     }
 
     /// The atomic insert RPC does not write `lifecycle_status`, so an archived root

@@ -33,6 +33,7 @@ pub mod push;
 pub mod state;
 pub mod supabase_sync;
 pub mod sync_service;
+pub mod typed_wire;
 
 pub use supabase_sync::{SupabaseSyncConfig, SupabaseSyncService};
 pub use sync_service::SyncStatus;

@@ -240,9 +240,10 @@ pub fn private_collection_id(person_node_id: &str) -> String {
     .to_string()
 }
 
-/// The collection node row for `owner_name`'s private collection: restricted to its
-/// members (what the cloud's access model reads today) and naming its owner (what the
-/// cloud's chat rule reads).
+/// The collection node row for `owner_name`'s private collection: a `sync-collection`
+/// naming its owner. The owner is what makes it private (the cloud restricts a
+/// collection that has one) and what the cloud's chat rule reads. The writer sends
+/// the name the workspace accepts (`collection` until it reports the type family).
 pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
     let name = owner_name.trim();
     let content = if name.is_empty() {
@@ -252,10 +253,9 @@ pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
     };
     json!({
         "id": private_collection_id(person_node_id),
-        "node_type": "collection",
+        "node_type": crate::node_kinds::SYNC_COLLECTION,
         "content": content,
         "properties": {
-            "collection": { "restrictedToMembers": true },
             "sync-collection": { "owner_person_id": person_node_id },
         },
         "version": 1,
@@ -656,11 +656,14 @@ mod tests {
     }
 
     #[test]
-    fn the_private_collection_row_is_restricted_and_names_its_owner() {
+    fn private_collection_row_is_sync_collection_with_creators_person() {
         let row = private_collection_row("person-a", "Michael");
-        assert_eq!(row["node_type"], "collection");
+        assert_eq!(row["node_type"], "sync-collection");
         assert_eq!(row["content"], "Michael's Private Collection");
-        assert_eq!(row["properties"]["collection"]["restrictedToMembers"], true);
+        assert!(
+            row["properties"].get("collection").is_none(),
+            "the legacy restriction flag is not written: {row}"
+        );
         assert_eq!(
             row["properties"]["sync-collection"]["owner_person_id"],
             "person-a"
@@ -823,11 +826,36 @@ mod tests {
             "the collection is not filed into any other collection"
         );
         assert_eq!(body["id"], id);
+        // The workspace has not reported the type family: the row goes under the
+        // name every workspace accepts, with the owner that makes it private.
         assert_eq!(body["node_type"], "collection");
+        assert!(body["properties"].get("collection").is_none(), "{body}");
         assert_eq!(
-            body["properties"]["collection"]["restrictedToMembers"],
-            true
+            body["properties"]["sync-collection"]["owner_person_id"],
+            "person-a"
         );
+    }
+
+    /// Once the workspace reports the type family, the private collection goes in as
+    /// a `sync-collection` carrying its owner, and no legacy restriction flag.
+    #[tokio::test]
+    async fn the_private_collection_is_sent_as_sync_collection_to_a_typed_workspace() {
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base.clone(), "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(1)),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()));
+        let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+        ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "Michael")
+            .await
+            .unwrap();
+        let seen = requests.lock().unwrap();
+        let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["node_type"], "sync-collection");
+        assert!(body["properties"].get("collection").is_none(), "{body}");
         assert_eq!(
             body["properties"]["sync-collection"]["owner_person_id"],
             "person-a"

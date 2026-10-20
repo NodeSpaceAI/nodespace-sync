@@ -24,7 +24,8 @@ pub fn is_settings_node(id: &str) -> bool {
 /// so they are scaffolding, not workspace content: like core's seeded schemas they
 /// stay on the device, with everything filed beneath them, and nothing the cloud
 /// sends may overwrite them. A schema node's id is its type name.
-pub const EXTENSION_SCHEMA_IDS: [&str; 1] = ["sync-database-settings"];
+pub const EXTENSION_SCHEMA_IDS: [&str; 3] =
+    ["sync-database-settings", "sync-person", "sync-collection"];
 
 /// Is `id` the node of a schema the Sync extension registers?
 pub fn is_extension_schema_id(id: &str) -> bool {
@@ -53,7 +54,13 @@ mod tests {
     #[test]
     fn only_the_extensions_own_schemas_are_extension_schemas() {
         assert!(is_extension_schema_id("sync-database-settings"));
+        assert!(is_extension_schema_id("sync-person"));
+        assert!(is_extension_schema_id("sync-collection"));
+        assert!(is_extension_schema_text("Schema for sync-person"));
+        assert!(is_extension_schema_text("Schema for sync-collection"));
         assert!(!is_extension_schema_id("database-settings"));
+        assert!(!is_extension_schema_id("person"));
+        assert!(!is_extension_schema_id("collection"));
         assert!(!is_extension_schema_id("task"));
         assert!(!is_extension_schema_id(""));
         assert!(is_extension_schema_text(

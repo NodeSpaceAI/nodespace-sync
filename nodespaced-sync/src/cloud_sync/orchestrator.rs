@@ -285,6 +285,10 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
     // PushSweepContext::poisoned). Created once for the whole session.
     let poisoned_pushes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
 
+    // What the workspace accepts on the wire, shared by every writer of the session.
+    // Closed until a probe says otherwise, and probed again on every connect.
+    let typed_wire = nodespace_sync::typed_wire::TypedWire::default();
+
     loop {
         if cancel.is_cancelled() {
             info!("orchestrator loop: cancelled");
@@ -409,6 +413,20 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
         )
         .await;
 
+        // --- Step 1.9 — the workspace's type family, then the local retype ---
+        // The Sync subtypes (`sync-collection`, `sync-person`) are only used once the
+        // workspace reports that it accepts them. Until then nothing is retyped and
+        // nothing typed is sent (the writers rename a subtype to its plain name). When it
+        // does, the database is moved to the subtypes before any push of the session.
+        settle_typed_wire(
+            &config,
+            &token.access_token,
+            &typed_wire,
+            &sync_service_local,
+            &handles.sync_state,
+        )
+        .await;
+
         // --- Step 2 — start the live service, then run the heavy startup catch-up
         //     (reconnect replay + relationship reconciliation + membership
         //     reconcile) in the BACKGROUND so first paint isn't gated on it. ---
@@ -464,7 +482,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             config.base_url.clone(),
             config.anon_key.clone(),
             config.schema.clone(),
-        );
+        )
+        .with_typed_wire(typed_wire.clone());
         // The live push consumer reads the origin-filtered push channel so a
         // cold-pull re-apply flood (all tagged `sync-service`) never occupies its
         // buffer and evicts concurrent local writes. The excluded origin is
@@ -474,6 +493,11 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
             node_service.clone(),
             config.collection.clone(),
             Some(handles.sync_state.clone()),
+            Some(crate::sync_types::RetypeBeforePush {
+                local: sync_service_local.clone(),
+                sync_state: handles.sync_state.clone(),
+                typed_wire: typed_wire.clone(),
+            }),
         );
         // The AI-chat gate of this database (ADR-085): off until the person turns chat
         // sync on, and read from the Sync-owned state, never from core. Every request the
@@ -612,6 +636,7 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                 hub: handles.chat_policy.clone(),
                 sweep_kick: handles.enable_sync_tx.clone(),
                 cancel: cancel.clone(),
+                typed_wire: typed_wire.clone(),
             }
             .run(),
         );
@@ -1132,7 +1157,8 @@ async fn run_orchestrator_loop(ctx: OrchestratorContext) {
                     config.base_url.clone(),
                     config.anon_key.clone(),
                     config.schema.clone(),
-                ),
+                )
+                .with_typed_wire(typed_wire.clone()),
                 echo.clone(),
             )
             .with_chat_gate(chat_gate.clone())
@@ -1606,7 +1632,8 @@ enum ReconcileOutcome {
 /// which lands once the parent is pushed) so only the genuinely permanent case
 /// is poisoned. 23505 (duplicate) never reaches here — it's `AlreadyPresent`.
 /// Does the probed cloud row hold exactly the content `node` would write: text,
-/// properties (as pushed, without the machine-bound ones), type and lifecycle? `false`
+/// properties (as pushed, without the machine-bound ones), type and lifecycle? A type
+/// and its Sync subtype are the same type here: the name alone is never a reason to write. `false`
 /// when the probe carried no content columns.
 fn cloud_row_matches(
     cloud: &nodespace_sync::push::postgrest::CloudNodeProbe,
@@ -1617,8 +1644,9 @@ fn cloud_row_matches(
     };
     let row = nodespace_sync::migration::push::node_row(node);
     row["content"].as_str() == Some(body.content.as_str())
-        && row["properties"] == body.properties
-        && node.node_type == body.node_type
+        && *nodespace_sync::node_kinds::without_empty_subtype_buckets(&row["properties"])
+            == *nodespace_sync::node_kinds::without_empty_subtype_buckets(&body.properties)
+        && nodespace_sync::node_kinds::same_kind(&node.node_type, &body.node_type)
         && node.lifecycle_status == body.lifecycle_status
 }
 
@@ -2195,6 +2223,24 @@ impl PushSweepContext {
                     .into_iter()
                     .filter(|n| !listed.contains(&n.id)),
             );
+        }
+        // A collection made here under its plain name and not yet pushed is retyped to
+        // `sync-collection` first, so its first push carries the subtype. One this device
+        // already pushed is left alone: the retype of those is recorded as converged at
+        // the session start, and a collection edited since goes out under its type then.
+        {
+            let retype = crate::sync_types::RetypeBeforePush {
+                local: Arc::new(nodespace_sync::echo::replicated_apply_service(
+                    &self.node_service,
+                )),
+                sync_state: self.sync_state.clone(),
+                typed_wire: self.writer.typed_wire().clone(),
+            };
+            for node in all.iter_mut() {
+                if let Some(retyped) = retype.apply(node).await {
+                    *node = retyped;
+                }
+            }
         }
         // A member's local seeded person is never pushed (the member binds the
         // workspace person node instead), so it is not a candidate either.
@@ -4127,6 +4173,27 @@ async fn run_in_session_token_refresh(
     }
 }
 
+/// Ask the workspace whether it accepts the Sync subtypes and, when it does, move the
+/// database to them ([`crate::sync_types::normalize`]). A workspace that does not report
+/// the capability, or cannot be asked, leaves the database as it is.
+async fn settle_typed_wire(
+    config: &SyncConfig,
+    jwt: &str,
+    typed_wire: &nodespace_sync::typed_wire::TypedWire,
+    local: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) {
+    let probe =
+        nodespace_sync::typed_wire::probe(&config.base_url, &config.anon_key, &config.schema, jwt)
+            .await;
+    typed_wire.record(&probe, &config.schema);
+    if typed_wire.is_typed() {
+        if let Err(e) = crate::sync_types::normalize(local, sync_state).await {
+            warn!(error = %e, "could not move the database to the Sync subtypes; the next session tries again");
+        }
+    }
+}
+
 /// Push-side resolver: `node_id` → cloud-row payload. First push (version 1) has
 /// no expected cloud version ⇒ atomic node+`member_of` into the collection. The
 /// row carries the columns the tenant `nodes` table has, including
@@ -4135,6 +4202,7 @@ fn build_fetch(
     node_service: Arc<NodeService>,
     collection: String,
     sync_state: Option<Arc<Mutex<SyncStateManager>>>,
+    retype: Option<crate::sync_types::RetypeBeforePush>,
 ) -> impl Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<PushNode>>> + Send>>
        + Send
        + Sync
@@ -4143,14 +4211,24 @@ fn build_fetch(
         let ns = node_service.clone();
         let collection = collection.clone();
         let sync_state = sync_state.clone();
+        let retype = retype.clone();
         Box::pin(async move {
-            let Some(node) = ns
+            let Some(mut node) = ns
                 .get_node(&node_id)
                 .await
                 .map_err(|e| anyhow!(e.to_string()))?
             else {
                 return Ok(None);
             };
+            // A collection made here under its plain name is retyped before its first
+            // push, so the cloud never holds the plain name for it. The retype lands the
+            // node one version up, so its first push takes the update-then-insert path a
+            // note edited right after its creation already takes.
+            if let Some(retype) = &retype {
+                if let Some(retyped) = retype.apply(&node).await {
+                    node = retyped;
+                }
+            }
             // TEXT `nodes.id` column: the id (date page `YYYY-MM-DD`, core-schema
             // slug, or UUID) is pushed verbatim — no mapping, no `__sym_id` marker
             // (ADR-037). Both daemons push the same date page under the same
@@ -5541,6 +5619,366 @@ mod tests {
         );
     }
 
+    // ── The Sync subtypes in the push sweep ───────────────────────────────────
+
+    /// A database with the Sync subtypes registered, sync opted in and bound to a
+    /// workspace, with `SqliteStore` kept alive by the caller's `TempDir`.
+    async fn typed_local(dir: &std::path::Path) -> Arc<NodeService> {
+        use nodespace_core::SqliteStore;
+        let mut store = Arc::new(SqliteStore::new(dir.join("db")).await.unwrap());
+        let ns = Arc::new(
+            NodeService::new_with_extensions(
+                &mut store,
+                crate::sync_settings::daemon_extensions().data(),
+            )
+            .await
+            .unwrap(),
+        );
+        crate::sync_settings::set_bound_tenant(&ns, "tenant_test", "")
+            .await
+            .unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        ns
+    }
+
+    /// The probe row of `node` as a workspace that has not retyped it yet holds it: the
+    /// same content under the plain `collection` name.
+    fn plain_collection_probe(node: &nodespace_core::Node, version: u64) -> String {
+        let mut probe: serde_json::Value =
+            serde_json::from_str(&probe_body_of(node, version)).unwrap();
+        probe[0]["node_type"] = serde_json::json!("collection");
+        probe.to_string()
+    }
+
+    fn requests_naming<'a>(seen: &'a [SeenRequest], id: &str) -> Vec<&'a SeenRequest> {
+        seen.iter()
+            .filter(|(_, p, b)| p.contains(id) || b.contains(id))
+            .collect()
+    }
+
+    /// A retype that changes only the name must not send every collection again. A
+    /// collection the cloud already holds is retyped at the session start and the sweep
+    /// that follows never mentions it; and if the process stopped between the retype
+    /// and the record of it, the sweep finds the cloud row equal in content (a plain
+    /// name and its subtype are the same type there) and writes nothing.
+    #[tokio::test]
+    async fn retype_alone_is_not_pushed() {
+        for recorded in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = typed_local(dir.path()).await;
+            let id = ns
+                .create_node(nodespace_core::Node::new(
+                    "collection".into(),
+                    "Team".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            let before = ns.get_node(&id).await.unwrap().unwrap();
+            let cloud_probe = plain_collection_probe(&before, 1);
+            let script: Arc<CloudScript> = Arc::new(move |method, path| match method {
+                "GET" if path.starts_with("/rest/v1/nodes") => (200, cloud_probe.clone()),
+                "GET" => (200, "[]".to_string()),
+                "POST" | "PATCH" | "PUT" | "DELETE" => (
+                    500,
+                    format!("the sweep must write nothing: {method} {path}"),
+                ),
+                _ => (500, format!("unexpected {method} {path}")),
+            });
+            let (base, seen) = spawn_scripted_cloud(script).await;
+            let (ctx, sync_state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            // This device pushed it at its creation version.
+            sync_state
+                .lock()
+                .await
+                .mark_synced(&id, before.version as u64);
+            ctx.writer.typed_wire().set_level(1);
+
+            if recorded {
+                let report = crate::sync_types::normalize(&ns, &sync_state)
+                    .await
+                    .unwrap();
+                assert_eq!(report.collections, 1);
+            } else {
+                // The crash between the write and the record of it.
+                crate::sync_types::ensure_schemas(&ns).await.unwrap();
+                ns.update_node(
+                    &id,
+                    before.version,
+                    nodespace_core::NodeUpdate::new().with_node_type("sync-collection".to_string()),
+                )
+                .await
+                .unwrap();
+            }
+            let after = ns.get_node(&id).await.unwrap().unwrap();
+            assert_eq!(after.node_type, "sync-collection");
+            assert_eq!(after.version, before.version + 1);
+
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+
+            let requests = seen.lock().unwrap().clone();
+            assert!(
+                requests.iter().all(|(m, _, _)| m == "GET"),
+                "recorded={recorded}: a retype alone writes nothing: {requests:?}"
+            );
+            if recorded {
+                assert!(
+                    requests_naming(&requests, &id).is_empty(),
+                    "recorded: the sweep does not even look at it: {requests:?}"
+                );
+            }
+        }
+    }
+
+    /// The session start: a workspace that reports the type family has the database
+    /// moved to the subtypes; one that does not (the function is absent, answers
+    /// level 0, or cannot be asked) leaves it exactly as it is, creates no schema,
+    /// and sends nothing typed.
+    #[tokio::test]
+    async fn the_probe_gates_the_retype_at_the_session_start() {
+        for (label, status, body, retyped) in [
+            ("level one", 200u16, "1", true),
+            ("level zero", 200, "0", false),
+            ("function absent", 404, r#"{"code":"PGRST202"}"#, false),
+            ("unreachable", 503, "", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = typed_local(dir.path()).await;
+            let id = ns
+                .create_node(nodespace_core::Node::new(
+                    "collection".into(),
+                    "Team".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            let script: Arc<CloudScript> = Arc::new(move |_, path| {
+                if path == "/rest/v1/rpc/typed_wire_level" {
+                    (status, body.to_string())
+                } else {
+                    (500, format!("unexpected {path}"))
+                }
+            });
+            let (base, seen) = spawn_scripted_cloud(script).await;
+            let state = Arc::new(Mutex::new(
+                SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+            ));
+            let config = SyncConfig {
+                base_url: base,
+                anon_key: "anon".into(),
+                schema: "tenant_test".into(),
+                collection: String::new(),
+                user_id: "alice".into(),
+                worker_host: "sync.test.invalid".into(),
+                #[cfg(debug_assertions)]
+                access_token: String::new(),
+            };
+            let wire = nodespace_sync::typed_wire::TypedWire::default();
+
+            settle_typed_wire(&config, "jwt", &wire, &ns, &state).await;
+
+            let node = ns.get_node(&id).await.unwrap().unwrap();
+            assert_eq!(wire.is_typed(), retyped, "{label}");
+            assert_eq!(
+                node.node_type,
+                if retyped {
+                    "sync-collection"
+                } else {
+                    "collection"
+                },
+                "{label}"
+            );
+            assert_eq!(
+                ns.get_node("sync-collection").await.unwrap().is_some(),
+                retyped,
+                "{label}: the schema is created only for a typed workspace"
+            );
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1, "{label}: one probe, nothing else");
+            assert_eq!(requests[0].0, "POST");
+            assert!(requests[0].1.ends_with("/rpc/typed_wire_level"));
+        }
+    }
+
+    /// A collection made here under its plain name, never pushed, goes out as
+    /// `sync-collection`: the sweep retypes it first. Under a workspace that does not
+    /// report the type family it goes out as `collection` and stays one locally.
+    #[tokio::test]
+    async fn plain_collection_is_retyped_before_the_sweeps_first_push() {
+        for level in [1, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let ns = typed_local(dir.path()).await;
+            let id = ns
+                .create_node(nodespace_core::Node::new(
+                    "collection".into(),
+                    "Team".into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap();
+            let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+                "POST" if path.starts_with("/rest/v1/rpc/insert_node_with_member_of") => {
+                    (201, String::new())
+                }
+                "POST" if path == "/rest/v1/nodes" => (201, String::new()),
+                "POST" if path.starts_with("/rest/v1/relationships") => (201, String::new()),
+                "GET" => (200, "[]".to_string()),
+                _ => (200, String::new()),
+            });
+            let (base, seen) = spawn_scripted_cloud(script).await;
+            let (ctx, _state) =
+                scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+            ctx.writer.typed_wire().set_level(level);
+
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+
+            let local_type = ns.get_node(&id).await.unwrap().unwrap().node_type;
+            let requests = seen.lock().unwrap().clone();
+            let insert = requests
+                .iter()
+                .find(|(m, p, b)| {
+                    m == "POST" && p.contains("insert_node_with_member_of") && b.contains(&id)
+                })
+                .unwrap_or_else(|| panic!("the collection is pushed: {requests:?}"));
+            let body: serde_json::Value = serde_json::from_str(&insert.2).unwrap();
+            if level == 1 {
+                assert_eq!(local_type, "sync-collection");
+                assert_eq!(body["p_node"]["node_type"], "sync-collection");
+            } else {
+                assert_eq!(local_type, "collection", "no retype below level one");
+                assert_eq!(body["p_node"]["node_type"], "collection");
+                assert!(
+                    ns.get_node("sync-collection").await.unwrap().is_none(),
+                    "no schema either"
+                );
+            }
+        }
+    }
+
+    /// The live-push resolver retypes a plain collection nobody has pushed, and leaves
+    /// one this device already pushed (a record of it settles those at the session start).
+    #[tokio::test]
+    async fn the_push_resolver_retypes_an_unpushed_plain_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = typed_local(dir.path()).await;
+        let sync_state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let make = |name: &'static str| {
+            let ns = ns.clone();
+            async move {
+                ns.create_node(nodespace_core::Node::new(
+                    "collection".into(),
+                    name.into(),
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap()
+            }
+        };
+        let fresh = make("Fresh").await;
+        let pushed = make("Pushed").await;
+        sync_state.lock().await.mark_synced(&pushed, 1);
+        let fetch = build_fetch(
+            ns.clone(),
+            String::new(),
+            Some(sync_state.clone()),
+            Some(crate::sync_types::RetypeBeforePush {
+                local: ns.clone(),
+                sync_state: sync_state.clone(),
+                typed_wire: nodespace_sync::typed_wire::TypedWire::with_level(1),
+            }),
+        );
+
+        let push = fetch(fresh.clone()).await.unwrap().unwrap();
+        assert_eq!(push.row["node_type"], "sync-collection");
+        let push = fetch(pushed.clone()).await.unwrap().unwrap();
+        assert_eq!(push.row["node_type"], "collection");
+    }
+
+    /// An RLS refusal of a `sync-person` (the bound person, or a contact) is an
+    /// answer, never a lost-access drop: the node stays, nothing is journaled, and the
+    /// row goes out as a plain `person` row, not through the collection RPC.
+    #[tokio::test]
+    async fn rls_rejection_never_drops_sync_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = typed_local(dir.path()).await;
+        crate::sync_types::ensure_schemas(&ns).await.unwrap();
+        let person = ns
+            .create_node(nodespace_core::Node::new(
+                "person".into(),
+                String::new(),
+                serde_json::json!({ "first_name": "Ada" }),
+            ))
+            .await
+            .unwrap();
+        let current = ns.get_node(&person).await.unwrap().unwrap();
+        ns.update_node(
+            &person,
+            current.version,
+            nodespace_core::NodeUpdate::new().with_node_type("sync-person".to_string()),
+        )
+        .await
+        .unwrap();
+        let script: Arc<CloudScript> = Arc::new(|method, path| match method {
+            "POST" if path == "/rest/v1/nodes" => (
+                403,
+                r#"{"code":"42501","message":"new row violates row-level security policy"}"#
+                    .to_string(),
+            ),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, _state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let journal = test_journal(dir.path());
+        let local = Arc::new(RecordingLocal {
+            active: true,
+            calls: Default::default(),
+        });
+        ctx.conflicts = Some(
+            ConflictHandling::new(journal.clone(), local.clone())
+                .with_repeat_gap(std::time::Duration::ZERO),
+        );
+        for _ in 0..3 {
+            ctx.push_unsynced_once("jwt", &CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        assert!(local
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(n, _)| *n != person));
+        assert!(journal.read_all().iter().all(|e| e.node_id != person));
+        assert_eq!(
+            ns.get_node(&person).await.unwrap().unwrap().node_type,
+            "sync-person"
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .filter(|(_, p, _)| p.contains("insert_node_with_member_of"))
+                .all(|(_, _, b)| !b.contains(&person)),
+            "never through the collection RPC: {requests:?}"
+        );
+        let plain = requests
+            .iter()
+            .find(|(m, p, b)| m == "POST" && p == "/rest/v1/nodes" && b.contains(&person))
+            .unwrap_or_else(|| panic!("a plain row is sent: {requests:?}"));
+        let body: serde_json::Value = serde_json::from_str(&plain.2).unwrap();
+        assert_eq!(body["node_type"], "person");
+    }
+
     /// The match is on the content, not on the id: a cloud row whose text, properties or
     /// type differs is still reconciled (the rebase write is made).
     #[tokio::test]
@@ -5746,7 +6184,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ns, id) = local_node_with_edits(dir.path(), &[]).await;
 
-        let fetch = build_fetch(ns.clone(), String::new(), None);
+        let fetch = build_fetch(ns.clone(), String::new(), None, None);
         let push = fetch(id.clone()).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id, None);
 
@@ -5754,11 +6192,12 @@ mod tests {
             ns.clone(),
             nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID.to_string(),
             None,
+            None,
         );
         let push = fetch(id.clone()).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id, None, "the retired id is no collection");
 
-        let fetch = build_fetch(ns, "c-own".to_string(), None);
+        let fetch = build_fetch(ns, "c-own".to_string(), None, None);
         let push = fetch(id).await.unwrap().expect("node exists");
         assert_eq!(push.collection_id.as_deref(), Some("c-own"));
     }
@@ -5794,7 +6233,7 @@ mod tests {
             .await
             .note_local_parent_edge(&moved, &new_parent, false, Utc::now());
 
-        let fetch = build_fetch(ns.clone(), String::new(), Some(sync_state));
+        let fetch = build_fetch(ns.clone(), String::new(), Some(sync_state), None);
         let push = fetch(moved.clone()).await.unwrap().expect("node exists");
         let reorder_stamp = ns
             .get_parent_edge_modified_at(&moved)

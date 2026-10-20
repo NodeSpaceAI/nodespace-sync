@@ -197,6 +197,9 @@ pub struct ChatPolicyTask {
     /// Bumped to run the push sweep now.
     pub sweep_kick: watch::Sender<u64>,
     pub cancel: CancellationToken,
+    /// What the workspace accepts on the wire; the private collection goes in under the
+    /// name it accepts.
+    pub typed_wire: nodespace_sync::typed_wire::TypedWire,
 }
 
 /// What one read of the cloud row concluded.
@@ -227,7 +230,8 @@ impl ChatPolicyTask {
                 self.config.base_url.clone(),
                 self.config.anon_key.clone(),
                 self.config.schema.clone(),
-            ),
+            )
+            .with_typed_wire(self.typed_wire.clone()),
             self.echo.clone(),
         )
         .with_chat_gate(self.gate.clone())
@@ -753,6 +757,7 @@ mod tests {
             hub: ChatPolicyHub::default(),
             sweep_kick,
             cancel: CancellationToken::new(),
+            typed_wire: Default::default(),
         };
         // Keep the token sender alive for the test by leaking nothing: the receiver
         // holds the last value after the sender drops.
@@ -876,6 +881,41 @@ mod tests {
             st.data().private_collection_id.as_deref(),
             Some(expected.as_str())
         );
+    }
+
+    /// The owner the private collection names is the person this database is bound to,
+    /// read from the sync state: another person node in the database, or in the
+    /// workspace, never becomes the owner. The row is typed for what the workspace
+    /// accepts.
+    #[tokio::test]
+    async fn owner_person_id_is_always_the_bound_person() {
+        for (level, expect_type) in [(0, "collection"), (1, "sync-collection")] {
+            let f = fixture(cloud_with_pref("[]")).await;
+            f.task.typed_wire.set_level(level);
+            // Another person in the same database, created after the bind.
+            f.task
+                .local
+                .create_node(nodespace_core::Node::new(
+                    "person".into(),
+                    String::new(),
+                    serde_json::json!({ "first_name": "Someone Else" }),
+                ))
+                .await
+                .unwrap();
+            f.task.ensure_collection().await.unwrap();
+
+            let inserts: Vec<_> = requests_to(&f.seen, "/rest/v1/nodes")
+                .into_iter()
+                .filter(|r| r.0 == "POST")
+                .collect();
+            assert_eq!(inserts.len(), 1);
+            let body: serde_json::Value = serde_json::from_str(&inserts[0].2).unwrap();
+            assert_eq!(
+                body["properties"]["sync-collection"]["owner_person_id"],
+                PERSON
+            );
+            assert_eq!(body["node_type"], expect_type, "level {level}");
+        }
     }
 
     /// Before a person is bound there is nobody to own the collection: nothing is sent.

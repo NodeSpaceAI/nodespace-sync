@@ -61,7 +61,8 @@ fn write_canonical(value: &Value, out: &mut String) {
 
 /// A stable digest of everything a pushed node row replicates as content: its type,
 /// text, properties (as pushed: the machine-bound ones already stripped) and
-/// lifecycle. The same inputs always give the same digest on every device.
+/// lifecycle. The same inputs always give the same digest on every device. A Sync
+/// subtype counts as its base type, and an empty subtype bucket as absent.
 pub fn content_fingerprint(
     node_type: &str,
     content: &str,
@@ -70,10 +71,15 @@ pub fn content_fingerprint(
 ) -> String {
     let mut canonical = String::new();
     canonical.push('[');
+    // A node and its Sync subtype are the same content: the retype of a collection to
+    // `sync-collection` (which also adds an empty bucket of the subtype) must not read
+    // as an edit against the digest recorded before it, and a row the cloud holds
+    // under the plain name has the digest of the same row typed `sync-collection`.
+    let properties = crate::node_kinds::without_empty_subtype_buckets(properties);
     for part in [
-        Value::String(node_type.to_owned()),
+        Value::String(crate::node_kinds::base_kind(node_type).to_owned()),
         Value::String(content.to_owned()),
-        properties.clone(),
+        properties.into_owned(),
         Value::String(lifecycle_status.to_owned()),
     ] {
         write_canonical(&part, &mut canonical);
@@ -493,5 +499,43 @@ mod tests {
         // A move of an untouched note.
         assert!(moved_without_edit(Some(&old), &new, 5, 3));
         assert!(!moved_without_edit(Some(&old), &other, 5, 3));
+    }
+
+    /// The retype of a collection to its subtype (a new name and an empty bucket of the
+    /// subtype) is not a change of its content: the digest recorded before it still
+    /// matches, so no peer's newer edit is held back as a local edit.
+    #[test]
+    fn a_retype_to_the_subtype_does_not_change_the_fingerprint() {
+        let plain = content_fingerprint(
+            "collection",
+            "Team",
+            &json!({ "collection": { "description": "d" } }),
+            "active",
+        );
+        let typed = content_fingerprint(
+            "sync-collection",
+            "Team",
+            &json!({ "collection": { "description": "d" }, "sync-collection": {} }),
+            "active",
+        );
+        assert!(same_content(&plain, &typed));
+        assert!(same_text(&plain, &typed));
+        let owned = content_fingerprint(
+            "sync-collection",
+            "Team",
+            &json!({ "collection": { "description": "d" }, "sync-collection": { "owner_person_id": "p" } }),
+            "active",
+        );
+        assert!(!same_content(&plain, &owned), "an owner is content");
+        let other_kind = content_fingerprint(
+            "sync-person",
+            "Team",
+            &json!({ "collection": { "description": "d" } }),
+            "active",
+        );
+        assert!(
+            !same_content(&plain, &other_kind),
+            "a different kind is a different node"
+        );
     }
 }
