@@ -115,6 +115,11 @@ where
     }
 }
 
+/// What the daemon says when a Saved copy is still the only copy of an unfinished delete.
+/// The app shows it as is.
+const STILL_NEEDED_MESSAGE: &str =
+    "This copy is still needed for an unfinished delete; try again later.";
+
 /// The wire form of a conflict notice (`WatchConflicts`).
 pub fn conflict_notice_to_pb(
     n: &nodespace_sync::conflict_journal::ConflictNotice,
@@ -579,13 +584,20 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
             &self.config.user_id,
             &self.conflict_tx,
         );
-        let removed = tokio::task::spawn_blocking(move || journal.delete_entry(&entry_id))
+        let removal = tokio::task::spawn_blocking(move || journal.delete_entry(&entry_id))
             .await
             .map_err(|e| Status::internal(format!("could not delete the saved copy: {e}")))?
             .map_err(|e| Status::internal(format!("could not delete the saved copy: {e}")))?;
-        Ok(Response::new(DeleteSavedCopyResponse {
-            removed: u32::try_from(removed).unwrap_or(u32::MAX),
-        }))
+        match removal {
+            nodespace_sync::conflict_journal::EntryRemoval::Removed(removed) => {
+                Ok(Response::new(DeleteSavedCopyResponse {
+                    removed: u32::try_from(removed).unwrap_or(u32::MAX),
+                }))
+            }
+            nodespace_sync::conflict_journal::EntryRemoval::StillNeeded => {
+                Err(Status::failed_precondition(STILL_NEEDED_MESSAGE))
+            }
+        }
     }
 
     /// Remove every Saved copy from the local journal. Works signed out.
@@ -8987,6 +8999,18 @@ mod tests {
         );
     }
 
+    async fn list_id(svc: &CloudSyncSvc, node: &str) -> String {
+        svc.list_saved_copies(Request::new(ListSavedCopiesRequest { limit: 0 }))
+            .await
+            .unwrap()
+            .into_inner()
+            .copies
+            .into_iter()
+            .find(|c| c.node_id == node)
+            .unwrap()
+            .entry_id
+    }
+
     /// The person deletes one Saved copy and then clears the rest: signed out, through the
     /// same RPCs the app calls. Only the named entry goes first; another user's journal in
     /// the same root is untouched; a missing entry is not an error.
@@ -9040,6 +9064,17 @@ mod tests {
         assert_eq!(again.removed, 0);
         let nodes: Vec<_> = journal.read_all().into_iter().map(|e| e.node_id).collect();
         assert_eq!(nodes, vec!["n1", "n3"]);
+
+        // A copy of an unfinished delete is refused, with words the app can show.
+        journal.protect("tombstone:r", ["n1".to_string()]).unwrap();
+        let held = list_id(&svc, "n1").await;
+        let busy = svc
+            .delete_saved_copy(Request::new(DeleteSavedCopyRequest { entry_id: held }))
+            .await
+            .unwrap_err();
+        assert_eq!(busy.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(busy.message(), STILL_NEEDED_MESSAGE);
+        journal.release("tombstone:r");
 
         let refused = svc
             .delete_saved_copy(Request::new(DeleteSavedCopyRequest {

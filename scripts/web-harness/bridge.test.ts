@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { startBridge, type Bridge } from './bridge';
 import { connectDaemon } from './daemon';
 import { startFakeDaemon, type FakeDaemon } from './fake-daemon';
-import { COMMANDS } from './commands';
+import { COMMANDS, toConflict } from './commands';
 import { registeredCommands } from '../lib/plugin-commands';
 
 const ROOT = join(import.meta.dir, '..', '..');
@@ -207,6 +207,10 @@ describe('the commands', () => {
     expect(daemon.requests.at(-1)).toEqual({ method: 'DeleteSavedCopy', request: { entryId: 'e1' } });
     expect((await invoke('clear_saved_copies')).body).toBe(4);
     expect(daemon.requests.at(-1)?.method).toBe('ClearSavedCopies');
+  });
+  test('toConflict passes PUSHED_EDIT_LOST through and still maps an unknown cause to UNSPECIFIED', () => {
+    expect(toConflict({ nodeId: 'n1', cause: 'PUSHED_EDIT_LOST', detectedAt: 't' })).toEqual({ node_id: 'n1', cause: 'PUSHED_EDIT_LOST', detected_at: 't' });
+    expect(toConflict({ nodeId: 'n1', cause: 'NEW_THING', detectedAt: 't' }).cause).toBe('UNSPECIFIED');
   });
   test('chat sync: names, numbers, and the confirmed count passed as a u64', async () => {
     daemon.unary.GetChatSync = () => ({ value: 'OFF', uploadCount: '3', privateCollectionReady: true, workspaceName: 'W' });

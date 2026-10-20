@@ -81,7 +81,27 @@ pub fn content_fingerprint(
     }
     canonical.push(']');
     let digest = Sha256::digest(canonical.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    let whole: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    // The digest of the text alone rides after a dot, so "did the TEXT change" can be
+    // told from "did anything change" (a checkbox, an archive) with no second store.
+    format!("{whole}.{}", text_digest(content))
+}
+
+/// A digest of a note's text alone.
+fn text_digest(content: &str) -> String {
+    Sha256::digest(content.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Do two fingerprints carry the same text (whatever else differs)? Fingerprints
+/// without a text part (not produced by [`content_fingerprint`]) are compared whole.
+pub fn same_text(a: &str, b: &str) -> bool {
+    match (a.split_once('.'), b.split_once('.')) {
+        (Some((_, x)), Some((_, y))) => x == y,
+        _ => a == b,
+    }
 }
 
 /// The fingerprint of a cloud-shaped node row (what `node_row` builds, or what a
@@ -400,5 +420,19 @@ mod tests {
             structural_verdict(&LocalParent::Root, Some("a"), None, None, false, true),
             StructuralVerdict::CloudWins
         );
+    }
+
+    #[test]
+    fn the_text_part_tells_a_text_edit_from_any_other_change() {
+        let base = content_fingerprint("text", "hi", &json!({}), "active");
+        let prop = content_fingerprint("text", "hi", &json!({"done": true}), "active");
+        let archived = content_fingerprint("text", "hi", &json!({}), "archived");
+        let edited = content_fingerprint("text", "hello", &json!({}), "active");
+        assert_ne!(base, prop);
+        assert!(same_text(&base, &prop));
+        assert!(same_text(&base, &archived));
+        assert!(!same_text(&base, &edited));
+        // A fingerprint without a text part is compared whole.
+        assert!(same_text("x", "x") && !same_text("x", "y"));
     }
 }

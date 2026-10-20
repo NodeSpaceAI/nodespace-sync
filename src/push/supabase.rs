@@ -355,6 +355,10 @@ async fn record_pushed(
         let was_synced = st
             .get_node_state(node_id)
             .is_some_and(|n| n.last_synced_cloud_version > 0);
+        // ... and only when the TEXT changed: a push of a checkbox or an archive leaves
+        // nothing a delete elsewhere could take that the cloud did not already hold.
+        let text_changed = crate::merge::fingerprint_of_row(row)
+            .is_none_or(|fp| st.text_differs_from_synced(node_id, &fp));
         st.mark_synced(node_id, cloud_version as u64);
         // The cloud now holds this row's content: the base the field-wise merge
         // compares both sides against from here on.
@@ -362,7 +366,7 @@ async fn record_pushed(
             st.record_synced_content(node_id, fingerprint.clone(), cloud_version as u64);
             // Keep the pushed text on this device (#793): a delete by a device that never
             // saw it must not take it silently.
-            if was_synced {
+            if was_synced && text_changed {
                 if let Some(content) = row.get("content").and_then(Value::as_str) {
                     st.record_pushed_edit(node_id, content, &fingerprint, cloud_version as u64);
                 }
@@ -7555,6 +7559,56 @@ mod tests {
         // Emptied and pushed: nothing is left to lose.
         record_pushed(&opt, "n1", 4, 4, &row("")).await;
         assert!(!state.lock().await.has_pushed_edit("n1"));
+    }
+
+    /// A push that changed only properties or lifecycle (a checkbox, an archive) records
+    /// nothing, and leaves an earlier record of the text standing at the new version.
+    #[tokio::test]
+    async fn a_push_that_did_not_change_the_text_keeps_nothing() {
+        use crate::state::SyncStateManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("s.json")).unwrap(),
+        ));
+        let row = |text: &str, props: Value, life: &str| {
+            json!({ "id": "n1", "node_type": "text", "content": text,
+                    "properties": props, "lifecycle_status": life })
+        };
+        let opt = Some(state.clone());
+        record_pushed(&opt, "n1", 1, 1, &row("same", json!({}), "active")).await;
+        // Checkbox toggle and archive, text untouched.
+        record_pushed(
+            &opt,
+            "n1",
+            2,
+            2,
+            &row("same", json!({"done": true}), "active"),
+        )
+        .await;
+        record_pushed(
+            &opt,
+            "n1",
+            3,
+            3,
+            &row("same", json!({"done": true}), "archived"),
+        )
+        .await;
+        assert!(!state.lock().await.has_pushed_edit("n1"));
+
+        // A text edit records; a later property-only push leaves it, version advanced.
+        record_pushed(
+            &opt,
+            "n1",
+            4,
+            4,
+            &row("edited", json!({"done": true}), "archived"),
+        )
+        .await;
+        record_pushed(&opt, "n1", 5, 5, &row("edited", json!({}), "archived")).await;
+        let got = state.lock().await.pushed_edits_of(&["n1".to_string()]);
+        assert_eq!(got["n1"].content, "edited");
+        assert_eq!(got["n1"].cloud_version, 5);
     }
 
     /// The person deleting a note here drops the text this device pushed for it; the

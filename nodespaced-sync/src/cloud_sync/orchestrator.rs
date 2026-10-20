@@ -2564,12 +2564,13 @@ impl PushSweepContext {
                         // The cloud held this note and now holds this device's text: an
                         // edit pushed here, kept on this device (#793).
                         if let Some(node) = by_id.get(&id) {
-                            self.sync_state.lock().await.record_pushed_edit(
-                                &id,
-                                &node.content,
-                                &nodespace_sync::merge::fingerprint_of_node(node),
-                                v,
-                            );
+                            let fingerprint = nodespace_sync::merge::fingerprint_of_node(node);
+                            let mut st = self.sync_state.lock().await;
+                            // Only a text edit; the synced base is read before this sweep
+                            // records the push as the new one.
+                            if st.text_differs_from_synced(&id, &fingerprint) {
+                                st.record_pushed_edit(&id, &node.content, &fingerprint, v);
+                            }
                         }
                         synced.push((id, v, local_v, v));
                     }

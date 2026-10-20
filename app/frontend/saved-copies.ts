@@ -17,13 +17,25 @@ export const SAVED_COPIES_NO_TEXT = 'Nothing was kept with this one.';
 export const SAVED_COPIES_UNTITLED = '(no text)';
 export const SAVED_COPIES_KEPT_NOTE = 'Saved copies stay here until you delete them.';
 export const SAVED_COPIES_DELETE = 'Delete';
-export const SAVED_COPIES_DELETE_CONFIRM = 'Delete this saved copy? It cannot be brought back.';
+export const SAVED_COPIES_DELETE_CONFIRM = 'Delete this saved copy and the text it holds? This cannot be undone.';
 export const SAVED_COPIES_CLEAR_ALL = 'Delete all';
 export const SAVED_COPIES_CLEAR_CONFIRM = (count: number) =>
-  count === 1 ? 'Delete the saved copy? It cannot be brought back.' : `Delete all ${count} saved copies? They cannot be brought back.`;
+  count === 1
+    ? 'Delete the saved copy and the text it holds? This cannot be undone.'
+    : `Delete all ${count} saved copies and the text they hold? This cannot be undone.`;
 export const SAVED_COPIES_CONFIRM_YES = 'Yes, delete';
 export const SAVED_COPIES_CONFIRM_NO = 'Keep';
 export const SAVED_COPIES_DELETE_FAILED = 'Could not delete. Try again.';
+/** What the daemon answers when the copy is the only one of an unfinished delete (see grpc.rs). */
+export const SAVED_COPIES_STILL_NEEDED = 'This copy is still needed for an unfinished delete; try again later.';
+
+/** The words for a failed delete: the daemon's own plain message when the copy is still needed. */
+export function deleteFailureMessage(error: unknown): string {
+  return String(error).includes(SAVED_COPIES_STILL_NEEDED) ? SAVED_COPIES_STILL_NEEDED : SAVED_COPIES_DELETE_FAILED;
+}
+
+/** The accessible name of a row's Delete button. */
+export const deleteLabel = (copy: SavedCopy) => `Delete saved copy: ${entryTitle(copy)}`;
 
 /** The plugin's `list_saved_copies` records (`SavedCopy` in app/plugin/src/saved_copies.rs). */
 export type SavedCopy = {
@@ -97,7 +109,7 @@ export function kindLabel(copy: SavedCopy): string {
   }
   if (copy.kind === 'superseded_edit') {
     if (copy.cause === 'delete_wins') return 'Your edit was dropped because the note was deleted';
-    if (copy.cause === 'pushed_edit_lost') return 'Another device deleted this note after you edited it';
+    if (copy.cause === 'pushed_edit_lost') return 'Your edit was kept after another device deleted this note.';
     if (copy.cause === 'rls') return 'Your edit was not accepted by the workspace';
     return 'Your edit was replaced by a later one';
   }

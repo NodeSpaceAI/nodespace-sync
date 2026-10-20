@@ -1631,6 +1631,31 @@ impl SyncStateManager {
                 }
             }
         }
+        let now = Utc::now().to_rfc3339();
+        // The same row pushed again (nothing of it changed): only the version moves, the
+        // text is not written a second time.
+        if self.pushed_ids.contains(node_id) {
+            let same = self
+                .conn
+                .query_row(
+                    "SELECT fingerprint = ?2 FROM pushed_edits WHERE node_id = ?1",
+                    params![node_id, fingerprint],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            if same {
+                if let Err(e) = self.conn.execute(
+                    "UPDATE pushed_edits SET cloud_version = ?2, pushed_at = ?3 WHERE node_id = ?1",
+                    params![node_id, cloud_version as i64, now],
+                ) {
+                    tracing::warn!(node_id, error = %e, "sync state: could not advance the pushed text");
+                }
+                return;
+            }
+        }
+        // A text longer than a Saved copy keeps (the journal's own limit) is cut, with a
+        // marker, so one big note is not stored a second time on every push.
+        let kept = cap_pushed_text(content);
         let written = self.conn.execute(
             "INSERT INTO pushed_edits \
                 (node_id, content, fingerprint, cloud_version, pushed_at, saved) \
@@ -1643,10 +1668,10 @@ impl SyncStateManager {
                 saved = 0",
             params![
                 node_id,
-                content,
+                kept.as_ref(),
                 fingerprint,
                 cloud_version as i64,
-                Utc::now().to_rfc3339()
+                now
             ],
         );
         match written {
@@ -1657,6 +1682,35 @@ impl SyncStateManager {
                 tracing::warn!(node_id, error = %e, "sync state: could not keep the pushed text")
             }
         }
+    }
+
+    /// Would a row with `fingerprint` carry a text edit over what this device last
+    /// synced of `node_id`? `true` when the synced text is unknown. A push that only
+    /// changed properties or lifecycle (a checkbox, an archive) says `false`.
+    pub fn text_differs_from_synced(&self, node_id: &str, fingerprint: &str) -> bool {
+        match self
+            .nodes
+            .get(node_id)
+            .and_then(|n| n.synced_content.as_deref())
+        {
+            Some(synced) => !crate::merge::same_text(synced, fingerprint),
+            None => true,
+        }
+    }
+
+    /// The nodes whose pushed text is already in the conflict journal (the saved flag):
+    /// a delete that wrote the copy and then did not finish, or whose notes are gone.
+    pub fn saved_pushed_edit_ids(&self) -> Vec<String> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT node_id FROM pushed_edits WHERE saved = 1")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     /// Does `node_id` have a pushed-edit record?
@@ -1738,8 +1792,8 @@ impl SyncStateManager {
     }
 
     /// A landing of the cloud's row at `cloud_version` with fingerprint `fingerprint`:
-    /// a record of an older push is settled by it. The same text (a peer's move bumped
-    /// the version) leaves the record, now at the newer version; other text means the
+    /// a record of an older push is settled by it. The same text (a peer's move or a
+    /// property change bumped the version) leaves the record, now at the newer version; other text means the
     /// cloud moved on past what this device pushed, which the device that wrote it did
     /// after reading it, so the record goes.
     fn settle_pushed_edit_against_landing(
@@ -1762,7 +1816,7 @@ impl SyncStateManager {
         if (cloud_version as i64) <= recorded_version {
             return;
         }
-        if recorded_fp == fingerprint {
+        if crate::merge::same_text(&recorded_fp, fingerprint) {
             if let Err(e) = self.conn.execute(
                 "UPDATE pushed_edits SET cloud_version = ?2 WHERE node_id = ?1",
                 params![node_id, cloud_version as i64],
@@ -2212,6 +2266,20 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         }
     }
     Ok(conn)
+}
+
+/// `content`, or its first part with the cut marker when it is longer than a Saved copy
+/// keeps (see [`crate::conflict_journal::SAVED_COPY_MAX_TEXT_BYTES`]).
+fn cap_pushed_text(content: &str) -> std::borrow::Cow<'_, str> {
+    use crate::conflict_journal::{PUSHED_TEXT_CUT_MARKER, SAVED_COPY_MAX_TEXT_BYTES};
+    if content.len() <= SAVED_COPY_MAX_TEXT_BYTES {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let mut end = SAVED_COPY_MAX_TEXT_BYTES - PUSHED_TEXT_CUT_MARKER.len();
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}{}", &content[..end], PUSHED_TEXT_CUT_MARKER))
 }
 
 /// The ids that have a pushed-edit record (called once at startup).
@@ -4350,5 +4418,70 @@ mod tests {
             back.has_pushed_edit("n9"),
             "a later push is not wiped by the save"
         );
+    }
+
+    /// A text longer than a Saved copy keeps is stored cut, with the marker, within the
+    /// same limit; a shorter one is stored whole.
+    #[test]
+    fn a_long_pushed_text_is_stored_cut_within_the_saved_copy_limit() {
+        use crate::conflict_journal::{PUSHED_TEXT_CUT_MARKER, SAVED_COPY_MAX_TEXT_BYTES};
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        // Multi-byte characters: the cut must land on a character boundary.
+        let long = "é".repeat(SAVED_COPY_MAX_TEXT_BYTES);
+        mgr.record_pushed_edit("big", &long, "f", 2);
+        mgr.record_pushed_edit("small", "short", "f", 2);
+        let got = mgr.pushed_edits_of(&ids(&["big", "small"]));
+        assert!(got["big"].content.len() <= SAVED_COPY_MAX_TEXT_BYTES);
+        assert!(got["big"].content.ends_with(PUSHED_TEXT_CUT_MARKER));
+        assert!(got["big"].content.starts_with("ééé"));
+        assert_eq!(got["small"].content, "short");
+    }
+
+    /// The same row pushed again does not rewrite the text: only the version moves.
+    #[test]
+    fn the_same_pushed_row_only_advances_the_version() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.record_pushed_edit("n1", "text", "fp", 2);
+        // Prove the text is not written again: change it behind the manager's back.
+        mgr.conn
+            .execute("UPDATE pushed_edits SET content = 'sentinel'", [])
+            .unwrap();
+        mgr.record_pushed_edit("n1", "text", "fp", 5);
+        let got = mgr.pushed_edits_of(&ids(&["n1"]));
+        assert_eq!(got["n1"].content, "sentinel");
+        assert_eq!(got["n1"].cloud_version, 5);
+    }
+
+    /// A change of properties or lifecycle leaves the text part alone: the synced text is
+    /// "the same", and a landing of it keeps the record.
+    #[test]
+    fn only_a_change_of_text_counts_as_a_text_edit() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        let fp = |text: &str, props: serde_json::Value| {
+            crate::merge::content_fingerprint("text", text, &props, "active")
+        };
+        // Unknown synced text: counts as changed.
+        assert!(mgr.text_differs_from_synced("n1", &fp("a", serde_json::json!({}))));
+        mgr.record_synced_content("n1", fp("a", serde_json::json!({})), 1);
+        assert!(!mgr.text_differs_from_synced("n1", &fp("a", serde_json::json!({"done": true}))));
+        assert!(mgr.text_differs_from_synced("n1", &fp("b", serde_json::json!({}))));
+
+        // A record of "b", then a property-only landing of the same text: kept.
+        mgr.record_pushed_edit("n1", "b", &fp("b", serde_json::json!({})), 2);
+        mgr.record_synced_content("n1", fp("b", serde_json::json!({"done": true})), 3);
+        assert_eq!(mgr.pushed_edits_of(&ids(&["n1"]))["n1"].cloud_version, 3);
+    }
+
+    #[test]
+    fn the_saved_ids_are_those_flagged_saved() {
+        let dir = tempdir().unwrap();
+        let mut mgr = SyncStateManager::load(dir.path().join("s.json")).unwrap();
+        mgr.record_pushed_edit("a", "x", "f", 1);
+        mgr.record_pushed_edit("b", "y", "f", 1);
+        mgr.mark_pushed_edits_saved(&ids(&["b"]));
+        assert_eq!(mgr.saved_pushed_edit_ids(), vec!["b".to_string()]);
     }
 }

@@ -811,62 +811,65 @@ impl ConflictJournal {
     }
 
     /// Remove the record(s) whose [`SavedCopy::entry_id`] is `entry_id` from both
-    /// generations; returns how many were removed. The person's own deletion of a Saved
-    /// copy: the only way, besides rotation, a record leaves the journal. Lines that do
-    /// not parse (a torn tail, a kind this build does not know) are kept.
+    /// generations. The person's own deletion of a Saved copy: the only way, besides
+    /// rotation, a record leaves the journal. Lines that do not parse (a torn tail, a
+    /// kind a newer build wrote) are kept.
+    ///
+    /// A record of an open held operation (see [`Self::protect`]) is refused
+    /// ([`EntryRemoval::StillNeeded`]): the operation has already deleted some of its
+    /// nodes, so the line is the only copy of their text until it completes.
     ///
     /// Each file is rewritten whole (flushed, then renamed over the old one), so a crash
-    /// leaves either the old file or the new. Holds the journal's write lock, so an append
-    /// cannot land in the middle of the rewrite.
-    pub fn delete_entry(&self, entry_id: &str) -> std::io::Result<usize> {
+    /// leaves either the old file or the new, and the text is gone from the file. Holds
+    /// the journal's write lock, so an append cannot land in the middle of the rewrite.
+    pub fn delete_entry(&self, entry_id: &str) -> std::io::Result<EntryRemoval> {
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
-        let mut removed = 0;
-        for file in [self.rotated_path(), self.path.clone()] {
-            let text = match std::fs::read_to_string(&file) {
-                Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let mut kept = String::with_capacity(text.len());
-            let mut here = 0;
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                let matches = serde_json::from_str::<JournalLine>(line)
-                    .is_ok_and(|r| entry_id_of(&r) == entry_id);
-                if matches {
-                    here += 1;
-                } else {
-                    kept.push_str(line);
-                    kept.push('\n');
+        let matches = |line: &str| {
+            serde_json::from_str::<JournalLine>(line)
+                .ok()
+                .filter(|r| entry_id_of(r) == entry_id)
+        };
+        {
+            let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+            for file in [self.rotated_path(), self.path.clone()] {
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                let held = text.lines().filter_map(matches).any(|r| match r {
+                    JournalRecord::SupersededEdit(e) => b.is_protected(&e.node_id),
+                    _ => false,
+                });
+                if held {
+                    return Ok(EntryRemoval::StillNeeded);
                 }
             }
-            if here == 0 {
-                continue;
-            }
-            let tmp = file.with_extension("rewrite.tmp");
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(kept.as_bytes())?;
-            flush_to_disk(&f)?;
-            std::fs::rename(&tmp, &file)?;
-            sync_dir(file.parent())?;
-            removed += here;
+        }
+        let mut removed = 0;
+        for file in [self.rotated_path(), self.path.clone()] {
+            removed += rewrite_without(&file, |line| matches(line).is_some())?;
         }
         self.forget_remembered_locked();
-        Ok(removed)
+        Ok(EntryRemoval::Removed(removed))
     }
 
-    /// Remove every record, both generations; returns how many lines were removed.
+    /// Remove every record of both generations; returns how many were removed. Kept:
+    /// lines that do not parse, and the records of an open held operation (see
+    /// [`Self::delete_entry`]); they can be cleared once the operation completes.
     pub fn clear_all(&self) -> std::io::Result<usize> {
         let _guard = self.io.lock().unwrap_or_else(|p| p.into_inner());
         let mut removed = 0;
-        for file in [self.rotated_path(), self.path.clone()] {
-            match std::fs::read_to_string(&file) {
-                Ok(t) => removed += t.lines().filter(|l| !l.trim().is_empty()).count(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
+        {
+            let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+            for file in [self.rotated_path(), self.path.clone()] {
+                removed += rewrite_without(&file, |line| {
+                    match serde_json::from_str::<JournalLine>(line) {
+                        Ok(JournalRecord::SupersededEdit(e)) => !b.is_protected(&e.node_id),
+                        Ok(_) => true,
+                        Err(_) => false,
+                    }
+                })?;
             }
-            std::fs::remove_file(&file)?;
         }
-        sync_dir(self.path.parent())?;
         self.forget_remembered_locked();
         Ok(removed)
     }
@@ -926,6 +929,50 @@ fn read_records_at(path: &Path) -> Vec<JournalRecord> {
     out
 }
 
+/// The outcome of [`ConflictJournal::delete_entry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryRemoval {
+    /// This many records were removed (0: it was already gone).
+    Removed(usize),
+    /// The record belongs to an unfinished delete and is still the only copy of its text.
+    StillNeeded,
+}
+
+/// Rewrite the journal file `file` without the lines `drop_line` selects; returns how
+/// many were dropped. A missing file or nothing to drop changes nothing; a file left
+/// with no lines is removed. Flushed, then renamed over the old file.
+fn rewrite_without(file: &Path, drop_line: impl Fn(&str) -> bool) -> std::io::Result<usize> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut kept = String::with_capacity(text.len());
+    let mut dropped = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        if drop_line(line) {
+            dropped += 1;
+        } else {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if dropped == 0 {
+        return Ok(0);
+    }
+    if kept.is_empty() {
+        std::fs::remove_file(file)?;
+    } else {
+        let tmp = file.with_extension("rewrite.tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(kept.as_bytes())?;
+        flush_to_disk(&f)?;
+        std::fs::rename(&tmp, file)?;
+    }
+    sync_dir(file.parent())?;
+    Ok(dropped)
+}
+
 /// Records a list returns when the caller names no limit.
 pub const SAVED_COPIES_DEFAULT_LIMIT: usize = 100;
 /// Most records a list ever returns.
@@ -933,6 +980,10 @@ pub const SAVED_COPIES_MAX_LIMIT: usize = 500;
 /// Most bytes of one record's text a list carries; a longer text is cut at a character
 /// boundary and flagged (the file still holds all of it).
 pub const SAVED_COPY_MAX_TEXT_BYTES: usize = 64 * 1024;
+/// What a pushed text longer than [`SAVED_COPY_MAX_TEXT_BYTES`] is cut to, with this
+/// marker at its end, when it is kept for a possible Saved copy.
+pub const PUSHED_TEXT_CUT_MARKER: &str =
+    "\n\n[This text was cut: it was longer than a saved copy keeps.]";
 /// Most bytes of text a whole list carries, so one reply stays below a gRPC message limit.
 /// Records past it are left out of the list (`total` still counts them).
 pub const SAVED_COPIES_MAX_TOTAL_TEXT_BYTES: usize = 2 * 1024 * 1024;
@@ -2005,16 +2056,31 @@ mod tests {
         };
         assert_eq!(
             j.delete_entry(&id_of("a")).unwrap(),
-            1,
+            EntryRemoval::Removed(1),
             "from the older generation"
         );
         assert_eq!(
             j.delete_entry(&id_of("c")).unwrap(),
-            1,
+            EntryRemoval::Removed(1),
             "from the current one"
         );
-        assert_eq!(j.delete_entry(&id_of("c")).unwrap(), 0, "already gone");
-        assert_eq!(j.delete_entry("no-such-entry").unwrap(), 0);
+        assert_eq!(
+            j.delete_entry(&id_of("c")).unwrap(),
+            EntryRemoval::Removed(0),
+            "already gone"
+        );
+        assert_eq!(
+            j.delete_entry("no-such-entry").unwrap(),
+            EntryRemoval::Removed(0)
+        );
+        // The text is gone from the files, not only hidden from the list.
+        for f in [j.path().to_path_buf(), j.rotated_path()] {
+            let raw = std::fs::read_to_string(&f).unwrap_or_default();
+            assert!(
+                !raw.contains("content of a") && !raw.contains("content of c"),
+                "{raw}"
+            );
+        }
         let left: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
         assert_eq!(left, vec!["b"]);
 
@@ -2059,5 +2125,67 @@ mod tests {
         // And the journal still works afterwards, the same unsynced note included.
         j.record(&edit("a", ConflictCause::Occ)).unwrap();
         assert_eq!(j.read_all().len(), 1);
+    }
+
+    /// A held operation's records are the only copy of nodes it already deleted: neither
+    /// the single delete nor the bulk clear removes them while it is open; both do once
+    /// it completes.
+    #[test]
+    fn a_held_operations_records_survive_delete_and_clear_until_it_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let j = ConflictJournal::for_user(root, "alice", notice_channel());
+        j.record(&edit("held", ConflictCause::DeleteWins)).unwrap();
+        j.record(&edit("other", ConflictCause::Occ)).unwrap();
+        j.protect("tombstone:r", ["held".to_string()]).unwrap();
+        let id_of = |node: &str| {
+            list_saved_copies(root, "alice", 0)
+                .copies
+                .into_iter()
+                .find(|c| c.node_id == node)
+                .unwrap()
+                .entry_id
+        };
+
+        assert_eq!(
+            j.delete_entry(&id_of("held")).unwrap(),
+            EntryRemoval::StillNeeded
+        );
+        assert_eq!(j.clear_all().unwrap(), 1, "only the unprotected record");
+        let left: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
+        assert_eq!(left, vec!["held"]);
+        assert_eq!(list_saved_copies(root, "alice", 0).total, 1);
+
+        j.release("tombstone:r");
+        assert_eq!(
+            j.delete_entry(&id_of("held")).unwrap(),
+            EntryRemoval::Removed(1)
+        );
+        j.record(&edit("held", ConflictCause::DeleteWins)).unwrap();
+        assert_eq!(j.clear_all().unwrap(), 1);
+        assert!(j.read_records().is_empty());
+    }
+
+    /// Lines this build cannot read (a kind a newer build wrote) are kept by both the
+    /// single delete and the bulk clear.
+    #[test]
+    fn unreadable_lines_are_kept_by_delete_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        j.record(&edit("a", ConflictCause::Occ)).unwrap();
+        let future = r#"{"kind":"from_the_future","x":1}"#;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(j.path())
+            .unwrap();
+        writeln!(f, "{future}").unwrap();
+        drop(f);
+        assert_eq!(j.clear_all().unwrap(), 1);
+        let raw = std::fs::read_to_string(j.path()).unwrap();
+        assert_eq!(raw.trim(), future);
+        j.record(&edit("b", ConflictCause::Occ)).unwrap();
+        let id = entry_id_of(&JournalRecord::SupersededEdit(j.read_all().remove(0)));
+        assert_eq!(j.delete_entry(&id).unwrap(), EntryRemoval::Removed(1));
+        assert!(std::fs::read_to_string(j.path()).unwrap().contains(future));
     }
 }
