@@ -27,10 +27,14 @@ const frontend = () =>
 export const NETWORK = /\b(fetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|plugin-http|plugin:http|plugin-updater|plugin:updater|check_for_update)/;
 
 describe('the update source', () => {
-  test('the endpoint and the download page are named once, in app/src/main.rs', () => {
+  test('the endpoint is derived from the build host in app/src/update_feed.rs and named nowhere else', () => {
     const main = read('app/src/main.rs');
-    expect(main).toContain('url: "https://sync.nodespace.ai/sync/latest-version"');
-    expect(main).toContain('download_url: Some("https://sync.nodespace.ai/")');
+    expect(main).toContain('source_for_host(option_env!("NODESPACED_SYNC_HOST"))');
+    expect(main).not.toContain('latest-version');
+    expect(main).not.toMatch(/https:\/\/sync\.nodespace\.ai/);
+    const feed = read('app/src/update_feed.rs');
+    expect(feed).toContain('"/sync/latest-version"');
+    expect(feed.replace(/\/\/.*$/gm, '')).not.toMatch(/sync\.nodespace\.ai/);
     for (const f of ['app/tauri.conf.json', 'app/Info.sync.plist', 'app/tauri.overlay.json']) {
       expect(read(f)).not.toContain('latest-version');
     }

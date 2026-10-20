@@ -30,6 +30,8 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 # The Sync plugin (its own crate, so its permission files reach the ACL).
 tauri-plugin-nodespace-sync = { path = "plugin" }
+# The re-check loop's sleep (src/update_feed.rs); tauri's async runtime is tokio.
+tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
 # tauri::test::MockRuntime, to build this crate's real context and ACL in the tests.
