@@ -89,6 +89,7 @@ mod launch;
 mod service_log;
 mod startup_advice;
 mod sync_settings;
+mod sync_types;
 
 /// Generated proto types for `nodespace.sync.v1`.
 pub mod pb {

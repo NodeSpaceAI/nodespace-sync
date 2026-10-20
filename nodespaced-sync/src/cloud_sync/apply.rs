@@ -3093,7 +3093,9 @@ async fn derive_content_title(
 ) -> Option<String> {
     match node_type {
         "date" | "schema" => None,
-        "task" | "collection" => Some(nodespace_core::utils::strip_markdown(content)),
+        t if t == "task" || nodespace_sync::node_kinds::is_collection(t) => {
+            Some(nodespace_core::utils::strip_markdown(content))
+        }
         _ => {
             let is_root = is_create || ns.store().get_parent_id(id).await.ok().flatten().is_none();
             is_root.then(|| nodespace_core::utils::strip_markdown(content))

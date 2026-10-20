@@ -351,7 +351,7 @@ async fn plan(
                 .get_node(h)
                 .await
                 .map_err(|e| anyhow!("read person {h}: {e}"))?
-                .filter(|n| n.node_type == "person")
+                .filter(|n| nodespace_sync::node_kinds::is_person(&n.node_type))
                 .ok_or_else(|| anyhow!("person {h} is not a local person node"))?,
             None => first_local
                 .ok_or_else(|| anyhow!("this database has no local person to bind as the owner"))?,

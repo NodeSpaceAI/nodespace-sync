@@ -26,6 +26,7 @@ pub mod error;
 pub mod local_only;
 pub mod merge;
 pub mod migration;
+pub mod node_kinds;
 mod postgrest_filter;
 pub mod pull;
 pub mod push;

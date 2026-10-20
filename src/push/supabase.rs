@@ -1103,7 +1103,7 @@ pub async fn unfile_nested_node(
     id: &str,
     node_type: &str,
 ) -> bool {
-    if node_type.is_empty() || node_type == "person" {
+    if node_type.is_empty() || crate::node_kinds::is_person(node_type) {
         return false;
     }
     match writer.delete_member_of_edges_of(token, id).await {
@@ -1950,7 +1950,11 @@ where
                         // neither has a contact: a person goes in as a plain row).
                         // (An unfiled root went in with none: nothing to record.)
                         if matches!(push.local_parent_id, LocalParent::Root)
-                            && push.row.get("node_type").and_then(Value::as_str) != Some("person")
+                            && !push
+                                .row
+                                .get("node_type")
+                                .and_then(Value::as_str)
+                                .is_some_and(crate::node_kinds::is_person)
                         {
                             if let Some(collection) =
                                 crate::push::named_collection(Some(collection))
@@ -2555,7 +2559,12 @@ where
     async fn handle_rls_insert_rejected(&self, id: &str, push: &PushNode) {
         // Never drop a person node: it is the identity (the owner's seeded person,
         // ADR-037), not content the database can refuse.
-        if push.row.get("node_type").and_then(Value::as_str) == Some("person") {
+        if push
+            .row
+            .get("node_type")
+            .and_then(Value::as_str)
+            .is_some_and(crate::node_kinds::is_person)
+        {
             return;
         }
         if let Some(conflicts) = &self.conflicts {
@@ -2996,7 +3005,12 @@ where
                 );
                 return Ok(());
             }
-            Some(p) if p.row.get("node_type").and_then(Value::as_str) == Some("person") => {
+            Some(p)
+                if p.row
+                    .get("node_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::node_kinds::is_person) =>
+            {
                 debug!(
                     member,
                     "supabase push: a person's membership is not changed by an edge delete"

@@ -109,7 +109,7 @@ pub(crate) async fn adopt_local_seed(
         .get_node(&seed)
         .await
         .map_err(|e| anyhow!("read the local seeded person: {e}"))?
-        .filter(|n| n.node_type == "person")
+        .filter(|n| nodespace_sync::node_kinds::is_person(&n.node_type))
     else {
         return Ok(Adoption::NotApplicable);
     };
@@ -121,7 +121,7 @@ pub(crate) async fn adopt_local_seed(
         .get_node(&bound)
         .await
         .map_err(|e| anyhow!("read the bound person: {e}"))?
-        .filter(|n| n.node_type == "person");
+        .filter(|n| nodespace_sync::node_kinds::is_person(&n.node_type));
     if cloud.is_none() && phase == Phase::AfterReplay {
         // The replay brought no workspace person: do not leave the seed archived.
         return restore_seed(ns, &seed_node, Adoption::Pending).await;

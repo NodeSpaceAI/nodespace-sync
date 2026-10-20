@@ -2469,7 +2469,9 @@ impl PushSweepContext {
                         //
                         // Never a person node: it is the identity (the owner's seeded
                         // person, ADR-037) and is not content the database can refuse.
-                        let is_person = by_id.get(&id).is_some_and(|n| n.node_type == "person");
+                        let is_person = by_id
+                            .get(&id)
+                            .is_some_and(|n| nodespace_sync::node_kinds::is_person(&n.node_type));
                         let repeated = match &self.conflicts {
                             Some(c) if !is_person => c.rls_insert_may_drop(&id).await,
                             _ => false,
@@ -3443,7 +3445,7 @@ impl PushSweepContext {
         let edges = self
             .node_service
             .store()
-            .member_of_edges(1, &["person"])
+            .member_of_edges(1, &nodespace_sync::node_kinds::PERSON_KINDS)
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
 
@@ -3630,7 +3632,7 @@ impl PushSweepContext {
                 .get_node(&member)
                 .await
                 .map_err(|e| anyhow!(e.to_string()))?
-                .is_some_and(|n| n.node_type != "person")
+                .is_some_and(|n| !nodespace_sync::node_kinds::is_person(&n.node_type))
                 && self
                     .chat_gate
                     .permits(Subject::Edge {
@@ -3760,7 +3762,7 @@ impl PushSweepContext {
                     forgotten = true;
                 }
                 // A person's membership is the roster, changed only by the people flows.
-                Some(n) if n.node_type == "person" => {}
+                Some(n) if nodespace_sync::node_kinds::is_person(&n.node_type) => {}
                 Some(_) => {
                     let here = collections
                         .get_node_collections(&member)
@@ -3910,7 +3912,7 @@ impl PushSweepContext {
         let edges = self
             .node_service
             .store()
-            .member_of_edges(1, &["person"])
+            .member_of_edges(1, &nodespace_sync::node_kinds::PERSON_KINDS)
             .await
             .map_err(|e| anyhow!(e.to_string()))?;
         let known: HashSet<String> = self
@@ -9137,6 +9139,84 @@ mod tests {
         assert!(!posts[0].contains(legacy), "{posts:?}");
     }
 
+    /// A person is a member by being on the roster, not by content: the membership sweeps
+    /// skip the edges of a person whichever name its type has (`person` or `sync-person`)
+    /// and still offer a note's edge.
+    #[tokio::test]
+    async fn mixed_family_member_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            nodespace_core::SqliteStore::new(dir.path().join("db"))
+                .await
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new_with_extensions(
+                &mut store,
+                crate::sync_settings::daemon_extensions().data(),
+            )
+            .await
+            .unwrap(),
+        );
+        crate::sync_types::ensure_schemas(&ns).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        let make = |node_type: &str, content: &str| {
+            let ns = ns.clone();
+            let (node_type, content) = (node_type.to_string(), content.to_string());
+            async move {
+                ns.create_node(nodespace_core::Node::new(
+                    node_type,
+                    content,
+                    serde_json::json!({}),
+                ))
+                .await
+                .unwrap()
+            }
+        };
+        let coll = make("collection", "Team").await;
+        let person = make("person", "").await;
+        let sync_person = make("person", "").await;
+        let note = make("text", "doc").await;
+        let current = ns.get_node(&sync_person).await.unwrap().unwrap();
+        ns.update_node(
+            &current.id,
+            current.version,
+            nodespace_core::NodeUpdate::new()
+                .with_node_type(crate::sync_types::SYNC_PERSON_TYPE.to_string()),
+        )
+        .await
+        .unwrap();
+        for member in [&person, &sync_person, &note] {
+            ns.store()
+                .add_to_collection(member, &coll, &serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+        let script: Arc<CloudScript> = Arc::new(|_, _| (201, String::new()));
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (ctx, _state) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+
+        ctx.push_unsynced_memberships_once("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let posts: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.starts_with("/rest/v1/relationships"))
+            .map(|(_, _, body)| body.clone())
+            .collect();
+        assert_eq!(posts.len(), 1, "only the note's edge: {posts:?}");
+        assert!(posts[0].contains(&note), "{posts:?}");
+        assert!(
+            !posts[0].contains(&person) && !posts[0].contains(&sync_person),
+            "{posts:?}"
+        );
+    }
+
     /// A root pushed unfiled whose only membership is a named collection has no edge
     /// from the insert; if the live event was dropped, the sweep sends it, and does not
     /// send it again once it is recorded as synced.
@@ -11306,6 +11386,89 @@ mod tests {
         );
         let edge = nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER);
         assert!(st.lock().await.edge_endpoints(&edge).is_none());
+    }
+
+    /// A database with the Sync subtypes registered, holding `COLL` and a `sync-person`
+    /// `MEMBER` that is not filed in it.
+    async fn database_with_a_sync_person_member(dir: &std::path::Path) -> Arc<NodeService> {
+        use nodespace_core::Node;
+        let mut store = Arc::new(
+            nodespace_core::SqliteStore::new(dir.join("db"))
+                .await
+                .unwrap(),
+        );
+        let ns = Arc::new(
+            NodeService::new_with_extensions(
+                &mut store,
+                crate::sync_settings::daemon_extensions().data(),
+            )
+            .await
+            .unwrap(),
+        );
+        crate::sync_types::ensure_schemas(&ns).await.unwrap();
+        crate::sync_settings::set_sync_enabled(&ns, true)
+            .await
+            .unwrap();
+        ns.create_node(Node::new_with_id(
+            COLL.into(),
+            "collection".into(),
+            "Docs".into(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns.create_node(Node::new_with_id(
+            MEMBER.into(),
+            "sync-person".into(),
+            String::new(),
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        ns
+    }
+
+    /// A person's membership is the roster: a base entry for a `sync-person` that is no
+    /// longer filed here is not read as "removed here", so no cloud delete is sent.
+    #[tokio::test]
+    async fn reconcile_never_removes_the_membership_of_a_sync_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = database_with_a_sync_person_member(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        st.lock().await.record_edge_endpoints(
+            &nodespace_sync::push::postgrest::member_of_edge_id(COLL, MEMBER),
+            COLL,
+            MEMBER,
+        );
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done, MemberOfReconcile::default());
+        assert!(deletes(&seen.lock().unwrap()).is_empty());
+    }
+
+    /// An owed removal naming a `sync-person` is settled without a cloud delete, as
+    /// it is for a `person`.
+    #[tokio::test]
+    async fn an_owed_removal_of_a_sync_person_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = database_with_a_sync_person_member(dir.path()).await;
+        let (base, seen) = spawn_scripted_cloud(membership_cloud(true, 2, r#"[{"id":"e"}]"#)).await;
+        let (ctx, st) = scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        st.lock().await.mark_pending_member_removal(COLL, MEMBER);
+
+        let done = ctx
+            .reconcile_member_of_removals("jwt", &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(done.removed_in_cloud, 0);
+        assert!(deletes(&seen.lock().unwrap()).is_empty());
+        assert!(!st.lock().await.has_pending_member_removal(COLL, MEMBER));
     }
 
     /// Removed elsewhere while this device was away (the cloud edge is gone, both

@@ -121,10 +121,12 @@ impl NodeBehavior for SyncDatabaseSettingsBehavior {
 /// any gRPC client that sends it as `x-ns-client-id` (a CLI, an agent, the app)
 /// is refused instead of being treated as the Sync service.
 pub fn daemon_extensions() -> DaemonExtensions {
-    DaemonExtensions::none()
-        .supported_extension(SYNC_EXTENSION_ID)
-        .behavior(Arc::new(SyncDatabaseSettingsBehavior))
-        .reserved_client_id(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID)
+    crate::sync_types::register(
+        DaemonExtensions::none()
+            .supported_extension(SYNC_EXTENSION_ID)
+            .behavior(Arc::new(SyncDatabaseSettingsBehavior))
+            .reserved_client_id(nodespace_sync::echo::SYNC_SERVICE_CLIENT_ID),
+    )
 }
 
 fn failure(context: &str, error: impl std::fmt::Display) -> NodeServiceError {
