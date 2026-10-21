@@ -65,6 +65,12 @@ pub const RLS_REPEAT_MAX_TRACKED: usize = 4096;
 /// admin has just granted has had one full poll to propagate.
 pub const RLS_REPEAT_MIN_GAP: Duration = Duration::from_secs(5 * 60);
 
+/// How long a drop waits for the per-node lock of an earlier resolve of the same node
+/// before giving up with [`Resolution::LocalFailed`] (the next event or sweep retries):
+/// a holder that hangs must not stall the live push of that node forever. Far above any
+/// real drop.
+pub const DROP_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Remembers when each node's INSERT was first refused, so a drop needs a refusal
 /// that repeats at least `min_gap` later (membership lag and a child inserted ahead
 /// of its collection are transient). Cleared when the node's push succeeds.
@@ -153,6 +159,13 @@ pub trait LocalResolver: Send + Sync {
         _at_version: Option<i64>,
     ) -> BoxFut<'a, Result<Option<DateTime<Utc>>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Is the node `node_id` on disk at all? A drop of a node that is gone has nothing
+    /// to delete and nothing to protect. The default says yes (the conservative answer:
+    /// the full journal-and-protect path runs).
+    fn root_exists<'a>(&'a self, _node_id: &'a str) -> BoxFut<'a, Result<bool>> {
+        Box::pin(async { Ok(true) })
     }
 
     /// Which of `journaled` (and `node_id`) are still on disk as the very node that was
@@ -353,7 +366,13 @@ impl ConflictHandling {
                 locks.retain(|_, l| Arc::strong_count(l) > 1);
                 locks.entry(edit.node_id.clone()).or_default().clone()
             };
-            Some(lock.lock_owned().await)
+            match tokio::time::timeout(DROP_LOCK_TIMEOUT, lock.lock_owned()).await {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    warn!(node_id = %edit.node_id, "conflict handling: an earlier resolve of this node still holds it — the next event or sweep retries");
+                    return Resolution::LocalFailed;
+                }
+            }
         } else {
             None
         };
@@ -387,6 +406,24 @@ impl ConflictHandling {
         let mut journaled = Journaled::new();
         let mut created = JournaledCreated::new();
         if action == LocalAction::DropLocal {
+            // A root that is already gone (an earlier drop finished) has nothing to
+            // delete, so nothing is pinned: a protection taken now would never be
+            // released. The edit is still journaled unless the journal already holds
+            // this very text for this node, because when a person deleted the node the
+            // record is the only copy. Nothing is dropped from here, so a node created
+            // again after this check is never touched.
+            if matches!(self.local.root_exists(&node_id).await, Ok(false)) {
+                let held = self.journal.read_all().iter().any(|e| {
+                    e.node_id == edit.node_id
+                        && e.losing_content == edit.losing_content
+                        && e.losing_properties == edit.losing_properties
+                });
+                if !held && self.journal.record(&edit).is_err() {
+                    return Resolution::JournalFailed;
+                }
+                debug!(node_id = %node_id, "conflict handling: the node to drop is already gone");
+                return Resolution::Resolved;
+            }
             // The root's creation time, taken before anything is journaled or deleted:
             // a root deleted and created again mid-cascade is a different note whose
             // text no journal entry holds, and only this tells it from the one recorded.
@@ -586,6 +623,8 @@ pub(crate) mod test_support {
         pub dropped_created: Mutex<Vec<JournaledCreated>>,
         /// Make `replace_with_cloud` fail (the cloud row could not be fetched).
         pub replace_errors: AtomicBool,
+        /// Make `root_exists` answer `false` (the node to drop is already gone).
+        pub root_gone: AtomicBool,
     }
 
     impl FakeLocal {
@@ -604,6 +643,7 @@ pub(crate) mod test_support {
                 dropped_with: Mutex::new(Vec::new()),
                 dropped_created: Mutex::new(Vec::new()),
                 replace_errors: AtomicBool::new(false),
+                root_gone: AtomicBool::new(false),
             })
         }
         pub fn calls(&self) -> Vec<(String, LocalAction)> {
@@ -631,6 +671,9 @@ pub(crate) mod test_support {
                 }
                 Ok(true)
             })
+        }
+        fn root_exists<'a>(&'a self, _node_id: &'a str) -> BoxFut<'a, Result<bool>> {
+            Box::pin(async move { Ok(!self.root_gone.load(Ordering::SeqCst)) })
         }
         fn drop_preview<'a>(&'a self, _node_id: &'a str) -> BoxFut<'a, Result<Vec<LostNode>>> {
             Box::pin(async move {
@@ -1161,5 +1204,104 @@ mod tests {
 
         assert_eq!(r, Resolution::JournalFailed);
         assert!(local.calls().is_empty(), "nothing is dropped");
+    }
+
+    /// A resolve that cannot get the per-node lock within the timeout gives up with
+    /// `LocalFailed` (the next event retries) and journals nothing; once the holder
+    /// lets go, the same drop goes through.
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_stuck_behind_a_held_node_lock_fails_after_the_timeout() {
+        let (h, local, _dir) = handling(true);
+        let held = {
+            let lock: Arc<Mutex<()>> = Default::default();
+            h.drop_locks
+                .lock()
+                .unwrap()
+                .insert("n1".into(), lock.clone());
+            lock.lock_owned().await
+        };
+        let started = tokio::time::Instant::now();
+        let r = h
+            .resolve(
+                SupersededEdit::new("n1", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+        assert_eq!(r, Resolution::LocalFailed);
+        assert!(!r.is_settled());
+        assert_eq!(started.elapsed(), DROP_LOCK_TIMEOUT);
+        assert!(h.journal().read_all().is_empty());
+        assert!(local.calls().is_empty());
+        drop(held);
+        let r = h
+            .resolve(
+                SupersededEdit::new("n1", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+        assert_eq!(r, Resolution::Resolved);
+        assert_eq!(local.calls(), vec![("n1".into(), LocalAction::DropLocal)]);
+    }
+
+    /// A drop of a node that is already gone, with text the journal already holds,
+    /// journals nothing more and pins nothing (a pin would never be released).
+    #[tokio::test]
+    async fn a_second_drop_of_a_gone_node_neither_journals_again_nor_pins() {
+        let (h, local, _dir) = handling(true);
+        let edit = || {
+            SupersededEdit::new("n1", ConflictCause::Rls).losing(Some("text".into()), None, None)
+        };
+        assert_eq!(
+            h.resolve(edit(), LocalAction::DropLocal).await,
+            Resolution::Resolved
+        );
+        assert!(h.journal().protected_in("drop:n1").is_empty());
+        local
+            .root_gone
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            h.resolve(edit(), LocalAction::DropLocal).await,
+            Resolution::Resolved
+        );
+        assert_eq!(
+            h.journal().read_all().len(),
+            1,
+            "same text is not recorded twice"
+        );
+        assert!(
+            h.journal().protected_in("drop:n1").is_empty(),
+            "nothing exists to protect"
+        );
+        assert_eq!(
+            local.calls().len(),
+            1,
+            "a gone node is not dropped a second time"
+        );
+    }
+
+    /// A node a person already deleted: the record of its text may be the only copy,
+    /// so it is journaled (but still nothing is pinned or dropped).
+    #[tokio::test]
+    async fn a_drop_of_a_gone_node_still_journals_text_the_journal_lacks() {
+        let (h, local, _dir) = handling(true);
+        local
+            .root_gone
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = h
+            .resolve(
+                SupersededEdit::new("n1", ConflictCause::Rls).losing(
+                    Some("only copy".into()),
+                    None,
+                    None,
+                ),
+                LocalAction::DropLocal,
+            )
+            .await;
+        assert_eq!(r, Resolution::Resolved);
+        let all = h.journal().read_all();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].losing_content.as_deref(), Some("only copy"));
+        assert!(h.journal().protected_in("drop:n1").is_empty());
+        assert!(local.calls().is_empty());
     }
 }
