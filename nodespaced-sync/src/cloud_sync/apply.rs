@@ -2920,8 +2920,11 @@ async fn apply_node_upsert_inner(
     };
     // A row that fails its subtype's validation is retried in two steps, each logged:
     // first as the same subtype with its bucket cut down to the one field the subtype
-    // has and that is valid (the owner of a private collection stays verbatim, so a later
-    // local edit pushes it back and never strips it); then, if even that is refused, under
+    // has and that is valid (a collection's owner, a person's `auth_status`; for a plain
+    // cloud row of the base type too, so it never demotes the local subtype; the owner
+    // of a private collection stays verbatim, so a later local edit pushes it back and
+    // never strips it, and the writer puts the cut-off keys of either bucket back before
+    // a PATCH); then, if even that is refused, under
     // the base type, which has no such bucket at all. A cloud row whose owner itself is
     // unusable can only be held under the base type; the cloud refuses any write that
     // clears or changes an owner (`enforce_private_collection_owner`), so a push of that
@@ -12037,7 +12040,8 @@ mod tests {
         assert_eq!(n.content, "Held");
     }
 
-    /// The keys cut off a row are kept by the cloud (the writer puts them back), and
+    /// The keys cut off a row are kept by the cloud (the writer puts them back, for a
+    /// `sync-collection` bucket and for a `sync-person` bucket alike), and
     /// nothing is held on this side: a later cloud row, valid or changed, applies.
     #[tokio::test]
     async fn a_cut_down_row_takes_the_next_cloud_update() {

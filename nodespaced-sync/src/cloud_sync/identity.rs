@@ -259,19 +259,29 @@ fn profile_fields_update(person: &nodespace_core::Node, jwt: &str) -> Option<Nod
     })
 }
 
-/// Insert `first_name`/`last_name`/`email` from the JWT profile claims into a person
+/// Fill `first_name`/`last_name`/`email` from the JWT profile claims into a person
 /// property map (the fields core's `person` declares), omitting a field when its claim
-/// is absent. The display name is split at its first space: "New User" is first name
-/// "New" and last name "User"; a single word is a first name only.
+/// is absent. A name field the person already holds non-empty (set by the user) is never
+/// overwritten. The display name is taken as given and split at its first space: the
+/// first word is the first name and the rest, whole, the last name ("Ada King Lovelace"
+/// is "Ada" and "King Lovelace"); a single word is a first name only.
 #[cfg(test)]
 fn apply_profile_fields(person_props: &mut serde_json::Map<String, serde_json::Value>, jwt: &str) {
+    let empty = |props: &serde_json::Map<String, serde_json::Value>, key: &str| {
+        props
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.trim().is_empty())
+    };
     if let Some(name) = jwt_name(jwt) {
-        let (first, last) = match name.split_once(' ') {
+        let (first, last) = match name.trim().split_once(' ') {
             Some((first, last)) => (first, last.trim()),
-            None => (name.as_str(), ""),
+            None => (name.trim(), ""),
         };
-        person_props.insert("first_name".into(), serde_json::json!(first));
-        if !last.is_empty() {
+        if !first.is_empty() && empty(person_props, "first_name") {
+            person_props.insert("first_name".into(), serde_json::json!(first));
+        }
+        if !last.is_empty() && empty(person_props, "last_name") {
             person_props.insert("last_name".into(), serde_json::json!(last));
         }
     }
@@ -915,6 +925,9 @@ mod tests {
         );
         ns.create_node(local).await.unwrap();
 
+        // The "weird" status is cut, so the row carries no status to apply; the local
+        // `bound` survives only because core deep-merges the row's properties onto the
+        // node's (it is not restored by the apply path itself).
         for (status, expected) in [("bound", Some("bound")), ("weird", Some("bound"))] {
             let current = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
             let cloud = Node::new_with_id(
@@ -958,5 +971,108 @@ mod tests {
         let held = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
         assert_eq!(held.node_type, "person");
         assert_eq!(held.properties["person"]["first_name"], "Grace");
+    }
+
+    /// The profile never overwrites a name the user set, fills the empty ones, and
+    /// keeps a multi-word name whole after the first word.
+    #[test]
+    fn profile_fields_fill_empty_names_and_keep_user_set_ones() {
+        use base64::Engine as _;
+        let jwt = |name: &str| {
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+                r#"{{"sub":"u","email":"e@x.dev","user_metadata":{{"full_name":"{name}"}}}}"#
+            ));
+            format!("hdr.{payload}.sig")
+        };
+        let apply = |props: serde_json::Value, name: &str| {
+            let mut m = props.as_object().unwrap().clone();
+            apply_profile_fields(&mut m, &jwt(name));
+            serde_json::Value::Object(m)
+        };
+        assert_eq!(
+            apply(serde_json::json!({}), "Ada King Lovelace"),
+            serde_json::json!({ "first_name": "Ada", "last_name": "King Lovelace", "email": "e@x.dev" })
+        );
+        assert_eq!(
+            apply(
+                serde_json::json!({ "first_name": "Countess" }),
+                "Ada Lovelace"
+            ),
+            serde_json::json!({ "first_name": "Countess", "last_name": "Lovelace", "email": "e@x.dev" })
+        );
+        assert_eq!(
+            apply(
+                serde_json::json!({ "first_name": "A", "last_name": "L" }),
+                "Ada Lovelace"
+            ),
+            serde_json::json!({ "first_name": "A", "last_name": "L", "email": "e@x.dev" })
+        );
+        assert_eq!(
+            apply(serde_json::json!({ "first_name": " " }), "Ada"),
+            serde_json::json!({ "first_name": "Ada", "email": "e@x.dev" })
+        );
+    }
+
+    /// A plain `collection` cloud row with a valid owner and an unknown key, applied onto
+    /// a local `sync-collection`, keeps the type and the owner and drops the key.
+    #[tokio::test]
+    async fn a_plain_collection_row_with_an_owner_and_an_unknown_key_keeps_owner_and_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = typed_service(dir.path()).await;
+        let local = Node::new_with_id(
+            CLOUD_ID.to_string(),
+            "sync-collection".to_string(),
+            "Old".to_string(),
+            serde_json::json!({}),
+        );
+        ns.create_node(local).await.unwrap();
+        let cloud = Node::new_with_id(
+            CLOUD_ID.to_string(),
+            "collection".to_string(),
+            "New".to_string(),
+            serde_json::json!({ "sync-collection": { "owner_person_id": "p-1", "unknown": 1 } }),
+        );
+        apply_node_upsert(&ns, CLOUD_ID, &cloud, 10, None)
+            .await
+            .unwrap();
+        let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
+        assert_eq!(after.node_type, "sync-collection");
+        assert_eq!(after.content, "New");
+        assert_eq!(
+            after.properties["sync-collection"]["owner_person_id"],
+            "p-1"
+        );
+        assert!(after.properties["sync-collection"].get("unknown").is_none());
+    }
+
+    /// The same for a person row: a valid `auth_status` and an extra key land as the
+    /// valid status only, and the local node stays a `sync-person`.
+    #[tokio::test]
+    async fn a_person_row_with_a_valid_status_and_an_extra_key_keeps_status_and_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = typed_service(dir.path()).await;
+        let local = Node::new_with_id(
+            CLOUD_ID.to_string(),
+            SYNC_PERSON_TYPE.to_string(),
+            String::new(),
+            serde_json::json!({ "sync-person": { "auth_status": "local" } }),
+        );
+        ns.create_node(local).await.unwrap();
+        let cloud = Node::new_with_id(
+            CLOUD_ID.to_string(),
+            "person".to_string(),
+            String::new(),
+            serde_json::json!({
+                "person": { "first_name": "Ada" },
+                "sync-person": { "auth_status": "bound", "extra": 1 }
+            }),
+        );
+        apply_node_upsert(&ns, CLOUD_ID, &cloud, 10, None)
+            .await
+            .unwrap();
+        let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
+        assert_eq!(after.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(auth_status_of(&after), Some("bound"));
+        assert!(after.properties["sync-person"].get("extra").is_none());
     }
 }

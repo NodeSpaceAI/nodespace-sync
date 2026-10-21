@@ -53,6 +53,13 @@ pub const SYNC_COLLECTION_TYPE: &str = nodespace_sync::node_kinds::SYNC_COLLECTI
 pub const OWNER_PERSON_FIELD: &str = "owner_person_id";
 
 /// The field of `sync-person` that records whether the person is bound to an account.
+/// Its values (`local`/`bound`) are not the vocabulary of the settings node's
+/// `auth_status` (`local`/`connected`).
+///
+/// DO NOT wire a production writer before deciding: (1) local-only versus synced. As
+/// synced content, a stale `local` from one device can overwrite a `bound` written by
+/// another. (2) 0.1.4 interop: a 0.1.4 device demotes a person row that carries a
+/// non-empty `sync-person` bucket. Every writer today is `#[cfg(test)]`.
 pub const AUTH_STATUS_FIELD: &str = "auth_status";
 
 /// The values of `auth_status`: a person not yet bound, and a bound one.
@@ -285,7 +292,12 @@ pub async fn ensure_schemas(ns: &Arc<NodeService>) -> Result<(), NodeServiceErro
         (SYNC_COLLECTION_TYPE, collection_schema_params()),
     ] {
         match ns.get_node(name).await? {
-            Some(existing) if existing.node_type == SCHEMA_NODE_TYPE => continue,
+            Some(existing) if existing.node_type == SCHEMA_NODE_TYPE => {
+                if name == SYNC_PERSON_TYPE {
+                    add_missing_auth_status_field(ns).await?;
+                }
+                continue;
+            }
             // A node of another type under the subtype's name is not its schema:
             // never adopted, and the schema cannot be created over it.
             Some(existing) => {
@@ -308,6 +320,37 @@ pub async fn ensure_schemas(ns: &Arc<NodeService>) -> Result<(), NodeServiceErro
         }
     }
     Ok(())
+}
+
+/// A database created before `sync-person` had `auth_status` holds the schema with no
+/// field. Add the field to it, and change nothing else. Idempotent: a schema that
+/// declares the field is left alone, and a concurrent adder is tolerated.
+async fn add_missing_auth_status_field(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
+    let declared = |schema: &nodespace_core::models::SchemaNode| {
+        schema.fields.iter().any(|f| f.name == AUTH_STATUS_FIELD)
+    };
+    let Some(schema) = ns.get_schema_node(SYNC_PERSON_TYPE).await? else {
+        return Ok(());
+    };
+    if declared(&schema) {
+        return Ok(());
+    }
+    let field = person_schema_params()["fields"][0].clone();
+    let params = json!({ "schema_id": SYNC_PERSON_TYPE, "add_fields": [field] });
+    match nodespace_core::schema::handle_update_schema(ns, params).await {
+        Ok(_) => Ok(()),
+        Err(_)
+            if ns
+                .get_schema_node(SYNC_PERSON_TYPE)
+                .await?
+                .is_some_and(|s| declared(&s)) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(NodeServiceError::InitializationError(format!(
+            "add {AUTH_STATUS_FIELD} to the {SYNC_PERSON_TYPE} schema: {e}"
+        ))),
+    }
 }
 
 /// How many times a retype re-reads a node after losing the optimistic version
@@ -730,6 +773,53 @@ mod tests {
             text(&person)
         );
         assert!(!text(&collection).contains(AUTH_STATUS_FIELD));
+    }
+
+    /// A database whose `sync-person` schema was created without `auth_status` gets the
+    /// field on the next `ensure_schemas`, and nothing else changes; a second pass is a
+    /// no-op.
+    #[tokio::test]
+    async fn an_existing_sync_person_schema_gets_auth_status_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        // The schema as an earlier version created it: no field.
+        nodespace_core::schema::handle_create_schema(
+            &ns,
+            json!({ "name": SYNC_PERSON_TYPE, "extends": PERSON, "fields": [] }),
+        )
+        .await
+        .unwrap();
+        let fields = |ns: &Arc<NodeService>| {
+            let ns = ns.clone();
+            async move {
+                ns.get_schema_node(SYNC_PERSON_TYPE)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .fields
+                    .into_iter()
+                    .map(|f| f.name)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert!(fields(&ns).await.is_empty());
+
+        ensure_schemas(&ns).await.unwrap();
+        assert_eq!(fields(&ns).await, vec![AUTH_STATUS_FIELD.to_string()]);
+        let schema = ns.get_schema_node(SYNC_PERSON_TYPE).await.unwrap().unwrap();
+        assert_eq!(schema.extends.as_deref(), Some(PERSON));
+
+        ensure_schemas(&ns).await.unwrap();
+        assert_eq!(fields(&ns).await, vec![AUTH_STATUS_FIELD.to_string()]);
+        // And a person can now be given a status.
+        let p = create(
+            &ns,
+            SYNC_PERSON_TYPE,
+            "",
+            json!({ "sync-person": { "auth_status": "bound" } }),
+        )
+        .await;
+        assert_eq!(p.properties["sync-person"]["auth_status"], "bound");
     }
 
     /// A pulled row is cut down to what the subtype accepts: a valid `auth_status`
