@@ -402,7 +402,11 @@ impl ChatPolicyTask {
         ChatSyncSnapshot {
             value: self.gate.setting().state(),
             upload_count,
-            collection_ready: self.gate.private_collection().is_some(),
+            // Ready means chats can be sent now: the collection is recorded AND the
+            // workspace has reported the type family (the writer holds chats back until
+            // it has, and the recorded id is trusted until `verify_collection` runs).
+            collection_ready: self.gate.private_collection().is_some()
+                && self.typed_wire.is_typed(),
             workspace_name: self
                 .sync_state
                 .lock()
@@ -466,7 +470,7 @@ impl ChatPolicyTask {
                     permission: false,
                     message: format!("{e:#}"),
                 })?;
-            if self.gate.private_collection().is_none() {
+            if self.gate.private_collection().is_none() || !self.typed_wire.is_typed() {
                 return Err(ChatSyncError::Local(
                     if self.typed_wire.is_typed() {
                         "this database has not bound a person to the workspace yet"
@@ -515,7 +519,6 @@ impl ChatPolicyTask {
         let mut recorded_once = false;
         let mut sweep_owed = false;
         let mut untyped_noted = false;
-        let mut was_typed = false;
         let mut collection_verified = false;
         let mut next_verify: Option<tokio::time::Instant> = None;
         let mut last_verify_warn: Option<tokio::time::Instant> = None;
@@ -566,19 +569,10 @@ impl ChatPolicyTask {
                     }
                 }
             }
-            let typed = self.typed_wire.is_typed();
-            if sweep_owed_after_pass(
-                had_collection,
-                self.gate.private_collection().is_some(),
-                was_typed,
-                typed,
-            ) {
-                // Chats that were waiting for a collection, or for the workspace to
-                // report the type family (the writer holds an admitted chat back until
-                // then), can go now.
+            if !had_collection && self.gate.private_collection().is_some() {
+                // Chats that were waiting for a collection can go now.
                 sweep_owed = true;
             }
-            was_typed = typed;
 
             // Record what was created here before any switch-on can need it.
             if !recorded_once {
@@ -604,10 +598,20 @@ impl ChatPolicyTask {
                         }
                     }
                 }
-                if sweep_owed && !switch_on_owed {
+                // The writer holds an admitted chat back until the workspace has reported
+                // its type family, so a kick before that sends nothing and would be spent:
+                // the sweep stays owed until the probe has answered. The collection id
+                // recorded by an earlier session is trusted until `verify_collection`
+                // has run in this one (the writer's own typed check is what protects the
+                // first seconds).
+                if sweep_owed && !switch_on_owed && self.typed_wire.is_typed() {
                     // Upload what is owed.
                     self.sweep_kick.send_modify(|g| *g = g.wrapping_add(1));
                     sweep_owed = false;
+                }
+                if !self.typed_wire.is_typed() {
+                    // Check again soon instead of waiting out the poll interval.
+                    retry = true;
                 }
             } else if retry_for_missing_collection(state, self.typed_wire.is_typed()) {
                 retry = true;
@@ -638,18 +642,6 @@ impl ChatPolicyTask {
             }
         }
     }
-}
-
-/// Does this pass owe the push sweep a kick? Yes when the private collection appeared, or
-/// when the workspace reported the type family while a collection is recorded: until
-/// then the writer holds every admitted chat back, so nothing else would send them.
-fn sweep_owed_after_pass(
-    had_collection: bool,
-    has_collection: bool,
-    was_typed: bool,
-    typed: bool,
-) -> bool {
-    (!had_collection && has_collection) || (has_collection && typed && !was_typed)
 }
 
 /// With chat sync on and no private collection yet: should the task try again soon? Not
@@ -1091,21 +1083,6 @@ mod tests {
         assert!(!retry_for_missing_collection(SettingState::Off, true));
     }
 
-    /// A recorded collection with an untyped workspace holds the chats back in the writer,
-    /// so the pass that sees the workspace become typed owes the sweep a kick; so does the
-    /// pass that sees the collection appear. Nothing is owed without a collection or when
-    /// nothing changed.
-    #[test]
-    fn the_sweep_is_owed_when_the_collection_appears_or_the_workspace_becomes_typed() {
-        // had, has, was_typed, typed
-        assert!(sweep_owed_after_pass(false, true, true, true));
-        assert!(sweep_owed_after_pass(true, true, false, true));
-        assert!(!sweep_owed_after_pass(true, true, true, true));
-        assert!(!sweep_owed_after_pass(true, true, false, false));
-        assert!(!sweep_owed_after_pass(false, false, false, true));
-        assert!(!sweep_owed_after_pass(true, false, false, true));
-    }
-
     /// Before a person is bound there is nobody to own the collection: nothing is sent.
     #[tokio::test]
     async fn no_private_collection_is_created_before_a_person_is_bound() {
@@ -1368,6 +1345,75 @@ mod tests {
             ChatSyncError::NotConnected,
             "the door closes with the task"
         );
+    }
+
+    /// A recorded private collection from an earlier session does not make the setting
+    /// ready while this session's workspace has not reported the type family: the
+    /// snapshot says not ready, turning on is refused before the row is written and
+    /// before any chat is lifted, and the setting stays off.
+    #[tokio::test]
+    async fn a_recorded_collection_is_not_ready_while_the_workspace_is_untyped() {
+        let f = fixture(cloud_with_pref("[]")).await;
+        f.task.typed_wire.set_level(0);
+        f.task
+            .gate
+            .setting()
+            .set_private_collection(Some(&private_collection_id(PERSON)));
+        let snapshot = f.task.snapshot().await;
+        assert!(!snapshot.collection_ready, "recorded but untyped");
+
+        let err = f.task.set(true, 1).await.unwrap_err();
+        assert!(
+            matches!(&err, ChatSyncError::Local(m) if m.contains("restricts private collections")),
+            "{err:?}"
+        );
+        assert!(!f.task.gate.allows_chats(), "still off");
+        assert!(
+            requests_to(&f.seen, "member_sync_preferences").is_empty(),
+            "the row was not written"
+        );
+        assert!(
+            f.task.local.get_parent(CHAT).await.unwrap().is_some(),
+            "no chat was lifted"
+        );
+
+        f.task.typed_wire.set_level(1);
+        assert!(f.task.snapshot().await.collection_ready);
+    }
+
+    /// Chat sync is on and a collection is recorded, but the workspace has not reported
+    /// its type family: the writer holds every admitted chat back, so the sweep is not
+    /// kicked (a kick would be spent). The pass that finds the workspace typed kicks it.
+    #[tokio::test]
+    async fn the_sweep_is_kicked_once_the_workspace_becomes_typed() {
+        let mut f = fixture(cloud_with_pref(r#"[{"sync_ai_chats":true}]"#)).await;
+        f.task.typed_wire.set_level(0);
+        f.task
+            .gate
+            .setting()
+            .set_private_collection(Some(&private_collection_id(PERSON)));
+        let hub = ChatPolicyHub::default();
+        f.task.hub = hub.clone();
+        let typed = f.task.typed_wire.clone();
+        let cancel = f.task.cancel.clone();
+        let handle = tokio::spawn(f.task.run());
+        registered(&hub).await;
+        // A command makes the task run a full pass now.
+        hub.get().await.unwrap();
+        hub.get().await.unwrap();
+        assert!(
+            !f.sweep_rx.has_changed().unwrap(),
+            "no kick while the workspace is untyped"
+        );
+        typed.set_level(1);
+        hub.get().await.unwrap();
+        hub.get().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), f.sweep_rx.changed())
+            .await
+            .expect("the sweep is kicked once the workspace is typed")
+            .unwrap();
+        cancel.cancel();
+        let _ = handle.await;
     }
 
     /// A session that connects with chat sync on: the task reads the row, makes the

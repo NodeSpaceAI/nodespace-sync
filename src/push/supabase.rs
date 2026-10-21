@@ -50,9 +50,9 @@ use crate::conflict_journal::{ConflictCause, SupersededEdit};
 use crate::echo::{cloud_version_for_echo, EchoGuard};
 use crate::merge::{ContentMerge, StructuralVerdict};
 use crate::push::postgrest::{
-    BuiltInNotClassified, BuiltInWithheld, ChatNotClassified, ChatWithheld, CloudNodeProbe,
-    FkViolation, InsertNodeOutcome, MemberPermission, PostgrestWriter, WriteOutcome, COL_IN_NODE,
-    COL_OUT_NODE,
+    BuiltInNotClassified, BuiltInWithheld, ChatAwaitingTypedWorkspace, ChatNotClassified,
+    ChatWithheld, CloudNodeProbe, FkViolation, InsertNodeOutcome, MemberPermission,
+    PostgrestWriter, WriteOutcome, COL_IN_NODE, COL_OUT_NODE,
 };
 
 /// Build the [`NodeVersionInfo`] the [`ConflictResolver`] needs for one side.
@@ -626,6 +626,14 @@ async fn drain_pending_deletes_collecting(
                     "pending delete retry: an AI chat's delete is never sent"
                 );
                 cleared.push(node_id.clone());
+            }
+            // An admitted chat's delete waits for the workspace to report the type
+            // family: kept for the next drain, and the ones behind it go on.
+            Err(e) if e.downcast_ref::<ChatAwaitingTypedWorkspace>().is_some() => {
+                debug!(
+                    node_id,
+                    "pending delete retry: the workspace is not typed yet — the outbox keeps the chat's delete"
+                );
             }
             // A built-in item's delete is never sent (the cloud holds none).
             Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
@@ -2709,6 +2717,15 @@ where
                     node_id,
                     "supabase push delete: withheld, an AI chat stays on the device"
                 );
+            }
+            // An admitted chat's delete is owed: the workspace has not reported the type
+            // family yet, so it is queued and drained once it has.
+            Err(e) if e.downcast_ref::<ChatAwaitingTypedWorkspace>().is_some() => {
+                debug!(
+                    node_id,
+                    "supabase push delete: the workspace is not typed yet — queued for retry"
+                );
+                self.queue_delete_retry(&node_id).await;
             }
             // A built-in item's delete is never sent and owes the cloud nothing.
             Err(e) if e.downcast_ref::<BuiltInWithheld>().is_some() => {
@@ -5307,6 +5324,61 @@ mod tests {
 
     fn no_fetch(_id: String) -> GateFut {
         Box::pin(async move { Ok(None) })
+    }
+
+    /// The delete of an admitted chat while the workspace has not reported the type family
+    /// is owed, not dropped: it is queued, stays in the outbox through a drain at level 0
+    /// (nothing sent), and goes once the workspace is typed.
+    #[tokio::test]
+    async fn the_delete_of_an_admitted_chat_waits_for_the_typed_workspace_and_is_not_dropped() {
+        let script: Arc<crate::push::test_server::Script> =
+            Arc::new(|_, _| (200, r#"[{"id":"chat-del","version":4}]"#.to_string()));
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, state, _path) = delete_harness(script, dir.path()).await;
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        setting.record_created_here("chat-del");
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting);
+        gate.note_chat("chat-del");
+        consumer.writer = consumer.writer.clone().with_chat_gate(gate);
+        assert!(!consumer.writer.typed_wire().is_typed());
+
+        consumer
+            .handle_node_delete("chat-del".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["chat-del".to_string()],
+            "the delete is owed"
+        );
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            0
+        );
+        assert_eq!(
+            state.lock().await.pending_deletes().to_vec(),
+            vec!["chat-del".to_string()],
+            "a drain at level 0 keeps it"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+
+        consumer
+            .writer
+            .typed_wire()
+            .set_level(crate::typed_wire::REQUIRED_LEVEL);
+        assert_eq!(
+            retry_pending_deletes(&consumer.writer, "jwt", &state).await,
+            1
+        );
+        assert!(state.lock().await.pending_deletes().is_empty());
+        assert!(!seen.lock().unwrap().is_empty(), "the delete went out");
     }
 
     /// A local delete the cloud never received must be parked durably and re-sent.

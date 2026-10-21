@@ -66,7 +66,10 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
         "\npub fn ",
         "\nfn ",
         "\n    pub async fn ",
+        "\n    pub(crate) async fn ",
+        "\n    pub(crate) fn ",
         "\n    async fn ",
+        "\n    fn ",
     ]
     .iter()
     .filter_map(|m| rest.find(m))
@@ -204,8 +207,8 @@ fn the_pull_entry_points_consult_the_chat_gate() {
     }
 }
 
-/// The public methods of `PostgrestWriter`, read from its source, so a method added later
-/// is covered without anyone extending a list.
+/// The public methods of `PostgrestWriter` (`pub` and `pub(crate)`, async or not), read from
+/// its source, so a method added later is covered without anyone extending a list.
 fn writer_method_names() -> Vec<String> {
     let src = fs::read_to_string(root().join("src/push/postgrest.rs")).unwrap();
     let start = src
@@ -213,40 +216,92 @@ fn writer_method_names() -> Vec<String> {
         .expect("the writer impl block");
     let impl_src = &src[start..];
     let end = impl_src.find("\n}\n").expect("end of the impl block");
-    impl_src[..end]
-        .split("\n    pub async fn ")
-        .skip(1)
-        .map(|chunk| {
-            chunk
-                .split(['(', '<'])
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        })
-        .collect()
+    let mut names = Vec::new();
+    for line in impl_src[..end].lines() {
+        // A method of the impl block: four spaces of indent, then the declaration.
+        let Some(decl) = line.strip_prefix("    ") else {
+            continue;
+        };
+        let decl = decl
+            .strip_prefix("pub(crate) ")
+            .or_else(|| decl.strip_prefix("pub "));
+        let Some(decl) = decl else { continue };
+        let decl = decl.strip_prefix("async ").unwrap_or(decl);
+        if let Some(rest) = decl.strip_prefix("fn ") {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            names.push(name);
+        }
+    }
+    names
 }
 
-/// No file outside the reviewed callers names ANY public writer method as a call, whatever
-/// the variable holding the writer is called. (`WRITER_CALLS` only knows the spellings
-/// somebody thought of.) A method name shared with a type of the local store is excluded
-/// by requiring the call to follow a writer-like receiver word.
+/// Builders and accessors of the writer: they send nothing.
+const WRITER_NON_REQUEST_METHODS: &[&str] = &[
+    "new",
+    "with_chat_gate",
+    "with_known_edges",
+    "known_edges",
+    "with_built_in_gate",
+    "with_typed_wire",
+    "chat_gate",
+    "built_in_gate",
+    "typed_wire",
+    "exists_locally",
+];
+
+/// Names a type of the local store shares with the writer (`NodeService::delete_node`...):
+/// a call through any receiver is not proof of a writer call, so for these the receiver
+/// must look like a writer.
+const AMBIGUOUS_NAMES: &[&str] = &[
+    "delete_node",
+    "insert_node",
+    "update_node",
+    "delete_relationship",
+];
+
+fn squeezed(src: &str) -> String {
+    src.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// No file outside the reviewed callers names ANY writer method as a call, whatever the
+/// variable holding the writer is called, however the call is wrapped over lines, and
+/// whether it is a method call (`.name(`) or a path call (`PostgrestWriter::name(`).
+/// (`WRITER_CALLS` only knows the spellings somebody thought of.)
 #[test]
 fn no_unreviewed_file_calls_any_writer_method() {
-    let names = writer_method_names();
+    let names: Vec<String> = writer_method_names()
+        .into_iter()
+        .filter(|n| !WRITER_NON_REQUEST_METHODS.contains(&n.as_str()))
+        .collect();
     assert!(
         names.len() >= 15,
         "the guard read {} writer methods; the parse is off",
         names.len()
     );
+    assert!(
+        names.iter().any(|n| n == "child_edge_orders"),
+        "the parse must see the pub(crate) and plain methods alike"
+    );
     for (file, src) in production_sources() {
         if WRITER_CALLERS.contains(&file.as_str()) {
             continue;
         }
+        let flat = squeezed(&src);
         for name in &names {
-            for receiver in ["writer", "pw", "w", "poster", "cloud", "postgrest"] {
-                let call = format!("{receiver}.{name}(");
+            let mut calls = vec![format!(".{name}("), format!("::{name}(")];
+            if AMBIGUOUS_NAMES.contains(&name.as_str()) {
+                calls = ["writer", "pw", "w", "poster", "cloud", "postgrest"]
+                    .iter()
+                    .map(|r| format!("{r}.{name}("))
+                    .chain([format!("PostgrestWriter::{name}(")])
+                    .collect();
+            }
+            for call in calls {
                 assert!(
-                    !src.contains(&call),
+                    !flat.contains(&call),
                     "{file} calls the cloud writer ({call}). Route the new path through the chat \
                      policy with a test that a chat never reaches the cloud through it, then add \
                      the file to WRITER_CALLERS."
@@ -256,14 +311,57 @@ fn no_unreviewed_file_calls_any_writer_method() {
     }
 }
 
-/// The one place the writer judges a subject also holds an admitted chat back while the
-/// workspace has not reported the type family: the private collection id outlives the
-/// session, the probe starts again at level 0.
+/// Every public method of the writer that is not a builder names its subject to the chat
+/// gate (`self.permit...`), `pub(crate)` ones included. (The typed-level hold that sits in
+/// `permit` is pinned by a behavioural test in the writer's own tests.)
 #[test]
-fn the_writer_gate_holds_an_admitted_chat_below_the_typed_level() {
+fn every_public_writer_method_consults_the_chat_gate_including_pub_crate() {
     let src = fs::read_to_string(root().join("src/push/postgrest.rs")).unwrap();
+    let start = src
+        .find("impl PostgrestWriter {")
+        .expect("the writer impl block");
+    let impl_src = &src[start..];
+    let impl_src = &impl_src[..impl_src.find("\n}\n").expect("end of the impl block")];
+    let mut checked = 0;
+    for name in writer_method_names() {
+        if WRITER_NON_REQUEST_METHODS.contains(&name.as_str()) {
+            continue;
+        }
+        let body = fn_body(impl_src, &name);
+        assert!(
+            body.contains("self.permit"),
+            "PostgrestWriter::{name} sends a request without consulting the chat gate"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 15, "the guard checked {checked} methods");
+}
+
+/// A production writer's config always carries the session's typed-wire handle (or one the
+/// caller probed): left at the default it reads level 0 for the whole run and the writer
+/// holds every admitted chat back, so a path built without it quietly never sends one.
+#[test]
+fn every_production_writer_config_is_given_a_typed_wire() {
+    let mut seen = 0;
+    for (file, src) in production_sources() {
+        if file == "src/push/postgrest.rs" {
+            continue; // the definition itself
+        }
+        let flat = squeezed(&src);
+        let mut from = 0;
+        while let Some(i) = flat[from..].find("PostgrestConfig::new(") {
+            let at = from + i;
+            seen += 1;
+            let window = &flat[at..(at + 400).min(flat.len())];
+            assert!(
+                window.contains(".with_typed_wire("),
+                "{file}: a PostgrestConfig is built without `.with_typed_wire(..)`"
+            );
+            from = at + 1;
+        }
+    }
     assert!(
-        fn_body(&src, "permit").contains("is_typed()"),
-        "PostgrestWriter::permit must hold an admitted chat back until the workspace is typed"
+        seen >= 2,
+        "expected the session and migration configs; saw {seen}"
     );
 }

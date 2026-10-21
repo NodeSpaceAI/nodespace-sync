@@ -526,13 +526,36 @@ impl std::fmt::Display for ChatWithheld {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "request withheld: {} is an AI chat or under one, and chat sync is off",
+            "request withheld: {} is an AI chat or under one that may not leave this device \
+             (chat sync is off, the chat is not one this device created, or the request \
+             would put it outside the private collection)",
             self.id
         )
     }
 }
 
 impl std::error::Error for ChatWithheld {}
+
+/// A request for an admitted chat (chat sync is on) was not sent because the workspace has
+/// not reported the type family yet in this session. Not final: the probe settles it, so a
+/// caller that owes the request a retry (a queued delete) keeps it.
+#[derive(Debug)]
+pub struct ChatAwaitingTypedWorkspace {
+    pub id: String,
+}
+
+impl std::fmt::Display for ChatAwaitingTypedWorkspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "request postponed: {} is an AI chat and the workspace has not reported that it \
+             restricts private collections yet",
+            self.id
+        )
+    }
+}
+
+impl std::error::Error for ChatAwaitingTypedWorkspace {}
 
 /// A request was not sent because the local store could not say whether it names an AI
 /// chat (or something under one) while chat sync is off. Withheld like a chat, but not
@@ -547,7 +570,7 @@ impl std::fmt::Display for ChatNotClassified {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "request withheld: could not tell whether {} is an AI chat or under one, and chat sync is off",
+            "request withheld: could not tell whether {} is an AI chat or under one",
             self.id
         )
     }
@@ -666,7 +689,7 @@ impl PostgrestWriter {
             // for the probe here instead of relying on the collection having been made
             // at a typed level in an earlier session.
             (Judgement::Permitted, true) if !self.config.typed_wire.is_typed() => {
-                Err(anyhow::Error::new(ChatWithheld {
+                Err(anyhow::Error::new(ChatAwaitingTypedWorkspace {
                     id: what.to_string(),
                 }))
             }
@@ -1272,6 +1295,18 @@ impl PostgrestWriter {
                 .unwrap_or_default(),
         )
         .await?;
+        // The private collection is a member_of target, never a has_child parent.
+        if edge.get("relationship_type").and_then(Value::as_str) == Some("has_child") {
+            if let Some(c) = self.chat_gate.private_collection() {
+                let ends = [
+                    edge.get("in_node").and_then(Value::as_str),
+                    edge.get("out_node").and_then(Value::as_str),
+                ];
+                if ends.contains(&Some(c.as_str())) {
+                    return Err(anyhow::Error::new(ChatWithheld { id: c }));
+                }
+            }
+        }
         self.post_relationship(jwt, edge, "return=minimal, resolution=merge-duplicates")
             .await
     }
@@ -3782,6 +3817,10 @@ mod tests {
         json!({ "id": "chat-1", "node_type": "ai-chat-native", "content": "Private", "version": 1 })
     }
 
+    fn is_awaiting(err: &anyhow::Error) -> bool {
+        err.downcast_ref::<ChatAwaitingTypedWorkspace>().is_some()
+    }
+
     fn is_withheld(err: &anyhow::Error) -> bool {
         err.downcast_ref::<ChatWithheld>().is_some()
     }
@@ -4284,21 +4323,21 @@ mod tests {
             .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
             .await
             .unwrap_err();
-        assert!(is_withheld(&e), "insert_node_with_member_of: {e:#}");
+        assert!(is_awaiting(&e), "insert_node_with_member_of: {e:#}");
         let e = writer.insert_node("jwt", &chat_row(), 1).await.unwrap_err();
-        assert!(is_withheld(&e), "insert_node: {e:#}");
+        assert!(is_awaiting(&e), "insert_node: {e:#}");
         let e = writer
             .update_node("jwt", "chat-1", &chat_row(), 1, 2)
             .await
             .unwrap_err();
-        assert!(is_withheld(&e), "update_node: {e:#}");
+        assert!(is_awaiting(&e), "update_node: {e:#}");
         let e = writer.delete_node("jwt", "chat-1").await.unwrap_err();
-        assert!(is_withheld(&e), "delete_node: {e:#}");
+        assert!(is_awaiting(&e), "delete_node: {e:#}");
         let e = writer
             .ensure_member_of("jwt", "chat-1", PRIVATE, None)
             .await
             .unwrap_err();
-        assert!(is_withheld(&e), "ensure_member_of: {e:#}");
+        assert!(is_awaiting(&e), "ensure_member_of: {e:#}");
         assert!(
             requests.lock().unwrap().is_empty(),
             "nothing reached the cloud below the required level: {:?}",
@@ -4315,6 +4354,75 @@ mod tests {
             1,
             "the chat is sent once the workspace is typed"
         );
+    }
+
+    /// An admitted chat's edges may lead only into the member's private collection or to
+    /// another part of the same chat. A membership of any other collection, a has_child
+    /// under a shared page and a mention of a note are refused before any request; the
+    /// chat's own filing and its edge to a message are sent.
+    #[tokio::test]
+    async fn an_admitted_chats_edges_stay_inside_the_chat_and_its_private_collection() {
+        let gate = on_gate(&["chat-1", "msg-1"]);
+        gate.note_chat("chat-1");
+        gate.note_chat("msg-1");
+        let (writer, requests) = recording_writer(gate).await;
+        writer.typed_wire().set_level(1);
+        let edge = |kind: &str, i: &str, o: &str| json!({ "id": "e", "in_node": i, "out_node": o, "relationship_type": kind, "properties": {} });
+        // Refused: no request may leave.
+        let e = writer
+            .ensure_member_of("jwt", "chat-1", "shared-coll", None)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "member_of a shared collection: {e:#}");
+        let e = writer
+            .insert_relationship("jwt", &edge("has_child", "shared-page", "chat-1"))
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "has_child under a shared page: {e:#}");
+        let e = writer
+            .insert_relationship("jwt", &edge("mention", "chat-1", "some-note"))
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "a mention of a note: {e:#}");
+        let e = writer
+            .insert_relationship("jwt", &edge("has_child", PRIVATE, "chat-1"))
+            .await
+            .unwrap_err();
+        assert!(
+            is_withheld(&e),
+            "has_child under the private collection: {e:#}"
+        );
+        let e = writer
+            .delete_member_of("jwt", "chat-1", "shared-coll")
+            .await
+            .unwrap_err();
+        assert!(
+            is_withheld(&e),
+            "delete member_of a shared collection: {e:#}"
+        );
+        let e = writer
+            .member_of_edges_present("jwt", &[("chat-1".to_string(), "shared-coll".to_string())])
+            .await
+            .unwrap_err();
+        assert!(
+            is_withheld(&e),
+            "probe member_of a shared collection: {e:#}"
+        );
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "nothing was sent: {:?}",
+            requests.lock().unwrap()
+        );
+        // Allowed.
+        writer
+            .ensure_member_of("jwt", "chat-1", PRIVATE, None)
+            .await
+            .expect("the chat's filing");
+        writer
+            .insert_relationship("jwt", &edge("has_child", "chat-1", "msg-1"))
+            .await
+            .expect("the chat's edge to its message");
+        assert_eq!(requests.lock().unwrap().len(), 2);
     }
 
     /// With chat sync on, a chat this database did not create (it came from the cloud)

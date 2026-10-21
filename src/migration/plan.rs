@@ -266,6 +266,10 @@ impl MigrationPlan {
                 not_migratable += 1;
             } else if !writer.chat_gate().permits_node(&n).await {
                 chats_kept_on_device += 1;
+            } else if !writer.typed_wire().is_typed() && writer.chat_gate().admits_chat(&n).await {
+                // Admitted, but the writer holds a chat back until the workspace has
+                // reported its type family: kept for the live sweep, not a failure.
+                chats_kept_on_device += 1;
             } else {
                 match writer.built_in_gate().judge_node(&n.id).await {
                     BuiltInVerdict::Clear => {}
@@ -961,6 +965,46 @@ mod tests {
             !chat_attempts(&h.mock.lock().unwrap()).is_empty(),
             "the chat was offered to the cloud"
         );
+    }
+
+    /// An admitted chat is not offered, and not counted as a failure, while the migration's
+    /// writer has no answer about the workspace's type family: the live sweep sends it
+    /// once the workspace is typed.
+    #[tokio::test]
+    async fn with_chat_sync_on_an_untyped_workspace_the_chat_is_kept_not_failed() {
+        let mut cloud = MockCloud::new(ChatRule::AlwaysRefuse);
+        cloud.landed.insert(LANDING.to_string());
+        let h = harness(cloud).await;
+        h.writer.typed_wire().set_level(0);
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        for n in h.ns.query_nodes(Default::default()).await.unwrap() {
+            if crate::chat_policy::is_chat_family_type(&n.node_type) {
+                setting.record_created_here(&n.id);
+            }
+        }
+        let writer = h
+            .writer
+            .clone()
+            .with_chat_gate(crate::chat_policy::ChatGate::by_type_only().with_setting(setting));
+        let (tx, _rx) = mpsc::channel(64);
+        let report = MigrationPlan::new(
+            MigrationConfig {
+                exclude_node: None,
+                collection: LANDING.into(),
+            },
+            tx,
+        )
+        .run(&h.ns, &writer, "jwt", &CancellationToken::new())
+        .await
+        .expect("the migration completes");
+        assert!(report.chats_kept_on_device > 0);
+        assert!(
+            chat_attempts(&h.mock.lock().unwrap()).is_empty(),
+            "no chat was offered"
+        );
+        assert!(report.ok(), "a held-back chat is not a failure: {report:?}");
     }
 
     #[test]

@@ -640,10 +640,36 @@ impl ChatGate {
                 } else if ja.0 == Judgement::CouldNotClassify || jb.0 == Judgement::CouldNotClassify
                 {
                     (Judgement::CouldNotClassify, false)
+                } else if (ja.1 || jb.1) && !self.edge_stays_in_the_chat(from, to, ja.1, jb.1) {
+                    // An admitted chat's edge may only lead into the member's private
+                    // collection or to another part of the same chat: anything else
+                    // (a membership of a shared collection, a has_child under a shared
+                    // page, a mention of a note) would show the chat to other members.
+                    (Judgement::Chat, false)
                 } else {
                     (Judgement::Permitted, ja.1 || jb.1)
                 }
             }
+        }
+    }
+
+    /// May an edge with an admitted-chat end cross? `a_admitted` / `b_admitted` say which
+    /// ends are admitted chats (or under one). Yes when both ends are (an edge inside
+    /// the chat: root to message), or when the other end is the member's private
+    /// collection (the chat's filing).
+    fn edge_stays_in_the_chat(
+        &self,
+        from: &str,
+        to: &str,
+        a_admitted: bool,
+        b_admitted: bool,
+    ) -> bool {
+        if a_admitted && b_admitted {
+            return true;
+        }
+        match self.setting.private_collection() {
+            Some(c) => from == c || to == c,
+            None => false,
         }
     }
 
@@ -741,12 +767,24 @@ impl ChatGate {
     /// parent once instead of walking every child's ancestry again.
     pub fn permits_child_of_clear_parent(&self, child: &Node) -> bool {
         if is_chat_family_type(&child.node_type) {
+            // The chat itself may be admitted, but its edge to this clear (shared)
+            // parent never crosses: only the private collection holds an admitted chat.
             self.remember(&child.id);
-            return self.allows_chats()
-                && self.setting.is_created_here(&child.id)
-                && self.setting.private_collection().is_some();
+            return false;
         }
         true
+    }
+
+    /// Is `node` an admitted chat (or under one): permitted to cross, and to be filed in
+    /// the member's private collection?
+    pub async fn admits_chat(&self, node: &Node) -> bool {
+        let (j, in_private) = self
+            .judge_detail(Subject::Node {
+                id: &node.id,
+                node_type: Some(&node.node_type),
+            })
+            .await;
+        j == Judgement::Permitted && in_private
     }
 
     /// [`Self::permits`] for a node the caller already holds.
@@ -1053,8 +1091,13 @@ mod tests {
             .await;
         gate.note_chat("theirs"); // seen as a chat, never created here
         let edge = |from, to| Subject::Edge { from, to };
-        assert!(gate.permits(edge("page-1", "mine")).await);
         assert!(gate.permits(edge("mine", "coll-1")).await);
+        assert!(gate.permits(edge("coll-1", "mine")).await);
+        // An admitted chat under a shared page, or filed anywhere but the private
+        // collection, would show the chat to the other members.
+        assert!(!gate.permits(edge("page-1", "mine")).await);
+        assert!(!gate.permits(edge("mine", "page-1")).await);
+        assert!(!gate.permits(edge("mine", "coll-2")).await);
         assert!(!gate.permits(edge("page-1", "theirs")).await);
         assert!(!gate.permits(edge("mine", "theirs")).await);
         assert!(gate.permits(edge("page-1", "page-2")).await);
@@ -1079,17 +1122,12 @@ mod tests {
         assert!(gate.permits_child_of_clear_parent(&note));
         assert!(!gate.permits_child_of_clear_parent(&chat));
         setting.set_read(Some(true));
-        assert!(
-            !gate.permits_child_of_clear_parent(&chat),
-            "on, but not created here"
-        );
         setting.record_created_here(&chat.id);
+        setting.set_private_collection(Some("coll-1"));
         assert!(
             !gate.permits_child_of_clear_parent(&chat),
-            "created here, but no private collection"
+            "an admitted chat's edge to a clear parent never crosses"
         );
-        setting.set_private_collection(Some("coll-1"));
-        assert!(gate.permits_child_of_clear_parent(&chat));
         assert!(gate.permits_child_of_clear_parent(&note));
     }
 

@@ -374,12 +374,27 @@ impl CloudSyncServiceGrpc for CloudSyncSvc {
                 .chat_sync_setting(),
             node_service.clone(),
         );
+        // The migration's writer asks the workspace for its type family like a session's
+        // writers do: left at level 0 it would hold an admitted chat back (and send
+        // plain type names) for the whole run. An unanswered probe leaves it closed.
+        let typed_wire = nodespace_sync::typed_wire::TypedWire::default();
+        typed_wire.record(
+            &nodespace_sync::typed_wire::probe(
+                &self.config.base_url,
+                &self.config.anon_key,
+                &schema,
+                &jwt,
+            )
+            .await,
+            &schema,
+        );
         let writer = PostgrestWriter::new(
             PostgrestConfig::new(
                 self.config.base_url.clone(),
                 self.config.anon_key.clone(),
                 schema,
-            ),
+            )
+            .with_typed_wire(typed_wire),
             Arc::new(EchoGuard::new()),
         )
         .with_chat_gate(chat_gate)
