@@ -1545,7 +1545,9 @@ pub(super) enum JournaledDrop {
 /// deleting it. A node that carries no data needs no record. Because the delete runs
 /// leaf first, a node with a child left under it (one created after the gather)
 /// is also held rather than cascaded away. `root_id` itself is guarded by the
-/// caller's snapshot version, not by `journaled`.
+/// caller's snapshot version and, when `root_created` is given, its creation time (a
+/// root deleted and created again under the same id restarts its version, so only the
+/// creation time tells it from the one that was journaled), not by `journaled`.
 ///
 /// A node moved out of the subtree since the gather is kept (with everything under it),
 /// and, when `created` is given (node id -> creation time at journaling), so is a node
@@ -1556,27 +1558,67 @@ pub(super) async fn drop_journaled_subtree(
     journaled: &nodespace_sync::conflict_handling::Journaled,
     created: Option<&super::apply::Created>,
     root_at: Option<i64>,
+    root_created: Option<chrono::DateTime<chrono::Utc>>,
     bypass_gate: bool,
 ) -> JournaledDrop {
+    let root = RootGuard {
+        id: root_id,
+        at: root_at,
+        created: root_created,
+    };
     if bypass_gate {
-        return drop_journaled_subtree_inner(ns, root_id, journaled, created, root_at, true).await;
+        return drop_journaled_subtree_inner(ns, root, journaled, created, true).await;
     }
     // Each node's own gate check is a tenant round trip: a stalled tenant must cost one
     // timeout for the whole cascade, not one per node.
     SyncSubtreeAccessGate::bounded_cascade(|| {
-        drop_journaled_subtree_inner(ns, root_id, journaled, created, root_at, false)
+        drop_journaled_subtree_inner(ns, root, journaled, created, false)
     })
     .await
 }
 
+/// What was journaled of the cascade root: the node is still that one only while its
+/// version has not passed `at` and its creation time is `created`.
+#[derive(Clone, Copy)]
+struct RootGuard<'a> {
+    id: &'a str,
+    at: Option<i64>,
+    created: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+enum RootState {
+    Unchanged,
+    /// Edited past the journaled version, or deleted and created again.
+    Changed,
+    Unreadable,
+}
+
+impl RootGuard<'_> {
+    async fn state(&self, ns: &Arc<NodeService>, baseline: Option<i64>) -> RootState {
+        match ns.get_node(self.id).await {
+            Ok(Some(root))
+                if baseline.is_some_and(|at| root.version > at)
+                    || self.created.is_some_and(|at| at != root.created_at) =>
+            {
+                RootState::Changed
+            }
+            Ok(_) => RootState::Unchanged,
+            Err(e) => {
+                warn!(node_id = %self.id, error = %e, "conflict drop: cannot read the root — keeping the rest");
+                RootState::Unreadable
+            }
+        }
+    }
+}
+
 async fn drop_journaled_subtree_inner(
     ns: &Arc<NodeService>,
-    root_id: &str,
+    root: RootGuard<'_>,
     journaled: &nodespace_sync::conflict_handling::Journaled,
     created: Option<&super::apply::Created>,
-    root_at: Option<i64>,
     bypass_gate: bool,
 ) -> JournaledDrop {
+    let root_id = root.id;
     // A local AI chat under the root leaves it first, so neither the delete nor a
     // later pass takes a chat that exists only on this device (ADR-085 §3).
     if !super::apply::move_chats_to_root(ns, root_id).await {
@@ -1587,23 +1629,27 @@ async fn drop_journaled_subtree_inner(
     // The root's own text is journaled by the caller at `root_at` (its snapshot
     // version); without one, the version it has now is the baseline. An edit to the
     // root after that, while the descendants are being deleted, is not on disk.
-    let root_baseline = match root_at {
+    // Fail closed: without a baseline the root cannot be told from an edited one.
+    let root_baseline = match root.at {
         Some(v) => Some(v),
-        None => ns.get_node(root_id).await.ok().flatten().map(|n| n.version),
+        None => match ns.get_node(root_id).await {
+            Ok(n) => n.map(|n| n.version),
+            Err(e) => {
+                warn!(node_id = %root_id, error = %e, "conflict drop: cannot read the root's version — keeping the subtree");
+                return JournaledDrop::Failed;
+            }
+        },
     };
     // Check the root BEFORE touching any descendant: the loop below reaches it last,
     // and by then the descendants would be deleted (journaled) around a root that is
-    // being kept, leaving it hollowed out. The root is re-checked at its turn too.
-    match ns.get_node(root_id).await {
-        Ok(Some(root)) if root_baseline.is_some_and(|at| root.version > at) => {
+    // being kept, leaving it hollowed out. It is checked again right before every delete.
+    match root.state(ns, root_baseline).await {
+        RootState::Unchanged => {}
+        RootState::Changed => {
             warn!(node_id = %root_id, "conflict drop: the root changed after it was journaled — keeping the whole subtree");
             return JournaledDrop::Held;
         }
-        Ok(_) => {}
-        Err(e) => {
-            warn!(node_id = %root_id, error = %e, "conflict drop: cannot read the root before deleting its subtree — keeping it");
-            return JournaledDrop::Failed;
-        }
+        RootState::Unreadable => return JournaledDrop::Failed,
     }
     let mut dropped = 0usize;
     for id in order.iter().rev() {
@@ -1619,24 +1665,6 @@ async fn drop_journaled_subtree_inner(
                 return JournaledDrop::Failed;
             }
         };
-        // The root is checked before the first delete, but a person can keep typing in it
-        // while the cascade runs (each node's gate check is a tenant round trip). Look
-        // again before every descendant goes, so an edit that lands mid-cascade stops it
-        // at the next node instead of leaving the kept root hollowed out. A read that
-        // fails stops it too.
-        if id != root_id {
-            match ns.get_node(root_id).await {
-                Ok(Some(root)) if root_baseline.is_some_and(|at| root.version > at) => {
-                    warn!(node_id = %root_id, "conflict drop: the root changed while its subtree was being deleted — keeping the rest");
-                    return JournaledDrop::Held;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!(node_id = %root_id, error = %e, "conflict drop: cannot read the root during the cascade — keeping the rest");
-                    return JournaledDrop::Failed;
-                }
-            }
-        }
         // A node moved out of the subtree since the gather is no longer the cloud's
         // delete to take: it stays where it was moved to, and so does everything
         // under it (reached through its own parents).
@@ -1652,10 +1680,6 @@ async fn drop_journaled_subtree_inner(
                     return JournaledDrop::Failed;
                 }
             }
-        }
-        if id == root_id && root_baseline.is_some_and(|at| existing.version > at) {
-            warn!(node_id = %id, "conflict drop: the root changed after it was journaled — keeping it");
-            return JournaledDrop::Held;
         }
         if id != root_id
             && super::apply::has_user_data(&existing.content, &existing.properties)
@@ -1683,6 +1707,20 @@ async fn drop_journaled_subtree_inner(
                 warn!(node_id = %id, error = %e, "conflict drop: cannot list a node's children before deleting it — keeping the rest");
                 return JournaledDrop::Failed;
             }
+        }
+        // The root is checked before the first delete, but a person can keep typing in it
+        // (or delete it and write it again) while the cascade runs: each node's gate
+        // check is a tenant round trip. Look once more right before this delete, so a
+        // change that landed mid-cascade stops it here instead of leaving the kept root
+        // hollowed out, or taking a new root's text that no journal entry holds. A read
+        // that fails stops it too.
+        match root.state(ns, root_baseline).await {
+            RootState::Unchanged => {}
+            RootState::Changed => {
+                warn!(node_id = %root_id, "conflict drop: the root changed while its subtree was being deleted — keeping the rest");
+                return JournaledDrop::Held;
+            }
+            RootState::Unreadable => return JournaledDrop::Failed,
         }
         let version = existing.version;
         let deleted = if bypass_gate {
@@ -1878,13 +1916,138 @@ mod tests {
             [(note.to_string(), 1), (root.to_string(), 1)]
                 .into_iter()
                 .collect();
-        let _ = drop_journaled_subtree(&ns, root, &journaled, None, None, true).await;
+        let _ = drop_journaled_subtree(&ns, root, &journaled, None, None, None, true).await;
         assert!(ns.get_node(chat).await.unwrap().is_some(), "the chat stays");
         assert!(
             ns.get_node(msg).await.unwrap().is_some(),
             "with its message"
         );
         assert!(ns.get_parent(chat).await.unwrap().is_none(), "as a root");
+    }
+
+    async fn drop_test_ns() -> (Arc<NodeService>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Arc::new(
+            SqliteStore::new(dir.path().join("db"))
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        );
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
+            &NodeService::new(&mut store)
+                .await
+                .map_err(|e| e.to_string())
+                .unwrap(),
+        ));
+        (ns, dir)
+    }
+
+    fn drop_test_node(id: &str, content: &str) -> Node {
+        Node::new_with_id(
+            id.to_string(),
+            "text".to_string(),
+            content.to_string(),
+            serde_json::json!({}),
+        )
+    }
+
+    const DROP_ROOT: &str = "00000000-0000-4000-8000-000000d00031";
+    const DROP_CHILD: &str = "00000000-0000-4000-8000-000000d00032";
+
+    async fn drop_test_tree(ns: &Arc<NodeService>) {
+        ns.create_node(drop_test_node(DROP_ROOT, "root"))
+            .await
+            .unwrap();
+        ns.create_node(drop_test_node(DROP_CHILD, "child"))
+            .await
+            .unwrap();
+        ns.create_parent_edge(DROP_CHILD, DROP_ROOT, InsertPosition::End)
+            .await
+            .unwrap();
+    }
+
+    /// A root deleted and created again under the same id mid-cascade restarts at the
+    /// same version; with the creation time it was journaled at, the new root (whose text
+    /// no journal entry holds) is kept.
+    #[tokio::test]
+    async fn drop_journaled_subtree_keeps_a_root_created_again_mid_cascade() {
+        for stamped in [true, false] {
+            let (ns, _dir) = drop_test_ns().await;
+            drop_test_tree(&ns).await;
+            let root = ns.get_node(DROP_ROOT).await.unwrap().unwrap();
+            let child = ns.get_node(DROP_CHILD).await.unwrap().unwrap();
+            let journaled: nodespace_sync::conflict_handling::Journaled =
+                [(DROP_CHILD.to_string(), child.version)]
+                    .into_iter()
+                    .collect();
+            let ns2 = ns.clone();
+            type NodeHook = Arc<
+                dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                    + Send
+                    + Sync,
+            >;
+            let hook: NodeHook = Arc::new(move |id| {
+                let ns = ns2.clone();
+                Box::pin(async move {
+                    if id == DROP_CHILD {
+                        let r = ns.get_node(DROP_ROOT).await.unwrap().unwrap();
+                        ns.delete_node(DROP_ROOT, r.version).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        ns.create_node(drop_test_node(DROP_ROOT, "typed again"))
+                            .await
+                            .unwrap();
+                    }
+                })
+            });
+            let out = BEFORE_NODE_DELETE
+                .scope(hook, async {
+                    drop_journaled_subtree(
+                        &ns,
+                        DROP_ROOT,
+                        &journaled,
+                        None,
+                        Some(root.version),
+                        stamped.then_some(root.created_at),
+                        true,
+                    )
+                    .await
+                })
+                .await;
+            if stamped {
+                assert_eq!(out, JournaledDrop::Held);
+                assert_eq!(
+                    ns.get_node(DROP_ROOT).await.unwrap().unwrap().content,
+                    "typed again"
+                );
+            } else {
+                // Documents why the stamp is needed: by version alone the new root goes.
+                assert_eq!(out, JournaledDrop::Dropped);
+            }
+        }
+    }
+
+    /// A delete the access gate refuses is a `Failed` drop, not a held one, and nothing
+    /// above the refused node is touched.
+    #[tokio::test]
+    async fn drop_journaled_subtree_fails_when_a_gated_delete_is_refused() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+        let (ns, _dir) = drop_test_ns().await;
+        drop_test_tree(&ns).await;
+        let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
+        let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+        ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
+        let child = ns.get_node(DROP_CHILD).await.unwrap().unwrap();
+        let journaled: nodespace_sync::conflict_handling::Journaled =
+            [(DROP_CHILD.to_string(), child.version)]
+                .into_iter()
+                .collect();
+        let out = drop_journaled_subtree(&ns, DROP_ROOT, &journaled, None, None, None, false).await;
+        assert_eq!(out, JournaledDrop::Failed);
+        for id in [DROP_ROOT, DROP_CHILD] {
+            assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+        }
     }
 
     /// A lost collection's wipe removes what came from the workspace and never a

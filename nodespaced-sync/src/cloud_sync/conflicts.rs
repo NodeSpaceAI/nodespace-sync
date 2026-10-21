@@ -250,6 +250,43 @@ impl LocalResolver for DaemonLocalResolver {
         })
     }
 
+    fn root_created_at<'a>(
+        &'a self,
+        node_id: &'a str,
+        at_version: Option<i64>,
+    ) -> BoxFut<'a, Result<Option<chrono::DateTime<chrono::Utc>>>> {
+        Box::pin(async move {
+            let node = self
+                .ns
+                .get_node(node_id)
+                .await
+                .context("read the node to drop")?;
+            Ok(node
+                .filter(|n| at_version.is_none_or(|at| n.version <= at))
+                .map(|n| n.created_at))
+        })
+    }
+
+    fn still_present<'a>(
+        &'a self,
+        node_id: &'a str,
+        journaled: &'a Journaled,
+        created: &'a JournaledCreated,
+    ) -> BoxFut<'a, Vec<String>> {
+        Box::pin(async move {
+            let mut present = Vec::new();
+            for id in journaled.keys().map(String::as_str).chain([node_id]) {
+                let Some(stamp) = created.get(id) else {
+                    continue;
+                };
+                if matches!(self.ns.get_node(id).await, Ok(Some(n)) if n.created_at == *stamp) {
+                    present.push(id.to_string());
+                }
+            }
+            present
+        })
+    }
+
     fn drop_local<'a>(
         &'a self,
         node_id: &'a str,
@@ -276,6 +313,9 @@ impl LocalResolver for DaemonLocalResolver {
                 journaled,
                 Some(created),
                 at_version,
+                // The root's stamp rides in `created` under its own id (taken when the
+                // drop was journaled); a descendant's is looked up by its id.
+                created.get(node_id).copied(),
                 true,
             )
             .await
@@ -1229,6 +1269,147 @@ mod tests {
             .await
             .unwrap());
         assert!(ns.get_node(CHILD).await.unwrap().is_none());
+    }
+
+    /// The root deleted and created again under the same id while its descendants are
+    /// being deleted restarts at the same version, so only its creation time (taken with
+    /// the journal) tells it from the node that was recorded: its new text is in no
+    /// journal entry, so the drop holds.
+    #[tokio::test]
+    async fn a_root_created_again_mid_cascade_is_not_deleted() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = ConflictHandling::new(journal, Arc::new(r));
+        let v = ns.get_node(ID).await.unwrap().unwrap().version;
+        let ns2 = ns.clone();
+        let res = super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(
+                Arc::new(move |id: String| {
+                    let ns = ns2.clone();
+                    Box::pin(async move {
+                        if id == CHILD {
+                            let root = ns.get_node(ID).await.unwrap().unwrap();
+                            ns.delete_node(ID, root.version).await.unwrap();
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            local(&ns, ID, "typed again, never journaled").await;
+                        }
+                    })
+                }),
+                h.resolve_at(
+                    SupersededEdit::new(ID, ConflictCause::Rls),
+                    LocalAction::DropLocal,
+                    Some(v),
+                ),
+            )
+            .await;
+        assert_eq!(res, Resolution::Resolved);
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().expect("kept").content,
+            "typed again, never journaled"
+        );
+    }
+
+    /// A drop held mid-cascade (the root edited) no longer pins the records of the
+    /// notes that are still on disk: only the records of notes it already deleted stay
+    /// protected, because those are the only copy.
+    #[tokio::test]
+    async fn a_held_drop_unpins_the_notes_still_on_disk() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        child_of(&ns, LATE, CHILD, "grandchild").await;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = ConflictHandling::new(journal.clone(), Arc::new(r));
+        let ns2 = ns.clone();
+        // Leaves go first: the grandchild is deleted, then the root is edited just as
+        // the child is reached.
+        let res = super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(
+                Arc::new(move |id: String| {
+                    let ns = ns2.clone();
+                    Box::pin(async move {
+                        if id == CHILD {
+                            let root = ns.get_node(ID).await.unwrap().unwrap();
+                            ns.update_node(
+                                ID,
+                                root.version,
+                                nodespace_core::NodeUpdate {
+                                    content: Some("root, edited mid-cascade".into()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        }
+                    })
+                }),
+                h.resolve(
+                    SupersededEdit::new(ID, ConflictCause::Rls),
+                    LocalAction::DropLocal,
+                ),
+            )
+            .await;
+        assert_eq!(res, Resolution::Resolved);
+        assert!(ns.get_node(LATE).await.unwrap().is_none(), "deleted");
+        assert!(ns.get_node(CHILD).await.unwrap().is_some(), "kept");
+        assert_eq!(
+            journal.protected_in(&format!("drop:{ID}")),
+            [LATE.to_string()].into_iter().collect(),
+            "only the deleted grandchild's record is still the only copy"
+        );
+    }
+
+    /// What an earlier unfinished attempt protected is never narrowed by a later one: a
+    /// note it deleted and that was created again under the same id still has the
+    /// earlier record as the only copy of the text that was deleted.
+    #[tokio::test]
+    async fn a_held_drop_never_unpins_what_an_earlier_attempt_held() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child (created again)").await;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        journal
+            .protect(&format!("drop:{ID}"), [CHILD.to_string()])
+            .unwrap();
+        let h = ConflictHandling::new(journal.clone(), Arc::new(r));
+        // Held at the child: a node under it appears after the journaling passes.
+        let ns2 = ns.clone();
+        let res = super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(
+                Arc::new(move |id: String| {
+                    let ns = ns2.clone();
+                    Box::pin(async move {
+                        if id == CHILD {
+                            child_of(&ns, LATE, CHILD, "typed in the gap").await;
+                        }
+                    })
+                }),
+                h.resolve(
+                    SupersededEdit::new(ID, ConflictCause::Rls),
+                    LocalAction::DropLocal,
+                ),
+            )
+            .await;
+        assert_eq!(res, Resolution::Resolved);
+        assert!(ns.get_node(CHILD).await.unwrap().is_some(), "held");
+        assert!(
+            journal.protected_in(&format!("drop:{ID}")).contains(CHILD),
+            "the earlier attempt's protection stands"
+        );
     }
 
     /// The preview carries each node's creation time for the journaling pass.

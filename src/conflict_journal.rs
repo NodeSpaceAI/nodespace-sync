@@ -556,6 +556,37 @@ impl ConflictJournal {
         self.persist_protected(&b)
     }
 
+    /// The node ids currently protected under `group`.
+    pub fn protected_in(&self, group: &str) -> HashSet<String> {
+        let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        b.protected
+            .iter()
+            .find(|(g, _)| g == group)
+            .map(|(_, ids)| ids.clone())
+            .unwrap_or_default()
+    }
+
+    /// Lift the protection of these `node_ids` only, leaving the rest of `group` held
+    /// (the group goes away once it is empty). For records that are no longer the only
+    /// copy of anything. A failure to persist leaves the larger set on disk, which only
+    /// over-protects (it expires); the in-memory set is already smaller.
+    pub fn unprotect(&self, group: &str, node_ids: impl IntoIterator<Item = String>) {
+        let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pos) = b.protected.iter().position(|(g, _)| g == group) else {
+            return;
+        };
+        for id in node_ids {
+            b.protected[pos].1.remove(&id);
+        }
+        if b.protected[pos].1.is_empty() {
+            b.protected.remove(pos);
+            b.protected_at.remove(group);
+        }
+        if let Err(e) = self.persist_protected(&b) {
+            warn!(error = %e, "conflict journal: could not persist the narrowed protection set");
+        }
+    }
+
     /// The operation completed: its records may rotate out like any other.
     pub fn release(&self, group: &str) {
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
@@ -1456,6 +1487,24 @@ mod tests {
         }
         let ids: Vec<_> = j.read_all().into_iter().map(|e| e.node_id).collect();
         assert!(ids.contains(&"deleted-by-attempt-1".to_string()), "{ids:?}");
+    }
+
+    /// Unprotecting lifts only the named nodes; the rest of the group stays held, and
+    /// the group goes away with its last node.
+    #[test]
+    fn unprotect_narrows_a_group_and_drops_it_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = journal(&dir, ConflictJournal::DEFAULT_MAX_BYTES);
+        j.protect("op", ["a".to_string(), "b".to_string()]).unwrap();
+        j.unprotect("op", ["a".to_string(), "never-there".to_string()]);
+        assert_eq!(
+            j.protected_in("op"),
+            ["b".to_string()].into_iter().collect::<HashSet<_>>()
+        );
+        j.unprotect("op", ["b".to_string()]);
+        assert!(j.protected_in("op").is_empty());
+        assert!(!ConflictJournal::protected_file(&dir.path().join("j.jsonl")).exists());
+        j.unprotect("op", ["b".to_string()]); // an absent group is a no-op
     }
 
     /// A carry that cannot be written must leave the old generation untouched (the

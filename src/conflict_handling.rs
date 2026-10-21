@@ -121,6 +121,32 @@ pub trait LocalResolver: Send + Sync {
         journaled: &'a Journaled,
         created: &'a JournaledCreated,
     ) -> BoxFut<'a, Result<bool>>;
+
+    /// When the node `node_id` was created, as the drop snapshot at `at_version` saw
+    /// it, so [`Self::drop_local`] can tell the root from one deleted and created again
+    /// under the same id (its version restarts). `Ok(None)` when it cannot say (absent,
+    /// already past `at_version`, or an implementation without creation times): the
+    /// root is then guarded by version alone.
+    fn root_created_at<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _at_version: Option<i64>,
+    ) -> BoxFut<'a, Result<Option<DateTime<Utc>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Which of `journaled` (and `node_id`) are still on disk as the very node that was
+    /// recorded: present, and created at the time `created` holds for it. A node
+    /// without a stamp is never reported. The default reports none, which keeps every
+    /// record protected.
+    fn still_present<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _journaled: &'a Journaled,
+        _created: &'a JournaledCreated,
+    ) -> BoxFut<'a, Vec<String>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 /// What happens to the local node after the loser is journaled.
@@ -297,6 +323,19 @@ impl ConflictHandling {
         let mut journaled = Journaled::new();
         let mut created = JournaledCreated::new();
         if action == LocalAction::DropLocal {
+            // The root's creation time, taken before anything is journaled or deleted:
+            // a root deleted and created again mid-cascade is a different note whose
+            // text no journal entry holds, and only this tells it from the one recorded.
+            match self.local.root_created_at(&edit.node_id, at_version).await {
+                Ok(Some(at)) => {
+                    created.insert(edit.node_id.clone(), at);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(node_id = %edit.node_id, error = %e, "conflict handling: cannot read the node to drop — leaving it");
+                    return Resolution::JournalFailed;
+                }
+            }
             let mut settled = false;
             let mut root_recorded = false;
             for _ in 0..MAX_JOURNAL_PASSES {
@@ -354,6 +393,14 @@ impl ConflictHandling {
             return Resolution::JournalFailed;
         }
         let drop_group = format!("drop:{node_id}");
+        // What an earlier, unfinished attempt of this drop already holds: those
+        // records may be the only copy of notes it deleted, so this attempt can
+        // never narrow them.
+        let held_before = if action == LocalAction::DropLocal {
+            self.journal.protected_in(&drop_group)
+        } else {
+            Default::default()
+        };
         if action == LocalAction::DropLocal {
             // Fail closed: if the protection cannot be made durable, nothing is
             // deleted (the records are about to become the only copy).
@@ -382,6 +429,22 @@ impl ConflictHandling {
         // it.
         if action == LocalAction::DropLocal && matches!(outcome, Ok(true)) {
             self.journal.release(&drop_group);
+        } else if action == LocalAction::DropLocal && matches!(outcome, Ok(false)) {
+            // The drop stopped without finishing (a note changed after it was
+            // journaled, the root was edited or created again): the next attempt
+            // journals afresh and protects afresh. Records of notes that are still on
+            // disk as the very node that was recorded are no longer the only copy of
+            // anything, so they stop being pinned; only the records of notes this
+            // attempt already deleted (and anything an earlier attempt held) stay
+            // protected, because those are the only copy.
+            let mut present = self
+                .local
+                .still_present(&node_id, &journaled, &created)
+                .await;
+            present.retain(|id| !held_before.contains(id));
+            if !present.is_empty() {
+                self.journal.unprotect(&drop_group, present);
+            }
         }
         match outcome {
             Ok(true) => {}
