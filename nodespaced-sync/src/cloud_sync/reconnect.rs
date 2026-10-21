@@ -1619,6 +1619,24 @@ async fn drop_journaled_subtree_inner(
                 return JournaledDrop::Failed;
             }
         };
+        // The root is checked before the first delete, but a person can keep typing in it
+        // while the cascade runs (each node's gate check is a tenant round trip). Look
+        // again before every descendant goes, so an edit that lands mid-cascade stops it
+        // at the next node instead of leaving the kept root hollowed out. A read that
+        // fails stops it too.
+        if id != root_id {
+            match ns.get_node(root_id).await {
+                Ok(Some(root)) if root_baseline.is_some_and(|at| root.version > at) => {
+                    warn!(node_id = %root_id, "conflict drop: the root changed while its subtree was being deleted — keeping the rest");
+                    return JournaledDrop::Held;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(node_id = %root_id, error = %e, "conflict drop: cannot read the root during the cascade — keeping the rest");
+                    return JournaledDrop::Failed;
+                }
+            }
+        }
         // A node moved out of the subtree since the gather is no longer the cloud's
         // delete to take: it stays where it was moved to, and so does everything
         // under it (reached through its own parents).
@@ -1650,6 +1668,11 @@ async fn drop_journaled_subtree_inner(
             warn!(node_id = %id, "conflict drop: a node changed after it was journaled — keeping it and the rest of the subtree");
             return JournaledDrop::Held;
         }
+        // BLOCKED ON CORE (#596, after core v0.3.9): a child created between this check
+        // and the delete below still ends up an orphan, because `delete_node` cascades
+        // over the children it finds itself. Core's `delete_leaf_node` (returning
+        // `LeafDeleteOutcome`) refuses atomically; use it here once sync pins core
+        // v0.3.9 or later.
         match ns.get_children(id).await {
             Ok(children) if children.is_empty() => {}
             Ok(_) => {
