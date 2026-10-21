@@ -1561,18 +1561,45 @@ pub(super) async fn drop_journaled_subtree(
     root_created: Option<chrono::DateTime<chrono::Utc>>,
     bypass_gate: bool,
 ) -> JournaledDrop {
+    drop_journaled_subtree_reporting(
+        ns,
+        root_id,
+        journaled,
+        created,
+        root_at,
+        root_created,
+        bypass_gate,
+        &mut Vec::new(),
+    )
+    .await
+}
+
+/// [`drop_journaled_subtree`], also recording in `deleted` the id of every node THIS call
+/// deleted (on every outcome, a held or failed cascade included): those are the notes
+/// whose journal record is now the only copy.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drop_journaled_subtree_reporting(
+    ns: &Arc<NodeService>,
+    root_id: &str,
+    journaled: &nodespace_sync::conflict_handling::Journaled,
+    created: Option<&super::apply::Created>,
+    root_at: Option<i64>,
+    root_created: Option<chrono::DateTime<chrono::Utc>>,
+    bypass_gate: bool,
+    deleted: &mut Vec<String>,
+) -> JournaledDrop {
     let root = RootGuard {
         id: root_id,
         at: root_at,
         created: root_created,
     };
     if bypass_gate {
-        return drop_journaled_subtree_inner(ns, root, journaled, created, true).await;
+        return drop_journaled_subtree_inner(ns, root, journaled, created, true, deleted).await;
     }
     // Each node's own gate check is a tenant round trip: a stalled tenant must cost one
     // timeout for the whole cascade, not one per node.
     SyncSubtreeAccessGate::bounded_cascade(|| {
-        drop_journaled_subtree_inner(ns, root, journaled, created, false)
+        drop_journaled_subtree_inner(ns, root, journaled, created, false, deleted)
     })
     .await
 }
@@ -1617,6 +1644,7 @@ async fn drop_journaled_subtree_inner(
     journaled: &nodespace_sync::conflict_handling::Journaled,
     created: Option<&super::apply::Created>,
     bypass_gate: bool,
+    deleted_ids: &mut Vec<String>,
 ) -> JournaledDrop {
     let root_id = root.id;
     // A local AI chat under the root leaves it first, so neither the delete nor a
@@ -1629,8 +1657,10 @@ async fn drop_journaled_subtree_inner(
     // The root's own text is journaled by the caller at `root_at` (its snapshot
     // version); without one, the version it has now is the baseline. An edit to the
     // root after that, while the descendants are being deleted, is not on disk.
-    // Fail closed: without a baseline the root cannot be told from an edited one.
-    let root_baseline = match root.at {
+    // Fail closed: without a baseline the root cannot be told from an edited one. With no
+    // snapshot version the version the root was journaled at (when the journal holds it)
+    // is the baseline; failing that, the version it has now.
+    let root_baseline = match root.at.or_else(|| journaled.get(root_id).copied()) {
         Some(v) => Some(v),
         None => match ns.get_node(root_id).await {
             Ok(n) => n.map(|n| n.version),
@@ -1733,6 +1763,7 @@ async fn drop_journaled_subtree_inner(
             return JournaledDrop::Failed;
         }
         dropped += 1;
+        deleted_ids.push(id.clone());
     }
     if dropped > 0 {
         info!(root = %root_id, dropped, "conflict drop: dropped the journaled subtree");

@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use super::apply::{
     apply_node_upsert_forced, collect_subtree, has_user_data, reconcile_mentions, UpsertApplied,
 };
-use super::reconnect::{drop_journaled_subtree, JournaledDrop};
+use super::reconnect::{drop_journaled_subtree_reporting, JournaledDrop};
 use super::status::detect_terminal_state;
 use super::SyncConfig;
 
@@ -295,11 +295,26 @@ impl LocalResolver for DaemonLocalResolver {
         created: &'a JournaledCreated,
     ) -> BoxFut<'a, Result<bool>> {
         Box::pin(async move {
+            Ok(self
+                .drop_local_reporting(node_id, at_version, journaled, created)
+                .await?
+                .0)
+        })
+    }
+
+    fn drop_local_reporting<'a>(
+        &'a self,
+        node_id: &'a str,
+        at_version: Option<i64>,
+        journaled: &'a Journaled,
+        created: &'a JournaledCreated,
+    ) -> BoxFut<'a, Result<(bool, Option<Vec<String>>)>> {
+        Box::pin(async move {
             if self.moved_past(node_id, at_version).await {
-                return Ok(false);
+                return Ok((false, Some(Vec::new())));
             }
             if self.ns.get_node(node_id).await.ok().flatten().is_none() {
-                return Ok(false);
+                return Ok((false, Some(Vec::new())));
             }
             // The same subtree drop a lost-access collection gets, bypassing the
             // access gate that would (correctly) refuse a peer's delete, but with the
@@ -307,7 +322,8 @@ impl LocalResolver for DaemonLocalResolver {
             // `created` carries each node's creation time from when it was journaled, so
             // a node deleted and created again under the same id and version in the
             // window is told apart and kept.
-            match drop_journaled_subtree(
+            let mut deleted = Vec::new();
+            let outcome = drop_journaled_subtree_reporting(
                 &self.ns,
                 node_id,
                 journaled,
@@ -317,16 +333,17 @@ impl LocalResolver for DaemonLocalResolver {
                 // drop was journaled); a descendant's is looked up by its id.
                 created.get(node_id).copied(),
                 true,
+                &mut deleted,
             )
-            .await
-            {
+            .await;
+            match outcome {
                 JournaledDrop::Dropped => {
                     info!(node_id, "conflict resolved: the local node was dropped");
-                    Ok(true)
+                    Ok((true, Some(deleted)))
                 }
                 JournaledDrop::Held => {
                     info!(node_id, "conflict drop held: the subtree changed after it was journaled — the next event or sweep re-decides");
-                    Ok(false)
+                    Ok((false, Some(deleted)))
                 }
                 JournaledDrop::Failed => {
                     anyhow::bail!("dropping the local subtree of {node_id} did not fully succeed")
@@ -1410,6 +1427,291 @@ mod tests {
             journal.protected_in(&format!("drop:{ID}")).contains(CHILD),
             "the earlier attempt's protection stands"
         );
+    }
+
+    /// Delegates to the real resolver but, right before the drop reports which notes
+    /// are still on disk, deletes each of `redo` and creates it again (with `stamp` as its
+    /// creation time when given): a person or a cloud upsert putting a note back under an
+    /// id the cascade deleted, or replacing one it had not reached yet.
+    struct RecreateBeforeUnpin {
+        inner: DaemonLocalResolver,
+        redo: Vec<(String, Option<chrono::DateTime<Utc>>)>,
+    }
+
+    impl LocalResolver for RecreateBeforeUnpin {
+        fn identity_active(&self) -> nodespace_sync::conflict_handling::BoxFut<'_, bool> {
+            self.inner.identity_active()
+        }
+        fn replace_with_cloud<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<bool>> {
+            self.inner.replace_with_cloud(node_id, at_version)
+        }
+        fn drop_preview<'a>(
+            &'a self,
+            node_id: &'a str,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<Vec<LostNode>>> {
+            self.inner.drop_preview(node_id)
+        }
+        fn drop_local<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+            journaled: &'a Journaled,
+            created: &'a JournaledCreated,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<bool>> {
+            self.inner
+                .drop_local(node_id, at_version, journaled, created)
+        }
+        fn drop_local_reporting<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+            journaled: &'a Journaled,
+            created: &'a JournaledCreated,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<(bool, Option<Vec<String>>)>>
+        {
+            self.inner
+                .drop_local_reporting(node_id, at_version, journaled, created)
+        }
+        fn root_created_at<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<Option<chrono::DateTime<Utc>>>>
+        {
+            self.inner.root_created_at(node_id, at_version)
+        }
+        fn still_present<'a>(
+            &'a self,
+            node_id: &'a str,
+            journaled: &'a Journaled,
+            created: &'a JournaledCreated,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Vec<String>> {
+            Box::pin(async move {
+                let ns = &self.inner.ns;
+                for (id, _) in &self.redo {
+                    if let Some(n) = ns.get_node(id).await.unwrap() {
+                        ns.delete_node(id, n.version).await.unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let node = Node::new_with_id(
+                        id.clone(),
+                        "text".into(),
+                        "put back".into(),
+                        serde_json::json!({}),
+                    );
+                    ns.create_node(node).await.unwrap();
+                    ns.create_parent_edge(id, node_id, InsertPosition::End)
+                        .await
+                        .unwrap();
+                }
+                let mut present = self.inner.still_present(node_id, journaled, created).await;
+                // Core stamps a node created now with the current time, so a note put
+                // back with the SAME creation time cannot be built; a `Some` stamp makes
+                // the resolver report it as present, which is what equal stamps do.
+                for (id, stamp) in &self.redo {
+                    if stamp.is_some() && !present.contains(id) {
+                        present.push(id.clone());
+                    }
+                }
+                present
+            })
+        }
+    }
+
+    type FirstHook = Arc<
+        dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync,
+    >;
+
+    /// Edits the root the first time any node is about to be checked (or only when `only`
+    /// is reached), so the cascade holds there.
+    fn edit_root_hook(ns: &Arc<NodeService>, only: Option<&'static str>) -> FirstHook {
+        let ns = ns.clone();
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Arc::new(move |id: String| {
+            let (ns, fired) = (ns.clone(), fired.clone());
+            Box::pin(async move {
+                if only.is_some_and(|o| o != id)
+                    || fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                let root = ns.get_node(ID).await.unwrap().unwrap();
+                ns.update_node(
+                    ID,
+                    root.version,
+                    nodespace_core::NodeUpdate {
+                        content: Some("root, edited mid-cascade".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            })
+        })
+    }
+
+    /// A note the cascade deleted keeps its record pinned even when something with the
+    /// SAME creation time stands under its id again by the time protection is narrowed:
+    /// its record is the only copy of the text that was deleted.
+    #[tokio::test]
+    async fn a_deleted_note_put_back_with_the_same_stamp_stays_pinned() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        child_of(&ns, LATE, CHILD, "grandchild").await;
+        let stamp = ns.get_node(LATE).await.unwrap().unwrap().created_at;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = ConflictHandling::new(
+            journal.clone(),
+            Arc::new(RecreateBeforeUnpin {
+                inner: r,
+                redo: vec![(LATE.to_string(), Some(stamp))],
+            }),
+        );
+        let hook = edit_root_hook(&ns, Some(CHILD));
+        let res = super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(
+                hook,
+                h.resolve(
+                    SupersededEdit::new(ID, ConflictCause::Rls),
+                    LocalAction::DropLocal,
+                ),
+            )
+            .await;
+        assert_eq!(res, Resolution::Resolved);
+        assert!(ns.get_node(LATE).await.unwrap().is_some(), "put back");
+        assert!(
+            journal.protected_in(&format!("drop:{ID}")).contains(LATE),
+            "the deleted grandchild's record is still the only copy"
+        );
+    }
+
+    /// A note this attempt did not delete but that was replaced (deleted and created
+    /// again, so another creation time) before protection is narrowed stays pinned: the
+    /// record holds text that no longer stands anywhere. The others are unpinned.
+    #[tokio::test]
+    async fn a_note_put_back_with_another_stamp_stays_pinned() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        child_of(&ns, LATE, ID, "sibling").await;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = ConflictHandling::new(
+            journal.clone(),
+            Arc::new(RecreateBeforeUnpin {
+                inner: r,
+                redo: vec![(LATE.to_string(), None)],
+            }),
+        );
+        // Holds at the very first node: nothing is deleted by this attempt.
+        let hook = edit_root_hook(&ns, None);
+        let res = super::super::reconnect::BEFORE_NODE_DELETE
+            .scope(
+                hook,
+                h.resolve(
+                    SupersededEdit::new(ID, ConflictCause::Rls),
+                    LocalAction::DropLocal,
+                ),
+            )
+            .await;
+        assert_eq!(res, Resolution::Resolved);
+        assert!(ns.get_node(CHILD).await.unwrap().is_some());
+        assert_eq!(
+            journal.protected_in(&format!("drop:{ID}")),
+            [LATE.to_string()].into_iter().collect(),
+            "only the replaced note stays pinned"
+        );
+    }
+
+    /// The snapshot's creation time is compared with the node now: a root deleted and
+    /// created again between the snapshot and the drop (version restarted below the
+    /// snapshot's) is left alone, and nothing is journaled for it.
+    #[tokio::test]
+    async fn a_root_created_again_since_the_snapshot_is_left_alone() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        let snap = ns.get_node(ID).await.unwrap().unwrap();
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = ConflictHandling::new(journal.clone(), Arc::new(r));
+        ns.delete_node(ID, snap.version).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        local(&ns, ID, "typed again").await;
+        let edit = SupersededEdit::new(ID, ConflictCause::Rls).losing(
+            Some(snap.content.clone()),
+            Some(snap.properties.clone()),
+            Some(snap.modified_at),
+        );
+        let res = h
+            .resolve_at_stamped(
+                edit.clone(),
+                LocalAction::DropLocal,
+                Some(snap.version),
+                Some(snap.created_at),
+            )
+            .await;
+        assert_eq!(res, Resolution::JournalFailed);
+        assert_eq!(
+            ns.get_node(ID).await.unwrap().unwrap().content,
+            "typed again"
+        );
+        assert!(journal.read_all().is_empty());
+
+        // The same call with the node's own creation time drops it.
+        let now = ns.get_node(ID).await.unwrap().unwrap();
+        let res = h
+            .resolve_at_stamped(
+                edit,
+                LocalAction::DropLocal,
+                Some(now.version),
+                Some(now.created_at),
+            )
+            .await;
+        assert_eq!(res, Resolution::Resolved);
+        assert!(ns.get_node(ID).await.unwrap().is_none());
+    }
+
+    /// Two resolves of the same node's drop at once run one after the other.
+    #[tokio::test]
+    async fn two_drops_of_one_node_do_not_interleave() {
+        let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
+        local(&ns, ID, "parent").await;
+        child_of(&ns, CHILD, ID, "child").await;
+        let journal = Arc::new(ConflictJournal::at(
+            dir.path().join("j.jsonl"),
+            ConflictJournal::DEFAULT_MAX_BYTES,
+            notice_channel(),
+        ));
+        let h = ConflictHandling::new(journal, Arc::new(r));
+        let (a, b) = tokio::join!(
+            h.resolve(
+                SupersededEdit::new(ID, ConflictCause::Rls),
+                LocalAction::DropLocal
+            ),
+            h.resolve(
+                SupersededEdit::new(ID, ConflictCause::Rls),
+                LocalAction::DropLocal
+            )
+        );
+        assert_eq!((a, b), (Resolution::Resolved, Resolution::Resolved));
+        assert!(ns.get_node(ID).await.unwrap().is_none());
     }
 
     /// The preview carries each node's creation time for the journaling pass.

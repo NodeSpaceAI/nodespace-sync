@@ -2539,7 +2539,12 @@ impl PushSweepContext {
                                 Some(node.modified_at),
                             );
                             conflicts
-                                .resolve_at(edit, LocalAction::DropLocal, Some(node.version))
+                                .resolve_at_stamped(
+                                    edit,
+                                    LocalAction::DropLocal,
+                                    Some(node.version),
+                                    Some(node.created_at),
+                                )
                                 .await;
                         }
                     }
