@@ -2929,7 +2929,7 @@ async fn apply_node_upsert_inner(
     let props_for = |stage: usize, existing_props: Option<&serde_json::Value>| {
         let mut p = reconciled_props(existing_props);
         match stage {
-            1 => crate::sync_types::cut_subtype_bucket(&core.node_type, &mut p),
+            1 => crate::sync_types::cut_subtype_bucket(&local_type, &mut p),
             2 => {
                 if let Some(map) = p.as_object_mut() {
                     for subtype in [
@@ -2967,9 +2967,15 @@ async fn apply_node_upsert_inner(
             ],
             // The cloud's subtype row, held under its base type.
             (None, Some(_)) => vec![(local_type.to_string(), 2)],
-            // A plain cloud row applied up to the subtype: the base type is the way back
-            // if the subtype refuses what the row carries.
-            (Some(base), None) => vec![(local_type.to_string(), 0), (base.to_string(), 2)],
+            // A plain cloud row applied up to the subtype: the subtype is tried with the
+            // bucket cut down to its valid fields before the base type, the way back
+            // if the subtype refuses what the row carries (a `person` row whose
+            // `auth_status` is unusable must not demote the local `sync-person`).
+            (Some(base), None) => vec![
+                (local_type.to_string(), 0),
+                (local_type.to_string(), 1),
+                (base.to_string(), 2),
+            ],
             _ => vec![(local_type.to_string(), 0)],
         }
     };
@@ -12069,10 +12075,11 @@ mod tests {
     }
 
     /// A plain `collection` cloud row applied to a local `sync-collection` that the
-    /// subtype refuses (a bucket with a key it does not have) is held under `collection`
-    /// instead of halting the pull.
+    /// subtype refuses (a bucket with a key it does not have) keeps the local subtype
+    /// with the bucket cut down to its valid fields, instead of halting the pull or
+    /// demoting the collection to `collection`.
     #[tokio::test]
-    async fn a_plain_cloud_row_the_subtype_refuses_falls_back_to_the_base_type() {
+    async fn a_plain_cloud_row_the_subtype_refuses_is_cut_down_and_stays_the_subtype() {
         let (ns, _dir) = typed_ns().await;
         crate::sync_types::ensure_schemas(&ns).await.unwrap();
         let existing = ns
@@ -12095,7 +12102,14 @@ mod tests {
             .unwrap();
         assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
         let n = ns.get_node(&existing).await.unwrap().unwrap();
-        assert_eq!(n.node_type, "collection");
+        assert_eq!(n.node_type, "sync-collection");
         assert_eq!(n.content, "Plain");
+        assert!(
+            n.properties
+                .get("sync-collection")
+                .is_none_or(|b| b.get("unknown").is_none()),
+            "{:?}",
+            n.properties
+        );
     }
 }

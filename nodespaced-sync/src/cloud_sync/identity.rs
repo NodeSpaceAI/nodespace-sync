@@ -1,9 +1,10 @@
 //! JWT claim decoding for the signed-in identity display and the bind step
 //! (never authorization). The explicit bind itself lives in `bind.rs`. The rest of
 //! this file is compiled for tests only: it is the retired local-person adoption
-//! scaffolding (stamp the profile onto the seeded person, flip an `auth_status`
-//! marker, adopt the cloud person on a conflict) that the ignored tests below still
-//! exercise, and goes with them.
+//! scaffolding (stamp the profile onto the seeded person, flip the `auth_status`
+//! marker, adopt the cloud person on a conflict). `auth_status` is a field of
+//! `sync-person` (`properties["sync-person"].auth_status`), so every write here makes
+//! the person a `sync-person`; name and email stay in the `person` bucket.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -19,6 +20,33 @@ use tracing::warn;
 
 #[cfg(test)]
 use super::apply::apply_node_upsert;
+#[cfg(test)]
+use crate::sync_types::{AUTH_BOUND, AUTH_LOCAL, AUTH_STATUS_FIELD, SYNC_PERSON_TYPE};
+
+/// The `sync-person` bucket of `props`, created when absent; `None` when `props` is
+/// not an object or the bucket is not.
+#[cfg(test)]
+fn sync_person_bucket(
+    props: &mut serde_json::Value,
+) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
+    props
+        .as_object_mut()
+        .map(|o| {
+            o.entry(SYNC_PERSON_TYPE)
+                .or_insert_with(|| serde_json::json!({}))
+        })
+        .and_then(|v| v.as_object_mut())
+}
+
+/// The `auth_status` a person carries in its `sync-person` bucket.
+#[cfg(test)]
+fn auth_status_of(person: &nodespace_core::Node) -> Option<&str> {
+    person
+        .properties
+        .get(SYNC_PERSON_TYPE)
+        .and_then(|b| b.get(AUTH_STATUS_FIELD))
+        .and_then(|v| v.as_str())
+}
 
 /// Decode the `sub` (subject = Supabase user uid) claim from a JWT without
 /// verifying the signature — the token already passed GoTrue and drives RLS;
@@ -104,13 +132,19 @@ pub async fn create_person_from_profile(
     ns: &Arc<NodeService>,
     jwt: &str,
 ) -> Option<nodespace_core::Node> {
+    if let Err(e) = crate::sync_types::ensure_schemas(ns).await {
+        warn!(error = %e, "identity bind: the sync-person schema is not there — will retry");
+        return None;
+    }
     let mut person_props = serde_json::Map::new();
-    person_props.insert("auth_status".into(), serde_json::json!("local"));
     apply_profile_fields(&mut person_props, jwt);
     let node = nodespace_core::Node::new(
-        "person".to_string(),
+        SYNC_PERSON_TYPE.to_string(),
         String::new(),
-        serde_json::json!({ "person": person_props }),
+        serde_json::json!({
+            "person": person_props,
+            SYNC_PERSON_TYPE: { AUTH_STATUS_FIELD: AUTH_LOCAL },
+        }),
     );
     let id = match ns.create_node(node).await {
         Ok(id) => id,
@@ -142,6 +176,10 @@ pub async fn stamp_profile_onto_person(
     person: &nodespace_core::Node,
     jwt: &str,
 ) -> nodespace_core::Node {
+    if let Err(e) = crate::sync_types::ensure_schemas(ns).await {
+        warn!(person = %person.id, error = %e, "identity bind: the sync-person schema is not there — adopting as-is, will retry");
+        return person.clone();
+    }
     let Some(update) = stamped_profile_update(person, jwt) else {
         warn!(person = %person.id, "identity bind: person properties not an object — cannot stamp profile, adopting as-is");
         return person.clone();
@@ -191,16 +229,16 @@ fn stamped_profile_update(person: &nodespace_core::Node, jwt: &str) -> Option<No
         .as_object_mut()
         .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
         .and_then(|v| v.as_object_mut())?;
-    person_ns.insert("auth_status".into(), serde_json::json!("local"));
     apply_profile_fields(person_ns, jwt);
+    sync_person_bucket(&mut props)?.insert(AUTH_STATUS_FIELD.into(), serde_json::json!(AUTH_LOCAL));
     Some(NodeUpdate {
         properties: Some(props),
-        ..Default::default()
+        ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
     })
 }
 
 /// The version-conflict retry's stamp: merge ONLY the JWT profile fields
-/// (name/email) into a node's CURRENT `person` namespace, leaving `auth_status`
+/// (first_name/last_name/email) into a node's CURRENT `person` namespace, leaving `auth_status`
 /// exactly as the concurrent writer left it. Unlike [`stamped_profile_update`],
 /// this does NOT re-assert `auth_status: "local"` — on the retry the node was just
 /// re-read, so a concurrent bind attempt already set it: re-asserting "local"
@@ -217,16 +255,25 @@ fn profile_fields_update(person: &nodespace_core::Node, jwt: &str) -> Option<Nod
     apply_profile_fields(person_ns, jwt);
     Some(NodeUpdate {
         properties: Some(props),
-        ..Default::default()
+        ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
     })
 }
 
-/// Insert `name`/`email` from the JWT profile claims into a person property map,
-/// omitting either field when the claim is absent.
+/// Insert `first_name`/`last_name`/`email` from the JWT profile claims into a person
+/// property map (the fields core's `person` declares), omitting a field when its claim
+/// is absent. The display name is split at its first space: "New User" is first name
+/// "New" and last name "User"; a single word is a first name only.
 #[cfg(test)]
 fn apply_profile_fields(person_props: &mut serde_json::Map<String, serde_json::Value>, jwt: &str) {
     if let Some(name) = jwt_name(jwt) {
-        person_props.insert("name".into(), serde_json::json!(name));
+        let (first, last) = match name.split_once(' ') {
+            Some((first, last)) => (first, last.trim()),
+            None => (name.as_str(), ""),
+        };
+        person_props.insert("first_name".into(), serde_json::json!(first));
+        if !last.is_empty() {
+            person_props.insert("last_name".into(), serde_json::json!(last));
+        }
     }
     if let Some(email) = jwt_email(jwt) {
         person_props.insert("email".into(), serde_json::json!(email));
@@ -243,13 +290,9 @@ fn apply_profile_fields(person_props: &mut serde_json::Map<String, serde_json::V
 #[cfg(test)]
 pub async fn local_person_to_bind(ns: &Arc<NodeService>) -> Option<nodespace_core::Node> {
     let people = ns.query_nodes_by_type("person", false).await.ok()?;
-    people.into_iter().find(|n| {
-        n.properties
-            .get("person")
-            .and_then(|p| p.get("auth_status"))
-            .and_then(|v| v.as_str())
-            != Some("bound")
-    })
+    people
+        .into_iter()
+        .find(|n| auth_status_of(n) != Some(AUTH_BOUND))
 }
 
 /// Mark the seeded PersonNode bound: flip `auth_status` → `"bound"` (a non-sensitive
@@ -270,6 +313,10 @@ async fn mark_person_bound(
     sync_state: &Arc<Mutex<SyncStateManager>>,
     uid: &str,
 ) {
+    if let Err(e) = crate::sync_types::ensure_schemas(ns).await {
+        warn!(error = %e, "identity bind: the sync-person schema is not there — will retry");
+        return;
+    }
     match ns
         .update_node(&person.id, person.version, bound_marker_update(person))
         .await
@@ -301,22 +348,18 @@ async fn mark_person_bound(
 }
 
 /// The bound-marker write, built from a node's CURRENT properties: flip
-/// `auth_status` → `"bound"` inside its `person` namespace, leaving every other
-/// field as-is. Non-object properties are written back unchanged (the
+/// `auth_status` → `"bound"` inside its `sync-person` bucket and make the
+/// node a `sync-person`, leaving every other field as-is. Non-object properties are written back unchanged (the
 /// pre-existing tolerance).
 #[cfg(test)]
 fn bound_marker_update(person: &nodespace_core::Node) -> NodeUpdate {
     let mut props = person.properties.clone();
-    if let Some(person_ns) = props
-        .as_object_mut()
-        .map(|o| o.entry("person").or_insert_with(|| serde_json::json!({})))
-        .and_then(|v| v.as_object_mut())
-    {
-        person_ns.insert("auth_status".into(), serde_json::json!("bound"));
+    if let Some(bucket) = sync_person_bucket(&mut props) {
+        bucket.insert(AUTH_STATUS_FIELD.into(), serde_json::json!(AUTH_BOUND));
     }
     NodeUpdate {
         properties: Some(props),
-        ..Default::default()
+        ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
     }
 }
 
@@ -376,25 +419,33 @@ mod tests {
     use super::*;
     use nodespace_core::{Node, SqliteStore};
 
+    const SEED_ID: &str = "5eed0000-0000-4000-8000-000000000001";
+    const CLOUD_ID: &str = "c10d0000-0000-4000-8000-000000000002";
+
+    /// A node service with the daemon's extensions and the Sync schemas (so `sync-person` is a known type),
+    /// wrapped the way the pull path writes, over a fresh database. Core seeds one empty
+    /// `person` into it.
+    async fn typed_service(dir: &std::path::Path) -> Arc<NodeService> {
+        let mut store = Arc::new(SqliteStore::new(dir.join("db")).await.unwrap());
+        let ns = NodeService::new_with_extensions(
+            &mut store,
+            crate::sync_settings::daemon_extensions().data(),
+        )
+        .await
+        .unwrap();
+        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(&ns));
+        crate::sync_types::ensure_schemas(&ns).await.unwrap();
+        ns
+    }
+
     /// 1a: when the Supabase account is already bound to a cloud PersonNode,
     /// adoption makes THAT person the local identity and retires the random seed —
     /// exactly one person remains, marked bound, recorded in sync-state.
     #[tokio::test]
-    #[ignore = "auth_status is a field of neither person nor sync-person (it lives on sync-database-settings); the production function under test is not called by any bind path"]
     async fn adopt_cloud_person_replaces_local_seed() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
-            &NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        ));
+        let ns = typed_service(dir.path()).await;
+
         let state_dir = tempfile::tempdir().unwrap();
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(state_dir.path().join("state.json")).unwrap(),
@@ -408,52 +459,47 @@ mod tests {
             ns.delete_node(&p.id, p.version).await.unwrap();
         }
         // Local random seed (auth_status: "local") — what the app stamps once bind
-        // starts — plus the cloud-bound person the account actually maps to.
+        // starts — plus the cloud-bound person the account actually maps to. The cloud
+        // row is a plain `person` (a person goes by that name on the wire); the
+        // `auth_status` marker is this device's, written by the adoption.
         let seed = Node::new_with_id(
-            "local-random-uuid".into(),
-            "person".into(),
+            SEED_ID.to_string(),
+            SYNC_PERSON_TYPE.into(),
             String::new(),
-            serde_json::json!({ "person": { "auth_status": "local" } }),
+            serde_json::json!({ "sync-person": { "auth_status": "local" } }),
         );
         ns.create_node(seed).await.unwrap();
         let cloud = Node::new_with_id(
-            "person-michael".into(),
+            CLOUD_ID.to_string(),
             "person".into(),
             String::new(),
-            serde_json::json!({ "person": { "auth_status": "bound", "first_name": "Michael" } }),
+            serde_json::json!({ "person": { "first_name": "Michael" } }),
         );
-        let seed_local = ns.get_node("local-random-uuid").await.unwrap().unwrap();
+        let seed_local = ns.get_node(SEED_ID).await.unwrap().unwrap();
 
         adopt_cloud_person(&ns, &sync_state, &cloud, &seed_local, "uid-michael")
             .await
             .unwrap();
 
         // Adopted person present; random seed gone; sync-state points at the adopted id.
-        let adopted = ns.get_node("person-michael").await.unwrap();
+        let adopted = ns.get_node(CLOUD_ID).await.unwrap();
         assert!(adopted.is_some(), "adopted cloud person should be local");
         assert!(
-            ns.get_node("local-random-uuid").await.unwrap().is_none(),
+            ns.get_node(SEED_ID).await.unwrap().is_none(),
             "the random local seed should be retired"
         );
-        assert_eq!(
-            sync_state.lock().await.bound_person_id(),
-            Some("person-michael")
-        );
+        assert_eq!(sync_state.lock().await.bound_person_id(), Some(CLOUD_ID));
         assert_eq!(
             sync_state.lock().await.account_uid(),
             Some("uid-michael"),
             "adoption records the account the person was bound for"
         );
-        // Adopted node carries auth_status: "bound", and no "local" person lingers.
-        assert_eq!(
-            adopted
-                .unwrap()
-                .properties
-                .get("person")
-                .and_then(|p| p.get("auth_status"))
-                .and_then(|v| v.as_str()),
-            Some("bound")
-        );
+        // Adopted node is a sync-person carrying auth_status: "bound", with the cloud
+        // row's own fields kept, and no "local" person lingers.
+        let adopted = adopted.unwrap();
+        assert_eq!(adopted.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(auth_status_of(&adopted), Some("bound"));
+        assert_eq!(adopted.properties["person"]["first_name"], "Michael");
         assert!(
             local_person_to_bind(&ns).await.is_none(),
             "no unbound person should remain after adoption — the adopted person is \
@@ -524,30 +570,19 @@ mod tests {
     /// `auth_status` (core keeps `auth_status` off the seed by contract). The bind
     /// resolver must ADOPT that seed (stamp the OAuth profile onto it), NOT create a
     /// second person. This leaves EXACTLY ONE person after resolve — the same node id,
-    /// now name/email-stamped and `auth_status: "local"` (which the next bind step
+    /// now name- and email-stamped and `auth_status: "local"` (which the next bind step
     /// flips to `"bound"`). Guards against re-introducing the two-person "who-am-I"
     /// split (1a) for the common existing-user case.
     #[tokio::test]
-    #[ignore = "auth_status is a field of neither person nor sync-person (it lives on sync-database-settings); the production function under test is not called by any bind path"]
     async fn empty_core_seed_is_adopted_not_duplicated() {
         use base64::Engine as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
+        let ns = typed_service(dir.path()).await;
         // Fresh NodeService seeds exactly one empty-`{}` local person — the real core
         // install seed (properties `{}`, no `person` namespace, no `auth_status`). Left
         // in place, exactly as production has it.
-        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
-            &NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        ));
+
         let seed_ids: Vec<String> = ns
             .query_nodes_by_type("person", false)
             .await
@@ -591,18 +626,23 @@ mod tests {
         );
 
         let person = resolved.properties.get("person").unwrap();
+        assert_eq!(resolved.node_type, SYNC_PERSON_TYPE);
         assert_eq!(
-            person.get("name").and_then(|v| v.as_str()),
-            Some("New User")
+            auth_status_of(&resolved),
+            Some("local"),
+            "stamped local so the immediately-following bind step pushes + binds it"
+        );
+        assert_eq!(
+            person.get("first_name").and_then(|v| v.as_str()),
+            Some("New")
+        );
+        assert_eq!(
+            person.get("last_name").and_then(|v| v.as_str()),
+            Some("User")
         );
         assert_eq!(
             person.get("email").and_then(|v| v.as_str()),
             Some("new@user.dev")
-        );
-        assert_eq!(
-            person.get("auth_status").and_then(|v| v.as_str()),
-            Some("local"),
-            "stamped local so the immediately-following bind step pushes + binds it"
         );
     }
 
@@ -612,26 +652,15 @@ mod tests {
     /// very next bind step treats it like an install seed. This is the create branch;
     /// it fires ONLY when `local_person_to_bind` returns `None`, so no duplicate.
     #[tokio::test]
-    #[ignore = "auth_status is a field of neither person nor sync-person (it lives on sync-database-settings); the production function under test is not called by any bind path"]
     async fn create_person_from_profile_populates_name_and_email() {
         use base64::Engine as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
+        let ns = typed_service(dir.path()).await;
         // Fresh NodeService seeds one empty local person. Delete it so this test
         // exercises the genuinely-zero-person create path in isolation, and assert the
         // resolver agrees there is nothing to adopt.
-        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
-            &NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        ));
+
         for p in ns.query_nodes_by_type("person", false).await.unwrap() {
             ns.delete_node(&p.id, p.version).await.unwrap();
         }
@@ -649,18 +678,23 @@ mod tests {
             .await
             .expect("a person is created from the profile");
         let person = created.properties.get("person").unwrap();
+        assert_eq!(created.node_type, SYNC_PERSON_TYPE);
         assert_eq!(
-            person.get("name").and_then(|v| v.as_str()),
-            Some("New User")
+            auth_status_of(&created),
+            Some("local"),
+            "seeded local so the immediately-following bind step pushes + binds it"
+        );
+        assert_eq!(
+            person.get("first_name").and_then(|v| v.as_str()),
+            Some("New")
+        );
+        assert_eq!(
+            person.get("last_name").and_then(|v| v.as_str()),
+            Some("User")
         );
         assert_eq!(
             person.get("email").and_then(|v| v.as_str()),
             Some("new@user.dev")
-        );
-        assert_eq!(
-            person.get("auth_status").and_then(|v| v.as_str()),
-            Some("local"),
-            "seeded local so the immediately-following bind step pushes + binds it"
         );
         // Exactly one person, and it IS the one the bind step will pick up next.
         assert_eq!(
@@ -701,23 +735,12 @@ mod tests {
     /// version and re-apply the idempotent merge — both callers converge on ONE
     /// stamped person, and neither falls back to the unstamped seed.
     #[tokio::test]
-    #[ignore = "auth_status is a field of neither person nor sync-person (it lives on sync-database-settings); the production function under test is not called by any bind path"]
     async fn concurrent_profile_stamps_converge_via_version_conflict_retry() {
         use base64::Engine as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
-            &NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        ));
+        let ns = typed_service(dir.path()).await;
+
         let seed = local_person_to_bind(&ns)
             .await
             .expect("core seeds one unbound person");
@@ -748,11 +771,7 @@ mod tests {
                 .properties
                 .get("person")
                 .unwrap_or_else(|| panic!("{label}: missing person namespace"));
-            assert_eq!(
-                person.get("auth_status").and_then(|v| v.as_str()),
-                Some("local"),
-                "{label}: stamped"
-            );
+            assert_eq!(auth_status_of(node), Some("local"), "{label}: stamped");
             assert_eq!(
                 person.get("email").and_then(|v| v.as_str()),
                 Some("racer@user.dev"),
@@ -776,23 +795,12 @@ mod tests {
     /// profile fields, so the concurrently-set "bound" survives while name/email are
     /// still merged idempotently onto the fresh row.
     #[tokio::test]
-    #[ignore = "auth_status is a field of neither person nor sync-person (it lives on sync-database-settings); the production function under test is not called by any bind path"]
     async fn stamp_retry_preserves_concurrently_advanced_auth_status() {
         use base64::Engine as _;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
-            &NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        ));
+        let ns = typed_service(dir.path()).await;
+
         let seed = local_person_to_bind(&ns)
             .await
             .expect("core seeds one unbound person");
@@ -804,8 +812,8 @@ mod tests {
             &seed.id,
             seed.version,
             NodeUpdate {
-                properties: Some(serde_json::json!({ "person": { "auth_status": "bound" } })),
-                ..Default::default()
+                properties: Some(serde_json::json!({ "sync-person": { "auth_status": "bound" } })),
+                ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
             },
         )
         .await
@@ -820,7 +828,7 @@ mod tests {
 
         let person = stamped.properties.get("person").unwrap();
         assert_eq!(
-            person.get("auth_status").and_then(|v| v.as_str()),
+            auth_status_of(&stamped),
             Some("bound"),
             "the retry must not regress a concurrently-set `bound` back to `local`"
         );
@@ -829,7 +837,10 @@ mod tests {
             Some("racer@user.dev"),
             "profile fields are still merged on the retry"
         );
-        assert_eq!(person.get("name").and_then(|v| v.as_str()), Some("Racer"));
+        assert_eq!(
+            person.get("first_name").and_then(|v| v.as_str()),
+            Some("Racer")
+        );
     }
 
     /// The bound-marker write races the same way: a concurrent stamp bumped the
@@ -837,21 +848,10 @@ mod tests {
     /// merges onto the FRESH properties — the concurrent write's fields survive
     /// and the bind still lands + records local sync state.
     #[tokio::test]
-    #[ignore = "auth_status is a field of neither person nor sync-person (it lives on sync-database-settings); the production function under test is not called by any bind path"]
     async fn mark_person_bound_retries_on_version_conflict() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Arc::new(
-            SqliteStore::new(dir.path().join("db"))
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        );
-        let ns = Arc::new(nodespace_sync::echo::replicated_apply_service(
-            &NodeService::new(&mut store)
-                .await
-                .map_err(|e| e.to_string())
-                .unwrap(),
-        ));
+        let ns = typed_service(dir.path()).await;
+
         let state_dir = tempfile::tempdir().unwrap();
         let sync_state = Arc::new(Mutex::new(
             SyncStateManager::load(state_dir.path().join("state.json")).unwrap(),
@@ -866,10 +866,11 @@ mod tests {
             &seed.id,
             seed.version,
             NodeUpdate {
-                properties: Some(
-                    serde_json::json!({ "person": { "auth_status": "local", "name": "Racer" } }),
-                ),
-                ..Default::default()
+                properties: Some(serde_json::json!({
+                    "person": { "first_name": "Racer" },
+                    "sync-person": { "auth_status": "local" }
+                })),
+                ..NodeUpdate::new().with_node_type(SYNC_PERSON_TYPE.to_string())
             },
         )
         .await
@@ -886,14 +887,76 @@ mod tests {
         assert_eq!(sync_state.lock().await.account_uid(), Some("uid-1"));
         let fresh = ns.get_node(&seed.id).await.unwrap().unwrap();
         let person = fresh.properties.get("person").unwrap();
+        assert_eq!(fresh.node_type, SYNC_PERSON_TYPE);
+        assert_eq!(auth_status_of(&fresh), Some("bound"));
         assert_eq!(
-            person.get("auth_status").and_then(|v| v.as_str()),
-            Some("bound")
-        );
-        assert_eq!(
-            person.get("name").and_then(|v| v.as_str()),
+            person.get("first_name").and_then(|v| v.as_str()),
             Some("Racer"),
             "the retry merges onto the fresh properties — the concurrent stamp survives"
         );
+    }
+
+    /// A cloud person row carries `auth_status` under the `sync-person` bucket and the
+    /// name `person`. Applied onto the local `sync-person` it keeps the subtype, lands
+    /// the status, and an unusable status is cut instead of refusing the row or demoting
+    /// the node to `person`: the local value stays.
+    #[tokio::test]
+    async fn a_pulled_person_row_lands_its_auth_status_on_the_local_sync_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = typed_service(dir.path()).await;
+        for p in ns.query_nodes_by_type("person", false).await.unwrap() {
+            ns.delete_node(&p.id, p.version).await.unwrap();
+        }
+        let local = Node::new_with_id(
+            CLOUD_ID.to_string(),
+            SYNC_PERSON_TYPE.to_string(),
+            String::new(),
+            serde_json::json!({ "sync-person": { "auth_status": "local" } }),
+        );
+        ns.create_node(local).await.unwrap();
+
+        for (status, expected) in [("bound", Some("bound")), ("weird", Some("bound"))] {
+            let current = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
+            let cloud = Node::new_with_id(
+                CLOUD_ID.to_string(),
+                "person".to_string(),
+                String::new(),
+                serde_json::json!({
+                    "person": { "first_name": "Ada" },
+                    "sync-person": { "auth_status": status }
+                }),
+            );
+            apply_node_upsert(&ns, CLOUD_ID, &cloud, current.version + 10, None)
+                .await
+                .unwrap();
+            let after = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
+            assert_eq!(after.node_type, SYNC_PERSON_TYPE, "{status}");
+            assert_eq!(after.properties["person"]["first_name"], "Ada", "{status}");
+            assert_eq!(auth_status_of(&after), expected, "{status}");
+        }
+    }
+
+    /// Another user's person arrives as a plain `person` row that may carry their
+    /// `sync-person` bucket. A device that holds it as a plain `person` takes the row
+    /// whole: the extra bucket does not make core refuse it, and the row stays a person.
+    #[tokio::test]
+    async fn a_pulled_person_row_with_a_sync_person_bucket_is_held_as_a_plain_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = typed_service(dir.path()).await;
+        let cloud = Node::new_with_id(
+            CLOUD_ID.to_string(),
+            "person".to_string(),
+            String::new(),
+            serde_json::json!({
+                "person": { "first_name": "Grace" },
+                "sync-person": { "auth_status": "bound" }
+            }),
+        );
+        apply_node_upsert(&ns, CLOUD_ID, &cloud, 3, None)
+            .await
+            .unwrap();
+        let held = ns.get_node(CLOUD_ID).await.unwrap().unwrap();
+        assert_eq!(held.node_type, "person");
+        assert_eq!(held.properties["person"]["first_name"], "Grace");
     }
 }

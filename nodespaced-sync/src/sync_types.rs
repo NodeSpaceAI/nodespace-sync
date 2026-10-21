@@ -1,7 +1,8 @@
 //! The Sync subtypes of core's person and collection, and the Sync field on
 //! `member_of` edges (ADR-083 §2, sync#529).
 //!
-//! - `sync-person` extends `person` and declares no field of its own.
+//! - `sync-person` extends `person` and declares one field, `auth_status`: whether the
+//!   person is still `local` or is `bound` to the workspace's account.
 //! - `sync-collection` extends `collection` and declares `owner_person_id`, the
 //!   person a private collection belongs to.
 //! - `member_of` edges gain `properties.sync.permission`, the member's tier.
@@ -51,6 +52,13 @@ pub const SYNC_COLLECTION_TYPE: &str = nodespace_sync::node_kinds::SYNC_COLLECTI
 /// The field of `sync-collection` that names the owning person of a private collection.
 pub const OWNER_PERSON_FIELD: &str = "owner_person_id";
 
+/// The field of `sync-person` that records whether the person is bound to an account.
+pub const AUTH_STATUS_FIELD: &str = "auth_status";
+
+/// The values of `auth_status`: a person not yet bound, and a bound one.
+pub const AUTH_LOCAL: &str = "local";
+pub const AUTH_BOUND: &str = "bound";
+
 /// The permission tiers a `member_of` edge carries at `properties.sync.permission`:
 /// exactly the values the tenant schema accepts.
 pub const PERMISSION_TIERS: [&str; 3] = ["admin", "modify", "readOnly"];
@@ -68,8 +76,7 @@ fn bucket<'a>(properties: &'a Value, type_name: &str) -> &'a Value {
 }
 
 /// Validation for `sync-person`. Core validates the person fields through the
-/// `extends` chain; the subtype adds no field, so its own bucket, when present,
-/// is empty.
+/// `extends` chain; the subtype adds `auth_status`, and nothing else.
 pub struct SyncPersonBehavior;
 
 impl NodeBehavior for SyncPersonBehavior {
@@ -77,12 +84,27 @@ impl NodeBehavior for SyncPersonBehavior {
         SYNC_PERSON_TYPE
     }
 
+    /// `auth_status` is null, `local` or `bound`, and it is the only field the
+    /// subtype's bucket holds.
     fn validate(&self, node: &Node) -> Result<(), NodeValidationError> {
         match node.properties.get(SYNC_PERSON_TYPE) {
             None | Some(Value::Null) => Ok(()),
-            Some(Value::Object(fields)) if fields.is_empty() => Ok(()),
+            Some(Value::Object(fields)) => {
+                if let Some(other) = fields.keys().find(|k| k.as_str() != AUTH_STATUS_FIELD) {
+                    return Err(NodeValidationError::InvalidProperties(format!(
+                        "{other} is not a field of {SYNC_PERSON_TYPE}"
+                    )));
+                }
+                match fields.get(AUTH_STATUS_FIELD) {
+                    None | Some(Value::Null) => Ok(()),
+                    Some(v) if is_auth_status(v) => Ok(()),
+                    Some(v) => Err(NodeValidationError::InvalidProperties(format!(
+                        "Invalid {AUTH_STATUS_FIELD} {v}: must be one of {AUTH_LOCAL}, {AUTH_BOUND}"
+                    ))),
+                }
+            }
             Some(_) => Err(NodeValidationError::InvalidProperties(format!(
-                "{SYNC_PERSON_TYPE} has no fields of its own"
+                "{SYNC_PERSON_TYPE} must be an object"
             ))),
         }
     }
@@ -98,6 +120,11 @@ impl NodeBehavior for SyncPersonBehavior {
     fn get_parent_contribution(&self, node: &Node) -> Option<String> {
         PersonNodeBehavior.get_parent_contribution(node)
     }
+}
+
+/// Is `value` one of the two `auth_status` values?
+fn is_auth_status(value: &Value) -> bool {
+    matches!(value.as_str(), Some(AUTH_LOCAL | AUTH_BOUND))
 }
 
 /// Validation for `sync-collection`. Core validates the collection's name through
@@ -183,9 +210,15 @@ pub fn register(extensions: DaemonExtensions) -> DaemonExtensions {
         .edge_fields(permission_declaration())
 }
 
-/// The schema of `sync-person`, as `create_schema` takes it: no field.
+/// The schema of `sync-person`, as `create_schema` takes it.
 fn person_schema_params() -> Value {
-    json!({ "name": SYNC_PERSON_TYPE, "extends": nodespace_sync::node_kinds::PERSON, "fields": [] })
+    json!({
+        "name": SYNC_PERSON_TYPE,
+        "extends": nodespace_sync::node_kinds::PERSON,
+        "fields": [
+            { "name": AUTH_STATUS_FIELD, "type": "text", "protection": "user", "indexed": false }
+        ]
+    })
 }
 
 /// The schema of `sync-collection`, as `create_schema` takes it.
@@ -200,24 +233,31 @@ fn collection_schema_params() -> Value {
 }
 
 /// Cut the bucket of subtype `ty` in `properties` down to what the subtype accepts:
-/// a `sync-collection` keeps its `owner_person_id` when that is a non-empty string and
-/// loses every other key; a `sync-person` has no field, so its bucket goes.
+/// a `sync-collection` keeps its `owner_person_id` when that is a non-empty string, a
+/// `sync-person` keeps its `auth_status` when that is `local` or `bound`, and each loses
+/// every other key (and the bucket itself when nothing is left).
 pub fn cut_subtype_bucket(ty: &str, properties: &mut Value) {
     let Some(map) = properties.as_object_mut() else {
         return;
     };
-    if ty != SYNC_COLLECTION_TYPE {
-        map.remove(ty);
-        return;
-    }
-    let owner = map
+    let (field, valid): (&str, fn(&Value) -> bool) = match ty {
+        SYNC_COLLECTION_TYPE => (OWNER_PERSON_FIELD, |o| {
+            o.as_str().is_some_and(|s| !s.trim().is_empty())
+        }),
+        SYNC_PERSON_TYPE => (AUTH_STATUS_FIELD, is_auth_status),
+        _ => {
+            map.remove(ty);
+            return;
+        }
+    };
+    let kept = map
         .get(ty)
-        .and_then(|b| b.get(OWNER_PERSON_FIELD))
-        .filter(|o| o.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .and_then(|b| b.get(field))
+        .filter(|v| valid(v))
         .cloned();
-    match owner {
-        Some(owner) => {
-            map.insert(ty.to_string(), json!({ OWNER_PERSON_FIELD: owner }));
+    match kept {
+        Some(v) => {
+            map.insert(ty.to_string(), json!({ field: v }));
         }
         None => {
             map.remove(ty);
@@ -625,14 +665,144 @@ mod tests {
     }
 
     #[test]
-    fn sync_person_has_no_fields() {
+    fn sync_person_validates_auth_status() {
         let b = SyncPersonBehavior;
         let ok = |props: Value| b.validate(&node_of(SYNC_PERSON_TYPE, props));
         assert!(ok(json!({})).is_ok());
         assert!(ok(json!({ "sync-person": {} })).is_ok());
         assert!(ok(json!({ "person": { "email": "a@b.co" } })).is_ok());
+        assert!(ok(json!({ "sync-person": { "auth_status": "local" } })).is_ok());
+        assert!(ok(json!({ "sync-person": { "auth_status": "bound" } })).is_ok());
+        assert!(ok(json!({ "sync-person": { "auth_status": null } })).is_ok());
         let r = ok(json!({ "sync-person": { "auth_status": "connected" } }));
-        assert!(r.is_err_and(|e| e.to_string().contains("no fields")));
+        assert!(r.is_err_and(|e| e.to_string().contains("auth_status")));
+        let r = ok(json!({ "sync-person": { "nickname": "x" } }));
+        assert!(r.is_err_and(|e| e.to_string().contains("not a field")));
+    }
+
+    /// `auth_status` is a stored, validated field of `sync-person`: core keeps it in the
+    /// subtype's bucket next to the person fields, and refuses a value outside
+    /// `local`/`bound` or a field the subtype does not declare.
+    #[tokio::test]
+    async fn sync_person_stores_auth_status_and_core_refuses_other_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        ensure_schemas(&ns).await.unwrap();
+        let p = create(
+            &ns,
+            SYNC_PERSON_TYPE,
+            "",
+            json!({ "person": { "first_name": "Ada" }, "sync-person": { "auth_status": "local" } }),
+        )
+        .await;
+        assert_eq!(p.properties["sync-person"]["auth_status"], "local");
+        assert_eq!(p.properties["person"]["first_name"], "Ada");
+
+        let set = |v: Value| {
+            ns.update_node(
+                &p.id,
+                p.version,
+                NodeUpdate {
+                    properties: Some(json!({ "sync-person": v })),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(set(json!({ "auth_status": "connected" })).await.is_err());
+        assert!(set(json!({ "nickname": "x" })).await.is_err());
+        let bound = set(json!({ "auth_status": "bound" })).await.unwrap();
+        assert_eq!(bound.properties["sync-person"]["auth_status"], "bound");
+    }
+
+    /// The `sync-person` schema declares `auth_status` (the field core lists for the
+    /// type), and `sync-collection` does not.
+    #[tokio::test]
+    async fn the_sync_person_schema_declares_auth_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        ensure_schemas(&ns).await.unwrap();
+        let person = ns.get_node(SYNC_PERSON_TYPE).await.unwrap().unwrap();
+        let collection = ns.get_node(SYNC_COLLECTION_TYPE).await.unwrap().unwrap();
+        let text = |n: &Node| serde_json::to_string(&n.properties).unwrap();
+        assert!(
+            text(&person).contains(AUTH_STATUS_FIELD),
+            "{}",
+            text(&person)
+        );
+        assert!(!text(&collection).contains(AUTH_STATUS_FIELD));
+    }
+
+    /// A pulled row is cut down to what the subtype accepts: a valid `auth_status`
+    /// stays, an invalid one and every other key goes, and a bucket left empty goes too.
+    #[test]
+    fn cut_subtype_bucket_keeps_only_a_valid_auth_status() {
+        let cut = |ty: &str, mut p: Value| {
+            cut_subtype_bucket(ty, &mut p);
+            p
+        };
+        let p = |v: Value| json!({ "person": { "email": "a@b.co" }, "sync-person": v });
+        assert_eq!(
+            cut(
+                SYNC_PERSON_TYPE,
+                p(json!({ "auth_status": "bound", "x": 1 }))
+            ),
+            p(json!({ "auth_status": "bound" }))
+        );
+        for bad in [
+            json!({ "auth_status": "connected" }),
+            json!({ "auth_status": 3 }),
+            json!({ "x": 1 }),
+            json!({}),
+        ] {
+            assert_eq!(
+                cut(SYNC_PERSON_TYPE, p(bad)),
+                json!({ "person": { "email": "a@b.co" } })
+            );
+        }
+        // The other subtype's bucket is cut by its own rule.
+        assert_eq!(
+            cut(
+                SYNC_COLLECTION_TYPE,
+                json!({ "sync-collection": { "owner_person_id": "p", "auth_status": "bound" } })
+            ),
+            json!({ "sync-collection": { "owner_person_id": "p" } })
+        );
+    }
+
+    /// `auth_status` is content: it is compared like any other field (through
+    /// `merge::same_content`, never by string equality). The retype to `sync-person`
+    /// alone, which adds an empty bucket, is not a change, and a person goes by `person`
+    /// on the wire, so the typed local row and the plain cloud row of one status agree.
+    #[test]
+    fn auth_status_is_part_of_the_content_fingerprint() {
+        let fp = |ty: &str, props: Value| {
+            nodespace_sync::merge::content_fingerprint(ty, "", &props, "active")
+        };
+        let person = json!({ "first_name": "Ada" });
+        let plain = fp("person", json!({ "person": person }));
+        let empty = fp(
+            SYNC_PERSON_TYPE,
+            json!({ "person": person, "sync-person": {} }),
+        );
+        assert!(nodespace_sync::merge::same_content(&plain, &empty));
+        let local = fp(
+            SYNC_PERSON_TYPE,
+            json!({ "person": person, "sync-person": { "auth_status": "local" } }),
+        );
+        let bound = fp(
+            SYNC_PERSON_TYPE,
+            json!({ "person": person, "sync-person": { "auth_status": "bound" } }),
+        );
+        let bound_on_the_wire = fp(
+            "person",
+            json!({ "person": person, "sync-person": { "auth_status": "bound" } }),
+        );
+        assert!(!nodespace_sync::merge::same_content(&plain, &bound));
+        assert!(!nodespace_sync::merge::same_content(&local, &bound));
+        assert!(nodespace_sync::merge::same_content(
+            &bound,
+            &bound_on_the_wire
+        ));
     }
 
     /// Retyping a collection to the subtype keeps core's own fields in the
@@ -723,7 +893,7 @@ mod tests {
         );
     }
 
-    /// A person retyped to `sync-person` (a schema with no field) is still a
+    /// A person retyped to `sync-person` (a schema whose one field is `auth_status`) is still a
     /// person to core: its email stays in the `person` bucket and a query for
     /// `person` lists it. Other persons and collections are not touched.
     #[tokio::test]
