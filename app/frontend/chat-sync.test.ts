@@ -13,6 +13,7 @@ import {
   initialChatSyncState,
   onChatSyncRead,
   parseChatSync,
+  CHAT_SYNC_NOT_READY_TEXT,
   requestTurnOn,
   turnOff,
   uploadConfirmation,
@@ -66,6 +67,13 @@ describe('turning on', () => {
   it('the button only opens the confirmation and sends nothing', () => {
     const state = requestTurnOn(ready('off', 4));
     expect(state).toEqual({ kind: 'confirming', info: info('off', 4) });
+  });
+
+  it('is not offered while the private collection is not ready, and says why', () => {
+    const notReady: ChatSyncState = { kind: 'ready', info: { ...info('off', 4), private_collection_ready: false } };
+    const state = requestTurnOn(notReady);
+    expect(state.kind).toBe('failed');
+    expect(state.kind === 'failed' && state.message).toBe(CHAT_SYNC_NOT_READY_TEXT);
   });
 
   it('cannot be requested for an on or unread setting', () => {

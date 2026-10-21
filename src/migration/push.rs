@@ -1462,9 +1462,11 @@ mod tests {
         assert!(sent.iter().any(|r| r.body.contains(PAGE_NOTE)));
     }
 
-    /// With chat sync on, the same pass sends the chat's edge.
+    /// With chat sync on, the same pass still sends no edge from a shared page to the
+    /// chat: the chat is filed only into the private collection, so a has_child under a
+    /// shared page would show it to the other members.
     #[tokio::test]
-    async fn with_chat_sync_on_the_edge_pass_sends_the_chats_edge() {
+    async fn with_chat_sync_on_the_edge_pass_keeps_the_chats_edge_to_a_shared_page_local() {
         use crate::chat_policy::test_support::{local_store, put, CHAT, PAGE};
         use crate::chat_policy::{ChatGate, ChatSyncSetting};
         use crate::push::postgrest::PostgrestConfig;
@@ -1479,19 +1481,21 @@ mod tests {
         setting.record_created_here(CHAT);
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_chat_gate(ChatGate::new(setting, ns.clone()));
         let n = push_children_edges(&ns, &writer, "jwt", PAGE, false)
             .await
             .unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(n, 0);
         assert!(requests
             .lock()
             .unwrap()
             .iter()
-            .any(|r| r.body.contains(CHAT)));
+            .all(|r| !r.body.contains(CHAT) && !r.head.contains(CHAT)));
     }
 
     /// The sweep's edge pass: a person-owned parent whose child is a built-in item sends

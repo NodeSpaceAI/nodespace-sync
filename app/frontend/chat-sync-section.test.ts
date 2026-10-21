@@ -69,6 +69,17 @@ describe('the Sync AI chats section', () => {
     expect(sets()).toHaveLength(0);
   });
 
+  it('does not open the confirmation while the private collection is not ready', async () => {
+    daemon({ ...reply('off', 3), private_collection_ready: false });
+    render(ChatSyncSection);
+    await screen.findByTestId('chat-sync-text');
+    await fireEvent.click(screen.getByRole('button', { name: 'Turn on' }));
+
+    expect((await screen.findByTestId('chat-sync-failed')).textContent).toContain('not ready');
+    expect(screen.queryByTestId('chat-sync-confirm')).toBeNull();
+    expect(sets()).toHaveLength(0);
+  });
+
   it('Cancel closes the confirmation without sending anything', async () => {
     daemon(reply('off'));
     render(ChatSyncSection);

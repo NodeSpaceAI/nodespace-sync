@@ -125,6 +125,12 @@ impl MigrationEvent {
                 r.chats_kept_on_device
             ));
         }
+        if r.chats_held_until_ready > 0 {
+            tail.push_str(&format!(
+                "; {} AI chats held on this device until the workspace is ready",
+                r.chats_held_until_ready
+            ));
+        }
         if r.built_in_kept_on_device > 0 {
             tail.push_str(&format!(
                 "; {} built-in items kept on this device",
@@ -179,6 +185,10 @@ pub struct MigrationReport {
     /// off. Not counted in `local_total` or the verification; reported as kept on
     /// this device.
     pub chats_kept_on_device: usize,
+    /// Admitted AI chats (chat sync is on) left out only because the workspace has not
+    /// reported its type family yet: sent by the live sweep once it has. Not counted in
+    /// `local_total` or the verification.
+    pub chats_held_until_ready: usize,
     /// Core's built-in items (and anything filed under one), and nodes the local store
     /// could not classify, left out of the migration: they never reach the cloud. Not
     /// counted in `local_total` or the verification.
@@ -256,6 +266,7 @@ impl MigrationPlan {
         // (ADR-085 §3): they are left out of the node count and the verification,
         // and reported as kept here, so a database with chats still completes.
         let mut chats_kept_on_device = 0usize;
+        let mut chats_held_until_ready = 0usize;
         let mut built_in_kept_on_device = 0usize;
         let mut nodes: Vec<_> = Vec::new();
         let mut not_migratable = 0usize;
@@ -266,6 +277,11 @@ impl MigrationPlan {
                 not_migratable += 1;
             } else if !writer.chat_gate().permits_node(&n).await {
                 chats_kept_on_device += 1;
+            } else if !writer.typed_wire().is_typed() && writer.chat_gate().admits_chat(&n).await {
+                // Admitted, but the writer holds a chat back until the workspace has
+                // reported its type family: held for the live sweep, not a failure and
+                // not a permanent decision.
+                chats_held_until_ready += 1;
             } else {
                 match writer.built_in_gate().judge_node(&n.id).await {
                     BuiltInVerdict::Clear => {}
@@ -290,6 +306,12 @@ impl MigrationPlan {
             info!(
                 chats_kept_on_device,
                 "migration: AI chats (and anything under one) stay on this device"
+            );
+        }
+        if chats_held_until_ready > 0 {
+            info!(
+                chats_held_until_ready,
+                "migration: AI chats wait on this device until the workspace reports its type family"
             );
         }
         if built_in_kept_on_device > 0 {
@@ -412,6 +434,7 @@ impl MigrationPlan {
             classification_refused,
             edges_pushed,
             chats_kept_on_device,
+            chats_held_until_ready,
             built_in_kept_on_device,
             verify,
         };
@@ -451,6 +474,7 @@ mod tests {
             classification_refused: Vec::new(),
             edges_pushed: 0,
             chats_kept_on_device: 0,
+            chats_held_until_ready: 0,
             built_in_kept_on_device: 0,
             verify: verify_counts(local_total, cloud_present),
         }
@@ -769,7 +793,9 @@ mod tests {
         let mock = Arc::new(std::sync::Mutex::new(mock));
         let base_url = spawn_mock_cloud(mock.clone()).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            PostgrestConfig::new(base_url, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         Harness {
@@ -959,6 +985,61 @@ mod tests {
             !chat_attempts(&h.mock.lock().unwrap()).is_empty(),
             "the chat was offered to the cloud"
         );
+    }
+
+    /// An admitted chat is not offered, and not counted as a failure, while the migration's
+    /// writer has no answer about the workspace's type family: the live sweep sends it
+    /// once the workspace is typed.
+    #[tokio::test]
+    async fn with_chat_sync_on_an_untyped_workspace_the_chat_is_kept_not_failed() {
+        let mut cloud = MockCloud::new(ChatRule::AlwaysRefuse);
+        cloud.landed.insert(LANDING.to_string());
+        let h = harness(cloud).await;
+        h.writer.typed_wire().set_level(0);
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        for n in h.ns.query_nodes(Default::default()).await.unwrap() {
+            if crate::chat_policy::is_chat_family_type(&n.node_type) {
+                setting.record_created_here(&n.id);
+            }
+        }
+        let writer = h
+            .writer
+            .clone()
+            .with_chat_gate(crate::chat_policy::ChatGate::by_type_only().with_setting(setting));
+        let (tx, _rx) = mpsc::channel(64);
+        let report = MigrationPlan::new(
+            MigrationConfig {
+                exclude_node: None,
+                collection: LANDING.into(),
+            },
+            tx,
+        )
+        .run(&h.ns, &writer, "jwt", &CancellationToken::new())
+        .await
+        .expect("the migration completes");
+        assert_eq!(report.chats_kept_on_device, 0);
+        assert!(report.chats_held_until_ready > 0);
+        assert!(
+            chat_attempts(&h.mock.lock().unwrap()).is_empty(),
+            "no chat was offered"
+        );
+        assert!(report.ok(), "a held-back chat is not a failure: {report:?}");
+    }
+
+    /// A chat held back only until the workspace is ready is not reported as one that
+    /// stays on the device for good.
+    #[test]
+    fn a_chat_held_until_ready_is_not_reported_as_kept_for_good() {
+        let mut r = report(5, 0, 5);
+        r.chats_held_until_ready = 2;
+        let detail = MigrationEvent::done(&r).detail;
+        assert!(
+            detail.contains("2 AI chats held on this device until the workspace is ready"),
+            "{detail}"
+        );
+        assert!(!detail.contains("kept on this device"), "{detail}");
     }
 
     #[test]

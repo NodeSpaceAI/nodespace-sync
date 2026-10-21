@@ -2034,6 +2034,14 @@ impl PushSweepContext {
             {
                 continue;
             }
+            // An admitted chat nested under a clear (shared) parent locally: its edge to
+            // that parent never crosses (the chat is filed only in the private
+            // collection), so there is no link to heal. Left in, the cloud would be
+            // asked about it and its siblings on every pass, forever.
+            if self.chat_gate.admits_chat(node).await && !self.chat_gate.admits_chat(&parent).await
+            {
+                continue;
+            }
             local_versions.insert(parent.id.clone(), parent.version.max(0) as u64);
             children.push((node.id.clone(), parent.id));
         }
@@ -9907,6 +9915,9 @@ mod tests {
             .clone()
             .with_chat_gate(gate_for(&ns, writer_gate_on));
         ctx.chat_gate = gate_for(&ns, sweep_gate_on);
+        ctx.writer
+            .typed_wire()
+            .set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
             .await
             .unwrap();
@@ -10030,6 +10041,9 @@ mod tests {
         let gate = ChatGate::new(sync_state.lock().await.chat_sync_setting(), ns.clone());
         ctx.writer = ctx.writer.clone().with_chat_gate(gate.clone());
         ctx.chat_gate = gate;
+        ctx.writer
+            .typed_wire()
+            .set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
         sync_state.lock().await.set_sync_ai_chats(true);
         admit_the_chats(&sync_state.lock().await.chat_sync_setting());
 
@@ -11556,6 +11570,61 @@ mod tests {
         assert!(
             posts.iter().all(|b| !b.contains(&kids[1])),
             "no link for the child the cloud lacks: {posts:?}"
+        );
+    }
+
+    /// An admitted chat nested under a shared page locally has no parent link to heal
+    /// (the policy never lets that edge out). The heal leaves it out: the cloud is not
+    /// asked about the chat's link, and no edge from the page to the chat is written,
+    /// so it does not come round again on every connect. The chat's own messages (both
+    /// ends admitted) are still healed.
+    #[tokio::test]
+    async fn parent_link_heal_leaves_an_admitted_chat_under_a_shared_page_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = local_graph_with_a_chat(dir.path()).await;
+        let script: Arc<CloudScript> = Arc::new(|method, _path| match method {
+            "POST" => (201, String::new()),
+            _ => (200, "[]".to_string()),
+        });
+        let (base, seen) = spawn_scripted_cloud(script).await;
+        let (mut ctx, sync_state) =
+            scripted_sweep_ctx(&base, ns.clone(), dir.path().join("state.json"));
+        let gate = gate_for(&ns, true);
+        ctx.writer = ctx.writer.clone().with_chat_gate(gate.clone());
+        ctx.chat_gate = gate;
+        ctx.writer
+            .typed_wire()
+            .set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
+        for id in [ORDINARY_PAGE, ORDINARY_NOTE, CHAT_ID, CHAT_MSG, CHAT_NOTE] {
+            let node = ns.get_node(id).await.unwrap().expect("node");
+            let mut st = sync_state.lock().await;
+            st.mark_synced(id, node.version.max(1) as u64);
+            st.confirm_local(id, node.version.max(1) as u64);
+        }
+
+        ctx.heal_parent_edges("jwt", &CancellationToken::new(), None)
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .filter(|(m, p, _)| m == "GET" && p.contains("out_node="))
+                .all(|(_, p, _)| !p.contains(CHAT_ID)),
+            "the cloud is not asked about the chat's link: {requests:?}"
+        );
+        assert!(
+            edge_posts(&requests)
+                .iter()
+                .all(|b| !(b.contains(ORDINARY_PAGE) && b.contains(CHAT_ID))),
+            "no edge from the shared page to the chat: {requests:?}"
+        );
+        assert!(
+            edge_posts(&requests)
+                .iter()
+                .any(|b| b.contains(ORDINARY_NOTE)),
+            "the ordinary note is still healed"
         );
     }
 

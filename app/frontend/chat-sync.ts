@@ -14,6 +14,8 @@ export const CHAT_SYNC_TURN_OFF = 'Turn off';
 export const CHAT_SYNC_CONFIRM = 'Upload and turn on';
 export const CHAT_SYNC_CANCEL = 'Cancel';
 export const CHAT_SYNC_RETRY = 'Try again';
+export const CHAT_SYNC_NOT_READY_TEXT =
+  'Your private collection is not ready in the workspace yet, so this cannot be turned on. Nothing was sent; try again in a minute.';
 export const CHAT_SYNC_OFF_NOTE =
   'Turning this off stops every AI chat upload from all of your devices. Chats already in the workspace stay there; nothing is deleted.';
 
@@ -115,9 +117,16 @@ export function uploadConfirmation(info: ChatSyncInfo): string {
   return `${chatCountText(info.upload_count)} on this Mac will be uploaded to your private collection in ${where}, where only you can read them, and new chats will follow.`;
 }
 
-/** Turning on only opens the confirmation; nothing is sent. Only an off, readable setting can be turned on. */
+/**
+ * Turning on only opens the confirmation; nothing is sent. Only an off, readable setting can be
+ * turned on, and only while the private collection that would hold the chats is ready: without it
+ * the daemon would refuse after the person had confirmed, so the confirmation is not offered.
+ */
 export function requestTurnOn(state: ChatSyncState): ChatSyncState {
   if ((state.kind === 'ready' || state.kind === 'failed') && state.info.value === 'off') {
+    if (!state.info.private_collection_ready) {
+      return { kind: 'failed', info: state.info, message: CHAT_SYNC_NOT_READY_TEXT };
+    }
     return { kind: 'confirming', info: state.info };
   }
   return state;
