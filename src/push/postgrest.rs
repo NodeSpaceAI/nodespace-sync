@@ -769,7 +769,7 @@ impl PostgrestWriter {
         new_version: i64,
     ) -> Result<WriteOutcome> {
         let local_type = patch.get("node_type").and_then(Value::as_str);
-        let carries_bucket = local_type == Some(crate::node_kinds::SYNC_COLLECTION)
+        let carries_bucket = local_type.is_some_and(crate::node_kinds::is_collection)
             && patch.get("properties").is_some_and(Value::is_object);
         let patch = &*self.config.typed_wire.conform_patch(patch);
         self.permit(
@@ -811,7 +811,7 @@ impl PostgrestWriter {
         Ok(outcome)
     }
 
-    /// A PATCH replaces `properties` wholesale, and a `sync-collection` held here may be
+    /// A PATCH replaces `properties` wholesale, and a collection held here may be
     /// missing keys of its bucket that the cloud row has (written by a newer client, and
     /// cut off when the row was applied). Before such a patch is sent the cloud row's
     /// bucket is read and its keys are put back, the local values winning, so the write
@@ -845,9 +845,24 @@ impl PostgrestWriter {
         let Some(props) = patch.get_mut("properties").and_then(Value::as_object_mut) else {
             return Ok(());
         };
+        let usable = |v: Option<&Value>| {
+            v.and_then(Value::as_str)
+                .is_some_and(|o| !o.trim().is_empty())
+        };
+        const OWNER: &str = "owner_person_id";
+        let their_owner = theirs.get(OWNER).cloned();
         let mut merged = theirs;
+        let mut our_owner_usable = false;
         if let Some(Value::Object(ours)) = props.get(BUCKET) {
+            our_owner_usable = usable(ours.get(OWNER));
             merged.extend(ours.clone());
+        }
+        // An owner is never replaced by an absent, null or blank one; a different usable
+        // owner of ours wins (the cloud refuses it if it may not change).
+        if !our_owner_usable && usable(their_owner.as_ref()) {
+            if let Some(owner) = their_owner {
+                merged.insert(OWNER.to_string(), owner);
+            }
         }
         props.insert(BUCKET.to_string(), Value::Object(merged));
         Ok(())
@@ -3087,6 +3102,114 @@ mod tests {
                     .is_some(),
                 merged
             );
+        }
+    }
+
+    /// Run one `update_node` of a collection against a cloud row and return the PATCH
+    /// body sent, if any.
+    async fn patch_against_cloud(
+        local_type: &str,
+        cloud: Option<(i64, bool)>,
+        local_props: Value,
+    ) -> (Result<WriteOutcome>, Option<Value>) {
+        use crate::push::test_server;
+        let cloud_body = match cloud {
+            Some((version, deleted)) => json!([{
+                "content": "T", "node_type": "sync-collection", "lifecycle_status": "active",
+                "version": version, "is_deleted": deleted,
+                "properties": { "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 } },
+            }])
+            .to_string(),
+            None => String::new(),
+        };
+        let failing = cloud.is_none();
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if path.contains("select=") {
+                if failing {
+                    (503, "down".to_string())
+                } else {
+                    (200, cloud_body.clone())
+                }
+            } else {
+                (200, r#"[{"version":3}]"#.to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, 1);
+        let out = writer
+            .update_node(
+                "jwt",
+                "c1",
+                &json!({ "node_type": local_type, "content": "T2", "properties": local_props }),
+                2,
+                3,
+            )
+            .await;
+        let seen = requests.lock().unwrap();
+        let body = seen
+            .iter()
+            .find(|r| r.head.starts_with("PATCH"))
+            .map(|r| serde_json::from_str(&r.body).unwrap());
+        (out, body)
+    }
+
+    /// The cloud's owner is never replaced by an absent, null or blank one; a different
+    /// usable owner of ours wins.
+    #[tokio::test]
+    async fn a_patch_never_clears_the_cloud_owner() {
+        for (local, expect) in [
+            (json!({}), "p-1"),
+            (json!({ "sync-collection": {} }), "p-1"),
+            (
+                json!({ "sync-collection": { "owner_person_id": null } }),
+                "p-1",
+            ),
+            (
+                json!({ "sync-collection": { "owner_person_id": "  " } }),
+                "p-1",
+            ),
+            (
+                json!({ "sync-collection": { "owner_person_id": "p-2" } }),
+                "p-2",
+            ),
+        ] {
+            let (out, body) =
+                patch_against_cloud("sync-collection", Some((2, false)), local.clone()).await;
+            out.unwrap();
+            let body = body.unwrap();
+            assert_eq!(
+                body["properties"]["sync-collection"]["owner_person_id"], expect,
+                "{local}"
+            );
+            assert_eq!(body["properties"]["sync-collection"]["newer_key"], 7);
+        }
+    }
+
+    /// A row held under the base type (after the apply fallback) keeps the cloud's bucket
+    /// on a later local edit too.
+    #[tokio::test]
+    async fn a_base_type_collection_patch_keeps_the_cloud_bucket() {
+        let (out, body) = patch_against_cloud("collection", Some((2, false)), json!({})).await;
+        out.unwrap();
+        let body = body.unwrap();
+        assert_eq!(
+            body["properties"]["sync-collection"],
+            json!({ "owner_person_id": "p-1", "newer_key": 7 })
+        );
+    }
+
+    /// A cloud that cannot be read fails the write and nothing is sent; a deleted row or
+    /// one at another version is not merged.
+    #[tokio::test]
+    async fn a_patch_is_not_sent_when_the_cloud_row_cannot_be_read_and_not_merged_when_it_moved() {
+        let (out, body) = patch_against_cloud("sync-collection", None, json!({})).await;
+        assert!(out.is_err());
+        assert!(body.is_none(), "{body:?}");
+        for cloud in [(2, true), (9, false)] {
+            let (out, body) = patch_against_cloud("sync-collection", Some(cloud), json!({})).await;
+            out.unwrap();
+            let body = body.unwrap();
+            assert_eq!(body["properties"], json!({}), "{cloud:?}");
         }
     }
 
