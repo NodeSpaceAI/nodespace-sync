@@ -768,6 +768,9 @@ impl PostgrestWriter {
         expected_version: i64,
         new_version: i64,
     ) -> Result<WriteOutcome> {
+        let local_type = patch.get("node_type").and_then(Value::as_str);
+        let carries_bucket = local_type == Some(crate::node_kinds::SYNC_COLLECTION)
+            && patch.get("properties").is_some_and(Value::is_object);
         let patch = &*self.config.typed_wire.conform_patch(patch);
         self.permit(
             Subject::Node {
@@ -778,6 +781,10 @@ impl PostgrestWriter {
         )
         .await?;
         let mut body_obj = patch.clone();
+        if carries_bucket {
+            self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj)
+                .await?;
+        }
         if let Some(map) = body_obj.as_object_mut() {
             map.insert("version".to_string(), serde_json::json!(new_version));
         }
@@ -802,6 +809,48 @@ impl PostgrestWriter {
                 .record_cloud_write(id, cloud_version_for_echo(*cloud_version, id));
         }
         Ok(outcome)
+    }
+
+    /// A PATCH replaces `properties` wholesale, and a `sync-collection` held here may be
+    /// missing keys of its bucket that the cloud row has (written by a newer client, and
+    /// cut off when the row was applied). Before such a patch is sent the cloud row's
+    /// bucket is read and its keys are put back, the local values winning, so the write
+    /// can never remove a key the cloud holds. The patch only applies at `expected_version`
+    /// (the OCC filter), so a row that has moved on is not merged and the write misses as
+    /// usual. A cloud that cannot be read fails the write: it is tried again later.
+    async fn keep_cloud_bucket(
+        &self,
+        jwt: &str,
+        id: &str,
+        expected_version: i64,
+        patch: &mut Value,
+    ) -> Result<()> {
+        const BUCKET: &str = crate::node_kinds::SYNC_COLLECTION;
+        let Some(cloud) = self
+            .probe_node_selecting(jwt, id, "content,properties,node_type,lifecycle_status,")
+            .await?
+        else {
+            return Ok(());
+        };
+        if cloud.version != expected_version || cloud.is_deleted {
+            return Ok(());
+        }
+        let Some(Value::Object(theirs)) = cloud
+            .body
+            .as_ref()
+            .and_then(|b| b.properties.get(BUCKET).cloned())
+        else {
+            return Ok(());
+        };
+        let Some(props) = patch.get_mut("properties").and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        let mut merged = theirs;
+        if let Some(Value::Object(ours)) = props.get(BUCKET) {
+            merged.extend(ours.clone());
+        }
+        props.insert(BUCKET.to_string(), Value::Object(merged));
+        Ok(())
     }
 
     /// DELETE a node by id. Zero affected rows → `NotApplied`. Intentionally has
@@ -2984,6 +3033,59 @@ mod tests {
                     Some("collection".to_string())
                 ],
                 "level {level}"
+            );
+        }
+    }
+
+    /// A rename of a `sync-collection` whose local bucket lacks a key of a newer client
+    /// puts the cloud's key back before the (wholesale) properties are sent: no request
+    /// removes a key the cloud row has.
+    #[tokio::test]
+    async fn a_patch_of_a_sync_collection_keeps_the_keys_of_the_cloud_bucket() {
+        use crate::push::test_server;
+        for (cloud_version, merged) in [(2, true), (9, false)] {
+            let cloud = json!([{
+                "content": "T", "node_type": "sync-collection", "lifecycle_status": "active",
+                "version": cloud_version, "is_deleted": false,
+                "properties": { "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 } },
+            }])
+            .to_string();
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.contains("select=") {
+                    (200, cloud.clone())
+                } else {
+                    (200, r#"[{"version":3}]"#.to_string())
+                }
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, 1);
+            writer
+                .update_node(
+                    "jwt",
+                    "c1",
+                    &json!({
+                        "node_type": "sync-collection", "content": "T2",
+                        "properties": { "sync-collection": { "owner_person_id": "p-1" } },
+                    }),
+                    2,
+                    3,
+                )
+                .await
+                .unwrap();
+            let seen = requests.lock().unwrap();
+            let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
+            let body: Value = serde_json::from_str(&patch.body).unwrap();
+            assert_eq!(body["content"], "T2");
+            assert_eq!(
+                body["properties"]["sync-collection"]["owner_person_id"],
+                "p-1"
+            );
+            // Merged only when the row is at the version the patch is filtered on.
+            assert_eq!(
+                body["properties"]["sync-collection"]
+                    .get("newer_key")
+                    .is_some(),
+                merged
             );
         }
     }

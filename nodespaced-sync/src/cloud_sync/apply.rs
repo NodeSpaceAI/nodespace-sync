@@ -2932,7 +2932,12 @@ async fn apply_node_upsert_inner(
             1 => crate::sync_types::cut_subtype_bucket(&core.node_type, &mut p),
             2 => {
                 if let Some(map) = p.as_object_mut() {
-                    map.remove(core.node_type.as_str());
+                    for subtype in [
+                        crate::sync_types::SYNC_COLLECTION_TYPE,
+                        crate::sync_types::SYNC_PERSON_TYPE,
+                    ] {
+                        map.remove(subtype);
+                    }
                 }
             }
             _ => {}
@@ -2962,6 +2967,9 @@ async fn apply_node_upsert_inner(
             ],
             // The cloud's subtype row, held under its base type.
             (None, Some(_)) => vec![(local_type.to_string(), 2)],
+            // A plain cloud row applied up to the subtype: the base type is the way back
+            // if the subtype refuses what the row carries.
+            (Some(base), None) => vec![(local_type.to_string(), 0), (base.to_string(), 2)],
             _ => vec![(local_type.to_string(), 0)],
         }
     };
@@ -12021,5 +12029,73 @@ mod tests {
         let n = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
         assert_eq!(n.node_type, "collection");
         assert_eq!(n.content, "Held");
+    }
+
+    /// The keys cut off a row are kept by the cloud (the writer puts them back), and
+    /// nothing is held on this side: a later cloud row, valid or changed, applies.
+    #[tokio::test]
+    async fn a_cut_down_row_takes_the_next_cloud_update() {
+        let (ns, _dir) = typed_ns().await;
+        crate::sync_types::ensure_schemas(&ns).await.unwrap();
+        let props = serde_json::json!({
+            "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 }
+        });
+        let first = cloud_row(TYPED_COLL, "sync-collection", 1, "Mine", props.clone());
+        let base = base_of(&nodespace_sync::merge::fingerprint_of_node(&first), 1);
+        apply_node_upsert(&ns, TYPED_COLL, &first, 1, Some(&base))
+            .await
+            .unwrap();
+        let held = ns.get_node(TYPED_COLL).await.unwrap().unwrap();
+        assert!(held.properties["sync-collection"]
+            .get("newer_key")
+            .is_none());
+
+        // The same row again (a re-delivery) changes nothing.
+        let applied = apply_node_upsert(&ns, TYPED_COLL, &first, 1, Some(&base))
+            .await
+            .unwrap();
+        assert!(!matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+
+        // A changed cloud row applies.
+        let second = cloud_row(TYPED_COLL, "sync-collection", 2, "Renamed", props);
+        let applied = apply_node_upsert(&ns, TYPED_COLL, &second, 2, Some(&base))
+            .await
+            .unwrap();
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        assert_eq!(
+            ns.get_node(TYPED_COLL).await.unwrap().unwrap().content,
+            "Renamed"
+        );
+    }
+
+    /// A plain `collection` cloud row applied to a local `sync-collection` that the
+    /// subtype refuses (a bucket with a key it does not have) is held under `collection`
+    /// instead of halting the pull.
+    #[tokio::test]
+    async fn a_plain_cloud_row_the_subtype_refuses_falls_back_to_the_base_type() {
+        let (ns, _dir) = typed_ns().await;
+        crate::sync_types::ensure_schemas(&ns).await.unwrap();
+        let existing = ns
+            .create_node(Node::new(
+                "sync-collection".into(),
+                "Old".into(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        let core = cloud_row(
+            &existing,
+            "collection",
+            5,
+            "Plain",
+            serde_json::json!({ "sync-collection": { "unknown": 1 } }),
+        );
+        let applied = apply_node_upsert(&ns, &existing, &core, 5, None)
+            .await
+            .unwrap();
+        assert!(matches!(applied, UpsertApplied::Written(_)), "{applied:?}");
+        let n = ns.get_node(&existing).await.unwrap().unwrap();
+        assert_eq!(n.node_type, "collection");
+        assert_eq!(n.content, "Plain");
     }
 }
