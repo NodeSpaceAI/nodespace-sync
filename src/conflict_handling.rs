@@ -37,12 +37,20 @@ pub struct LostNode {
     /// The local version the snapshot was read at. A journaled node counts as
     /// recorded only while it is still at this version: an edit bumps it.
     pub version: i64,
+    /// When the node was created. A node deleted and created again under the same id
+    /// restarts at the same version, so only this tells it from the one journaled.
+    /// `None` when the implementation cannot say (then only the version is compared).
+    pub created_at: Option<DateTime<Utc>>,
 }
 
 /// What a subtree drop has put on disk: node id -> the version it was journaled at.
 /// [`LocalResolver::drop_local`] may delete only nodes that carry data AND appear
 /// here at their current version.
 pub type Journaled = HashMap<String, i64>;
+
+/// When each journaled node was created (node id -> `created_at`), taken with the
+/// [`Journaled`] versions. A node without a stamp is compared by version alone.
+pub type JournaledCreated = HashMap<String, DateTime<Utc>>;
 
 /// The most enumerate-and-journal passes a drop makes before it gives up and keeps
 /// the subtree (it is being typed into continuously; the next sweep retries).
@@ -103,11 +111,15 @@ pub trait LocalResolver: Send + Sync {
     /// created or edited after the last enumeration), is NOT on disk: the
     /// implementation must re-check each node immediately before deleting it and,
     /// on finding one, keep it and everything not yet deleted (`Ok(false)`).
+    /// `created` holds the creation time each stamped node had when it was journaled:
+    /// a node with the journaled id and version but another creation time is a
+    /// different node (deleted and created again) and counts as not journaled.
     fn drop_local<'a>(
         &'a self,
         node_id: &'a str,
         at_version: Option<i64>,
         journaled: &'a Journaled,
+        created: &'a JournaledCreated,
     ) -> BoxFut<'a, Result<bool>>;
 }
 
@@ -283,6 +295,7 @@ impl ConflictHandling {
         // re-checks every node itself. Failing to enumerate, to append, or to settle
         // counts as failing to journal and keeps everything.
         let mut journaled = Journaled::new();
+        let mut created = JournaledCreated::new();
         if action == LocalAction::DropLocal {
             let mut settled = false;
             let mut root_recorded = false;
@@ -305,10 +318,14 @@ impl ConflictHandling {
                 }
                 let mut found_new = false;
                 for n in nodes {
-                    if journaled.get(&n.id) == Some(&n.version) {
+                    // Same id and version is the same node only if it was also created
+                    // at the same time: a delete-and-create restarts the version.
+                    if journaled.get(&n.id) == Some(&n.version)
+                        && created.get(&n.id) == n.created_at.as_ref()
+                    {
                         continue;
                     }
-                    let (id, version) = (n.id.clone(), n.version);
+                    let (id, version, created_at) = (n.id.clone(), n.version, n.created_at);
                     let child = SupersededEdit::new(n.id, edit.cause).losing(
                         Some(n.content),
                         Some(n.properties),
@@ -317,6 +334,10 @@ impl ConflictHandling {
                     if self.journal.record(&child).is_err() {
                         return Resolution::JournalFailed;
                     }
+                    match created_at {
+                        Some(at) => created.insert(id.clone(), at),
+                        None => created.remove(&id),
+                    };
                     journaled.insert(id, version);
                     found_new = true;
                 }
@@ -350,7 +371,7 @@ impl ConflictHandling {
             }
             LocalAction::DropLocal => {
                 self.local
-                    .drop_local(&node_id, at_version, &journaled)
+                    .drop_local(&node_id, at_version, &journaled, &created)
                     .await
             }
         };
@@ -409,6 +430,8 @@ pub(crate) mod test_support {
         pub rotate_during_drop: Mutex<Option<Arc<ConflictJournal>>>,
         /// The journaled set each `drop_local` was handed.
         pub dropped_with: Mutex<Vec<Journaled>>,
+        /// The creation stamps each `drop_local` was handed.
+        pub dropped_created: Mutex<Vec<JournaledCreated>>,
         /// Make `replace_with_cloud` fail (the cloud row could not be fetched).
         pub replace_errors: AtomicBool,
     }
@@ -427,6 +450,7 @@ pub(crate) mod test_support {
                 drop_completes: AtomicBool::new(true),
                 rotate_during_drop: Mutex::new(None),
                 dropped_with: Mutex::new(Vec::new()),
+                dropped_created: Mutex::new(Vec::new()),
                 replace_errors: AtomicBool::new(false),
             })
         }
@@ -473,6 +497,7 @@ pub(crate) mod test_support {
                         properties: serde_json::json!({}),
                         modified_at: Utc::now(),
                         version: call as i64,
+                        created_at: None,
                     }]);
                 }
                 if let Some(next) = self.previews.lock().unwrap().pop_front() {
@@ -486,10 +511,12 @@ pub(crate) mod test_support {
             node_id: &'a str,
             at_version: Option<i64>,
             journaled: &'a Journaled,
+            created: &'a JournaledCreated,
         ) -> BoxFut<'a, Result<bool>> {
             Box::pin(async move {
                 self.versions.lock().unwrap().push(at_version);
                 self.dropped_with.lock().unwrap().push(journaled.clone());
+                self.dropped_created.lock().unwrap().push(created.clone());
                 if let Some(j) = self.rotate_during_drop.lock().unwrap().clone() {
                     for i in 0..5 {
                         j.record(&SupersededEdit::new(
@@ -621,6 +648,7 @@ mod tests {
                 properties: serde_json::json!({"p": i}),
                 modified_at: Utc::now(),
                 version: 1,
+                created_at: None,
             })
             .collect();
 
@@ -651,6 +679,7 @@ mod tests {
             properties: serde_json::json!({}),
             modified_at: Utc::now(),
             version: 1,
+            created_at: None,
         }];
         h.resolve(
             SupersededEdit::new("n", ConflictCause::Occ),
@@ -707,6 +736,7 @@ mod tests {
             properties: serde_json::json!({}),
             modified_at: Utc::now(),
             version,
+            created_at: None,
         }
     }
 
@@ -751,6 +781,45 @@ mod tests {
             Some(&1),
             "the drop is told what is recorded"
         );
+    }
+
+    /// A node deleted and created again under the same id restarts at the same version:
+    /// only its creation time tells it from the node already journaled. The new one is
+    /// journaled with its own text and the drop is handed its creation time.
+    #[tokio::test]
+    async fn a_node_created_again_at_the_same_version_is_journaled_again() {
+        let (h, local, _dir) = handling(true);
+        let t1 = Utc::now();
+        let t2 = t1 + chrono::Duration::seconds(5);
+        let at = |mut n: LostNode, t| {
+            n.created_at = Some(t);
+            n
+        };
+        {
+            let mut q = local.previews.lock().unwrap();
+            q.push_back(vec![at(lost("c0", "the first c0", 1), t1)]);
+            q.push_back(vec![at(lost("c0", "the second c0", 1), t2)]);
+            q.push_back(vec![at(lost("c0", "the second c0", 1), t2)]);
+        }
+
+        let r = h
+            .resolve(
+                SupersededEdit::new("root", ConflictCause::Rls),
+                LocalAction::DropLocal,
+            )
+            .await;
+
+        assert_eq!(r, Resolution::Resolved);
+        let texts: Vec<_> = h
+            .journal()
+            .read_all()
+            .into_iter()
+            .filter(|e| e.node_id == "c0")
+            .filter_map(|e| e.losing_content)
+            .collect();
+        assert_eq!(texts, vec!["the first c0", "the second c0"]);
+        let stamps = local.dropped_created.lock().unwrap().clone();
+        assert_eq!(stamps[0].get("c0"), Some(&t2));
     }
 
     /// A descendant EDITED during the window (same id, new version) is journaled

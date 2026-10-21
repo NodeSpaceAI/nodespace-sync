@@ -11172,6 +11172,7 @@ mod tests {
             id: &'a str,
             _at: Option<i64>,
             _journaled: &'a nodespace_sync::conflict_handling::Journaled,
+            _created: &'a nodespace_sync::conflict_handling::JournaledCreated,
         ) -> BoxFut<'a, anyhow::Result<bool>> {
             Box::pin(async move {
                 self.calls
