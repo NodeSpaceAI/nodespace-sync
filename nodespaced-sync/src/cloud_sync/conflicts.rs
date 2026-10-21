@@ -193,6 +193,11 @@ impl LocalResolver for DaemonLocalResolver {
                 // stays.
                 return Ok(false);
             }
+            // This replaces a row the conflict was decided on, so links to it were
+            // made when it first landed and no wait list is consulted here. A note the
+            // conflict had removed and this restores can miss a link that was waiting
+            // for it; the next reconnect replay's mentions sweep or the next content
+            // sync of the linking note makes it.
             reconcile_mentions(&self.ns, &core.id, &core.content).await;
             if let UpsertApplied::Written(landed) = outcome {
                 // The local row now holds exactly the cloud content: record the sync
