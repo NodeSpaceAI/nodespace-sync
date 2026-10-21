@@ -173,20 +173,29 @@ impl RemoteApply {
     }
 
     /// Does this change concern the member's private collection (`own`, when known): the
-    /// row itself, or an edge with it at either end? A node row that carries a
-    /// `sync-collection` field group counts too, whatever its id. That group is what a
-    /// private collection is built from; a local store that does not register the
+    /// row itself, or an edge with it at either end? A node row whose
+    /// `sync-collection` field group names an owner (`owner_person_id` present and not
+    /// JSON null) counts too, whatever its id: that owner marker is what makes a collection
+    /// private. A typed collection with an empty or ownerless group is an ordinary shared
+    /// collection and is applied. A local store that does not register the
     /// sync-collection type cannot hold it, so such a row is never applied (the owner's
     /// chats are filed into the collection in the cloud only). An id-only edge delete
     /// names no endpoint and never matches here.
+    ///
+    /// The owner test mirrors the cloud exactly: tenant-schema.sql calls a collection
+    /// private when `properties->'sync-collection'->>'owner_person_id' IS NOT NULL`
+    /// (lines 348, 393, 483, 1356, 2550 and 2599). `->>` is NULL for a missing key and for
+    /// JSON null and non-NULL for anything else, a blank string included. A looser test
+    /// here would apply a row the cloud already treats as private.
     pub fn concerns_private_collection(&self, own: Option<&str>) -> bool {
         match self {
             RemoteApply::NodeUpsert { node } => {
                 own == Some(node.id.as_str())
                     || node
                         .properties
-                        .as_object()
-                        .is_some_and(|p| p.contains_key("sync-collection"))
+                        .get("sync-collection")
+                        .and_then(|g| g.get("owner_person_id"))
+                        .is_some_and(|o| !o.is_null())
             }
             RemoteApply::NodeDelete { id } => own == Some(id.as_str()),
             RemoteApply::RelUpsert { rel } | RemoteApply::RelDelete { rel } => {
@@ -585,6 +594,59 @@ mod tests {
         let mut c = node_change(kind, record, old);
         c.table = table.into();
         map_change(&c).unwrap().unwrap()
+    }
+
+    /// Only a `sync-collection` group with a non-null `owner_person_id` makes a row a
+    /// private collection, as in the cloud: the empty group every typed collection
+    /// carries does not, nor does a missing or null owner; the member's own collection
+    /// matches by id.
+    #[test]
+    fn only_an_owner_marker_makes_a_row_private() {
+        let node = |props: Value| {
+            change(
+                "nodes",
+                "INSERT",
+                json!({ "id": "n1", "node_type": "sync-collection", "version": 1, "properties": props }),
+                Value::Null,
+            )
+        };
+        let private = |props: Value| node(props).concerns_private_collection(Some("mine"));
+        assert!(!private(json!({ "collection": {}, "sync-collection": {} })));
+        assert!(!private(json!({ "sync-collection": {} })));
+        assert!(!private(
+            json!({ "sync-collection": { "owner_person_id": null } })
+        ));
+        // The cloud's `->>` is non-NULL for a blank string, a number, a bool or an object:
+        // private there, so private here.
+        for owner in [
+            json!(""),
+            json!("  "),
+            json!(7),
+            json!(true),
+            json!({"a": 1}),
+        ] {
+            assert!(
+                private(json!({ "sync-collection": { "owner_person_id": owner } })),
+                "{owner}"
+            );
+        }
+        assert!(!private(json!({ "sync-collection": "x" })));
+        assert!(!private(json!({})));
+        assert!(private(
+            json!({ "sync-collection": { "owner_person_id": "someone" } })
+        ));
+        assert!(
+            node(json!({ "sync-collection": { "owner_person_id": "p" } }))
+                .concerns_private_collection(None)
+        );
+        let own = change(
+            "nodes",
+            "INSERT",
+            json!({ "id": "mine", "node_type": "sync-collection", "version": 1, "properties": {} }),
+            Value::Null,
+        );
+        assert!(own.concerns_private_collection(Some("mine")));
+        assert!(!own.concerns_private_collection(Some("other")));
     }
 
     /// A change on the settings node, or on a `has_role` edge or an edge with the
