@@ -29,12 +29,21 @@ const JITTER: f64 = 0.2;
 
 /// The origin (`scheme://host[:port]`, no trailing slash) the build's host names. An empty or
 /// unset host is the production host. A bare host is https; the `http://127.0.0.1` form a debug
-/// build accepts for the daemon keeps its scheme.
+/// build accepts for the daemon keeps its scheme (matched without regard to case).
+///
+/// Any `http://` host is kept as given here: this function does not decide whether plain http
+/// is allowed. That is decided where the host enters the build (`build.rs` and
+/// `service_config::resolve` reject non-loopback http in a release build), so the two must
+/// change together.
 pub fn origin_for_host(host: Option<&str>) -> String {
     let host = host.map(str::trim).filter(|h| !h.is_empty());
     let host = host.unwrap_or(DEFAULT_SYNC_HOST);
     let host = host.trim_end_matches('/');
-    if host.starts_with("http://") || host.starts_with("https://") {
+    let has_scheme = |scheme: &str| {
+        host.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    };
+    if has_scheme("http://") || has_scheme("https://") {
         host.to_string()
     } else {
         format!("https://{host}")
@@ -123,6 +132,9 @@ pub fn poller_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
                             None,
                         );
                     },
+                    // `tokio::time::sleep` runs on a monotonic clock that does not advance
+                    // while the Mac sleeps, so a laptop closed overnight checks later than
+                    // six hours of wall time. Harmless for an update check.
                     |delay| async move {
                         tokio::time::sleep(delay).await;
                         true
@@ -189,6 +201,23 @@ mod tests {
         assert_eq!(
             urls_for_host(Some("http://127.0.0.1:8787")).0,
             "http://127.0.0.1:8787/sync/latest-version"
+        );
+    }
+
+    #[test]
+    fn a_scheme_is_recognised_in_any_case() {
+        assert_eq!(
+            origin_for_host(Some("HTTP://127.0.0.1:8787/")),
+            "HTTP://127.0.0.1:8787"
+        );
+        assert_eq!(
+            origin_for_host(Some("Https://sync.example.com")),
+            "Https://sync.example.com"
+        );
+        // A host that merely starts like a scheme is a host.
+        assert_eq!(
+            origin_for_host(Some("httpx.example.com")),
+            "https://httpx.example.com"
         );
     }
 
