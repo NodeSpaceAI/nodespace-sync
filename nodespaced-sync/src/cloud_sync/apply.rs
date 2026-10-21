@@ -1342,17 +1342,26 @@ async fn drop_local_subtree_journaled(
     // Delete node by node, re-checking each against the journal right before it goes: a
     // cascade would also remove a descendant edited after the last verification (the
     // access-gate round trip alone can take seconds).
-    if super::reconnect::drop_journaled_subtree(
+    let outcome = super::reconnect::drop_journaled_subtree(
         ns,
         id,
         &journaled,
         Some(&created),
         Some(existing.version),
+        Some(existing.created_at),
         false,
     )
-    .await
-        != super::reconnect::JournaledDrop::Dropped
-    {
+    .await;
+    if outcome != super::reconnect::JournaledDrop::Dropped {
+        // A cascade that stopped part-way has already deleted some notes (their text
+        // is in the journal): their pushed-edit records are done with now, not only
+        // when a retry completes. A note still there keeps its record.
+        forget_pushed_edits_of_dropped(
+            ns,
+            order_cache,
+            journaled.keys().cloned().chain([id.clone()]),
+        )
+        .await;
         error!(node_id = %id, "apply: {what} not applied — the subtree changed or a delete failed; retried on the next replay");
         return Err(());
     }
@@ -3622,7 +3631,7 @@ fn page_max_seq(page: &[RemoteApply]) -> Option<u64> {
 
 /// A tombstone delete staged during partition: `(id, existing_version, snapshot)`
 /// where `snapshot` is the non-empty superseded edit to journal before the delete.
-type PendingDelete = (String, i64, Option<SupersededEdit>);
+type PendingDelete = (String, i64, DateTime<Utc>, Option<SupersededEdit>);
 
 /// Locally-derived `title` for a synced node upsert, replicating the content-based
 /// branch of core's `NodeService::compute_title` — exactly what the per-row
@@ -3894,7 +3903,7 @@ pub async fn apply_node_upserts_batched(
                             pushed_edit_copy(edit, Some(node.version), Some(node.modified_at))
                         })
                 };
-                deletes.push((id, ex.version, snap));
+                deletes.push((id, ex.version, ex.created_at, snap));
             }
             continue;
         }
@@ -4064,7 +4073,7 @@ pub async fn apply_node_upserts_batched(
     //    `bulk_delete` opens its OWN `begin_batch_emit` and would nest inside the
     //    caller's guard; `delete_node` emits a single event through the shared guard.
     let mut halted = false;
-    for (id, version, snap) in deletes {
+    for (id, version, created_at, snap) in deletes {
         // A local AI chat under the node leaves it first: the cascade must not take a
         // chat that exists only on this device (ADR-085 §3).
         if !move_chats_to_root(ns, &id).await {
@@ -4095,17 +4104,25 @@ pub async fn apply_node_upserts_batched(
             halted = true;
             break;
         }
-        if super::reconnect::drop_journaled_subtree(
+        let outcome = super::reconnect::drop_journaled_subtree(
             ns,
             &id,
             &journaled,
             Some(&created),
             Some(version),
+            Some(created_at),
             false,
         )
-        .await
-            != super::reconnect::JournaledDrop::Dropped
-        {
+        .await;
+        if outcome != super::reconnect::JournaledDrop::Dropped {
+            // Same as the per-row path: notes the part-way cascade did delete lose
+            // their pushed-edit records now.
+            forget_pushed_edits_of_dropped(
+                ns,
+                order_cache,
+                journaled.keys().cloned().chain([id.clone()]),
+            )
+            .await;
             error!(node_id = %id, "batched apply: tombstone not applied — the subtree changed or a delete failed");
             halted = true;
             break;
@@ -10740,6 +10757,106 @@ mod tests {
         }
     }
 
+    /// The cascade root deleted and created again under the same id while the
+    /// descendants are being deleted restarts at the same version; its new text is in no
+    /// journal entry, so the tombstone is held and the new root stays.
+    #[tokio::test]
+    async fn a_root_created_again_mid_cascade_is_not_deleted_by_a_tombstone() {
+        for mode in ["row", "hard", "batched"] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, _child, grandchild) = tree(&ns).await;
+            let (ns2, root2) = (ns.clone(), root.clone());
+            type NodeHook =
+                Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+            let hook: NodeHook = Arc::new(move |id| {
+                let (ns, root) = (ns2.clone(), root2.clone());
+                let first = grandchild.clone();
+                Box::pin(async move {
+                    if id == first {
+                        let r = ns.get_node(&root).await.unwrap().unwrap();
+                        ns.delete_node(&root, r.version).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        local_text(&ns, &root, "typed again, never journaled").await;
+                    }
+                })
+            });
+            let held = super::super::reconnect::BEFORE_NODE_DELETE
+                .scope(hook, async {
+                    with_task_journal(journal.clone(), async {
+                        match mode {
+                            "hard" => apply_change(
+                                &ns,
+                                &pe,
+                                &oc,
+                                RemoteApply::NodeDelete { id: root.clone() },
+                            )
+                            .await
+                            .is_err(),
+                            "row" => apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                                .await
+                                .is_err(),
+                            _ => {
+                                apply_node_upserts_batched(
+                                    &ns,
+                                    &pe,
+                                    &oc,
+                                    &[tombstone(&root, 4, 10)],
+                                )
+                                .await
+                                .halted
+                            }
+                        }
+                    })
+                    .await
+                })
+                .await;
+            assert!(held, "held ({mode})");
+            assert_eq!(
+                ns.get_node(&root).await.unwrap().expect("kept").content,
+                "typed again, never journaled",
+                "{mode}"
+            );
+        }
+    }
+
+    /// A tombstone whose delete the access gate refuses (the gated path, no bypass) is
+    /// not applied: the cursor holds and the subtree stays.
+    #[tokio::test]
+    async fn a_tombstone_the_access_gate_refuses_is_not_applied() {
+        use crate::cloud_sync::subtree_gate::test_support::{
+            http_response, mock_postgrest, signed_in_gate,
+        };
+        for batched in [false, true] {
+            let (ns, dir) = test_ns().await;
+            let journal = test_journal(dir.path());
+            let pe = Arc::new(Mutex::new(Vec::new()));
+            let oc: OrderCache = Arc::new(Mutex::new(EdgeCache::default()));
+            let (root, child, grandchild) = tree(&ns).await;
+            let body = r#"{"code":"42501","message":"cannot delete a node you cannot access","hint":"access_refused"}"#;
+            let (addr, _req_rx) = mock_postgrest(http_response("403 Forbidden", body)).await;
+            ns.set_subtree_access_gate(Arc::new(signed_in_gate(format!("http://{addr}")).await));
+            let failed = with_task_journal(journal.clone(), async {
+                if batched {
+                    apply_node_upserts_batched(&ns, &pe, &oc, &[tombstone(&root, 4, 10)])
+                        .await
+                        .halted
+                } else {
+                    apply_change(&ns, &pe, &oc, tombstone(&root, 4, 10))
+                        .await
+                        .is_err()
+                }
+            })
+            .await;
+            assert!(failed, "batched={batched}: not applied");
+            for id in [&root, &child, &grandchild] {
+                assert!(ns.get_node(id).await.unwrap().is_some(), "{id} kept");
+            }
+        }
+    }
+
     /// A descendant EDITED after the final journaling pass and before its own delete
     /// (the access-gate round trip of a cascade, say) is kept: the tombstone is not
     /// applied (the cursor holds) and the new text survives. Per-row and batched.
@@ -10861,9 +10978,10 @@ mod tests {
                 let kept = st.pushed_edits_of(&ids);
                 assert_eq!(
                     kept.len(),
-                    3,
-                    "the notes are still there, so are their records"
+                    2,
+                    "batched={batched}: the grandchild the first attempt deleted lost its record at once; the notes still there keep theirs"
                 );
+                assert!(!kept.contains_key(&ids[2]), "batched={batched}");
                 assert!(
                     kept.values().all(|e| e.saved),
                     "batched={batched}: each record knows its copy is written"

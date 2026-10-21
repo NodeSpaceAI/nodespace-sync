@@ -2669,6 +2669,10 @@ where
             }
             self.lost_lww_debounce.note_loss(id).await;
             let edit = losing_edit(id, ConflictCause::Rls, push, None);
+            // No same-read creation time here: a `PushNode` carries the row being pushed,
+            // not the local node's `created_at`, so the resolver reads the stamp itself
+            // when the drop starts (a delete and re-create between the push snapshot and
+            // that read restarts the version and is covered only by the version guard).
             conflicts
                 .resolve_at(edit, LocalAction::DropLocal, Some(push.version))
                 .await;

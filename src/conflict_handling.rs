@@ -121,6 +121,52 @@ pub trait LocalResolver: Send + Sync {
         journaled: &'a Journaled,
         created: &'a JournaledCreated,
     ) -> BoxFut<'a, Result<bool>>;
+
+    /// [`Self::drop_local`] that also says which nodes it ACTUALLY deleted (on every
+    /// outcome, a held drop included): only those had their journal record become the
+    /// only copy. `None` means the implementation cannot say, and then no protection is
+    /// lifted afterwards. The default delegates to [`Self::drop_local`] and says nothing.
+    fn drop_local_reporting<'a>(
+        &'a self,
+        node_id: &'a str,
+        at_version: Option<i64>,
+        journaled: &'a Journaled,
+        created: &'a JournaledCreated,
+    ) -> BoxFut<'a, Result<(bool, Option<Vec<String>>)>> {
+        Box::pin(async move {
+            Ok((
+                self.drop_local(node_id, at_version, journaled, created)
+                    .await?,
+                None,
+            ))
+        })
+    }
+
+    /// When the node `node_id` was created, as the drop snapshot at `at_version` saw
+    /// it, so [`Self::drop_local`] can tell the root from one deleted and created again
+    /// under the same id (its version restarts). `Ok(None)` when it cannot say (absent,
+    /// already past `at_version`, or an implementation without creation times): the
+    /// root is then guarded by version alone.
+    fn root_created_at<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _at_version: Option<i64>,
+    ) -> BoxFut<'a, Result<Option<DateTime<Utc>>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Which of `journaled` (and `node_id`) are still on disk as the very node that was
+    /// recorded: present, and created at the time `created` holds for it. A node
+    /// without a stamp is never reported. The default reports none, which keeps every
+    /// record protected.
+    fn still_present<'a>(
+        &'a self,
+        _node_id: &'a str,
+        _journaled: &'a Journaled,
+        _created: &'a JournaledCreated,
+    ) -> BoxFut<'a, Vec<String>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 /// What happens to the local node after the loser is journaled.
@@ -165,6 +211,10 @@ pub struct ConflictHandling {
     journal: Arc<ConflictJournal>,
     local: Arc<dyn LocalResolver>,
     repeat: Arc<RlsRepeatGuard>,
+    /// One lock per node id being dropped: two resolves of the same `drop:{id}` group
+    /// (the live push and the sweep) must not interleave, or one could lift the
+    /// protection of a note the other has just deleted.
+    drop_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl ConflictHandling {
@@ -177,6 +227,7 @@ impl ConflictHandling {
                 min_gap: RLS_REPEAT_MIN_GAP,
                 max_tracked: RLS_REPEAT_MAX_TRACKED,
             }),
+            drop_locks: Default::default(),
         }
     }
 
@@ -278,6 +329,45 @@ impl ConflictHandling {
         action: LocalAction,
         at_version: Option<i64>,
     ) -> Resolution {
+        self.resolve_at_stamped(edit, action, at_version, None)
+            .await
+    }
+
+    /// [`Self::resolve_at`] for a snapshot whose node creation time was read together
+    /// with the text in `edit`. A drop compares it with the node's creation time now: a
+    /// node deleted and created again since the snapshot (its version restarts, so
+    /// `at_version` does not show it) is left alone. `None` when the caller's snapshot
+    /// has no creation time; the resolver then reads it when the drop starts.
+    pub async fn resolve_at_stamped(
+        &self,
+        edit: SupersededEdit,
+        action: LocalAction,
+        at_version: Option<i64>,
+        snapshot_created: Option<DateTime<Utc>>,
+    ) -> Resolution {
+        // Drops of one node run one at a time (see `drop_locks`).
+        let _drop_guard = if action == LocalAction::DropLocal {
+            let lock = {
+                let mut locks = self.drop_locks.lock().unwrap_or_else(|p| p.into_inner());
+                // Forget locks nobody holds or waits on, so the map stays small.
+                locks.retain(|_, l| Arc::strong_count(l) > 1);
+                locks.entry(edit.node_id.clone()).or_default().clone()
+            };
+            Some(lock.lock_owned().await)
+        } else {
+            None
+        };
+        self.resolve_inner(edit, action, at_version, snapshot_created)
+            .await
+    }
+
+    async fn resolve_inner(
+        &self,
+        edit: SupersededEdit,
+        action: LocalAction,
+        at_version: Option<i64>,
+        snapshot_created: Option<DateTime<Utc>>,
+    ) -> Resolution {
         if !self.local.identity_active().await {
             debug!(
                 node_id = %edit.node_id,
@@ -297,6 +387,30 @@ impl ConflictHandling {
         let mut journaled = Journaled::new();
         let mut created = JournaledCreated::new();
         if action == LocalAction::DropLocal {
+            // The root's creation time, taken before anything is journaled or deleted:
+            // a root deleted and created again mid-cascade is a different note whose
+            // text no journal entry holds, and only this tells it from the one recorded.
+            match self.local.root_created_at(&edit.node_id, at_version).await {
+                // The caller read the text it journals together with its creation
+                // time: a root that is not that node any more was deleted and created
+                // again since, and its text is in no snapshot.
+                Ok(Some(now)) if snapshot_created.is_some_and(|at| at != now) => {
+                    warn!(node_id = %edit.node_id, "conflict handling: the node was created again since the snapshot — leaving it");
+                    return Resolution::JournalFailed;
+                }
+                Ok(Some(at)) => {
+                    created.insert(edit.node_id.clone(), snapshot_created.unwrap_or(at));
+                }
+                Ok(None) => {
+                    if let Some(at) = snapshot_created {
+                        created.insert(edit.node_id.clone(), at);
+                    }
+                }
+                Err(e) => {
+                    warn!(node_id = %edit.node_id, error = %e, "conflict handling: cannot read the node to drop — leaving it");
+                    return Resolution::JournalFailed;
+                }
+            }
             let mut settled = false;
             let mut root_recorded = false;
             for _ in 0..MAX_JOURNAL_PASSES {
@@ -354,6 +468,14 @@ impl ConflictHandling {
             return Resolution::JournalFailed;
         }
         let drop_group = format!("drop:{node_id}");
+        // What an earlier, unfinished attempt of this drop already holds: those
+        // records may be the only copy of notes it deleted, so this attempt can
+        // never narrow them.
+        let held_before = if action == LocalAction::DropLocal {
+            self.journal.protected_in(&drop_group)
+        } else {
+            Default::default()
+        };
         if action == LocalAction::DropLocal {
             // Fail closed: if the protection cannot be made durable, nothing is
             // deleted (the records are about to become the only copy).
@@ -365,14 +487,23 @@ impl ConflictHandling {
                 return Resolution::JournalFailed;
             }
         }
+        let mut deleted: Option<Vec<String>> = None;
         let outcome = match action {
             LocalAction::ReplaceWithCloud => {
                 self.local.replace_with_cloud(&node_id, at_version).await
             }
             LocalAction::DropLocal => {
-                self.local
-                    .drop_local(&node_id, at_version, &journaled, &created)
+                match self
+                    .local
+                    .drop_local_reporting(&node_id, at_version, &journaled, &created)
                     .await
+                {
+                    Ok((done, ids)) => {
+                        deleted = ids;
+                        Ok(done)
+                    }
+                    Err(e) => Err(e),
+                }
             }
         };
         // A drop that does not complete may have deleted some of the journaled
@@ -382,6 +513,27 @@ impl ConflictHandling {
         // it.
         if action == LocalAction::DropLocal && matches!(outcome, Ok(true)) {
             self.journal.release(&drop_group);
+        } else if let (LocalAction::DropLocal, Ok(false), Some(deleted)) =
+            (action, &outcome, &deleted)
+        {
+            // The drop stopped without finishing (a note changed after it was
+            // journaled, the root was edited or created again): the next attempt
+            // journals afresh and protects afresh. Records of notes that are still on
+            // disk as the very node that was recorded are no longer the only copy of
+            // anything, so they stop being pinned; only the records of notes this
+            // attempt already deleted (and anything an earlier attempt held) stay
+            // protected, because those are the only copy.
+            // Only notes this attempt did NOT delete may be unpinned (a deleted note's
+            // record is the only copy, whatever now stands under its id, even one with
+            // the same creation time). The stamp check is a second requirement.
+            let mut present = self
+                .local
+                .still_present(&node_id, &journaled, &created)
+                .await;
+            present.retain(|id| !held_before.contains(id) && !deleted.contains(id));
+            if !present.is_empty() {
+                self.journal.unprotect(&drop_group, present);
+            }
         }
         match outcome {
             Ok(true) => {}
