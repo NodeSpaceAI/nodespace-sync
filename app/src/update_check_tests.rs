@@ -343,6 +343,15 @@ use std::sync::Mutex;
 /// Runs the loop for `rounds` rounds against `endpoint` with no real waiting, returning what it
 /// emitted and the waits it asked for.
 async fn poll_rounds(endpoint: &Endpoint, rounds: usize) -> (Vec<UpdateStatus>, Vec<Duration>) {
+    poll_rounds_with(endpoint, rounds, || 0.5).await
+}
+
+/// [`poll_rounds`] with the jitter source under the test's control.
+async fn poll_rounds_with(
+    endpoint: &Endpoint,
+    rounds: usize,
+    jitter: impl FnMut() -> f64,
+) -> (Vec<UpdateStatus>, Vec<Duration>) {
     let app = app_with(source_at(endpoint.url));
     let handle = app.handle().clone();
     let emitted = Mutex::new(Vec::new());
@@ -356,7 +365,7 @@ async fn poll_rounds(endpoint: &Endpoint, rounds: usize) -> (Vec<UpdateStatus>, 
             let go = waits.len() <= rounds;
             async move { go }
         },
-        || 0.5,
+        jitter,
     )
     .await;
     (emitted.into_inner().unwrap(), waits.into_inner().unwrap())
@@ -377,6 +386,21 @@ async fn the_loop_emits_each_round_that_finds_a_newer_version() {
     );
     // It waits before the first check (core's startup check is the first), and for hours.
     assert_eq!(waits, vec![BASE_INTERVAL; 3]);
+}
+
+#[tokio::test]
+async fn each_wait_draws_a_fresh_jitter() {
+    let endpoint = serve("200 OK", r#"{"version":"0.0.1"}"#);
+    let mut draws = [0.0, 1.0, 0.5].into_iter();
+    let (_, waits) = poll_rounds_with(&endpoint, 2, move || draws.next().unwrap_or(0.5)).await;
+    assert_eq!(
+        waits,
+        vec![
+            BASE_INTERVAL.mul_f64(0.8),
+            BASE_INTERVAL.mul_f64(1.2),
+            BASE_INTERVAL
+        ]
+    );
 }
 
 #[tokio::test]

@@ -2209,6 +2209,10 @@ fn open_node_table(db_path: &Path) -> Result<Connection, anyhow::Error> {
         .context("failed to enable WAL journal mode")?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .context("failed to set synchronous=NORMAL")?;
+    // This file holds the full text of pushed edits (`pushed_edits`). A deleted row must not
+    // leave its text behind in free pages (a "Delete" of a saved copy promises it is gone).
+    conn.pragma_update(None, "secure_delete", "ON")
+        .context("failed to set secure_delete=ON")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS node_sync_state (
             node_id                   TEXT PRIMARY KEY,
@@ -2464,6 +2468,17 @@ mod tests {
 
     fn make_error() -> SyncError {
         SyncError::network("TEST_ERR", "test error")
+    }
+
+    #[test]
+    fn deleted_rows_are_overwritten_in_the_node_table() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sync_state.db");
+        let conn = open_node_table(&path).unwrap();
+        let on: i64 = conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on, 1, "secure_delete must be on for the node table");
     }
 
     // ── load ──────────────────────────────────────────────────────────────────
