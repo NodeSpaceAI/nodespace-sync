@@ -8514,7 +8514,10 @@ mod tests {
         let (_gate_tx, gate_rx) = watch::channel(true);
         let cancel = CancellationToken::new();
         let writer = PostgrestWriter::new(
-            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            crate::push::postgrest::PostgrestConfig::new(base_url, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(
+                    crate::typed_wire::REQUIRED_LEVEL,
+                )),
             Arc::new(EchoGuard::new()),
         )
         .with_chat_gate(gate);

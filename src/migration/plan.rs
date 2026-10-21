@@ -769,7 +769,9 @@ mod tests {
         let mock = Arc::new(std::sync::Mutex::new(mock));
         let base_url = spawn_mock_cloud(mock.clone()).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base_url, "anon", "tenant_test"),
+            PostgrestConfig::new(base_url, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         );
         Harness {

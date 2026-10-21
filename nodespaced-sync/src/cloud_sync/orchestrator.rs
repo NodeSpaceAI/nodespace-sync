@@ -9907,6 +9907,9 @@ mod tests {
             .clone()
             .with_chat_gate(gate_for(&ns, writer_gate_on));
         ctx.chat_gate = gate_for(&ns, sweep_gate_on);
+        ctx.writer
+            .typed_wire()
+            .set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
         ctx.push_unsynced_once("jwt", &CancellationToken::new())
             .await
             .unwrap();
@@ -10030,6 +10033,9 @@ mod tests {
         let gate = ChatGate::new(sync_state.lock().await.chat_sync_setting(), ns.clone());
         ctx.writer = ctx.writer.clone().with_chat_gate(gate.clone());
         ctx.chat_gate = gate;
+        ctx.writer
+            .typed_wire()
+            .set_level(nodespace_sync::typed_wire::REQUIRED_LEVEL);
         sync_state.lock().await.set_sync_ai_chats(true);
         admit_the_chats(&sync_state.lock().await.chat_sync_setting());
 

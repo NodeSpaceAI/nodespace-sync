@@ -659,6 +659,17 @@ impl PostgrestWriter {
     /// the member's private collection.
     async fn permit(&self, subject: Subject<'_>, what: &str) -> Result<bool> {
         match self.chat_gate.judge_detail(subject).await {
+            // An admitted chat is filed into the member's private collection, which the
+            // workspace restricts only once it has reported the typed level (the owner
+            // field is read from then on). The recorded collection id outlives the
+            // session while the probe starts again at level 0, so an admitted chat waits
+            // for the probe here instead of relying on the collection having been made
+            // at a typed level in an earlier session.
+            (Judgement::Permitted, true) if !self.config.typed_wire.is_typed() => {
+                Err(anyhow::Error::new(ChatWithheld {
+                    id: what.to_string(),
+                }))
+            }
             (Judgement::Permitted, in_private) => match match subject {
                 Subject::Node { id, .. } | Subject::Id(id) => {
                     self.built_in_gate.judge_node(id).await
@@ -4246,6 +4257,7 @@ mod tests {
         let gate = on_gate(&["chat-1"]);
         gate.note_chat("chat-1");
         let (writer, requests) = recording_writer(gate).await;
+        writer.typed_wire().set_level(1);
         let _ = writer
             .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
             .await;
@@ -4255,6 +4267,53 @@ mod tests {
         assert_eq!(
             body["p_collection_id"], PRIVATE,
             "filed into the private collection, not the one the caller named"
+        );
+    }
+
+    /// An admitted chat waits for the workspace to report the type family, whatever the
+    /// recorded private collection says: the collection id outlives the session and the
+    /// probe starts again at level 0. Every writer method that can carry an admitted chat
+    /// holds it back below the required level, and sends it at the required level.
+    #[tokio::test]
+    async fn an_admitted_chat_is_held_back_until_the_workspace_reports_the_type_family() {
+        let gate = on_gate(&["chat-1"]);
+        gate.note_chat("chat-1");
+        let (writer, requests) = recording_writer(gate).await;
+        assert!(!writer.typed_wire().is_typed());
+        let e = writer
+            .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "insert_node_with_member_of: {e:#}");
+        let e = writer.insert_node("jwt", &chat_row(), 1).await.unwrap_err();
+        assert!(is_withheld(&e), "insert_node: {e:#}");
+        let e = writer
+            .update_node("jwt", "chat-1", &chat_row(), 1, 2)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "update_node: {e:#}");
+        let e = writer.delete_node("jwt", "chat-1").await.unwrap_err();
+        assert!(is_withheld(&e), "delete_node: {e:#}");
+        let e = writer
+            .ensure_member_of("jwt", "chat-1", PRIVATE, None)
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "ensure_member_of: {e:#}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "nothing reached the cloud below the required level: {:?}",
+            requests.lock().unwrap()
+        );
+        writer
+            .typed_wire()
+            .set_level(crate::typed_wire::REQUIRED_LEVEL);
+        let _ = writer
+            .insert_node_with_member_of("jwt", &chat_row(), "c-1", 1)
+            .await;
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "the chat is sent once the workspace is typed"
         );
     }
 
@@ -4304,7 +4363,9 @@ mod tests {
         });
         let (base, seen, _requests) = test_server::spawn_recording(script).await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(EchoGuard::new()),
         )
         .with_chat_gate(gate);

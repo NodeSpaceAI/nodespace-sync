@@ -515,6 +515,7 @@ impl ChatPolicyTask {
         let mut recorded_once = false;
         let mut sweep_owed = false;
         let mut untyped_noted = false;
+        let mut was_typed = false;
         let mut collection_verified = false;
         let mut next_verify: Option<tokio::time::Instant> = None;
         let mut last_verify_warn: Option<tokio::time::Instant> = None;
@@ -565,10 +566,19 @@ impl ChatPolicyTask {
                     }
                 }
             }
-            if !had_collection && self.gate.private_collection().is_some() {
-                // Chats that were waiting for a collection can go now.
+            let typed = self.typed_wire.is_typed();
+            if sweep_owed_after_pass(
+                had_collection,
+                self.gate.private_collection().is_some(),
+                was_typed,
+                typed,
+            ) {
+                // Chats that were waiting for a collection, or for the workspace to
+                // report the type family (the writer holds an admitted chat back until
+                // then), can go now.
                 sweep_owed = true;
             }
+            was_typed = typed;
 
             // Record what was created here before any switch-on can need it.
             if !recorded_once {
@@ -628,6 +638,18 @@ impl ChatPolicyTask {
             }
         }
     }
+}
+
+/// Does this pass owe the push sweep a kick? Yes when the private collection appeared, or
+/// when the workspace reported the type family while a collection is recorded: until
+/// then the writer holds every admitted chat back, so nothing else would send them.
+fn sweep_owed_after_pass(
+    had_collection: bool,
+    has_collection: bool,
+    was_typed: bool,
+    typed: bool,
+) -> bool {
+    (!had_collection && has_collection) || (has_collection && typed && !was_typed)
 }
 
 /// With chat sync on and no private collection yet: should the task try again soon? Not
@@ -1067,6 +1089,21 @@ mod tests {
         assert!(retry_for_missing_collection(SettingState::On, true));
         assert!(!retry_for_missing_collection(SettingState::On, false));
         assert!(!retry_for_missing_collection(SettingState::Off, true));
+    }
+
+    /// A recorded collection with an untyped workspace holds the chats back in the writer,
+    /// so the pass that sees the workspace become typed owes the sweep a kick; so does the
+    /// pass that sees the collection appear. Nothing is owed without a collection or when
+    /// nothing changed.
+    #[test]
+    fn the_sweep_is_owed_when_the_collection_appears_or_the_workspace_becomes_typed() {
+        // had, has, was_typed, typed
+        assert!(sweep_owed_after_pass(false, true, true, true));
+        assert!(sweep_owed_after_pass(true, true, false, true));
+        assert!(!sweep_owed_after_pass(true, true, true, true));
+        assert!(!sweep_owed_after_pass(true, true, false, false));
+        assert!(!sweep_owed_after_pass(false, false, false, true));
+        assert!(!sweep_owed_after_pass(true, false, false, true));
     }
 
     /// Before a person is bound there is nobody to own the collection: nothing is sent.

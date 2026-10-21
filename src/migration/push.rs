@@ -1479,7 +1479,9 @@ mod tests {
         setting.record_created_here(CHAT);
         let (base, requests) = recording_cloud().await;
         let writer = PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test").with_typed_wire(
+                crate::typed_wire::TypedWire::with_level(crate::typed_wire::REQUIRED_LEVEL),
+            ),
             Arc::new(crate::echo::EchoGuard::new()),
         )
         .with_chat_gate(ChatGate::new(setting, ns.clone()));

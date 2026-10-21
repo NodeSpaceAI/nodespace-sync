@@ -203,3 +203,67 @@ fn the_pull_entry_points_consult_the_chat_gate() {
         );
     }
 }
+
+/// The public methods of `PostgrestWriter`, read from its source, so a method added later
+/// is covered without anyone extending a list.
+fn writer_method_names() -> Vec<String> {
+    let src = fs::read_to_string(root().join("src/push/postgrest.rs")).unwrap();
+    let start = src
+        .find("impl PostgrestWriter {")
+        .expect("the writer impl block");
+    let impl_src = &src[start..];
+    let end = impl_src.find("\n}\n").expect("end of the impl block");
+    impl_src[..end]
+        .split("\n    pub async fn ")
+        .skip(1)
+        .map(|chunk| {
+            chunk
+                .split(['(', '<'])
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// No file outside the reviewed callers names ANY public writer method as a call, whatever
+/// the variable holding the writer is called. (`WRITER_CALLS` only knows the spellings
+/// somebody thought of.) A method name shared with a type of the local store is excluded
+/// by requiring the call to follow a writer-like receiver word.
+#[test]
+fn no_unreviewed_file_calls_any_writer_method() {
+    let names = writer_method_names();
+    assert!(
+        names.len() >= 15,
+        "the guard read {} writer methods; the parse is off",
+        names.len()
+    );
+    for (file, src) in production_sources() {
+        if WRITER_CALLERS.contains(&file.as_str()) {
+            continue;
+        }
+        for name in &names {
+            for receiver in ["writer", "pw", "w", "poster", "cloud", "postgrest"] {
+                let call = format!("{receiver}.{name}(");
+                assert!(
+                    !src.contains(&call),
+                    "{file} calls the cloud writer ({call}). Route the new path through the chat \
+                     policy with a test that a chat never reaches the cloud through it, then add \
+                     the file to WRITER_CALLERS."
+                );
+            }
+        }
+    }
+}
+
+/// The one place the writer judges a subject also holds an admitted chat back while the
+/// workspace has not reported the type family: the private collection id outlives the
+/// session, the probe starts again at level 0.
+#[test]
+fn the_writer_gate_holds_an_admitted_chat_below_the_typed_level() {
+    let src = fs::read_to_string(root().join("src/push/postgrest.rs")).unwrap();
+    assert!(
+        fn_body(&src, "permit").contains("is_typed()"),
+        "PostgrestWriter::permit must hold an admitted chat back until the workspace is typed"
+    );
+}
