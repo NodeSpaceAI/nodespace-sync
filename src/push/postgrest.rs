@@ -105,6 +105,9 @@ pub struct PostgrestConfig {
     pub anon_key: String,
     /// Tenant schema, e.g. `tenant_demo`.
     pub schema: String,
+    /// What the workspace accepts on the wire. Shared by every writer of
+    /// a session; closed (the pre-subtype names only) until a probe opens it.
+    pub typed_wire: crate::typed_wire::TypedWire,
 }
 
 // Manual Debug: never print key material, so the pattern isn't copied onto
@@ -115,6 +118,7 @@ impl std::fmt::Debug for PostgrestConfig {
             .field("base_url", &self.base_url)
             .field("anon_key", &"<redacted>")
             .field("schema", &self.schema)
+            .field("typed_wire_level", &self.typed_wire.level())
             .finish()
     }
 }
@@ -129,7 +133,14 @@ impl PostgrestConfig {
             base_url: base_url.into(),
             anon_key: anon_key.into(),
             schema: schema.into(),
+            typed_wire: Default::default(),
         }
+    }
+
+    /// Use `typed_wire` as this config's capability handle.
+    pub fn with_typed_wire(mut self, typed_wire: crate::typed_wire::TypedWire) -> Self {
+        self.typed_wire = typed_wire;
+        self
     }
 }
 
@@ -614,6 +625,11 @@ impl PostgrestWriter {
         self.known_edges.as_ref()
     }
 
+    /// What the workspace this writer talks to accepts on the wire.
+    pub fn typed_wire(&self) -> &crate::typed_wire::TypedWire {
+        &self.config.typed_wire
+    }
+
     /// Attach the database's chat gate (its setting and local store). Every
     /// production writer is built with one.
     pub fn with_chat_gate(mut self, gate: ChatGate) -> Self {
@@ -714,6 +730,7 @@ impl PostgrestWriter {
     /// write whose own change can't be echo-filtered would loop back through the
     /// pull stream as a foreign change, so we refuse it rather than risk that.
     pub async fn insert_node(&self, jwt: &str, node: &Value, version: i64) -> Result<WriteOutcome> {
+        let node = &*self.config.typed_wire.conform_row(node);
         let id = require_id(node)?;
         self.permit_node_row(node).await?;
         let resp = self
@@ -751,6 +768,10 @@ impl PostgrestWriter {
         expected_version: i64,
         new_version: i64,
     ) -> Result<WriteOutcome> {
+        let local_type = patch.get("node_type").and_then(Value::as_str);
+        let carries_bucket = local_type.is_some_and(crate::node_kinds::is_collection)
+            && patch.get("properties").is_some_and(Value::is_object);
+        let patch = &*self.config.typed_wire.conform_patch(patch);
         self.permit(
             Subject::Node {
                 id,
@@ -760,6 +781,10 @@ impl PostgrestWriter {
         )
         .await?;
         let mut body_obj = patch.clone();
+        if carries_bucket {
+            self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj)
+                .await?;
+        }
         if let Some(map) = body_obj.as_object_mut() {
             map.insert("version".to_string(), serde_json::json!(new_version));
         }
@@ -784,6 +809,63 @@ impl PostgrestWriter {
                 .record_cloud_write(id, cloud_version_for_echo(*cloud_version, id));
         }
         Ok(outcome)
+    }
+
+    /// A PATCH replaces `properties` wholesale, and a collection held here may be
+    /// missing keys of its bucket that the cloud row has (written by a newer client, and
+    /// cut off when the row was applied). Before such a patch is sent the cloud row's
+    /// bucket is read and its keys are put back, the local values winning, so the write
+    /// can never remove a key the cloud holds. The patch only applies at `expected_version`
+    /// (the OCC filter), so a row that has moved on is not merged and the write misses as
+    /// usual. A cloud that cannot be read fails the write: it is tried again later.
+    async fn keep_cloud_bucket(
+        &self,
+        jwt: &str,
+        id: &str,
+        expected_version: i64,
+        patch: &mut Value,
+    ) -> Result<()> {
+        const BUCKET: &str = crate::node_kinds::SYNC_COLLECTION;
+        let Some(cloud) = self
+            .probe_node_selecting(jwt, id, "content,properties,node_type,lifecycle_status,")
+            .await?
+        else {
+            return Ok(());
+        };
+        if cloud.version != expected_version || cloud.is_deleted {
+            return Ok(());
+        }
+        let Some(Value::Object(theirs)) = cloud
+            .body
+            .as_ref()
+            .and_then(|b| b.properties.get(BUCKET).cloned())
+        else {
+            return Ok(());
+        };
+        let Some(props) = patch.get_mut("properties").and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        let usable = |v: Option<&Value>| {
+            v.and_then(Value::as_str)
+                .is_some_and(|o| !o.trim().is_empty())
+        };
+        const OWNER: &str = "owner_person_id";
+        let their_owner = theirs.get(OWNER).cloned();
+        let mut merged = theirs;
+        let mut our_owner_usable = false;
+        if let Some(Value::Object(ours)) = props.get(BUCKET) {
+            our_owner_usable = usable(ours.get(OWNER));
+            merged.extend(ours.clone());
+        }
+        // An owner is never replaced by an absent, null or blank one; a different usable
+        // owner of ours wins (the cloud refuses it if it may not change).
+        if !our_owner_usable && usable(their_owner.as_ref()) {
+            if let Some(owner) = their_owner {
+                merged.insert(OWNER.to_string(), owner);
+            }
+        }
+        props.insert(BUCKET.to_string(), Value::Object(merged));
+        Ok(())
     }
 
     /// DELETE a node by id. Zero affected rows → `NotApplied`. Intentionally has
@@ -871,6 +953,7 @@ impl PostgrestWriter {
         collection_id: &str,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
+        let node = &*self.config.typed_wire.conform_row(node);
         let id = require_id(node)?;
         // An admitted AI chat (or something under one) is filed into its creator's
         // private collection whatever collection the caller named (ADR-085 §2): no other
@@ -1037,6 +1120,7 @@ impl PostgrestWriter {
         node: &Value,
         version: i64,
     ) -> Result<InsertNodeOutcome> {
+        let node = &*self.config.typed_wire.conform_row(node);
         let id = require_id(node)?;
         let resp = self
             .auth(
@@ -2855,6 +2939,278 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<CloudNeedsUnfiledInsert>().is_none());
+    }
+
+    fn writer_with_level(base: String, level: i64) -> PostgrestWriter {
+        PostgrestWriter::new(
+            PostgrestConfig::new(base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(level)),
+            Arc::new(EchoGuard::new()),
+        )
+    }
+
+    /// A bound person typed `sync-person` here is a plain row of type `person` on the
+    /// wire, never sent through the collection RPC (the cloud refuses every person
+    /// there), whatever the workspace reports.
+    #[tokio::test]
+    async fn sync_person_goes_through_plain_insert_as_person_not_rpc() {
+        use crate::push::supabase::LocalParent;
+        use crate::push::test_server;
+
+        for level in [0, 1] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/nodes" => (201, String::new()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, level);
+            let node =
+                json!({ "id": "p1", "node_type": "sync-person", "content": "", "version": 1 });
+            let out = writer
+                .insert_new_node("jwt", &node, "c-own", 1, &LocalParent::Root)
+                .await
+                .unwrap();
+            assert!(matches!(out, InsertNodeOutcome::Inserted { .. }), "{out:?}");
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(
+                seen[0].head.starts_with("POST /rest/v1/nodes"),
+                "{}",
+                seen[0].head
+            );
+            let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+            assert_eq!(body["node_type"], "person", "level {level}");
+        }
+    }
+
+    /// A `sync-collection` is sent under its own name only to a workspace that
+    /// reports the type family; to any other it is sent as `collection`, on every
+    /// write path of the writer. A plain `collection` is never renamed.
+    #[tokio::test]
+    async fn a_sync_collection_is_never_sent_to_a_workspace_below_level_one() {
+        use crate::push::test_server;
+
+        for (level, expect) in [(0, "collection"), (1, "sync-collection")] {
+            let script: Arc<test_server::Script> = Arc::new(|_, path| match path {
+                "/rest/v1/rpc/insert_node_with_member_of" => (201, String::new()),
+                "/rest/v1/nodes" => (201, String::new()),
+                p if p.starts_with("/rest/v1/nodes") => (200, r#"[{"version":2}]"#.to_string()),
+                _ => (500, format!("unexpected request: {path}")),
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, level);
+            let row =
+                json!({ "id": "c1", "node_type": "sync-collection", "content": "T", "version": 1 });
+            writer
+                .insert_node_with_member_of("jwt", &row, "", 1)
+                .await
+                .unwrap();
+            writer.insert_node("jwt", &row, 1).await.unwrap();
+            writer
+                .update_node(
+                    "jwt",
+                    "c1",
+                    &json!({ "node_type": "sync-collection", "content": "T2" }),
+                    1,
+                    2,
+                )
+                .await
+                .unwrap();
+            let plain =
+                json!({ "id": "c2", "node_type": "collection", "content": "P", "version": 1 });
+            writer.insert_node("jwt", &plain, 1).await.unwrap();
+
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 4, "{seen:?}");
+            let types: Vec<Option<String>> = seen
+                .iter()
+                .map(|r| {
+                    let b: Value = serde_json::from_str(&r.body).unwrap();
+                    b.pointer("/p_node/node_type")
+                        .or_else(|| b.get("node_type"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect();
+            // The PATCH (third request) leaves the type out below level one: a content
+            // edit must not rename a row the cloud holds as a `sync-collection`.
+            let patch_type = if level == 0 {
+                None
+            } else {
+                Some(expect.to_string())
+            };
+            assert_eq!(
+                types,
+                vec![
+                    Some(expect.to_string()),
+                    Some(expect.to_string()),
+                    patch_type,
+                    Some("collection".to_string())
+                ],
+                "level {level}"
+            );
+        }
+    }
+
+    /// A rename of a `sync-collection` whose local bucket lacks a key of a newer client
+    /// puts the cloud's key back before the (wholesale) properties are sent: no request
+    /// removes a key the cloud row has.
+    #[tokio::test]
+    async fn a_patch_of_a_sync_collection_keeps_the_keys_of_the_cloud_bucket() {
+        use crate::push::test_server;
+        for (cloud_version, merged) in [(2, true), (9, false)] {
+            let cloud = json!([{
+                "content": "T", "node_type": "sync-collection", "lifecycle_status": "active",
+                "version": cloud_version, "is_deleted": false,
+                "properties": { "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 } },
+            }])
+            .to_string();
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.contains("select=") {
+                    (200, cloud.clone())
+                } else {
+                    (200, r#"[{"version":3}]"#.to_string())
+                }
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_with_level(base, 1);
+            writer
+                .update_node(
+                    "jwt",
+                    "c1",
+                    &json!({
+                        "node_type": "sync-collection", "content": "T2",
+                        "properties": { "sync-collection": { "owner_person_id": "p-1" } },
+                    }),
+                    2,
+                    3,
+                )
+                .await
+                .unwrap();
+            let seen = requests.lock().unwrap();
+            let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
+            let body: Value = serde_json::from_str(&patch.body).unwrap();
+            assert_eq!(body["content"], "T2");
+            assert_eq!(
+                body["properties"]["sync-collection"]["owner_person_id"],
+                "p-1"
+            );
+            // Merged only when the row is at the version the patch is filtered on.
+            assert_eq!(
+                body["properties"]["sync-collection"]
+                    .get("newer_key")
+                    .is_some(),
+                merged
+            );
+        }
+    }
+
+    /// Run one `update_node` of a collection against a cloud row and return the PATCH
+    /// body sent, if any.
+    async fn patch_against_cloud(
+        local_type: &str,
+        cloud: Option<(i64, bool)>,
+        local_props: Value,
+    ) -> (Result<WriteOutcome>, Option<Value>) {
+        use crate::push::test_server;
+        let cloud_body = match cloud {
+            Some((version, deleted)) => json!([{
+                "content": "T", "node_type": "sync-collection", "lifecycle_status": "active",
+                "version": version, "is_deleted": deleted,
+                "properties": { "sync-collection": { "owner_person_id": "p-1", "newer_key": 7 } },
+            }])
+            .to_string(),
+            None => String::new(),
+        };
+        let failing = cloud.is_none();
+        let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+            if path.contains("select=") {
+                if failing {
+                    (503, "down".to_string())
+                } else {
+                    (200, cloud_body.clone())
+                }
+            } else {
+                (200, r#"[{"version":3}]"#.to_string())
+            }
+        });
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = writer_with_level(base, 1);
+        let out = writer
+            .update_node(
+                "jwt",
+                "c1",
+                &json!({ "node_type": local_type, "content": "T2", "properties": local_props }),
+                2,
+                3,
+            )
+            .await;
+        let seen = requests.lock().unwrap();
+        let body = seen
+            .iter()
+            .find(|r| r.head.starts_with("PATCH"))
+            .map(|r| serde_json::from_str(&r.body).unwrap());
+        (out, body)
+    }
+
+    /// The cloud's owner is never replaced by an absent, null or blank one; a different
+    /// usable owner of ours wins.
+    #[tokio::test]
+    async fn a_patch_never_clears_the_cloud_owner() {
+        for (local, expect) in [
+            (json!({}), "p-1"),
+            (json!({ "sync-collection": {} }), "p-1"),
+            (
+                json!({ "sync-collection": { "owner_person_id": null } }),
+                "p-1",
+            ),
+            (
+                json!({ "sync-collection": { "owner_person_id": "  " } }),
+                "p-1",
+            ),
+            (
+                json!({ "sync-collection": { "owner_person_id": "p-2" } }),
+                "p-2",
+            ),
+        ] {
+            let (out, body) =
+                patch_against_cloud("sync-collection", Some((2, false)), local.clone()).await;
+            out.unwrap();
+            let body = body.unwrap();
+            assert_eq!(
+                body["properties"]["sync-collection"]["owner_person_id"], expect,
+                "{local}"
+            );
+            assert_eq!(body["properties"]["sync-collection"]["newer_key"], 7);
+        }
+    }
+
+    /// A row held under the base type (after the apply fallback) keeps the cloud's bucket
+    /// on a later local edit too.
+    #[tokio::test]
+    async fn a_base_type_collection_patch_keeps_the_cloud_bucket() {
+        let (out, body) = patch_against_cloud("collection", Some((2, false)), json!({})).await;
+        out.unwrap();
+        let body = body.unwrap();
+        assert_eq!(
+            body["properties"]["sync-collection"],
+            json!({ "owner_person_id": "p-1", "newer_key": 7 })
+        );
+    }
+
+    /// A cloud that cannot be read fails the write and nothing is sent; a deleted row or
+    /// one at another version is not merged.
+    #[tokio::test]
+    async fn a_patch_is_not_sent_when_the_cloud_row_cannot_be_read_and_not_merged_when_it_moved() {
+        let (out, body) = patch_against_cloud("sync-collection", None, json!({})).await;
+        assert!(out.is_err());
+        assert!(body.is_none(), "{body:?}");
+        for cloud in [(2, true), (9, false)] {
+            let (out, body) = patch_against_cloud("sync-collection", Some(cloud), json!({})).await;
+            out.unwrap();
+            let body = body.unwrap();
+            assert_eq!(body["properties"], json!({}), "{cloud:?}");
+        }
     }
 
     /// The atomic insert RPC does not write `lifecycle_status`, so an archived root

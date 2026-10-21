@@ -6,20 +6,39 @@
 //!   person a private collection belongs to.
 //! - `member_of` edges gain `properties.sync.permission`, the member's tier.
 //!
-//! This module only registers the behaviours, the schemas and the edge field.
-//! Nothing here retypes a node: a database that holds no `sync-person` or
-//! `sync-collection` node reads, writes and syncs exactly as before. The schemas
-//! are created by [`ensure_schemas`], which no startup path calls yet.
+//! Besides registering the behaviours, the schemas and the edge field, this module
+//! moves a bound database to the subtypes ([`normalize`], [`RetypeBeforePush`],
+//! [`local_type_for_cloud`]). All of it is gated twice: it only touches a database
+//! that is bound to a workspace, and only once the workspace reports that it accepts
+//! the type family (`nodespace_sync::typed_wire`). A database that is not bound, or
+//! whose workspace does not report the family, holds no `sync-person` or
+//! `sync-collection` node, and reads, writes and syncs exactly as before.
+//!
+//! A retype changes a node's type name and nothing else. It bumps the node's local
+//! version (core's update does), so a retype of a node whose content the cloud
+//! already holds records that node as converged at the new version: the push sweep
+//! selects by version, and would otherwise send every retyped node again.
+//!
+//! To undo a retype on a database, `NodeUpdate::new().with_node_type("collection")`
+//! (or `"person"`) on each node is its own inverse; a developer can run it with the
+//! `nodespace` CLI. A device that ran a version with the subtypes cannot go back to
+//! a version without them.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nodespace_core::behaviors::{CollectionNodeBehavior, NodeBehavior, PersonNodeBehavior};
 use nodespace_core::extensions::EdgeFieldDeclaration;
 use nodespace_core::models::schema::{EdgeField, EnumValue, SchemaFieldType};
-use nodespace_core::models::{Node, ValidationError as NodeValidationError};
+use nodespace_core::models::{Node, NodeUpdate, ValidationError as NodeValidationError};
 use nodespace_core::services::{NodeService, NodeServiceError};
 use nodespace_daemon::DaemonExtensions;
+use nodespace_sync::node_kinds::{COLLECTION, PERSON};
+use nodespace_sync::state::SyncStateManager;
+use nodespace_sync::typed_wire::TypedWire;
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
+use tracing::{info, warn};
 
 use crate::sync_settings::SYNC_EXTENSION_ID;
 
@@ -165,13 +184,11 @@ pub fn register(extensions: DaemonExtensions) -> DaemonExtensions {
 }
 
 /// The schema of `sync-person`, as `create_schema` takes it: no field.
-#[cfg_attr(not(test), allow(dead_code))]
 fn person_schema_params() -> Value {
     json!({ "name": SYNC_PERSON_TYPE, "extends": nodespace_sync::node_kinds::PERSON, "fields": [] })
 }
 
 /// The schema of `sync-collection`, as `create_schema` takes it.
-#[cfg_attr(not(test), allow(dead_code))]
 fn collection_schema_params() -> Value {
     json!({
         "name": SYNC_COLLECTION_TYPE,
@@ -182,22 +199,67 @@ fn collection_schema_params() -> Value {
     })
 }
 
+/// Cut the bucket of subtype `ty` in `properties` down to what the subtype accepts:
+/// a `sync-collection` keeps its `owner_person_id` when that is a non-empty string and
+/// loses every other key; a `sync-person` has no field, so its bucket goes.
+pub fn cut_subtype_bucket(ty: &str, properties: &mut Value) {
+    let Some(map) = properties.as_object_mut() else {
+        return;
+    };
+    if ty != SYNC_COLLECTION_TYPE {
+        map.remove(ty);
+        return;
+    }
+    let owner = map
+        .get(ty)
+        .and_then(|b| b.get(OWNER_PERSON_FIELD))
+        .filter(|o| o.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .cloned();
+    match owner {
+        Some(owner) => {
+            map.insert(ty.to_string(), json!({ OWNER_PERSON_FIELD: owner }));
+        }
+        None => {
+            map.remove(ty);
+        }
+    }
+}
+
+/// The node type core gives a schema node.
+const SCHEMA_NODE_TYPE: &str = "schema";
+
+/// Does the database hold the schema named `name`: a node of that id that is a schema?
+async fn has_schema(ns: &Arc<NodeService>, name: &str) -> Result<bool, NodeServiceError> {
+    Ok(ns
+        .get_node(name)
+        .await?
+        .is_some_and(|n| n.node_type == SCHEMA_NODE_TYPE))
+}
+
 /// Create the two schemas in this database where they are not there yet. A
 /// behaviour alone does not make a type known: until its schema exists, a node
 /// cannot be given the type. Idempotent, and tolerant of a concurrent creator.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn ensure_schemas(ns: &Arc<NodeService>) -> Result<(), NodeServiceError> {
     for (name, params) in [
         (SYNC_PERSON_TYPE, person_schema_params()),
         (SYNC_COLLECTION_TYPE, collection_schema_params()),
     ] {
-        if ns.get_node(name).await?.is_some() {
-            continue;
+        match ns.get_node(name).await? {
+            Some(existing) if existing.node_type == SCHEMA_NODE_TYPE => continue,
+            // A node of another type under the subtype's name is not its schema:
+            // never adopted, and the schema cannot be created over it.
+            Some(existing) => {
+                return Err(NodeServiceError::InitializationError(format!(
+                    "a {} node is named {name}, so the {name} schema cannot be created",
+                    existing.node_type
+                )))
+            }
+            None => {}
         }
         match nodespace_core::schema::handle_create_schema(ns, params).await {
             Ok(_) => {}
             // A concurrent writer created it between the check and the create.
-            Err(_) if ns.get_node(name).await?.is_some() => {}
+            Err(_) if has_schema(ns, name).await? => {}
             Err(e) => {
                 return Err(NodeServiceError::InitializationError(format!(
                     "create the {name} schema: {e}"
@@ -206,6 +268,261 @@ pub async fn ensure_schemas(ns: &Arc<NodeService>) -> Result<(), NodeServiceErro
         }
     }
     Ok(())
+}
+
+/// How many times a retype re-reads a node after losing the optimistic version
+/// check to a concurrent writer.
+const RETYPE_ATTEMPTS: usize = 4;
+
+/// What one [`normalize`] pass did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Normalized {
+    /// The database is not bound to a workspace: nothing was touched.
+    pub unbound: bool,
+    /// Collections retyped to `sync-collection`.
+    pub collections: usize,
+    /// The bound person was retyped to `sync-person`.
+    pub person: bool,
+    /// Nodes that could not be retyped this pass; the next pass tries them again.
+    pub failed: usize,
+}
+
+/// May a collection be retyped: a workspace collection, that is not the retired default
+/// collection, the settings node or a built-in item.
+fn is_workspace_node(node: &Node) -> bool {
+    nodespace_sync::migration::push::is_migratable_id(&node.id)
+        && node.id != nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID
+        && !nodespace_sync::built_in_policy::is_built_in_root(node)
+}
+
+/// Retype node `id` from `from` to `to`, and nothing else.
+///
+/// Returns the node as written, or `None` when it is gone or is no longer a `from`
+/// node (a pass that already ran, or a concurrent one): so a pass is idempotent and a
+/// crash between two nodes loses nothing, the next pass finds the rest by their type.
+///
+/// A node the cloud already holds with the content it has here, and that has no
+/// edit or move waiting to be pushed, is recorded as converged at the version the
+/// retype lands on, after the write. A crash between the write and the record leaves
+/// the node unmarked, and the push sweep then finds the cloud row equal in content
+/// and writes nothing, so the only cost is one read. The record is never made
+/// before the write: it would hide an edit made in between.
+async fn retype_node(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+    id: &str,
+    from: &str,
+    to: &str,
+) -> Result<Option<Node>, NodeServiceError> {
+    let mut attempt = 1;
+    loop {
+        let Some(node) = ns.get_node(id).await? else {
+            return Ok(None);
+        };
+        if node.node_type != from {
+            return Ok(None);
+        }
+        let settled = {
+            let st = sync_state.lock().await;
+            st.get_node_state(id)
+                .is_some_and(|n| n.last_synced_cloud_version > 0)
+                && st
+                    .find_unsynced_nodes(&HashMap::from([(
+                        id.to_string(),
+                        node.version.max(0) as u64,
+                    )]))
+                    .is_empty()
+        };
+        match ns
+            .update_node(
+                id,
+                node.version,
+                NodeUpdate::new().with_node_type(to.to_string()),
+            )
+            .await
+        {
+            Ok(updated) => {
+                if settled {
+                    let mut st = sync_state.lock().await;
+                    st.mark_converged(id, updated.version.max(0) as u64);
+                    // A node synced before this device kept the content it last synced
+                    // has no base, and the retype's version bump would then read as a
+                    // local edit against a peer's next change. It is unedited (it is
+                    // settled), and the digest ignores the retype, so the digest of the
+                    // row as it was is its base.
+                    if st
+                        .get_node_state(id)
+                        .is_some_and(|n| n.synced_content.is_none())
+                    {
+                        let cloud_version = st
+                            .get_node_state(id)
+                            .map_or(0, |n| n.last_synced_cloud_version);
+                        st.record_synced_content(
+                            id,
+                            nodespace_sync::merge::fingerprint_of_node(&node),
+                            cloud_version,
+                        );
+                    }
+                }
+                return Ok(Some(updated));
+            }
+            Err(NodeServiceError::VersionConflict { .. }) if attempt < RETYPE_ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Move a bound database to the subtypes: create their schemas, retype every
+/// `collection` to `sync-collection` and the bound person to `sync-person`.
+///
+/// Called only for a workspace that reports the type family, at the start of every
+/// session (a database upgraded from a version without the subtypes is converted at
+/// its first start). Idempotent and resumable: each node is its own write, and a node
+/// that is already retyped is not found again. A database that is not bound is left
+/// alone. Contacts and the seeded person stay `person`; the retired default
+/// collection, built-in items and the settings node are not touched.
+pub async fn normalize(
+    ns: &Arc<NodeService>,
+    sync_state: &Arc<Mutex<SyncStateManager>>,
+) -> Result<Normalized, NodeServiceError> {
+    let mut report = Normalized::default();
+    if crate::sync_settings::get_bound_tenant(ns).await?.is_none() {
+        report.unbound = true;
+        return Ok(report);
+    }
+    ensure_schemas(ns).await?;
+
+    for node in ns.query_nodes_by_type(COLLECTION, true).await? {
+        if node.node_type != COLLECTION || !is_workspace_node(&node) {
+            continue;
+        }
+        match retype_node(ns, sync_state, &node.id, COLLECTION, SYNC_COLLECTION_TYPE).await {
+            Ok(Some(_)) => report.collections += 1,
+            Ok(None) => {}
+            Err(e) => {
+                warn!(node_id = %node.id, error = %e, "could not retype a collection to sync-collection; it is tried again next session");
+                report.failed += 1;
+            }
+        }
+    }
+
+    let bound_person = sync_state
+        .lock()
+        .await
+        .bound_person_id()
+        .map(str::to_string);
+    if let Some(person) = bound_person {
+        match retype_node(ns, sync_state, &person, PERSON, SYNC_PERSON_TYPE).await {
+            Ok(retyped) => report.person = retyped.is_some(),
+            Err(e) => {
+                warn!(node_id = %person, error = %e, "could not retype the bound person to sync-person; it is tried again next session");
+                report.failed += 1;
+            }
+        }
+    }
+
+    if report.collections > 0 || report.person {
+        if let Err(e) = sync_state.lock().await.save() {
+            warn!(error = %e, "could not save the sync state after retyping; the push sweep reads the cloud before it writes");
+        }
+        info!(
+            collections = report.collections,
+            person = report.person,
+            "moved the database to the Sync subtypes"
+        );
+    }
+    Ok(report)
+}
+
+/// The retype a collection gets right before its first push.
+///
+/// Collections made by core's UI, CLI and agent are plain `collection` nodes; core
+/// does not know the subtype. Before such a collection is sent for the first time it is
+/// retyped here, so its first push already carries `sync-collection` and the cloud
+/// never holds a plain name for it. A collection this device has already pushed is
+/// left to [`normalize`], which records it as converged.
+#[derive(Clone)]
+pub struct RetypeBeforePush {
+    /// The service the retype is written through: tagged as the Sync service, so the
+    /// write is not pushed as an edit of its own.
+    pub local: Arc<NodeService>,
+    pub sync_state: Arc<Mutex<SyncStateManager>>,
+    pub typed_wire: TypedWire,
+}
+
+impl RetypeBeforePush {
+    /// `node` retyped, when it is a collection to retype now; `None` leaves it as it is.
+    pub async fn apply(&self, node: &Node) -> Option<Node> {
+        if !self.typed_wire.is_typed() || node.node_type != COLLECTION || !is_workspace_node(node) {
+            return None;
+        }
+        let pushed_before = self
+            .sync_state
+            .lock()
+            .await
+            .get_node_state(&node.id)
+            .is_some_and(|n| n.last_synced_cloud_version > 0);
+        if pushed_before {
+            return None;
+        }
+        // Never in a database that is not bound.
+        match crate::sync_settings::get_bound_tenant(&self.local).await {
+            Ok(Some(_)) => {}
+            _ => return None,
+        }
+        let result = async {
+            ensure_schemas(&self.local).await?;
+            retype_node(
+                &self.local,
+                &self.sync_state,
+                &node.id,
+                COLLECTION,
+                SYNC_COLLECTION_TYPE,
+            )
+            .await
+        }
+        .await;
+        match result {
+            Ok(retyped) => retyped,
+            Err(e) => {
+                warn!(node_id = %node.id, error = %e, "could not retype a collection before its first push; it is sent under its plain name");
+                None
+            }
+        }
+    }
+}
+
+/// The type a cloud row is applied under on this device.
+///
+/// A cloud row typed `collection` is applied as `sync-collection` once the database
+/// holds the subtype (its schema exists, or the node already is one): without this an
+/// apply would retype a normalized node back down on every pull. A cloud
+/// `sync-collection` (or `sync-person`) row creates the schemas first, so a fresh
+/// database can hold it. A person row stays `sync-person` when the local node is.
+pub async fn local_type_for_cloud(
+    ns: &Arc<NodeService>,
+    cloud_type: &str,
+    existing_type: Option<&str>,
+) -> Result<String, NodeServiceError> {
+    match cloud_type {
+        SYNC_COLLECTION_TYPE | SYNC_PERSON_TYPE => {
+            ensure_schemas(ns).await?;
+            Ok(cloud_type.to_string())
+        }
+        COLLECTION => {
+            if existing_type == Some(SYNC_COLLECTION_TYPE)
+                || has_schema(ns, SYNC_COLLECTION_TYPE).await?
+            {
+                Ok(SYNC_COLLECTION_TYPE.to_string())
+            } else {
+                Ok(COLLECTION.to_string())
+            }
+        }
+        PERSON if existing_type == Some(SYNC_PERSON_TYPE) => Ok(SYNC_PERSON_TYPE.to_string()),
+        other => Ok(other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -535,5 +852,506 @@ mod tests {
                 .unwrap();
             assert_eq!(read.as_str(), tier);
         }
+    }
+
+    // ── The retype of a bound database ────────────────────────────────────────
+
+    const TENANT: &str = "tenant_test";
+
+    async fn bound_service(dir: &std::path::Path) -> Arc<NodeService> {
+        let ns = node_service(dir).await;
+        crate::sync_settings::set_bound_tenant(&ns, TENANT, "")
+            .await
+            .unwrap();
+        ns
+    }
+
+    fn state_in(dir: &std::path::Path) -> Arc<Mutex<SyncStateManager>> {
+        Arc::new(Mutex::new(
+            SyncStateManager::load(dir.join("state.json")).unwrap(),
+        ))
+    }
+
+    async fn type_of(ns: &NodeService, id: &str) -> String {
+        ns.get_node(id).await.unwrap().unwrap().node_type
+    }
+
+    async fn local_versions(ns: &NodeService, ids: &[&str]) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for id in ids {
+            let v = ns.get_node(id).await.unwrap().unwrap().version;
+            out.insert((*id).to_string(), v as u64);
+        }
+        out
+    }
+
+    /// A pass retypes every collection and the bound person, and a second pass finds
+    /// nothing. Contacts and the seeded person keep `person`.
+    #[tokio::test]
+    async fn normalize_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let a = create(&ns, "collection", "A", json!({})).await;
+        let b = create(&ns, "collection", "B", json!({ "description": "kept" })).await;
+        let bound = create(&ns, "person", "", json!({ "first_name": "Ada" })).await;
+        let contact = create(&ns, "person", "", json!({ "first_name": "Contact" })).await;
+        let note = create(&ns, "text", "a note", json!({})).await;
+        state.lock().await.set_bound_person_id(&bound.id, "uid-1");
+
+        let first = normalize(&ns, &state).await.unwrap();
+        assert_eq!(
+            first,
+            Normalized {
+                unbound: false,
+                collections: 2,
+                person: true,
+                failed: 0
+            }
+        );
+        for id in [&a.id, &b.id] {
+            assert_eq!(type_of(&ns, id).await, SYNC_COLLECTION_TYPE);
+        }
+        assert_eq!(type_of(&ns, &bound.id).await, SYNC_PERSON_TYPE);
+        assert_eq!(type_of(&ns, &contact.id).await, "person");
+        assert_eq!(type_of(&ns, &note.id).await, "text");
+        let b_after = ns.get_node(&b.id).await.unwrap().unwrap();
+        assert_eq!(b_after.properties["collection"]["description"], "kept");
+        assert_eq!(b_after.content, "B");
+        assert_eq!(b_after.version, b.version + 1, "one version, no more");
+
+        let second = normalize(&ns, &state).await.unwrap();
+        assert_eq!(
+            second,
+            Normalized {
+                unbound: false,
+                collections: 0,
+                person: false,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            ns.get_node(&b.id).await.unwrap().unwrap().version,
+            b.version + 1,
+            "the second pass writes nothing"
+        );
+    }
+
+    /// A pass cut short (a crash after some nodes) leaves the rest as they were, and
+    /// the next pass finishes them: each node is its own write and a retyped node is
+    /// not found again.
+    #[tokio::test]
+    async fn normalize_resumes_after_a_partial_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            ids.push(
+                create(&ns, "collection", &format!("C{i}"), json!({}))
+                    .await
+                    .id,
+            );
+        }
+        ensure_schemas(&ns).await.unwrap();
+        // The crash: two of the five were retyped.
+        for id in &ids[..2] {
+            retype_node(&ns, &state, id, COLLECTION, SYNC_COLLECTION_TYPE)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let report = normalize(&ns, &state).await.unwrap();
+        assert_eq!(report.collections, 3, "only the rest is retyped");
+        for id in &ids {
+            assert_eq!(type_of(&ns, id).await, SYNC_COLLECTION_TYPE);
+        }
+    }
+
+    /// A database that is not bound is left exactly as it is: no schema, no retype.
+    #[tokio::test]
+    async fn normalize_never_touches_an_unbound_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let c = create(&ns, "collection", "Mine", json!({})).await;
+        let p = create(&ns, "person", "", json!({})).await;
+        state.lock().await.set_bound_person_id(&p.id, "uid");
+
+        let report = normalize(&ns, &state).await.unwrap();
+        assert!(report.unbound);
+        assert_eq!(report.collections, 0);
+        assert_eq!(type_of(&ns, &c.id).await, "collection");
+        assert_eq!(type_of(&ns, &p.id).await, "person");
+        for name in [SYNC_PERSON_TYPE, SYNC_COLLECTION_TYPE] {
+            assert!(
+                ns.get_node(name).await.unwrap().is_none(),
+                "no {name} schema"
+            );
+        }
+        assert_eq!(
+            c.version,
+            ns.get_node(&c.id).await.unwrap().unwrap().version
+        );
+    }
+
+    /// The retired default collection, a built-in item and the member's seeded person
+    /// are never retyped; neither is a person that is not the bound one.
+    #[tokio::test]
+    async fn normalize_leaves_the_default_collection_built_ins_and_the_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let legacy = Node::new_with_id(
+            nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID.to_string(),
+            "collection".into(),
+            "Default Collection".into(),
+            json!({}),
+        );
+        ns.create_node(legacy).await.unwrap();
+        let built_in = create(&ns, "collection", "Seeded", json!({ "_seed": { "k": 1 } })).await;
+        let seed = create(&ns, "person", "", json!({ "first_name": "Seed" })).await;
+        let real = create(&ns, "collection", "Real", json!({})).await;
+        state.lock().await.set_bind_record("ws", Some(&seed.id));
+
+        let report = normalize(&ns, &state).await.unwrap();
+        assert_eq!(report.collections, 1);
+        assert!(!report.person, "no bound person");
+        assert_eq!(
+            type_of(&ns, nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID).await,
+            "collection"
+        );
+        assert_eq!(type_of(&ns, &built_in.id).await, "collection");
+        assert_eq!(type_of(&ns, &seed.id).await, "person");
+        assert_eq!(type_of(&ns, &real.id).await, SYNC_COLLECTION_TYPE);
+    }
+
+    /// The retype of a node the cloud already holds must not make it a push
+    /// candidate: it is recorded as converged at the version the retype lands on. A
+    /// node with an edit still to push, and one never pushed, stay candidates.
+    #[tokio::test]
+    async fn retype_alone_is_not_a_push_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let synced = create(&ns, "collection", "Synced", json!({})).await;
+        let edited = create(&ns, "collection", "Edited", json!({})).await;
+        let fresh = create(&ns, "collection", "Fresh", json!({})).await;
+        {
+            let mut st = state.lock().await;
+            st.mark_synced(&synced.id, synced.version as u64);
+            // Pushed at its creation version, then edited here: an edit is owed.
+            st.mark_synced(&edited.id, edited.version as u64);
+        }
+        ns.update_node(
+            &edited.id,
+            edited.version,
+            NodeUpdate::new().with_content("Edited again".into()),
+        )
+        .await
+        .unwrap();
+        let ids = [synced.id.as_str(), edited.id.as_str(), fresh.id.as_str()];
+        assert_eq!(
+            {
+                let mut u = state
+                    .lock()
+                    .await
+                    .find_unsynced_nodes(&local_versions(&ns, &ids).await);
+                u.sort();
+                u
+            },
+            {
+                let mut e = vec![edited.id.clone(), fresh.id.clone()];
+                e.sort();
+                e
+            },
+            "before the retype"
+        );
+
+        normalize(&ns, &state).await.unwrap();
+
+        let mut unsynced = state
+            .lock()
+            .await
+            .find_unsynced_nodes(&local_versions(&ns, &ids).await);
+        unsynced.sort();
+        let mut expect = vec![edited.id.clone(), fresh.id.clone()];
+        expect.sort();
+        assert_eq!(
+            unsynced, expect,
+            "the retyped synced node is not a candidate; the owed edit and the unpushed node are"
+        );
+        // And a later edit of the retyped node is found again.
+        let now = ns.get_node(&synced.id).await.unwrap().unwrap();
+        ns.update_node(
+            &synced.id,
+            now.version,
+            NodeUpdate::new().with_content("Renamed".into()),
+        )
+        .await
+        .unwrap();
+        assert!(state
+            .lock()
+            .await
+            .find_unsynced_nodes(&local_versions(&ns, &ids).await)
+            .contains(&synced.id));
+    }
+
+    /// The first push of a plain collection is preceded by its retype, but only for a
+    /// typed workspace, a bound database, a collection this device never pushed.
+    #[tokio::test]
+    async fn plain_collection_is_retyped_before_first_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let fresh = create(&ns, "collection", "New", json!({})).await;
+        let pushed = create(&ns, "collection", "Pushed", json!({})).await;
+        let note = create(&ns, "text", "n", json!({})).await;
+        state.lock().await.mark_synced(&pushed.id, 1);
+        let retype = |level: i64| RetypeBeforePush {
+            local: ns.clone(),
+            sync_state: state.clone(),
+            typed_wire: TypedWire::with_level(level),
+        };
+
+        // A workspace that does not report the type family: nothing happens, and the
+        // subtype's schema is not even created.
+        assert!(retype(0).apply(&fresh).await.is_none());
+        assert_eq!(type_of(&ns, &fresh.id).await, "collection");
+        assert!(ns.get_node(SYNC_COLLECTION_TYPE).await.unwrap().is_none());
+
+        assert!(retype(1).apply(&pushed).await.is_none(), "already pushed");
+        assert!(retype(1).apply(&note).await.is_none(), "not a collection");
+        let retyped = retype(1).apply(&fresh).await.expect("retyped");
+        assert_eq!(retyped.node_type, SYNC_COLLECTION_TYPE);
+        assert_eq!(retyped.version, fresh.version + 1);
+        assert_eq!(type_of(&ns, &fresh.id).await, SYNC_COLLECTION_TYPE);
+        assert_eq!(type_of(&ns, &pushed.id).await, "collection");
+        // Once retyped it is not retyped again.
+        assert!(retype(1).apply(&retyped).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn retype_before_push_does_nothing_in_an_unbound_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let c = create(&ns, "collection", "Local", json!({})).await;
+        let retype = RetypeBeforePush {
+            local: ns.clone(),
+            sync_state: state,
+            typed_wire: TypedWire::with_level(1),
+        };
+        assert!(retype.apply(&c).await.is_none());
+        assert_eq!(type_of(&ns, &c.id).await, "collection");
+        assert!(ns.get_node(SYNC_COLLECTION_TYPE).await.unwrap().is_none());
+    }
+
+    /// The type a cloud row is applied under.
+    #[tokio::test]
+    async fn cloud_rows_are_applied_up_to_the_subtype() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+
+        // A database that holds no subtype yet applies a plain cloud collection as it is.
+        assert_eq!(
+            local_type_for_cloud(&ns, "collection", None).await.unwrap(),
+            "collection"
+        );
+        assert!(ns.get_node(SYNC_COLLECTION_TYPE).await.unwrap().is_none());
+        // A cloud sync-collection row creates the schemas first, then keeps its type.
+        assert_eq!(
+            local_type_for_cloud(&ns, "sync-collection", None)
+                .await
+                .unwrap(),
+            "sync-collection"
+        );
+        assert!(ns.get_node(SYNC_COLLECTION_TYPE).await.unwrap().is_some());
+        // With the subtype in place a plain cloud collection is applied up.
+        assert_eq!(
+            local_type_for_cloud(&ns, "collection", None).await.unwrap(),
+            "sync-collection"
+        );
+        // A person row stays a sync-person only where it already is one.
+        assert_eq!(
+            local_type_for_cloud(&ns, "person", Some("sync-person"))
+                .await
+                .unwrap(),
+            "sync-person"
+        );
+        assert_eq!(
+            local_type_for_cloud(&ns, "person", Some("person"))
+                .await
+                .unwrap(),
+            "person"
+        );
+        assert_eq!(
+            local_type_for_cloud(&ns, "person", None).await.unwrap(),
+            "person"
+        );
+        assert_eq!(
+            local_type_for_cloud(&ns, "text", None).await.unwrap(),
+            "text"
+        );
+    }
+
+    /// The legacy restriction flag in a collection's `collection` bucket (a row written
+    /// before the flag left the design) is not the subtype's business: its validator
+    /// reads only its own bucket, so a `sync-collection` carrying the key there is
+    /// accepted, and the same key in the subtype's own bucket is still refused. (Core's
+    /// own `collection` schema refuses the key on every write, so no such row can be
+    /// made locally; the validator must not be the second place that refuses it.)
+    #[test]
+    fn legacy_flag_in_the_collection_bucket_is_not_refused_by_the_subtype() {
+        let b = SyncCollectionBehavior;
+        let node = |props: Value| node_of(SYNC_COLLECTION_TYPE, props);
+        let legacy = json!({
+            "collection": { "restrictedToMembers": true, "description": "d" },
+            "sync-collection": { "owner_person_id": "p-1" },
+        });
+        assert!(b.validate(&node(legacy)).is_ok());
+        assert!(b
+            .validate(&node(
+                json!({ "collection": { "restrictedToMembers": true } })
+            ))
+            .is_ok());
+        assert!(b
+            .validate(&node(
+                json!({ "sync-collection": { "restrictedToMembers": true } })
+            ))
+            .is_err());
+    }
+
+    /// The subtypes' schemas are device-local scaffolding like the settings schema:
+    /// the push sweep, the apply path and the built-in policy all key on this list.
+    #[test]
+    fn the_subtype_schemas_are_device_local() {
+        for name in [SYNC_PERSON_TYPE, SYNC_COLLECTION_TYPE] {
+            assert!(nodespace_sync::device_local::is_extension_schema_id(name));
+        }
+    }
+
+    /// A database in the shape the previous version left: plain collections, content
+    /// filed into them, a person edge carrying the tier at the top level, a bound
+    /// person. Opened by this version, the types are the only thing that changes.
+    #[tokio::test]
+    async fn an_old_database_is_converted_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        let team = create(&ns, "collection", "Team", json!({ "description": "d" })).await;
+        let side = create(&ns, "collection", "Side", json!({})).await;
+        let note = create(&ns, "text", "filed note", json!({})).await;
+        let me = create(&ns, "person", "", json!({ "first_name": "Ada" })).await;
+        ns.create_relationship(&note.id, "member_of", &team.id, json!({}))
+            .await
+            .unwrap();
+        ns.create_relationship(
+            &me.id,
+            "member_of",
+            &team.id,
+            json!({ "permission": "admin" }),
+        )
+        .await
+        .unwrap();
+        state.lock().await.set_bound_person_id(&me.id, "uid-1");
+        state
+            .lock()
+            .await
+            .mark_synced(&team.id, team.version as u64);
+        let note_edge = edge(&ns, &note.id, &team.id).await;
+        let person_edge = edge(&ns, &me.id, &team.id).await;
+        let note_before = ns.get_node(&note.id).await.unwrap().unwrap();
+
+        let report = normalize(&ns, &state).await.unwrap();
+        assert_eq!(
+            (report.collections, report.person, report.failed),
+            (2, true, 0)
+        );
+
+        assert_eq!(type_of(&ns, &team.id).await, SYNC_COLLECTION_TYPE);
+        assert_eq!(type_of(&ns, &side.id).await, SYNC_COLLECTION_TYPE);
+        assert_eq!(type_of(&ns, &me.id).await, SYNC_PERSON_TYPE);
+        let team_after = ns.get_node(&team.id).await.unwrap().unwrap();
+        assert_eq!(team_after.content, "Team");
+        assert_eq!(team_after.properties["collection"]["description"], "d");
+        // Edges are untouched, the top-level tier included.
+        assert_eq!(edge(&ns, &note.id, &team.id).await, note_edge);
+        assert_eq!(edge(&ns, &me.id, &team.id).await, person_edge);
+        assert_eq!(person_edge.as_ref().unwrap()["permission"], "admin");
+        // Content nodes are not touched at all.
+        let note_after = ns.get_node(&note.id).await.unwrap().unwrap();
+        assert_eq!(note_after.version, note_before.version);
+        assert_eq!(note_after.modified_at, note_before.modified_at);
+        // The note's membership record is still there.
+        let membership = ns
+            .store()
+            .get_relationship_record(&note.id, &team.id, "member_of")
+            .await
+            .unwrap();
+        assert!(membership.is_some());
+        // The retype is its own inverse.
+        retype_node(&ns, &state, &team.id, SYNC_COLLECTION_TYPE, COLLECTION)
+            .await
+            .unwrap();
+        assert_eq!(type_of(&ns, &team.id).await, "collection");
+    }
+    /// A node synced by a build that kept no synced content has no base; its retype
+    /// records the digest of the row as it was, so the version bump the retype makes is
+    /// not read as an edit against a peer's next change.
+    #[tokio::test]
+    async fn a_retype_of_a_settled_node_records_the_content_it_last_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = bound_service(dir.path()).await;
+        let state = state_in(dir.path());
+        ensure_schemas(&ns).await.unwrap();
+        let team = create(&ns, "collection", "Team", json!({})).await;
+        let edited = create(&ns, "collection", "Edited", json!({})).await;
+        {
+            let mut st = state.lock().await;
+            st.mark_synced(&team.id, team.version as u64);
+            st.mark_synced(&edited.id, edited.version as u64);
+        }
+        ns.update_node(
+            &edited.id,
+            edited.version,
+            NodeUpdate::new().with_content("Edited again".into()),
+        )
+        .await
+        .unwrap();
+
+        normalize(&ns, &state).await.unwrap();
+
+        let st = state.lock().await;
+        assert_eq!(
+            st.get_node_state(&team.id)
+                .and_then(|n| n.synced_content.clone()),
+            Some(nodespace_sync::merge::fingerprint_of_node(&team))
+        );
+        // A node with an edit still to push has no content in common to record.
+        assert!(st
+            .get_node_state(&edited.id)
+            .is_some_and(|n| n.synced_content.is_none()));
+    }
+
+    /// A node that merely carries a subtype's name is not its schema: it is neither
+    /// adopted nor written over.
+    #[tokio::test]
+    async fn a_node_named_like_a_subtype_is_not_adopted_as_its_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = node_service(dir.path()).await;
+        // The service refuses such an id, so the node is written through the store.
+        let squatter = Node {
+            id: SYNC_COLLECTION_TYPE.to_string(),
+            ..Node::new("text".into(), "squatter".into(), json!({}))
+        };
+        ns.store().create_node(squatter, None, None).await.unwrap();
+        assert!(ensure_schemas(&ns).await.is_err());
+        assert!(!has_schema(&ns, SYNC_COLLECTION_TYPE).await.unwrap());
+        assert_eq!(
+            local_type_for_cloud(&ns, "collection", None).await.unwrap(),
+            "collection",
+            "no schema, so a plain collection is not applied up"
+        );
     }
 }

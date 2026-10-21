@@ -26,7 +26,7 @@ use nodespace_core::NodeService;
 use nodespace_sync::chat_policy::{ChatGate, SettingState};
 use nodespace_sync::chat_sync::{
     ensure_private_collection, fetch_chat_rows, lift_chats_to_root, record_local_chats,
-    uploadable_chats, ChatRows, PreferenceClient, PreferenceError,
+    uploadable_chats, verify_private_collection, ChatRows, PreferenceClient, PreferenceError,
 };
 use nodespace_sync::echo::EchoGuard;
 use nodespace_sync::pull::supabase::RemoteApply;
@@ -45,6 +45,12 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How soon a failed step is tried again.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How soon a failed check of the recorded private collection is tried again.
+const VERIFY_BACKOFF: Duration = Duration::from_secs(300);
+
+/// How often a check that keeps failing is reported.
+const VERIFY_WARN_EVERY: Duration = Duration::from_secs(1800);
 
 /// How long a getter or setter waits for the live session's task to answer. A setter
 /// makes up to three cloud calls of 30 s each at worst, so the wait is longer.
@@ -197,6 +203,9 @@ pub struct ChatPolicyTask {
     /// Bumped to run the push sweep now.
     pub sweep_kick: watch::Sender<u64>,
     pub cancel: CancellationToken,
+    /// What the workspace accepts on the wire; the private collection goes in under the
+    /// name it accepts.
+    pub typed_wire: nodespace_sync::typed_wire::TypedWire,
 }
 
 /// What one read of the cloud row concluded.
@@ -227,7 +236,8 @@ impl ChatPolicyTask {
                 self.config.base_url.clone(),
                 self.config.anon_key.clone(),
                 self.config.schema.clone(),
-            ),
+            )
+            .with_typed_wire(self.typed_wire.clone()),
             self.echo.clone(),
         )
         .with_chat_gate(self.gate.clone())
@@ -278,6 +288,12 @@ impl ChatPolicyTask {
         if self.gate.private_collection().is_some() {
             return Ok(());
         }
+        // Until the workspace reports the type family the collection is not created
+        // (it could be open to every member there). That is a wait, not a failure: the
+        // probe runs once per session, so there is nothing to retry before then.
+        if !self.typed_wire.is_typed() {
+            return Ok(());
+        }
         // Nothing is written to the workspace before the person agreed to sync: the
         // collection waits for the consent flag like every other push.
         if !crate::sync_settings::get_sync_enabled(&self.local)
@@ -314,6 +330,40 @@ impl ChatPolicyTask {
         st.save().context("save the private collection id")?;
         info!(collection = %id, "chat policy: the private collection is ready");
         Ok(())
+    }
+
+    /// Check once that the recorded private collection is still a collection of this
+    /// member's, and repair its type if another type crept in. A no-op when none is
+    /// recorded, no person is bound or the workspace is not known to be typed.
+    /// Returns `true` when the collection was checked, `false` when there was nothing to
+    /// check or it was not the time (no collection recorded, the workspace not typed,
+    /// sync not agreed to, or no usable session token).
+    pub async fn verify_collection(&self) -> anyhow::Result<bool> {
+        if self.gate.private_collection().is_none() || !self.typed_wire.is_typed() {
+            return Ok(false);
+        }
+        if !crate::sync_settings::get_sync_enabled(&self.local)
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let Some(person) = self
+            .sync_state
+            .lock()
+            .await
+            .bound_person_id()
+            .map(str::to_string)
+        else {
+            return Ok(false);
+        };
+        let jwt = self.jwt();
+        let Some(uid) = jwt_subject(&jwt) else {
+            return Ok(false);
+        };
+        let reader = self.client().map_err(|e| anyhow!("{e}"))?;
+        verify_private_collection(&self.writer(), &reader, &jwt, &uid, &person).await?;
+        Ok(true)
     }
 
     /// Fetch every chat row the member can see, without the cursor, and apply it
@@ -418,7 +468,12 @@ impl ChatPolicyTask {
                 })?;
             if self.gate.private_collection().is_none() {
                 return Err(ChatSyncError::Local(
-                    "this database has not bound a person to the workspace yet".to_string(),
+                    if self.typed_wire.is_typed() {
+                        "this database has not bound a person to the workspace yet"
+                    } else {
+                        "the workspace has not reported that it restricts private collections yet"
+                    }
+                    .to_string(),
                 ));
             }
             chats_to_lift = chats;
@@ -459,6 +514,10 @@ impl ChatPolicyTask {
         let mut switch_on_owed = false;
         let mut recorded_once = false;
         let mut sweep_owed = false;
+        let mut untyped_noted = false;
+        let mut collection_verified = false;
+        let mut next_verify: Option<tokio::time::Instant> = None;
+        let mut last_verify_warn: Option<tokio::time::Instant> = None;
         loop {
             if self.cancel.is_cancelled() {
                 return;
@@ -479,6 +538,32 @@ impl ChatPolicyTask {
             if let Err(e) = self.ensure_collection().await {
                 warn!(error = %e, "chat policy: the private collection is not ready");
                 retry = true;
+            }
+            if !self.typed_wire.is_typed() {
+                if !untyped_noted {
+                    untyped_noted = true;
+                    info!("chat policy: the workspace has not reported the type family; the private collection waits for it");
+                }
+            } else if !had_collection && self.gate.private_collection().is_some() {
+                // Created or checked by `ensure_collection` in this very pass.
+                collection_verified = true;
+            } else if !collection_verified
+                && self.gate.private_collection().is_some()
+                && next_verify.is_none_or(|t| tokio::time::Instant::now() >= t)
+            {
+                match self.verify_collection().await {
+                    Ok(done) => collection_verified = done,
+                    Err(e) => {
+                        // A check that keeps failing is tried again at a slow pace and
+                        // reported rarely; chats stay gated on the recorded collection.
+                        let now = tokio::time::Instant::now();
+                        next_verify = Some(now + VERIFY_BACKOFF);
+                        if last_verify_warn.is_none_or(|t| now >= t + VERIFY_WARN_EVERY) {
+                            last_verify_warn = Some(now);
+                            warn!(error = %e, "chat policy: the private collection could not be checked");
+                        }
+                    }
+                }
             }
             if !had_collection && self.gate.private_collection().is_some() {
                 // Chats that were waiting for a collection can go now.
@@ -514,7 +599,7 @@ impl ChatPolicyTask {
                     self.sweep_kick.send_modify(|g| *g = g.wrapping_add(1));
                     sweep_owed = false;
                 }
-            } else if state == SettingState::On {
+            } else if retry_for_missing_collection(state, self.typed_wire.is_typed()) {
                 retry = true;
             }
 
@@ -543,6 +628,13 @@ impl ChatPolicyTask {
             }
         }
     }
+}
+
+/// With chat sync on and no private collection yet: should the task try again soon? Not
+/// while the workspace has not reported the type family: that is settled once per
+/// session, so the normal cadence applies instead of a retry every few seconds.
+fn retry_for_missing_collection(state: SettingState, typed: bool) -> bool {
+    state == SettingState::On && typed
 }
 
 /// Apply fetched chat rows: the rows first, then the edges that touch them. Marks the
@@ -753,6 +845,7 @@ mod tests {
             hub: ChatPolicyHub::default(),
             sweep_kick,
             cancel: CancellationToken::new(),
+            typed_wire: nodespace_sync::typed_wire::TypedWire::with_level(1),
         };
         // Keep the token sender alive for the test by leaking nothing: the receiver
         // holds the last value after the sender drops.
@@ -876,6 +969,104 @@ mod tests {
             st.data().private_collection_id.as_deref(),
             Some(expected.as_str())
         );
+    }
+
+    /// The owner the private collection names is the person this database is bound to,
+    /// read from the sync state: another person node in the database, or in the
+    /// workspace, never becomes the owner. The row is typed for what the workspace
+    /// accepts.
+    #[tokio::test]
+    async fn the_private_collection_is_owned_by_the_bound_person_and_waits_for_a_typed_workspace() {
+        for level in [0, 1] {
+            let f = fixture(cloud_with_pref("[]")).await;
+            f.task.typed_wire.set_level(level);
+            // Another person in the same database, created after the bind.
+            f.task
+                .local
+                .create_node(nodespace_core::Node::new(
+                    "person".into(),
+                    String::new(),
+                    serde_json::json!({ "first_name": "Someone Else" }),
+                ))
+                .await
+                .unwrap();
+            if level == 0 {
+                // Fail closed: nothing is sent until the workspace reports the type
+                // family, and the collection is not recorded as ready.
+                assert!(f.task.ensure_collection().await.is_ok());
+                assert!(f.seen.lock().unwrap().is_empty());
+                assert!(f.task.gate.private_collection().is_none());
+                continue;
+            }
+            f.task.ensure_collection().await.unwrap();
+
+            let inserts: Vec<_> = requests_to(&f.seen, "/rest/v1/nodes")
+                .into_iter()
+                .filter(|r| r.0 == "POST")
+                .collect();
+            assert_eq!(inserts.len(), 1);
+            let body: serde_json::Value = serde_json::from_str(&inserts[0].2).unwrap();
+            assert_eq!(
+                body["properties"]["sync-collection"]["owner_person_id"],
+                PERSON
+            );
+            assert_eq!(body["node_type"], "sync-collection");
+        }
+    }
+
+    /// A private collection recorded by an earlier session is checked again: a row of
+    /// the wrong type is retyped (once), and nothing is sent when it is fine.
+    #[tokio::test]
+    async fn a_recorded_private_collection_of_the_wrong_type_is_repaired() {
+        let row = format!(
+            r#"[{{"node_type":"text","version":3,"created_by":"{UID}","is_deleted":false,"properties":{{"sync-collection":{{"owner_person_id":"{PERSON}"}}}}}}]"#
+        );
+        let f = fixture(Arc::new(move |method, path| {
+            if method == "GET" && path.contains("id=eq.") {
+                (200, row.clone())
+            } else if method == "PATCH" {
+                (200, r#"[{"version":4}]"#.to_string())
+            } else {
+                (200, "[]".to_string())
+            }
+        }))
+        .await;
+        f.task
+            .sync_state
+            .lock()
+            .await
+            .chat_sync_setting()
+            .set_private_collection(Some(&private_collection_id(PERSON)));
+        // Not known to be typed: nothing is read or written.
+        f.task.typed_wire.set_level(0);
+        assert!(!f.task.verify_collection().await.unwrap());
+        assert!(f.seen.lock().unwrap().is_empty());
+        // Sync not agreed to: nothing is read either.
+        crate::sync_settings::set_sync_enabled(&f.task.local, false)
+            .await
+            .unwrap();
+        f.task.typed_wire.set_level(1);
+        assert!(!f.task.verify_collection().await.unwrap());
+        assert!(f.seen.lock().unwrap().is_empty());
+        crate::sync_settings::set_sync_enabled(&f.task.local, true)
+            .await
+            .unwrap();
+        assert!(f.task.verify_collection().await.unwrap());
+        let patches: Vec<_> = requests_to(&f.seen, "/rest/v1/nodes")
+            .into_iter()
+            .filter(|r| r.0 == "PATCH")
+            .collect();
+        assert_eq!(patches.len(), 1);
+        assert!(patches[0].2.contains("sync-collection"), "{}", patches[0].2);
+    }
+
+    /// While the workspace is not typed the task waits at its normal cadence: no 15 second
+    /// retry, which would warn on every pass for the rest of the session.
+    #[test]
+    fn a_missing_collection_is_retried_only_on_a_typed_workspace() {
+        assert!(retry_for_missing_collection(SettingState::On, true));
+        assert!(!retry_for_missing_collection(SettingState::On, false));
+        assert!(!retry_for_missing_collection(SettingState::Off, true));
     }
 
     /// Before a person is bound there is nobody to own the collection: nothing is sent.

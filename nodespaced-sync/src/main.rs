@@ -63,7 +63,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 #[cfg(debug_assertions)]
 use clap::Parser;
-use nodespace_core::services::{CollectionService, NodeService};
 // (ADR-043 / ADR-053): build the base gRPC router from the shared
 // `build_base_router` factory — the single source of truth for which community
 // services a NodeSpace daemon registers — then chain the Sync-only
@@ -98,7 +97,7 @@ pub mod pb {
 
 #[cfg(debug_assertions)]
 use cloud_sync::AutoSignin;
-use cloud_sync::{mint_restricted_landing_collection, CloudSyncSvc, SyncConfig};
+use cloud_sync::{CloudSyncSvc, SyncConfig};
 use pb::cloud_sync_service_server::CloudSyncServiceServer;
 
 /// The daemon's configuration.
@@ -178,9 +177,8 @@ struct Args {
     user_id: String,
 
     /// DEV/TEST ONLY. Default collection the daemon's new nodes join (atomic
-    /// node+`member_of` target). **Omitted is the production default** — then a
-    /// fresh install MINTS a per-install RESTRICTED landing collection so its graph
-    /// is private by construction (sync#297). An EXPLICIT value is bound verbatim.
+    /// node+`member_of` target). **Omitted is the production default** — the seeded
+    /// binding then names no landing collection. An EXPLICIT value is bound verbatim.
     #[cfg(debug_assertions)]
     #[arg(long, env = "NODESPACED_SYNC_COLLECTION")]
     collection: Option<String>,
@@ -360,69 +358,6 @@ fn effective_tenant(
     cli_collection: &str,
 ) -> (String, String) {
     bound.unwrap_or_else(|| (cli_schema.to_string(), cli_collection.to_string()))
-}
-
-/// The legacy shared, **OPEN** default landing collection every install used to
-/// bind to. Binding here means "world-visible under ADR-037 open RLS", so the whole
-/// graph of every default install lands in one collection readable/writable by every
-/// tenant user (sync#297). It is therefore the trigger to mint a per-install
-/// RESTRICTED collection instead — an explicitly-chosen non-legacy collection (a
-/// private tenant, or the intentional shared-*restricted* workspace of sync#303) is
-/// used verbatim.
-const LEGACY_SHARED_COLLECTION: &str = nodespace_sync::push::LEGACY_DEFAULT_COLLECTION_ID;
-
-/// Whether `collection` is the retired shared-OPEN default ([`LEGACY_SHARED_COLLECTION`]).
-fn is_legacy_shared_collection(collection: &str) -> bool {
-    collection == LEGACY_SHARED_COLLECTION
-}
-
-/// Retire a database still bound to the legacy shared-OPEN collection: mint a
-/// per-install RESTRICTED collection, re-file every local member of the legacy
-/// collection into it, and only then rebind the node to the new collection (so a
-/// multi-membership secondary push targets the new collection and the desktop tree
-/// reflects the new root). Returns the new collection id; the caller mirrors it to
-/// the registry via the usual path.
-///
-/// The rebind is deliberately the LAST step: it is what makes the next boot's gate
-/// stop treating this tenant as having a pending legacy migration (`main.rs`'s
-/// `is_legacy_shared_collection` check), so it must never fire until every member is
-/// actually off the legacy collection. Enumerating members or re-filing any one of
-/// them can fail (`?` propagates), and on failure the binding is left untouched —
-/// still legacy — so the caller's "keep current binding, retry next boot" contract
-/// genuinely retries the whole migration next boot rather than silently stranding
-/// whatever wasn't re-filed. Already-pushed CLOUD rows keep their legacy
-/// `member_of`; clearing that is a cloud-side operation outside this daemon's reach
-/// and is handled separately.
-async fn migrate_legacy_binding(node_service: &Arc<NodeService>, schema: &str) -> Result<String> {
-    let new_id = mint_restricted_landing_collection(node_service).await?;
-    let collections = CollectionService::new(node_service.store(), node_service);
-    let members = collections
-        .get_collection_members(LEGACY_SHARED_COLLECTION, true)
-        .await
-        .context("enumerate legacy shared-open collection members to re-file")?;
-    for m in &members {
-        collections
-            .add_to_collection(&m.id, &new_id)
-            .await
-            .with_context(|| {
-                format!("re-file legacy member {} into restricted collection", m.id)
-            })?;
-        collections
-            .remove_from_collection(&m.id, LEGACY_SHARED_COLLECTION)
-            .await
-            .with_context(|| {
-                format!("remove legacy member {} from shared-open collection", m.id)
-            })?;
-    }
-    crate::sync_settings::set_bound_tenant(node_service, schema, &new_id)
-        .await
-        .context("rebind legacy-open binding to restricted collection")?;
-    info!(
-        new_collection = %new_id,
-        refiled = members.len(),
-        "migrated legacy shared-open binding to a per-install restricted collection (sync#297)"
-    );
-    Ok(new_id)
 }
 
 /// Whether `schema` is already bound to a registered database other than
@@ -930,33 +865,13 @@ async fn run(
     };
     // An explicitly-requested collection (CLI flag or env). Its PRESENCE is the
     // signal that an operator/harness chose a specific collection (dev smokes, a
-    // private tenant, or the shared-restricted workspace of sync#303): such a
-    // collection is bound verbatim and never minted or migrated. Its ABSENCE is the
-    // production default (the desktop launcher injects nothing), which drives the
-    // sync#297 isolation behavior below.
+    // private tenant, or a shared restricted workspace): it is bound verbatim. Its
+    // ABSENCE is the production default (the desktop launcher injects nothing).
     let explicit_collection = args
         .collection()
         .filter(|c| !c.is_empty())
         .map(str::to_string);
 
-    // Retire an existing PRODUCTION install still bound to the legacy shared-OPEN
-    // collection (sync#297): mint a per-install RESTRICTED collection, rebind to it,
-    // and re-file the local content. Gated on NO explicit collection this boot, so a
-    // harness/tenant that names one is respected verbatim. Self-guarding — after the
-    // rebind the binding is no longer legacy, so this runs at most once; a failure
-    // keeps the current binding for this run and retries next boot.
-    let bound_tenant = match (&explicit_collection, bound_tenant) {
-        (None, Some((schema, collection))) if is_legacy_shared_collection(&collection) => {
-            match migrate_legacy_binding(&node_service, &schema).await {
-                Ok(new_collection) => Some((schema, new_collection)),
-                Err(e) => {
-                    warn!(error = %e, "failed to migrate legacy shared-open binding; keeping it for this run");
-                    Some((schema, collection))
-                }
-            }
-        }
-        (_, other) => other,
-    };
     // Seed the default's tenant when its node is unbound and no OTHER database already
     // binds that schema (ADR-053 §4 one-tenant-per-database — binding a tenant another
     // database owns would double-push and defeat echo prevention, so stay local-only).
@@ -964,48 +879,28 @@ async fn run(
         && schema_bound_elsewhere(&manager, default_id.as_str(), args.schema()).await;
     let seed_applies =
         bound_tenant.is_none() && !args.schema().is_empty() && !tenant_taken_by_other;
-    // Fresh install: bind the tenant. With NO explicit collection (production default)
-    // MINT a per-install RESTRICTED landing collection so the graph is private by
-    // construction (sync#297); an explicit collection is bound verbatim. On mint
-    // failure leave the database UNBOUND (local-only) and retry next boot rather than
-    // fall back to the shared-OPEN collection and re-open the leak.
+    // Fresh install: bind the tenant. An explicit collection is bound verbatim; with
+    // none (the production default) the binding names no landing collection, like a
+    // sign-in bind: a root is pushed unfiled and the workspace's own access rules apply.
     let seeded_collection = if seed_applies {
-        let landing = match &explicit_collection {
-            Some(c) => Some(c.clone()),
-            None => match mint_restricted_landing_collection(&node_service).await {
-                Ok(id) => Some(id),
-                Err(e) => {
-                    warn!(error = %e, "failed to mint restricted landing collection; leaving database unbound this run");
-                    None
+        let landing = explicit_collection.clone().unwrap_or_default();
+        match crate::sync_settings::set_bound_tenant(&node_service, args.schema(), &landing).await {
+            Ok(()) => {
+                // A seeded binding has confirmed nothing.
+                if let Err(e) = crate::sync_settings::set_sync_enabled(&node_service, false).await {
+                    warn!(error = %e, "failed to reset sync consent for the seeded binding");
                 }
-            },
-        };
-        match landing {
-            Some(landing) => {
-                match crate::sync_settings::set_bound_tenant(&node_service, args.schema(), &landing)
-                    .await
-                {
-                    Ok(()) => {
-                        // A seeded binding has confirmed nothing.
-                        if let Err(e) =
-                            crate::sync_settings::set_sync_enabled(&node_service, false).await
-                        {
-                            warn!(error = %e, "failed to reset sync consent for the seeded binding");
-                        }
-                        info!(
-                            schema = %args.schema(),
-                            collection = %landing,
-                            "seeded cloud tenant binding from CLI/env config"
-                        );
-                        Some(landing)
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "failed to seed cloud tenant binding; using CLI/env config for this run");
-                        None
-                    }
-                }
+                info!(
+                    schema = %args.schema(),
+                    collection = %landing,
+                    "seeded cloud tenant binding from CLI/env config"
+                );
+                Some(landing)
             }
-            None => None,
+            Err(e) => {
+                warn!(error = %e, "failed to seed cloud tenant binding; using CLI/env config for this run");
+                None
+            }
         }
     } else {
         if bound_tenant.is_none() && tenant_taken_by_other {
@@ -1016,10 +911,9 @@ async fn run(
         }
         None
     };
-    // Effective tenant: a persisted node binding (including one we just migrated) wins;
-    // else the seed we just applied; else local-only. When the CLI tenant is taken by
-    // another database, or a fresh seed could not establish a collection, stay
-    // local-only rather than double-bind or push into an empty/legacy collection.
+    // Effective tenant: a persisted node binding wins; else the seed we just applied;
+    // else local-only. When the CLI tenant is taken by another database, or nothing was
+    // seeded, stay local-only rather than double-bind.
     //
     // The headless seed-once / bound-tenant-wins invariant here is exercised by
     // `scripts/tenant-binding-check.sh` (boots this daemon twice, no live Supabase).
@@ -1028,7 +922,7 @@ async fn run(
         // fresh seed could not establish a collection. Stay local-only.
         (String::new(), String::new())
     } else {
-        // A persisted/migrated binding wins; else the collection we just seeded.
+        // A persisted binding wins; else the collection we just seeded.
         effective_tenant(
             bound_tenant,
             args.schema(),
@@ -1416,7 +1310,6 @@ fn spawn_stop_listener(controller: Option<tray::TrayController>) -> Result<Cance
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nodespace_core::services::{CreateNodeParams, InsertPositionOwned};
 
     /// A `MakeWriter` collecting everything the subscriber writes.
     #[derive(Clone, Default)]
@@ -1640,244 +1533,6 @@ mod tests {
         assert!(
             !schema_bound_elsewhere(&manager, b.id.as_str(), "tenant_demo").await,
             "after A is removed, its tenant is free — re-joining from a fresh database is unblocked"
-        );
-    }
-
-    #[test]
-    fn is_legacy_shared_collection_matches_only_the_legacy_id() {
-        assert!(is_legacy_shared_collection(LEGACY_SHARED_COLLECTION));
-        assert!(is_legacy_shared_collection(
-            "c0000000-0000-0000-0000-000000000001"
-        ));
-        // The intentional shared-RESTRICTED workspace (sync#303) and any minted
-        // per-install id must NOT be treated as legacy — they are bound verbatim.
-        assert!(!is_legacy_shared_collection(
-            "514c22df-0000-0000-0000-000000000000"
-        ));
-        assert!(!is_legacy_shared_collection(
-            &uuid::Uuid::new_v4().to_string()
-        ));
-        assert!(!is_legacy_shared_collection(""));
-    }
-
-    /// sync#297: two fresh installs must land in DISTINCT RESTRICTED collections so
-    /// they cannot see each other under ADR-037 open-by-default RLS. Mint on two
-    /// independent databases and assert the ids differ and each minted collection is
-    /// `restrictedToMembers: true`.
-    #[tokio::test]
-    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
-    async fn fresh_installs_mint_distinct_restricted_collections() {
-        use nodespace_daemon::build_shared_services;
-        let dir = tempfile::tempdir().unwrap();
-        let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
-            .await
-            .unwrap();
-        let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
-            .await
-            .unwrap();
-
-        let mut ids = Vec::new();
-        for (name, file) in [("A", "a.db"), ("B", "b.db")] {
-            let db = manager
-                .create(name.into(), Some(dir.path().join(file)))
-                .await
-                .unwrap();
-            let ns = manager
-                .get_or_open(&db.id)
-                .await
-                .unwrap()
-                .node_service_grpc
-                .node_service();
-            let id = mint_restricted_landing_collection(&ns).await.unwrap();
-            // The minted collection is RESTRICTED — the whole point of the fix.
-            let node = ns
-                .get_node(&id)
-                .await
-                .unwrap()
-                .expect("minted collection node exists");
-            assert_eq!(
-                node.properties["collection"]["restrictedToMembers"],
-                serde_json::json!(true),
-                "minted landing collection must be restricted"
-            );
-            // A real v4 uuid, never the shared legacy constant.
-            assert!(uuid::Uuid::parse_str(&id).is_ok());
-            assert!(!is_legacy_shared_collection(&id));
-            ids.push(id);
-        }
-        assert_ne!(
-            ids[0], ids[1],
-            "two fresh installs must mint distinct collections"
-        );
-    }
-
-    /// sync#476: the pre-fix `migrate_legacy_binding` called `set_bound_tenant`
-    /// (flipping the persisted binding to the new collection) BEFORE attempting to
-    /// re-file any legacy member, then swallowed re-file failures (`let _ = ...` /
-    /// an `is_ok()` check) and unconditionally returned `Ok`. That meant a genuine
-    /// per-member re-file failure never surfaced: the binding had already flipped,
-    /// so the next boot's `is_legacy_shared_collection` gate (main.rs:577) no
-    /// longer saw a pending migration, and the stranded member never got retried.
-    ///
-    /// Reproduce a real re-file failure using the ADR-059 §2 root-only membership
-    /// invariant, which `add_to_collection` enforces on every insert (and which
-    /// `move_node` enforces symmetrically, so the service API itself can never be
-    /// used to construct this state — every legitimate write path refuses it).
-    /// Write the inconsistency directly at the SQLite level instead: add a root
-    /// node to the legacy collection (legal at that moment) through the normal
-    /// service API, then insert a `has_child` edge for it via a raw connection to
-    /// the same database file, bypassing the service layer entirely — exactly the
-    /// shape of stale data a migration like this exists to be robust against
-    /// (rows written by an older app version, a partial write, direct DB tooling).
-    ///
-    /// Fixed behavior: `migrate_legacy_binding` must return `Err` (not silently
-    /// `Ok`), and — because the fix re-files members BEFORE calling
-    /// `set_bound_tenant` rather than after — the persisted binding must still be
-    /// the legacy collection afterward, so the caller's documented "keep current
-    /// binding, retry next boot" contract actually retries next boot instead of
-    /// hiding the failure behind an already-flipped binding.
-    #[tokio::test]
-    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
-    async fn migrate_legacy_binding_fails_loud_and_keeps_legacy_binding_on_refile_failure() {
-        use nodespace_daemon::build_shared_services;
-        let dir = tempfile::tempdir().unwrap();
-        let (shared, _model_task) = build_shared_services(sync_settings::daemon_extensions())
-            .await
-            .unwrap();
-        let manager = DatabaseManager::load(dir.path().join("databases.toml"), shared.context)
-            .await
-            .unwrap();
-        let db_path = dir.path().join("a.db");
-        let db = manager
-            .create("A".into(), Some(db_path.clone()))
-            .await
-            .unwrap();
-        let node_service = manager
-            .get_or_open(&db.id)
-            .await
-            .unwrap()
-            .node_service_grpc
-            .node_service();
-
-        // Simulate a pre-sync#297 install still bound to the legacy shared-OPEN
-        // collection.
-        crate::sync_settings::set_bound_tenant(
-            &node_service,
-            "tenant_demo",
-            LEGACY_SHARED_COLLECTION,
-        )
-        .await
-        .unwrap();
-
-        let collections = CollectionService::new(node_service.store(), &node_service);
-
-        // `add_to_collection` (service layer) requires the target collection node
-        // to actually exist locally, so seed the legacy collection itself — a real
-        // pre-sync#297 install would already have this row from before the cutover.
-        node_service
-            .create_node_with_parent(CreateNodeParams {
-                id: Some(LEGACY_SHARED_COLLECTION.to_string()),
-                node_type: "collection".to_string(),
-                content: "Shared".to_string(),
-                parent_id: None,
-                position: InsertPositionOwned::End,
-                properties: serde_json::json!({}),
-                lifecycle_status: None,
-            })
-            .await
-            .unwrap();
-
-        // A root content node, legally added as a legacy member...
-        let stray_id = node_service
-            .create_node_with_parent(CreateNodeParams {
-                id: None,
-                node_type: "text".to_string(),
-                content: "stray legacy member".to_string(),
-                parent_id: None,
-                position: InsertPositionOwned::End,
-                properties: serde_json::json!({}),
-                lifecycle_status: None,
-            })
-            .await
-            .unwrap();
-        collections
-            .add_to_collection(&stray_id, LEGACY_SHARED_COLLECTION)
-            .await
-            .unwrap();
-
-        // ...then given a parent via a raw `has_child` edge insert (bypassing the
-        // service layer, which refuses this both on `add_to_collection` and on
-        // `move_node`), leaving it a real, stale violator of the root-only
-        // membership invariant by the time re-file runs.
-        let parent_id = node_service
-            .create_node_with_parent(CreateNodeParams {
-                id: None,
-                node_type: "text".to_string(),
-                content: "new parent".to_string(),
-                parent_id: None,
-                position: InsertPositionOwned::End,
-                properties: serde_json::json!({}),
-                lifecycle_status: None,
-            })
-            .await
-            .unwrap();
-        {
-            let raw = libsql::Builder::new_local(&db_path)
-                .build()
-                .await
-                .unwrap()
-                .connect()
-                .unwrap();
-            raw.execute(
-                "INSERT INTO relationship \
-                 (id, in_node, out_node, relationship_type, properties, version, created_at, modified_at) \
-                 VALUES (?1, ?2, ?3, 'has_child', '{}', 1, ?4, ?4)",
-                libsql::params![
-                    uuid::Uuid::new_v4().to_string(),
-                    parent_id.clone(),
-                    stray_id.clone(),
-                    chrono::Utc::now().to_rfc3339()
-                ],
-            )
-            .await
-            .unwrap();
-        }
-
-        let err = migrate_legacy_binding(&node_service, "tenant_demo")
-            .await
-            .expect_err(
-                "a legacy member that cannot be re-filed must fail the whole migration, \
-                 not be silently dropped while the function returns Ok",
-            );
-        assert!(
-            format!("{err:#}").contains(&stray_id),
-            "the error should name the member that failed to re-file, got: {err:#}"
-        );
-
-        // The crux of sync#476: the persisted binding must still be legacy, so the
-        // NEXT boot's `is_legacy_shared_collection` gate fires again and retries —
-        // rather than the migration having already flipped the binding and erased
-        // all memory of the incomplete re-file.
-        let (_, bound_collection) = crate::sync_settings::get_bound_tenant(&node_service)
-            .await
-            .unwrap()
-            .expect("tenant is still bound");
-        assert!(
-            is_legacy_shared_collection(&bound_collection),
-            "binding must remain the legacy collection after a failed migration, \
-             got {bound_collection}"
-        );
-
-        // The stray member was never removed from the legacy collection — it is
-        // not stranded silently as "migrated"; it is still visibly a legacy member
-        // for the next retry to find.
-        let legacy_members = collections
-            .get_collection_members(LEGACY_SHARED_COLLECTION, true)
-            .await
-            .unwrap();
-        assert!(
-            legacy_members.iter().any(|n| n.id == stray_id),
-            "the failed member must remain a legacy member, not silently dropped"
         );
     }
 

@@ -157,6 +157,8 @@ impl PreferenceClient {
 /// The author and owner of a collection row, as the cloud holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionRow {
+    pub node_type: Option<String>,
+    pub version: Option<i64>,
     pub created_by: Option<String>,
     pub is_deleted: bool,
     pub owner_person_id: Option<String>,
@@ -176,7 +178,10 @@ impl PreferenceClient {
             .get(format!("{}/rest/v1/nodes", self.base_url))
             .query(&[
                 ("id", format!("eq.{id}")),
-                ("select", "created_by,is_deleted,properties".to_string()),
+                (
+                    "select",
+                    "node_type,version,created_by,is_deleted,properties".to_string(),
+                ),
             ])
             .header("apikey", &self.anon_key)
             .header("Authorization", format!("Bearer {jwt}"))
@@ -192,6 +197,11 @@ impl PreferenceClient {
         let rows: Vec<Value> =
             serde_json::from_str(&body).map_err(|e| PreferenceError::Malformed(e.to_string()))?;
         Ok(rows.first().map(|r| CollectionRow {
+            node_type: r
+                .get("node_type")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            version: r.get("version").and_then(Value::as_i64),
             created_by: r
                 .get("created_by")
                 .and_then(Value::as_str)
@@ -240,9 +250,17 @@ pub fn private_collection_id(person_node_id: &str) -> String {
     .to_string()
 }
 
-/// The collection node row for `owner_name`'s private collection: restricted to its
-/// members (what the cloud's access model reads today) and naming its owner (what the
-/// cloud's chat rule reads).
+/// The collection node row for `owner_name`'s private collection: a `sync-collection`
+/// naming its owner. The owner is what makes it private (the cloud restricts a
+/// collection that has one) and what the cloud's chat rule reads.
+///
+/// The cloud reads `properties.sync-collection.owner_person_id` on a node whose type is
+/// `collection` or `sync-collection` (`is_collection_type`); the legacy
+/// `restrictedToMembers` flag drives nothing there. A workspace that has not applied that
+/// schema (the capability probe is absent or unreachable, level 0) reads the flag instead,
+/// so a row carrying only the owner would be open to every member there.
+/// [`ensure_private_collection`] therefore never creates the row below
+/// [`crate::typed_wire::REQUIRED_LEVEL`].
 pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
     let name = owner_name.trim();
     let content = if name.is_empty() {
@@ -252,10 +270,9 @@ pub fn private_collection_row(person_node_id: &str, owner_name: &str) -> Value {
     };
     json!({
         "id": private_collection_id(person_node_id),
-        "node_type": "collection",
+        "node_type": crate::node_kinds::SYNC_COLLECTION,
         "content": content,
         "properties": {
-            "collection": { "restrictedToMembers": true },
             "sync-collection": { "owner_person_id": person_node_id },
         },
         "version": 1,
@@ -275,6 +292,15 @@ pub async fn ensure_private_collection(
     person_node_id: &str,
     owner_name: &str,
 ) -> Result<String> {
+    // Fail closed: below the required level the cloud may not read the owner field, and
+    // the collection would be open to all members. The caller retries once a probe
+    // has answered.
+    if !writer.typed_wire().is_typed() {
+        bail!(
+            "the workspace has not reported that it restricts private collections; \
+             the private collection is not created yet"
+        );
+    }
     let row = private_collection_row(person_node_id, owner_name);
     let id = private_collection_id(person_node_id);
     // A plain row insert, not the atomic insert-into-a-collection (which files a node into
@@ -288,28 +314,59 @@ pub async fn ensure_private_collection(
         Err(e) => return Err(e),
     };
     if existing {
-        // Found: accept it only if this member authored it, it names this person and it
-        // is live. The cloud's chat rule requires the author to be the owner; a row under
-        // this id written by someone else is never used.
-        let found = reader
-            .collection_row(jwt, &id)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        match found {
-            Some(c)
-                if !c.is_deleted
-                    && c.created_by.as_deref() == Some(uid)
-                    && c.owner_person_id.as_deref() == Some(person_node_id) => {}
-            Some(c) if c.is_deleted => {
-                bail!("the private collection {id} was deleted in the workspace")
-            }
-            Some(_) => {
-                bail!("the collection {id} was not authored by this member or names another owner")
-            }
-            None => bail!("the private collection {id} exists but cannot be read"),
-        }
+        verify_private_collection(writer, reader, jwt, uid, person_node_id).await?;
     }
     Ok(id)
+}
+
+/// Check the member's existing private collection and repair its type.
+///
+/// Accepted only if this member authored it, it names this person and it is live. The
+/// cloud's chat rule requires the author to be the owner; a row under this id written by
+/// someone else is never used. The cloud treats a row as a private collection only when
+/// it is of the collection family, so a row of another type naming this owner is retyped
+/// in place (optimistic write on the version read).
+pub async fn verify_private_collection(
+    writer: &PostgrestWriter,
+    reader: &PreferenceClient,
+    jwt: &str,
+    uid: &str,
+    person_node_id: &str,
+) -> Result<()> {
+    let id = private_collection_id(person_node_id);
+    let found = reader
+        .collection_row(jwt, &id)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    match found {
+        Some(c)
+            if !c.is_deleted
+                && c.created_by.as_deref() == Some(uid)
+                && c.owner_person_id.as_deref() == Some(person_node_id) =>
+        {
+            let ty = c.node_type.as_deref().unwrap_or_default();
+            if ty != crate::node_kinds::COLLECTION && ty != crate::node_kinds::SYNC_COLLECTION {
+                let v = c.version.ok_or_else(|| {
+                    anyhow!("the private collection {id} has no readable version")
+                })?;
+                let patch = json!({ "node_type": crate::node_kinds::SYNC_COLLECTION });
+                match writer.update_node(jwt, &id, &patch, v, v + 1).await? {
+                    WriteOutcome::Applied { .. } => {}
+                    WriteOutcome::NotApplied => {
+                        bail!("the private collection {id} has the type {ty:?} and could not be repaired")
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some(c) if c.is_deleted => {
+            bail!("the private collection {id} was deleted in the workspace")
+        }
+        Some(_) => {
+            bail!("the collection {id} was not authored by this member or names another owner")
+        }
+        None => bail!("the private collection {id} exists but cannot be read"),
+    }
 }
 
 /// What [`fetch_chat_rows`] read: the changes to apply, in the order to apply them.
@@ -656,11 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn the_private_collection_row_is_restricted_and_names_its_owner() {
+    fn private_collection_row_is_sync_collection_with_creators_person() {
         let row = private_collection_row("person-a", "Michael");
-        assert_eq!(row["node_type"], "collection");
+        assert_eq!(row["node_type"], "sync-collection");
         assert_eq!(row["content"], "Michael's Private Collection");
-        assert_eq!(row["properties"]["collection"]["restrictedToMembers"], true);
+        assert!(
+            row["properties"].get("collection").is_none(),
+            "the legacy restriction flag is not written: {row}"
+        );
         assert_eq!(
             row["properties"]["sync-collection"]["owner_person_id"],
             "person-a"
@@ -790,14 +850,38 @@ mod tests {
 
     async fn writer_for(base: String) -> PostgrestWriter {
         PostgrestWriter::new(
-            PostgrestConfig::new(base, "anon", "tenant_test"),
+            PostgrestConfig::new(base, "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(1)),
             Arc::new(EchoGuard::new()),
         )
         .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()))
     }
 
-    /// A new member's private collection goes in through the atomic RPC with the shape
-    /// the cloud's chat rule reads, under an id derived from the person.
+    /// Below the required level (the probe is absent, unreachable, or says 0) nothing is
+    /// sent: a workspace that does not read the owner field would leave the collection
+    /// open to every member, and a plain `collection` row naming an owner is private only
+    /// on a workspace that reads it.
+    #[tokio::test]
+    async fn the_private_collection_is_not_created_below_the_required_level() {
+        for level in [0, -1] {
+            let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = PostgrestWriter::new(
+                PostgrestConfig::new(base.clone(), "anon", "tenant_test")
+                    .with_typed_wire(crate::typed_wire::TypedWire::with_level(level)),
+                Arc::new(EchoGuard::new()),
+            )
+            .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()));
+            let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+            let out =
+                ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "M").await;
+            assert!(out.is_err(), "level {level}");
+            assert!(requests.lock().unwrap().is_empty(), "level {level}");
+        }
+    }
+
+    /// A new member's private collection goes in with the shape the cloud's chat rule
+    /// reads, under an id derived from the person, and is not filed into any collection.
     #[tokio::test]
     async fn the_private_collection_is_created_with_the_shape_the_cloud_gate_reads() {
         let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
@@ -823,11 +907,71 @@ mod tests {
             "the collection is not filed into any other collection"
         );
         assert_eq!(body["id"], id);
-        assert_eq!(body["node_type"], "collection");
+        assert_eq!(body["node_type"], "sync-collection");
+        assert!(body["properties"].get("collection").is_none(), "{body}");
         assert_eq!(
-            body["properties"]["collection"]["restrictedToMembers"],
-            true
+            body["properties"]["sync-collection"]["owner_person_id"],
+            "person-a"
         );
+    }
+
+    /// An existing row naming this owner but of another type is not a private collection
+    /// to the cloud; it is retyped in place on the version read, and a failed repair is
+    /// an error.
+    #[tokio::test]
+    async fn an_existing_private_collection_of_the_wrong_type_is_repaired() {
+        let unique = r#"{"code":"23505"}"#;
+        let found = r#"[{"node_type":"text","version":4,"created_by":"uid-a","is_deleted":false,"properties":{"sync-collection":{"owner_person_id":"person-a"}}}]"#;
+        for (patch_status, patch_body, expect_ok) in
+            [(200, r#"[{"version":5}]"#, true), (200, "[]", false)]
+        {
+            let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                if path.contains("version=eq.") {
+                    (patch_status, patch_body.to_string())
+                } else if path.contains("id=eq.") {
+                    (200, found.to_string())
+                } else {
+                    (409, unique.to_string())
+                }
+            });
+            let (base, _seen, requests) = test_server::spawn_recording(script).await;
+            let writer = writer_for(base.clone()).await;
+            let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+            let out =
+                ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "M").await;
+            assert_eq!(out.is_ok(), expect_ok, "{out:?}");
+            let seen = requests.lock().unwrap();
+            let patch = seen
+                .iter()
+                .find(|r| r.head.starts_with("PATCH"))
+                .expect("a repair was sent");
+            assert!(patch.head.contains("version=eq.4"), "{}", patch.head);
+            let body: Value = serde_json::from_str(&patch.body).unwrap();
+            assert_eq!(body["node_type"], "sync-collection");
+            assert_eq!(body["version"], 5);
+        }
+    }
+
+    /// Once the workspace reports the type family, the private collection goes in as
+    /// a `sync-collection` carrying its owner, and no legacy restriction flag.
+    #[tokio::test]
+    async fn the_private_collection_is_sent_as_sync_collection_to_a_typed_workspace() {
+        let script: Arc<test_server::Script> = Arc::new(|_, _| (201, String::new()));
+        let (base, _seen, requests) = test_server::spawn_recording(script).await;
+        let writer = PostgrestWriter::new(
+            PostgrestConfig::new(base.clone(), "anon", "tenant_test")
+                .with_typed_wire(crate::typed_wire::TypedWire::with_level(1)),
+            Arc::new(EchoGuard::new()),
+        )
+        .with_chat_gate(ChatGate::by_type_only().with_setting(ChatSyncSetting::unknown()));
+        let reader = PreferenceClient::new(&base, "anon", "tenant_test").unwrap();
+        ensure_private_collection(&writer, &reader, "jwt", "uid-a", "person-a", "Michael")
+            .await
+            .unwrap();
+        let seen = requests.lock().unwrap();
+        let body: Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["node_type"], "sync-collection");
+        assert!(body["properties"].get("collection").is_none(), "{body}");
         assert_eq!(
             body["properties"]["sync-collection"]["owner_person_id"],
             "person-a"
@@ -843,7 +987,7 @@ mod tests {
         let unique = r#"{"code":"23505","message":"duplicate key value violates unique constraint \"nodes_pkey\""}"#;
         let row = |by: &str, deleted: bool, owner: &str| {
             format!(
-                r#"[{{"created_by":"{by}","is_deleted":{deleted},"properties":{{"sync-collection":{{"owner_person_id":"{owner}"}}}}}}]"#
+                r#"[{{"node_type":"collection","version":1,"created_by":"{by}","is_deleted":{deleted},"properties":{{"sync-collection":{{"owner_person_id":"{owner}"}}}}}}]"#
             )
         };
         for (found, expect_ok) in [

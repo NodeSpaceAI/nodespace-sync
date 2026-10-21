@@ -565,9 +565,6 @@ mod tests {
     /// How the mock cloud treats an `ai-chat` insert.
     #[derive(Clone, Copy)]
     enum ChatRule {
-        /// Refuse (`23514`) while the landing collection is not restricted — the
-        /// tenant schema's commit-time classification check.
-        RequireRestrictedLanding,
         /// Always refuse: the chat can never be classified.
         AlwaysRefuse,
     }
@@ -578,10 +575,6 @@ mod tests {
         /// Node id whose RPC insert answers with this fixed `(status, body)`.
         fail_node: Option<(String, u16, String)>,
         landed: HashSet<String>,
-        landing_restricted: bool,
-        /// Version the cloud's landing-collection row holds (the FK-heal seed
-        /// writes 1); the placeholder PATCH only lands at this version (OCC).
-        landing_version: i64,
         /// `(node_id, status)` for every `insert_node_with_member_of` call.
         rpc_log: Vec<(String, u16)>,
         /// `(in_node, out_node)` for every relationship upsert attempted.
@@ -594,15 +587,9 @@ mod tests {
                 chat_rule,
                 fail_node: None,
                 landed: HashSet::new(),
-                landing_restricted: false,
-                landing_version: 0,
                 rpc_log: Vec::new(),
                 edge_log: Vec::new(),
             }
-        }
-
-        fn restricted(node: &serde_json::Value) -> bool {
-            node["properties"]["collection"]["restrictedToMembers"] == serde_json::json!(true)
         }
 
         fn fk_body(missing: &str) -> String {
@@ -623,15 +610,12 @@ mod tests {
                         r#"{"code":"23505","message":"duplicate key"}"#.to_string(),
                     )
                 } else if id == LANDING {
-                    self.landing_restricted = Self::restricted(node);
-                    self.landing_version = node["version"].as_i64().unwrap_or(1);
                     self.landed.insert(id.clone());
                     (204, String::new())
                 } else if !self.landed.contains(LANDING) {
                     (409, Self::fk_body(LANDING))
                 } else if node["node_type"] == "ai-chat-native"
                     && match self.chat_rule {
-                        ChatRule::RequireRestrictedLanding => !self.landing_restricted,
                         ChatRule::AlwaysRefuse => true,
                     }
                 {
@@ -655,23 +639,7 @@ mod tests {
                     if !self.landed.insert(id.clone()) {
                         return (409, r#"{"code":"23505"}"#.to_string());
                     }
-                    if id == LANDING {
-                        self.landing_restricted = Self::restricted(&json);
-                        self.landing_version = json["version"].as_i64().unwrap_or(1);
-                    }
                     (201, String::new())
-                }
-                // Placeholder reconcile: the collection's real row replaces it, but
-                // only when the OCC `version=eq.N` filter matches the cloud row.
-                ("PATCH", "/rest/v1/nodes") => {
-                    let occ = format!("version=eq.{}", self.landing_version);
-                    if !target.contains(LANDING) || !target.contains(&occ) {
-                        return (200, "[]".to_string());
-                    }
-                    self.landing_restricted = Self::restricted(&json);
-                    self.landing_version =
-                        json["version"].as_i64().unwrap_or(self.landing_version + 1);
-                    (200, format!(r#"[{{"version":{}}}]"#, self.landing_version))
                 }
                 ("POST", "/rest/v1/relationships") => {
                     let in_node = json["in_node"].as_str().unwrap_or_default().to_string();
@@ -812,173 +780,12 @@ mod tests {
         }
     }
 
-    async fn run_plan(h: &Harness) -> Result<MigrationReport> {
-        let (tx, _rx) = mpsc::channel(64);
-        MigrationPlan::new(
-            MigrationConfig {
-                exclude_node: None,
-                collection: LANDING.into(),
-            },
-            tx,
-        )
-        .run(&h.ns, &h.writer, "jwt", &CancellationToken::new())
-        .await
-    }
-
     fn chat_attempts(mock: &MockCloud) -> Vec<u16> {
         mock.rpc_log
             .iter()
             .filter(|(id, _)| id == CHAT)
             .map(|(_, st)| *st)
             .collect()
-    }
-
-    /// The chat is pushed while its landing collection is still an open
-    /// placeholder and is refused (23514). The migration must defer it, not
-    /// abort, and land it once the collection's restricted row is in.
-    #[tokio::test]
-    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
-    async fn ai_chat_refused_before_its_restricted_collection_lands_on_retry() {
-        let h = harness(MockCloud::new(ChatRule::RequireRestrictedLanding)).await;
-
-        let report = run_plan(&h)
-            .await
-            .expect("a transient classification refusal must not abort the migration");
-
-        let mock = h.mock.lock().unwrap();
-        // The scenario really happened: first attempt refused, then the retry
-        // landed after the collection's own push restricted it.
-        assert_eq!(chat_attempts(&mock), vec![400, 204]);
-        assert!(mock.landing_restricted);
-        assert!(mock.landed.contains(CHAT), "chat landed in cloud");
-        assert!(report.classification_refused.is_empty());
-        assert!(report.ok(), "migration is clean: {report:?}");
-    }
-
-    /// The chat can never be classified. The migration still completes (edges
-    /// and verify run) and reports the chat as not migrated; no has_child edge
-    /// into the missing chat is attempted.
-    #[tokio::test]
-    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
-    async fn ai_chat_never_classifiable_is_reported_not_migrated_and_migration_completes() {
-        use nodespace_core::{InsertPosition, Node};
-
-        let h = harness(MockCloud::new(ChatRule::AlwaysRefuse)).await;
-        // Give the chat a parent with a sibling, so the edge pass would touch it.
-        let parent =
-            h.ns.create_node(Node::new(
-                "text".into(),
-                "parent".into(),
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        let sibling =
-            h.ns.create_node(Node::new(
-                "text".into(),
-                "sibling".into(),
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        h.ns.create_parent_edge(CHAT, &parent, InsertPosition::End)
-            .await
-            .unwrap();
-        h.ns.create_parent_edge(&sibling, &parent, InsertPosition::End)
-            .await
-            .unwrap();
-        // ...and a child, so the chat is also a parent in the edge pass.
-        let child =
-            h.ns.create_node(Node::new(
-                "text".into(),
-                "child".into(),
-                serde_json::json!({}),
-            ))
-            .await
-            .unwrap();
-        h.ns.create_parent_edge(&child, CHAT, InsertPosition::End)
-            .await
-            .unwrap();
-
-        let report = run_plan(&h)
-            .await
-            .expect("a persistent classification refusal must not abort the migration");
-
-        let mock = h.mock.lock().unwrap();
-        assert_eq!(
-            chat_attempts(&mock),
-            vec![400, 400],
-            "refused, retried once, refused again"
-        );
-        assert!(!mock.landed.contains(CHAT));
-        assert_eq!(report.classification_refused, vec![CHAT.to_string()]);
-        assert!(!report.ok(), "a refused chat is a reported drop");
-        assert!(
-            !mock.edge_log.iter().any(|(i, o)| i == CHAT || o == CHAT),
-            "no edge touching the missing chat is pushed: {:?}",
-            mock.edge_log
-        );
-        assert!(
-            mock.edge_log.contains(&(parent.clone(), sibling.clone())),
-            "the rest of the edge pass still ran"
-        );
-        assert!(report.edges_pushed >= 1);
-    }
-
-    /// The realistic persistent case: the landing collection was edited locally
-    /// before its first sync, so the placeholder reconcile's OCC update misses and
-    /// the cloud row stays the open placeholder. The chat is refused on both
-    /// attempts and reported; the migration still completes.
-    #[tokio::test]
-    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
-    async fn ai_chat_reported_when_placeholder_reconcile_occ_misses() {
-        use nodespace_core::models::NodeUpdate;
-
-        let h = harness(MockCloud::new(ChatRule::RequireRestrictedLanding)).await;
-        let landing = h.ns.get_node(LANDING).await.unwrap().unwrap();
-        let edited =
-            h.ns.update_node(
-                LANDING,
-                landing.version,
-                NodeUpdate::new().with_content("My Workspace (renamed)".to_string()),
-            )
-            .await
-            .unwrap();
-        assert!(edited.version > 1, "local landing collection is past v1");
-
-        let report = run_plan(&h)
-            .await
-            .expect("a persistent classification refusal must not abort the migration");
-
-        let mock = h.mock.lock().unwrap();
-        assert!(!mock.landing_restricted, "placeholder reconcile OCC-missed");
-        assert_eq!(chat_attempts(&mock), vec![400, 400]);
-        assert_eq!(report.classification_refused, vec![CHAT.to_string()]);
-        assert!(!report.ok());
-    }
-
-    /// Anything other than an ai-chat's 23514 stays fatal, exactly as before:
-    /// a different SQLSTATE on the chat, and a 23514 on a non-chat node.
-    #[tokio::test]
-    #[ignore = "ADR-083 section 5: restrictedToMembers moves to the sync-collection subtype, which the Sync data-model rebuild adds; core stores no such field on a collection"]
-    async fn other_push_errors_stay_fatal() {
-        let other = r#"{"code":"22P02","message":"invalid input syntax"}"#;
-        let mut mock = MockCloud::new(ChatRule::RequireRestrictedLanding);
-        mock.fail_node = Some((CHAT.into(), 400, other.into()));
-        let h = harness(mock).await;
-        let err = run_plan(&h)
-            .await
-            .expect_err("a non-23514 chat push error must abort");
-        assert!(format!("{err:#}").contains("22P02"), "{err:#}");
-        assert_eq!(chat_attempts(&h.mock.lock().unwrap()), vec![400]);
-
-        let mut mock = MockCloud::new(ChatRule::RequireRestrictedLanding);
-        mock.fail_node = Some((LANDING.into(), 400, CHECK_BODY.into()));
-        let h = harness(mock).await;
-        let err = run_plan(&h)
-            .await
-            .expect_err("a 23514 on a non-chat node must abort");
-        assert!(format!("{err:#}").contains("23514"), "{err:#}");
     }
 
     /// AI chats stay on the device (ADR-085 §3): with chat sync off the migration

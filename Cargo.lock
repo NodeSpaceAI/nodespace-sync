@@ -3708,7 +3708,6 @@ dependencies = [
  "hyper-util",
  "keyring",
  "libc",
- "libsql",
  "nodespace-agent",
  "nodespace-core",
  "nodespace-daemon",
