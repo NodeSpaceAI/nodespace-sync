@@ -252,9 +252,10 @@ const WRITER_NON_REQUEST_METHODS: &[&str] = &[
     "exists_locally",
 ];
 
-/// Names a type of the local store shares with the writer (`NodeService::delete_node`...):
-/// a call through any receiver is not proof of a writer call, so for these the receiver
-/// must look like a writer.
+/// Names a type of the local store shares with the writer (`NodeService::delete_node`...).
+/// A call to one of these through any receiver counts as a writer call unless the
+/// receiver is one of the known local-store names below (an allow-list: a writer held in
+/// a variable of a new name is caught, a new store variable must be added here on purpose).
 const AMBIGUOUS_NAMES: &[&str] = &[
     "delete_node",
     "insert_node",
@@ -262,10 +263,53 @@ const AMBIGUOUS_NAMES: &[&str] = &[
     "delete_relationship",
 ];
 
-fn squeezed(src: &str) -> String {
-    src.chars().filter(|c| !c.is_whitespace()).collect()
+/// Identifiers that hold the local `NodeService` (or a type of this crate with its own
+/// method of the same name) where an ambiguous name is called.
+const LOCAL_STORE_RECEIVERS: &[&str] = &["ns", "ns2", "node_service", "local", "store", "self"];
+
+/// The identifier right before the `.` at `dot` in `text`.
+fn receiver_before(text: &str, dot: usize) -> &str {
+    let head = &text[..dot];
+    let start = head
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map_or(0, |i| i + 1);
+    &head[start..]
 }
 
+/// The source with whitespace removed around `.`, `::` and `(`, and runs of it elsewhere
+/// collapsed to one space, so a call wrapped over several lines reads as one token run
+/// while `match ns` stays two words.
+fn squeezed(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let prev = out.chars().last();
+            let next = chars.get(j).copied();
+            let glue = |c: Option<char>| matches!(c, Some('.' | ':' | '(' | ')' | ',' | '{' | '}'));
+            if !(glue(prev) || glue(next) || prev.is_none()) {
+                out.push(' ');
+            }
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Limits of this guard: it reads source text, so it does not see a call built by a macro
+/// or reached through a trait object, and it only covers the writer. Raw HTTP made outside
+/// the writer (the preference client in `src/chat_sync.rs`, the membership reads in
+/// `src/pull/membership.rs`, the typed-wire probe) is reviewed by hand: none of it
+/// carries a node or an edge.
+///
 /// No file outside the reviewed callers names ANY writer method as a call, whatever the
 /// variable holding the writer is called, however the call is wrapped over lines, and
 /// whether it is a method call (`.name(`) or a path call (`PostgrestWriter::name(`).
@@ -291,13 +335,21 @@ fn no_unreviewed_file_calls_any_writer_method() {
         }
         let flat = squeezed(&src);
         for name in &names {
-            let mut calls = vec![format!(".{name}("), format!("::{name}(")];
+            let mut calls = vec![format!("::{name}(")];
+            let method = format!(".{name}(");
             if AMBIGUOUS_NAMES.contains(&name.as_str()) {
-                calls = ["writer", "pw", "w", "poster", "cloud", "postgrest"]
-                    .iter()
-                    .map(|r| format!("{r}.{name}("))
-                    .chain([format!("PostgrestWriter::{name}(")])
-                    .collect();
+                // Any receiver but a known local store counts.
+                for (at, _) in flat.match_indices(&method) {
+                    let receiver = receiver_before(&flat, at);
+                    assert!(
+                        LOCAL_STORE_RECEIVERS.contains(&receiver),
+                        "{file} calls `{receiver}{method}`: is `{receiver}` the cloud writer? Route \
+                         the path through the chat policy and add the file to WRITER_CALLERS, or \
+                         add the receiver to LOCAL_STORE_RECEIVERS if it is the local store."
+                    );
+                }
+            } else {
+                calls.push(method);
             }
             for call in calls {
                 assert!(
@@ -356,6 +408,15 @@ fn every_production_writer_config_is_given_a_typed_wire() {
             assert!(
                 window.contains(".with_typed_wire("),
                 "{file}: a PostgrestConfig is built without `.with_typed_wire(..)`"
+            );
+            // A handle made on the spot (default, or a constant level) is not the
+            // session's: it never learns what the workspace reported.
+            let arg = window.split(".with_typed_wire(").nth(1).unwrap_or_default();
+            let arg = arg.split(')').next().unwrap_or_default();
+            assert!(
+                !arg.contains("default") && !arg.contains("with_level") && !arg.contains("REQUIRED_LEVEL"),
+                "{file}: the typed-wire handle of a production writer config must be the session's \
+                 (or a probed one), not a constant"
             );
             from = at + 1;
         }

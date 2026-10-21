@@ -430,6 +430,29 @@ async fn owe_parent_edge(state: &Option<Arc<Mutex<SyncStateManager>>>, child: &s
     }
 }
 
+/// A refusal by the chat policy is final, not a failure to send: nothing is owed, and a
+/// record left from before the policy refused it is cleared, so the sweep does not keep
+/// offering a chat's edge to a shared parent.
+async fn owe_parent_edge_unless_refused(
+    state: &Option<Arc<Mutex<SyncStateManager>>>,
+    child: &str,
+    error: &anyhow::Error,
+) {
+    if error.downcast_ref::<ChatWithheld>().is_some() {
+        if let Some(state) = state {
+            let mut st = state.lock().await;
+            if st.has_pending_move(child) {
+                st.clear_pending_moves([&child.to_string()]);
+                if let Err(e) = st.flush_owed_edge() {
+                    tracing::warn!(child, error = %e, "push: could not persist the cleared parent edge change");
+                }
+            }
+        }
+        return;
+    }
+    owe_parent_edge(state, child).await;
+}
+
 /// The owed removal is settled (sent, already gone, or refused) or no longer true (the
 /// note went back into the collection): drop it and the edge's base entry.
 async fn settle_member_removal(
@@ -2949,8 +2972,8 @@ where
             },
         };
         // Not sent (offline, a 5xx): owed to the cloud until the sweep has seen it land.
-        if sent.is_err() {
-            owe_parent_edge(&self.sync_state, child).await;
+        if let Err(e) = &sent {
+            owe_parent_edge_unless_refused(&self.sync_state, child, e).await;
         }
         // The membership a root held is taken out by the member_of delete that nesting
         // raises; an unfiled root holds none.
@@ -3208,8 +3231,8 @@ where
             .await;
         // Not sent (offline, a 5xx): the old parent edge stays in the cloud until the
         // sweep retires it, so the child is owed.
-        if deleted.is_err() {
-            owe_parent_edge(&self.sync_state, out_node).await;
+        if let Err(e) = &deleted {
+            owe_parent_edge_unless_refused(&self.sync_state, out_node, e).await;
         }
         let outcome = deleted?;
         match outcome {
@@ -4178,6 +4201,51 @@ mod tests {
         // The edge was never sent and no error was surfaced: the sweep is the backstop,
         // and the child is owed to it (the heal recorded the child as synced).
         assert!(state.lock().await.has_pending_move("child-1"));
+    }
+
+    /// A chat nested under a shared page locally has a parent edge the policy never lets
+    /// out. The refusal is final: nothing is owed to the sweep (it would offer the same
+    /// edge forever), and a record left over from before is cleared.
+    #[tokio::test]
+    async fn a_policy_refused_parent_edge_of_a_chat_is_not_owed_and_clears_the_record() {
+        let (base, seen) =
+            crate::push::test_server::spawn(Arc::new(|_, _| (201, String::new()))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(
+            SyncStateManager::load(dir.path().join("state.json")).unwrap(),
+        ));
+        let mut consumer = test_consumer_with_state(
+            &base,
+            no_fetch as fn(String) -> GateFut,
+            Some(state.clone()),
+        );
+        let setting = crate::chat_policy::ChatSyncSetting::unknown();
+        setting.set_read(Some(true));
+        setting.set_private_collection(Some("eeeeeeee-0000-0000-0000-00000000000a"));
+        setting.record_created_here("chat-1");
+        let gate = crate::chat_policy::ChatGate::by_type_only().with_setting(setting);
+        gate.note_chat("chat-1");
+        consumer.writer = consumer.writer.clone().with_chat_gate(gate);
+        consumer
+            .writer
+            .typed_wire()
+            .set_level(crate::typed_wire::REQUIRED_LEVEL);
+        {
+            let mut st = state.lock().await;
+            st.mark_synced("chat-1", 3);
+            st.mark_pending_move("chat-1");
+            assert!(st.has_pending_move("chat-1"));
+        }
+
+        consumer
+            .handle_rel_upsert(rel("r1", "node:page-1", "node:chat-1", "has_child"), None)
+            .await
+            .expect_err("the writer refuses the edge");
+        assert!(
+            !state.lock().await.has_pending_move("chat-1"),
+            "a refused-by-policy edge is not owed, and the old record is cleared"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
     }
 
     /// A SECONDARY collection membership (a node already member_of Default that is

@@ -519,6 +519,8 @@ impl ChatPolicyTask {
         let mut recorded_once = false;
         let mut sweep_owed = false;
         let mut untyped_noted = false;
+        let mut untyped_passes = 0u32;
+        let mut untyped_waiting_noted = false;
         let mut collection_verified = false;
         let mut next_verify: Option<tokio::time::Instant> = None;
         let mut last_verify_warn: Option<tokio::time::Instant> = None;
@@ -535,6 +537,7 @@ impl ChatPolicyTask {
             // setting could not be read, so coming back to on owes the fetch again.
             previous = state;
             let mut retry = read == Read::Unreadable;
+            let mut untyped_wait: Option<Duration> = None;
 
             // The private collection is created for every member at their first
             // session (ADR-085 §2), whatever the setting says.
@@ -609,9 +612,17 @@ impl ChatPolicyTask {
                     self.sweep_kick.send_modify(|g| *g = g.wrapping_add(1));
                     sweep_owed = false;
                 }
-                if !self.typed_wire.is_typed() {
-                    // Check again soon instead of waiting out the poll interval.
-                    retry = true;
+                if self.typed_wire.is_typed() {
+                    untyped_passes = 0;
+                } else {
+                    // Check again soon instead of waiting out the poll interval, and
+                    // back off when the workspace never answers (an old schema).
+                    untyped_passes = untyped_passes.saturating_add(1);
+                    untyped_wait = Some(untyped_recheck_interval(untyped_passes));
+                    if !untyped_waiting_noted {
+                        untyped_waiting_noted = true;
+                        info!("chat policy: chats wait for the workspace to report the type family; checking again with a growing pause");
+                    }
                 }
             } else if retry_for_missing_collection(state, self.typed_wire.is_typed()) {
                 retry = true;
@@ -620,7 +631,7 @@ impl ChatPolicyTask {
             let wait = if retry || switch_on_owed {
                 RETRY_INTERVAL
             } else {
-                POLL_INTERVAL
+                untyped_wait.unwrap_or(POLL_INTERVAL)
             };
             tokio::select! {
                 _ = self.cancel.cancelled() => return,
@@ -641,6 +652,19 @@ impl ChatPolicyTask {
                 _ = tokio::time::sleep(wait) => {}
             }
         }
+    }
+}
+
+/// How long to wait before asking again whether the workspace has reported its type
+/// family, after `passes` consecutive passes that found it had not: every
+/// [`RETRY_INTERVAL`] for the first few (the probe normally answers within seconds of
+/// connecting), then every minute, then every five minutes for a workspace that never
+/// answers.
+pub(crate) fn untyped_recheck_interval(passes: u32) -> Duration {
+    match passes {
+        0..=4 => RETRY_INTERVAL,
+        5..=14 => Duration::from_secs(60),
+        _ => Duration::from_secs(300),
     }
 }
 
@@ -1081,6 +1105,18 @@ mod tests {
         assert!(retry_for_missing_collection(SettingState::On, true));
         assert!(!retry_for_missing_collection(SettingState::On, false));
         assert!(!retry_for_missing_collection(SettingState::Off, true));
+    }
+
+    /// The re-check while the workspace is untyped backs off: quick at first, then a
+    /// minute, then five minutes, never shorter than the normal retry.
+    #[test]
+    fn the_untyped_recheck_backs_off() {
+        assert_eq!(untyped_recheck_interval(1), RETRY_INTERVAL);
+        assert_eq!(untyped_recheck_interval(4), RETRY_INTERVAL);
+        assert_eq!(untyped_recheck_interval(5), Duration::from_secs(60));
+        assert_eq!(untyped_recheck_interval(14), Duration::from_secs(60));
+        assert_eq!(untyped_recheck_interval(15), Duration::from_secs(300));
+        assert_eq!(untyped_recheck_interval(u32::MAX), Duration::from_secs(300));
     }
 
     /// Before a person is bound there is nobody to own the collection: nothing is sent.

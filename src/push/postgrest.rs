@@ -1302,7 +1302,12 @@ impl PostgrestWriter {
                     edge.get("in_node").and_then(Value::as_str),
                     edge.get("out_node").and_then(Value::as_str),
                 ];
-                if ends.contains(&Some(c.as_str())) {
+                // Ids may carry core's `node:` prefix.
+                if ends
+                    .iter()
+                    .flatten()
+                    .any(|e| crate::chat_policy::bare(e) == c)
+                {
                     return Err(anyhow::Error::new(ChatWithheld { id: c }));
                 }
             }
@@ -4392,6 +4397,12 @@ mod tests {
             is_withheld(&e),
             "has_child under the private collection: {e:#}"
         );
+        let prefixed = format!("node:{PRIVATE}");
+        let e = writer
+            .insert_relationship("jwt", &edge("has_child", &prefixed, "chat-1"))
+            .await
+            .unwrap_err();
+        assert!(is_withheld(&e), "a prefixed private collection id: {e:#}");
         let e = writer
             .delete_member_of("jwt", "chat-1", "shared-coll")
             .await
