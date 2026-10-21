@@ -314,46 +314,59 @@ pub async fn ensure_private_collection(
         Err(e) => return Err(e),
     };
     if existing {
-        // Found: accept it only if this member authored it, it names this person and it
-        // is live. The cloud's chat rule requires the author to be the owner; a row under
-        // this id written by someone else is never used.
-        let found = reader
-            .collection_row(jwt, &id)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        match found {
-            Some(c)
-                if !c.is_deleted
-                    && c.created_by.as_deref() == Some(uid)
-                    && c.owner_person_id.as_deref() == Some(person_node_id) =>
-            {
-                // The cloud treats a row as a private collection only when it is of
-                // the collection family. A row of another type naming this owner is
-                // retyped in place (optimistic write on the version read).
-                let ty = c.node_type.as_deref().unwrap_or_default();
-                if ty != crate::node_kinds::COLLECTION && ty != crate::node_kinds::SYNC_COLLECTION {
-                    let v = c.version.ok_or_else(|| {
-                        anyhow!("the private collection {id} has no readable version")
-                    })?;
-                    let patch = json!({ "node_type": crate::node_kinds::SYNC_COLLECTION });
-                    match writer.update_node(jwt, &id, &patch, v, v + 1).await? {
-                        WriteOutcome::Applied { .. } => {}
-                        WriteOutcome::NotApplied => {
-                            bail!("the private collection {id} has the type {ty:?} and could not be repaired")
-                        }
+        verify_private_collection(writer, reader, jwt, uid, person_node_id).await?;
+    }
+    Ok(id)
+}
+
+/// Check the member's existing private collection and repair its type.
+///
+/// Accepted only if this member authored it, it names this person and it is live. The
+/// cloud's chat rule requires the author to be the owner; a row under this id written by
+/// someone else is never used. The cloud treats a row as a private collection only when
+/// it is of the collection family, so a row of another type naming this owner is retyped
+/// in place (optimistic write on the version read).
+pub async fn verify_private_collection(
+    writer: &PostgrestWriter,
+    reader: &PreferenceClient,
+    jwt: &str,
+    uid: &str,
+    person_node_id: &str,
+) -> Result<()> {
+    let id = private_collection_id(person_node_id);
+    let found = reader
+        .collection_row(jwt, &id)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    match found {
+        Some(c)
+            if !c.is_deleted
+                && c.created_by.as_deref() == Some(uid)
+                && c.owner_person_id.as_deref() == Some(person_node_id) =>
+        {
+            let ty = c.node_type.as_deref().unwrap_or_default();
+            if ty != crate::node_kinds::COLLECTION && ty != crate::node_kinds::SYNC_COLLECTION {
+                let v = c.version.ok_or_else(|| {
+                    anyhow!("the private collection {id} has no readable version")
+                })?;
+                let patch = json!({ "node_type": crate::node_kinds::SYNC_COLLECTION });
+                match writer.update_node(jwt, &id, &patch, v, v + 1).await? {
+                    WriteOutcome::Applied { .. } => {}
+                    WriteOutcome::NotApplied => {
+                        bail!("the private collection {id} has the type {ty:?} and could not be repaired")
                     }
                 }
             }
-            Some(c) if c.is_deleted => {
-                bail!("the private collection {id} was deleted in the workspace")
-            }
-            Some(_) => {
-                bail!("the collection {id} was not authored by this member or names another owner")
-            }
-            None => bail!("the private collection {id} exists but cannot be read"),
+            Ok(())
         }
+        Some(c) if c.is_deleted => {
+            bail!("the private collection {id} was deleted in the workspace")
+        }
+        Some(_) => {
+            bail!("the collection {id} was not authored by this member or names another owner")
+        }
+        None => bail!("the private collection {id} exists but cannot be read"),
     }
-    Ok(id)
 }
 
 /// What [`fetch_chat_rows`] read: the changes to apply, in the order to apply them.

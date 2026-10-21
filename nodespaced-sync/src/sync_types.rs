@@ -199,6 +199,32 @@ fn collection_schema_params() -> Value {
     })
 }
 
+/// Cut the bucket of subtype `ty` in `properties` down to what the subtype accepts:
+/// a `sync-collection` keeps its `owner_person_id` when that is a non-empty string and
+/// loses every other key; a `sync-person` has no field, so its bucket goes.
+pub fn cut_subtype_bucket(ty: &str, properties: &mut Value) {
+    let Some(map) = properties.as_object_mut() else {
+        return;
+    };
+    if ty != SYNC_COLLECTION_TYPE {
+        map.remove(ty);
+        return;
+    }
+    let owner = map
+        .get(ty)
+        .and_then(|b| b.get(OWNER_PERSON_FIELD))
+        .filter(|o| o.as_str().is_some_and(|s| !s.trim().is_empty()))
+        .cloned();
+    match owner {
+        Some(owner) => {
+            map.insert(ty.to_string(), json!({ OWNER_PERSON_FIELD: owner }));
+        }
+        None => {
+            map.remove(ty);
+        }
+    }
+}
+
 /// The node type core gives a schema node.
 const SCHEMA_NODE_TYPE: &str = "schema";
 
