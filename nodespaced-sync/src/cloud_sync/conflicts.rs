@@ -267,6 +267,17 @@ impl LocalResolver for DaemonLocalResolver {
         })
     }
 
+    fn root_exists<'a>(&'a self, node_id: &'a str) -> BoxFut<'a, Result<bool>> {
+        Box::pin(async move {
+            Ok(self
+                .ns
+                .get_node(node_id)
+                .await
+                .context("read the node to drop")?
+                .is_some())
+        })
+    }
+
     fn still_present<'a>(
         &'a self,
         node_id: &'a str,
@@ -1688,9 +1699,84 @@ mod tests {
         assert!(ns.get_node(ID).await.unwrap().is_none());
     }
 
-    /// Two resolves of the same node's drop at once run one after the other.
+    /// Delegates to the real resolver and counts the enumerations that start.
+    struct CountPreviews {
+        inner: DaemonLocalResolver,
+        previews: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LocalResolver for CountPreviews {
+        fn identity_active(&self) -> nodespace_sync::conflict_handling::BoxFut<'_, bool> {
+            self.inner.identity_active()
+        }
+        fn replace_with_cloud<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<bool>> {
+            self.inner.replace_with_cloud(node_id, at_version)
+        }
+        fn drop_preview<'a>(
+            &'a self,
+            node_id: &'a str,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<Vec<LostNode>>> {
+            self.previews
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.drop_preview(node_id)
+        }
+        fn drop_local<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+            journaled: &'a Journaled,
+            created: &'a JournaledCreated,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<bool>> {
+            self.inner
+                .drop_local(node_id, at_version, journaled, created)
+        }
+        fn drop_local_reporting<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+            journaled: &'a Journaled,
+            created: &'a JournaledCreated,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<(bool, Option<Vec<String>>)>>
+        {
+            self.inner
+                .drop_local_reporting(node_id, at_version, journaled, created)
+        }
+        fn root_created_at<'a>(
+            &'a self,
+            node_id: &'a str,
+            at_version: Option<i64>,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<Option<chrono::DateTime<Utc>>>>
+        {
+            self.inner.root_created_at(node_id, at_version)
+        }
+        fn root_exists<'a>(
+            &'a self,
+            node_id: &'a str,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Result<bool>> {
+            self.inner.root_exists(node_id)
+        }
+        fn still_present<'a>(
+            &'a self,
+            node_id: &'a str,
+            journaled: &'a Journaled,
+            created: &'a JournaledCreated,
+        ) -> nodespace_sync::conflict_handling::BoxFut<'a, Vec<String>> {
+            self.inner.still_present(node_id, journaled, created)
+        }
+    }
+
+    /// Two resolves of the same node's drop at once run one after the other: while the
+    /// first sits inside its cascade (parked before the first delete), the second has
+    /// not started to enumerate or protect; once the first finishes, the second runs.
     #[tokio::test]
     async fn two_drops_of_one_node_do_not_interleave() {
+        use std::sync::atomic::Ordering;
+        use tokio::sync::Notify;
+
         let (r, ns, dir) = resolver("http://127.0.0.1:1".into(), true).await;
         local(&ns, ID, "parent").await;
         child_of(&ns, CHILD, ID, "child").await;
@@ -1699,17 +1785,52 @@ mod tests {
             ConflictJournal::DEFAULT_MAX_BYTES,
             notice_channel(),
         ));
-        let h = ConflictHandling::new(journal, Arc::new(r));
-        let (a, b) = tokio::join!(
+        let counting = Arc::new(CountPreviews {
+            inner: r,
+            previews: Default::default(),
+        });
+        let h = ConflictHandling::new(journal, counting.clone());
+        let parked = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (p2, r2) = (parked.clone(), release.clone());
+        let first = super::super::reconnect::BEFORE_NODE_DELETE.scope(
+            Arc::new(move |id: String| {
+                let (p, r) = (p2.clone(), r2.clone());
+                Box::pin(async move {
+                    if id == CHILD {
+                        p.notify_one();
+                        r.notified().await;
+                    }
+                })
+            }),
             h.resolve(
                 SupersededEdit::new(ID, ConflictCause::Rls),
-                LocalAction::DropLocal
+                LocalAction::DropLocal,
             ),
-            h.resolve(
-                SupersededEdit::new(ID, ConflictCause::Rls),
-                LocalAction::DropLocal
-            )
         );
+        let second = h.resolve(
+            SupersededEdit::new(ID, ConflictCause::Rls),
+            LocalAction::DropLocal,
+        );
+        tokio::pin!(first);
+        tokio::pin!(second);
+        tokio::select! {
+            _ = &mut first => panic!("the first resolve finished before it parked"),
+            _ = parked.notified() => {}
+        }
+        let at_park = counting.previews.load(Ordering::SeqCst);
+        assert!(at_park >= 1);
+        tokio::select! {
+            _ = &mut second => panic!("the second resolve finished while the first was parked"),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert_eq!(
+            counting.previews.load(Ordering::SeqCst),
+            at_park,
+            "the second resolve must not enumerate while the first is mid-cascade"
+        );
+        release.notify_one();
+        let (a, b) = tokio::join!(first, second);
         assert_eq!((a, b), (Resolution::Resolved, Resolution::Resolved));
         assert!(ns.get_node(ID).await.unwrap().is_none());
     }
