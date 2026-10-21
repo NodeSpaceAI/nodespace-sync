@@ -800,12 +800,20 @@ await step("10i", "an unreadable setting blocks chats: with the preference table
 const localType = async (d: Daemon, id: string) => (await d.client.call("node", "GetNode", { nodeId: id }).catch(() => null))?.nodeData?.nodeType as string | undefined;
 const cloudType = async (id: string) => (await q(`select node_type from ${SCHEMA}.nodes where id = $1`, [id]))[0]?.node_type as string | undefined;
 const pgrstReload = async () => { await q("notify pgrst, 'reload schema'"); await sleep(2500); };
-const dropTypedWire = async () => { await q(`drop function if exists ${SCHEMA}.typed_wire_level()`); await pgrstReload(); };
+// The function is restored from the definition and grants it had before it was dropped, not from a copy of its body.
+let typedWireDdl: string[] = [];
+const dropTypedWire = async () => {
+  const fn = `${SCHEMA}.typed_wire_level()`;
+  const [d] = await q(`select pg_get_functiondef('${fn}'::regprocedure) as def`);
+  const acl = await q(`select grantee::regrole::text as who, privilege_type as p from aclexplode((select proacl from pg_proc where oid = '${fn}'::regprocedure))`);
+  const grants = acl.map((a: any) => `grant ${a.p} on function ${fn} to ${a.who === "-" ? "public" : a.who}`);
+  typedWireDdl = [d.def as string, `revoke all on function ${fn} from public, anon, authenticated, service_role`, ...grants];
+  await q(`drop function ${fn}`); await pgrstReload();
+};
 const restoreTypedWire = async () => {
-  await q(`create or replace function ${SCHEMA}.typed_wire_level() returns int language sql immutable parallel safe set search_path = pg_catalog as $$ select 1; $$`);
-  await q(`revoke all on function ${SCHEMA}.typed_wire_level() from public, anon, service_role`);
-  await q(`grant execute on function ${SCHEMA}.typed_wire_level() to authenticated`);
-  await pgrstReload();
+  if (!typedWireDdl.length) return; // never dropped, or already restored
+  for (const stmt of typedWireDdl) await q(stmt);
+  typedWireDdl = []; await pgrstReload();
 };
 // A restart of the same device: database and sync state stay, the session does not (no keychain in the rig), so it signs in again; the capability probe runs at the start of the new session.
 const restartDevice = async (d: Daemon, user: { id: string; email: string }) => {
@@ -826,10 +834,11 @@ const tryAs = async (uid: string, text: string, params: unknown[] = []) => {
   } catch (e: any) { return e.message === "__rolled_back__" ? "ok" : `${e.errno ?? e.code ?? ""} ${String(e.message).slice(0, 160)}`.trim(); }
   return "ok";
 };
-let mPersonAtJoin = "", collO = "", collM = "", mixedOld = "", mixedNew = "", plainAtZero = "";
+let plainVersion = 0, mPersonAtJoin = "", collO = "", collM = "", mixedOld = "", mixedNew = "", plainAtZero = "";
 
 await step("10t", "a workspace that answers typed_wire_level() = 1: a collection made under the plain name on either device reaches the cloud as sync-collection, a person is always 'person' on the wire, O's bound person is the Sync subtype on the device and M's private collection is sync-collection in the cloud", "sync", async () => {
   if (!mHasNode) throw new Blocked("M never pulled the shared node (step 10)", "sync");
+  if (!privateCollection) throw new Blocked("step 10f did not find M's private collection", "sync");
   const level = (await q(`select ${SCHEMA}.typed_wire_level() as l`))[0].l;
   if (Number(level) !== 1) throw new Error(`the rig's workspace answers typed_wire_level() = ${level}, not 1`);
   collO = (await dO.client.call("node", "CreateCollection", { name: "Typed coll O" })).collectionId as string;
@@ -848,7 +857,7 @@ await step("10t", "a workspace that answers typed_wire_level() = 1: a collection
     if (d === dO && here !== "sync-person") throw new Error(`${d.name}'s bound person is "${here}" on the device, not sync-person`);
     if (d === dM) mPersonAtJoin = here ?? "?";
   }
-  if (privateCollection) {
+  {
     if ((await cloudType(privateCollection)) !== "sync-collection") throw new Error(`M's private collection is "${await cloudType(privateCollection)}" in the cloud`);
   }
   return `plain-name creates on O and M arrive as sync-collection on the cloud and on the other device; O's bound person is sync-person on the device and both are plain 'person' in the cloud (no sync-person row there; M's is '${mPersonAtJoin}' until its next session start); M's private collection is sync-collection in the cloud (a device never holds it)`;
@@ -886,6 +895,7 @@ await step("10v", "the probe finds no typed_wire_level() (a workspace without th
     plainAtZero = (await dM.client.call("node", "CreateCollection", { name: "Plain at level 0" })).collectionId as string;
     await until("the collection in the cloud", async () => (await cloudType(plainAtZero)) !== undefined, 60000, 1000);
     if ((await cloudType(plainAtZero)) !== "collection") throw new Error(`a collection made while the workspace is untyped reached the cloud as "${await cloudType(plainAtZero)}"`);
+    plainVersion = (await cloudNode(plainAtZero)).version;
     if ((await localType(dM, plainAtZero)) !== "collection") throw new Error(`it is "${await localType(dM, plainAtZero)}" on M, not plain collection`);
     if ((await localType(dM, collM)) !== "sync-collection") throw new Error("M's existing typed collection changed type locally");
     await dM.client.call("node", "UpdateNode", { nodeId: collM, content: "Typed coll M renamed at level 0" });
@@ -896,7 +906,7 @@ await step("10v", "the probe finds no typed_wire_level() (a workspace without th
     if (before.privateCollectionReady) throw new Error("the private collection reads as ready while the workspace is untyped");
     let refusal = "";
     await dM.client.call("sync", "SetChatSync", { enabled: true, confirmedUploadCount: before.uploadCount }).then(() => { refusal = "NOT REFUSED"; }, (e: any) => { refusal = `${e.grpc?.code} ${e.grpc?.details}`; });
-    if (refusal === "NOT REFUSED") throw new Error("turning chat sync on was accepted while the workspace is untyped");
+    if (!refusal.startsWith("13 ") || !refusal.includes("has not reported that it restricts private collections")) throw new Error(`turning chat sync on while the workspace is untyped was not refused with INTERNAL (13) "not reported": "${refusal}"`);
     if ((await prefRow())?.sync_ai_chats) throw new Error("the refused turn-on wrote the preference row");
     return `no typed_wire_level(): a new collection is plain 'collection' locally and in the cloud, the typed one's rename kept 'sync-collection', chat sync turn-on refused ("${refusal.slice(0, 90)}"), value ${(await chatSyncOf(dM)).value}`;
   } finally { await restoreTypedWire(); }
@@ -911,7 +921,7 @@ await step("10w", "chats are withheld while the workspace is at level 0 and sent
   if ((await cloudType(mPerson)) !== "person") throw new Error(`M's person is "${await cloudType(mPerson)}" in the cloud after its retype`);
   await sleep(6000);
   const after = await cloudNode(plainAtZero);
-  if ((await cloudType(plainAtZero)) !== "collection" || after.is_deleted) throw new Error(`the local retype was pushed: cloud type "${await cloudType(plainAtZero)}"`);
+  if ((await cloudType(plainAtZero)) !== "collection" || after.is_deleted || after.version !== plainVersion) throw new Error(`the local retype was pushed: cloud type "${await cloudType(plainAtZero)}", version ${plainVersion} -> ${after.version}`);
   const writes = (await (await fetch(`${env("SUPA_URL")}/__e2e/writes?dev=m`)).json()).filter((w: any) => w.path.endsWith("/nodes") && (w.search.includes(plainAtZero) || w.body.includes(plainAtZero)));
   if (writes.length > 1) throw new Error(`M wrote the plain collection ${writes.length} times (a retype must push nothing): ${JSON.stringify(writes.slice(1)).slice(0, 300)}`);
   const ready = await until("the chat setting ready at level 1", async () => { const i = await chatSyncOf(dM); return i.privateCollectionReady ? i : null; }, 90000, 1000);
@@ -954,7 +964,7 @@ await step("10x", "the private-collection owner rule holds for both names: a pri
   }
   for (const type of ["sync-collection", "collection"]) {
     if (res[`${type} own`] !== "ok") throw new Error(`M's private ${type} naming M's own person was refused: ${res[`${type} own`]}`);
-    if (!/42501|can only be owned|row-level security|permission/i.test(res[`${type} other`])) throw new Error(`M's private ${type} naming O's person was not refused with 42501: ${res[`${type} other`]}`);
+    if (!/^42501\b.*a private collection can only be owned by the person who creates it/.test(res[`${type} other`])) throw new Error(`M's private ${type} naming O's person was not refused by the owner rule (42501): ${res[`${type} other`]}`);
   }
   return `own person: accepted for both names; O's person: refused for both (${res["sync-collection other"].slice(0, 100)})`;
 });
@@ -1014,7 +1024,7 @@ await step("11a2", "a note deleted on the other device is dropped without a Save
 });
 
 // A delete by a device that never saw this device's pushed edit (simulated in the cloud: the delete is the row update or removal the other device would have made). The tombstone keeps the pushed text in the cloud row and says nothing about what the deleter saw, so it leaves no Saved copy; a hard DELETE removes the cloud's only copy, so the pushed text is kept as a delete_wins Saved copy (#793).
-await step("11a3", "an edit this device pushed that the deleting device never saw: a tombstone drops the note and keeps the pushed text as one pushed_edit_lost Saved copy; a hard DELETE keeps it as one Saved copy too (#793, #818)", "sync", async () => {
+await step("11a3", "an edit this device pushed that the deleting device never saw: a tombstone keeps the pushed text as one pushed_edit_lost Saved copy and a hard DELETE keeps it as one delete_wins Saved copy (#793, #818)", "sync", async () => {
   if (!mHasNode) throw new Blocked("no shared state (step 10)", "sync");
   const soft = await shared("soft delete 793");
   await dO.client.call("node", "UpdateNode", { nodeId: soft, content: "O pushed edit soft 793" });
@@ -1033,7 +1043,7 @@ await step("11a3", "an edit this device pushed that the deleting device never sa
   await until("O drops the deleted note", async () => (await content(dO, hard)) === undefined, 120000, 1000);
   await sleep(3000);
   const kept = await savedWith(dO, "O pushed edit hard 793");
-  if (kept.length !== 1 || !String(kept[0].cause).toLowerCase().includes("delete")) throw new Error(`expected one delete_wins Saved copy of O's pushed edit after a hard DELETE, got ${JSON.stringify(kept).slice(0, 400)}`);
+  if (kept.length !== 1 || kept[0].cause !== "delete_wins") throw new Error(`expected one delete_wins Saved copy of O's pushed edit after a hard DELETE, got ${JSON.stringify(kept).slice(0, 400)}`);
   return `tombstone over the pushed edit: O's one pushed_edit_lost Saved copy; hard DELETE: O's one Saved copy (cause ${kept[0].cause})`;
 });
 
@@ -1284,7 +1294,6 @@ await step("11m", "an owed delete is dropped when the note is created again unde
   await until("the note on O", async () => (await content(dO, id)) === "812 original", 120000, 1000);
   await sleep(3000);
   const writesOf = async () => (await (await fetch(`${env("SUPA_URL")}/__e2e/writes?dev=m`)).json()).filter((w: any) => w.path.endsWith("/nodes") && (w.search.includes(id) || w.body.includes(id)));
-  let sentBefore = 0; // the write requests M had sent before the cloud answers its writes again; attempts refused with a 503 on the way are not the question
   const refuseNodes = (on: boolean) => post("failwrites", { dev: "m", table: "nodes", on });
   await refuseNodes(true); await sleep(1500);
   try {
@@ -1293,16 +1302,15 @@ await step("11m", "an owed delete is dropped when the note is created again unde
     await dM.client.call("node", "CreateNode", { id, nodeType: "text", content: "812 created again" });
     if ((await content(dM, id)) !== "812 created again") throw new Error("the note was not created again on M");
     await sleep(8000); // the drain tries the owed delete (refused) while the note exists again
-  } finally { await refuseNodes(false); sentBefore = (await writesOf()).length; }
+  } finally { await refuseNodes(false); }
   await sleep(30000); // time for every owed request to be sent now that the cloud answers
-  const deleteSent = (await writesOf()).slice(sentBefore).filter((w: any) => w.method === "DELETE" || /"is_deleted"\s*:\s*true/.test(w.body)); // a delete is a PATCH that sets is_deleted
+  const deleteSent = (await writesOf()).filter((w: any) => !w.refused && (w.method === "DELETE" || /"is_deleted"\s*:\s*true/.test(w.body))); // a delete the cloud accepted (a PATCH that sets is_deleted); attempts it refused with a 503 are not the question
   if (deleteSent.length) throw new Error(`M sent a delete for the re-created note: ${JSON.stringify(deleteSent).slice(0, 300)}`);
   const row = await cloudNode(id);
   if (!row || row.is_deleted) throw new Error(`the note was deleted in the cloud: ${JSON.stringify(row)}`);
   if ((await content(dM, id)) === undefined) throw new Error("the note is gone from M");
   if ((await content(dO, id)) === undefined) throw new Error("the note is gone from O");
-  await sleep(4000);
-  return `no delete request for ${id.slice(0, 8)} reached the cloud after the re-create; cloud row live (v${row.version}, "${row.content}"); O still holds it ("${await content(dO, id)}"), M holds "${await content(dM, id)}"`;
+  return `no accepted delete request for ${id.slice(0, 8)} after the re-create; cloud row live (v${row.version}, "${row.content}"); O still holds it ("${await content(dO, id)}"), M holds "${await content(dM, id)}"`;
 });
 
 // A database restored from a backup under the sync state that tracks it has lost memberships nobody removed. The state
