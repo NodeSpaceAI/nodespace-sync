@@ -12299,10 +12299,10 @@ mod tests {
         assert!(ns.get_node("sync-collection").await.unwrap().is_some());
     }
 
-    /// A collection typed `sync-collection` that names no owner (the empty bucket every
-    /// typed collection carries) is an ordinary shared collection: the pull applies it.
-    /// One that names another person as its owner is that person's private collection
-    /// and is never applied here; a blank owner names nobody.
+    /// A collection typed `sync-collection` without an owner marker (the empty bucket every
+    /// typed collection carries, or a null owner) is an ordinary shared collection: the pull
+    /// applies it. One with any non-null `owner_person_id`, a blank one included (the cloud
+    /// judges it private), is never applied here.
     #[tokio::test]
     async fn the_pull_applies_a_typed_collection_and_skips_only_one_with_an_owner() {
         let (ns, _dir) = typed_ns().await;
@@ -12320,6 +12320,7 @@ mod tests {
         let empty = "00000000-0000-4000-8000-0000000000d1";
         let foreign = "00000000-0000-4000-8000-0000000000d2";
         let blank = "00000000-0000-4000-8000-0000000000d3";
+        let null_owner = "00000000-0000-4000-8000-0000000000d5";
         let both = "00000000-0000-4000-8000-0000000000d4";
         for change in [
             upsert(empty, serde_json::json!({ "sync-collection": {} })),
@@ -12332,6 +12333,10 @@ mod tests {
                 serde_json::json!({ "sync-collection": { "owner_person_id": "  " } }),
             ),
             upsert(
+                null_owner,
+                serde_json::json!({ "sync-collection": { "owner_person_id": null } }),
+            ),
+            upsert(
                 both,
                 serde_json::json!({ "collection": {}, "sync-collection": {} }),
             ),
@@ -12339,7 +12344,14 @@ mod tests {
             apply_change(&ns, &pe, &oc, change).await.unwrap();
         }
         assert!(ns.get_node(empty).await.unwrap().is_some(), "empty bucket");
-        assert!(ns.get_node(blank).await.unwrap().is_some(), "blank owner");
+        assert!(
+            ns.get_node(null_owner).await.unwrap().is_some(),
+            "null owner"
+        );
+        assert!(
+            ns.get_node(blank).await.unwrap().is_none(),
+            "a blank owner is private in the cloud, so it is not applied"
+        );
         assert!(ns.get_node(both).await.unwrap().is_some(), "retyped row");
         assert!(
             ns.get_node(foreign).await.unwrap().is_none(),
