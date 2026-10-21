@@ -769,8 +769,9 @@ impl PostgrestWriter {
         new_version: i64,
     ) -> Result<WriteOutcome> {
         let local_type = patch.get("node_type").and_then(Value::as_str);
-        let carries_bucket = local_type.is_some_and(crate::node_kinds::is_collection)
-            && patch.get("properties").is_some_and(Value::is_object);
+        let carries_bucket = local_type.is_some_and(|t| {
+            crate::node_kinds::is_collection(t) || crate::node_kinds::is_person(t)
+        }) && patch.get("properties").is_some_and(Value::is_object);
         let patch = &*self.config.typed_wire.conform_patch(patch);
         self.permit(
             Subject::Node {
@@ -782,7 +783,12 @@ impl PostgrestWriter {
         .await?;
         let mut body_obj = patch.clone();
         if carries_bucket {
-            self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj)
+            let bucket = if local_type.is_some_and(crate::node_kinds::is_person) {
+                crate::node_kinds::SYNC_PERSON
+            } else {
+                crate::node_kinds::SYNC_COLLECTION
+            };
+            self.keep_cloud_bucket(jwt, id, expected_version, &mut body_obj, bucket)
                 .await?;
         }
         if let Some(map) = body_obj.as_object_mut() {
@@ -811,9 +817,9 @@ impl PostgrestWriter {
         Ok(outcome)
     }
 
-    /// A PATCH replaces `properties` wholesale, and a collection held here may be
-    /// missing keys of its bucket that the cloud row has (written by a newer client, and
-    /// cut off when the row was applied). Before such a patch is sent the cloud row's
+    /// A PATCH replaces `properties` wholesale, and a collection or person held here may
+    /// be missing keys of its subtype `bucket` that the cloud row has (written by a newer
+    /// client, or invalid here, and cut off when the row was applied). Before such a patch is sent the cloud row's
     /// bucket is read and its keys are put back, the local values winning, so the write
     /// can never remove a key the cloud holds. The patch only applies at `expected_version`
     /// (the OCC filter), so a row that has moved on is not merged and the write misses as
@@ -824,8 +830,9 @@ impl PostgrestWriter {
         id: &str,
         expected_version: i64,
         patch: &mut Value,
+        bucket: &str,
     ) -> Result<()> {
-        const BUCKET: &str = crate::node_kinds::SYNC_COLLECTION;
+        let is_person_bucket = bucket == crate::node_kinds::SYNC_PERSON;
         let Some(cloud) = self
             .probe_node_selecting(jwt, id, "content,properties,node_type,lifecycle_status,")
             .await?
@@ -838,33 +845,41 @@ impl PostgrestWriter {
         let Some(Value::Object(theirs)) = cloud
             .body
             .as_ref()
-            .and_then(|b| b.properties.get(BUCKET).cloned())
+            .and_then(|b| b.properties.get(bucket).cloned())
         else {
             return Ok(());
         };
         let Some(props) = patch.get_mut("properties").and_then(Value::as_object_mut) else {
             return Ok(());
         };
-        let usable = |v: Option<&Value>| {
-            v.and_then(Value::as_str)
-                .is_some_and(|o| !o.trim().is_empty())
+        // The one field whose absent, null or unusable value of ours never replaces a
+        // usable one of the cloud's: a collection's owner, a person's `auth_status`.
+        let (field, field_usable): (&str, fn(Option<&Value>) -> bool) = if is_person_bucket {
+            ("auth_status", |v| {
+                matches!(v.and_then(Value::as_str), Some("local" | "bound"))
+            })
+        } else {
+            ("owner_person_id", |v| {
+                v.and_then(Value::as_str)
+                    .is_some_and(|o| !o.trim().is_empty())
+            })
         };
-        const OWNER: &str = "owner_person_id";
-        let their_owner = theirs.get(OWNER).cloned();
+        let their_value = theirs.get(field).cloned();
         let mut merged = theirs;
-        let mut our_owner_usable = false;
-        if let Some(Value::Object(ours)) = props.get(BUCKET) {
-            our_owner_usable = usable(ours.get(OWNER));
+        let mut our_value_usable = false;
+        if let Some(Value::Object(ours)) = props.get(bucket) {
+            our_value_usable = field_usable(ours.get(field));
             merged.extend(ours.clone());
         }
-        // An owner is never replaced by an absent, null or blank one; a different usable
-        // owner of ours wins (the cloud refuses it if it may not change).
-        if !our_owner_usable && usable(their_owner.as_ref()) {
-            if let Some(owner) = their_owner {
-                merged.insert(OWNER.to_string(), owner);
+        // A usable value of the cloud's is never replaced by an absent, null or unusable
+        // one; a different usable value of ours wins (the cloud refuses an owner change
+        // it does not allow).
+        if !our_value_usable && field_usable(their_value.as_ref()) {
+            if let Some(value) = their_value {
+                merged.insert(field.to_string(), value);
             }
         }
-        props.insert(BUCKET.to_string(), Value::Object(merged));
+        props.insert(bucket.to_string(), Value::Object(merged));
         Ok(())
     }
 
@@ -3182,6 +3197,59 @@ mod tests {
                 "{local}"
             );
             assert_eq!(body["properties"]["sync-collection"]["newer_key"], 7);
+        }
+    }
+
+    /// A person's bucket is put back the same way: the cloud's unknown key and an
+    /// `auth_status` the apply cut off survive a patch of the person, a valid local
+    /// `auth_status` wins, and an absent one does not clear the cloud's.
+    #[tokio::test]
+    async fn a_person_patch_keeps_the_cloud_sync_person_bucket() {
+        use crate::push::test_server;
+        for (local, expect_status) in [
+            (json!({}), "bound"),
+            (json!({ "sync-person": {} }), "bound"),
+            (json!({ "sync-person": { "auth_status": null } }), "bound"),
+            (
+                json!({ "sync-person": { "auth_status": "local" } }),
+                "local",
+            ),
+        ] {
+            for local_type in ["sync-person", "person"] {
+                let cloud = json!([{
+                    "content": "", "node_type": "person", "lifecycle_status": "active",
+                    "version": 2, "is_deleted": false,
+                    "properties": { "sync-person": { "auth_status": "bound", "newer_key": 7 } },
+                }])
+                .to_string();
+                let script: Arc<test_server::Script> = Arc::new(move |_, path| {
+                    if path.contains("select=") {
+                        (200, cloud.clone())
+                    } else {
+                        (200, r#"[{"version":3}]"#.to_string())
+                    }
+                });
+                let (base, _seen, requests) = test_server::spawn_recording(script).await;
+                let writer = writer_with_level(base, 1);
+                writer
+                    .update_node(
+                        "jwt",
+                        "p1",
+                        &json!({ "node_type": local_type, "content": "", "properties": local }),
+                        2,
+                        3,
+                    )
+                    .await
+                    .unwrap();
+                let seen = requests.lock().unwrap();
+                let patch = seen.iter().find(|r| r.head.starts_with("PATCH")).unwrap();
+                let body: Value = serde_json::from_str(&patch.body).unwrap();
+                assert_eq!(body["node_type"], "person");
+                let bucket = &body["properties"]["sync-person"];
+                assert_eq!(bucket["newer_key"], 7, "{local} {local_type}");
+                assert_eq!(bucket["auth_status"], expect_status, "{local} {local_type}");
+                assert!(body["properties"].get("sync-collection").is_none());
+            }
         }
     }
 
