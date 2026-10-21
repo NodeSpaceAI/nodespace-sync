@@ -12,6 +12,7 @@
 //   /__e2e/failrefresh control: POST {responses:[{status,retryAfter?}...]} makes the next refresh-token grants fail in that order (e.g. 503, 503, 429 with Retry-After), then refreshes work again; GET /__e2e/refreshes returns {ok, failed, pending}
 //   /__e2e/logouts  control: GET the query strings of the /auth/v1/logout calls so far (the daemon must send scope=local)
 //   /__e2e/rtdrop    control: POST {dev,table,on} stops Realtime rows of that table reaching that device (the REST side is untouched)
+//   /__e2e/writes  control: GET?dev=<d> lists every REST write (POST/PATCH/DELETE) that device sent so far, refused or not: {method,path,search,body}
 //   /__e2e/partition control: POST {dev,on} makes REST/realtime for that device (anon-key `dev` claim) fail (503), to simulate being offline
 // NOT real Supabase: no email flows, no rate limits, no real Google. Local use only; never contacts the internet.
 import { createHash, createHmac, randomBytes } from "node:crypto";
@@ -42,6 +43,7 @@ const refresh = new Map<string, User>();
 
 const refreshFailures: { status: number; retryAfter?: number }[] = []; // consumed one per refresh_token grant
 const refreshStats = { ok: 0, failed: 0 };
+const writeLog: { dev: string; method: string; path: string; search: string; body: string }[] = []; // every REST write a device sent, refused or not
 const logouts: string[] = []; // query strings of the logout calls
 let ttl = 3600; // access-token lifetime in seconds; /__e2e/ttl shortens it so the daemon's in-session refresh path runs often
 const s256 = (v: string) => createHash("sha256").update(v).digest("base64url");
@@ -111,6 +113,7 @@ Bun.serve({
       const b: any = await req.json(); const k = `${b.dev}:${b.name}`; b.on ? failedRpc.add(k) : failedRpc.delete(k);
       log("failrpc", k, b.on); return json({ ok: true });
     }
+    if (p === "/__e2e/writes" && req.method === "GET") return json(writeLog.filter((w) => w.dev === url.searchParams.get("dev")));
     if (p === "/__e2e/failwrites" && req.method === "POST") {
       const b: any = await req.json(); const k = `${b.dev}:${b.table}`; b.on ? failedWrites.set(k, Array.isArray(b.methods) ? new Set(b.methods.map((m: string) => m.toUpperCase())) : null) : failedWrites.delete(k);
       log("failwrites", k, b.on, b.methods ?? "all writes"); return json({ ok: true });
@@ -184,6 +187,7 @@ Bun.serve({
       }
     }
     if (req.method !== "GET" && p.startsWith("/rest/v1/")) {
+      writeLog.push({ dev: devOf(req), method: req.method, path: p, search: decodeURIComponent(url.search), body: (await req.clone().text()).slice(0, 2000) });
       const refused = failedWrites.get(`${devOf(req)}:${p.slice("/rest/v1/".length)}`);
       if (refused !== undefined && (refused === null || refused.has(req.method))) return json({ message: "e2e write failure" }, 503);
       const swallowed = swallowedWrites.get(`${devOf(req)}:${p.slice("/rest/v1/".length)}`);
